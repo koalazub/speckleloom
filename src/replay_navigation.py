@@ -281,7 +281,7 @@ class IndexedMcapReader:
         self._closed = False
         self._source_identity = _source_identity(path)
         self._check_cancelled()
-        summary, self.device, expected_events, expected_triggers = (
+        summary, self.device, expected_events, expected_triggers, self.provenance = (
             capture_replay._inspect(path)
         )
         self._verify_source_identity()

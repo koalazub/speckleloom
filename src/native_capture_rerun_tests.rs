@@ -182,7 +182,11 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
         thread::spawn(move || recorder_worker(info, queue, stats, bus))
     };
     queue
-        .push_control(RecorderInput::Start(recorded_path.clone()))
+        .push_control(RecorderInput::Start(
+            recorded_path.clone(),
+            recording_configuration_snapshot(None, None)
+                .expect("explicit unavailable recording snapshot"),
+        ))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while stats.lock().unwrap().recording.phase != wire::RecordingPhase::Recording {

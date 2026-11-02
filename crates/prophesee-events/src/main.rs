@@ -27,6 +27,35 @@ const MAX_MCAP_READ_REQUEST_BYTES: usize = MAX_MCAP_RECORD_BYTES + 64;
 const PROGRESS_INTERVAL_BYTES: u64 = 1024 * 1024;
 const PROGRESS_PREFIX: &str = "PCAP_EVENT_PROGRESS";
 const MAX_DEFINITION_BYTES: usize = 256 * 1024;
+const MAX_RECORDING_CONFIGURATION_FIELDS: usize = 32;
+const MAX_RECORDING_CONFIGURATION_TEXT_BYTES: usize = 4096;
+const MAX_RECORDING_CONFIGURATION_BYTES: usize = 256 * 1024;
+const MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+const RECORDING_PROVENANCE_KEYS: [&str; 7] = [
+    "configuration_state_status",
+    "configuration_state_sha256",
+    "configuration_state_missing_reason",
+    "configuration_acknowledged_application_status",
+    "device_capabilities_status",
+    "device_capabilities_sha256",
+    "device_capabilities_missing_reason",
+];
+const LEGACY_RECORDING_PROVENANCE_KEYS: [&str; 7] = [
+    "configuration_state_status",
+    "configuration_state_sha256",
+    "configuration_acknowledged_application_status",
+    "configuration_acknowledged_application_sha256",
+    "configuration_acknowledged_application_request_id",
+    "device_capabilities_status",
+    "device_capabilities_sha256",
+];
+const LEGACY_RECORDING_PROVENANCE_BASE_KEYS: [&str; 5] = [
+    "configuration_state_status",
+    "configuration_state_sha256",
+    "configuration_acknowledged_application_status",
+    "device_capabilities_status",
+    "device_capabilities_sha256",
+];
 const MAX_CHANNELS: usize = u16::MAX as usize;
 const MAX_SCHEMAS: usize = u16::MAX as usize;
 const MAX_ZSTD_WINDOW_BYTES: u64 = 1 << 27;
@@ -116,6 +145,263 @@ impl TimeStats {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotEvidence {
+    status: String,
+    sha256: Option<String>,
+    missing_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProvenanceAttachment {
+    sha256: String,
+    media_type: String,
+    size: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordingProvenance {
+    configuration_state: SnapshotEvidence,
+    device_capabilities: SnapshotEvidence,
+    configuration_acknowledged_application_status: String,
+    declaration: String,
+}
+
+impl RecordingProvenance {
+    fn legacy_unknown() -> Self {
+        let unknown = SnapshotEvidence {
+            status: "legacy_unknown".into(),
+            sha256: None,
+            missing_reason: None,
+        };
+        Self {
+            configuration_state: unknown.clone(),
+            device_capabilities: unknown,
+            configuration_acknowledged_application_status: "legacy_unknown".into(),
+            declaration: "legacy_unknown".into(),
+        }
+    }
+}
+
+impl Default for RecordingProvenance {
+    fn default() -> Self {
+        Self::legacy_unknown()
+    }
+}
+
+fn provenance_attachment(
+    name: &str,
+    media_type: &str,
+    data: &[u8],
+) -> Result<ProvenanceAttachment, String> {
+    if media_type != "application/x-flatbuffers" {
+        return Err(format!(
+            "MCAP {name} attachment has an unsupported media type"
+        ));
+    }
+    if data.len() < 12 || data.len() > MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES {
+        return Err(format!(
+            "MCAP {name} attachment is outside the 4 MiB packet bounds"
+        ));
+    }
+    let envelope = wire::size_prefixed_root_as_envelope_with_opts(
+        &flatbuffers::VerifierOptions::default(),
+        data,
+    )
+    .map_err(|error| format!("invalid MCAP {name} FlatBuffer: {error}"))?;
+    if envelope.version() != 1 {
+        return Err(format!("MCAP {name} has an unsupported protocol version"));
+    }
+    let payload_valid = if name == "configuration-state.pcapmsg" {
+        envelope.payload_type() == wire::Payload::ConfigurationState
+            && envelope.payload_as_configuration_state().is_some()
+    } else {
+        envelope.payload_type() == wire::Payload::DeviceCapabilities
+            && envelope.payload_as_device_capabilities().is_some()
+    };
+    if !payload_valid {
+        return Err(format!(
+            "MCAP {name} has an incompatible FlatBuffer payload"
+        ));
+    }
+    let digest: [u8; 32] = Sha256::digest(data).into();
+    Ok(ProvenanceAttachment {
+        sha256: hex_digest(&digest),
+        media_type: media_type.to_owned(),
+        size: data.len(),
+    })
+}
+
+fn validate_recording_provenance(
+    metadata: Option<&BTreeMap<String, String>>,
+    configuration_attachment: Option<&ProvenanceAttachment>,
+    capabilities_attachment: Option<&ProvenanceAttachment>,
+) -> Result<RecordingProvenance, String> {
+    let Some(metadata) = metadata else {
+        if configuration_attachment.is_some() || capabilities_attachment.is_some() {
+            return Err("MCAP provenance attachments have no metadata declaration".into());
+        }
+        return Ok(RecordingProvenance::legacy_unknown());
+    };
+    let declared = RECORDING_PROVENANCE_KEYS
+        .iter()
+        .chain(LEGACY_RECORDING_PROVENANCE_KEYS.iter())
+        .any(|key| metadata.contains_key(*key));
+    if !declared {
+        if configuration_attachment.is_some() || capabilities_attachment.is_some() {
+            return Err("MCAP provenance attachments have no metadata declaration".into());
+        }
+        return Ok(RecordingProvenance::legacy_unknown());
+    }
+    let complete = RECORDING_PROVENANCE_KEYS
+        .iter()
+        .all(|key| metadata.contains_key(*key));
+    if !complete
+        && LEGACY_RECORDING_PROVENANCE_BASE_KEYS
+            .iter()
+            .any(|key| !metadata.contains_key(*key))
+    {
+        return Err("MCAP recording provenance metadata is incomplete".into());
+    }
+    let declaration = if complete {
+        "complete"
+    } else {
+        "legacy_partial"
+    };
+
+    fn snapshot(
+        label: &str,
+        status: &str,
+        sha256: &str,
+        missing_reason: Option<&str>,
+        complete: bool,
+        attachment: Option<&ProvenanceAttachment>,
+    ) -> Result<SnapshotEvidence, String> {
+        if status != "available" && status != "unavailable" {
+            return Err(format!("MCAP {label} provenance has an invalid status"));
+        }
+        let expected_reason = if status == "available" {
+            "not_applicable"
+        } else {
+            "not_available_at_recording_start"
+        };
+        let missing_reason = missing_reason.unwrap_or("not_declared");
+        if complete && missing_reason != expected_reason {
+            return Err(format!(
+                "MCAP {label} provenance has an invalid missing reason"
+            ));
+        }
+        if !complete && missing_reason != expected_reason && missing_reason != "not_declared" {
+            return Err(format!(
+                "MCAP {label} provenance has an invalid missing reason"
+            ));
+        }
+        if status == "available" {
+            if sha256.len() != 64
+                || !sha256
+                    .bytes()
+                    .all(|value| value.is_ascii_digit() || (b'a'..=b'f').contains(&value))
+            {
+                return Err(format!("MCAP {label} provenance has a malformed SHA-256"));
+            }
+            let attachment = attachment
+                .ok_or_else(|| format!("MCAP {label} provenance is missing its attachment"))?;
+            if attachment.media_type != "application/x-flatbuffers"
+                || attachment.size > MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES
+            {
+                return Err(format!("MCAP {label} provenance attachment is invalid"));
+            }
+            if attachment.sha256 != sha256 {
+                return Err(format!(
+                    "MCAP {label} provenance SHA-256 does not match its attachment"
+                ));
+            }
+            return Ok(SnapshotEvidence {
+                status: status.into(),
+                sha256: Some(sha256.into()),
+                missing_reason: Some(missing_reason.into()),
+            });
+        }
+        if sha256 != "unavailable" {
+            return Err(format!(
+                "MCAP {label} unavailable provenance is inconsistent"
+            ));
+        }
+        if attachment.is_some() {
+            return Err(format!(
+                "MCAP {label} unavailable provenance has an attachment"
+            ));
+        }
+        Ok(SnapshotEvidence {
+            status: status.into(),
+            sha256: None,
+            missing_reason: Some(missing_reason.into()),
+        })
+    }
+
+    let value = |key: &str| {
+        metadata
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| format!("MCAP recording provenance is missing {key}"))
+    };
+    let reason = |key: &str| metadata.get(key).map(String::as_str);
+    let configuration_state = snapshot(
+        "configuration state",
+        value("configuration_state_status")?,
+        value("configuration_state_sha256")?,
+        reason("configuration_state_missing_reason"),
+        complete,
+        configuration_attachment,
+    )?;
+    let device_capabilities = snapshot(
+        "device capabilities",
+        value("device_capabilities_status")?,
+        value("device_capabilities_sha256")?,
+        reason("device_capabilities_missing_reason"),
+        complete,
+        capabilities_attachment,
+    )?;
+    let acknowledged_status = value("configuration_acknowledged_application_status")?;
+    if acknowledged_status != "available" && acknowledged_status != "unavailable" {
+        return Err("MCAP acknowledged-application provenance has an invalid status".into());
+    }
+    if configuration_state.status == "unavailable" && acknowledged_status != "unavailable" {
+        return Err("MCAP acknowledged-application provenance lacks configuration state".into());
+    }
+    Ok(RecordingProvenance {
+        configuration_state,
+        device_capabilities,
+        configuration_acknowledged_application_status: acknowledged_status.into(),
+        declaration: declaration.into(),
+    })
+}
+
+fn optional_json_string(value: Option<&str>) -> String {
+    value.map_or_else(|| "null".into(), |value| format!("\"{value}\""))
+}
+
+fn recording_provenance_json(provenance: &RecordingProvenance) -> String {
+    let configuration = &provenance.configuration_state;
+    let capabilities = &provenance.device_capabilities;
+    format!(
+        concat!(
+            "{{\"declaration\":\"{}\",",
+            "\"configuration_state\":{{\"status\":\"{}\",\"sha256\":{},\"missing_reason\":{}}},",
+            "\"configuration_acknowledged_application_status\":\"{}\",",
+            "\"device_capabilities\":{{\"status\":\"{}\",\"sha256\":{},\"missing_reason\":{}}}}}"
+        ),
+        provenance.declaration,
+        configuration.status,
+        optional_json_string(configuration.sha256.as_deref()),
+        optional_json_string(configuration.missing_reason.as_deref()),
+        provenance.configuration_acknowledged_application_status,
+        capabilities.status,
+        optional_json_string(capabilities.sha256.as_deref()),
+        optional_json_string(capabilities.missing_reason.as_deref()),
+    )
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RecordingStats {
     events: TimeStats,
@@ -126,6 +412,7 @@ struct RecordingStats {
     device_attachment_crc: Option<ChecksumStatus>,
     data_section_crc: Option<ChecksumStatus>,
     summary_section_crc: Option<ChecksumStatus>,
+    recording_provenance: RecordingProvenance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +485,9 @@ struct McapState {
     device_attachment_crc: Option<ChecksumStatus>,
     data_section_crc: Option<ChecksumStatus>,
     summary_section_crc: Option<ChecksumStatus>,
+    recording_configuration_metadata: Option<BTreeMap<String, String>>,
+    configuration_state_attachment: Option<ProvenanceAttachment>,
+    device_capabilities_attachment: Option<ProvenanceAttachment>,
     sensor_message_seen: bool,
     last_event_us: Option<u64>,
     last_trigger_us: Option<u64>,
@@ -220,6 +510,9 @@ impl McapState {
             device_attachment_crc: None,
             data_section_crc: None,
             summary_section_crc: None,
+            recording_configuration_metadata: None,
+            configuration_state_attachment: None,
+            device_capabilities_attachment: None,
             sensor_message_seen: false,
             last_event_us: None,
             last_trigger_us: None,
@@ -300,7 +593,29 @@ impl McapState {
                 if !self.header_seen || self.footer_seen {
                     return Err("MCAP attachment has an invalid position".into());
                 }
-                if header.name == "device.pcapmsg" {
+                if header.name == "configuration-state.pcapmsg" {
+                    if self.configuration_state_attachment.is_some() {
+                        return Err(
+                            "MCAP contains multiple configuration-state.pcapmsg attachments".into(),
+                        );
+                    }
+                    self.configuration_state_attachment = Some(provenance_attachment(
+                        "configuration-state.pcapmsg",
+                        &header.media_type,
+                        &data,
+                    )?);
+                } else if header.name == "device-capabilities.pcapmsg" {
+                    if self.device_capabilities_attachment.is_some() {
+                        return Err(
+                            "MCAP contains multiple device-capabilities.pcapmsg attachments".into(),
+                        );
+                    }
+                    self.device_capabilities_attachment = Some(provenance_attachment(
+                        "device-capabilities.pcapmsg",
+                        &header.media_type,
+                        &data,
+                    )?);
+                } else if header.name == "device.pcapmsg" {
                     if self.device_geometry.is_some() || self.device_attachment_crc.is_some() {
                         return Err("MCAP contains multiple device.pcapmsg attachments".into());
                     }
@@ -320,6 +635,45 @@ impl McapState {
                     });
                 }
             }
+            Record::Metadata(metadata) => {
+                if !self.header_seen {
+                    return Err("MCAP record precedes the file header".into());
+                }
+                if metadata.name == "recording_configuration" {
+                    if self.recording_configuration_metadata.is_some() {
+                        return Err(
+                            "MCAP contains multiple recording_configuration metadata records"
+                                .into(),
+                        );
+                    }
+                    if metadata.metadata.len() > MAX_RECORDING_CONFIGURATION_FIELDS {
+                        return Err("MCAP recording_configuration has too many fields".into());
+                    }
+                    let mut fields = BTreeMap::new();
+                    let mut retained_bytes = metadata.name.len();
+                    for (key, value) in metadata.metadata {
+                        if key.len() > MAX_RECORDING_CONFIGURATION_TEXT_BYTES
+                            || value.len() > MAX_RECORDING_CONFIGURATION_TEXT_BYTES
+                        {
+                            return Err(
+                                "MCAP recording_configuration field exceeds the text limit".into(),
+                            );
+                        }
+                        retained_bytes = retained_bytes
+                            .saturating_add(key.len())
+                            .saturating_add(value.len());
+                        if retained_bytes > MAX_RECORDING_CONFIGURATION_BYTES {
+                            return Err(
+                                "MCAP recording_configuration exceeds the 256 KiB limit".into()
+                            );
+                        }
+                        if fields.insert(key, value).is_some() {
+                            return Err("MCAP recording_configuration has duplicate fields".into());
+                        }
+                    }
+                    self.recording_configuration_metadata = Some(fields);
+                }
+            }
             Record::Unknown { opcode, .. } if opcode < 0x80 => {
                 return Err(format!("MCAP uses reserved record opcode 0x{opcode:02x}"));
             }
@@ -330,7 +684,6 @@ impl McapState {
             | Record::ChunkIndex(_)
             | Record::AttachmentIndex(_)
             | Record::Statistics(_)
-            | Record::Metadata(_)
             | Record::MetadataIndex(_)
             | Record::SummaryOffset(_)
             | Record::Unknown { .. } => {
@@ -499,6 +852,11 @@ impl McapState {
         stats.device_attachment_crc = self.device_attachment_crc;
         stats.data_section_crc = self.data_section_crc;
         stats.summary_section_crc = self.summary_section_crc;
+        stats.recording_provenance = validate_recording_provenance(
+            self.recording_configuration_metadata.as_ref(),
+            self.configuration_state_attachment.as_ref(),
+            self.device_capabilities_attachment.as_ref(),
+        )?;
         Ok(stats)
     }
 }
@@ -1055,6 +1413,7 @@ fn metadata_json(stats: &RecordingStats, source_sha256: &[u8; 32]) -> String {
             "  \"format\": \"prophesee-events-npy-v1\",\n",
             "  \"source_format\": \"MCAP speckle-bin-v1\",\n",
             "  \"source_sha256\": \"{}\",\n",
+            "  \"recording_provenance\": {},\n",
             "  \"sensor_time_unit\": \"microseconds\",\n",
             "  \"sensor_time_domain\": \"absolute sensor clock\",\n",
             "  \"sensor_geometry\": {{\"width\": {}, \"height\": {}}},\n",
@@ -1076,6 +1435,7 @@ fn metadata_json(stats: &RecordingStats, source_sha256: &[u8; 32]) -> String {
             "}}\n"
         ),
         hex_digest(source_sha256),
+        recording_provenance_json(&stats.recording_provenance),
         geometry.width,
         geometry.height,
         stats.events.count,

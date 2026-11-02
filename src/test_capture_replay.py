@@ -21,10 +21,18 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import capture_data
 import capture_replay
+import configuration
 import recording_clips
 from capture_data import EventBatch, RecordingSink, TriggerBatch
 from capture_replay import open_replay
 from event_pipeline import EventPipeline
+from recording_configuration import (
+    CONFIGURATION_STATE_ATTACHMENT,
+    DEVICE_CAPABILITIES_ATTACHMENT,
+    build_recording_configuration_snapshot,
+    unavailable_recording_configuration,
+)
+from test_configuration import FIXTURE_STATE
 
 EVENT_RECORDS = np.dtype(
     [("dt_us", "<u4"), ("x", "<u2"), ("y", "<u2"), ("polarity", "u1"), ("pad", "u1")]
@@ -69,7 +77,11 @@ def _event_batch(
 
 
 def _record_fixture(
-    path: pathlib.Path, count: int = 16, width: int = 32, height: int = 24
+    path: pathlib.Path,
+    count: int = 16,
+    width: int = 32,
+    height: int = 24,
+    configuration_snapshot: object | None = None,
 ) -> tuple[list[EventBatch], TriggerBatch]:
     start = 100_000
     indices = np.arange(count, dtype=np.uint64)
@@ -91,7 +103,13 @@ def _record_fixture(
         np.array([1, 0, 1], dtype=np.bool_),
     )
     sink = RecordingSink(
-        path, "Synthetic replay fixture", "fixture-serial", width, height, "synthetic"
+        path,
+        "Synthetic replay fixture",
+        "fixture-serial",
+        width,
+        height,
+        "synthetic",
+        configuration_snapshot=configuration_snapshot,
     )
     sink.submit("/events", int(events[0].t[-1]), events[0].encode())
     sink.submit("/triggers", int(triggers.t[-1]), triggers.encode())
@@ -180,6 +198,16 @@ def _file_hash(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def _metadata_and_attachments(
+    path: pathlib.Path,
+) -> tuple[dict[str, dict[str, str]], dict[str, object]]:
+    with path.open("rb") as stream:
+        reader = make_reader(stream, validate_crcs=True)
+        metadata = {item.name: dict(item.metadata) for item in reader.iter_metadata()}
+        attachments = {item.name: item for item in reader.iter_attachments()}
+    return metadata, attachments
+
+
 def _rewrite_fixture(
     source: pathlib.Path,
     destination: pathlib.Path,
@@ -193,9 +221,11 @@ def _rewrite_fixture(
     chunk_size: int = 1024 * 1024,
     metadata_records: list[tuple[str, dict[str, str]]] | None = None,
     extra_attachments: list[tuple[str, bytes]] | None = None,
+    attachment_overrides: dict[str, bytes] | None = None,
 ) -> None:
     channel_encoding = channel_encoding or {}
     schema_data = schema_data or {}
+    attachment_overrides = attachment_overrides or {}
     with source.open("rb") as stream:
         reader = make_reader(stream, validate_crcs=True)
         summary = reader.get_summary()
@@ -238,7 +268,7 @@ def _rewrite_fixture(
                         item.log_time,
                         item.name,
                         item.media_type,
-                        item.data,
+                        attachment_overrides.get(item.name, item.data),
                     )
             for name, data in extra_attachments or []:
                 writer.add_attachment(0, 0, name, "application/octet-stream", data)
@@ -471,6 +501,533 @@ class CaptureReplayTests(unittest.TestCase):
                 ):
                     np.testing.assert_array_equal(np.concatenate(observed), expected)
             self.assertEqual(_file_hash(source), source_hash)
+
+    def test_provenance_and_clip_readback_preserve_available_snapshots_identity_and_order(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            source = root / "provenance-source.mcap"
+            clip = root / "provenance-clip.mcap"
+            snapshot = build_recording_configuration_snapshot(
+                FIXTURE_STATE, configuration.evk4_device_capabilities("0.18.2")
+            )
+            expected_events, expected_triggers = _record_fixture(
+                source, configuration_snapshot=snapshot
+            )
+            source_hash = _file_hash(source)
+            packets, _device = open_replay(source)
+            provenance = packets.provenance
+            expected_attachments = {
+                name: packet for name, _media_type, packet in snapshot.attachments
+            }
+            self.assertEqual(provenance.declaration, "complete")
+            self.assertEqual(provenance.configuration_state.status, "available")
+            self.assertEqual(
+                provenance.configuration_state.data,
+                expected_attachments[CONFIGURATION_STATE_ATTACHMENT],
+            )
+            self.assertEqual(provenance.device_capabilities.status, "available")
+            self.assertEqual(
+                provenance.device_capabilities.data,
+                expected_attachments[DEVICE_CAPABILITIES_ATTACHMENT],
+            )
+            source_metadata, source_attachments = _metadata_and_attachments(source)
+            configuration_metadata = source_metadata["recording_configuration"]
+            self.assertEqual(
+                provenance.configuration_state.sha256,
+                configuration_metadata["configuration_state_sha256"],
+            )
+            self.assertEqual(
+                provenance.device_capabilities.sha256,
+                configuration_metadata["device_capabilities_sha256"],
+            )
+            for name, packet in expected_attachments.items():
+                self.assertEqual(source_attachments[name].data, packet)
+                self.assertEqual(
+                    hashlib.sha256(source_attachments[name].data).hexdigest(),
+                    configuration_metadata[
+                        "configuration_state_sha256"
+                        if name == CONFIGURATION_STATE_ATTACHMENT
+                        else "device_capabilities_sha256"
+                    ],
+                )
+
+            exported = recording_clips.export_mcap_clip(source, 100_000, 100_160, clip)
+            self.assertEqual(
+                exported.input_identity.capture_id,
+                source_metadata["bench"]["capture_id"],
+            )
+            clip_metadata, clip_attachments = _metadata_and_attachments(clip)
+            self.assertEqual(
+                clip_metadata["recording_configuration"], configuration_metadata
+            )
+            self.assertEqual(
+                clip_attachments[CONFIGURATION_STATE_ATTACHMENT].data,
+                expected_attachments[CONFIGURATION_STATE_ATTACHMENT],
+            )
+            self.assertEqual(
+                clip_attachments[DEVICE_CAPABILITIES_ATTACHMENT].data,
+                expected_attachments[DEVICE_CAPABILITIES_ATTACHMENT],
+            )
+            clip_metadata_values = next(
+                values
+                for name, values in clip_metadata.items()
+                if name.startswith("clip_provenance")
+            )
+            identity = exported.input_identity
+            self.assertEqual(clip_metadata_values["input_path"], identity.path)
+            self.assertEqual(clip_metadata_values["input_device"], str(identity.device))
+            self.assertEqual(clip_metadata_values["input_inode"], str(identity.inode))
+            self.assertEqual(
+                clip_metadata_values["input_size_bytes"], str(identity.size_bytes)
+            )
+            self.assertEqual(
+                clip_metadata_values["input_mtime_ns"], str(identity.modified_ns)
+            )
+            self.assertEqual(
+                clip_metadata_values["source_capture_id"], identity.capture_id
+            )
+            for name, packet in expected_attachments.items():
+                digest_key = (
+                    "configuration_state_sha256"
+                    if name == CONFIGURATION_STATE_ATTACHMENT
+                    else "device_capabilities_sha256"
+                )
+                self.assertEqual(
+                    hashlib.sha256(clip_attachments[name].data).hexdigest(),
+                    clip_metadata["recording_configuration"][digest_key],
+                )
+                self.assertEqual(clip_attachments[name].data, packet)
+
+            clip_packets, _clip_device = open_replay(clip)
+            self.assertEqual(
+                clip_packets.provenance.configuration_state.data,
+                expected_attachments[CONFIGURATION_STATE_ATTACHMENT],
+            )
+            self.assertEqual(
+                clip_packets.provenance.device_capabilities.data,
+                expected_attachments[DEVICE_CAPABILITIES_ATTACHMENT],
+            )
+            observed_events: list[tuple[int, int, int, bool]] = []
+            observed_triggers: list[tuple[int, int, bool]] = []
+            for events, triggers, _status in clip_packets:
+                observed_events.extend(
+                    (int(t), int(x), int(y), bool(on))
+                    for t, x, y, on in zip(
+                        events.t, events.x, events.y, events.on, strict=True
+                    )
+                )
+                observed_triggers.extend(
+                    (int(t), int(identifier), bool(rising))
+                    for t, identifier, rising in zip(
+                        triggers.t, triggers.ids, triggers.rising, strict=True
+                    )
+                )
+            expected_event_records = [
+                (int(t), int(x), int(y), bool(on))
+                for batch in expected_events
+                for t, x, y, on in zip(batch.t, batch.x, batch.y, batch.on, strict=True)
+            ]
+            expected_trigger_records = [
+                (int(t), int(identifier), bool(rising))
+                for t, identifier, rising in zip(
+                    expected_triggers.t,
+                    expected_triggers.ids,
+                    expected_triggers.rising,
+                    strict=True,
+                )
+                if 100_000 <= int(t) < 100_160
+            ]
+            self.assertEqual(observed_events, expected_event_records)
+            self.assertEqual(observed_triggers, expected_trigger_records)
+            self.assertEqual(_file_hash(source), source_hash)
+
+    def test_provenance_unavailable_legacy_unknown_and_inconsistent_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            unavailable_snapshot = unavailable_recording_configuration()
+            unavailable_source = root / "unavailable.mcap"
+            _record_fixture(
+                unavailable_source, configuration_snapshot=unavailable_snapshot
+            )
+            unavailable_packets, _device = open_replay(unavailable_source)
+            unavailable = unavailable_packets.provenance
+            self.assertEqual(unavailable.declaration, "complete")
+            self.assertEqual(unavailable.configuration_state.status, "unavailable")
+            self.assertEqual(
+                unavailable.configuration_state.missing_reason,
+                "not_available_at_recording_start",
+            )
+            self.assertIsNone(unavailable.configuration_state.data)
+            self.assertEqual(unavailable.device_capabilities.status, "unavailable")
+            self.assertEqual(
+                unavailable.device_capabilities.missing_reason,
+                "not_available_at_recording_start",
+            )
+
+            legacy_source = root / "legacy.mcap"
+            _record_fixture(legacy_source)
+            legacy_metadata, _legacy_attachments = _metadata_and_attachments(
+                legacy_source
+            )
+            legacy_records = [
+                (name, values)
+                for name, values in legacy_metadata.items()
+                if name != "recording_configuration"
+            ]
+            legacy = root / "legacy-without-provenance.mcap"
+            _rewrite_fixture(legacy_source, legacy, metadata_records=legacy_records)
+            legacy_packets, _device = open_replay(legacy)
+            self.assertEqual(legacy_packets.provenance.declaration, "legacy_unknown")
+            self.assertEqual(
+                legacy_packets.provenance.configuration_state.status,
+                "legacy_unknown",
+            )
+            self.assertEqual(
+                legacy_packets.provenance.device_capabilities.status,
+                "legacy_unknown",
+            )
+            self.assertEqual(
+                legacy_packets.provenance.configuration_acknowledged_application_status,
+                "legacy_unknown",
+            )
+
+            with legacy.open("rb") as stream:
+                legacy_metadata_records = [
+                    (item.name, dict(item.metadata))
+                    for item in make_reader(stream).iter_metadata()
+                ]
+            legacy_with_orphan = root / "legacy-with-orphan-snapshot.mcap"
+            _rewrite_fixture(
+                legacy,
+                legacy_with_orphan,
+                metadata_records=legacy_metadata_records,
+                extra_attachments=[
+                    (CONFIGURATION_STATE_ATTACHMENT, b"orphan snapshot")
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "no metadata declaration"):
+                open_replay(legacy_with_orphan)
+
+            available_snapshot = build_recording_configuration_snapshot(
+                FIXTURE_STATE, configuration.evk4_device_capabilities("0.18.2")
+            )
+            available_source = root / "available.mcap"
+            _record_fixture(available_source, configuration_snapshot=available_snapshot)
+            available_records, _attachments = _metadata_and_attachments(
+                available_source
+            )
+            metadata_records = [
+                (name, dict(values)) for name, values in available_records.items()
+            ]
+            malformed_hash_records = [
+                (name, dict(values)) for name, values in metadata_records
+            ]
+            malformed_hash_records[
+                next(
+                    index
+                    for index, (name, _values) in enumerate(malformed_hash_records)
+                    if name == "recording_configuration"
+                )
+            ][1]["configuration_state_sha256"] = "not-a-sha256"
+            malformed_hash = root / "malformed-provenance-hash.mcap"
+            _rewrite_fixture(
+                available_source,
+                malformed_hash,
+                metadata_records=malformed_hash_records,
+            )
+            with self.assertRaisesRegex(ValueError, "malformed SHA-256"):
+                open_replay(malformed_hash)
+
+            missing_snapshot = root / "missing-provenance-attachment.mcap"
+            _rewrite_fixture(
+                available_source,
+                missing_snapshot,
+                drop_attachment=CONFIGURATION_STATE_ATTACHMENT,
+            )
+            with self.assertRaisesRegex(ValueError, "missing its attachment"):
+                open_replay(missing_snapshot)
+
+            mismatched_snapshot = root / "mismatched-provenance-attachment.mcap"
+            _rewrite_fixture(
+                available_source,
+                mismatched_snapshot,
+                attachment_overrides={
+                    CONFIGURATION_STATE_ATTACHMENT: b"changed configuration snapshot"
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "does not match its attachment"):
+                open_replay(mismatched_snapshot)
+
+            unavailable_records = [
+                (name, dict(values))
+                for name, values in _metadata_and_attachments(unavailable_source)[
+                    0
+                ].items()
+            ]
+            attached_unavailable = root / "unavailable-with-snapshot.mcap"
+            _rewrite_fixture(
+                unavailable_source,
+                attached_unavailable,
+                metadata_records=unavailable_records,
+                extra_attachments=[
+                    (
+                        CONFIGURATION_STATE_ATTACHMENT,
+                        unavailable_snapshot.configuration_state_packet
+                        or b"unexpected",
+                    )
+                ],
+            )
+            with self.assertRaisesRegex(
+                ValueError, "unavailable provenance has an attachment"
+            ):
+                open_replay(attached_unavailable)
+
+            malformed_packet = root / "malformed-claimed-snapshot.mcap"
+            malformed_packet_metadata = [
+                (name, dict(values))
+                for name, values in _metadata_and_attachments(available_source)[
+                    0
+                ].items()
+            ]
+            bad_packet = b"not-a-flatbuffer"
+            next(
+                values
+                for name, values in malformed_packet_metadata
+                if name == "recording_configuration"
+            )["configuration_state_sha256"] = hashlib.sha256(bad_packet).hexdigest()
+            _rewrite_fixture(
+                available_source,
+                malformed_packet,
+                metadata_records=malformed_packet_metadata,
+                attachment_overrides={CONFIGURATION_STATE_ATTACHMENT: bad_packet},
+            )
+            with self.assertRaisesRegex(
+                ValueError, "provenance attachment is malformed"
+            ):
+                open_replay(malformed_packet)
+
+    def test_legacy_metadata_shape_remains_replayable_with_partial_provenance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            snapshot = build_recording_configuration_snapshot(
+                FIXTURE_STATE, configuration.evk4_device_capabilities("0.18.2")
+            )
+            source = root / "current-metadata.mcap"
+            expected_events, expected_triggers = _record_fixture(
+                source, configuration_snapshot=snapshot
+            )
+            current_metadata, _attachments = _metadata_and_attachments(source)
+            current_values = dict(current_metadata["recording_configuration"])
+            legacy_values = {
+                key: value
+                for key, value in current_values.items()
+                if key
+                not in {
+                    "configuration_state_missing_reason",
+                    "device_capabilities_missing_reason",
+                }
+            }
+            legacy_values["configuration_acknowledged_application_sha256"] = (
+                "unavailable"
+            )
+            legacy_values["configuration_acknowledged_application_request_id"] = (
+                "unavailable"
+            )
+            self.assertEqual(
+                set(legacy_values),
+                {
+                    "configuration_state_status",
+                    "configuration_state_sha256",
+                    "configuration_acknowledged_application_status",
+                    "configuration_acknowledged_application_sha256",
+                    "configuration_acknowledged_application_request_id",
+                    "device_capabilities_status",
+                    "device_capabilities_sha256",
+                    "configuration_session_generation",
+                    "configuration_request_id",
+                    "configuration_apply_status",
+                    "configuration_acknowledged_request_id",
+                    "configuration_readback_mode",
+                    "configuration_current_origin",
+                    "configuration_applied_origin",
+                    "configuration_recording_phase",
+                    "configuration_sensor_policy",
+                },
+            )
+            legacy_records = [
+                (
+                    name,
+                    legacy_values
+                    if name == "recording_configuration"
+                    else dict(values),
+                )
+                for name, values in current_metadata.items()
+            ]
+            legacy = root / "legacy-metadata-shape.mcap"
+            _rewrite_fixture(source, legacy, metadata_records=legacy_records)
+            packets, _device = open_replay(legacy)
+            provenance = packets.provenance
+            self.assertEqual(provenance.declaration, "legacy_partial")
+            self.assertEqual(provenance.configuration_state.status, "available")
+            self.assertEqual(
+                provenance.configuration_state.missing_reason, "not_declared"
+            )
+            self.assertEqual(
+                provenance.configuration_state.sha256,
+                current_values["configuration_state_sha256"],
+            )
+            self.assertEqual(
+                provenance.configuration_state.data,
+                snapshot.configuration_state_packet,
+            )
+            self.assertEqual(provenance.device_capabilities.status, "available")
+            self.assertEqual(
+                provenance.device_capabilities.missing_reason, "not_declared"
+            )
+            self.assertEqual(
+                provenance.device_capabilities.data,
+                snapshot.device_capabilities_packet,
+            )
+            observed_events: list[tuple[int, int, int, bool]] = []
+            observed_triggers: list[tuple[int, int, bool]] = []
+            for events, triggers, _status in packets:
+                observed_events.extend(
+                    (int(t), int(x), int(y), bool(on))
+                    for t, x, y, on in zip(
+                        events.t, events.x, events.y, events.on, strict=True
+                    )
+                )
+                observed_triggers.extend(
+                    (int(t), int(identifier), bool(rising))
+                    for t, identifier, rising in zip(
+                        triggers.t, triggers.ids, triggers.rising, strict=True
+                    )
+                )
+            self.assertEqual(
+                observed_events,
+                [
+                    (int(t), int(x), int(y), bool(on))
+                    for batch in expected_events
+                    for t, x, y, on in zip(
+                        batch.t, batch.x, batch.y, batch.on, strict=True
+                    )
+                ],
+            )
+            self.assertEqual(
+                observed_triggers,
+                [
+                    (int(t), int(identifier), bool(rising))
+                    for t, identifier, rising in zip(
+                        expected_triggers.t,
+                        expected_triggers.ids,
+                        expected_triggers.rising,
+                        strict=True,
+                    )
+                ],
+            )
+
+            unavailable_snapshot = unavailable_recording_configuration()
+            unavailable_source = root / "legacy-unavailable.mcap"
+            unavailable_events, unavailable_triggers = _record_fixture(
+                unavailable_source, configuration_snapshot=unavailable_snapshot
+            )
+            unavailable_metadata, _unavailable_attachments = _metadata_and_attachments(
+                unavailable_source
+            )
+            unavailable_values = {
+                key: value
+                for key, value in dict(
+                    unavailable_metadata["recording_configuration"]
+                ).items()
+                if key
+                not in {
+                    "configuration_state_missing_reason",
+                    "device_capabilities_missing_reason",
+                }
+            }
+            unavailable_values["configuration_acknowledged_application_sha256"] = (
+                "unavailable"
+            )
+            unavailable_values["configuration_acknowledged_application_request_id"] = (
+                "unavailable"
+            )
+            unavailable_records = [
+                (
+                    name,
+                    unavailable_values
+                    if name == "recording_configuration"
+                    else dict(values),
+                )
+                for name, values in unavailable_metadata.items()
+            ]
+            legacy_unavailable = root / "legacy-unavailable-shape.mcap"
+            _rewrite_fixture(
+                unavailable_source,
+                legacy_unavailable,
+                metadata_records=unavailable_records,
+            )
+            unavailable_packets, _device = open_replay(legacy_unavailable)
+            unavailable_provenance = unavailable_packets.provenance
+            self.assertEqual(unavailable_provenance.declaration, "legacy_partial")
+            self.assertEqual(
+                unavailable_provenance.configuration_state.status, "unavailable"
+            )
+            self.assertEqual(
+                unavailable_provenance.configuration_state.missing_reason,
+                "not_declared",
+            )
+            self.assertIsNone(unavailable_provenance.configuration_state.data)
+            self.assertEqual(
+                unavailable_provenance.device_capabilities.missing_reason,
+                "not_declared",
+            )
+            self.assertEqual(
+                unavailable_provenance.configuration_acknowledged_application_status,
+                "unavailable",
+            )
+            unavailable_observed_events: list[tuple[int, int, int, bool]] = []
+            unavailable_observed_triggers: list[tuple[int, int, bool]] = []
+            for events, triggers, _status in unavailable_packets:
+                unavailable_observed_events.extend(
+                    (int(t), int(x), int(y), bool(on))
+                    for t, x, y, on in zip(
+                        events.t, events.x, events.y, events.on, strict=True
+                    )
+                )
+                unavailable_observed_triggers.extend(
+                    (int(t), int(identifier), bool(rising))
+                    for t, identifier, rising in zip(
+                        triggers.t, triggers.ids, triggers.rising, strict=True
+                    )
+                )
+            self.assertEqual(
+                unavailable_observed_events,
+                [
+                    (int(t), int(x), int(y), bool(on))
+                    for event_batch in unavailable_events
+                    for t, x, y, on in zip(
+                        event_batch.t,
+                        event_batch.x,
+                        event_batch.y,
+                        event_batch.on,
+                        strict=True,
+                    )
+                ],
+            )
+            self.assertEqual(
+                unavailable_observed_triggers,
+                [
+                    (int(t), int(identifier), bool(rising))
+                    for t, identifier, rising in zip(
+                        unavailable_triggers.t,
+                        unavailable_triggers.ids,
+                        unavailable_triggers.rising,
+                        strict=True,
+                    )
+                ],
+            )
 
     def test_metadata_count_and_aggregate_byte_limits(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -731,7 +1288,7 @@ class CaptureReplayTests(unittest.TestCase):
                     validate_crc=True,
                 )
             )
-            summary, device, expected_events, expected_triggers = (
+            summary, device, expected_events, expected_triggers, _provenance = (
                 capture_replay._inspect(compressed)
             )
             checked_compressor = zstandard.ZstdCompressor(write_checksum=True)

@@ -15,6 +15,7 @@ use mcap::{
 };
 use native_recording::{NativeRecorder, SOURCE_KIND_METADATA_KEY};
 use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeEvent, NativeTrigger};
+use sha2::{Digest, Sha256};
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const EVENT_SCHEMA_NAME: &str = "speckle.events.v1";
@@ -71,7 +72,11 @@ fn project_root() -> PathBuf {
 fn reader_python() -> PathBuf {
     std::env::var_os("PROPHESEE_READER_PYTHON")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("PROPHESEE_PYTHON").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("PROPHESEE_PYTHON")
+                .map(PathBuf::from)
+                .filter(|python| python.is_file())
+        })
         .unwrap_or_else(|| project_root().join(".venv/bin/python"))
 }
 
@@ -93,6 +98,145 @@ fn native_configuration() -> native_stream_types::NativeRecordingConfiguration {
         attachments: Vec::new(),
         metadata: vec![(SOURCE_KIND_METADATA_KEY.into(), "synthetic".into())],
     }
+}
+
+fn snapshot_sha256(data: &[u8]) -> String {
+    let digest: [u8; 32] = Sha256::digest(data).into();
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn python_recording_snapshot_packets(
+    state_path: &Path,
+    capabilities_path: &Path,
+) -> (Vec<u8>, Vec<u8>) {
+    let script = r#"
+import pathlib
+import sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "src"))
+import configuration
+import recording_configuration
+from test_configuration import FIXTURE_STATE
+assert pathlib.Path(recording_configuration.__file__).resolve() == root / "src" / "recording_configuration.py"
+snapshot = recording_configuration.build_recording_configuration_snapshot(
+    FIXTURE_STATE, configuration.evk4_device_capabilities("0.18.2")
+)
+attachments = {name: data for name, _media_type, data in snapshot.attachments}
+pathlib.Path(sys.argv[2]).write_bytes(attachments[recording_configuration.CONFIGURATION_STATE_ATTACHMENT])
+pathlib.Path(sys.argv[3]).write_bytes(attachments[recording_configuration.DEVICE_CAPABILITIES_ATTACHMENT])
+"#;
+    let output = Command::new(reader_python())
+        .args(["-I", "-B", "-c", script])
+        .arg(project_root())
+        .arg(state_path)
+        .arg(capabilities_path)
+        .output()
+        .expect("encode typed provenance with the prepared production Python modules");
+    assert_success(&output, "typed configuration provenance fixture");
+    (
+        fs::read(state_path).expect("read encoded configuration state packet"),
+        fs::read(capabilities_path).expect("read encoded device capabilities packet"),
+    )
+}
+
+fn native_configuration_with_snapshots(
+    state_packet: Option<Vec<u8>>,
+    capabilities_packet: Option<Vec<u8>>,
+) -> native_stream_types::NativeRecordingConfiguration {
+    let state_status = if state_packet.is_some() {
+        "available"
+    } else {
+        "unavailable"
+    };
+    let capabilities_status = if capabilities_packet.is_some() {
+        "available"
+    } else {
+        "unavailable"
+    };
+    let metadata = vec![
+        (SOURCE_KIND_METADATA_KEY.into(), "synthetic".into()),
+        ("configuration_state_status".into(), state_status.into()),
+        (
+            "configuration_state_sha256".into(),
+            state_packet
+                .as_deref()
+                .map(snapshot_sha256)
+                .unwrap_or_else(|| "unavailable".into()),
+        ),
+        (
+            "configuration_state_missing_reason".into(),
+            if state_packet.is_some() {
+                "not_applicable"
+            } else {
+                "not_available_at_recording_start"
+            }
+            .into(),
+        ),
+        (
+            "configuration_acknowledged_application_status".into(),
+            state_status.into(),
+        ),
+        (
+            "device_capabilities_status".into(),
+            capabilities_status.into(),
+        ),
+        (
+            "device_capabilities_sha256".into(),
+            capabilities_packet
+                .as_deref()
+                .map(snapshot_sha256)
+                .unwrap_or_else(|| "unavailable".into()),
+        ),
+        (
+            "device_capabilities_missing_reason".into(),
+            if capabilities_packet.is_some() {
+                "not_applicable"
+            } else {
+                "not_available_at_recording_start"
+            }
+            .into(),
+        ),
+    ];
+    let mut attachments = Vec::new();
+    if let Some(packet) = state_packet {
+        attachments.push((
+            "configuration-state.pcapmsg".into(),
+            "application/x-flatbuffers".into(),
+            packet,
+        ));
+    }
+    if let Some(packet) = capabilities_packet {
+        attachments.push((
+            "device-capabilities.pcapmsg".into(),
+            "application/x-flatbuffers".into(),
+            packet,
+        ));
+    }
+    native_stream_types::NativeRecordingConfiguration {
+        attachments,
+        metadata,
+    }
+}
+
+fn native_configuration_with_legacy_snapshots(
+    state_packet: Option<Vec<u8>>,
+    capabilities_packet: Option<Vec<u8>>,
+) -> native_stream_types::NativeRecordingConfiguration {
+    let mut configuration = native_configuration_with_snapshots(state_packet, capabilities_packet);
+    configuration.metadata.retain(|(key, _)| {
+        key != "configuration_state_missing_reason" && key != "device_capabilities_missing_reason"
+    });
+    configuration.metadata.extend([
+        (
+            "configuration_acknowledged_application_sha256".into(),
+            "unavailable".into(),
+        ),
+        (
+            "configuration_acknowledged_application_request_id".into(),
+            "unavailable".into(),
+        ),
+    ]);
+    configuration
 }
 
 fn batch(events: Vec<NativeEvent>, triggers: Vec<NativeTrigger>) -> NativeBatch {
@@ -122,7 +266,17 @@ fn record_native_with_geometry(
     events: Vec<NativeEvent>,
     triggers: Vec<NativeTrigger>,
 ) {
-    let mut recorder = NativeRecorder::start(path, &device_info, Some(&native_configuration()))
+    record_native_with_configuration(path, device_info, events, triggers, &native_configuration());
+}
+
+fn record_native_with_configuration(
+    path: &Path,
+    device_info: NativeDeviceInfo,
+    events: Vec<NativeEvent>,
+    triggers: Vec<NativeTrigger>,
+    configuration: &native_stream_types::NativeRecordingConfiguration,
+) {
+    let mut recorder = NativeRecorder::start(path, &device_info, Some(configuration))
         .expect("start actual native recording writer");
     if !events.is_empty() || !triggers.is_empty() {
         recorder
@@ -191,6 +345,17 @@ fn rerun_entity_text(output: &Path, entity: &str) -> String {
     ]);
     assert_success(&result, "independent Rerun entity readback");
     String::from_utf8_lossy(&result.stdout).into_owned()
+}
+
+fn assert_rrd_provenance(output: &Path, expected_fields: &[(&str, &str)]) {
+    let text = rerun_entity_text(output, "analysis/provenance");
+    for (field, value) in expected_fields {
+        let expected = format!("{field}={value}");
+        assert!(
+            text.contains(&expected),
+            "missing persisted RRD provenance field {expected}: {text}"
+        );
+    }
 }
 
 fn run_cli(args: &[&std::ffi::OsStr]) -> Output {
@@ -403,6 +568,134 @@ print(f"production_clip={result.output_path} events={result.events_written} trig
         .output()
         .expect("run actual production clip exporter");
     assert_success(&output, "production MCAP clip exporter");
+    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+}
+
+fn python_clip_provenance_readback(
+    source: &Path,
+    clip: &Path,
+    expected_events: &[NativeEvent],
+    expected_triggers: &[NativeTrigger],
+) {
+    let script = r#"
+import hashlib
+import json
+import pathlib
+import sys
+from mcap.reader import make_reader
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "src"))
+import capture_replay
+import recording_clips
+assert pathlib.Path(capture_replay.__file__).resolve() == root / "src" / "capture_replay.py"
+assert pathlib.Path(recording_clips.__file__).resolve() == root / "src" / "recording_clips.py"
+source = pathlib.Path(sys.argv[2]).resolve()
+clip = pathlib.Path(sys.argv[3])
+expected_events = [tuple(item) for item in json.loads(sys.argv[4])]
+expected_triggers = [tuple(item) for item in json.loads(sys.argv[5])]
+def read_records(path):
+    with path.open("rb") as stream:
+        reader = make_reader(stream, validate_crcs=True)
+        metadata = {item.name: dict(item.metadata) for item in reader.iter_metadata()}
+        attachments = {item.name: item for item in reader.iter_attachments()}
+    return metadata, attachments
+source_metadata, source_attachments = read_records(source)
+clip_metadata, clip_attachments = read_records(clip)
+configuration = source_metadata["recording_configuration"]
+assert clip_metadata["recording_configuration"] == configuration
+for name, digest_key in (
+    ("configuration-state.pcapmsg", "configuration_state_sha256"),
+    ("device-capabilities.pcapmsg", "device_capabilities_sha256"),
+):
+    source_attachment = source_attachments[name]
+    clip_attachment = clip_attachments[name]
+    assert source_attachment.media_type == clip_attachment.media_type == "application/x-flatbuffers"
+    assert source_attachment.data == clip_attachment.data
+    assert hashlib.sha256(clip_attachment.data).hexdigest() == configuration[digest_key]
+source_stat = source.stat()
+bench = source_metadata["bench"]
+clip_provenance = next(values for name, values in clip_metadata.items() if name.startswith("clip_provenance"))
+assert clip_provenance["input_path"] == str(source)
+assert clip_provenance["input_device"] == str(source_stat.st_dev)
+assert clip_provenance["input_inode"] == str(source_stat.st_ino)
+assert clip_provenance["input_size_bytes"] == str(source_stat.st_size)
+assert clip_provenance["input_mtime_ns"] == str(source_stat.st_mtime_ns)
+assert clip_provenance["source_capture_id"] == bench["capture_id"]
+source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+packets, _device = capture_replay.open_replay(clip)
+assert packets.provenance.configuration_state.sha256 == configuration["configuration_state_sha256"]
+assert packets.provenance.device_capabilities.sha256 == configuration["device_capabilities_sha256"]
+observed_events = []
+observed_triggers = []
+for events, triggers, _status in packets:
+    observed_events.extend((int(t), int(x), int(y), bool(on)) for t, x, y, on in zip(events.t, events.x, events.y, events.on, strict=True))
+    observed_triggers.extend((int(t), int(identifier), bool(rising)) for t, identifier, rising in zip(triggers.t, triggers.ids, triggers.rising, strict=True))
+assert observed_events == expected_events, (observed_events, expected_events)
+assert observed_triggers == expected_triggers, (observed_triggers, expected_triggers)
+assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
+print(f"clip_readback={clip} provenance=verified events={len(observed_events)} triggers={len(observed_triggers)} source_identity=verified")
+"#;
+    let output = Command::new(reader_python())
+        .args(["-I", "-B", "-c", script])
+        .arg(project_root())
+        .arg(source)
+        .arg(clip)
+        .arg(expected_events_json(expected_events))
+        .arg(expected_triggers_json(expected_triggers))
+        .output()
+        .expect("read back exported clip provenance and ordered sensor records");
+    assert_success(&output, "production clip provenance readback");
+    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+}
+
+fn python_replay_provenance_readback(
+    source: &Path,
+    expected_events: &[NativeEvent],
+    expected_triggers: &[NativeTrigger],
+    declaration: &str,
+    configuration_status: &str,
+    missing_reason: &str,
+) {
+    let script = r#"
+import json
+import pathlib
+import sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root / "src"))
+import capture_replay
+assert pathlib.Path(capture_replay.__file__).resolve() == root / "src" / "capture_replay.py"
+source = pathlib.Path(sys.argv[2])
+expected_events = [tuple(item) for item in json.loads(sys.argv[3])]
+expected_triggers = [tuple(item) for item in json.loads(sys.argv[4])]
+declaration = sys.argv[5]
+configuration_status = sys.argv[6]
+missing_reason = sys.argv[7]
+packets, _device = capture_replay.open_replay(source)
+provenance = packets.provenance
+assert provenance.declaration == declaration, provenance.declaration
+assert provenance.configuration_state.status == configuration_status, provenance.configuration_state.status
+assert provenance.configuration_state.missing_reason == missing_reason, provenance.configuration_state.missing_reason
+observed_events = []
+observed_triggers = []
+for events, triggers, _status in packets:
+    observed_events.extend((int(t), int(x), int(y), bool(on)) for t, x, y, on in zip(events.t, events.x, events.y, events.on, strict=True))
+    observed_triggers.extend((int(t), int(identifier), bool(rising)) for t, identifier, rising in zip(triggers.t, triggers.ids, triggers.rising, strict=True))
+assert observed_events == expected_events, (observed_events, expected_events)
+assert observed_triggers == expected_triggers, (observed_triggers, expected_triggers)
+print(f"replay_readback={source} declaration={declaration} configuration_status={configuration_status} missing_reason={missing_reason} events={len(observed_events)} triggers={len(observed_triggers)}")
+"#;
+    let output = Command::new(reader_python())
+        .args(["-I", "-B", "-c", script])
+        .arg(project_root())
+        .arg(source)
+        .arg(expected_events_json(expected_events))
+        .arg(expected_triggers_json(expected_triggers))
+        .arg(declaration)
+        .arg(configuration_status)
+        .arg(missing_reason)
+        .output()
+        .expect("read back replay provenance and ordered sensor records");
+    assert_success(&output, "production replay provenance readback");
     println!("{}", String::from_utf8_lossy(&output.stdout).trim());
 }
 
@@ -1077,6 +1370,425 @@ fn event_bounds_use_attached_geometry_and_empty_evb1_base_must_be_zero() {
         "empty EVB1 batch with invalid attached sensor geometry",
     );
     assert!(geometry_error.contains("geometry"), "{geometry_error}");
+}
+
+#[test]
+fn native_writer_provenance_flows_through_sequential_analysis_and_clip_readback() {
+    let scratch = ScratchDirectory::new("provenance-chain");
+    let state_path = scratch.path().join("configuration-state.bin");
+    let capabilities_path = scratch.path().join("device-capabilities.bin");
+    let (state_packet, capabilities_packet) =
+        python_recording_snapshot_packets(&state_path, &capabilities_path);
+    let configuration = native_configuration_with_snapshots(
+        Some(state_packet.clone()),
+        Some(capabilities_packet.clone()),
+    );
+    let base_us = (1_u64 << 63) + 123_456_789;
+    let events = vec![
+        NativeEvent {
+            t_us: base_us + 100,
+            x: 0,
+            y: 0,
+            on: true,
+        },
+        NativeEvent {
+            t_us: base_us + 200,
+            x: 1,
+            y: 0,
+            on: false,
+        },
+        NativeEvent {
+            t_us: base_us + 300,
+            x: 2,
+            y: 1,
+            on: true,
+        },
+        NativeEvent {
+            t_us: base_us + 500,
+            x: 3,
+            y: 1,
+            on: false,
+        },
+    ];
+    let triggers = vec![
+        NativeTrigger {
+            t_us: base_us + 150,
+            id: 3,
+            rising: true,
+        },
+        NativeTrigger {
+            t_us: base_us + 250,
+            id: 4,
+            rising: false,
+        },
+        NativeTrigger {
+            t_us: base_us + 350,
+            id: 7,
+            rising: true,
+        },
+        NativeTrigger {
+            t_us: base_us + 550,
+            id: 9,
+            rising: false,
+        },
+    ];
+    let source = scratch.path().join("native-provenance.mcap");
+    record_native_with_configuration(
+        &source,
+        analysis_device(4, 2),
+        events.clone(),
+        triggers.clone(),
+        &configuration,
+    );
+    let state_hash = snapshot_sha256(&state_packet);
+    let capabilities_hash = snapshot_sha256(&capabilities_packet);
+    let source_hash = source_sha256(&source);
+    let inspected = inspect(&source);
+    assert_success(&inspected, "inspect native recording with provenance");
+    let inspect_json = String::from_utf8_lossy(&inspected.stdout);
+    assert!(inspect_json.contains("\"configuration_state\":{\"status\":\"available\""));
+    assert!(inspect_json.contains(&state_hash));
+    assert!(inspect_json.contains("\"device_capabilities\":{\"status\":\"available\""));
+    assert!(inspect_json.contains(&capabilities_hash));
+
+    let exported = scratch.path().join("native-provenance-export");
+    let export_result = export(&source, &exported);
+    assert_success(&export_result, "export native recording with provenance");
+    let export_metadata = fs::read_to_string(exported.join("metadata.json"))
+        .expect("read native export provenance metadata");
+    assert!(export_metadata.contains(&state_hash));
+    assert!(export_metadata.contains(&capabilities_hash));
+    python_readback(&source, &exported, &events, &triggers, false);
+
+    let analysis = scratch.path().join("native-provenance.rrd");
+    let analysis_result = analyze_cli(&source, &analysis, &[]);
+    assert_success(&analysis_result, "analyze native recording with provenance");
+    assert_rrd_provenance(
+        &analysis,
+        &[
+            ("recording_provenance.declaration", "complete"),
+            ("configuration_state.status", "available"),
+            ("configuration_state.sha256", state_hash.as_str()),
+            ("configuration_state.missing_reason", "not_applicable"),
+            (
+                "configuration_state.attachment",
+                "verified media_type=application/x-flatbuffers",
+            ),
+            ("configuration_acknowledged_application_status", "available"),
+            ("device_capabilities.status", "available"),
+            ("device_capabilities.sha256", capabilities_hash.as_str()),
+            ("device_capabilities.missing_reason", "not_applicable"),
+            (
+                "device_capabilities.attachment",
+                "verified media_type=application/x-flatbuffers",
+            ),
+        ],
+    );
+
+    let clip_start = base_us + 150;
+    let clip_end = base_us + 501;
+    let clip = scratch.path().join("native-provenance-clip.mcap");
+    python_export_clip(&source, &clip, clip_start, clip_end);
+    let clip_events = events
+        .iter()
+        .filter(|event| event.t_us >= clip_start && event.t_us < clip_end)
+        .copied()
+        .collect::<Vec<_>>();
+    let clip_triggers = triggers
+        .iter()
+        .filter(|trigger| trigger.t_us >= clip_start && trigger.t_us < clip_end)
+        .copied()
+        .collect::<Vec<_>>();
+    python_clip_provenance_readback(&source, &clip, &clip_events, &clip_triggers);
+    assert_eq!(source_sha256(&source), source_hash);
+    let clip_inspect = inspect(&clip);
+    assert_success(
+        &clip_inspect,
+        "native sequential read of exported provenance clip",
+    );
+    let clip_analysis = scratch.path().join("native-provenance-clip.rrd");
+    let clip_analysis_result = analyze_cli(&clip, &clip_analysis, &[]);
+    assert_success(&clip_analysis_result, "analyze exported provenance clip");
+    assert_rrd_provenance(
+        &clip_analysis,
+        &[
+            ("recording_provenance.declaration", "complete"),
+            ("configuration_state.status", "available"),
+            ("configuration_state.sha256", state_hash.as_str()),
+            ("configuration_state.missing_reason", "not_applicable"),
+            (
+                "configuration_state.attachment",
+                "verified media_type=application/x-flatbuffers",
+            ),
+            ("configuration_acknowledged_application_status", "available"),
+            ("device_capabilities.status", "available"),
+            ("device_capabilities.sha256", capabilities_hash.as_str()),
+            ("device_capabilities.missing_reason", "not_applicable"),
+            (
+                "device_capabilities.attachment",
+                "verified media_type=application/x-flatbuffers",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn native_analysis_exposes_unavailable_and_legacy_unknown_provenance() {
+    let scratch = ScratchDirectory::new("provenance-availability");
+    let base_us = (1u64 << 63) + 77;
+    let events = vec![
+        NativeEvent {
+            t_us: base_us + 100,
+            x: 0,
+            y: 0,
+            on: true,
+        },
+        NativeEvent {
+            t_us: base_us + 200,
+            x: 1,
+            y: 0,
+            on: false,
+        },
+        NativeEvent {
+            t_us: base_us + 300,
+            x: 2,
+            y: 1,
+            on: true,
+        },
+        NativeEvent {
+            t_us: base_us + 500,
+            x: 3,
+            y: 1,
+            on: false,
+        },
+    ];
+    let triggers = vec![
+        NativeTrigger {
+            t_us: base_us + 150,
+            id: 3,
+            rising: true,
+        },
+        NativeTrigger {
+            t_us: base_us + 250,
+            id: 4,
+            rising: false,
+        },
+        NativeTrigger {
+            t_us: base_us + 350,
+            id: 7,
+            rising: true,
+        },
+        NativeTrigger {
+            t_us: base_us + 550,
+            id: 9,
+            rising: false,
+        },
+    ];
+
+    let unavailable_configuration = native_configuration_with_snapshots(None, None);
+    let unavailable_source = scratch.path().join("unavailable.mcap");
+    record_native_with_configuration(
+        &unavailable_source,
+        analysis_device(4, 2),
+        events.clone(),
+        triggers.clone(),
+        &unavailable_configuration,
+    );
+    let unavailable_inspect = inspect(&unavailable_source);
+    assert_success(
+        &unavailable_inspect,
+        "inspect explicit unavailable provenance",
+    );
+    let unavailable_json = String::from_utf8_lossy(&unavailable_inspect.stdout);
+    assert!(unavailable_json.contains("\"status\":\"unavailable\""));
+    assert!(unavailable_json.contains("not_available_at_recording_start"));
+    let unavailable_analysis = scratch.path().join("unavailable.rrd");
+    let unavailable_result = analyze_cli(&unavailable_source, &unavailable_analysis, &[]);
+    assert_success(
+        &unavailable_result,
+        "analyze explicit unavailable provenance",
+    );
+    assert_rrd_provenance(
+        &unavailable_analysis,
+        &[
+            ("recording_provenance.declaration", "complete"),
+            ("configuration_state.status", "unavailable"),
+            ("configuration_state.sha256", "unavailable"),
+            (
+                "configuration_state.missing_reason",
+                "not_available_at_recording_start",
+            ),
+            ("configuration_state.attachment", "absent"),
+            (
+                "configuration_acknowledged_application_status",
+                "unavailable",
+            ),
+            ("device_capabilities.status", "unavailable"),
+            ("device_capabilities.sha256", "unavailable"),
+            (
+                "device_capabilities.missing_reason",
+                "not_available_at_recording_start",
+            ),
+            ("device_capabilities.attachment", "absent"),
+        ],
+    );
+
+    let legacy_source = scratch.path().join("legacy-no-provenance.mcap");
+    write_unindexed_event_messages_with_geometry(
+        &legacy_source,
+        EVENT_SCHEMA_DATA,
+        &[encode_event_batch(&events)],
+        4,
+        2,
+    );
+    let legacy_inspect = inspect(&legacy_source);
+    assert_success(
+        &legacy_inspect,
+        "inspect legacy MCAP without provenance declaration",
+    );
+    let legacy_json = String::from_utf8_lossy(&legacy_inspect.stdout);
+    assert!(legacy_json.contains("legacy_unknown"));
+    assert!(!legacy_json.contains("\"status\":\"available\""));
+    let legacy_analysis = scratch.path().join("legacy-no-provenance.rrd");
+    let legacy_result = analyze_cli(&legacy_source, &legacy_analysis, &[]);
+    assert_success(
+        &legacy_result,
+        "analyze legacy MCAP without provenance declaration",
+    );
+    assert_rrd_provenance(
+        &legacy_analysis,
+        &[
+            ("recording_provenance.declaration", "legacy_unknown"),
+            ("configuration_state.status", "legacy_unknown"),
+            ("configuration_state.sha256", "not_declared"),
+            ("configuration_state.missing_reason", "not_declared"),
+            (
+                "configuration_state.attachment",
+                "not_declared_legacy_unknown",
+            ),
+            (
+                "configuration_acknowledged_application_status",
+                "legacy_unknown",
+            ),
+            ("device_capabilities.status", "legacy_unknown"),
+            ("device_capabilities.sha256", "not_declared"),
+            ("device_capabilities.missing_reason", "not_declared"),
+            (
+                "device_capabilities.attachment",
+                "not_declared_legacy_unknown",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn native_analysis_accepts_legacy_recording_configuration_metadata_shape() {
+    let scratch = ScratchDirectory::new("provenance-legacy-shape");
+    let state_path = scratch.path().join("legacy-configuration-state.bin");
+    let capabilities_path = scratch.path().join("legacy-device-capabilities.bin");
+    let (state_packet, capabilities_packet) =
+        python_recording_snapshot_packets(&state_path, &capabilities_path);
+    let configuration =
+        native_configuration_with_legacy_snapshots(Some(state_packet), Some(capabilities_packet));
+    let state_hash = snapshot_sha256(
+        configuration
+            .attachments
+            .iter()
+            .find(|(name, _, _)| name == "configuration-state.pcapmsg")
+            .map(|(_, _, data)| data)
+            .expect("legacy configuration attachment"),
+    );
+    let capabilities_hash = snapshot_sha256(
+        configuration
+            .attachments
+            .iter()
+            .find(|(name, _, _)| name == "device-capabilities.pcapmsg")
+            .map(|(_, _, data)| data)
+            .expect("legacy capabilities attachment"),
+    );
+    let base_us = (1_u64 << 63) + 900;
+    let events = vec![
+        NativeEvent {
+            t_us: base_us + 10,
+            x: 0,
+            y: 0,
+            on: true,
+        },
+        NativeEvent {
+            t_us: base_us + 20,
+            x: 3,
+            y: 1,
+            on: false,
+        },
+        NativeEvent {
+            t_us: base_us + 30,
+            x: 2,
+            y: 0,
+            on: true,
+        },
+    ];
+    let triggers = vec![
+        NativeTrigger {
+            t_us: base_us + 15,
+            id: 2,
+            rising: true,
+        },
+        NativeTrigger {
+            t_us: base_us + 25,
+            id: 5,
+            rising: false,
+        },
+    ];
+    let source = scratch.path().join("legacy-metadata-shape.mcap");
+    record_native_with_configuration(
+        &source,
+        analysis_device(4, 2),
+        events.clone(),
+        triggers.clone(),
+        &configuration,
+    );
+
+    let inspected = inspect(&source);
+    assert_success(&inspected, "inspect legacy metadata shape");
+    let inspect_json = String::from_utf8_lossy(&inspected.stdout);
+    assert!(inspect_json.contains("\"declaration\":\"legacy_partial\""));
+    assert!(inspect_json.contains("\"status\":\"available\""));
+    assert!(inspect_json.contains("\"missing_reason\":\"not_declared\""));
+    assert!(inspect_json.contains(&state_hash));
+    assert!(inspect_json.contains(&capabilities_hash));
+
+    let analysis = scratch.path().join("legacy-metadata-shape.rrd");
+    let analysis_result = analyze_cli(&source, &analysis, &[]);
+    assert_success(&analysis_result, "analyze legacy metadata shape");
+    assert_rrd_provenance(
+        &analysis,
+        &[
+            ("recording_provenance.declaration", "legacy_partial"),
+            ("configuration_state.status", "available"),
+            ("configuration_state.sha256", state_hash.as_str()),
+            ("configuration_state.missing_reason", "not_declared"),
+            (
+                "configuration_state.attachment",
+                "verified media_type=application/x-flatbuffers",
+            ),
+            ("configuration_acknowledged_application_status", "available"),
+            ("device_capabilities.status", "available"),
+            ("device_capabilities.sha256", capabilities_hash.as_str()),
+            ("device_capabilities.missing_reason", "not_declared"),
+            (
+                "device_capabilities.attachment",
+                "verified media_type=application/x-flatbuffers",
+            ),
+        ],
+    );
+    python_replay_provenance_readback(
+        &source,
+        &events,
+        &triggers,
+        "legacy_partial",
+        "available",
+        "not_declared",
+    );
 }
 
 #[test]

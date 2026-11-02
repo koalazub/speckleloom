@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import struct
 import threading
 import warnings
 import zlib
 from collections.abc import Callable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -17,6 +18,7 @@ from mcap.records import Attachment, Channel, Chunk, Footer, Message, Schema
 from mcap.stream_reader import StreamReader
 
 import capture_data
+import configuration as capture_configuration
 from binding_bootstrap import (
     FbEnvelope,
     FbPayload,
@@ -51,6 +53,74 @@ CHANNEL_LAYOUTS = {
 }
 ReplayPacket = tuple[EventBatch, TriggerBatch, None]
 WaitHook = Callable[[threading.Event, float], bool]
+CONFIGURATION_STATE_ATTACHMENT = "configuration-state.pcapmsg"
+DEVICE_CAPABILITIES_ATTACHMENT = "device-capabilities.pcapmsg"
+FLATBUFFERS_MEDIA_TYPE = "application/x-flatbuffers"
+_RECORDING_PROVENANCE_KEYS = frozenset(
+    {
+        "configuration_state_status",
+        "configuration_state_sha256",
+        "configuration_state_missing_reason",
+        "configuration_acknowledged_application_status",
+        "device_capabilities_status",
+        "device_capabilities_sha256",
+        "device_capabilities_missing_reason",
+    }
+)
+_LEGACY_RECORDING_PROVENANCE_KEYS = frozenset(
+    {
+        "configuration_state_status",
+        "configuration_state_sha256",
+        "configuration_acknowledged_application_status",
+        "configuration_acknowledged_application_sha256",
+        "configuration_acknowledged_application_request_id",
+        "device_capabilities_status",
+        "device_capabilities_sha256",
+    }
+)
+_LEGACY_RECORDING_PROVENANCE_BASE_KEYS = frozenset(
+    {
+        "configuration_state_status",
+        "configuration_state_sha256",
+        "configuration_acknowledged_application_status",
+        "device_capabilities_status",
+        "device_capabilities_sha256",
+    }
+)
+_DECLARED_RECORDING_PROVENANCE_KEYS = (
+    _RECORDING_PROVENANCE_KEYS | _LEGACY_RECORDING_PROVENANCE_KEYS
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotEvidence:
+    status: str
+    sha256: str | None
+    missing_reason: str | None
+    data: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecordingProvenance:
+    configuration_state: SnapshotEvidence
+    device_capabilities: SnapshotEvidence
+    configuration_acknowledged_application_status: str
+    metadata: tuple[tuple[str, str], ...]
+    declaration: str
+
+
+class ReplayPacketStream(Iterator[ReplayPacket]):
+    def __init__(
+        self, packets: Iterator[ReplayPacket], provenance: RecordingProvenance
+    ) -> None:
+        self._packets = packets
+        self.provenance = provenance
+
+    def __iter__(self) -> ReplayPacketStream:
+        return self
+
+    def __next__(self) -> ReplayPacket:
+        return next(self._packets)
 
 
 def _empty_events() -> EventBatch:
@@ -123,6 +193,126 @@ def _metadata_map(records: Iterator[object]) -> dict[str, dict[str, str]]:
     if not {"bench", "run_stats"}.issubset(metadata):
         raise ValueError("MCAP is missing required recording metadata")
     return metadata
+
+
+def _validate_recording_provenance(
+    metadata: dict[str, dict[str, str]], attachments: dict[str, Attachment]
+) -> RecordingProvenance:
+    values = metadata.get("recording_configuration", {})
+    declared = _DECLARED_RECORDING_PROVENANCE_KEYS.intersection(values)
+    has_snapshot_attachment = any(
+        name in attachments
+        for name in (CONFIGURATION_STATE_ATTACHMENT, DEVICE_CAPABILITIES_ATTACHMENT)
+    )
+    if not declared:
+        if has_snapshot_attachment:
+            raise ValueError("MCAP provenance attachments have no metadata declaration")
+        unknown = SnapshotEvidence("legacy_unknown", None, None, None)
+        return RecordingProvenance(
+            unknown,
+            unknown,
+            "legacy_unknown",
+            tuple(sorted(values.items())),
+            "legacy_unknown",
+        )
+
+    complete = _RECORDING_PROVENANCE_KEYS.issubset(values)
+    if not complete and not _LEGACY_RECORDING_PROVENANCE_BASE_KEYS.issubset(values):
+        raise ValueError("MCAP recording provenance metadata is incomplete")
+    declaration = "complete" if complete else "legacy_partial"
+
+    def validate_snapshot(
+        label: str,
+        status_key: str,
+        hash_key: str,
+        reason_key: str,
+        attachment_name: str,
+    ) -> SnapshotEvidence:
+        status = values[status_key]
+        digest = values[hash_key]
+        reason = values.get(reason_key)
+        if status not in {"available", "unavailable"}:
+            raise ValueError(f"MCAP {label} provenance has an invalid status")
+        expected_reason = (
+            "not_applicable"
+            if status == "available"
+            else "not_available_at_recording_start"
+        )
+        if reason is None:
+            reason = "not_declared"
+        if complete and reason != expected_reason:
+            raise ValueError(f"MCAP {label} provenance has an invalid missing reason")
+        if not complete and reason not in {expected_reason, "not_declared"}:
+            raise ValueError(f"MCAP {label} provenance has an invalid missing reason")
+        attachment = attachments.get(attachment_name)
+        if status == "available":
+            if len(digest) != 64 or any(
+                character not in "0123456789abcdef" for character in digest
+            ):
+                raise ValueError(f"MCAP {label} provenance has a malformed SHA-256")
+            if attachment is None:
+                raise ValueError(f"MCAP {label} provenance is missing its attachment")
+            if attachment.media_type != FLATBUFFERS_MEDIA_TYPE:
+                raise ValueError(
+                    f"MCAP {label} provenance attachment has an invalid media type"
+                )
+            if hashlib.sha256(attachment.data).hexdigest() != digest:
+                raise ValueError(
+                    f"MCAP {label} provenance SHA-256 does not match its attachment"
+                )
+            try:
+                if attachment_name == CONFIGURATION_STATE_ATTACHMENT:
+                    capture_configuration.decode_configuration_state(attachment.data)
+                else:
+                    capture_configuration.decode_device_capabilities(attachment.data)
+            except (
+                capture_configuration.ConfigurationError,
+                ValueError,
+                TypeError,
+            ) as error:
+                raise ValueError(
+                    f"MCAP {label} provenance attachment is malformed"
+                ) from error
+            return SnapshotEvidence(status, digest, reason, attachment.data)
+        if digest != "unavailable":
+            raise ValueError(f"MCAP {label} unavailable provenance is inconsistent")
+        if attachment is not None:
+            raise ValueError(f"MCAP {label} unavailable provenance has an attachment")
+        return SnapshotEvidence(status, None, reason, None)
+
+    configuration_state = validate_snapshot(
+        "configuration state",
+        "configuration_state_status",
+        "configuration_state_sha256",
+        "configuration_state_missing_reason",
+        CONFIGURATION_STATE_ATTACHMENT,
+    )
+    device_capabilities = validate_snapshot(
+        "device capabilities",
+        "device_capabilities_status",
+        "device_capabilities_sha256",
+        "device_capabilities_missing_reason",
+        DEVICE_CAPABILITIES_ATTACHMENT,
+    )
+    acknowledged_status = values["configuration_acknowledged_application_status"]
+    if acknowledged_status not in {"available", "unavailable"}:
+        raise ValueError(
+            "MCAP acknowledged-application provenance has an invalid status"
+        )
+    if (
+        configuration_state.status == "unavailable"
+        and acknowledged_status != "unavailable"
+    ):
+        raise ValueError(
+            "MCAP acknowledged-application provenance lacks configuration state"
+        )
+    return RecordingProvenance(
+        configuration_state,
+        device_capabilities,
+        acknowledged_status,
+        tuple(sorted(values.items())),
+        declaration,
+    )
 
 
 def _verify_footer(stream, file_size: int) -> None:
@@ -433,7 +623,9 @@ def _validate_schema(summary: object) -> tuple[dict[int, Schema], dict[int, Chan
     return schemas, channels
 
 
-def _inspect(path: Path) -> tuple[object, DeviceInfo, int, int]:
+def _inspect(
+    path: Path,
+) -> tuple[object, DeviceInfo, int, int, RecordingProvenance]:
     file_size = path.stat().st_size
     with path.open("rb") as stream:
         _verify_footer(stream, file_size)
@@ -487,7 +679,8 @@ def _inspect(path: Path) -> tuple[object, DeviceInfo, int, int]:
         run_stats, "sensor_width", 65535
     ) or device.height != _metadata_integer(run_stats, "sensor_height", 65535):
         raise ValueError("MCAP device geometry disagrees with run statistics")
-    return summary, device, expected_events, expected_triggers
+    provenance = _validate_recording_provenance(metadata, attachments)
+    return summary, device, expected_events, expected_triggers, provenance
 
 
 def _decompress_zstd_chunk(chunk: Chunk) -> bytes:
@@ -857,12 +1050,13 @@ def open_replay(
             stacklevel=2,
         )
     stop = stop_event if stop_event is not None else threading.Event()
-    summary, device, expected_events, expected_triggers = _inspect(path)
-    return _packet_iterator(
+    summary, device, expected_events, expected_triggers, provenance = _inspect(path)
+    packets = _packet_iterator(
         path,
         summary,
         device,
         expected_events,
         expected_triggers,
         stop,
-    ), device
+    )
+    return ReplayPacketStream(packets, provenance), device

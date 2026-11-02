@@ -5389,6 +5389,7 @@ dependencies = [
  "re_log_encoding",
  "re_log_types",
  "rerun",
+ "sha2",
  "tempfile",
 ]
 

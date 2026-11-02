@@ -697,6 +697,58 @@ impl AnalysisEngine {
                 MAX_RRD_BYTES
             ),
         )?;
+        let provenance = &stats.recording_provenance;
+        for (label, evidence) in [
+            ("configuration_state", &provenance.configuration_state),
+            ("device_capabilities", &provenance.device_capabilities),
+        ] {
+            let sha256 =
+                evidence
+                    .sha256
+                    .as_deref()
+                    .unwrap_or(if evidence.status == "unavailable" {
+                        "unavailable"
+                    } else {
+                        "not_declared"
+                    });
+            let missing_reason = evidence.missing_reason.as_deref().unwrap_or("not_declared");
+            let attachment = match evidence.status.as_str() {
+                "available" => "verified media_type=application/x-flatbuffers",
+                "unavailable" => "absent",
+                _ => "not_declared_legacy_unknown",
+            };
+            for (field, value) in [
+                ("status", evidence.status.as_str()),
+                ("sha256", sha256),
+                ("missing_reason", missing_reason),
+                ("attachment", attachment),
+            ] {
+                status_text(
+                    rec,
+                    "analysis/provenance",
+                    relative,
+                    format!("{label}.{field}={value}"),
+                )?;
+            }
+        }
+        status_text(
+            rec,
+            "analysis/provenance",
+            relative,
+            format!(
+                "configuration_acknowledged_application_status={}",
+                provenance.configuration_acknowledged_application_status
+            ),
+        )?;
+        status_text(
+            rec,
+            "analysis/provenance",
+            relative,
+            format!(
+                "recording_provenance.declaration={}",
+                provenance.declaration
+            ),
+        )?;
         engine.first_sdk_log_ms = Some(engine.first_log_started.elapsed().as_millis());
         Ok(engine)
     }
