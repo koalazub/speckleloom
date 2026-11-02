@@ -45,7 +45,7 @@ Rust and Python FlatBuffers bindings share `tools/flatbuffers-codegen.conf` and 
 
 ## Records and runtime limits
 
-The camera path opens one decoded device stream. Preview is independent of recording and creates no trial file by itself. When recording is requested, `RecordingSink` writes MCAP messages on `/events`, `/triggers` and `/dsp/rates`. Event and trigger payload timestamps use sensor-clock microseconds. MCAP log timestamps are wall-clock timestamps. The `/dsp/rates` channel is derived data. The full event and trigger stream belongs in MCAP.
+The camera path opens one decoded device stream. Preview is independent of recording and creates no trial file by itself. When recording is requested, `RecordingSink` writes MCAP messages on `/events`, `/triggers` and `/dsp/rates`. Event and trigger payload timestamps use sensor-clock microseconds. MCAP log timestamps are wall-clock timestamps. The `/dsp/rates` channel is derived data. The full event and trigger stream belongs in MCAP. The native writer publishes chunk and message indexes so bounded replay can locate sensor-time ranges without a full-file scan; recordings without summary indexes remain readable through the bounded sequential fallback.
 
 `EventBatch` limits an event batch to 200,000 events, and camera polarity arrays are split into batches at that size. This is an acquisition batch limit, not a writer-side event-count limit. `RecordingSink` separately caps queued encoded payload bytes at 32 MiB and uses a 16-item queue; it reports overflow rather than silently dropping a record. The event-batch limit does not establish corresponding count or memory bounds for trigger batches or rate aggregation, and this documentation does not claim those limits or fixes are complete.
 
