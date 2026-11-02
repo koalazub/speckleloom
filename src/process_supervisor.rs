@@ -25,7 +25,9 @@ use crate::replay_analysis_ui::{
 };
 use crate::session_diagnostics::{MAX_SESSION_DIAGNOSTICS, SessionDiagnostic};
 
-const PREVIEW_LIMIT: usize = 64;
+mod control_pipe;
+use control_pipe::ControlPipe;
+
 const STDERR_LIMIT: usize = 4096;
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -81,7 +83,6 @@ pub struct Snapshot {
     pub elapsed: Duration,
     pub output_bytes: u64,
     pub event_rate: Option<f64>,
-    pub preview: Vec<String>,
     pub frame: Option<Arc<PreviewFrame>>,
     pub total_events: u64,
     pub stderr: String,
@@ -105,7 +106,6 @@ impl Default for Snapshot {
             elapsed: Duration::ZERO,
             output_bytes: 0,
             event_rate: None,
-            preview: Vec::new(),
             frame: None,
             total_events: 0,
             stderr: String::new(),
@@ -145,51 +145,37 @@ struct ReplayRequestState {
 struct SignalState {
     generation: u64,
     closed: bool,
-    cursors: Vec<Weak<AtomicU64>>,
     wakers: HashMap<u64, Waker>,
 }
 
 #[derive(Default)]
 struct SnapshotSignal {
     state: Mutex<SignalState>,
+    #[cfg(test)]
     changed: Condvar,
     next_waiter: AtomicU64,
 }
 
 impl SnapshotSignal {
-    fn notify(&self) -> bool {
-        let (coalesced, wakers) = {
+    fn notify(&self) {
+        let wakers = {
             let mut state = self.state.lock().expect("snapshot signal poisoned");
             if state.closed {
-                return false;
+                return;
             }
-            state.cursors.retain(|cursor| cursor.strong_count() > 0);
-            let coalesced = state
-                .cursors
-                .iter()
-                .filter_map(Weak::upgrade)
-                .any(|cursor| cursor.load(Ordering::Relaxed) != state.generation);
             state.generation = state.generation.wrapping_add(1);
-            (
-                coalesced,
-                std::mem::take(&mut state.wakers)
-                    .into_values()
-                    .collect::<Vec<_>>(),
-            )
+            std::mem::take(&mut state.wakers)
+                .into_values()
+                .collect::<Vec<_>>()
         };
+        #[cfg(test)]
         self.changed.notify_all();
         for waker in wakers {
             waker.wake();
         }
-        coalesced
     }
 
-    fn register_cursor(&self, cursor: &Arc<AtomicU64>) {
-        let mut state = self.state.lock().expect("snapshot signal poisoned");
-        state.cursors.retain(|cursor| cursor.strong_count() > 0);
-        state.cursors.push(Arc::downgrade(cursor));
-    }
-
+    #[cfg(test)]
     fn wait_timeout(&self, cursor: &AtomicU64, timeout: Duration) -> bool {
         let mut state = self.state.lock().expect("snapshot signal poisoned");
         let generation = cursor.load(Ordering::Relaxed);
@@ -217,6 +203,7 @@ impl SnapshotSignal {
                 .into_values()
                 .collect::<Vec<_>>()
         };
+        #[cfg(test)]
         self.changed.notify_all();
         for waker in wakers {
             waker.wake();
@@ -233,10 +220,8 @@ impl SnapshotSignal {
 }
 
 #[derive(Default)]
-struct NotificationRegistry {
+pub(crate) struct NotificationRegistry {
     signals: Mutex<Vec<Weak<SnapshotSignal>>>,
-    notifications: AtomicU64,
-    coalesced: AtomicU64,
 }
 
 impl NotificationRegistry {
@@ -257,11 +242,10 @@ impl NotificationRegistry {
             });
     }
 
-    fn subscribe(self: &Arc<Self>) -> SnapshotSubscription {
+    pub(crate) fn subscribe(self: &Arc<Self>) -> SnapshotSubscription {
         self.prune();
         let signal = Arc::new(SnapshotSignal::default());
         let cursor = Arc::new(AtomicU64::new(0));
-        signal.register_cursor(&cursor);
         self.signals
             .lock()
             .expect("snapshot subscribers poisoned")
@@ -274,17 +258,14 @@ impl NotificationRegistry {
         }
     }
 
-    fn notify(&self) {
-        self.notifications.fetch_add(1, Ordering::Relaxed);
+    pub(crate) fn notify(&self) {
         let signals = {
             let mut signals = self.signals.lock().expect("snapshot subscribers poisoned");
             signals.retain(|signal| signal.strong_count() > 0);
             signals.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
         };
         for signal in signals {
-            if signal.notify() {
-                self.coalesced.fetch_add(1, Ordering::Relaxed);
-            }
+            signal.notify();
         }
     }
 }
@@ -305,22 +286,15 @@ impl SnapshotSubscription {
         }
     }
 
+    #[cfg(test)]
     pub fn wait_timeout(&self, timeout: Duration) -> bool {
         self.signal.wait_timeout(&self.cursor, timeout)
-    }
-
-    pub fn cancel(&self) {
-        self.signal.cancel();
-        if let Some(registry) = self.registry.upgrade() {
-            registry.remove(&self.signal);
-        }
     }
 }
 
 impl Clone for SnapshotSubscription {
     fn clone(&self) -> Self {
         let cursor = Arc::new(AtomicU64::new(self.cursor.load(Ordering::Relaxed)));
-        self.signal.register_cursor(&cursor);
         Self {
             signal: Arc::clone(&self.signal),
             cursor,
@@ -388,12 +362,9 @@ impl Drop for SnapshotChanged<'_> {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 struct EventStats {
-    worker_wakes: u64,
-    coalesced_worker_wakes: u64,
-    snapshot_notifications: u64,
-    coalesced_snapshot_notifications: u64,
     processed_reasons: u16,
     signaled_reasons: u16,
 }
@@ -413,9 +384,9 @@ enum WakeReason {
 #[derive(Default)]
 struct WakeState {
     pending: u16,
-    consumed: u64,
-    coalesced: u64,
+    #[cfg(test)]
     processed_reasons: u16,
+    #[cfg(test)]
     signaled_reasons: u16,
 }
 
@@ -428,9 +399,9 @@ struct EventLatch {
 impl EventLatch {
     fn signal(&self, reason: WakeReason) {
         let mut state = self.state.lock().expect("worker wake latch poisoned");
-        state.signaled_reasons |= reason as u16;
-        if state.pending != 0 {
-            state.coalesced = state.coalesced.saturating_add(1);
+        #[cfg(test)]
+        {
+            state.signaled_reasons |= reason as u16;
         }
         state.pending |= reason as u16;
         self.changed.notify_one();
@@ -457,19 +428,17 @@ impl EventLatch {
             };
         }
         let reasons = std::mem::take(&mut state.pending);
-        state.consumed = state.consumed.saturating_add(1);
-        state.processed_reasons |= reasons;
+        #[cfg(test)]
+        {
+            state.processed_reasons |= reasons;
+        }
         Some(reasons)
     }
 
-    fn stats(&self) -> (u64, u64, u16, u16) {
+    #[cfg(test)]
+    fn stats(&self) -> (u16, u16) {
         let state = self.state.lock().expect("worker wake latch poisoned");
-        (
-            state.consumed,
-            state.coalesced,
-            state.processed_reasons,
-            state.signaled_reasons,
-        )
+        (state.processed_reasons, state.signaled_reasons)
     }
 }
 
@@ -511,8 +480,9 @@ impl Supervisor {
         self.notifications.subscribe()
     }
 
+    #[cfg(test)]
     fn event_stats(&self) -> EventStats {
-        let (worker_wakes, coalesced_worker_wakes, processed_reasons, signaled_reasons) = self
+        let (processed_reasons, signaled_reasons) = self
             .event_latch
             .lock()
             .expect("worker event latch poisoned")
@@ -520,10 +490,6 @@ impl Supervisor {
             .map(|latch| latch.stats())
             .unwrap_or_default();
         EventStats {
-            worker_wakes,
-            coalesced_worker_wakes,
-            snapshot_notifications: self.notifications.notifications.load(Ordering::Relaxed),
-            coalesced_snapshot_notifications: self.notifications.coalesced.load(Ordering::Relaxed),
             processed_reasons,
             signaled_reasons,
         }
@@ -553,6 +519,7 @@ impl Supervisor {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn start(&self, launch: Launch) -> Result<(), String> {
         self.start_source(launch, None)
     }
@@ -799,6 +766,9 @@ impl Supervisor {
         path: String,
         accumulation_ms: u32,
     ) -> Result<(), String> {
+        if path.len() > 4096 {
+            return Err("capture command path exceeds 4096 bytes".into());
+        }
         let guard = self
             .control
             .lock()
@@ -876,7 +846,7 @@ impl Supervisor {
         {
             return Err("clip export cancellation requires an active replay source".into());
         }
-        let mut request_state = self
+        let request_state = self
             .replay_request_state
             .lock()
             .map_err(|_| "replay request state is busy".to_owned())?;
@@ -1125,7 +1095,7 @@ fn validate_live_sensor_changes(
 
 fn accept_configuration_state(
     snapshot: &mut Snapshot,
-    mut state: ConfigurationState,
+    state: ConfigurationState,
 ) -> Result<(), String> {
     let pending = snapshot.pending_configuration_request;
     let previous = snapshot.configuration_state.as_ref();
@@ -1145,7 +1115,8 @@ fn accept_configuration_state(
     if snapshot.configuration_state.as_ref().is_some_and(|old| {
         (old.session_generation != state.session_generation && !reopen_generation)
             || (state.request_id < old.request_id && !reopen_generation)
-            || state.acknowledged_request_id < old.acknowledged_request_id
+            || (state.session_generation == old.session_generation
+                && state.acknowledged_request_id < old.acknowledged_request_id)
     }) {
         return Err("stale configuration state ignored".into());
     }
@@ -1349,23 +1320,24 @@ fn append_limited(target: &mut String, value: &str) {
     }
 }
 
-fn send_shutdown_command(child_stdin: &mut std::process::ChildStdin, stderr_text: &mut String) {
-    use std::io::Write;
+fn send_shutdown_command(
+    child_stdin: &mut ControlPipe<std::process::ChildStdin>,
+    stderr_text: &mut String,
+) -> bool {
     let bytes = capture_protocol::encode_command(UiCommand::Shutdown, "", 0);
-    if let Err(error) = child_stdin
-        .write_all(&bytes)
-        .and_then(|_| child_stdin.flush())
-    {
+    if let Err(error) = child_stdin.send(&bytes) {
         append_limited(
             stderr_text,
             &format!("graceful shutdown command delivery failed: {error}\\n"),
         );
+        return false;
     }
+    true
 }
 
 fn request_stop(
     child_pid: &str,
-    shutdown_input: Option<&mut std::process::ChildStdin>,
+    shutdown_input: Option<&mut ControlPipe<std::process::ChildStdin>>,
     inner: &Arc<Mutex<Snapshot>>,
     notifications: &Arc<NotificationRegistry>,
     latch: &Arc<EventLatch>,
@@ -1383,20 +1355,6 @@ fn request_stop(
         snapshot.phase = Phase::Stopping;
         snapshot.message = message.to_owned();
     });
-    if let Some(input) = shutdown_input {
-        send_shutdown_command(input, stderr_text);
-    } else {
-        let process_group = format!("-{child_pid}");
-        if let Err(error) = Command::new("/bin/kill")
-            .args(["-s", "INT", &process_group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            stderr_text.push_str(&format!("interrupt signal failed: {error}\n"));
-        }
-    }
     if let Some(cancelled) = watchdog_cancel.take() {
         let watchdog_latch = Arc::clone(latch);
         *stop_watchdog = Some(thread::spawn(move || {
@@ -1407,6 +1365,18 @@ fn request_stop(
                 watchdog_latch.signal(WakeReason::StopWatchdog);
             }
         }));
+    }
+    if !shutdown_input.is_some_and(|input| send_shutdown_command(input, stderr_text)) {
+        let process_group = format!("-{child_pid}");
+        if let Err(error) = Command::new("/bin/kill")
+            .args(["-s", "INT", &process_group])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            stderr_text.push_str(&format!("interrupt signal failed: {error}\n"));
+        }
     }
 }
 
@@ -1449,7 +1419,18 @@ fn run_worker(
     };
     let process_id = child.id();
     let process_id_text = process_id.to_string();
-    let mut child_stdin = child.stdin.take().expect("piped child stdin");
+    let mut child_stdin = match ControlPipe::new(child.stdin.take().expect("piped child stdin")) {
+        Ok(input) => input,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            set(&inner, &notifications, |snapshot| {
+                snapshot.phase = Phase::Error;
+                snapshot.message = format!("Could not configure capture control pipe: {error}");
+            });
+            return;
+        }
+    };
     let stdout = child.stdout.take().expect("piped child stdout");
     let stderr = child.stderr.take().expect("piped child stderr");
     let output_state = Arc::new(Mutex::new(ReaderState::default()));
@@ -1590,15 +1571,15 @@ fn run_worker(
     let stderr_latch = Arc::clone(&latch);
     let stderr_thread = thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
-        let mut line = String::new();
+        let mut line = Vec::with_capacity(513);
         loop {
             use std::io::Read;
             line.clear();
-            match (&mut reader).take(513).read_line(&mut line) {
+            match (&mut reader).take(513).read_until(b'\n', &mut line) {
                 Ok(0) => break,
                 Ok(_) => {
                     if let Ok(mut state) = stderr_state.lock() {
-                        state.push_stderr(line.trim_end());
+                        state.push_stderr(String::from_utf8_lossy(&line).trim_end());
                     }
                     stderr_latch.signal(WakeReason::Stderr);
                 }
@@ -1665,12 +1646,8 @@ fn run_worker(
                         );
                     }
                     Ok(Control::Command(kind, path, accumulation_ms)) => {
-                        use std::io::Write;
                         let bytes = capture_protocol::encode_command(kind, &path, accumulation_ms);
-                        if let Err(error) = child_stdin
-                            .write_all(&bytes)
-                            .and_then(|_| child_stdin.flush())
-                        {
+                        if let Err(error) = child_stdin.send(&bytes) {
                             append_limited(
                                 &mut stderr_text,
                                 &format!("command write failed: {error}\n"),
@@ -1681,11 +1658,7 @@ fn run_worker(
                         }
                     }
                     Ok(Control::Configuration(bytes, generation, request_id)) => {
-                        use std::io::Write;
-                        if let Err(error) = child_stdin
-                            .write_all(&bytes)
-                            .and_then(|_| child_stdin.flush())
-                        {
+                        if let Err(error) = child_stdin.send(&bytes) {
                             let message = format!("configuration request delivery failed: {error}");
                             append_limited(&mut stderr_text, &format!("{message}\n"));
                             set(&inner, &notifications, |snapshot| {
@@ -1699,11 +1672,7 @@ fn run_worker(
                         }
                     }
                     Ok(Control::ReplayAnalysis(bytes, generation, request_id)) => {
-                        use std::io::Write;
-                        if let Err(error) = child_stdin
-                            .write_all(&bytes)
-                            .and_then(|_| child_stdin.flush())
-                        {
+                        if let Err(error) = child_stdin.send(&bytes) {
                             let message =
                                 format!("replay-analysis request delivery failed: {error}");
                             queue_replay_analysis_event(
@@ -1728,11 +1697,7 @@ fn run_worker(
                         }
                     }
                     Ok(Control::ReplayExportCancel(bytes, generation, request_id)) => {
-                        use std::io::Write;
-                        if let Err(error) = child_stdin
-                            .write_all(&bytes)
-                            .and_then(|_| child_stdin.flush())
-                        {
+                        if let Err(error) = child_stdin.send(&bytes) {
                             let message =
                                 format!("replay export cancellation delivery failed: {error}");
                             queue_replay_analysis_event(
@@ -3256,6 +3221,85 @@ if not output.finish():
         assert!(!result.stderr.contains("fixture injected writer failure"));
         assert!(result.stderr.contains("fixture child stderr"));
     }
+
+    #[test]
+    fn multibyte_and_invalid_stderr_are_drained_through_the_final_diagnostic() {
+        let supervisor = Supervisor::new();
+        supervisor.start(Launch {
+            program: crate::backend_paths::python(),
+            args: vec!["-c".into(), "import os; os.write(2, ('🧪' * 400).encode() + b'\\xff\\nfinal-diagnostic-sentinel\\n')".into()],
+            output: PathBuf::new(),
+            telemetry: false,
+        }).unwrap();
+        let snapshot = wait(&supervisor, Phase::Completed);
+        assert!(
+            snapshot.stderr.contains("final-diagnostic-sentinel"),
+            "{}",
+            snapshot.stderr
+        );
+        assert!(snapshot.stderr.len() <= STDERR_LIMIT);
+    }
+
+    #[test]
+    fn stalled_control_reader_cannot_defeat_stop_deadline_or_reaping() {
+        let supervisor = Supervisor::new();
+        let subscription = supervisor.subscribe();
+        supervisor.start(Launch {
+            program: crate::backend_paths::python(),
+            args: vec!["-c".into(), "import os,signal,sys; signal.signal(signal.SIGINT, lambda *_: None); signal.alarm(12); print('stalled-control-pid=' + str(os.getpid()), file=sys.stderr, flush=True); signal.pause(); signal.pause()".into()],
+            output: PathBuf::new(),
+            telemetry: false,
+        }).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(8);
+        let ready = wait_for_event(
+            &supervisor,
+            &subscription,
+            deadline,
+            |snapshot| snapshot.stderr.contains("stalled-control-pid="),
+            "stalled control fixture did not start",
+        );
+        let pid: i32 = ready
+            .stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("stalled-control-pid="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        supervisor
+            .control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_send(Control::Configuration(
+                vec![0; capture_protocol::MAX_ENVELOPE_BYTES],
+                1,
+                2,
+            ))
+            .unwrap();
+        supervisor.signal_worker(WakeReason::Control);
+        supervisor.stop();
+        let terminal = wait_for_event(
+            &supervisor,
+            &subscription,
+            deadline,
+            |snapshot| {
+                !matches!(
+                    snapshot.phase,
+                    Phase::Starting | Phase::Running | Phase::Stopping
+                )
+            },
+            "stalled control fixture survived the stop deadline",
+        );
+        assert!(started.elapsed() < Duration::from_secs(8));
+        assert_eq!(terminal.phase, Phase::Error);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
     #[test]
     fn duplicate_start_is_rejected() {
         let output =
@@ -3293,7 +3337,6 @@ if not output.finish():
         })
         .unwrap();
         let done = wait(&s, Phase::Completed);
-        assert!(done.preview.len() <= PREVIEW_LIMIT);
         let frame = done
             .frame
             .expect("latest frame must survive bounded preview overflow");
@@ -4128,12 +4171,13 @@ mod camera_configuration_supervisor_tests {
             ..DeviceSensorConfiguration::default()
         };
         let mut pending = initial_state(78, RecordingPhase::Idle);
-        pending.request_id = 2;
+        pending.request_id = 3;
+        pending.acknowledged_request_id = 2;
         pending.requested = requested.clone();
         pending.apply_status = ApplyStatus::Pending;
         let mut snapshot = Snapshot {
             configuration_state: Some(pending),
-            pending_configuration_request: Some((78, 2)),
+            pending_configuration_request: Some((78, 3)),
             pending_camera_reopen: true,
             session_errors: vec![SessionDiagnostic::from_worker(
                 "camera_unavailable",
@@ -4155,7 +4199,7 @@ mod camera_configuration_supervisor_tests {
         let mut stale_acknowledgement = reopened.clone();
         stale_acknowledgement.acknowledged_request_id = 2;
         assert!(accept_configuration_state(&mut snapshot, stale_acknowledgement).is_err());
-        assert_eq!(snapshot.pending_configuration_request, Some((78, 2)));
+        assert_eq!(snapshot.pending_configuration_request, Some((78, 3)));
         assert!(snapshot.pending_camera_reopen);
 
         accept_configuration_state(&mut snapshot, reopened.clone()).unwrap();

@@ -253,10 +253,6 @@ pub fn is_wide(width: f32) -> bool {
     width >= MIN_SPLIT_VIEWPORT_WIDTH
 }
 
-pub fn auto_preview_enabled(disable_override: Option<&str>) -> bool {
-    disable_override != Some("1")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,13 +423,6 @@ mod tests {
         assert!(!capture_layout(DEFAULT_WIDTH, MIN_SPLIT_VIEWPORT_HEIGHT - 1.0).side_panel);
         assert!(capture_layout(MIN_SPLIT_VIEWPORT_WIDTH, MIN_SPLIT_VIEWPORT_HEIGHT).side_panel);
         assert!(capture_layout(DEFAULT_WIDTH, DEFAULT_HEIGHT).side_panel);
-    }
-
-    #[test]
-    fn preview_autostart_is_default_on_and_has_a_test_opt_out() {
-        assert!(auto_preview_enabled(None));
-        assert!(auto_preview_enabled(Some("0")));
-        assert!(!auto_preview_enabled(Some("1")));
     }
 
     #[test]

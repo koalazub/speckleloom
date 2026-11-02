@@ -16,7 +16,7 @@ Use the pinned Nix flake and lockfile from the repository root. `flake.nix` sele
 
 The flake owns the release application and installation. `just package` builds its application output from `Cargo.lock` and produces `result/Applications/Prophesee Capture.app`. Its Python runtime is a Nix dependency built offline from hash-verified wheels in `uv.lock`, not the host virtualenv. The bundle records its source and dependency store paths in `Contents/Resources/build.json`.
 
-`just install` invokes the flake's install application for that exact store artifact in `/Applications`, verifies executable and resource identity, retains its Nix dependency closure, and registers the installed copy with macOS and Spotlight. A Swift AppKit helper requests normal application quit and observes completion before replacement. A refused or unfinished quit stops installation without force termination. The same helper checks macOS application registration. This is the sole supported application distribution and requires its retained Nix store closure.
+`just install` invokes the flake's install application for that exact store artifact in `/Applications`, verifies executable and resource identity, retains its Nix dependency closure, and registers the installed copy with macOS and Spotlight. Quit through the application's menu first and wait for capture/export workers to exit. The installer refuses replacement while the installed application or any of its workers is running. It does not terminate them. A Swift AppKit helper checks macOS application registration. This is the sole supported application distribution and requires its retained Nix store closure.
 
 Enter `nix develop` once. Use two verification commands:
 
@@ -58,6 +58,8 @@ The synthetic source is labeled `synthetic-labeled-fixture` and writes synthetic
 Rerun is a derived visualization consumer. Its `.rrd` output does not replace MCAP. Native capture launches the pinned companion viewer away from the acquisition and UI threads. A bounded replace-latest queue feeds activity, event-age, polarity, sensor-time rate, trigger and XY-time views. Incomplete or skipped temporal coverage does not publish a rate as complete. The `Connecting` state is not a viewer acknowledgement and remains cancellable. Failures permit retry without restarting the camera.
 
 Native derived sessions stop at a 64 MiB file-size threshold or a 600-second duration threshold. Final file size can exceed the threshold, so it is not a strict cap. These limits do not stop the primary MCAP recording. RRD destinations are exclusively reserved, and incomplete markers remain until successful flush, close and sync. File-only sessions do not launch a viewer.
+
+Offline `observe` and `analyze` write RRDs in a private staging directory beside the destination. Publication uses a no-overwrite hard link after finalization and file sync, followed by a directory sync. Failed conversions remove their private staging files without touching an existing destination. NPY exports still use their `INCOMPLETE.txt` marker.
 
 Replay uses bounded MCAP decoding and indexed sensor-time navigation. Replay-analysis requests and results use the FlatBuffers transport for scrubbing, stepping, playback state, ordered filters and clip export. Clip intervals are half-open, preserve absolute sensor timestamps and distinguish original clips from explicitly derived filtered clips. Exports never overwrite an existing destination. Software fixtures and source tests do not establish installed GUI behavior.
 

@@ -175,6 +175,26 @@ class _PixelTimestampState:
         self.seen.fill(False)
 
 
+class _NeighborTimestampState(_PixelTimestampState):
+    def __init__(self, pixel_count: int):
+        super().__init__(pixel_count)
+        self.previous_timestamp_us = np.zeros(pixel_count, dtype=np.uint64)
+        self.previous_seen = np.zeros(pixel_count, dtype=np.bool_)
+
+    @property
+    def memory_bytes(self) -> int:
+        return (
+            super().memory_bytes
+            + self.previous_timestamp_us.nbytes
+            + self.previous_seen.nbytes
+        )
+
+    def reset(self) -> None:
+        super().reset()
+        self.previous_timestamp_us.fill(0)
+        self.previous_seen.fill(False)
+
+
 class EventFilterPipeline:
     def __init__(
         self,
@@ -186,7 +206,7 @@ class EventFilterPipeline:
         self.geometry = geometry
         self._filters: tuple[FilterSpec, ...] = ()
         self._refractory_state: _PixelTimestampState | None = None
-        self._neighbor_state: _PixelTimestampState | None = None
+        self._neighbor_state: _NeighborTimestampState | None = None
         self._source_generation: int | None = None
         self._last_input_timestamp_us: int | None = None
         self.configure(filters)
@@ -241,19 +261,19 @@ class EventFilterPipeline:
             self.geometry.pixel_count > MAX_STATE_SENSOR_PIXELS
         ):
             raise ValueError("temporal filters exceed the bounded sensor-state size")
+        state_bytes = (
+            self.geometry.pixel_count
+            * (np.dtype(np.uint64).itemsize + np.dtype(np.bool_).itemsize)
+            * (int(has_refractory) + 2 * int(has_neighbor))
+        )
+        if state_bytes > MAX_FILTER_STATE_BYTES:
+            raise ValueError("filter temporal state exceeds its byte budget")
         refractory_state = (
             _PixelTimestampState(self.geometry.pixel_count) if has_refractory else None
         )
         neighbor_state = (
-            _PixelTimestampState(self.geometry.pixel_count) if has_neighbor else None
+            _NeighborTimestampState(self.geometry.pixel_count) if has_neighbor else None
         )
-        state_bytes = sum(
-            state.memory_bytes
-            for state in (refractory_state, neighbor_state)
-            if state is not None
-        )
-        if state_bytes > MAX_FILTER_STATE_BYTES:
-            raise ValueError("filter temporal state exceeds its byte budget")
         self._filters = normalized
         self._refractory_state = refractory_state
         self._neighbor_state = neighbor_state
@@ -494,6 +514,15 @@ class EventFilterPipeline:
                 )
                 state_seen = state.seen[neighbor_ids]
                 state_timestamps = state.last_timestamp_us[neighbor_ids]
+                equal_timestamp = state_seen & (state_timestamps == timestamps)
+                state_timestamps = np.where(
+                    equal_timestamp,
+                    state.previous_timestamp_us[neighbor_ids],
+                    state_timestamps,
+                )
+                state_seen = np.where(
+                    equal_timestamp, state.previous_seen[neighbor_ids], state_seen
+                )
                 has_state_neighbor = (
                     in_sensor
                     & state_seen
@@ -510,9 +539,27 @@ class EventFilterPipeline:
         group_ends[-1] = True
         last_indices = np.flatnonzero(group_ends)
         last_pixels = ordered_pixels[last_indices]
-        state.last_timestamp_us[last_pixels] = history_keys["timestamp_us"][
-            last_indices
+        last_timestamps = history_keys["timestamp_us"][last_indices]
+        advanced = (~state.seen[last_pixels]) | (
+            state.last_timestamp_us[last_pixels] < last_timestamps
+        )
+        advanced_pixels = last_pixels[advanced]
+        state.previous_timestamp_us[advanced_pixels] = state.last_timestamp_us[
+            advanced_pixels
         ]
+        state.previous_seen[advanced_pixels] = state.seen[advanced_pixels]
+        prior_positions = (
+            np.searchsorted(history_keys, history_keys[last_indices], side="left") - 1
+        )
+        has_batch_previous = (prior_positions >= 0) & (
+            ordered_pixels[np.maximum(prior_positions, 0)] == last_pixels
+        )
+        prior_pixels = last_pixels[has_batch_previous]
+        state.previous_timestamp_us[prior_pixels] = history_keys["timestamp_us"][
+            prior_positions[has_batch_previous]
+        ]
+        state.previous_seen[prior_pixels] = True
+        state.last_timestamp_us[last_pixels] = last_timestamps
         state.seen[last_pixels] = True
         return keep
 

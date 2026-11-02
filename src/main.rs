@@ -42,12 +42,11 @@ struct CaptureWindow {
     focus_handle: FocusHandle,
     device: String,
     device_available: bool,
-    refresh_pending: bool,
-    output_dir: PathBuf,
     preferences: std::sync::Arc<std::sync::Mutex<settings::Settings>>,
     settings_load_warning: Option<String>,
     settings_recovery_path: Option<PathBuf>,
     settings_handle: Option<WindowHandle<SettingsShell>>,
+    settings_subscription: Option<Subscription>,
     camera_controls_handle: CameraControlsHandle,
     supervisor: Supervisor,
     _snapshot_subscription: SnapshotSubscription,
@@ -57,10 +56,10 @@ struct CaptureWindow {
     replay_analysis: Entity<replay_analysis_ui::ReplayAnalysisPanel>,
     telemetry: Entity<telemetry_ui::TelemetryPanel>,
     selected_source: Source,
+    replay_selection_generation: u64,
     command_state: command_state::CommandState,
     preview_paused: bool,
     frozen_frame: Option<std::sync::Arc<process_supervisor::PreviewFrame>>,
-    fit_preview: bool,
     show_event_view: bool,
     show_telemetry_details: bool,
     show_error_details: bool,
@@ -271,35 +270,62 @@ pub(crate) async fn wait_for_supervisor_terminal(
     }
 }
 
-async fn wait_for_supervisor_terminal_with_deadline(
+async fn wait_for_owned_jobs_with_deadline(
     supervisor: &Supervisor,
     subscription: &SnapshotSubscription,
+    jobs: &native_event_job::NativeEventJobManager,
     executor: &BackgroundExecutor,
     timeout: Duration,
 ) -> bool {
     let mut terminal = Box::pin(wait_for_supervisor_terminal(supervisor, subscription));
-    let mut timer = Box::pin(executor.timer(timeout));
-    poll_fn(|cx| {
-        if let Poll::Ready(terminal) = terminal.as_mut().poll(cx) {
-            Poll::Ready(terminal)
-        } else if timer.as_mut().poll(cx).is_ready() {
-            Poll::Ready(!supervisor_is_active(supervisor))
-        } else {
-            Poll::Pending
+    let mut job_subscription = jobs.subscribe();
+    let mut job_terminal = Box::pin(async {
+        while jobs.snapshot().status.is_active() {
+            if !job_subscription.changed().await {
+                return !jobs.snapshot().status.is_active();
+            }
         }
+        true
+    });
+    let mut timer = Box::pin(executor.timer(timeout));
+    let mut capture_stopped = false;
+    let mut job_stopped = false;
+    poll_fn(|cx| {
+        if !capture_stopped && let Poll::Ready(stopped) = terminal.as_mut().poll(cx) {
+            if !stopped {
+                return Poll::Ready(false);
+            }
+            capture_stopped = true;
+        }
+        if !job_stopped && let Poll::Ready(stopped) = job_terminal.as_mut().poll(cx) {
+            if !stopped {
+                return Poll::Ready(false);
+            }
+            job_stopped = true;
+        }
+        if capture_stopped && job_stopped {
+            return Poll::Ready(true);
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(
+                !supervisor_is_active(supervisor) && !jobs.snapshot().status.is_active(),
+            );
+        }
+        Poll::Pending
     })
     .await
 }
 
 fn begin_close_when_stopped(
     supervisor: Supervisor,
+    native_jobs: native_event_job::NativeEventJobManager,
     close_state: &std::rc::Rc<std::cell::RefCell<CloseWaitState>>,
     window: &mut Window,
     cx: &mut App,
     quit: bool,
     timeout: Duration,
 ) {
-    if !supervisor_is_active(&supervisor) {
+    if !supervisor_is_active(&supervisor) && !native_jobs.snapshot().status.is_active() {
         if quit {
             cx.quit();
         } else {
@@ -319,12 +345,14 @@ fn begin_close_when_stopped(
         state.subscription = Some(subscription.clone());
     }
     supervisor.stop();
+    let _ = native_jobs.cancel();
     let executor = cx.background_executor().clone();
     let close_state_weak = std::rc::Rc::downgrade(close_state);
     let task = window.spawn(cx, async move |cx| {
-        let terminal = wait_for_supervisor_terminal_with_deadline(
+        let terminal = wait_for_owned_jobs_with_deadline(
             &supervisor,
             &subscription,
+            &native_jobs,
             &executor,
             timeout,
         )
@@ -504,7 +532,6 @@ impl CaptureWindow {
                 match result {
                     Ok(output) if output.status.success() => {
                         let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-                        this.output_dir = path.clone();
                         if let Ok(mut prefs) = this.preferences.lock() { prefs.output_dir = path; } else { this.status = "Settings are busy.".into(); cx.notify(); return; }
                         this.status = "Saving output destination…".into();
                         let shared = this.preferences.clone();
@@ -521,7 +548,22 @@ impl CaptureWindow {
         }).detach();
     }
 
-    fn show_settings(&mut self, cx: &mut App) {
+    fn observe_settings(
+        &mut self,
+        settings: &Entity<settings::SettingsWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_subscription = Some(cx.subscribe(
+            settings,
+            |this, _, _: &settings::SettingsChanged, cx| {
+                let snapshot = this.supervisor.snapshot();
+                this.sync_replay_panel(&snapshot, cx);
+                cx.notify();
+            },
+        ));
+    }
+
+    fn show_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.settings_handle {
             if handle.read(cx).is_ok() {
                 let _ = handle.update(cx, |_, window, _| window.activate_window());
@@ -538,13 +580,10 @@ impl CaptureWindow {
             .zip(self.settings_load_warning.clone());
         let supervisor = self.supervisor.clone();
         let camera_controls_handle = self.camera_controls_handle.clone();
+        let settings_bounds = Bounds::centered(None, size(px(520.), px(580.)), cx);
         if let Ok(handle) = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(520.), px(580.)),
-                    cx,
-                ))),
+                window_bounds: Some(WindowBounds::Windowed(settings_bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Settings".into()),
                     ..Default::default()
@@ -562,6 +601,10 @@ impl CaptureWindow {
                 })
             },
         ) {
+            if let Ok(shell) = handle.read(cx) {
+                let settings = shell.settings.clone();
+                self.observe_settings(&settings, cx);
+            }
             self.settings_handle = Some(handle);
             if runtime_probe::enabled() {
                 runtime_probe::notify();
@@ -574,7 +617,6 @@ impl CaptureWindow {
     }
 
     fn fit_preview(&mut self, cx: &mut Context<Self>) {
-        self.fit_preview = true;
         if let Ok(mut preferences) = self.preferences.lock() {
             preferences.fit_to_window = true;
         }
@@ -642,6 +684,7 @@ impl CaptureWindow {
     fn close_when_stopped(&mut self, window: &mut Window, cx: &mut App, quit: bool) {
         begin_close_when_stopped(
             self.supervisor.clone(),
+            self.replay_analysis.read(cx).native_jobs(),
             &self.close_state,
             window,
             cx,
@@ -775,6 +818,7 @@ impl CaptureWindow {
             return;
         };
         self.selected_source = source;
+        self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -808,13 +852,60 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
-        match replay_selection::ReplayRequest::from_external_paths(paths.paths()) {
-            Ok(request) => self.begin_validated(Source::Replay, Some(request), cx),
-            Err(error) => {
-                self.status = error.to_string();
-                cx.notify();
+        let paths = paths.paths().to_vec();
+        self.status = "Checking the selected MCAP recording…".into();
+        self.select_replay(cx, move || {
+            Ok(
+                match replay_selection::ReplayRequest::from_external_paths(&paths) {
+                    Ok(request) => replay_selection::PickerOutcome::Selected(request),
+                    Err(error) => replay_selection::PickerOutcome::Rejected(error),
+                },
+            )
+        });
+    }
+
+    fn finish_replay_selection(
+        &mut self,
+        generation: u64,
+        result: Result<replay_selection::PickerOutcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.replay_selection_generation || self.close_state.borrow().pending {
+            return;
+        }
+        match result {
+            Ok(replay_selection::PickerOutcome::Selected(request)) => {
+                self.begin_validated(Source::Replay, Some(request), cx)
+            }
+            Ok(replay_selection::PickerOutcome::Cancelled) => {
+                self.status = "Replay file selection cancelled.".into();
+            }
+            Ok(replay_selection::PickerOutcome::Rejected(error)) => self.status = error.to_string(),
+            Ok(replay_selection::PickerOutcome::Failed(error)) | Err(error) => {
+                self.status = format!("Replay file selection failed: {error}");
             }
         }
+        cx.notify();
+    }
+
+    fn select_replay(
+        &mut self,
+        cx: &mut Context<Self>,
+        operation: impl FnOnce() -> Result<replay_selection::PickerOutcome, String> + Send + 'static,
+    ) {
+        self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
+        let generation = self.replay_selection_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { operation() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_replay_selection(generation, result, cx)
+            });
+        })
+        .detach();
     }
 
     fn open_recording(&mut self, cx: &mut Context<Self>) {
@@ -834,51 +925,24 @@ impl CaptureWindow {
                 return;
             }
         };
-        let picker = match replay_selection::ReplayPicker::new(output_directory) {
-            Ok(picker) => picker,
-            Err(error) => {
-                self.status = format!("Replay destination is unavailable: {error}");
+        self.status = "Choose an MCAP recording…".into();
+        self.select_replay(cx, move || {
+            let picker = replay_selection::ReplayPicker::new(output_directory)
+                .map_err(|error| format!("Replay destination is unavailable: {error}"))?;
+            picker.choose().map_err(|error| error.to_string())
+        });
+    }
+
+    fn sync_replay_panel(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
+        let export_directory = match self.preferences.lock() {
+            Ok(settings) => settings.output_dir.clone(),
+            Err(_) => {
+                self.status =
+                    "Settings are unavailable; replay export destination cannot be updated.".into();
                 cx.notify();
                 return;
             }
         };
-        let start_directory = picker.start_directory().to_path_buf();
-        self.status = format!(
-            "Choose an MCAP recording from {}…",
-            start_directory.display()
-        );
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { picker.choose() })
-                .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(replay_selection::PickerOutcome::Selected(request)) => {
-                    this.begin_validated(Source::Replay, Some(request), cx)
-                }
-                Ok(replay_selection::PickerOutcome::Cancelled) => {
-                    this.status = "Replay file selection cancelled.".into();
-                    cx.notify();
-                }
-                Ok(replay_selection::PickerOutcome::Rejected(error)) => {
-                    this.status = error.to_string();
-                    cx.notify();
-                }
-                Ok(replay_selection::PickerOutcome::Failed(error)) => {
-                    this.status = format!("Replay file picker failed: {error}");
-                    cx.notify();
-                }
-                Err(error) => {
-                    this.status = format!("Could not launch replay file picker: {error}");
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    fn sync_replay_panel(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
         let host = replay_analysis_ui::ReplayHostContext {
             source: self.source,
             live_session_active: self.source != Source::Replay
@@ -895,7 +959,7 @@ impl CaptureWindow {
                 .as_ref()
                 .map(|ready| ready.generation.0),
             replay_analysis_error: replay_analysis_failure(self.source, snapshot),
-            export_directory: self.output_dir.clone(),
+            export_directory,
         };
         let panel = self.replay_analysis.clone();
         let supervisor = self.supervisor.clone();
@@ -934,14 +998,10 @@ impl CaptureWindow {
 
     fn begin(&mut self, source: Source, input: Option<PathBuf>, cx: &mut Context<Self>) {
         let replay = match (source, input) {
-            (Source::Replay, Some(path)) => match replay_selection::ReplayRequest::validate(path) {
-                Ok(request) => Some(request),
-                Err(error) => {
-                    self.status = error.to_string();
-                    cx.notify();
-                    return;
-                }
-            },
+            (Source::Replay, Some(path)) => {
+                self.receive_replay_drop(&ExternalPaths(vec![path].into()), cx);
+                return;
+            }
             (Source::Replay, None) => {
                 self.status = "Replay requires a validated MCAP recording.".into();
                 cx.notify();
@@ -971,6 +1031,7 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
+        self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
         let replay_path = match (source, replay) {
             (Source::Replay, Some(request)) => Some(request.path().to_path_buf()),
             (Source::Replay, None) => {
@@ -1038,6 +1099,7 @@ impl CaptureWindow {
         };
         match self.supervisor.start_source(launch, Some(source)) {
             Ok(()) => {
+                self.command_state.begin_source(source);
                 self.output_path = output.clone();
                 self.replay_path = replay_path.clone();
                 self.source = source;
@@ -1369,7 +1431,7 @@ impl Render for CaptureWindow {
                             p,
                             false,
                             cx.listener(|this, _, _, cx| this.refresh(cx)),
-                            !active && !self.refresh_pending,
+                            !active,
                         ),
                         "refresh-devices",
                         self.layout_observations.clone(),
@@ -2236,10 +2298,6 @@ fn main() {
         };
     let selected_source = source_from_default(settings_value.default_source);
     let settings = std::sync::Arc::new(std::sync::Mutex::new(settings_value));
-    let output_dir = settings
-        .lock()
-        .map(|v| v.output_dir.clone())
-        .unwrap_or_else(|_| settings::Settings::default().output_dir);
     let global_capture =
         std::rc::Rc::new(std::cell::RefCell::new(None::<WindowHandle<CaptureWindow>>));
     let action_capture = global_capture.clone();
@@ -2363,12 +2421,14 @@ fn main() {
                         eprintln!("GPUI text backend: PASS, {} distinct glyphs", glyphs.len());
                     }
                     let supervisor = Supervisor::new();
+                    let replay_analysis = cx.new(|cx| replay_analysis_ui::ReplayAnalysisPanel::new(cx));
+                    let closing_native_jobs = replay_analysis.read(cx).native_jobs();
                     let closing_supervisor = supervisor.clone();
                     let close_state =
                         std::rc::Rc::new(std::cell::RefCell::new(CloseWaitState::default()));
                     let close_state_weak = std::rc::Rc::downgrade(&close_state);
                     window.on_window_should_close(cx, move |window, cx| {
-                        if !supervisor_is_active(&closing_supervisor) {
+                        if !supervisor_is_active(&closing_supervisor) && !closing_native_jobs.snapshot().status.is_active() {
                             return true;
                         }
                         let Some(close_state) = close_state_weak.upgrade() else {
@@ -2376,6 +2436,7 @@ fn main() {
                         };
                         begin_close_when_stopped(
                             closing_supervisor.clone(),
+                            closing_native_jobs.clone(),
                             &close_state,
                             window,
                             cx,
@@ -2393,8 +2454,6 @@ fn main() {
                     });
                     let focus_handle = cx.focus_handle();
                     focus_handle.focus(window, cx);
-                    let replay_analysis =
-                        cx.new(|cx| replay_analysis_ui::ReplayAnalysisPanel::new(cx));
                     let telemetry = cx.new(|cx| telemetry_ui::TelemetryPanel::new(window, cx));
                     let replay_subscription = cx.observe(&replay_analysis, |this: &mut CaptureWindow, panel, cx| {
                         let supervisor = this.supervisor.clone();
@@ -2454,12 +2513,11 @@ fn main() {
                         ),
                         device: "Not checked".into(),
                         device_available: false,
-                        refresh_pending: false,
-                        output_dir,
                         settings_load_warning,
                         settings_recovery_path,
                         preferences: settings.clone(),
                         settings_handle: None,
+                        settings_subscription: None,
                         camera_controls_handle,
                         supervisor,
                         _snapshot_subscription: snapshot_subscription,
@@ -2469,10 +2527,10 @@ fn main() {
                         replay_analysis,
                         telemetry,
                         selected_source,
+                        replay_selection_generation: 0,
                         command_state: command_state::CommandState::default(),
                         preview_paused: false,
                         frozen_frame: None,
-                        fit_preview: settings.lock().map(|v| v.fit_to_window).unwrap_or(true),
                         show_event_view: true,
                         show_telemetry_details: false,
                         show_error_details: false,
@@ -2576,18 +2634,16 @@ mod replay_drop_tests {
                         focus_handle.focus(window, view_cx);
                         let subscription = supervisor.subscribe();
                         let task = view_cx.spawn(async move |_, _| {});
-                        let output_dir = preferences.lock().unwrap().output_dir.clone();
                         CaptureWindow {
                             status: "Ready".into(),
                             focus_handle,
                             device: "Not checked".into(),
                             device_available: false,
-                            refresh_pending: false,
-                            output_dir,
                             preferences,
                             settings_load_warning: None,
                             settings_recovery_path: None,
                             settings_handle: None,
+                            settings_subscription: None,
                             camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
                             supervisor: supervisor.clone(),
                             _snapshot_subscription: subscription,
@@ -2601,10 +2657,10 @@ mod replay_drop_tests {
                             telemetry: view_cx
                                 .new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
                             selected_source: Source::Camera,
+                            replay_selection_generation: 0,
                             command_state: super::command_state::CommandState::default(),
                             preview_paused: false,
                             frozen_frame: None,
-                            fit_preview: true,
                             show_event_view: true,
                             show_telemetry_details: false,
                             show_error_details: false,
@@ -3069,7 +3125,6 @@ mod responsive_layout_tests {
             focus_handle.focus(window, view_cx);
             let subscription = supervisor.subscribe();
             let task = view_cx.spawn(async move |_, _| {});
-            let output_dir = preferences.lock().unwrap().output_dir.clone();
             let replay_analysis =
                 view_cx.new(|cx| crate::replay_analysis_ui::ReplayAnalysisPanel::new(cx));
             let telemetry = view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx));
@@ -3078,12 +3133,11 @@ mod responsive_layout_tests {
                 focus_handle,
                 device: "Not checked".into(),
                 device_available: false,
-                refresh_pending: false,
-                output_dir,
                 preferences,
                 settings_load_warning: None,
                 settings_recovery_path: None,
                 settings_handle: None,
+                settings_subscription: None,
                 camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
                 supervisor,
                 _snapshot_subscription: subscription,
@@ -3093,10 +3147,10 @@ mod responsive_layout_tests {
                 replay_analysis,
                 telemetry,
                 selected_source: Source::Synthetic,
+                replay_selection_generation: 0,
                 command_state: crate::command_state::CommandState::default(),
                 preview_paused: false,
                 frozen_frame: None,
-                fit_preview: true,
                 show_event_view: true,
                 show_telemetry_details: false,
                 show_error_details: false,
@@ -3342,18 +3396,16 @@ mod responsive_layout_tests {
                 focus_handle.focus(window, view_cx);
                 let subscription = supervisor.subscribe();
                 let task = view_cx.spawn(async move |_, _| {});
-                let output_dir = preferences.lock().unwrap().output_dir.clone();
                 CaptureWindow {
                     status: "Camera diagnostic fixture".into(),
                     focus_handle,
                     device: "Not checked".into(),
                     device_available: false,
-                    refresh_pending: false,
-                    output_dir,
                     preferences,
                     settings_load_warning: None,
                     settings_recovery_path: None,
                     settings_handle: None,
+                    settings_subscription: None,
                     camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
                     supervisor,
                     _snapshot_subscription: subscription,
@@ -3367,10 +3419,10 @@ mod responsive_layout_tests {
                     telemetry: view_cx
                         .new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
                     selected_source: Source::Camera,
+                    replay_selection_generation: 0,
                     command_state: crate::command_state::CommandState::default(),
                     preview_paused: false,
                     frozen_frame: None,
-                    fit_preview: true,
                     show_event_view: true,
                     show_telemetry_details: false,
                     show_error_details: false,

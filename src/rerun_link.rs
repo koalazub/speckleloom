@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use crate::process_supervisor::{NotificationRegistry, SnapshotSubscription};
 use prophesee_events::viewer_control::{ControlError, PlaybackCursor, ViewerConnection};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,20 +14,6 @@ pub enum LinkStatus {
     Connecting,
     Following { sensor_time_us: u64 },
     Waiting(String),
-}
-
-impl LinkStatus {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Independent => "Playback independent".into(),
-            Self::Connecting => "Linking source and sensor clock".into(),
-            Self::Following { sensor_time_us } => format!(
-                "Linked to Capture · sensor {:.6} s · {sensor_time_us} µs",
-                *sensor_time_us as f64 / 1_000_000.0
-            ),
-            Self::Waiting(message) => format!("Link waiting · {message}"),
-        }
-    }
 }
 
 struct LinkState {
@@ -41,6 +28,7 @@ struct LinkState {
 struct Shared {
     state: Mutex<LinkState>,
     wake: Condvar,
+    notifications: Arc<NotificationRegistry>,
 }
 
 pub struct PlaybackLink {
@@ -59,6 +47,7 @@ impl PlaybackLink {
                 closed: false,
             }),
             wake: Condvar::new(),
+            notifications: Arc::new(NotificationRegistry::default()),
         });
         let worker = Arc::clone(&shared);
         if let Err(error) = thread::Builder::new()
@@ -83,6 +72,12 @@ impl PlaybackLink {
             LinkStatus::Independent
         };
         self.shared.wake.notify_one();
+        drop(state);
+        self.shared.notifications.notify();
+    }
+
+    pub fn subscribe(&self) -> SnapshotSubscription {
+        self.shared.notifications.subscribe()
     }
 
     pub fn enabled(&self) -> bool {
@@ -125,6 +120,7 @@ impl Drop for PlaybackLink {
             .expect("playback state poisoned")
             .closed = true;
         self.shared.wake.notify_one();
+        self.shared.notifications.notify();
     }
 }
 
@@ -178,10 +174,27 @@ fn run(shared: Arc<Shared>) {
         };
         let mut state = shared.state.lock().expect("playback state poisoned");
         if state.generation == generation && !state.closed && state.last_submitted == Some(cursor) {
+            let changed = state.status != status;
             state.status = status;
-            if retry && state.pending.is_none() {
+            let wait_for_retry = retry && state.pending.is_none();
+            if wait_for_retry {
                 state.pending = Some(cursor);
-                drop(shared.wake.wait_timeout(state, Duration::from_millis(100)));
+            }
+            drop(state);
+            if changed {
+                shared.notifications.notify();
+            }
+            if wait_for_retry {
+                let state = shared.state.lock().expect("playback state poisoned");
+                drop(
+                    shared
+                        .wake
+                        .wait_timeout_while(state, Duration::from_millis(100), |state| {
+                            !state.closed
+                                && state.generation == generation
+                                && state.pending == Some(cursor)
+                        }),
+                );
             }
         }
     }
@@ -199,6 +212,21 @@ mod tests {
         assert!(state.target.is_none());
         assert!(state.pending.is_none());
         assert_eq!(state.status, LinkStatus::Independent);
+    }
+
+    #[test]
+    fn rerun_link_worker_status_wakes_an_idle_subscriber() {
+        let link = PlaybackLink::new();
+        let subscription = link.subscribe();
+        assert!(subscription.wait_timeout(Duration::ZERO));
+        link.configure(Some((
+            PathBuf::from("recording.mcap"),
+            "http://remote.invalid:9876".into(),
+        )));
+        assert!(subscription.wait_timeout(Duration::ZERO));
+        link.submit(100, false);
+        assert!(subscription.wait_timeout(Duration::from_secs(2)));
+        assert!(matches!(link.status(), LinkStatus::Waiting(_)));
     }
 
     #[test]

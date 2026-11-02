@@ -69,16 +69,14 @@ impl SensorTimeRange {
         })
     }
 
+    #[cfg(test)]
     pub fn contains(self, sensor_time_us: u64) -> bool {
         sensor_time_us >= self.start_us && u128::from(sensor_time_us) < self.end_us_exclusive
     }
 
+    #[cfg(test)]
     pub fn contains_boundary(self, sensor_time_us: u128) -> bool {
         sensor_time_us >= u128::from(self.start_us) && sensor_time_us <= self.end_us_exclusive
-    }
-
-    pub fn duration_us(self) -> u128 {
-        self.end_us_exclusive - u128::from(self.start_us)
     }
 
     pub fn includes(self, other: Self) -> bool {
@@ -86,6 +84,7 @@ impl SensorTimeRange {
             && other.end_us_exclusive <= self.end_us_exclusive
     }
 
+    #[cfg(test)]
     pub fn last_sensor_time_us(self) -> u64 {
         (self.end_us_exclusive - 1) as u64
     }
@@ -2011,6 +2010,7 @@ impl ReplayAnalysisController {
         true
     }
 
+    #[cfg(test)]
     pub fn receive_result(&mut self, result: ReplayAnalysisResult) -> bool {
         self.receive_result_with_preview(result, None)
     }
@@ -2638,6 +2638,7 @@ pub struct ReplayAnalysisPanel {
     native_event_job_snapshot: native_event_job::NativeEventJobSnapshot,
     native_event_job_task: Option<gpui::Task<()>>,
     rerun_link: crate::rerun_link::PlaybackLink,
+    _rerun_link_task: gpui::Task<()>,
     editing_filter: Option<ReplayFilterField>,
     edit_buffer: String,
     edit_pristine: bool,
@@ -2650,6 +2651,15 @@ pub struct ReplayAnalysisPanel {
 
 impl ReplayAnalysisPanel {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let rerun_link = crate::rerun_link::PlaybackLink::new();
+        let subscription = rerun_link.subscribe();
+        let rerun_link_task = cx.spawn(async move |this, cx| {
+            while subscription.changed().await {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
         Self {
             controller: ReplayAnalysisController::default(),
             supervisor: None,
@@ -2665,7 +2675,8 @@ impl ReplayAnalysisPanel {
             ),
             native_event_job_snapshot: native_event_job::NativeEventJobSnapshot::default(),
             native_event_job_task: None,
-            rerun_link: crate::rerun_link::PlaybackLink::new(),
+            rerun_link,
+            _rerun_link_task: rerun_link_task,
             editing_filter: None,
             edit_buffer: String::new(),
             edit_pristine: false,
@@ -2687,6 +2698,10 @@ impl ReplayAnalysisPanel {
 
     pub fn set_supervisor(&mut self, supervisor: crate::process_supervisor::Supervisor) {
         self.supervisor = Some(supervisor);
+    }
+
+    pub fn native_jobs(&self) -> native_event_job::NativeEventJobManager {
+        self.native_event_job.clone()
     }
 
     pub fn set_native_source_path(&mut self, source_path: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -2909,6 +2924,7 @@ impl ReplayAnalysisPanel {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn accept_timeline(
         &mut self,
         generation: ReplaySessionGeneration,
@@ -2942,6 +2958,7 @@ impl ReplayAnalysisPanel {
         result
     }
 
+    #[cfg(test)]
     pub fn take_requests(&mut self) -> Vec<ReplayAnalysisRequest> {
         self.controller.take_requests()
     }
@@ -2959,6 +2976,7 @@ impl ReplayAnalysisPanel {
         received
     }
 
+    #[cfg(test)]
     pub fn receive_result(&mut self, result: ReplayAnalysisResult, cx: &mut Context<Self>) -> bool {
         self.receive_result_with_preview(result, None, cx)
     }

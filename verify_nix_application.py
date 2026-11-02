@@ -1044,7 +1044,6 @@ def verify_native_window_and_menus(
     launch_log = work / "gui-window.log"
     gui_env = env.copy()
     gui_env["PROPHESEE_TEXT_DIAGNOSTIC"] = "1"
-    gui_env["PROPHESEE_DISABLE_AUTO_PREVIEW"] = "1"
     with NativeUIHelper(work / "native-window-observer", home, timeout=20) as observer:
         try:
             observer.preflight()

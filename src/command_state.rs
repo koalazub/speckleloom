@@ -27,6 +27,10 @@ enum PendingRecording {
 }
 
 impl CommandState {
+    pub fn begin_source(&mut self, source: Source) {
+        self.reset(Some(source), None);
+    }
+
     pub fn source_generation(&self) -> Option<u64> {
         self.generation
     }
@@ -43,6 +47,7 @@ impl CommandState {
         self.recording_path.as_deref()
     }
 
+    #[cfg(test)]
     pub fn rerun_phase(&self) -> Option<capture_protocol::wire::VisualizationPhase> {
         self.rerun_phase
     }
@@ -558,6 +563,37 @@ mod tests {
             state.recording_phase(),
             Some(capture_protocol::wire::RecordingPhase::Recording)
         );
+    }
+
+    #[test]
+    fn explicit_launch_accepts_fresh_generations_without_a_starting_snapshot() {
+        let mut state = CommandState::default();
+        state.reconcile(&snapshot(
+            90,
+            capture_protocol::wire::RecordingPhase::Recording,
+            true,
+        ));
+        state.request_preview(false);
+        state.begin_source(Source::Synthetic);
+        state.reconcile(&snapshot(
+            1,
+            capture_protocol::wire::RecordingPhase::Idle,
+            false,
+        ));
+        assert_eq!(state.source_generation(), Some(1));
+        assert_eq!(state.preview_paused(), Some(false));
+        assert!(!state.preview_pending());
+        assert_eq!(
+            state.recording_phase(),
+            Some(capture_protocol::wire::RecordingPhase::Idle)
+        );
+        state.reconcile(&snapshot(
+            0,
+            capture_protocol::wire::RecordingPhase::Recording,
+            true,
+        ));
+        assert_eq!(state.source_generation(), Some(1));
+        assert_eq!(state.preview_paused(), Some(false));
     }
 
     #[test]

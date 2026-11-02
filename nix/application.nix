@@ -113,10 +113,10 @@ let
       def require-stopped [] {
         let commands = (checked "Read running applications" { /bin/ps -axo command= })
         let running = ($commands | lines | where {|command|
-          $command =~ '^/Applications/Prophesee Capture[.]app/Contents/MacOS/prophesee-gpui( |$)'
+          $command =~ '/Applications/Prophesee Capture[.]app/Contents/(MacOS/|Resources/(capture_worker|record)[.]py( |$))'
         })
         if ($running | length) > 0 {
-          error make {msg: "Quit Prophesee Capture before installing. Recording processes will not be terminated."}
+          error make {msg: "Quit Prophesee Capture with its application menu and wait for all capture/export workers to exit before installing. Running processes will not be terminated."}
         }
       }
 
@@ -127,7 +127,6 @@ let
       checked "Verify Nix bundle signature" { /usr/bin/codesign --verify --deep --strict $source }
       if ($destination | path exists --no-symlink) {
         checked "Verify previous bundle signature" { /usr/bin/codesign --verify --deep --strict $destination }
-        checked "Request normal application quit" { ${applicationControl}/bin/application-control quit $destination }
       }
       require-stopped
       let staging = (mktemp --directory --tmpdir-path /Applications '.prophesee-install.XXXXXXXX')

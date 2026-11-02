@@ -120,13 +120,7 @@ impl Settings {
         home.join("Library/Application Support/Prophesee Capture/settings.conf")
     }
 
-    pub fn load() -> Self {
-        match Self::load_outcome_from(&Self::file_path()) {
-            Ok(Some(settings)) => settings,
-            Ok(None) | Err(_) => Self::default(),
-        }
-    }
-
+    #[cfg(test)]
     pub fn load_from(path: &std::path::Path) -> Option<Self> {
         Self::load_outcome_from(path).ok().flatten()
     }
@@ -207,10 +201,6 @@ impl Settings {
         Ok(Some(settings))
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        self.save_to(&Self::file_path())
-    }
-
     pub fn save_shared(shared: &Arc<Mutex<Self>>) -> Result<(), String> {
         Self::save_shared_to(shared, &Self::file_path())
     }
@@ -242,6 +232,7 @@ impl Settings {
         latest.recover_to_unlocked(path)
     }
 
+    #[cfg(test)]
     pub fn recover_to(&self, path: &std::path::Path) -> Result<PathBuf, String> {
         let _guard = SAVE_LOCK
             .get_or_init(|| Mutex::new(()))
@@ -250,6 +241,7 @@ impl Settings {
         self.recover_to_unlocked(path)
     }
 
+    #[cfg(test)]
     pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
         let _guard = SAVE_LOCK
             .get_or_init(|| Mutex::new(()))
@@ -367,6 +359,10 @@ pub struct SettingsWindow {
     _subscriptions: Vec<gpui::Subscription>,
 }
 
+pub struct SettingsChanged;
+
+impl gpui::EventEmitter<SettingsChanged> for SettingsWindow {}
+
 impl SettingsWindow {
     pub fn new(
         shared: Arc<Mutex<Settings>>,
@@ -377,7 +373,7 @@ impl SettingsWindow {
         Self::new_with_path(shared, recovery, Settings::file_path(), window, cx)
     }
 
-    fn new_with_path(
+    pub(crate) fn new_with_path(
         shared: Arc<Mutex<Settings>>,
         recovery: Option<(PathBuf, String)>,
         file_path: PathBuf,
@@ -457,6 +453,7 @@ impl SettingsWindow {
         candidate.validate()?;
         *value = candidate;
         drop(value);
+        cx.emit(SettingsChanged);
         let shared = self.shared.clone();
         let file_path = self.file_path.clone();
         self.message = "Saving preferences…".into();
@@ -508,6 +505,7 @@ impl SettingsWindow {
                 Ok(output) if output.status.success() => {
                     let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
                     if let Ok(mut value) = this.shared.lock() { value.output_dir = path; } else { this.message = "Settings are busy.".into(); cx.notify(); return; }
+                    cx.emit(SettingsChanged);
                     let shared = this.shared.clone();
                     let file_path = this.file_path.clone();
                     this.message = "Saving destination…".into();

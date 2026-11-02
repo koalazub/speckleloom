@@ -36,9 +36,6 @@ re_chunk = "=0.36.3"
 re_log_encoding = { version = "=0.36.3", default-features = false, features = ["decoder"] }
 re_log_types = "=0.36.3"
 
-[build-dependencies]
-flatbuffers = "=25.12.19"
-
 [features]
 hardware-tests = []
 

@@ -166,6 +166,7 @@ impl ReplayPicker {
         resolve_start_directory(&output_directory).map(|start_directory| Self { start_directory })
     }
 
+    #[cfg(test)]
     pub fn start_directory(&self) -> &Path {
         &self.start_directory
     }

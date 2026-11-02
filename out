@@ -1,9 +1,0 @@
-Traceback (most recent call last):
-  File "/Users/koalazub/projects/prophesee-gpui/package_macos.py", line 180, in <module>
-    main()
-    ~~~~^^
-  File "/Users/koalazub/projects/prophesee-gpui/package_macos.py", line 112, in main
-    runtime_binaries = embed_python()
-  File "/Users/koalazub/projects/prophesee-gpui/package_macos.py", line 52, in embed_python
-    raise RuntimeError(f"Run packaging with evkit Python: missing {package}")
-RuntimeError: Run packaging with evkit Python: missing numpy

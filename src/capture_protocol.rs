@@ -37,7 +37,6 @@ pub struct DeviceIdentity {
 pub enum DeviceStatus {
     Connected(DeviceIdentity),
     Disconnected(DeviceIdentity),
-    Unavailable(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -188,7 +187,7 @@ pub fn decode_size_prefixed(
     bytes: &[u8],
     last_sequence: &mut u64,
 ) -> Result<Message, ProtocolError> {
-    if bytes.len() < 8 {
+    if bytes.len() < 12 {
         return Err(ProtocolError::InvalidLength);
     }
     if bytes.len() > MAX_ENVELOPE_BYTES + std::mem::size_of::<u32>() {
@@ -515,6 +514,22 @@ mod tests {
                 bytes.len() - 4
             );
             assert!(flatbuffers::buffer_has_identifier(&bytes, "PCAP", true));
+        }
+    }
+
+    #[test]
+    fn truncated_direct_envelopes_are_rejected_without_consuming_sequence() {
+        for length in 0..12 {
+            let mut bytes = vec![0; length];
+            if length >= 4 {
+                bytes[..4].copy_from_slice(&((length - 4) as u32).to_le_bytes());
+            }
+            let mut sequence = 19;
+            assert!(matches!(
+                decode_size_prefixed(&bytes, &mut sequence),
+                Err(ProtocolError::InvalidLength)
+            ));
+            assert_eq!(sequence, 19);
         }
     }
 

@@ -34,6 +34,7 @@ fn persisted_defaults_select_idle_actions_and_active_sessions_reject_overrides()
 fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     cx: &mut gpui::TestAppContext,
 ) {
+    cx.executor().allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("preferences.conf");
     let mut stored = settings::Settings::default();
@@ -60,12 +61,11 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             focus_handle,
             device: "Not checked".into(),
             device_available: false,
-            refresh_pending: false,
-            output_dir: window_preferences.lock().unwrap().output_dir.clone(),
             preferences: window_preferences.clone(),
             settings_load_warning: None,
             settings_recovery_path: None,
             settings_handle: None,
+            settings_subscription: None,
             camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
             supervisor: window_supervisor.clone(),
             _snapshot_subscription: window_supervisor.subscribe(),
@@ -75,10 +75,10 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             replay_analysis,
             telemetry,
             selected_source,
+            replay_selection_generation: 0,
             command_state: command_state::CommandState::default(),
             preview_paused: false,
             frozen_frame: None,
-            fit_preview: true,
             show_event_view: true,
             show_telemetry_details: false,
             show_error_details: false,
@@ -146,4 +146,43 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             .default_source,
         settings::DefaultSource::Replay
     );
+    let editor_preferences = preferences.clone();
+    let editor_path = path.clone();
+    let editor = window_cx.update(|window, app| {
+        app.new(|cx| {
+            settings::SettingsWindow::new_with_path(
+                editor_preferences,
+                None,
+                editor_path,
+                window,
+                cx,
+            )
+        })
+    });
+    capture.update(window_cx, |view, cx| view.observe_settings(&editor, cx));
+    let destination = directory.path().join("new-output");
+    editor.update(window_cx, |settings, cx| {
+        settings
+            .apply(None, None, Some(destination.clone()), None, cx)
+            .unwrap()
+    });
+    window_cx.run_until_parked();
+    let export_directory = capture.read_with(window_cx, |view, cx| {
+        view.replay_analysis
+            .read(cx)
+            .controller()
+            .host_context()
+            .export_directory
+    });
+    assert_eq!(export_directory, destination);
+    let export_path =
+        native_event_job::export_output_path(Path::new("source.mcap"), &export_directory).unwrap();
+    assert_eq!(export_path.parent(), Some(destination.as_path()));
+    capture.update(window_cx, |view, cx| {
+        view.replay_selection_generation = 9;
+        view.status = "newer selection".into();
+        view.finish_replay_selection(8, Ok(replay_selection::PickerOutcome::Cancelled), cx);
+        assert_eq!(view.status, "newer selection");
+        assert_eq!(view.supervisor.snapshot().phase, Phase::Idle);
+    });
 }

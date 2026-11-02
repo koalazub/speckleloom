@@ -53,7 +53,6 @@ class Session:
             "TMPDIR": str(root),
             "LANG": "en_US.UTF-8",
             "PROPHESEE_UI_TEST_DIR": str(self.channel),
-            "PROPHESEE_DISABLE_AUTO_PREVIEW": "1",
         }
         self.child = subprocess.Popen(
             [str(app / "Contents/MacOS/prophesee-gpui")],

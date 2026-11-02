@@ -217,6 +217,8 @@ pub struct NativePreview {
     accumulation_ms: u32,
     bucket_us: u64,
     bucket_count: usize,
+    x_cells: Vec<usize>,
+    y_offsets: Vec<usize>,
     positive: Vec<u32>,
     negative: Vec<u32>,
     last_bucket: Option<u64>,
@@ -259,6 +261,11 @@ impl NativePreview {
             .ok_or_else(|| "preview histogram byte size overflow".to_owned())?;
         let minimum_bytes = size_of::<Self>()
             .checked_add(histogram_bytes)
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    (sensor_width as usize + sensor_height as usize) * size_of::<usize>(),
+                )
+            })
             .and_then(|bytes| bytes.checked_add(cells))
             .and_then(|bytes| bytes.checked_add(size_of::<NativePreviewFrame>()))
             .ok_or_else(|| "preview memory size overflow".to_owned())?;
@@ -275,6 +282,21 @@ impl NativePreview {
             .try_reserve_exact(histogram_entries)
             .map_err(|error| format!("cannot reserve OFF preview histogram: {error}"))?;
         negative.resize(histogram_entries, 0);
+        let mut x_cells = Vec::new();
+        x_cells
+            .try_reserve_exact(sensor_width as usize)
+            .map_err(|error| format!("cannot reserve preview column mapping: {error}"))?;
+        x_cells.extend(
+            (0..sensor_width)
+                .map(|x| (u64::from(x) * u64::from(width) / u64::from(sensor_width)) as usize),
+        );
+        let mut y_offsets = Vec::new();
+        y_offsets
+            .try_reserve_exact(sensor_height as usize)
+            .map_err(|error| format!("cannot reserve preview row mapping: {error}"))?;
+        y_offsets.extend((0..sensor_height).map(|y| {
+            (u64::from(y) * u64::from(height) / u64::from(sensor_height)) as usize * width as usize
+        }));
         let preview = Self {
             sensor_width,
             sensor_height,
@@ -283,6 +305,8 @@ impl NativePreview {
             accumulation_ms,
             bucket_us,
             bucket_count,
+            x_cells,
+            y_offsets,
             positive,
             negative,
             last_bucket: None,
@@ -308,35 +332,48 @@ impl NativePreview {
         if batch.events.len() > MAX_NATIVE_BATCH_EVENTS {
             return Err("event batch exceeds the native preview limit".to_owned());
         }
-        if let Some(previous_clock) = self.sensor_clock_us {
-            if batch.sensor_clock_us < previous_clock {
-                return Err("sensor clock regressed; reset the preview before reuse".to_owned());
-            }
+        if let Some(previous_clock) = self.sensor_clock_us
+            && batch.sensor_clock_us < previous_clock
+        {
+            return Err("sensor clock regressed; reset the preview before reuse".to_owned());
         }
         let mut previous_event_t_us = self.last_event_t_us;
         for event in &batch.events {
             if u32::from(event.x) >= self.sensor_width || u32::from(event.y) >= self.sensor_height {
                 return Err("event coordinates are outside sensor geometry".to_owned());
             }
-            if let Some(previous) = previous_event_t_us {
-                if event.t_us < previous {
-                    return Err(
-                        "event timestamps regressed; reset the preview before reuse".to_owned()
-                    );
-                }
+            if let Some(previous) = previous_event_t_us
+                && event.t_us < previous
+            {
+                return Err("event timestamps regressed; reset the preview before reuse".to_owned());
+            }
+            if event.t_us > batch.sensor_clock_us {
+                return Err("event timestamp exceeds the batch sensor clock".to_owned());
             }
             previous_event_t_us = Some(event.t_us);
         }
-        for event in &batch.events {
-            let bucket = event.t_us / self.bucket_us;
-            self.advance_to_bucket(bucket);
-            let x = (u64::from(event.x) * u64::from(self.width) / u64::from(self.sensor_width))
-                as usize;
-            let y = (u64::from(event.y) * u64::from(self.height) / u64::from(self.sensor_height))
-                as usize;
-            let cell = y * self.width as usize + x;
-            let slot = (bucket % self.bucket_count as u64) as usize;
-            let index = slot * self.width as usize * self.height as usize + cell;
+        let cells = self.width as usize * self.height as usize;
+        let current_bucket = batch.sensor_clock_us / self.bucket_us;
+        let oldest_bucket = current_bucket.saturating_sub(self.bucket_count as u64 - 1);
+        let window_start_us = oldest_bucket * self.bucket_us;
+        let mut bucket_end_us = Some(0);
+        let mut slot_offset = 0;
+        for event in batch
+            .events
+            .iter()
+            .filter(|event| event.t_us >= window_start_us)
+        {
+            if bucket_end_us.is_some_and(|end| event.t_us >= end) {
+                let bucket = event.t_us / self.bucket_us;
+                self.advance_to_bucket(bucket);
+                slot_offset = (bucket % self.bucket_count as u64) as usize * cells;
+                bucket_end_us = bucket
+                    .checked_add(1)
+                    .and_then(|next| next.checked_mul(self.bucket_us));
+            }
+            let index = slot_offset
+                + self.y_offsets[usize::from(event.y)]
+                + self.x_cells[usize::from(event.x)];
             let counts = if event.on {
                 &mut self.positive
             } else {
@@ -344,6 +381,7 @@ impl NativePreview {
             };
             counts[index] = counts[index].saturating_add(1);
         }
+        self.advance_to_bucket(current_bucket);
         self.last_event_t_us = previous_event_t_us;
         self.sensor_clock_us = Some(batch.sensor_clock_us);
         self.received_at = Some(batch.received_at);
@@ -368,19 +406,27 @@ impl NativePreview {
             .try_reserve_exact(cells)
             .map_err(|error| format!("cannot reserve preview frame pixels: {error}"))?;
         pixels.resize(cells, 0);
-        for (cell, pixel) in pixels.iter_mut().enumerate() {
-            let mut positive = 0_u64;
-            let mut negative = 0_u64;
+        for (block, output) in pixels.chunks_mut(1024).enumerate() {
+            let mut balances = [0_i64; 1024];
+            let offset = block * 1024;
             for bucket in 0..self.bucket_count {
-                let index = bucket * cells + cell;
-                positive += u64::from(self.positive[index]);
-                negative += u64::from(self.negative[index]);
+                let start = bucket * cells + offset;
+                let end = start + output.len();
+                for ((balance, positive), negative) in balances
+                    .iter_mut()
+                    .zip(&self.positive[start..end])
+                    .zip(&self.negative[start..end])
+                {
+                    *balance += i64::from(*positive) - i64::from(*negative);
+                }
             }
-            *pixel = match positive.cmp(&negative) {
-                std::cmp::Ordering::Greater => 1,
-                std::cmp::Ordering::Less => 2,
-                std::cmp::Ordering::Equal => 0,
-            };
+            for (pixel, balance) in output.iter_mut().zip(balances) {
+                *pixel = match balance.cmp(&0) {
+                    std::cmp::Ordering::Greater => 1,
+                    std::cmp::Ordering::Less => 2,
+                    std::cmp::Ordering::Equal => 0,
+                };
+            }
         }
         let frame = NativePreviewFrame {
             sequence,
@@ -435,6 +481,8 @@ impl NativePreview {
 
     pub fn retained_bytes(&self) -> usize {
         size_of::<Self>()
+            .saturating_add(self.x_cells.capacity().saturating_mul(size_of::<usize>()))
+            .saturating_add(self.y_offsets.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(self.positive.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.negative.capacity().saturating_mul(size_of::<u32>()))
     }
@@ -589,6 +637,121 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_trigger_only_batches_expire_pixels_on_the_sensor_clock() {
+        let mut preview = NativePreview::new(1, 1, 10).unwrap();
+        preview
+            .update(&batch(vec![event(999, 0, 0, true)], 999))
+            .unwrap();
+        preview.update(&batch(Vec::new(), 9_999)).unwrap();
+        assert_eq!(preview.frame().unwrap().pixels, vec![1]);
+        let mut trigger_only = batch(Vec::new(), 10_000);
+        trigger_only
+            .triggers
+            .push(native_stream_types::NativeTrigger {
+                t_us: 10_000,
+                id: 7,
+                rising: true,
+            });
+        preview.update(&trigger_only).unwrap();
+        assert_eq!(preview.frame().unwrap().pixels, vec![0]);
+        assert_eq!(preview.stats().sensor_clock_us, Some(10_000));
+        assert_eq!(trigger_only.triggers.len(), 1);
+    }
+
+    #[test]
+    fn late_split_batches_cannot_repopulate_expired_ring_slots() {
+        let mut preview = NativePreview::new(1, 1, 10).unwrap();
+        preview
+            .update(&batch(vec![event(1, 0, 0, true)], 20_000))
+            .unwrap();
+        preview
+            .update(&batch(vec![event(2, 0, 0, true)], 20_000))
+            .unwrap();
+        assert_eq!(preview.frame().unwrap().pixels, vec![0]);
+        preview
+            .update(&batch(vec![event(20_000, 0, 0, false)], 20_000))
+            .unwrap();
+        assert_eq!(preview.frame().unwrap().pixels, vec![2]);
+    }
+
+    #[test]
+    fn future_event_rejection_preserves_pixels_and_counters() {
+        let mut preview = NativePreview::new(1, 1, 10).unwrap();
+        preview
+            .update(&batch(vec![event(1, 0, 0, true)], 1))
+            .unwrap();
+        let before = preview.stats();
+        assert!(
+            preview
+                .update(&batch(
+                    vec![event(2, 0, 0, false), event(4, 0, 0, false)],
+                    3
+                ))
+                .is_err()
+        );
+        let after = preview.stats();
+        assert_eq!(after.events_processed, before.events_processed);
+        assert_eq!(after.batches_processed, before.batches_processed);
+        assert_eq!(after.sensor_clock_us, before.sensor_clock_us);
+        assert_eq!(preview.frame().unwrap().pixels, vec![1]);
+    }
+
+    #[test]
+    fn optimized_histograms_match_a_direct_sensor_window_reference() {
+        let mut preview = NativePreview::new(1_281, 721, 10).unwrap();
+        let mut history = Vec::new();
+        for round in 0..24_u64 {
+            let clock = round * 2_500 + 2_499;
+            let events = (0..1_000_u64)
+                .map(|index| {
+                    event(
+                        round * 2_500 + index * 2,
+                        ((index * 71) % 1_281) as u16,
+                        ((index * 103) % 721) as u16,
+                        (index + round).is_multiple_of(3),
+                    )
+                })
+                .collect::<Vec<_>>();
+            history.extend(events.iter().copied());
+            preview.update(&batch(events, clock)).unwrap();
+            let frame = preview.frame().unwrap();
+            let oldest_bucket = (clock / 1_000).saturating_sub(9);
+            let mut counts = vec![0_i64; frame.pixels.len()];
+            for event in history
+                .iter()
+                .filter(|event| event.t_us / 1_000 >= oldest_bucket)
+            {
+                let x = u64::from(event.x) * u64::from(frame.width) / 1_281;
+                let y = u64::from(event.y) * u64::from(frame.height) / 721;
+                counts[(y * u64::from(frame.width) + x) as usize] += if event.on { 1 } else { -1 };
+            }
+            for (pixel, count) in frame.pixels.iter().zip(counts) {
+                assert_eq!(
+                    *pixel,
+                    if count > 0 {
+                        1
+                    } else if count < 0 {
+                        2
+                    } else {
+                        0
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cache_block_render_preserves_saturated_polarity_counts() {
+        let mut preview = NativePreview::new(1, 1, 10).unwrap();
+        preview.update(&batch(Vec::new(), 0)).unwrap();
+        preview.positive.fill(u32::MAX);
+        preview.negative.fill(u32::MAX);
+        assert_eq!(preview.frame().unwrap().pixels, vec![0]);
+        preview.negative[9] -= 1;
+        assert_eq!(preview.frame().unwrap().pixels, vec![1]);
+    }
+
+    #[test]
     fn full_downscaled_frame_is_covered_by_sensor_coordinates() {
         let sensor_width = 1_281_u32;
         let sensor_height = 721_u32;
@@ -658,6 +821,14 @@ mod tests {
         preview.update(&batch(Vec::new(), 0)).unwrap();
         let output = preview.frame().unwrap();
         let actual = size_of::<NativePreview>()
+            + preview
+                .x_cells
+                .capacity()
+                .saturating_mul(size_of::<usize>())
+            + preview
+                .y_offsets
+                .capacity()
+                .saturating_mul(size_of::<usize>())
             + preview.positive.capacity().saturating_mul(size_of::<u32>())
             + preview.negative.capacity().saturating_mul(size_of::<u32>())
             + output.retained_bytes();

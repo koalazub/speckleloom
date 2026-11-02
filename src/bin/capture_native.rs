@@ -64,7 +64,10 @@ extern "C" fn interrupt_handler(_: libc::c_int) {
 
 fn install_interrupt_handler() {
     unsafe {
-        libc::signal(libc::SIGINT, interrupt_handler as libc::sighandler_t);
+        libc::signal(
+            libc::SIGINT,
+            interrupt_handler as *const () as libc::sighandler_t,
+        );
     }
 }
 
@@ -1078,18 +1081,6 @@ fn start_control_reader(
             }
         }
     })
-}
-
-fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
-    let maximum = width.max(height).max(1);
-    if maximum <= MAX_NATIVE_PREVIEW_EDGE {
-        return (width.max(1), height.max(1));
-    }
-    let scale = MAX_NATIVE_PREVIEW_EDGE as f64 / maximum as f64;
-    (
-        ((width as f64 * scale).round() as u32).max(1),
-        ((height as f64 * scale).round() as u32).max(1),
-    )
 }
 
 fn record_batch_stats(stats: &mut StreamStats, batch: &NativeBatch) {
@@ -2222,7 +2213,6 @@ fn run_camera(
                                             error.clone(),
                                         );
                                         publish_configuration_state(&bus, &failed)?;
-                                        configuration_state = Some(failed);
                                         terminal_error = Some(error);
                                         break 'camera_loop;
                                     }
@@ -2230,7 +2220,6 @@ fn run_camera(
                                 let pending =
                                     native_configuration::pending_state(request.clone(), &previous);
                                 publish_configuration_state(&bus, &pending)?;
-                                configuration_state = Some(pending);
                                 preview_settings.generation =
                                     preview_settings.generation.saturating_add(1);
                                 update_preview_slot(
@@ -2255,7 +2244,6 @@ fn run_camera(
                                                 message.clone(),
                                             );
                                             publish_configuration_state(&bus, &failed)?;
-                                            configuration_state = Some(failed);
                                             publish_error(
                                                 &bus,
                                                 terminal_error_category.unwrap_or("camera_reopen"),
@@ -2288,7 +2276,6 @@ fn run_camera(
                                                 message.clone(),
                                             );
                                             publish_configuration_state(&bus, &failed)?;
-                                            configuration_state = Some(failed);
                                             terminal_error = Some(message);
                                             break 'camera_loop;
                                         }

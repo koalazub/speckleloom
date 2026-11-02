@@ -242,6 +242,62 @@ class EventFilterPipelineTests(unittest.TestCase):
 
         np.testing.assert_array_equal(result.events.t, [110])
 
+    def test_neighbor_equal_timestamp_groups_match_causal_oracle_for_every_partition(
+        self,
+    ) -> None:
+        for origin in (0, (1 << 64) - 100):
+            timestamps = [origin + value for value in (0, 0, 5, 10, 10, 10, 20, 20, 21)]
+            xs = [0, 1, 0, 0, 1, 2, 0, 1, 2]
+            ys = [0] * len(xs)
+            polarities = [index % 2 == 0 for index in range(len(xs))]
+            events = _batch(timestamps, xs, ys, polarities)
+            keep = []
+            for index, timestamp in enumerate(timestamps):
+                neighboring_pixels = {
+                    (xs[prior], ys[prior])
+                    for prior in range(index)
+                    if 0 < timestamp - timestamps[prior] <= 20
+                    and max(abs(xs[index] - xs[prior]), abs(ys[index] - ys[prior])) <= 1
+                    and (xs[index], ys[index]) != (xs[prior], ys[prior])
+                }
+                keep.append(bool(neighboring_pixels))
+            for partition in range(1 << (events.count - 1)):
+                pipeline = EventFilterPipeline(
+                    SensorGeometry(3, 1), (SpatiotemporalNeighborFilter(20, 1, 1),)
+                )
+                boundaries = (
+                    [0]
+                    + [
+                        index
+                        for index in range(1, events.count)
+                        if partition & (1 << (index - 1))
+                    ]
+                    + [events.count]
+                )
+                outputs = []
+                for start, end in zip(boundaries, boundaries[1:]):
+                    outputs.append(
+                        pipeline.apply(
+                            EventBatch(
+                                *(
+                                    field[start:end]
+                                    for field in (
+                                        events.t,
+                                        events.x,
+                                        events.y,
+                                        events.on,
+                                    )
+                                )
+                            ),
+                            source_generation=1,
+                        ).events
+                    )
+                for field in ("t", "x", "y", "on"):
+                    actual = np.concatenate(
+                        [getattr(output, field) for output in outputs]
+                    )
+                    np.testing.assert_array_equal(actual, getattr(events, field)[keep])
+
     def test_seek_backward_time_and_generation_change_reset_refractory_state(
         self,
     ) -> None:
@@ -350,7 +406,7 @@ class EventFilterPipelineTests(unittest.TestCase):
             ),
         )
         expected_state_bytes = (
-            2
+            3
             * geometry.pixel_count
             * (np.dtype(np.uint64).itemsize + np.dtype(np.bool_).itemsize)
         )
@@ -369,6 +425,15 @@ class EventFilterPipelineTests(unittest.TestCase):
 
         self.assertLessEqual(pipeline.state_bytes, MAX_FILTER_STATE_BYTES)
         self.assertLessEqual(geometry.pixel_count, MAX_STATE_SENSOR_PIXELS)
+
+    def test_combined_temporal_states_fail_before_exceeding_the_byte_budget(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, "byte budget"):
+            EventFilterPipeline(
+                SensorGeometry(2048, 1024),
+                (PerPixelRefractoryFilter(5), SpatiotemporalNeighborFilter(20, 1, 1)),
+            )
 
 
 if __name__ == "__main__":

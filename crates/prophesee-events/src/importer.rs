@@ -2,6 +2,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::Read,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -707,7 +708,8 @@ pub fn open_viewer(
         .env_remove("PROPHESEE_EVENTS_PROGRESS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     if headless {
         command.arg("--headless");
     }
@@ -718,13 +720,17 @@ pub fn open_viewer(
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut connection = None;
     let ready = loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|error| format!("Cannot inspect Rerun startup: {error}"))?
-        {
-            break Err(format!(
-                "Rerun exited before opening the original source: {status}"
-            ));
+        if let Err(error) = super::check_interrupted() {
+            break Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                break Err(format!(
+                    "Rerun exited before opening the original source: {status}"
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => break Err(format!("Cannot inspect Rerun startup: {error}")),
         }
         if connection.is_none() {
             connection = ViewerConnection::connect(&endpoint).ok();
@@ -766,21 +772,19 @@ pub fn run_to_rrd(
     coverage: DisplayCoverage,
 ) -> Result<SourceSummary, String> {
     let coverage = coverage.validate()?;
-    if output.exists() {
-        return Err(format!(
-            "Observation output {} already exists; refusing to overwrite it.",
-            output.display()
-        ));
-    }
+    let mut reservation =
+        super::rrd_output::RrdOutput::create(output, super::analysis::MAX_RRD_BYTES)?;
     let rec = RecordingStreamBuilder::new("prophesee_observation")
         .batcher_config(ChunkBatcherConfig {
             flush_num_bytes: 1024 * 1024,
             max_bytes_in_flight: PIPELINE_BYTES,
             ..ChunkBatcherConfig::DEFAULT
         })
-        .save(output)
+        .save(reservation.path())
         .map_err(|error| format!("Cannot create observation RRD: {error}"))?;
-    stream_source(input, rec, coverage)
+    let summary = stream_source(input, rec, coverage)?;
+    reservation.commit()?;
+    Ok(summary)
 }
 
 #[cfg(test)]

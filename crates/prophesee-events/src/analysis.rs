@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BinaryHeap, VecDeque},
-    fs::{self, File, OpenOptions},
+    fs::File,
     io::Write,
     mem::size_of,
     path::{Path, PathBuf},
@@ -17,6 +17,7 @@ use rerun::{
     sink::GrpcSink,
 };
 
+use super::rrd_output::RrdOutput;
 use super::{
     DeviceGeometry, NativeEvent, RecordingStats, ScanContext, ScanResult, SensorRecord,
     file_identity, report_progress, scan_mcap_with_context, scan_mcap_with_progress,
@@ -227,110 +228,6 @@ fn sample_cell_indices(
     indices
 }
 
-struct RrdReservation {
-    path: PathBuf,
-    marker: PathBuf,
-    committed: bool,
-}
-
-impl RrdReservation {
-    fn create(path: &Path) -> Result<Self, String> {
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        if !parent.is_dir() {
-            return Err(format!(
-                "Rerun output directory is unavailable: {}",
-                parent.display()
-            ));
-        }
-        if fs::symlink_metadata(path).is_ok() {
-            return Err(format!(
-                "Rerun output already exists; refusing to overwrite {}",
-                path.display()
-            ));
-        }
-        let marker = PathBuf::from(format!("{}.INCOMPLETE.txt", path.display()));
-        let output_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
-                        "Rerun output already exists; refusing to overwrite {}",
-                        path.display()
-                    )
-                } else {
-                    format!("cannot exclusively reserve Rerun output: {error}")
-                }
-            })?;
-        let marker_result = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&marker)
-            .map_err(|error| format!("cannot exclusively reserve Rerun marker: {error}"));
-        let mut marker_file = match marker_result {
-            Ok(file) => file,
-            Err(error) => {
-                let _ = fs::remove_file(path);
-                return Err(error);
-            }
-        };
-        let initialized = output_file
-            .sync_all()
-            .and_then(|()| {
-                marker_file.write_all(b"This derived Rerun recording is not finalized.\n")
-            })
-            .and_then(|()| marker_file.sync_all())
-            .and_then(|()| File::open(parent)?.sync_all());
-        if let Err(error) = initialized {
-            let _ = fs::remove_file(path);
-            let _ = fs::remove_file(&marker);
-            return Err(format!("cannot sync Rerun output reservation: {error}"));
-        }
-        Ok(Self {
-            path: path.to_path_buf(),
-            marker,
-            committed: false,
-        })
-    }
-
-    fn check_budget(&self) -> Result<u64, String> {
-        let bytes = fs::metadata(&self.path)
-            .map_err(|error| format!("cannot inspect Rerun output: {error}"))?
-            .len();
-        if bytes > MAX_RRD_BYTES {
-            return Err(format!(
-                "Rerun output exceeded the {MAX_RRD_BYTES}-byte analysis budget ({bytes} bytes)"
-            ));
-        }
-        Ok(bytes)
-    }
-
-    fn commit(&mut self) -> Result<u64, String> {
-        let bytes = self.check_budget()?;
-        File::open(&self.path)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| format!("cannot sync finalized Rerun output: {error}"))?;
-        fs::remove_file(&self.marker)
-            .map_err(|error| format!("cannot remove Rerun incomplete marker: {error}"))?;
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| format!("cannot sync finalized Rerun directory: {error}"))?;
-        self.committed = true;
-        Ok(bytes)
-    }
-}
-
-impl Drop for RrdReservation {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_file(&self.path);
-            let _ = fs::remove_file(&self.marker);
-        }
-    }
-}
-
 fn make_blueprint() -> Blueprint {
     let overview = Vertical::new([
         Horizontal::new([
@@ -488,7 +385,7 @@ fn sample_priority(event: NativeEvent, ordinal: u64) -> u64 {
 
 struct AnalysisEngine {
     rec: Option<RecordingStream>,
-    reservation: Option<RrdReservation>,
+    reservation: Option<RrdOutput>,
     primary_mcap: PathBuf,
     config: AnalysisConfig,
     spatial_plan: SpatialPlan,
@@ -594,7 +491,7 @@ impl AnalysisEngine {
             .max();
         let spatial_plan =
             SpatialPlan::new(origin_us, final_sensor_us, config.spatial_soft_budget_bytes)?;
-        let reservation = RrdReservation::create(output)?;
+        let reservation = RrdOutput::create(output, MAX_RRD_BYTES)?;
         let batcher = ChunkBatcherConfig {
             flush_num_bytes: 1024 * 1024,
             max_bytes_in_flight: RERUN_PIPELINE_BYTES,
@@ -603,7 +500,7 @@ impl AnalysisEngine {
         let rec = RecordingStreamBuilder::new("prophesee_event_analysis")
             .with_blueprint(make_blueprint())
             .batcher_config(batcher)
-            .save(output)
+            .save(reservation.path())
             .map_err(|error| format!("cannot create Rerun FileSink: {error}"))?;
         let next_boundary_us = origin_us
             .map(|origin| boundary_at_or_after(origin, config.window_us))
@@ -1499,7 +1396,7 @@ impl AnalysisEngine {
                 .map_err(|error| {
                     format!("Rerun stream did not flush for spatial budget check: {error}")
                 })?;
-            let Some(observed_bytes) = self.reservation.as_ref().map(RrdReservation::check_budget)
+            let Some(observed_bytes) = self.reservation.as_ref().map(RrdOutput::check_budget)
             else {
                 return Ok(());
             };
@@ -2195,11 +2092,8 @@ impl AnalysisEngine {
         let output = self
             .reservation
             .as_ref()
-            .map(|reservation| reservation.path.clone());
-        let output_bytes = self
-            .reservation
-            .as_mut()
-            .map_or(Ok(0), RrdReservation::commit)?;
+            .map(|reservation| reservation.destination().to_path_buf());
+        let output_bytes = self.reservation.as_mut().map_or(Ok(0), RrdOutput::commit)?;
         Ok(AnalysisSummary {
             output,
             source_sha256: super::hex_digest(&first_pass.source_sha256),
