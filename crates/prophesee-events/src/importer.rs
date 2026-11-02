@@ -28,7 +28,8 @@ mod display;
 
 const BATCH_ROWS: usize = 2048;
 const PIPELINE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_EXACT_EVENTS: u64 = 1_000_000;
+pub const MAX_DISPLAYED_EVENTS_PER_POLARITY: u64 = 1_000_000;
+pub const MAX_DISPLAYED_TRIGGER_EDGES: u64 = 100_000;
 pub const OVERVIEW_STRIDE: u64 = 256;
 
 struct SourceReference(PathBuf);
@@ -91,6 +92,14 @@ impl DisplayCoverage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceSummary {
+    pub events_seen: u64,
+    pub events_displayed: u64,
+    pub triggers_seen: u64,
+    pub triggers_displayed: u64,
+}
+
 pub fn source_application_id(input: &Path) -> Result<String, String> {
     let canonical = input
         .canonicalize()
@@ -138,8 +147,11 @@ struct ObservationWriter {
     triggers: Vec<NativeTrigger>,
     seen: u64,
     polarity_seen: [u64; 2],
+    polarity_displayed: [u64; 2],
+    polarity_buffered: [u64; 2],
     displayed: u64,
     trigger_count: u64,
+    triggers_displayed: u64,
     origin_us: Option<u64>,
     first_flushed: bool,
     descriptive: display::DescriptiveViews,
@@ -158,13 +170,15 @@ impl ObservationWriter {
                 self.seen += 1;
                 if self.coverage.contains(event.t_us) && index.is_multiple_of(self.coverage.stride)
                 {
-                    if self.coverage.stride == 1
-                        && self.displayed + self.events.len() as u64 >= MAX_EXACT_EVENTS
+                    if self.polarity_displayed[polarity] + self.polarity_buffered[polarity]
+                        >= MAX_DISPLAYED_EVENTS_PER_POLARITY
                     {
                         return Err(format!(
-                            "Exact inspection exceeds the {MAX_EXACT_EVENTS}-event display capacity. Select a shorter interval or use the recording-spanning overview. The original MCAP is unchanged; this interval is incomplete."
+                            "Displayed coverage exceeds the {MAX_DISPLAYED_EVENTS_PER_POLARITY}-event capacity per polarity at stride {}. Increase the stride or narrow the interval; the original MCAP is unchanged and this observation is incomplete.",
+                            self.coverage.stride
                         ));
                     }
+                    self.polarity_buffered[polarity] += 1;
                     self.events.push(event);
                     if !self.first_flushed || self.events.len() >= BATCH_ROWS {
                         self.flush_events()?;
@@ -175,6 +189,13 @@ impl ObservationWriter {
                 self.origin_us.get_or_insert(trigger.t_us);
                 self.trigger_count += 1;
                 if self.coverage.contains(trigger.t_us) {
+                    if self.triggers_displayed + self.triggers.len() as u64
+                        >= MAX_DISPLAYED_TRIGGER_EDGES
+                    {
+                        return Err(format!(
+                            "Displayed coverage exceeds the {MAX_DISPLAYED_TRIGGER_EDGES}-edge trigger capacity. Narrow the interval; the original MCAP is unchanged and this observation is incomplete."
+                        ));
+                    }
                     self.triggers.push(trigger);
                     if !self.first_flushed || self.triggers.len() >= BATCH_ROWS {
                         self.flush_triggers()?;
@@ -242,8 +263,10 @@ impl ObservationWriter {
                     space_time,
                 )
                 .map_err(|error| format!("Cannot stream spatiotemporal events: {error}"))?;
+            self.polarity_displayed[usize::from(on)] += count as u64;
         }
         self.displayed += self.events.len() as u64;
+        self.polarity_buffered = [0; 2];
         self.events.clear();
         self.flush_first()
     }
@@ -268,6 +291,7 @@ impl ObservationWriter {
                 columns,
             )
             .map_err(|error| format!("Cannot stream recorded trigger edges: {error}"))?;
+        self.triggers_displayed += self.triggers.len() as u64;
         self.triggers.clear();
         self.flush_first()
     }
@@ -412,7 +436,7 @@ pub fn stream_source(
     input: &Path,
     rec: RecordingStream,
     coverage: DisplayCoverage,
-) -> Result<(), String> {
+) -> Result<SourceSummary, String> {
     stream_source_while(input, rec, coverage, || true)
 }
 
@@ -421,7 +445,7 @@ fn stream_source_while(
     rec: RecordingStream,
     coverage: DisplayCoverage,
     mut viewer_alive: impl FnMut() -> bool,
-) -> Result<(), String> {
+) -> Result<SourceSummary, String> {
     let coverage = coverage.validate()?;
     let mut file =
         File::open(input).map_err(|error| format!("Cannot open original MCAP: {error}"))?;
@@ -433,7 +457,7 @@ fn stream_source_while(
     send_blueprint(&rec)?;
     display::DescriptiveViews::configure(&rec)?;
     rec.log_static("recording/source", &TextLog::new(format!(
-        "Original MCAP: {}\nViewer-owned incremental importer. No Capture preview stream or intermediate recording. Display interval [{}, {}), event stride {} per polarity. Stride 1 is exact selected coverage up to {MAX_EXACT_EVENTS} events, then fails visibly; larger strides sample across the whole interval, never an initial prefix. ON is orange, OFF is cyan. Both views share absolute sensor_time in seconds and exact sensor_time_us. Spatial trails use a display-only 50 ms cursor window. X/Y/time z is relative milliseconds, not depth. The Viewer has a 512 MB display-memory limit and may evict older displayed data; the original source remains complete. Trigger records are never inferred or joined with events. Integrity is provisional until EOF. Physical loading and calibration remain unknown unless present in the original record.", input.display(), coverage.start_us, coverage.end_us_exclusive, coverage.stride)))
+        "Original MCAP: {}\nViewer-owned incremental importer. No Capture preview stream or intermediate recording. Display interval [{}, {}), event stride {} per polarity. Stride 1 is exact selected coverage; larger strides sample uniformly across the whole interval, never an initial prefix. Displayed rows are capped at {MAX_DISPLAYED_EVENTS_PER_POLARITY} events per polarity and {MAX_DISPLAYED_TRIGGER_EDGES} trigger edges; exceeding capacity fails visibly and requires a narrower interval or larger stride. ON is orange, OFF is cyan. Both views share absolute sensor_time in seconds and exact sensor_time_us. Spatial trails use a display-only 50 ms cursor window that selects logged event-time rows; it does not sum snapshots. X/Y/time z is relative milliseconds, not depth. The Viewer has a 512 MB display-memory limit and may evict older displayed data; the original source remains complete. Trigger records are never inferred or joined with events. Integrity is provisional until EOF. Physical loading and calibration remain unknown unless present in the original record.", input.display(), coverage.start_us, coverage.end_us_exclusive, coverage.stride)))
         .map_err(|error| format!("Cannot log source provenance: {error}"))?;
     rec.flush_with_timeout(Duration::from_secs(5))
         .map_err(|error| format!("Cannot flush initial source information: {error}"))?;
@@ -444,8 +468,11 @@ fn stream_source_while(
         triggers: Vec::with_capacity(BATCH_ROWS),
         seen: 0,
         polarity_seen: [0; 2],
+        polarity_displayed: [0; 2],
+        polarity_buffered: [0; 2],
         displayed: 0,
         trigger_count: 0,
+        triggers_displayed: 0,
         origin_us: None,
         first_flushed: false,
         descriptive: display::DescriptiveViews::new(coverage),
@@ -468,13 +495,26 @@ fn stream_source_while(
     writer.flush_events()?;
     writer.flush_triggers()?;
     writer.descriptive.finish(&writer.rec)?;
-    let completion = result.and_then(|scan| {
+    let confirmation = result.and_then(|scan| {
         verify_input_unchanged(input, &file, &identity)?;
-        let geometry = scan.context.geometry.map_or_else(|| "unknown".to_owned(), |geometry| format!("{}×{}", geometry.width, geometry.height));
-        Ok(format!("Complete source scan. {} original events; {} displayed. {} recorded trigger edges. Trigger channel declared: {}. Geometry: {geometry}. Source SHA-256: {}. Original MCAP unchanged. Available CRCs checked; absent CRCs are not verification.", scan.stats.events.count, writer.displayed, scan.stats.triggers.count, scan.context.trigger_channel_declared, super::hex_digest(&scan.source_sha256)))
+        Ok(scan)
     });
-    let status = match &completion {
-        Ok(message) => message.clone(),
+    let status = match &confirmation {
+        Ok(scan) => {
+            let geometry = scan.context.geometry.map_or_else(
+                || "unknown".to_owned(),
+                |geometry| format!("{}×{}", geometry.width, geometry.height),
+            );
+            format!(
+                "Complete source scan. {} original events; {} displayed. {} recorded trigger edges; {} displayed. Trigger channel declared: {}. Geometry: {geometry}. Source SHA-256: {}. Original MCAP unchanged. Available CRCs checked; absent CRCs are not verification.",
+                scan.stats.events.count,
+                writer.displayed,
+                scan.stats.triggers.count,
+                writer.triggers_displayed,
+                scan.context.trigger_channel_declared,
+                super::hex_digest(&scan.source_sha256)
+            )
+        }
         Err(error) => format!(
             "INCOMPLETE: {error}. Source MCAP unchanged; partial observations are provisional."
         ),
@@ -487,7 +527,12 @@ fn stream_source_while(
         .rec
         .flush_with_timeout(Duration::from_secs(5))
         .map_err(|error| format!("Cannot flush observation completion: {error}"))?;
-    completion.map(|_| ())
+    confirmation.map(|scan| SourceSummary {
+        events_seen: scan.stats.events.count,
+        events_displayed: writer.displayed,
+        triggers_seen: scan.stats.triggers.count,
+        triggers_displayed: writer.triggers_displayed,
+    })
 }
 
 fn inherited_coverage(input: &Path) -> Result<DisplayCoverage, String> {
@@ -584,6 +629,7 @@ pub fn run_importer(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
         stream_source_while(&input, rec, inherited_coverage(&input)?, || {
             viewer_pid > 1 && importer_parent_pid() == viewer_pid
         })
+        .map(|_| ())
     })();
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -712,6 +758,29 @@ pub fn open_viewer(
         return Err(error);
     }
     Ok(port)
+}
+
+pub fn run_to_rrd(
+    input: &Path,
+    output: &Path,
+    coverage: DisplayCoverage,
+) -> Result<SourceSummary, String> {
+    let coverage = coverage.validate()?;
+    if output.exists() {
+        return Err(format!(
+            "Observation output {} already exists; refusing to overwrite it.",
+            output.display()
+        ));
+    }
+    let rec = RecordingStreamBuilder::new("prophesee_observation")
+        .batcher_config(ChunkBatcherConfig {
+            flush_num_bytes: 1024 * 1024,
+            max_bytes_in_flight: PIPELINE_BYTES,
+            ..ChunkBatcherConfig::DEFAULT
+        })
+        .save(output)
+        .map_err(|error| format!("Cannot create observation RRD: {error}"))?;
+    stream_source(input, rec, coverage)
 }
 
 #[cfg(test)]
@@ -1209,6 +1278,107 @@ mod tests {
     }
 
     #[test]
+    fn importer_late_selected_interval_is_exact_and_never_blends_with_earlier_events() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("late-selection.mcap");
+        let output = scratch.0.join("late-selection.rrd");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                name: "synthetic-labeled-fixture".into(),
+                serial: "late-selection".into(),
+                width: 1280,
+                height: 720,
+            },
+            None,
+        )
+        .unwrap();
+        let mut events = (0..30_000_u64)
+            .map(|index| NativeEvent {
+                t_us: index,
+                x: 1,
+                y: 2,
+                on: true,
+            })
+            .collect::<Vec<_>>();
+        events.extend([
+            NativeEvent {
+                t_us: 10_000_000,
+                x: 11,
+                y: 22,
+                on: true,
+            },
+            NativeEvent {
+                t_us: 10_000_005,
+                x: 33,
+                y: 44,
+                on: false,
+            },
+            NativeEvent {
+                t_us: 10_000_010,
+                x: 55,
+                y: 66,
+                on: true,
+            },
+        ]);
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events,
+                triggers: vec![
+                    NativeTrigger {
+                        t_us: 10,
+                        id: 1,
+                        rising: true,
+                    },
+                    NativeTrigger {
+                        t_us: 10_000_001,
+                        id: 7,
+                        rising: true,
+                    },
+                ],
+                sensor_clock_us: 10_000_011,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+        let before = Sha256::digest(fs::read(&source).unwrap());
+        let rec = RecordingStreamBuilder::new("late-selection-test")
+            .save(&output)
+            .unwrap();
+        let summary = stream_source(
+            &source,
+            rec,
+            DisplayCoverage {
+                start_us: 10_000_000,
+                end_us_exclusive: 10_000_010,
+                stride: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.events_seen, 30_003);
+        assert_eq!(summary.events_displayed, 2);
+        assert_eq!(summary.triggers_seen, 2);
+        assert_eq!(summary.triggers_displayed, 1);
+        let chunks = decode(&output);
+        assert_eq!(
+            points(&chunks, "events/raw/plane/on"),
+            vec![(10_000_000, [11.0, 22.0])]
+        );
+        assert_eq!(
+            points(&chunks, "events/raw/plane/off"),
+            vec![(10_000_005, [33.0, 44.0])]
+        );
+        let edges = text(&chunks, "triggers/raw/edges");
+        assert!(edges.contains("sensor_time_us=10000001 id=7 rising=true"));
+        assert!(!edges.contains("sensor_time_us=10 id=1"));
+        assert!(
+            text(&chunks, "recording/source").contains("Display interval [10000000, 10000010)")
+        );
+        assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
+    }
+
+    #[test]
     fn importer_owner_exit_stops_decoding_and_preserves_source() {
         let scratch = Scratch::new();
         let source = scratch.0.join("owner-exit.mcap");
@@ -1253,10 +1423,17 @@ mod tests {
         let rec = RecordingStreamBuilder::new("dense-importer-test")
             .save(&output)
             .unwrap();
-        stream_source(&source, rec, DisplayCoverage::default()).unwrap();
+        let summary = stream_source(&source, rec, DisplayCoverage::default()).unwrap();
         let chunks = decode(&output);
         let rows = points(&chunks, "events/raw/plane/on");
         let on_count = count.div_ceil(2);
+        assert_eq!(summary.events_seen, count);
+        assert_eq!(
+            summary.events_displayed,
+            2 * ((on_count - 1) / OVERVIEW_STRIDE + 1)
+        );
+        assert_eq!(summary.triggers_seen, 0);
+        assert_eq!(summary.triggers_displayed, 0);
         assert_eq!(rows.len() as u64, (on_count - 1) / OVERVIEW_STRIDE + 1);
         assert_eq!(
             rows.last().unwrap().0 as u64,
@@ -1367,5 +1544,183 @@ mod tests {
             text(&chunks, "recording/integrity")
                 .contains("0 original events; 0 displayed. 2 recorded trigger edges")
         );
+    }
+
+    #[test]
+    fn importer_trigger_only_edges_survive_invalid_footer_and_mark_incomplete() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("trigger-only-truncated.mcap");
+        let output = scratch.0.join("trigger-only-truncated.rrd");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                name: "synthetic-labeled-fixture".into(),
+                serial: "trigger-only-truncated".into(),
+                width: 4,
+                height: 3,
+            },
+            None,
+        )
+        .unwrap();
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events: vec![],
+                triggers: vec![
+                    NativeTrigger {
+                        t_us: 1_000_100,
+                        id: 3,
+                        rising: true,
+                    },
+                    NativeTrigger {
+                        t_us: 1_000_200,
+                        id: 3,
+                        rising: false,
+                    },
+                ],
+                sensor_clock_us: 1_000_200,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+        let mut bytes = fs::read(&source).unwrap();
+        bytes.truncate(bytes.len() - 8);
+        fs::write(&source, &bytes).unwrap();
+        let rec = RecordingStreamBuilder::new("trigger-only-truncated-test")
+            .save(&output)
+            .unwrap();
+        assert!(
+            stream_source(&source, rec, DisplayCoverage::default()).is_err(),
+            "truncated footer must fail EOF validation"
+        );
+        let chunks = decode(&output);
+        let edges = text(&chunks, "triggers/raw/edges");
+        assert!(edges.contains("sensor_time_us=1000100 id=3 rising=true"));
+        assert!(edges.contains("sensor_time_us=1000200 id=3 rising=false"));
+        assert!(text(&chunks, "recording/integrity").contains("INCOMPLETE"));
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+
+    #[test]
+    fn importer_headless_rrd_readback_preserves_selected_rows_and_source() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("headless.mcap");
+        let output = scratch.0.join("headless.rrd");
+        fixture(&source, 5, true);
+        let before = Sha256::digest(fs::read(&source).unwrap());
+        let summary = run_to_rrd(
+            &source,
+            &output,
+            DisplayCoverage {
+                start_us: 1_000_001,
+                end_us_exclusive: 1_000_005,
+                stride: 1,
+            },
+        )
+        .expect("write headless observation RRD");
+        assert_eq!(summary.events_seen, 5);
+        assert_eq!(summary.events_displayed, 4);
+        assert_eq!(summary.triggers_seen, 1);
+        assert_eq!(summary.triggers_displayed, 1);
+        assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
+        let chunks = decode(&output);
+        assert_eq!(
+            points(&chunks, "events/raw/plane/on"),
+            vec![(1_000_002, [2.0, 2.0]), (1_000_004, [0.0, 1.0])]
+        );
+        assert_eq!(
+            points(&chunks, "events/raw/plane/off"),
+            vec![(1_000_001, [1.0, 1.0]), (1_000_003, [3.0, 0.0])]
+        );
+        assert!(
+            text(&chunks, "triggers/raw/edges").contains("sensor_time_us=1000001 id=7 rising=true")
+        );
+        assert!(text(&chunks, "recording/source").contains("Display interval [1000001, 1000005)"));
+        assert!(text(&chunks, "recording/source").contains(&format!(
+            "{MAX_DISPLAYED_EVENTS_PER_POLARITY} events per polarity"
+        )));
+        assert!(text(&chunks, "recording/integrity").contains("Complete source scan"));
+    }
+
+    #[test]
+    fn importer_headless_rrd_refuses_to_overwrite_an_existing_output() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("existing-output.mcap");
+        let output = scratch.0.join("existing-output.rrd");
+        fixture(&source, 2, false);
+        fs::write(&output, b"keep").unwrap();
+        let error = run_to_rrd(&source, &output, DisplayCoverage::default())
+            .expect_err("existing output must be refused");
+        assert!(error.contains("already exists"), "{error}");
+        assert_eq!(fs::read(&output).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn importer_trigger_capacity_fails_visibly_instead_of_silent_prefix_success() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("trigger-capacity.mcap");
+        let output = scratch.0.join("trigger-capacity.rrd");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                name: "synthetic-labeled-fixture".into(),
+                serial: "trigger-capacity".into(),
+                width: 4,
+                height: 3,
+            },
+            None,
+        )
+        .unwrap();
+        let edges = (0..=MAX_DISPLAYED_TRIGGER_EDGES)
+            .map(|index| NativeTrigger {
+                t_us: 1_000_000 + index,
+                id: 1,
+                rising: true,
+            })
+            .collect::<Vec<_>>();
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events: vec![],
+                triggers: edges,
+                sensor_clock_us: 1_000_000 + MAX_DISPLAYED_TRIGGER_EDGES + 1,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+        let before = Sha256::digest(fs::read(&source).unwrap());
+        let rec = RecordingStreamBuilder::new("trigger-capacity-test")
+            .save(&output)
+            .unwrap();
+        let error = stream_source(
+            &source,
+            rec,
+            DisplayCoverage {
+                start_us: 1_000_000,
+                end_us_exclusive: u128::from(1_000_000 + MAX_DISPLAYED_TRIGGER_EDGES + 1),
+                stride: 1,
+            },
+        )
+        .expect_err("trigger capacity overflow must fail");
+        assert!(error.contains("trigger capacity"), "{error}");
+        assert!(error.contains("increase") || error.contains("Narrow"));
+        let chunks = decode(&output);
+        let displayed = chunks
+            .iter()
+            .filter(|chunk| chunk.entity_path() == &EntityPath::from("triggers/raw/edges"))
+            .map(|chunk| chunk.num_rows() as u64)
+            .sum::<u64>();
+        assert_eq!(displayed, MAX_DISPLAYED_TRIGGER_EDGES);
+        assert!(text(&chunks, "recording/integrity").contains("INCOMPLETE"));
+        assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
+    }
+
+    #[test]
+    fn importer_display_capacities_bound_sampling_and_buffers() {
+        assert_eq!(MAX_DISPLAYED_EVENTS_PER_POLARITY, 1_000_000);
+        assert_eq!(MAX_DISPLAYED_TRIGGER_EDGES, 100_000);
+        assert_eq!(OVERVIEW_STRIDE, 256);
+        assert!(BATCH_ROWS * std::mem::size_of::<NativeEvent>() <= 64 * 1024);
+        assert!(BATCH_ROWS * std::mem::size_of::<NativeTrigger>() <= 64 * 1024);
     }
 }

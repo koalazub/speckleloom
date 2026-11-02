@@ -5,6 +5,9 @@ use gpui::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Role, StatefulInteractiveElement, Window,
     canvas, div, px, relative, rgb,
 };
+use prophesee_events::importer::{
+    MAX_DISPLAYED_EVENTS_PER_POLARITY, MAX_DISPLAYED_TRIGGER_EDGES, OVERVIEW_STRIDE,
+};
 use std::{
     cell::Cell,
     path::PathBuf,
@@ -2815,7 +2818,8 @@ impl ReplayAnalysisPanel {
             return;
         }
         if host.recording_active {
-            self.message = Some("Stop recording before starting event analysis or export.".into());
+            self.message =
+                Some("Stop recording before opening Rerun or exporting event arrays.".into());
             cx.notify();
             return;
         }
@@ -3800,26 +3804,18 @@ impl Render for ReplayAnalysisPanel {
             None
         };
         let rerun_coverage = match self.native_event_job_snapshot.kind {
-            Some(native_event_job::NativeEventJobKind::InspectInterval { .. }) => {
-                "Selected interval · Unsampled points"
-            }
-            _ => "Overview · Points 1:256 · Unsampled counts",
+            Some(native_event_job::NativeEventJobKind::InspectInterval { .. }) => format!(
+                "Selected interval · Exact event rows · Capacity {MAX_DISPLAYED_EVENTS_PER_POLARITY} per polarity"
+            ),
+            _ => format!(
+                "Whole recording · Event rows 1:{OVERVIEW_STRIDE} per polarity · Unsampled counts"
+            ),
         };
         let rerun_source = self.native_source_path.as_ref().map_or_else(
             || "No recording selected".to_owned(),
             |path| path.display().to_string(),
         );
-        let rerun_details = match self.native_event_job_snapshot.kind {
-            Some(native_event_job::NativeEventJobKind::InspectInterval {
-                start_us,
-                end_us_exclusive,
-            }) => format!(
-                "Source · {rerun_source}\nSensor interval · [{start_us}, {end_us_exclusive}) µs\nPoint capacity · 1,000,000 events\nDisplay window · 50 ms\nRerun reads the original file. Display summaries are not physical measurements."
-            ),
-            _ => format!(
-                "Source · {rerun_source}\nPoints · 1 in 256 per polarity\nCounts and rates · All decoded events in each display window\nDisplay window · 50 ms\nRerun reads the original file. Display summaries are not physical measurements."
-            ),
-        };
+        let rerun_details = rerun_details_text(self.native_event_job_snapshot.kind, &rerun_source);
         let export_pending = self.controller.pending_request().is_some_and(|request| {
             matches!(&request.operation, ReplayOperation::ExportClip { .. })
         });
@@ -4868,6 +4864,20 @@ fn clip_output_path(
         generation.0,
         request_id.0
     ))
+}
+
+fn rerun_details_text(kind: Option<native_event_job::NativeEventJobKind>, source: &str) -> String {
+    match kind {
+        Some(native_event_job::NativeEventJobKind::InspectInterval {
+            start_us,
+            end_us_exclusive,
+        }) => format!(
+            "Source · {source}\nSensor interval · [{start_us}, {end_us_exclusive}) µs\nRaw rows · Exact events, stride 1, capacity {MAX_DISPLAYED_EVENTS_PER_POLARITY} per polarity and {MAX_DISPLAYED_TRIGGER_EDGES} trigger edges; exceeding capacity fails visibly\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nAxes · x/y sensor pixels, z relative milliseconds\nRerun reads the original file. Display transformations are not physical measurements."
+        ),
+        _ => format!(
+            "Source · {source}\nRaw rows · Every {OVERVIEW_STRIDE}th event per polarity across the whole recording\nCounts and rates · All decoded events in each 50 ms window\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nRerun reads the original file. Display transformations are not physical measurements."
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -6306,7 +6316,7 @@ mod tests {
             );
             assert_eq!(
                 panel.message.as_deref(),
-                Some("Stop recording before starting event analysis or export.")
+                Some("Stop recording before opening Rerun or exporting event arrays.")
             );
             panel.activate(PanelAction::ExportNativeReplay, cx);
             assert_eq!(
@@ -6322,6 +6332,48 @@ mod tests {
 
         window_cx.update(|window, app| window.draw(app).clear(app));
         window_cx.run_until_parked();
+    }
+
+    #[test]
+    fn rerun_details_disclose_exact_rows_sampling_window_and_display_capacities() {
+        let selected = rerun_details_text(
+            Some(native_event_job::NativeEventJobKind::InspectInterval {
+                start_us: 1_000_000,
+                end_us_exclusive: 2_000_000,
+            }),
+            "/recordings/fixture.mcap",
+        );
+        assert!(selected.contains("[1000000, 2000000) µs"), "{selected}");
+        assert!(selected.contains("stride 1"), "{selected}");
+        assert!(
+            selected.contains(&format!(
+                "capacity {MAX_DISPLAYED_EVENTS_PER_POLARITY} per polarity"
+            )),
+            "{selected}"
+        );
+        assert!(
+            selected.contains(&format!("{MAX_DISPLAYED_TRIGGER_EDGES} trigger edges")),
+            "{selected}"
+        );
+        assert!(
+            selected.contains("selecting logged event rows, not summed snapshots"),
+            "{selected}"
+        );
+        let overview = rerun_details_text(None, "/recordings/fixture.mcap");
+        assert!(
+            overview.contains(&format!(
+                "Every {OVERVIEW_STRIDE}th event per polarity across the whole recording"
+            )),
+            "{overview}"
+        );
+        assert!(
+            overview.contains("All decoded events in each 50 ms window"),
+            "{overview}"
+        );
+        assert!(
+            overview.contains("selecting logged event rows, not summed snapshots"),
+            "{overview}"
+        );
     }
 
     #[gpui::test]
