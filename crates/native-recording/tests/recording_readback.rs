@@ -332,6 +332,11 @@ with recording_path.open("rb") as stream:
     summary = reader.get_summary()
     assert summary is not None
     assert summary.statistics is not None
+    assert summary.chunk_indexes, "native MCAP must publish bounded chunk indexes"
+    assert any(
+        chunk.message_index_length > 0 and chunk.message_index_offsets
+        for chunk in summary.chunk_indexes
+    ), "native MCAP must publish message indexes for indexed replay"
     for _schema, channel, message in reader.iter_messages(log_time_order=False):
         if channel.topic == "/events":
             times, xs, ys, polarities = capture_data.unpack_event_batch(message.data)
