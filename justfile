@@ -82,6 +82,9 @@ analyze input output:
 rerun-view input mode="window" executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
     let manifest = (open 'result/Applications/Prophesee Capture.app/Contents/Resources/build.json'); let flags = (if $env.mode == "headless" { [--headless] } else { [] }); ^$env.executable view $env.input --viewer-app $manifest.rerunViewer ...$flags
 
+rerun-observe input output start_us end_us stride="1" executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
+    ^$env.executable observe $env.input --output $env.output --start-us $env.start_us --end-us $env.end_us --stride $env.stride
+
 rerun-viewer-state input endpoint executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
     ^$env.executable viewer-state $env.input --endpoint $env.endpoint
 

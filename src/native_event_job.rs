@@ -173,7 +173,7 @@ impl NativeEventJobManager {
         destination: Option<PathBuf>,
     ) -> Result<u64, String> {
         if kind.opens_viewer() && self.inner.rerun_application.is_none() {
-            return Err("Packaged Rerun viewer is not configured for live analysis.".into());
+            return Err("Packaged Rerun viewer is not configured for event viewing.".into());
         }
         let id = self.inner.next_job_id.fetch_add(1, Ordering::Relaxed);
         let cancellation = Arc::new(AtomicBool::new(false));
@@ -184,7 +184,7 @@ impl NativeEventJobManager {
                 .lock()
                 .expect("native event job state poisoned");
             if state.snapshot.status.is_active() {
-                return Err("A native event analysis/export job is already running.".into());
+                return Err("A native event viewing/export job is already running.".into());
             }
             state.snapshot = NativeEventJobSnapshot {
                 id,
@@ -909,7 +909,7 @@ mod tests {
         let viewer = Path::new("/Applications/Rerun with spaces.app");
         assert_eq!(
             cli_arguments(NativeEventJobKind::AnalyzeRerun, source, None, Some(viewer))
-                .expect("live analysis CLI arguments"),
+                .expect("live viewer CLI arguments"),
             [
                 "view",
                 source.to_str().unwrap(),
@@ -929,6 +929,115 @@ mod tests {
             ]
             .map(OsString::from)
         );
+    }
+
+    #[test]
+    fn native_cli_arguments_select_an_exact_interval_on_the_original_source() {
+        let source = Path::new("/tmp/Trial 01.mcap");
+        let viewer = Path::new("/Applications/Rerun with spaces.app");
+        let arguments = cli_arguments(
+            NativeEventJobKind::InspectInterval {
+                start_us: 1_500_000,
+                end_us_exclusive: 2_000_000,
+            },
+            source,
+            None,
+            Some(viewer),
+        )
+        .expect("exact interval CLI arguments");
+        assert_eq!(
+            arguments,
+            [
+                "view",
+                source.to_str().unwrap(),
+                "--viewer-app",
+                viewer.to_str().unwrap(),
+                "--start-us",
+                "1500000",
+                "--end-us",
+                "2000000",
+                "--stride",
+                "1",
+            ]
+            .map(OsString::from)
+        );
+        assert!(
+            cli_arguments(
+                NativeEventJobKind::InspectInterval {
+                    start_us: 1,
+                    end_us_exclusive: 2,
+                },
+                source,
+                Some(Path::new("/tmp/derived")),
+                Some(viewer),
+            )
+            .is_err()
+        );
+        assert!(
+            cli_arguments(
+                NativeEventJobKind::InspectInterval {
+                    start_us: 1,
+                    end_us_exclusive: 2,
+                },
+                source,
+                None,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_event_job_cancellation_stops_the_cli_and_keeps_the_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = ScratchDirectory::new();
+        let source = scratch.0.join("source.mcap");
+        std::fs::write(&source, b"immutable source fixture").expect("write source fixture");
+        let original = std::fs::read(&source).expect("read source fixture");
+        let cli = scratch.0.join("slow-native-event-cli");
+        std::fs::write(
+            &cli,
+            b"#!/bin/sh\ntrap 'exit 130' INT\nwhile :; do sleep 0.05; done\n",
+        )
+        .expect("write slow CLI fixture");
+        let mut permissions = std::fs::metadata(&cli)
+            .expect("stat slow CLI fixture")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&cli, permissions).expect("make slow CLI executable");
+
+        let manager = NativeEventJobManager::default();
+        let subscription = manager.subscribe();
+        let id = manager
+            .start(
+                cli,
+                NativeEventJobKind::ExportArrays,
+                source.clone(),
+                Some(scratch.0.join("output")),
+            )
+            .expect("launch slow native CLI");
+        assert!(manager.cancel().expect("request cancellation"));
+        let snapshot = wait_for_terminal(&manager, subscription);
+        assert_eq!(snapshot.id, id);
+        assert!(
+            matches!(snapshot.status, NativeEventJobStatus::Cancelled { .. }),
+            "{:?}",
+            snapshot.status
+        );
+        assert!(
+            !snapshot
+                .diagnostics
+                .contains("Could not signal the native event CLI"),
+            "{}",
+            snapshot.diagnostics
+        );
+        assert_eq!(
+            std::fs::read(&source).expect("reread source fixture"),
+            original
+        );
+        assert!(!manager.snapshot().status.is_active());
     }
 
     #[test]

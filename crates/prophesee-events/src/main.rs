@@ -1553,10 +1553,12 @@ fn usage() -> &'static str {
         "Usage:\n  prophesee-events inspect INPUT.mcap\n",
         "  prophesee-events view INPUT.mcap --viewer-app Rerun.app [--start-us N --end-us N --stride N] [--headless]\n",
         "  prophesee-events viewer-state INPUT.mcap --endpoint http://127.0.0.1:PORT [--seek-us N --play true|false]\n",
+        "  prophesee-events observe INPUT.mcap --output NEW_FILE.rrd [--start-us N --end-us N --stride N]\n",
         "  prophesee-events export INPUT.mcap --output NEW_DIRECTORY\n",
         "  prophesee-events analyze INPUT.mcap --output NEW_FILE.rrd [--window-us N] [--xy-slab-us N] [--spatial-soft-budget-bytes N] [--no-xy-time]\n",
         "  prophesee-events analyze INPUT.mcap --viewer-app Rerun.app [--window-us N] [--xy-slab-us N] [--spatial-soft-budget-bytes N] [--no-xy-time]\n\n",
         "view opens the original MCAP in an independent Rerun Viewer. The Viewer owns incremental import; Capture need not run. No intermediate recording is written. Overview retains one in 256 events per polarity across the source; stride 1 requests exact bounded interval inspection. Both spatial views share sensor_time in seconds and sensor_time_us as exact integers. viewer-state inspects the real control server and can seek the same source.\n",
+        "observe writes the same production importer observation writer to a derived RRD for headless readback: exact event rows on the shared sensor_time and sensor_time_us timelines, a bounded selected interval or a whole-recording stride sample. Coverage, stride, capacity, empty trigger state and integrity are logged explicitly; exceeding capacity fails visibly instead of keeping a prefix. The original MCAP is never modified. view remains the app-selected viewer-owned route.\n",
         "export writes lossless events.npy and triggers.npy. analyze is a separate derived operation, not the file-opening route. Offline RRDs are marker-gated after sync; reject output while its .INCOMPLETE.txt marker exists.\n",
     )
 }
@@ -1691,6 +1693,59 @@ fn run() -> Result<(), String> {
             println!("PCAP_EVENT_SOURCE_VIEWER\t{port}");
             println!(
                 "Rerun opens the original MCAP independently. No event data passes through Capture; loading and integrity remain viewer-owned."
+            );
+            Ok(())
+        }
+        Some("observe") => {
+            let mut output = None;
+            let mut coverage = importer::DisplayCoverage::default();
+            while let Some(option) = args.next() {
+                match option.to_str() {
+                    Some("--output") if output.is_none() => {
+                        output = Some(PathBuf::from(
+                            args.next()
+                                .ok_or("observe --output requires a new RRD file path")?,
+                        ));
+                    }
+                    Some("--start-us") => {
+                        coverage.start_us = args
+                            .next()
+                            .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+                            .ok_or("--start-us requires absolute integer sensor microseconds")?;
+                    }
+                    Some("--end-us") => {
+                        coverage.end_us_exclusive = args
+                            .next()
+                            .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+                            .ok_or("--end-us requires absolute integer sensor microseconds")?;
+                    }
+                    Some("--stride") => {
+                        coverage.stride = args
+                            .next()
+                            .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+                            .ok_or("--stride requires a positive event stride")?;
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Unknown or repeated observe option: {}",
+                            option.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            let output = output.ok_or("observe requires --output NEW_FILE.rrd")?;
+            let coverage = coverage.validate()?;
+            let _interrupt = InterruptGuard::install()?;
+            let summary = importer::run_to_rrd(&input, &output, coverage)?;
+            println!(
+                "Observation complete: {} displayed of {} events, {} displayed of {} triggers; stride {}, interval [{}, {}) sensor microseconds. The original MCAP is unchanged.",
+                summary.events_displayed,
+                summary.events_seen,
+                summary.triggers_displayed,
+                summary.triggers_seen,
+                coverage.stride,
+                coverage.start_us,
+                coverage.end_us_exclusive
             );
             Ok(())
         }
