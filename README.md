@@ -25,6 +25,8 @@ Enter `nix develop` once. Use two verification commands:
 
 The root `justfile` owns these workflows. Supporting recipes remain available for focused diagnosis and formatting. `just package` and `just install` forward to the flake outputs. `just test` includes the AppKit helper's native Swift Testing suite through `just swift-test`. Neither verification command installs the app or accesses a camera.
 
+The AppKit helper uses the host Xcode Swift toolchain through `/usr/bin/swift`. The nixpkgs-pinned Swift 6.2.4 cannot compile against the macOS 27 SDK (`unknown argument: '-target-arch-variant'`), while the host Swift 6.4 toolchain builds the helper with a macOS 14 deployment target and runs its Swift Testing suite. Rust, Python, FlatBuffers and the application SDK remain pinned by the flake; the Swift helper is the only host-toolchain build input.
+
 Rust builds use the default Cargo profiles and the compiler and linker from the pinned Nix environment. The project does not add Rust compiler flags, linker flags or per-package optimisation overrides. The extensive check compares rebuilt outputs byte-for-byte and retains differing outputs for `just binary-diff`.
 
 The `build.nu`, `launch.nu` and `test.nu` entry points delegate to the root Justfile. They do not define a second build, runtime or test policy.

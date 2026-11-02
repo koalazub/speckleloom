@@ -4,9 +4,9 @@ set export
 python_setup := env("PROPHESEE_PYTHON_SETUP", "uv sync --locked")
 python := env("PROPHESEE_PYTHON", "uv run --locked python")
 runtime_export := env("PROPHESEE_RUNTIME_EXPORT", env("TMPDIR", ".") + "/prophesee-capture-requirements.txt")
-nextest := env("PROPHESEE_NEXTEST")
-cargo_fmt := env("PROPHESEE_CARGO_FMT")
-cargo_clippy := env("PROPHESEE_CARGO_CLIPPY")
+nextest := env("PROPHESEE_NEXTEST", "cargo-nextest")
+cargo_fmt := env("PROPHESEE_CARGO_FMT", "cargo-fmt")
+cargo_clippy := env("PROPHESEE_CARGO_CLIPPY", "cargo-clippy")
 
 default:
     just --list
@@ -21,10 +21,10 @@ build:
     cargo build --workspace --locked
 
 swift-build:
-    swift build --package-path tools/application-control --configuration release --disable-sandbox
+    env -u SDKROOT -u DEVELOPER_DIR -u SWIFT_EXEC -u SWIFT_DRIVER_SWIFT_FRONTEND_EXEC -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift build --package-path tools/application-control --configuration release --disable-sandbox
 
 swift-test:
-    swift test --package-path tools/application-control --disable-sandbox
+    env -u SDKROOT -u DEVELOPER_DIR -u SWIFT_EXEC -u SWIFT_DRIVER_SWIFT_FRONTEND_EXEC -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift test --package-path tools/application-control --disable-sandbox
 
 rust-lock:
     cargo update --offline --package prophesee-gpui --package prophesee-events
