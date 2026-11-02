@@ -1,0 +1,462 @@
+namespace Capture.Wire;
+
+enum Source:ubyte { Camera, Synthetic, Replay }
+enum RecordingPhase:ubyte { Idle, Starting, Recording, Flushing, Completed, Failed }
+enum VisualizationPhase:ubyte { Disabled, Connecting, Connected, Failed }
+enum CommandKind:ubyte { StartRecording, StopRecording, PausePreview, ResumePreview, Shutdown, EnableRerun, DisableRerun }
+enum DeviceModel:ubyte { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
+enum ClockValue:ubyte { Internal, InternalWithOutputEnabled, External }
+enum ConnectionKind:ubyte { Unknown, UsbUnknown, UsbLow, UsbFull, UsbHigh, UsbSuper, UsbSuperPlus, Ethernet }
+enum AttributeId:ushort {
+  Unknown = 0,
+  BiasPr = 1,
+  BiasFo = 2,
+  BiasHpf = 3,
+  BiasDiffOn = 4,
+  BiasDiff = 5,
+  BiasDiffOff = 6,
+  BiasInv = 7,
+  BiasRefr = 8,
+  BiasReqpuy = 9,
+  BiasReqpux = 10,
+  BiasSendreqpdy = 11,
+  BiasUnknown1 = 12,
+  BiasUnknown2 = 13,
+  XMask = 14,
+  YMask = 15,
+  PixelMask = 16,
+  MaskIntersectionOnly = 17,
+  EnableExternalTrigger = 18,
+  Clock = 19,
+  RateLimiter = 20,
+  EnableOutput = 21,
+  RingBufferLength = 22,
+  RingLength = 23,
+  ParallelSubmissions = 24,
+  IteratorTimeout = 25,
+  RawPackets = 26,
+  SerialSelector = 27,
+  AddressSelector = 28,
+  IteratorMaximumRawPackets = 29,
+  DeviceSerial = 30,
+  SensorWidth = 31,
+  SensorHeight = 32,
+  DeviceName = 33,
+  Connection = 34,
+  TemperatureCelsius = 35,
+  Illuminance = 36,
+  Backlog = 37,
+  Overflow = 38,
+  SystemTime = 39,
+  RawPacketsReceived = 40,
+  DroppedPackets = 41,
+  CurrentSensorTime = 42,
+  ClearBacklog = 43
+}
+enum AttributeValueType:ubyte {
+  Unknown,
+  Int16,
+  UInt16,
+  UInt32,
+  UInt64,
+  Float64,
+  Boolean,
+  Clock,
+  UInt64Vector,
+  RateLimiter,
+  String,
+  Connection,
+  Int64
+}
+enum AttributeUnit:ubyte {
+  Unspecified,
+  Microseconds,
+  EventsPerPeriod,
+  Bytes,
+  Buffers,
+  Transfers,
+  Seconds,
+  Celsius,
+  Pixels,
+  Events,
+  Packets,
+  BitWords
+}
+enum DefaultProvenance:ubyte { Unknown, DriverFactory, HostTransport, NoDefault, DriverCompiledConfiguration }
+enum ConstraintKnowledge:ubyte { Unknown, Known, NotApplicable }
+enum ConstraintProvenance:ubyte { Unknown, DriverDocumentation, DeviceReadback, Geometry, WireType, ApplicationInvariant }
+enum ChangeMode:ubyte { Unknown, LiveUpdate, ReopenRequired, ReadOnly }
+enum ReadbackMode:ubyte { Unknown, DeviceReadback, ApplicationShadow, Unavailable }
+enum ValueOrigin:ubyte { Unknown, DriverDefault, ApplicationRequest, DeviceReadback, ApplicationShadow }
+enum ApplyStatus:ubyte { NotRequested, Pending, Rejected, Submitted, DriverCallReturned, AppliedUnverified, VerifiedReadback, Failed }
+enum SensorConfigurationPolicy:ubyte { FreezeDuringRecording, ExplicitOverrideRequired }
+enum VisualizationSamplingPolicy:ubyte { ReplaceLatest, FixedRate }
+enum DisplayMode:ubyte { Manual, Automatic }
+enum DisplayPreset:ubyte { Balanced, Detail, Context }
+enum FeatureId:ubyte { NoiseFilter, AntiFlicker, AutoExposure }
+enum FeatureSupport:ubyte { NotImplemented, NotDeviceFeature }
+
+table Int16Value { value:short; }
+table UInt16Value { value:ushort; }
+table UInt32Value { value:uint; }
+table UInt64Value { value:ulong; }
+table Int64Value { value:long; }
+table Float64Value { value:double; }
+table BooleanValue { value:bool; }
+table ClockValueData { value:ClockValue; }
+table UInt64VectorValue { values:[ulong]; }
+table RateLimiterValue { reference_period_us:ushort; maximum_events_per_period:uint; }
+table StringValue { value:string; }
+table ConnectionValue { value:ConnectionKind; }
+union AttributeValue { Int16Value, UInt16Value, UInt32Value, UInt64Value, Int64Value, Float64Value, BooleanValue, ClockValueData, UInt64VectorValue, RateLimiterValue, StringValue, ConnectionValue }
+
+table AttributeBounds {
+  knowledge:ConstraintKnowledge;
+  provenance:ConstraintProvenance;
+  minimum:AttributeValue;
+  maximum:AttributeValue;
+  tuple_length:ushort;
+  minimum_provenance:ConstraintProvenance;
+  maximum_provenance:ConstraintProvenance;
+}
+
+table AttributeCapability {
+  id:AttributeId;
+  field_path:string;
+  value_type:AttributeValueType;
+  unit:AttributeUnit;
+  readable:bool;
+  writable:bool;
+  default_provenance:DefaultProvenance;
+  default_value:AttributeValue;
+  default_is_absent:bool;
+  bounds:AttributeBounds;
+  change_mode:ChangeMode;
+  readback_mode:ReadbackMode;
+  dependency:string;
+}
+
+table FeatureCapability { id:FeatureId; support:FeatureSupport; }
+table DeviceCapabilities {
+  model:DeviceModel;
+  configuration_schema_version:ushort = 1;
+  driver_name:string;
+  driver_version:string;
+  width:ushort;
+  height:ushort;
+  readback_mode:ReadbackMode;
+  attributes:[AttributeCapability];
+  features:[FeatureCapability];
+}
+
+table Biases {
+  pr:short;
+  fo:short;
+  hpf:short;
+  diff_on:short;
+  diff:short;
+  diff_off:short;
+  inv:short;
+  refr:short;
+  reqpuy:short;
+  reqpux:short;
+  sendreqpdy:short;
+  unknown_1:short;
+  unknown_2:short;
+}
+table RateLimiterConfiguration { reference_period_us:ushort; maximum_events_per_period:uint; }
+table DeviceSensorConfiguration {
+  biases:Biases;
+  x_mask:[ulong];
+  y_mask:[ulong];
+  pixel_mask:[ulong];
+  mask_intersection_only:bool;
+  enable_external_trigger:bool = true;
+  clock:ClockValue;
+  rate_limiter:RateLimiterConfiguration;
+  enable_output:bool = true;
+}
+table RingConfiguration { buffer_length:ulong = 131072; ring_length:ulong = 4096; parallel_submissions:ulong = 32; }
+table TransportOptions {
+  iterator_timeout_seconds_present:bool;
+  iterator_timeout_seconds:double;
+  raw:bool;
+  serial_selector:string;
+  address_selector:string;
+  ring:RingConfiguration;
+  iterator_maximum_raw_packets:ulong = 64;
+}
+table VisualizationSettings {
+  target_fps:ushort = 30;
+  accumulation_ms:uint = 50;
+  sampling_policy:VisualizationSamplingPolicy = ReplaceLatest;
+  display_mode:DisplayMode = Manual;
+  display_preset:DisplayPreset = Balanced;
+}
+table RecordingState {
+  phase:RecordingPhase = Idle;
+  output_path:string;
+  session_generation:ulong;
+  sensor_configuration_policy:SensorConfigurationPolicy = FreezeDuringRecording;
+}
+table ConfigurationState {
+  model:DeviceModel;
+  configuration_schema_version:ushort = 1;
+  session_generation:ulong;
+  request_id:ulong;
+  requested:DeviceSensorConfiguration;
+  current:DeviceSensorConfiguration;
+  current_origin:ValueOrigin;
+  applied:DeviceSensorConfiguration;
+  applied_origin:ValueOrigin;
+  apply_status:ApplyStatus;
+  readback_mode:ReadbackMode;
+  acknowledged_request_id:ulong;
+  transport:TransportOptions;
+  visualization:VisualizationSettings;
+  recording:RecordingState;
+  error:string;
+}
+
+table Device {
+  name:string;
+  serial:string;
+  width:uint;
+  height:uint;
+  error:string;
+}
+
+table DeviceList { devices:[Device]; }
+
+table SessionReady {
+  source:Source;
+  device:Device;
+  sensor_clock_us:ulong;
+}
+
+table AcquisitionDiagnostics {
+  sensor_clock_us:ulong;
+  total_events:ulong;
+  positive_events:ulong;
+  negative_events:ulong;
+  total_rate_hz:double;
+  positive_rate_hz:double;
+  negative_rate_hz:double;
+  backlog:uint;
+  dropped_packets:ulong;
+  delivery_latency_ms:double;
+  driver_status_available:bool;
+  dropped_packets_available:bool = false;
+}
+
+table RecordingDiagnostics {
+  phase:RecordingPhase;
+  path:string;
+  bytes_written:ulong;
+  events_written:ulong;
+  triggers_written:ulong;
+  queue_bytes:ulong;
+  finalized:bool;
+  error:string;
+}
+
+table PreviewDiagnostics {
+  sequence:ulong;
+  fps:double;
+  accumulation_ms:uint;
+  paused:bool;
+  skipped_batches:ulong;
+  processing_ms:double;
+}
+
+table VisualizationDiagnostics {
+  phase:VisualizationPhase;
+  sampled_events:ulong;
+  skipped_batches:ulong;
+  queue_bytes:ulong;
+  error:string;
+}
+
+table Diagnostics {
+  acquisition:AcquisitionDiagnostics;
+  recording:RecordingDiagnostics;
+  preview:PreviewDiagnostics;
+  visualization:VisualizationDiagnostics;
+}
+
+table Frame {
+  sequence:ulong;
+  width:uint;
+  height:uint;
+  sensor_width:uint;
+  sensor_height:uint;
+  sensor_clock_us:ulong;
+  pixels:[ubyte];
+}
+
+table SessionError { category:string; message:string; }
+
+table SessionFinished {
+  total_events:ulong;
+  elapsed_seconds:double;
+  error:string;
+}
+
+table Command {
+  kind:CommandKind;
+  path:string;
+  accumulation_ms:uint;
+}
+
+enum ReplayFilterKind:ubyte { Unknown, TemporalRange, SpatialRoi, Polarity, PerPixelRefractory, SpatiotemporalNeighbor }
+enum ReplayOperationKind:ubyte { Unknown, SetPlayback, Seek, StepBackward, StepForward, SetInPoint, SetOutPoint, SetRange, SetFilters, SetBypass, ResetFilters, ExportClip }
+enum ClipExportMode:ubyte { OriginalEvents, FilteredDerived }
+enum ReplayAnalysisOutcomeKind:ubyte { Unknown, Applied, Rejected, Exported, ExportFailed, ExportCancelled }
+
+table ReplayFilterSpec {
+  kind:ReplayFilterKind;
+  start_us:ulong;
+  end_us_exclusive_hi:ulong;
+  end_us_exclusive_lo:ulong;
+  x_min:uint;
+  y_min:uint;
+  x_max_exclusive:uint;
+  y_max_exclusive:uint;
+  include_on:bool;
+  include_off:bool;
+  refractory_us:ulong;
+  time_window_us:ulong;
+  radius_px:ubyte;
+  min_neighbors:ushort;
+}
+
+table ReplayFilterStageCounts {
+  kind:ReplayFilterKind;
+  input_count:ulong;
+  retained_count:ulong;
+  rejected_count:ulong;
+}
+
+table ReplayFilterCounts {
+  input_count:ulong;
+  retained_count:ulong;
+  rejected_count:ulong;
+  stages:[ReplayFilterStageCounts];
+}
+
+table ReplayTimelineDescriptor {
+  source_path:string;
+  start_us:ulong;
+  end_us_inclusive:ulong;
+  cursor_us:ulong;
+  playing:bool;
+  has_in_point:bool;
+  in_point_us:ulong;
+  has_out_point:bool;
+  out_point_us_exclusive_hi:ulong;
+  out_point_us_exclusive_lo:ulong;
+  has_previous_step_target:bool;
+  previous_step_target_us:ulong;
+  has_next_step_target:bool;
+  next_step_target_us:ulong;
+  width:uint;
+  height:uint;
+}
+
+table ReplayAnalysisSnapshot {
+  timeline:ReplayTimelineDescriptor;
+  filters:[ReplayFilterSpec];
+  filters_bypassed:bool;
+  filter_counts:ReplayFilterCounts;
+}
+
+table ClipInputIdentity {
+  path:string;
+  device:ulong;
+  inode:ulong;
+  size_bytes:ulong;
+  modified_ns:ulong;
+  capture_id:string;
+}
+
+table ClipExportReceipt {
+  input_identity:ClipInputIdentity;
+  output_path:string;
+  start_sensor_time_us:ulong;
+  end_sensor_time_us_exclusive_hi:ulong;
+  end_sensor_time_us_exclusive_lo:ulong;
+  clip_type:ClipExportMode;
+  events_written:ulong;
+  triggers_written:ulong;
+  decoded_sensor_bytes:ulong;
+  output_payload_bytes:ulong;
+  output_file_bytes:ulong;
+  applied_filters_json:string;
+}
+
+table ClipExportProgress {
+  input_events:ulong;
+  input_triggers:ulong;
+  selected_events:ulong;
+  selected_triggers:ulong;
+  decoded_sensor_bytes:ulong;
+  output_payload_bytes:ulong;
+}
+
+table ReplayAnalysisReady {
+  generation:ulong;
+  snapshot:ReplayAnalysisSnapshot;
+}
+
+table ReplayAnalysisRequest {
+  generation:ulong;
+  request_id:ulong;
+  input_path:string;
+  operation:ReplayOperationKind;
+  playing:bool;
+  sensor_time_us:ulong;
+  from_sensor_time_us:ulong;
+  to_sensor_time_us:ulong;
+  range_start_us:ulong;
+  range_end_us_exclusive_hi:ulong;
+  range_end_us_exclusive_lo:ulong;
+  preserve_original_events:bool;
+  reset_temporal_state:bool;
+  bypassed:bool;
+  filters:[ReplayFilterSpec];
+  clip_mode:ClipExportMode;
+  output_path:string;
+  source_generation:ulong;
+}
+
+table ReplayAnalysisResult {
+  generation:ulong;
+  request_id:ulong;
+  outcome:ReplayAnalysisOutcomeKind;
+  snapshot:ReplayAnalysisSnapshot;
+  temporal_state_reset:bool;
+  message:string;
+  receipt:ClipExportReceipt;
+}
+
+table ReplayAnalysisProgressEvent {
+  generation:ulong;
+  request_id:ulong;
+  progress:ClipExportProgress;
+}
+
+table ReplayExportCancelRequest {
+  generation:ulong;
+  export_request_id:ulong;
+}
+
+union Payload { DeviceList, SessionReady, Diagnostics, Frame, SessionError, SessionFinished, Command, DeviceCapabilities, ConfigurationState, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisProgressEvent, ReplayExportCancelRequest }
+
+table Envelope {
+  version:ushort = 1;
+  payload:Payload;
+}
+
+root_type Envelope;
+file_identifier "PCAP";
+file_extension "pcapmsg";

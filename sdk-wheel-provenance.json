@@ -1,0 +1,8 @@
+{
+  "distribution": "neuromorphic-drivers",
+  "version": "0.18.2+pcap.n51.15.3",
+  "wheel": "neuromorphic_drivers-0.18.2+pcap.n51.15.3-cp313-cp313-macosx_14_0_arm64.whl",
+  "sha256": "53574b82bf441f02cb13ba6d22b726212d5a4c620e18dbd4ef4c9444102512ad",
+  "origin": "/Users/koalazub/.hermes/cache/scratch/pcap-n51-15-native-sdk-0.18.2/python-wheel-deliverable/wheelhouse/neuromorphic_drivers-0.18.2+pcap.n51.15.3-cp313-cp313-macosx_14_0_arm64.whl",
+  "license": "neuromorphic_drivers.LICENSE"
+}

@@ -1,0 +1,9 @@
+[package]
+name = "native-camera"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+native-stream-types = { path = "../native-stream-types" }
+neuromorphic-drivers = "=0.17.0"

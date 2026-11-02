@@ -1,0 +1,12 @@
+[package]
+name = "native-recording"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+[dependencies]
+flatbuffers = "=25.12.19"
+mcap = { version = "=0.25.0", default-features = false, features = ["zstd"] }
+native-stream-types = { path = "../native-stream-types" }
+time = { version = "=0.3.55", default-features = false, features = ["formatting"] }

@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "pcap",
+  "project_id": "81d69dce-67b4-4b5b-9bf0-450ce89ac399"
+}

@@ -1,0 +1,280 @@
+use std::time::Duration;
+
+use rerun::{Color, Image, RecordingStream, Scalars, SeriesLines, TextLog, datatypes::ColorModel};
+
+use super::super::{DeviceGeometry, NativeEvent};
+use super::{DisplayCoverage, SENSOR_MICROSECONDS, SENSOR_TIMELINE};
+
+pub(super) const WINDOW_US: u64 = 50_000;
+const MAX_WIDTH: u32 = 320;
+const MAX_HEIGHT: u32 = 180;
+
+struct SpatialCells {
+    geometry: DeviceGeometry,
+    cell_size: u32,
+    width: u32,
+    height: u32,
+    on: Vec<u32>,
+    off: Vec<u32>,
+    last_us: Vec<Option<u64>>,
+}
+
+impl SpatialCells {
+    fn new(geometry: DeviceGeometry) -> Result<Self, String> {
+        if geometry.width == 0 || geometry.height == 0 {
+            return Err("Recorded sensor geometry is empty.".into());
+        }
+        let cell_size = geometry
+            .width
+            .div_ceil(MAX_WIDTH)
+            .max(geometry.height.div_ceil(MAX_HEIGHT))
+            .max(1);
+        let width = geometry.width.div_ceil(cell_size);
+        let height = geometry.height.div_ceil(cell_size);
+        let cells = (width * height) as usize;
+        Ok(Self {
+            geometry,
+            cell_size,
+            width,
+            height,
+            on: vec![0; cells],
+            off: vec![0; cells],
+            last_us: vec![None; cells],
+        })
+    }
+
+    fn receive(&mut self, event: NativeEvent) -> Result<(), String> {
+        if u32::from(event.x) >= self.geometry.width || u32::from(event.y) >= self.geometry.height {
+            return Err("Event coordinates exceed the recorded sensor geometry.".into());
+        }
+        let index = (u32::from(event.y) / self.cell_size * self.width
+            + u32::from(event.x) / self.cell_size) as usize;
+        let counts = if event.on {
+            &mut self.on
+        } else {
+            &mut self.off
+        };
+        counts[index] = counts[index].checked_add(1).ok_or_else(|| {
+            "Display-cell event count overflowed; inspection is incomplete.".to_owned()
+        })?;
+        self.last_us[index] = Some(event.t_us);
+        Ok(())
+    }
+
+    fn reset_counts(&mut self) {
+        self.on.fill(0);
+        self.off.fill(0);
+    }
+
+    fn log(&self, rec: &RecordingStream, time_us: u64) -> Result<(), String> {
+        let total = self
+            .on
+            .iter()
+            .zip(&self.off)
+            .map(|(on, off)| u64::from(*on) + u64::from(*off))
+            .collect::<Vec<_>>();
+        let age = self
+            .last_us
+            .iter()
+            .map(|last| {
+                last.map_or(f32::NAN, |last| {
+                    time_us.saturating_sub(last) as f32 / 1000.0
+                })
+            })
+            .collect::<Vec<_>>();
+        let resolution = [self.width, self.height];
+        for (path, image) in [
+            (
+                "events/inspection/activity",
+                Image::from_elements(&total, resolution, ColorModel::L),
+            ),
+            (
+                "events/inspection/age_ms",
+                Image::from_elements(&age, resolution, ColorModel::L),
+            ),
+            (
+                "events/inspection/on",
+                Image::from_elements(&self.on, resolution, ColorModel::L),
+            ),
+            (
+                "events/inspection/off",
+                Image::from_elements(&self.off, resolution, ColorModel::L),
+            ),
+        ] {
+            rec.log(path, &image)
+                .map_err(|error| format!("Cannot log inspection image: {error}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct DescriptiveViews {
+    coverage: DisplayCoverage,
+    cells: Option<SpatialCells>,
+    first_us: Option<u64>,
+    last_us: Option<u64>,
+    start_us: Option<u64>,
+    on: u64,
+    off: u64,
+}
+
+impl DescriptiveViews {
+    pub(super) fn new(coverage: DisplayCoverage) -> Self {
+        Self {
+            coverage,
+            cells: None,
+            first_us: None,
+            last_us: None,
+            start_us: None,
+            on: 0,
+            off: 0,
+        }
+    }
+
+    pub(super) fn configure(rec: &RecordingStream) -> Result<(), String> {
+        for (name, color) in [
+            ("total", Color::from_rgb(160, 160, 170)),
+            ("on", Color::from_rgb(255, 165, 0)),
+            ("off", Color::from_rgb(0, 220, 230)),
+        ] {
+            for group in ["counts", "rates"] {
+                rec.log_static(
+                    format!("events/inspection/{group}/{name}"),
+                    &SeriesLines::new().with_colors([color]).with_names([name]),
+                )
+                .map_err(|error| format!("Cannot configure inspection series: {error}"))?;
+            }
+        }
+        rec.log_static("recording/display", &TextLog::new("Descriptive display, not inferred mechanics. Counts include every decoded event in the selected coverage, independent of point sampling. Maps aggregate sensor pixels into bounded cells and preserve numeric counts. Age is milliseconds since the last observed event in each cell; unseen cells are unavailable. Sensor-aligned 50 ms bins publish rates only after their complete interval has been decoded. Initial and final partial bins have counts but no rate. Raw point trails span 50 ms. Source integrity remains provisional until the importer finishes."))
+            .map_err(|error| format!("Cannot describe inspection display: {error}"))?;
+        Ok(())
+    }
+
+    pub(super) fn receive(
+        &mut self,
+        rec: &RecordingStream,
+        event: NativeEvent,
+        geometry: Option<DeviceGeometry>,
+    ) -> Result<(), String> {
+        if !self.coverage.contains(event.t_us) {
+            return Ok(());
+        }
+        let first = self.first_us.is_none();
+        let start_us = event.t_us / WINDOW_US * WINDOW_US;
+        if let Some(previous_start) = self.start_us {
+            if start_us != previous_start {
+                let end_us = previous_start
+                    .checked_add(WINDOW_US)
+                    .ok_or_else(|| "Display window exceeds sensor-time bounds.".to_owned())?;
+                self.publish(rec, end_us - 1, true)?;
+                self.reset_counts();
+                if start_us > end_us {
+                    self.start_us = Some(end_us);
+                    self.publish(rec, end_us + WINDOW_US - 1, true)?;
+                }
+            }
+        }
+        self.start_us = Some(start_us);
+        self.first_us.get_or_insert(event.t_us);
+        self.last_us = Some(event.t_us);
+        if self.cells.is_none() {
+            if let Some(geometry) = geometry {
+                let cells = SpatialCells::new(geometry)?;
+                rec.log_static("recording/spatial_cells", &TextLog::new(format!("Sensor {} × {} px. Map {} × {} cells; each cell spans up to {} × {} sensor pixels. Values are events per cell, not intensity or force. Recency includes observed events only; unknown cells are not zero.", geometry.width, geometry.height, cells.width, cells.height, cells.cell_size, cells.cell_size)))
+                    .map_err(|error| format!("Cannot describe spatial cells: {error}"))?;
+                self.cells = Some(cells);
+            }
+        }
+        if let Some(cells) = &mut self.cells {
+            cells.receive(event)?;
+        }
+        if event.on {
+            self.on += 1;
+        } else {
+            self.off += 1;
+        }
+        if first {
+            self.publish(rec, event.t_us, false)?;
+        }
+        Ok(())
+    }
+
+    fn reset_counts(&mut self) {
+        self.on = 0;
+        self.off = 0;
+        if let Some(cells) = &mut self.cells {
+            cells.reset_counts();
+        }
+    }
+
+    fn publish(&self, rec: &RecordingStream, time_us: u64, closed: bool) -> Result<(), String> {
+        let micros = i64::try_from(time_us)
+            .map_err(|_| "Display time exceeds the integer timeline.".to_owned())?;
+        micros
+            .checked_mul(1000)
+            .ok_or_else(|| "Display time exceeds the duration timeline.".to_owned())?;
+        rec.set_time_sequence(SENSOR_MICROSECONDS, micros);
+        rec.set_time(SENSOR_TIMELINE, Duration::from_micros(time_us));
+        let start_us = self.start_us.unwrap_or(time_us);
+        let complete = closed
+            && self.first_us.is_some_and(|first| first <= start_us)
+            && start_us >= self.coverage.start_us
+            && u128::from(start_us) + u128::from(WINDOW_US) <= self.coverage.end_us_exclusive;
+        for (name, count) in [
+            ("total", self.on + self.off),
+            ("on", self.on),
+            ("off", self.off),
+        ] {
+            rec.log(
+                format!("events/inspection/counts/{name}"),
+                &Scalars::new([count as f64]),
+            )
+            .map_err(|error| format!("Cannot log inspection counts: {error}"))?;
+            let rate = if complete {
+                Scalars::new([count as f64 * 1_000_000.0 / WINDOW_US as f64])
+            } else {
+                Scalars::clear_fields()
+            };
+            rec.log(format!("events/inspection/rates/{name}"), &rate)
+                .map_err(|error| format!("Cannot log inspection rates: {error}"))?;
+        }
+        let total = self.on + self.off;
+        let balance = if total > 0 {
+            Scalars::new([(self.on as f64 - self.off as f64) / total as f64])
+        } else {
+            Scalars::clear_fields()
+        };
+        for (path, values) in [
+            ("events/inspection/polarity_balance", balance),
+            (
+                "events/inspection/window_complete",
+                Scalars::new([if complete { 1.0 } else { 0.0 }]),
+            ),
+            (
+                "events/inspection/window_start_us",
+                Scalars::new([start_us as f64]),
+            ),
+        ] {
+            rec.log(path, &values)
+                .map_err(|error| format!("Cannot log inspection window: {error}"))?;
+        }
+        if let Some(cells) = &self.cells {
+            cells.log(rec, time_us)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(&self, rec: &RecordingStream) -> Result<(), String> {
+        if let Some(last_us) = self.last_us {
+            self.publish(rec, last_us, false)?;
+        } else {
+            rec.log_static("recording/observations", &TextLog::new("No events in the displayed interval. Activity, recency and rates are unavailable; recorded trigger edges remain separate."))
+                .map_err(|error| format!("Cannot report empty inspection: {error}"))?;
+        }
+        if self.cells.is_none() && self.last_us.is_some() {
+            rec.log_static("recording/spatial_cells", &TextLog::new("Sensor geometry unavailable. Spatial maps are unavailable; raw coordinates and temporal counts remain inspectable."))
+                .map_err(|error| format!("Cannot report unavailable geometry: {error}"))?;
+        }
+        Ok(())
+    }
+}

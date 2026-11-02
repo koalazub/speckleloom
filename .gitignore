@@ -1,0 +1,17 @@
+target/
+.build/
+.swiftpm/
+dist/
+__pycache__/
+*.pyc
+result
+.DS_Store
+*.raw
+*.npz
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*

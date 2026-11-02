@@ -1,0 +1,47 @@
+[package]
+name = "prophesee-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+members = [
+    ".",
+    "crates/native-stream-types",
+    "crates/native-camera",
+    "crates/native-preview",
+    "crates/native-recording",
+    "crates/prophesee-events",
+]
+resolver = "3"
+
+[dependencies]
+flatbuffers = "=25.12.19"
+gpui = { git = "https://github.com/zed-industries/zed", rev = "41d72f6c1d9038f48a6e97d0f6de02f72625aaf0", package = "gpui" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "41d72f6c1d9038f48a6e97d0f6de02f72625aaf0", package = "gpui_platform", features = ["font-kit", "runtime_shaders"] }
+image = "=0.25.10"
+libc = "0.2"
+native-stream-types = { path = "crates/native-stream-types" }
+native-camera = { path = "crates/native-camera" }
+native-preview = { path = "crates/native-preview" }
+native-recording = { path = "crates/native-recording" }
+prophesee-events = { path = "crates/prophesee-events" }
+rerun = { version = "=0.36.2", default-features = false, features = ["sdk"] }
+
+[dev-dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "41d72f6c1d9038f48a6e97d0f6de02f72625aaf0", package = "gpui", default-features = false, features = ["test-support"] }
+tempfile = "=3.27.0"
+re_chunk = "=0.36.3"
+re_log_encoding = { version = "=0.36.3", default-features = false, features = ["decoder"] }
+re_log_types = "=0.36.3"
+
+[build-dependencies]
+flatbuffers = "=25.12.19"
+
+[features]
+hardware-tests = []
+
+[[test]]
+name = "native_camera_live"
+path = "tests/native_camera_live.rs"
+required-features = ["hardware-tests"]
