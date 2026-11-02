@@ -41,7 +41,7 @@ Stop recording by flushing, finalizing, syncing and closing the MCAP before repo
 
 ## Toolchain and verification
 
-Use project-local `flake.nix` and `flake.lock`. Do not change global SDK selection or PATH. FlatBuffers compiler and both language runtimes must be version-compatible. Python runtime packages are pinned in `requirements-capture.txt` when introduced and embedded in the application. A user's external environment must not hide a missing dependency.
+Use project-local `flake.nix` and `flake.lock`. Do not change global SDK selection or PATH. FlatBuffers compiler and both language runtimes must be version-compatible. Python runtime packages are pinned in `requirements-capture.txt` when introduced and embedded in the application. A user's external environment must not hide a missing dependency. The AppKit helper uses the host Xcode Swift toolchain because the nixpkgs-pinned Swift 6.2.4 cannot compile against the macOS 27 SDK; Rust, Python, FlatBuffers and the application SDK remain flake-pinned.
 
 The flake owns the release application and install application. Keep `just package` and `just install` as forwards to those outputs, not host-side packaging or installer implementations. Use the root `justfile` inside pinned Nix for development. Discover recipes with `just --list` and inspect commands with `just --show`. Use `just python-fix` for Python runtime repairs and `just test` for acceptance. Verify tool flags with actual `--help`. Run final Nix checks after the complete edit and integration batch.
 
