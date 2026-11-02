@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from configuration import (
     MAX_ENVELOPE_BYTES,
-    ApplyStatus,
     ConfigurationState,
     Evk4DeviceCapabilities,
-    ReadbackMode,
     ValueOrigin,
     decode_configuration_state,
     decode_device_capabilities,
@@ -20,7 +18,7 @@ from configuration import (
 CONFIGURATION_STATE_ATTACHMENT = "configuration-state.pcapmsg"
 DEVICE_CAPABILITIES_ATTACHMENT = "device-capabilities.pcapmsg"
 FLATBUFFERS_MEDIA_TYPE = "application/x-flatbuffers"
-MAX_CONFIGURATION_METADATA_FIELDS = 16
+MAX_CONFIGURATION_METADATA_FIELDS = 20
 MAX_CONFIGURATION_METADATA_TEXT_BYTES = 4096
 MAX_CONFIGURATION_METADATA_BYTES = (
     MAX_CONFIGURATION_METADATA_FIELDS * MAX_CONFIGURATION_METADATA_TEXT_BYTES
@@ -67,6 +65,14 @@ def _metadata(
         and encode_device_capabilities(capabilities) != capabilities_packet
     ):
         raise ValueError("device capabilities packet is not canonical")
+    if state is not None:
+        validate_configuration_state(state)
+    acknowledged_shadow = (
+        state is not None
+        and state.current is not None
+        and state.current_origin is ValueOrigin.APPLICATION_SHADOW
+        and state.acknowledged_request_id > 0
+    )
     values = {
         "configuration_state_status": "available"
         if state is not None
@@ -76,9 +82,14 @@ def _metadata(
             if state_packet is not None
             else "unavailable"
         ),
-        "configuration_acknowledged_application_status": "unavailable",
-        "configuration_acknowledged_application_sha256": "unavailable",
-        "configuration_acknowledged_application_request_id": "unavailable",
+        "configuration_state_missing_reason": (
+            "not_applicable"
+            if state is not None
+            else "not_available_at_recording_start"
+        ),
+        "configuration_acknowledged_application_status": (
+            "available" if acknowledged_shadow else "unavailable"
+        ),
         "device_capabilities_status": (
             "available" if capabilities is not None else "unavailable"
         ),
@@ -86,6 +97,11 @@ def _metadata(
             hashlib.sha256(capabilities_packet).hexdigest()
             if capabilities_packet is not None
             else "unavailable"
+        ),
+        "device_capabilities_missing_reason": (
+            "not_applicable"
+            if capabilities is not None
+            else "not_available_at_recording_start"
         ),
     }
     if state is not None:
@@ -175,13 +191,8 @@ class RecordingConfigurationSnapshot:
             if self.configuration_state_packet is not None
             else None
         )
-        if (
-            decoded_state is not None
-            and _request_only_state(decoded_state) != decoded_state
-        ):
-            raise ValueError(
-                "configuration state packet contains unacknowledged application data"
-            )
+        if decoded_state is not None:
+            validate_configuration_state(decoded_state)
         expected_metadata = _metadata(*packets)
         if self.metadata != expected_metadata:
             raise ValueError("configuration metadata does not match its typed packets")
@@ -199,51 +210,11 @@ class RecordingConfigurationSnapshot:
         )
 
 
-def _request_only_state(state: ConfigurationState | None) -> ConfigurationState | None:
-    if state is None:
-        return None
-    validate_configuration_state(state)
-    if (
-        state.apply_status is ApplyStatus.VERIFIED_READBACK
-        or state.readback_mode is ReadbackMode.DEVICE_READBACK
-    ):
-        raise ValueError("EVK4 configuration readback is unavailable")
-    status = (
-        ApplyStatus.DRIVER_CALL_RETURNED
-        if state.apply_status is ApplyStatus.APPLIED_UNVERIFIED
-        else state.apply_status
-    )
-    current = (
-        state.current
-        if state.current is not None
-        and state.current_origin is ValueOrigin.APPLICATION_SHADOW
-        else None
-    )
-    current_origin = (
-        ValueOrigin.APPLICATION_SHADOW if current is not None else ValueOrigin.UNKNOWN
-    )
-    return replace(
-        state,
-        current=current,
-        current_origin=current_origin,
-        applied=None,
-        applied_origin=ValueOrigin.UNKNOWN,
-        apply_status=status,
-        readback_mode=ReadbackMode.UNAVAILABLE,
-        acknowledged_request_id=0,
-    )
-
-
 def build_recording_configuration_snapshot(
     state: ConfigurationState | None,
     capabilities: Evk4DeviceCapabilities | None,
 ) -> RecordingConfigurationSnapshot:
-    recordable_state = _request_only_state(state)
-    state_packet = (
-        encode_configuration_state(recordable_state)
-        if recordable_state is not None
-        else None
-    )
+    state_packet = encode_configuration_state(state) if state is not None else None
     capabilities_packet = (
         encode_device_capabilities(capabilities) if capabilities is not None else None
     )

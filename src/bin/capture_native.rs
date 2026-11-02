@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     env,
     io::{self, BufWriter, Read, Write},
     path::PathBuf,
@@ -23,8 +23,9 @@ use native_preview::{LatestSlot, NativePreview, RetainedBytes};
 use native_recording::NativeRecorder;
 use native_stream_types::{
     MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_PREVIEW_EDGE, MAX_NATIVE_RECORDING_BYTES, NativeBatch,
-    NativeDeviceInfo, NativePreviewFrame,
+    NativeDeviceInfo, NativePreviewFrame, NativeRecordingConfiguration,
 };
+use sha2::{Digest, Sha256};
 
 mod wire {
     include!(concat!(env!("OUT_DIR"), "/capture_generated.rs"));
@@ -35,6 +36,8 @@ const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CONTROL_PATH_BYTES: usize = 4096;
 const OUTPUT_CONTROL_LIMIT: usize = 32;
 const RECORDING_PENDING_BYTES_LIMIT: usize = MAX_NATIVE_RECORDING_BYTES / 4;
+const RECORDER_START_CONFIGURATION_BYTES_LIMIT: usize =
+    MAX_NATIVE_RECORDING_BYTES - RECORDING_PENDING_BYTES_LIMIT;
 const RECORDER_QUEUE_CONTROL_LIMIT: usize = 64;
 const RECORDER_QUEUE_FAILURE_RESERVE: usize = 3;
 const RECORDING_BATCH_HANDOFF_OVERHEAD: usize =
@@ -289,7 +292,7 @@ impl RetainedBytes for PreviewInput {
 }
 
 enum RecorderInput {
-    Start(PathBuf),
+    Start(PathBuf, NativeRecordingConfiguration),
     Batch(Arc<NativeBatch>),
     Stop,
     Abort(String),
@@ -303,6 +306,7 @@ enum RecorderItem {
 struct RecorderQueueState {
     items: VecDeque<RecorderInput>,
     queued_bytes: usize,
+    queued_configuration_bytes: usize,
     pending_control_operations: usize,
     admission_error: Option<String>,
     failure_reported: bool,
@@ -320,6 +324,7 @@ impl RecorderQueue {
             state: Mutex::new(RecorderQueueState {
                 items: VecDeque::new(),
                 queued_bytes: 0,
+                queued_configuration_bytes: 0,
                 pending_control_operations: 0,
                 admission_error: None,
                 failure_reported: false,
@@ -334,12 +339,24 @@ impl RecorderQueue {
         if state.closed {
             return Err("recording queue is closed".into());
         }
-        if matches!(&input, RecorderInput::Start(_))
+        if matches!(&input, RecorderInput::Start(..))
             && let Some(error) = &state.admission_error
         {
             return Err(format!(
                 "recording start rejected after queue failure: {error}"
             ));
+        }
+        let configuration_bytes = match &input {
+            RecorderInput::Start(path, configuration) => {
+                recorder_start_retained_bytes(path, configuration)
+            }
+            _ => 0,
+        };
+        if configuration_bytes
+            > RECORDER_START_CONFIGURATION_BYTES_LIMIT
+                .saturating_sub(state.queued_configuration_bytes)
+        {
+            return Err("recording start snapshots exceed the bounded queue budget".into());
         }
         let terminal_after_failure = state.admission_error.is_some()
             && matches!(&input, RecorderInput::Stop | RecorderInput::Shutdown)
@@ -352,13 +369,16 @@ impl RecorderQueue {
         }
         if matches!(
             &input,
-            RecorderInput::Start(_)
+            RecorderInput::Start(..)
                 | RecorderInput::Stop
                 | RecorderInput::Abort(_)
                 | RecorderInput::Shutdown
         ) {
             state.pending_control_operations = state.pending_control_operations.saturating_add(1);
         }
+        state.queued_configuration_bytes = state
+            .queued_configuration_bytes
+            .saturating_add(configuration_bytes);
         state.items.push_back(input);
         self.changed.notify_one();
         Ok(())
@@ -452,12 +472,20 @@ impl RecorderQueue {
         let mut state = self.state.lock().expect("recorder queue poisoned");
         loop {
             if let Some(item) = state.items.pop_front() {
-                if let RecorderInput::Batch(batch) = &item {
-                    state.queued_bytes = state.queued_bytes.saturating_sub(
-                        batch
-                            .retained_bytes()
-                            .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD),
-                    );
+                match &item {
+                    RecorderInput::Batch(batch) => {
+                        state.queued_bytes = state.queued_bytes.saturating_sub(
+                            batch
+                                .retained_bytes()
+                                .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD),
+                        );
+                    }
+                    RecorderInput::Start(path, configuration) => {
+                        state.queued_configuration_bytes = state
+                            .queued_configuration_bytes
+                            .saturating_sub(recorder_start_retained_bytes(path, configuration));
+                    }
+                    _ => {}
                 }
                 return Some(RecorderItem::Input(item));
             }
@@ -547,6 +575,204 @@ fn device_capabilities_packet(
 ) -> Result<Vec<u8>, String> {
     configuration::encode_device_capabilities(capabilities)
         .map_err(|error| format!("could not encode native camera capabilities: {error:?}"))
+}
+
+fn sha256_hex(packet: &[u8]) -> String {
+    let mut value = String::with_capacity(64);
+    for byte in Sha256::digest(packet) {
+        value.push_str(&format!("{byte:02x}"));
+    }
+    value
+}
+
+fn enum_metadata_name(value: impl std::fmt::Debug) -> String {
+    let value = format!("{value:?}");
+    let mut name = String::with_capacity(value.len() + 8);
+    for character in value.chars() {
+        if character.is_uppercase() {
+            if !name.is_empty() {
+                name.push('_');
+            }
+            name.push(character);
+        } else {
+            name.push(character.to_ascii_uppercase());
+        }
+    }
+    name
+}
+
+fn recording_configuration_snapshot(
+    state: Option<&configuration::ConfigurationState>,
+    capabilities_packet: Option<&[u8]>,
+) -> Result<NativeRecordingConfiguration, String> {
+    let state_packet = state.map(configuration_state_packet).transpose()?;
+    if state_packet
+        .as_ref()
+        .is_some_and(|packet| packet.len() > MAX_ENVELOPE_BYTES)
+        || capabilities_packet.is_some_and(|packet| packet.len() > MAX_ENVELOPE_BYTES)
+    {
+        return Err("recording configuration packet exceeds the 4 MiB envelope limit".into());
+    }
+    let acknowledged_shadow = state.is_some_and(|state| {
+        state.current.is_some()
+            && state.current_origin == wire::ValueOrigin::ApplicationShadow
+            && state.acknowledged_request_id > 0
+    });
+    let mut metadata = BTreeMap::from([
+        (
+            "configuration_state_status".to_owned(),
+            if state_packet.is_some() {
+                "available"
+            } else {
+                "unavailable"
+            }
+            .to_owned(),
+        ),
+        (
+            "configuration_state_sha256".to_owned(),
+            state_packet
+                .as_deref()
+                .map(sha256_hex)
+                .unwrap_or_else(|| "unavailable".to_owned()),
+        ),
+        (
+            "configuration_state_missing_reason".to_owned(),
+            if state_packet.is_some() {
+                "not_applicable"
+            } else {
+                "not_available_at_recording_start"
+            }
+            .to_owned(),
+        ),
+        (
+            "configuration_acknowledged_application_status".to_owned(),
+            if acknowledged_shadow {
+                "available"
+            } else {
+                "unavailable"
+            }
+            .to_owned(),
+        ),
+        (
+            "device_capabilities_status".to_owned(),
+            if capabilities_packet.is_some() {
+                "available"
+            } else {
+                "unavailable"
+            }
+            .to_owned(),
+        ),
+        (
+            "device_capabilities_sha256".to_owned(),
+            capabilities_packet
+                .map(sha256_hex)
+                .unwrap_or_else(|| "unavailable".to_owned()),
+        ),
+        (
+            "device_capabilities_missing_reason".to_owned(),
+            if capabilities_packet.is_some() {
+                "not_applicable"
+            } else {
+                "not_available_at_recording_start"
+            }
+            .to_owned(),
+        ),
+    ]);
+    if let Some(state) = state {
+        metadata.extend([
+            (
+                "configuration_session_generation".to_owned(),
+                state.session_generation.to_string(),
+            ),
+            (
+                "configuration_request_id".to_owned(),
+                state.request_id.to_string(),
+            ),
+            (
+                "configuration_apply_status".to_owned(),
+                enum_metadata_name(state.apply_status),
+            ),
+            (
+                "configuration_acknowledged_request_id".to_owned(),
+                state.acknowledged_request_id.to_string(),
+            ),
+            (
+                "configuration_readback_mode".to_owned(),
+                enum_metadata_name(state.readback_mode),
+            ),
+            (
+                "configuration_current_origin".to_owned(),
+                enum_metadata_name(state.current_origin),
+            ),
+            (
+                "configuration_applied_origin".to_owned(),
+                enum_metadata_name(state.applied_origin),
+            ),
+            (
+                "configuration_recording_phase".to_owned(),
+                enum_metadata_name(state.recording.phase),
+            ),
+            (
+                "configuration_sensor_policy".to_owned(),
+                enum_metadata_name(state.recording.sensor_configuration_policy),
+            ),
+        ]);
+    }
+    let mut attachments = Vec::with_capacity(2);
+    if let Some(packet) = state_packet {
+        attachments.push((
+            "configuration-state.pcapmsg".to_owned(),
+            "application/x-flatbuffers".to_owned(),
+            packet,
+        ));
+    }
+    if let Some(packet) = capabilities_packet {
+        attachments.push((
+            "device-capabilities.pcapmsg".to_owned(),
+            "application/x-flatbuffers".to_owned(),
+            packet.to_vec(),
+        ));
+    }
+    Ok(NativeRecordingConfiguration {
+        attachments,
+        metadata: metadata.into_iter().collect(),
+    })
+}
+
+fn recorder_start_retained_bytes(
+    path: &std::path::Path,
+    configuration: &NativeRecordingConfiguration,
+) -> usize {
+    std::mem::size_of::<NativeRecordingConfiguration>()
+        .saturating_add(path.as_os_str().len())
+        .saturating_add(
+            configuration
+                .attachments
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, String, Vec<u8>)>()),
+        )
+        .saturating_add(
+            configuration
+                .metadata
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(String, String)>()),
+        )
+        .saturating_add(
+            configuration
+                .attachments
+                .iter()
+                .fold(0usize, |bytes, item| {
+                    bytes
+                        .saturating_add(item.0.capacity())
+                        .saturating_add(item.1.capacity())
+                        .saturating_add(item.2.capacity())
+                }),
+        )
+        .saturating_add(configuration.metadata.iter().fold(0usize, |bytes, item| {
+            bytes
+                .saturating_add(item.0.capacity())
+                .saturating_add(item.1.capacity())
+        }))
 }
 
 fn error_packet(category: &str, message: &str) -> Vec<u8> {
@@ -997,7 +1223,7 @@ fn recorder_worker(
     let mut current_path: Option<PathBuf> = None;
     while let Some(item) = queue.wait_pop() {
         match item {
-            RecorderItem::Input(RecorderInput::Start(path)) => {
+            RecorderItem::Input(RecorderInput::Start(path, configuration)) => {
                 if queue.admission_failure().is_some()
                     && stats.lock().expect("worker stats poisoned").recording.phase
                         == wire::RecordingPhase::Failed
@@ -1023,7 +1249,7 @@ fn recorder_worker(
                     recording.finalized = false;
                     recording.error = None;
                 });
-                match NativeRecorder::start(&path, &info, None) {
+                match NativeRecorder::start(&path, &info, Some(&configuration)) {
                     Ok(active) => {
                         current_path = Some(path);
                         recorder = Some(active);
@@ -1346,6 +1572,8 @@ fn queue_recording_start(
     queue: &RecorderQueue,
     path: PathBuf,
     pending: &Option<PendingSensorConfiguration>,
+    state: Option<&configuration::ConfigurationState>,
+    capabilities_packet: Option<&[u8]>,
 ) -> Result<(), String> {
     if let Some(request) = pending {
         return Err(format!(
@@ -1353,7 +1581,17 @@ fn queue_recording_start(
             request.ticket.request_id
         ));
     }
-    queue.push_control(RecorderInput::Start(path))
+    let mut start_state = state.cloned();
+    if let Some(start_state) = start_state.as_mut() {
+        start_state.recording.phase = wire::RecordingPhase::Starting;
+        start_state.recording.output_path = Some(
+            path.to_str()
+                .ok_or_else(|| "recording destination path is not valid UTF-8".to_owned())?
+                .to_owned(),
+        );
+    }
+    let snapshot = recording_configuration_snapshot(start_state.as_ref(), capabilities_packet)?;
+    queue.push_control(RecorderInput::Start(path, snapshot))
 }
 
 fn should_stop_camera_loop(
@@ -1708,23 +1946,26 @@ fn run_camera(
         thread::spawn(move || recorder_worker(info, queue, stats, bus))
     };
     bus.publish_critical(ready_packet(&info, 0))?;
-    let mut configuration_state = match camera.as_ref().expect("opened camera").model() {
-        NativeCameraModel::Evk4 => {
-            let capabilities = native_configuration::evk4_capabilities()?;
-            bus.publish_critical(device_capabilities_packet(&capabilities)?)?;
-            let state = native_configuration::initial_configuration_state(
-                camera.as_ref().expect("opened camera"),
-                native_configuration::session_generation(),
-            )?;
-            publish_configuration_state(&bus, &state)?;
-            Some(state)
-        }
-        NativeCameraModel::Evk3Hd => {
-            let capabilities = native_configuration::evk3_hd_capabilities()?;
-            bus.publish_critical(device_capabilities_packet(&capabilities)?)?;
-            None
-        }
-    };
+    let (mut configuration_state, mut recording_capabilities_packet) =
+        match camera.as_ref().expect("opened camera").model() {
+            NativeCameraModel::Evk4 => {
+                let capabilities = native_configuration::evk4_capabilities()?;
+                let packet = device_capabilities_packet(&capabilities)?;
+                bus.publish_critical(packet.clone())?;
+                let state = native_configuration::initial_configuration_state(
+                    camera.as_ref().expect("opened camera"),
+                    native_configuration::session_generation(),
+                )?;
+                publish_configuration_state(&bus, &state)?;
+                (Some(state), Some(packet))
+            }
+            NativeCameraModel::Evk3Hd => {
+                let capabilities = native_configuration::evk3_hd_capabilities()?;
+                let packet = device_capabilities_packet(&capabilities)?;
+                bus.publish_critical(packet.clone())?;
+                (None, Some(packet))
+            }
+        };
     bus.publish_diagnostics();
 
     let camera_cancel = Arc::new(Mutex::new(
@@ -1769,6 +2010,8 @@ fn run_camera(
                                 &recorder_queue,
                                 path,
                                 &pending_sensor_configuration,
+                                configuration_state.as_ref(),
+                                recording_capabilities_packet.as_deref(),
                             ) {
                                 Ok(()) => {
                                     if requested_accumulation > 0
@@ -2054,11 +2297,12 @@ fn run_camera(
                                     camera.as_ref().expect("reopened camera").info().clone();
                                 let reopened_capabilities =
                                     native_configuration::evk4_capabilities()?;
+                                let reopened_capabilities_packet =
+                                    device_capabilities_packet(&reopened_capabilities)?;
                                 bus.publish_critical(ready_packet(&reopened_info, 0))?;
-                                bus.publish_critical(device_capabilities_packet(
-                                    &reopened_capabilities,
-                                )?)?;
+                                bus.publish_critical(reopened_capabilities_packet.clone())?;
                                 publish_configuration_state(&bus, &reopened_state)?;
+                                recording_capabilities_packet = Some(reopened_capabilities_packet);
                                 configuration_state = Some(reopened_state);
                                 bus.publish_diagnostics();
                                 continue 'camera_loop;
@@ -2370,6 +2614,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unavailable_recording_start(path: PathBuf) -> RecorderInput {
+        RecorderInput::Start(
+            path,
+            recording_configuration_snapshot(None, None)
+                .expect("explicit unavailable recording snapshot"),
+        )
+    }
 
     struct ScratchDirectory(PathBuf);
 
@@ -2776,7 +3028,7 @@ mod tests {
         let owner = pending_configuration_fixture();
         let queue = RecorderQueue::new();
         let path = PathBuf::from("synthetic-labeled-fixture.mcap");
-        assert!(queue_recording_start(&queue, path.clone(), &Some(owner)).is_err());
+        assert!(queue_recording_start(&queue, path.clone(), &Some(owner), None, None).is_err());
         assert!(queue.state.lock().unwrap().items.is_empty());
 
         assert!(!should_stop_camera_loop(
@@ -2790,13 +3042,148 @@ mod tests {
             &Some(pending_configuration_fixture())
         ));
         assert!(should_stop_camera_loop(true, None, &None));
-        assert!(queue_recording_start(&queue, path.clone(), &None).is_ok());
+        assert!(queue_recording_start(&queue, path.clone(), &None, None, None).is_ok());
         match queue.wait_pop() {
-            Some(RecorderItem::Input(RecorderInput::Start(queued_path))) => {
+            Some(RecorderItem::Input(RecorderInput::Start(queued_path, configuration))) => {
                 assert_eq!(queued_path, path);
+                let metadata: BTreeMap<_, _> = configuration.metadata.into_iter().collect();
+                assert_eq!(metadata["configuration_state_status"], "unavailable");
+                assert_eq!(
+                    metadata["configuration_state_missing_reason"],
+                    "not_available_at_recording_start"
+                );
+                assert_eq!(metadata["device_capabilities_status"], "unavailable");
+                assert_eq!(configuration.attachments.len(), 0);
             }
             _ => panic!("recording start was not queued after configuration release"),
         }
+    }
+
+    #[test]
+    fn recording_start_queues_starting_snapshot_and_keeps_live_state_on_rejection() {
+        let path = PathBuf::from("requested/output/recording.mcap");
+        let state = configuration_state_fixture();
+        let original = state.clone();
+        let capabilities =
+            configuration::evk4_device_capabilities("0.18.2", None).expect("build EVK4 snapshot");
+        let capabilities_packet =
+            device_capabilities_packet(&capabilities).expect("encode EVK4 capabilities snapshot");
+        let accepted = RecorderQueue::new();
+
+        queue_recording_start(
+            &accepted,
+            path.clone(),
+            &None,
+            Some(&state),
+            Some(&capabilities_packet),
+        )
+        .expect("recording start admitted");
+        assert_eq!(state, original);
+
+        let queued_configuration = match accepted.wait_pop() {
+            Some(RecorderItem::Input(RecorderInput::Start(queued_path, configuration))) => {
+                assert_eq!(queued_path, path);
+                configuration
+            }
+            _ => panic!("recording start was not admitted to the production recorder queue"),
+        };
+        let metadata: BTreeMap<_, _> = queued_configuration.metadata.iter().cloned().collect();
+        assert_eq!(metadata["configuration_recording_phase"], "STARTING");
+        assert_eq!(metadata["configuration_session_generation"], "73");
+        assert_eq!(metadata["configuration_request_id"], "1");
+        assert_eq!(metadata["configuration_acknowledged_request_id"], "1");
+        assert_eq!(
+            metadata["configuration_acknowledged_application_status"],
+            "available"
+        );
+        assert_eq!(
+            metadata["configuration_current_origin"],
+            "APPLICATION_SHADOW"
+        );
+        assert_eq!(
+            metadata["configuration_applied_origin"],
+            "APPLICATION_SHADOW"
+        );
+        assert_eq!(metadata["configuration_readback_mode"], "UNAVAILABLE");
+        assert_eq!(metadata["device_capabilities_status"], "available");
+        assert_eq!(
+            metadata["device_capabilities_sha256"],
+            sha256_hex(&capabilities_packet)
+        );
+        assert_eq!(
+            metadata["device_capabilities_missing_reason"],
+            "not_applicable"
+        );
+        assert_eq!(queued_configuration.attachments.len(), 2);
+        assert!(
+            recorder_start_retained_bytes(&path, &queued_configuration)
+                <= RECORDER_START_CONFIGURATION_BYTES_LIMIT
+        );
+
+        let packet = queued_configuration
+            .attachments
+            .iter()
+            .find(|(name, _, _)| name == "configuration-state.pcapmsg")
+            .map(|(_, _, packet)| packet)
+            .expect("queued configuration-state attachment");
+        assert_eq!(
+            configuration::decode_configuration_state(
+                packet,
+                Some(state.session_generation),
+                Some(state.request_id),
+                None,
+            ),
+            Err(configuration::ConfigurationError::InvalidRequestId)
+        );
+        let decoded = configuration::decode_configuration_state(
+            packet,
+            Some(state.session_generation),
+            None,
+            None,
+        )
+        .expect("decode queued recording-start snapshot");
+        let mut expected = state.clone();
+        expected.recording.phase = wire::RecordingPhase::Starting;
+        expected.recording.output_path = Some(path.to_str().unwrap().to_owned());
+        assert_eq!(decoded, expected);
+
+        let capability_packet = queued_configuration
+            .attachments
+            .iter()
+            .find(|(name, _, _)| name == "device-capabilities.pcapmsg")
+            .map(|(_, _, packet)| packet)
+            .expect("queued device-capabilities attachment");
+        assert_eq!(
+            configuration::decode_device_capabilities(capability_packet)
+                .expect("decode queued device-capabilities snapshot"),
+            capabilities
+        );
+        assert_eq!(state, original);
+
+        let rejected = RecorderQueue::new();
+        for _ in 0..RECORDER_QUEUE_CONTROL_LIMIT {
+            rejected
+                .push_control(RecorderInput::Stop)
+                .expect("fill bounded recorder control queue");
+        }
+        let error = queue_recording_start(
+            &rejected,
+            path.clone(),
+            &None,
+            Some(&state),
+            Some(&capabilities_packet),
+        )
+        .expect_err("full recorder queue rejects start admission");
+        assert!(error.contains("queue is full"));
+        assert_eq!(state, original);
+        let rejected_queue = rejected.state.lock().unwrap();
+        assert_eq!(rejected_queue.items.len(), RECORDER_QUEUE_CONTROL_LIMIT);
+        assert!(
+            rejected_queue
+                .items
+                .iter()
+                .all(|item| matches!(item, RecorderInput::Stop))
+        );
     }
 
     #[test]
@@ -2927,7 +3314,7 @@ mod tests {
         let stats = Arc::new(Mutex::new(StreamStats::default()));
         let bus = Arc::new(OutputBus::default());
         queue
-            .push_control(RecorderInput::Start(path.clone()))
+            .push_control(unavailable_recording_start(path.clone()))
             .expect("queue recording start before recorder worker");
         queue
             .push_batch(oversized_for_queue_batch(100))
@@ -2954,7 +3341,9 @@ mod tests {
         assert!(queue.take_unreported_failure().is_none());
         assert!(
             queue
-                .push_control(RecorderInput::Start(scratch.path().join("retry.mcap")))
+                .push_control(unavailable_recording_start(
+                    scratch.path().join("retry.mcap")
+                ))
                 .is_err()
         );
 
@@ -3052,10 +3441,10 @@ mod tests {
         }
         assert!(bus.publish_critical(ready_packet(&info, 0)).is_err());
         queue
-            .push_control(RecorderInput::Start(path.clone()))
+            .push_control(unavailable_recording_start(path.clone()))
             .unwrap();
         queue
-            .push_control(RecorderInput::Start(queued_retry.clone()))
+            .push_control(unavailable_recording_start(queued_retry.clone()))
             .unwrap();
         queue.push_control(RecorderInput::Stop).unwrap();
         queue.push_control(RecorderInput::Shutdown).unwrap();
@@ -3076,7 +3465,7 @@ mod tests {
         );
         assert!(
             queue
-                .push_control(RecorderInput::Start(path.clone()))
+                .push_control(unavailable_recording_start(path.clone()))
                 .is_err()
         );
         assert_eq!(queue.pending_bytes(), 0);
@@ -3166,7 +3555,7 @@ mod tests {
         );
         assert!(
             queue
-                .push_control(RecorderInput::Start(path.clone()))
+                .push_control(unavailable_recording_start(path.clone()))
                 .is_err()
         );
         let recording = stats.lock().unwrap().recording.clone();

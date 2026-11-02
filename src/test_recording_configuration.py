@@ -14,16 +14,16 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from mcap.reader import make_reader
 
 import configuration
-from Capture.Wire import RecordingPhase as WireRecordingPhase
-from Capture.Wire import Source as WireSource
 from capture_data import EventBatch, RecordingSink, TriggerBatch
 from capture_protocol import DeviceInfo
+from capture_protocol import FbSource as WireSource
 from capture_protocol import RecordingState as WorkerRecordingState
 from capture_worker import _recording_configuration_snapshot, _start_record
 from recording_configuration import (
     CONFIGURATION_STATE_ATTACHMENT,
     DEVICE_CAPABILITIES_ATTACHMENT,
     FLATBUFFERS_MEDIA_TYPE,
+    MAX_RECORDING_CONFIGURATION_BYTES,
     build_recording_configuration_snapshot,
     unavailable_recording_configuration,
 )
@@ -31,9 +31,7 @@ from test_configuration import FIXTURE_STATE
 
 
 class RecordingConfigurationTests(unittest.TestCase):
-    def test_snapshot_preserves_requested_state_and_application_shadow_without_readback(
-        self,
-    ):
+    def test_snapshot_preserves_exact_state_shadow_readback_and_capabilities(self):
         capabilities = configuration.evk4_device_capabilities("0.18.2")
         snapshot = build_recording_configuration_snapshot(FIXTURE_STATE, capabilities)
         attachments = {
@@ -52,33 +50,37 @@ class RecordingConfigurationTests(unittest.TestCase):
         recorded_capabilities = configuration.decode_device_capabilities(
             capabilities_packet
         )
-        self.assertEqual(recorded.session_generation, FIXTURE_STATE.session_generation)
-        self.assertEqual(recorded.request_id, FIXTURE_STATE.request_id)
-        self.assertEqual(recorded.requested, FIXTURE_STATE.requested)
-        self.assertEqual(recorded.current, FIXTURE_STATE.current)
+        self.assertEqual(recorded, FIXTURE_STATE)
         self.assertEqual(
-            recorded.current_origin, configuration.ValueOrigin.APPLICATION_SHADOW
+            configuration.encode_configuration_state(recorded), state_packet
         )
-        self.assertIsNone(recorded.applied)
-        self.assertEqual(recorded.applied_origin, configuration.ValueOrigin.UNKNOWN)
-        self.assertEqual(
-            recorded.apply_status, configuration.ApplyStatus.DRIVER_CALL_RETURNED
-        )
-        self.assertEqual(recorded.readback_mode, configuration.ReadbackMode.UNAVAILABLE)
-        self.assertEqual(recorded.acknowledged_request_id, 0)
         self.assertEqual(recorded_capabilities, capabilities)
         self.assertEqual(
             dict(snapshot.metadata)["configuration_session_generation"], "41"
         )
         self.assertEqual(dict(snapshot.metadata)["configuration_request_id"], "9")
         self.assertEqual(
+            dict(snapshot.metadata)["configuration_apply_status"],
+            FIXTURE_STATE.apply_status.name,
+        )
+        self.assertEqual(
+            dict(snapshot.metadata)["configuration_acknowledged_request_id"],
+            str(FIXTURE_STATE.acknowledged_request_id),
+        )
+        self.assertEqual(
+            dict(snapshot.metadata)["configuration_acknowledged_application_status"],
+            "available",
+        )
+        self.assertEqual(
             dict(snapshot.metadata)["configuration_current_origin"],
             "APPLICATION_SHADOW",
         )
         self.assertEqual(
-            dict(snapshot.metadata)["configuration_readback_mode"], "UNAVAILABLE"
+            dict(snapshot.metadata)["configuration_readback_mode"],
+            FIXTURE_STATE.readback_mode.name,
         )
         self.assertGreater(snapshot.retained_bytes, 0)
+        self.assertLessEqual(snapshot.retained_bytes, MAX_RECORDING_CONFIGURATION_BYTES)
 
     def test_production_start_snapshot_round_trips_nonempty_state_and_mcap_payloads(
         self,
@@ -108,7 +110,7 @@ class RecordingConfigurationTests(unittest.TestCase):
                 with self.subTest(start_kind=start_kind):
                     path = pathlib.Path(temporary) / f"{start_kind}.mcap"
                     starting = WorkerRecordingState(
-                        phase=WireRecordingPhase.RecordingPhase.Starting,
+                        phase=configuration.RecordingPhase.STARTING,
                         path=str(path),
                     )
                     snapshot = _recording_configuration_snapshot(
@@ -178,11 +180,11 @@ class RecordingConfigurationTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         configuration_metadata["configuration_readback_mode"],
-                        "UNAVAILABLE",
+                        requested_state.readback_mode.name,
                     )
                     self.assertEqual(
                         configuration_metadata["configuration_acknowledged_request_id"],
-                        "0",
+                        str(requested_state.acknowledged_request_id),
                     )
                     self.assertEqual(
                         configuration_metadata["device_capabilities_status"],
@@ -201,18 +203,9 @@ class RecordingConfigurationTests(unittest.TestCase):
                     recorded = configuration.decode_configuration_state(
                         configuration_attachment.data
                     )
-                    self.assertEqual(recorded.session_generation, 41)
-                    self.assertEqual(recorded.request_id, 9)
-                    self.assertEqual(recorded.requested, requested_state.requested)
-                    self.assertEqual(recorded.current, requested_state.current)
                     self.assertEqual(
-                        recorded.current_origin,
-                        configuration.ValueOrigin.APPLICATION_SHADOW,
-                    )
-                    self.assertIsNone(recorded.applied)
-                    self.assertEqual(recorded.acknowledged_request_id, 0)
-                    self.assertEqual(
-                        recorded.readback_mode, configuration.ReadbackMode.UNAVAILABLE
+                        configuration.encode_configuration_state(recorded),
+                        expected_snapshot.configuration_state_packet,
                     )
                     self.assertEqual(
                         attachments["device.pcapmsg"].media_type,
@@ -266,22 +259,7 @@ class RecordingConfigurationTests(unittest.TestCase):
                     self.assertEqual(media_type, FLATBUFFERS_MEDIA_TYPE)
                     self.assertIs(type(packet), bytes)
                     recorded = configuration.decode_configuration_state(packet)
-                    self.assertEqual(
-                        recorded.session_generation, state.session_generation
-                    )
-                    self.assertEqual(recorded.request_id, state.request_id)
-                    self.assertEqual(recorded.requested, requested)
-                    self.assertEqual(recorded.current, FIXTURE_STATE.applied)
-                    self.assertEqual(
-                        recorded.current_origin,
-                        configuration.ValueOrigin.APPLICATION_SHADOW,
-                    )
-                    self.assertIsNone(recorded.applied)
-                    self.assertEqual(recorded.acknowledged_request_id, 0)
-                    self.assertEqual(
-                        recorded.readback_mode, configuration.ReadbackMode.UNAVAILABLE
-                    )
-                    self.assertEqual(recorded.apply_status, state.apply_status)
+                    self.assertEqual(recorded, state)
                     path = pathlib.Path(temporary) / f"{state.apply_status.name}.mcap"
                     sink = RecordingSink(
                         path,
@@ -306,20 +284,7 @@ class RecordingConfigurationTests(unittest.TestCase):
                     written_state = configuration.decode_configuration_state(
                         written_attachments[CONFIGURATION_STATE_ATTACHMENT].data
                     )
-                    self.assertEqual(written_state.request_id, state.request_id)
-                    self.assertEqual(written_state.requested, requested)
-                    self.assertEqual(written_state.current, FIXTURE_STATE.applied)
-                    self.assertEqual(
-                        written_state.current_origin,
-                        configuration.ValueOrigin.APPLICATION_SHADOW,
-                    )
-                    self.assertIsNone(written_state.applied)
-                    self.assertEqual(written_state.acknowledged_request_id, 0)
-                    self.assertEqual(written_state.apply_status, state.apply_status)
-                    self.assertEqual(
-                        written_state.readback_mode,
-                        configuration.ReadbackMode.UNAVAILABLE,
-                    )
+                    self.assertEqual(written_state, state)
                     self.assertEqual(
                         metadata["recording_configuration"][
                             "configuration_apply_status"
@@ -345,7 +310,15 @@ class RecordingConfigurationTests(unittest.TestCase):
             dict(snapshot.metadata)["configuration_state_status"], "unavailable"
         )
         self.assertEqual(
+            dict(snapshot.metadata)["configuration_state_missing_reason"],
+            "not_available_at_recording_start",
+        )
+        self.assertEqual(
             dict(snapshot.metadata)["device_capabilities_status"], "unavailable"
+        )
+        self.assertEqual(
+            dict(snapshot.metadata)["device_capabilities_missing_reason"],
+            "not_available_at_recording_start",
         )
         self.assertEqual(snapshot.attachments, ())
         with tempfile.TemporaryDirectory() as temporary:
@@ -365,8 +338,20 @@ class RecordingConfigurationTests(unittest.TestCase):
                 "unavailable",
             )
             self.assertEqual(
+                metadata["recording_configuration"][
+                    "configuration_state_missing_reason"
+                ],
+                "not_available_at_recording_start",
+            )
+            self.assertEqual(
                 metadata["recording_configuration"]["device_capabilities_status"],
                 "unavailable",
+            )
+            self.assertEqual(
+                metadata["recording_configuration"][
+                    "device_capabilities_missing_reason"
+                ],
+                "not_available_at_recording_start",
             )
             self.assertNotIn(CONFIGURATION_STATE_ATTACHMENT, attachments)
             self.assertNotIn(DEVICE_CAPABILITIES_ATTACHMENT, attachments)

@@ -26,6 +26,7 @@ native-camera = { path = "crates/native-camera" }
 native-preview = { path = "crates/native-preview" }
 native-recording = { path = "crates/native-recording" }
 prophesee-events = { path = "crates/prophesee-events" }
+sha2 = "=0.10.9"
 rerun = { version = "=0.36.2", default-features = false, features = ["sdk"] }
 
 [dev-dependencies]
