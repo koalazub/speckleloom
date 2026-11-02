@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     future::Future,
     io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -30,6 +30,14 @@ pub enum NativeEventJobKind {
 impl NativeEventJobKind {
     fn opens_viewer(self) -> bool {
         !matches!(self, Self::ExportArrays)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AnalyzeRerun => "Rerun analysis",
+            Self::InspectInterval { .. } => "interval inspection",
+            Self::ExportArrays => "event export",
+        }
     }
 }
 
@@ -385,10 +393,7 @@ impl Drop for JobInner {
     }
 }
 
-pub fn export_output_path(
-    source: &std::path::Path,
-    output_directory: &std::path::Path,
-) -> Result<PathBuf, String> {
+pub fn export_output_path(source: &Path, output_directory: &Path) -> Result<PathBuf, String> {
     let source_name = source
         .file_stem()
         .and_then(|value| value.to_str())
@@ -404,9 +409,9 @@ pub fn export_output_path(
 
 pub fn cli_arguments(
     kind: NativeEventJobKind,
-    source: &std::path::Path,
-    destination: Option<&std::path::Path>,
-    viewer_app: Option<&std::path::Path>,
+    source: &Path,
+    destination: Option<&Path>,
+    viewer_app: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
     let subcommand = match kind {
         NativeEventJobKind::AnalyzeRerun | NativeEventJobKind::InspectInterval { .. } => "view",
@@ -492,8 +497,10 @@ fn run_job(
             update_snapshot(&inner, id, |snapshot| {
                 snapshot.status = NativeEventJobStatus::Failed {
                     message: format!(
-                        "Could not launch native event CLI {}: {error}",
-                        executable.display()
+                        "Could not launch native event CLI {} for {} on primary MCAP {}: {error}",
+                        executable.display(),
+                        kind.label(),
+                        source.display()
                     ),
                 };
             });
@@ -573,6 +580,8 @@ fn run_job(
             Ok(status) => NativeEventJobStatus::Failed {
                 message: failure_message(
                     status,
+                    kind,
+                    &source,
                     &state.snapshot.diagnostics,
                     stdout_result,
                     stderr_result,
@@ -726,6 +735,8 @@ fn progress_percent(stage: &str, completed_bytes: u64, total_bytes: u64) -> Opti
 
 fn failure_message(
     status: ExitStatus,
+    kind: NativeEventJobKind,
+    source: &Path,
     diagnostics: &str,
     stdout_result: Result<(), String>,
     stderr_result: Result<(), String>,
@@ -742,15 +753,33 @@ fn failure_message(
     if let Err(error) = stderr_result {
         details.push(error);
     }
-    if let Some(cause) = diagnostics
+    let diagnostic_text = diagnostics.trim();
+    if let Some(cause) = diagnostic_text
         .lines()
         .rev()
         .find(|line| line.starts_with("prophesee-events:"))
     {
-        details.push(cause.chars().take(512).collect());
+        details.push(crate::session_diagnostics::bounded_text(cause, 512));
+        let context = diagnostic_text
+            .lines()
+            .filter(|line| !line.is_empty() && *line != cause)
+            .collect::<Vec<_>>();
+        if !context.is_empty() {
+            details.push(format!(
+                "CLI details: {}",
+                crate::session_diagnostics::bounded_text(&context.join(" · "), 1024)
+            ));
+        }
+    } else if !diagnostic_text.is_empty() {
+        details.push(format!(
+            "CLI details: {}",
+            crate::session_diagnostics::bounded_text(diagnostic_text, 1024)
+        ));
     }
     format!(
-        "Native event processing failed: {}. The source MCAP was not replaced. Review the cause before retrying.",
+        "{} failed for primary MCAP {}: {}. The source MCAP was not replaced. Review the cause before retrying.",
+        kind.label(),
+        source.display(),
         details.join(" · ")
     )
 }
@@ -1069,5 +1098,38 @@ mod tests {
                 "missing native export {name}"
             );
         }
+    }
+
+    #[test]
+    fn native_job_failure_names_primary_mcap_and_retains_cli_diagnostic() {
+        let scratch = ScratchDirectory::new();
+        let source = scratch.0.join("missing-primary.mcap");
+        let destination = scratch.0.join("missing-event-export");
+        let manager = NativeEventJobManager::default();
+        let subscription = manager.subscribe();
+        let id = manager
+            .start(
+                backend_paths::native_events_cli(),
+                NativeEventJobKind::ExportArrays,
+                source.clone(),
+                Some(destination.clone()),
+            )
+            .expect("launch production CLI with a missing MCAP input");
+        let snapshot = wait_for_terminal(&manager, subscription);
+        assert_eq!(snapshot.id, id);
+        assert_eq!(snapshot.kind, Some(NativeEventJobKind::ExportArrays));
+        assert_eq!(snapshot.source.as_deref(), Some(source.as_path()));
+        let NativeEventJobStatus::Failed { message } = snapshot.status else {
+            panic!("missing primary MCAP did not fail: {:?}", snapshot.status);
+        };
+        let expected_prefix = format!("event export failed for primary MCAP {}", source.display());
+        assert!(message.starts_with(&expected_prefix), "{message}");
+        assert!(message.contains("cannot open MCAP input"), "{message}");
+        assert!(
+            snapshot.diagnostics.contains("cannot open MCAP input"),
+            "{}",
+            snapshot.diagnostics
+        );
+        assert!(!destination.exists());
     }
 }
