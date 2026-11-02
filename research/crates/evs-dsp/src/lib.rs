@@ -1,0 +1,495 @@
+pub mod point_process;
+
+use evs_schema::{EventCd, SensorGeometry, TriggerEvent};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RateSample {
+    pub window_center_sensor_us: u64,
+    pub total_hz: f64,
+    pub on_hz: f64,
+    pub off_hz: f64,
+    pub trig_rising_hz: f64,
+}
+
+#[derive(Debug)]
+pub struct RateMeter {
+    window_us: u64,
+    window_start_sensor_us: u64,
+    on_count: u64,
+    off_count: u64,
+    trig_rising_count: u64,
+    started: bool,
+    last_t_us: Option<u64>,
+    pending_samples: Vec<RateSample>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DspError {
+    #[error("timestamp moved backwards from {last_us} to {next_us}")]
+    BackwardsTimestamp { last_us: u64, next_us: u64 },
+}
+
+const MAX_CATCHUP_WINDOWS: u32 = 10_000;
+const MAX_CATCHUP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+impl RateMeter {
+    pub fn new(window_us: u64) -> Self {
+        Self {
+            window_us: window_us.max(1),
+            window_start_sensor_us: 0,
+            on_count: 0,
+            off_count: 0,
+            trig_rising_count: 0,
+            started: false,
+            last_t_us: None,
+            pending_samples: vec![],
+        }
+    }
+
+    pub fn push_event(&mut self, e: &EventCd) -> Result<(), DspError> {
+        self.absorb(e.t_sensor_us)?;
+        if e.polarity {
+            self.on_count += 1;
+        } else {
+            self.off_count += 1;
+        }
+        Ok(())
+    }
+
+    pub fn push_trigger(&mut self, t: &TriggerEvent) -> Result<(), DspError> {
+        self.absorb(t.t_sensor_us)?;
+        if t.id == 0 && t.rising {
+            self.trig_rising_count += 1;
+        }
+        Ok(())
+    }
+
+    pub fn advance_to(&mut self, t_sensor_us: u64) -> Result<Vec<RateSample>, DspError> {
+        self.absorb(t_sensor_us)?;
+        Ok(std::mem::take(&mut self.pending_samples))
+    }
+
+    fn absorb(&mut self, t_sensor_us: u64) -> Result<(), DspError> {
+        if let Some(last) = self.last_t_us
+            && t_sensor_us < last
+        {
+            return Err(DspError::BackwardsTimestamp {
+                last_us: last,
+                next_us: t_sensor_us,
+            });
+        }
+        self.last_t_us = Some(t_sensor_us);
+        match self.started {
+            false => {
+                self.started = true;
+                self.window_start_sensor_us = t_sensor_us - t_sensor_us % self.window_us;
+            }
+            true => self.close_windows_before(t_sensor_us),
+        }
+        Ok(())
+    }
+
+    fn close_windows_before(&mut self, t_sensor_us: u64) {
+        let mut windows_filled = 0u32;
+        while self.window_start_sensor_us.saturating_add(self.window_us) <= t_sensor_us {
+            windows_filled += 1;
+            if windows_filled > MAX_CATCHUP_WINDOWS {
+                self.pending_samples.clear();
+                self.on_count = 0;
+                self.off_count = 0;
+                self.trig_rising_count = 0;
+                self.window_start_sensor_us = t_sensor_us - t_sensor_us % self.window_us;
+                return;
+            }
+            let sample = self.take_sample();
+            self.pending_samples.push(sample);
+        }
+    }
+
+    fn take_sample(&mut self) -> RateSample {
+        let window_s = self.window_us as f64 / 1e6;
+        let s = RateSample {
+            window_center_sensor_us: self.window_start_sensor_us + self.window_us / 2,
+            total_hz: (self.on_count + self.off_count) as f64 / window_s,
+            on_hz: self.on_count as f64 / window_s,
+            off_hz: self.off_count as f64 / window_s,
+            trig_rising_hz: self.trig_rising_count as f64 / window_s,
+        };
+        self.on_count = 0;
+        self.off_count = 0;
+        self.trig_rising_count = 0;
+        self.window_start_sensor_us = self.window_start_sensor_us.saturating_add(self.window_us);
+        s
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityFrame {
+    pub frame_center_sensor_us: u64,
+    pub width: u16,
+    pub height: u16,
+    pub rgb8_row_major: Vec<u8>,
+    pub on_count: u64,
+    pub off_count: u64,
+}
+
+#[derive(Debug)]
+pub struct ActivityMapper {
+    geometry: SensorGeometry,
+    frame_us: u64,
+    frame_start_sensor_us: u64,
+    on_plane: Vec<u8>,
+    off_plane: Vec<u8>,
+    on_count: u64,
+    off_count: u64,
+    started: bool,
+    last_t_us: Option<u64>,
+    pending_frames: Vec<ActivityFrame>,
+}
+
+impl ActivityMapper {
+    pub fn new(geometry: SensorGeometry, frame_us: u64) -> Self {
+        let n = geometry.pixel_count();
+        Self {
+            geometry,
+            frame_us: frame_us.max(1),
+            frame_start_sensor_us: 0,
+            on_plane: vec![0; n],
+            off_plane: vec![0; n],
+            on_count: 0,
+            off_count: 0,
+            started: false,
+            last_t_us: None,
+            pending_frames: vec![],
+        }
+    }
+
+    pub fn push_event(&mut self, e: &EventCd) -> Result<(), DspError> {
+        self.absorb(e.t_sensor_us)?;
+        if e.x >= self.geometry.width || e.y >= self.geometry.height {
+            return Ok(());
+        }
+        let idx = e.y as usize * self.geometry.width as usize + e.x as usize;
+        if e.polarity {
+            bump(&mut self.on_plane[idx]);
+            self.on_count += 1;
+        } else {
+            bump(&mut self.off_plane[idx]);
+            self.off_count += 1;
+        }
+        Ok(())
+    }
+
+    pub fn advance_to(&mut self, t_sensor_us: u64) -> Result<Vec<ActivityFrame>, DspError> {
+        self.absorb(t_sensor_us)?;
+        Ok(std::mem::take(&mut self.pending_frames))
+    }
+
+    fn absorb(&mut self, t_sensor_us: u64) -> Result<(), DspError> {
+        if let Some(last) = self.last_t_us
+            && t_sensor_us < last
+        {
+            return Err(DspError::BackwardsTimestamp {
+                last_us: last,
+                next_us: t_sensor_us,
+            });
+        }
+        self.last_t_us = Some(t_sensor_us);
+        match self.started {
+            false => {
+                self.started = true;
+                self.frame_start_sensor_us = t_sensor_us - t_sensor_us % self.frame_us;
+            }
+            true => self.close_frames_before(t_sensor_us),
+        }
+        Ok(())
+    }
+
+    fn close_frames_before(&mut self, t_sensor_us: u64) {
+        if self.frame_start_sensor_us.saturating_add(self.frame_us) > t_sensor_us {
+            return;
+        }
+        let gap_us = t_sensor_us.saturating_sub(self.frame_start_sensor_us);
+        let frames_filled = gap_us / self.frame_us;
+        let frame_bytes = self.geometry.pixel_count().saturating_mul(3);
+        let max_frames = (MAX_CATCHUP_FRAME_BYTES / frame_bytes.max(1)) as u64;
+        if frames_filled > MAX_CATCHUP_WINDOWS as u64 || frames_filled > max_frames {
+            self.pending_frames.clear();
+            self.on_plane.fill(0);
+            self.off_plane.fill(0);
+            self.on_count = 0;
+            self.off_count = 0;
+            self.frame_start_sensor_us = t_sensor_us - t_sensor_us % self.frame_us;
+            return;
+        }
+        for _ in 0..frames_filled {
+            let frame = self.take_frame();
+            self.pending_frames.push(frame);
+        }
+    }
+
+    fn take_frame(&mut self) -> ActivityFrame {
+        let n = self.geometry.pixel_count();
+        let mut rgb8_row_major = vec![0u8; n * 3];
+        for i in 0..n {
+            let r = self.on_plane[i];
+            let b = self.off_plane[i];
+            rgb8_row_major[i * 3] = r;
+            rgb8_row_major[i * 3 + 1] = r.min(b);
+            rgb8_row_major[i * 3 + 2] = b;
+        }
+        let f = ActivityFrame {
+            frame_center_sensor_us: self.frame_start_sensor_us + self.frame_us / 2,
+            width: self.geometry.width,
+            height: self.geometry.height,
+            rgb8_row_major,
+            on_count: self.on_count,
+            off_count: self.off_count,
+        };
+        self.on_plane.fill(0);
+        self.off_plane.fill(0);
+        self.on_count = 0;
+        self.off_count = 0;
+        self.frame_start_sensor_us = self.frame_start_sensor_us.saturating_add(self.frame_us);
+        f
+    }
+}
+
+fn bump(v: &mut u8) {
+    *v = v.saturating_add(1);
+}
+
+// ============= Space-time event reconstruction =============
+
+/// One event projected into the space-time volume: pixel coordinates keep
+/// their sensor units, time becomes the third axis in milliseconds relative
+/// to the window anchor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpaceTimePoint {
+    pub x_px: f32,
+    pub y_px: f32,
+    pub t_rel_ms: f32,
+    pub polarity: bool,
+}
+
+/// Rolling space-time window over the live event stream.
+///
+/// Holds the most recent `capacity` events that fall within `window_us` of
+/// the newest timestamp. Older samples expire as the stream advances, so
+/// draining yields a sliding 3D reconstruction without unbounded growth.
+#[derive(Debug)]
+pub struct SpaceTimeWindow {
+    window_us: u64,
+    capacity: usize,
+    points: Vec<(u64, EventCd)>,
+}
+
+impl SpaceTimeWindow {
+    pub fn new(window_us: u64, capacity: usize) -> Self {
+        Self {
+            window_us: window_us.max(1),
+            capacity: capacity.max(1),
+            points: vec![],
+        }
+    }
+
+    pub fn push(&mut self, e: &EventCd) {
+        self.points.push((e.t_sensor_us, *e));
+        let cutoff = e.t_sensor_us.saturating_sub(self.window_us);
+        let expired = self.points.partition_point(|(t, _)| *t < cutoff);
+        if expired > 0 {
+            self.points.drain(..expired);
+        }
+        let overflow = self.points.len().saturating_sub(self.capacity);
+        if overflow > 0 {
+            self.points.drain(..overflow);
+        }
+        debug_assert!(
+            self.points.windows(2).all(|w| w[0].0 <= w[1].0),
+            "space-time window lost chronological order"
+        );
+    }
+
+    pub fn drain(&self) -> Vec<SpaceTimePoint> {
+        let Some(&(anchor, _)) = self.points.first() else {
+            return vec![];
+        };
+        self.points
+            .iter()
+            .map(|(t, e)| SpaceTimePoint {
+                x_px: f32::from(e.x),
+                y_px: f32::from(e.y),
+                t_rel_ms: (*t - anchor) as f32 / 1e3,
+                polarity: e.polarity,
+            })
+            .collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GEO: SensorGeometry = SensorGeometry {
+        width: 4,
+        height: 4,
+    };
+
+    fn ev(t: u64, x: u16, y: u16, pol: bool) -> EventCd {
+        EventCd {
+            t_sensor_us: t,
+            x,
+            y,
+            polarity: pol,
+        }
+    }
+
+    #[test]
+    fn rates_over_two_windows() {
+        let mut m = RateMeter::new(1_000);
+        for i in 0..10 {
+            m.push_event(&ev(i as u64 * 50, 0, 0, true)).unwrap();
+        }
+        m.push_event(&ev(900, 0, 0, false)).unwrap();
+        let s1 = m.advance_to(999).unwrap();
+        assert!(s1.is_empty(), "window not yet complete");
+        m.push_event(&ev(1000, 0, 0, false)).unwrap();
+        let samples = m.advance_to(1_500).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert!((samples[0].on_hz - 10_000.0).abs() < 1e-6);
+        assert!((samples[0].off_hz - 1_000.0).abs() < 1e-6);
+        assert_eq!(samples[0].window_center_sensor_us, 500);
+    }
+
+    #[test]
+    fn backwards_timestamp_is_rejected() {
+        let mut m = RateMeter::new(1_000);
+        m.push_event(&ev(100, 0, 0, true)).unwrap();
+        assert!(m.push_event(&ev(99, 0, 0, false)).is_err());
+        assert!(m.advance_to(100).is_ok());
+    }
+
+    #[test]
+    fn gap_zero_fills_then_resyncs() {
+        let mut m = RateMeter::new(1_000);
+        m.push_event(&ev(0, 0, 0, true)).unwrap();
+        let s = m.advance_to(60_000_000).unwrap();
+        assert!(s.is_empty(), "catch-up guard discards the stale backlog");
+        m.push_event(&ev(60_000_000 + 500, 1, 1, false)).unwrap();
+        let s2 = m.advance_to(60_001_000).unwrap();
+        assert_eq!(s2.len(), 1);
+        assert!(s2[0].total_hz > 0.0);
+    }
+
+    #[test]
+    fn activity_frame_pixel_colouring() {
+        let mut a = ActivityMapper::new(GEO, 1_000);
+        a.push_event(&ev(0, 1, 2, true)).unwrap();
+        a.push_event(&ev(10, 1, 2, true)).unwrap();
+        a.push_event(&ev(20, 1, 2, false)).unwrap();
+        a.push_event(&ev(30, 3, 0, false)).unwrap();
+        let f = a.advance_to(1_000).unwrap();
+        assert_eq!(f.len(), 1);
+        let fr = &f[0];
+        assert_eq!(fr.on_count, 2);
+        assert_eq!(fr.off_count, 2);
+        let idx = |x: usize, y: usize| (y * 4 + x) * 3;
+        assert_eq!(
+            (
+                fr.rgb8_row_major[idx(1, 2)],
+                fr.rgb8_row_major[idx(1, 2) + 1],
+                fr.rgb8_row_major[idx(1, 2) + 2]
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            (
+                fr.rgb8_row_major[idx(3, 0)],
+                fr.rgb8_row_major[idx(3, 0) + 1],
+                fr.rgb8_row_major[idx(3, 0) + 2]
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(
+            (
+                fr.rgb8_row_major[idx(0, 0)],
+                fr.rgb8_row_major[idx(0, 0) + 1],
+                fr.rgb8_row_major[idx(0, 0) + 2]
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn triggers_counted_in_rate() {
+        let mut m = RateMeter::new(1_000_000);
+        m.push_trigger(&TriggerEvent {
+            t_sensor_us: 5,
+            id: 0,
+            rising: true,
+        })
+        .unwrap();
+        m.push_trigger(&TriggerEvent {
+            t_sensor_us: 9,
+            id: 0,
+            rising: false,
+        })
+        .unwrap();
+        m.push_trigger(&TriggerEvent {
+            t_sensor_us: 11,
+            id: 0,
+            rising: true,
+        })
+        .unwrap();
+        let s = m.advance_to(1_000_000).unwrap();
+        assert_eq!(s.len(), 1);
+        assert!((s[0].trig_rising_hz - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn space_time_window_expires_old_events_and_maps_axes() {
+        let mut w = SpaceTimeWindow::new(1_000_000, 100);
+        w.push(&ev(0, 1, 1, true));
+        w.push(&ev(500_000, 2, 2, false));
+        w.push(&ev(900_000, 3, 3, true));
+        assert_eq!(w.len(), 3);
+        w.push(&ev(1_200_000, 4, 4, true));
+        assert_eq!(w.len(), 3, "only events older than the window expire");
+        let pts = w.drain();
+        assert_eq!(pts.len(), 3);
+        let newest = pts.last().unwrap();
+        assert_eq!(newest.x_px, 4.0);
+        assert!((newest.t_rel_ms - 700.0).abs() < 0.5);
+        let oldest = pts.first().unwrap();
+        assert_eq!(oldest.x_px, 2.0);
+        assert_eq!(oldest.t_rel_ms, 0.0);
+        assert!(pts[1].polarity);
+    }
+
+    #[test]
+    fn space_time_window_capacity_drops_oldest() {
+        let mut w = SpaceTimeWindow::new(10_000_000, 3);
+        for i in 0..6u64 {
+            w.push(&ev(i * 100, i as u16, 0, true));
+        }
+        assert_eq!(w.len(), 3);
+        let pts = w.drain();
+        assert_eq!(pts[0].x_px as u64, 3);
+        assert_eq!(pts[2].x_px as u64, 5);
+    }
+
+    #[test]
+    fn empty_window_drains_to_nothing() {
+        let w = SpaceTimeWindow::new(1_000, 10);
+        assert!(w.is_empty());
+        assert!(w.drain().is_empty());
+    }
+}

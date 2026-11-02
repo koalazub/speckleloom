@@ -5,12 +5,14 @@
   <key>CFBundleIdentifier</key><string>me.cokoala.prophesee-capture</string>
   <key>CFBundleName</key><string>Prophesee Capture</string>
   <key>CFBundleDisplayName</key><string>Prophesee Capture</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>@version@</string>
   <key>CFBundleVersion</key><string>@version@</string>
   <key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>27.3</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © 2026. Includes open-source software; see the bundled THIRD_PARTY_NOTICES.md.</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

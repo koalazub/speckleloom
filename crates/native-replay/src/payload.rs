@@ -1,0 +1,287 @@
+use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger};
+
+use crate::{NativeReplayError, NativeReplayResult, SensorGeometry};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EventPayloadSummary {
+    pub(crate) count: u64,
+    pub(crate) first_us: u64,
+    pub(crate) last_us: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TriggerPayloadSummary {
+    pub(crate) count: u64,
+    pub(crate) first_us: u64,
+    pub(crate) last_us: u64,
+}
+
+pub(crate) fn decode_event_payload(
+    data: &[u8],
+    geometry: SensorGeometry,
+    mut push: impl FnMut(NativeEvent),
+) -> NativeReplayResult<Option<EventPayloadSummary>> {
+    if data.len() < 16 || &data[..4] != b"EVB1" {
+        return Err(NativeReplayError::InvalidSource(
+            "invalid EVB1 event payload header".to_owned(),
+        ));
+    }
+    let count = u32::from_le_bytes(
+        data[4..8]
+            .try_into()
+            .expect("four-byte event payload count"),
+    );
+    let count = usize::try_from(count).map_err(|error| {
+        NativeReplayError::InvalidSource(format!("event payload count is invalid: {error}"))
+    })?;
+    if count > MAX_NATIVE_BATCH_EVENTS {
+        return Err(NativeReplayError::LimitExceeded(format!(
+            "EVB1 batch has {count} events; limit is {MAX_NATIVE_BATCH_EVENTS}"
+        )));
+    }
+    let expected_len = count
+        .checked_mul(10)
+        .and_then(|length| length.checked_add(16))
+        .ok_or_else(|| {
+            NativeReplayError::InvalidSource("EVB1 payload length overflows usize".to_owned())
+        })?;
+    if data.len() != expected_len {
+        return Err(NativeReplayError::InvalidSource(format!(
+            "EVB1 count/length mismatch: {count} records require {expected_len} bytes, found {}",
+            data.len()
+        )));
+    }
+    let base_us = u64::from_le_bytes(
+        data[8..16]
+            .try_into()
+            .expect("eight-byte event timestamp base"),
+    );
+    if count == 0 {
+        if base_us != 0 {
+            return Err(NativeReplayError::InvalidSource(
+                "empty EVB1 batch has a nonzero timestamp base".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+    let records = &data[16..];
+    if records.len() % 10 != 0 {
+        return Err(NativeReplayError::InvalidSource(
+            "EVB1 event records are not aligned to ten bytes".to_owned(),
+        ));
+    }
+    let mut previous_delta = 0_u32;
+    let mut first_delta = 0_u32;
+    let mut last_delta = 0_u32;
+    for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
+        let delta = u32::from_le_bytes(
+            record[0..4]
+                .try_into()
+                .expect("four-byte event timestamp delta"),
+        );
+        let x = u16::from_le_bytes(record[4..6].try_into().expect("two-byte event x"));
+        let y = u16::from_le_bytes(record[6..8].try_into().expect("two-byte event y"));
+        let polarity = record[8];
+        let padding = record[9];
+        if polarity > 1 || padding != 0 {
+            return Err(NativeReplayError::InvalidSource(
+                "EVB1 event has invalid polarity or a nonzero reserved byte".to_owned(),
+            ));
+        }
+        if !geometry.contains(x, y) {
+            return Err(NativeReplayError::InvalidSource(format!(
+                "EVB1 coordinate ({x}, {y}) exceeds geometry {}x{}",
+                geometry.width, geometry.height
+            )));
+        }
+        if ordinal > 0 && delta < previous_delta {
+            return Err(NativeReplayError::InvalidSource(
+                "EVB1 event timestamps regress within a batch".to_owned(),
+            ));
+        }
+        if ordinal == 0 {
+            first_delta = delta;
+        }
+        previous_delta = delta;
+        last_delta = delta;
+        push(NativeEvent {
+            t_us: base_us + u64::from(delta),
+            x,
+            y,
+            on: polarity == 1,
+        });
+    }
+    let first_us = base_us + u64::from(first_delta);
+    let last_us = base_us.checked_add(u64::from(last_delta)).ok_or_else(|| {
+        NativeReplayError::InvalidSource(
+            "EVB1 absolute sensor timestamp exceeds uint64 microseconds".to_owned(),
+        )
+    })?;
+    Ok(Some(EventPayloadSummary {
+        count: count as u64,
+        first_us,
+        last_us,
+    }))
+}
+
+pub(crate) fn decode_trigger_payload(
+    data: &[u8],
+    mut push: impl FnMut(NativeTrigger),
+) -> NativeReplayResult<Option<TriggerPayloadSummary>> {
+    if data.len() < 8 || &data[..4] != b"TRG1" {
+        return Err(NativeReplayError::InvalidSource(
+            "invalid TRG1 trigger payload header".to_owned(),
+        ));
+    }
+    let count = u32::from_le_bytes(
+        data[4..8]
+            .try_into()
+            .expect("four-byte trigger payload count"),
+    );
+    let count = usize::try_from(count).map_err(|error| {
+        NativeReplayError::InvalidSource(format!("trigger payload count is invalid: {error}"))
+    })?;
+    if count > MAX_NATIVE_BATCH_EVENTS {
+        return Err(NativeReplayError::LimitExceeded(format!(
+            "TRG1 batch has {count} triggers; limit is {MAX_NATIVE_BATCH_EVENTS}"
+        )));
+    }
+    let expected_len = count
+        .checked_mul(10)
+        .and_then(|length| length.checked_add(8))
+        .ok_or_else(|| {
+            NativeReplayError::InvalidSource("TRG1 payload length overflows usize".to_owned())
+        })?;
+    if data.len() != expected_len {
+        return Err(NativeReplayError::InvalidSource(format!(
+            "TRG1 count/length mismatch: {count} records require {expected_len} bytes, found {}",
+            data.len()
+        )));
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let records = &data[8..];
+    if records.len() % 10 != 0 {
+        return Err(NativeReplayError::InvalidSource(
+            "TRG1 trigger records are not aligned to ten bytes".to_owned(),
+        ));
+    }
+    let mut previous_us = None;
+    let mut first_us = 0_u64;
+    let mut last_us = 0_u64;
+    for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
+        let timestamp_us = u64::from_le_bytes(
+            record[0..8]
+                .try_into()
+                .expect("eight-byte trigger timestamp"),
+        );
+        let id = record[8];
+        let rising = record[9];
+        if rising > 1 {
+            return Err(NativeReplayError::InvalidSource(
+                "TRG1 trigger has an invalid rising edge value".to_owned(),
+            ));
+        }
+        if previous_us.is_some_and(|previous| timestamp_us < previous) {
+            return Err(NativeReplayError::InvalidSource(
+                "TRG1 trigger timestamps regress within a batch".to_owned(),
+            ));
+        }
+        if ordinal == 0 {
+            first_us = timestamp_us;
+        }
+        previous_us = Some(timestamp_us);
+        last_us = timestamp_us;
+        push(NativeTrigger {
+            t_us: timestamp_us,
+            id,
+            rising: rising == 1,
+        });
+    }
+    Ok(Some(TriggerPayloadSummary {
+        count: count as u64,
+        first_us,
+        last_us,
+    }))
+}
+
+pub(crate) fn validate_rate_payload(data: &[u8]) -> NativeReplayResult<()> {
+    if data.len() < 8 || &data[..4] != b"RTE1" {
+        return Err(NativeReplayError::InvalidSource(
+            "invalid RTE1 rate payload header".to_owned(),
+        ));
+    }
+    let count = u32::from_le_bytes(data[4..8].try_into().expect("four-byte rate payload count"));
+    let count = usize::try_from(count).map_err(|error| {
+        NativeReplayError::InvalidSource(format!("rate payload count is invalid: {error}"))
+    })?;
+    if count > MAX_NATIVE_BATCH_EVENTS {
+        return Err(NativeReplayError::LimitExceeded(format!(
+            "RTE1 batch has {count} rates; limit is {MAX_NATIVE_BATCH_EVENTS}"
+        )));
+    }
+    let expected_len = count
+        .checked_mul(24)
+        .and_then(|length| length.checked_add(8))
+        .ok_or_else(|| {
+            NativeReplayError::InvalidSource("RTE1 payload length overflows usize".to_owned())
+        })?;
+    if data.len() != expected_len {
+        return Err(NativeReplayError::InvalidSource(format!(
+            "RTE1 count/length mismatch: {count} records require {expected_len} bytes, found {}",
+            data.len()
+        )));
+    }
+    for record in data[8..].as_chunks::<24>().0 {
+        for offset in [8, 12, 16, 20] {
+            let value = f32::from_le_bytes(
+                record[offset..offset + 4]
+                    .try_into()
+                    .expect("four-byte rate value"),
+            );
+            if !value.is_finite() || value < 0.0 {
+                return Err(NativeReplayError::InvalidSource(
+                    "RTE1 rate contains an invalid value".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_frame_payload(
+    data: &[u8],
+    geometry: SensorGeometry,
+) -> NativeReplayResult<()> {
+    if data.len() < 16 || &data[..4] != b"FRM1" {
+        return Err(NativeReplayError::InvalidSource(
+            "invalid FRM1 frame payload header".to_owned(),
+        ));
+    }
+    let width = u16::from_le_bytes(data[12..14].try_into().expect("two-byte frame width"));
+    let height = u16::from_le_bytes(data[14..16].try_into().expect("two-byte frame height"));
+    if width == 0
+        || height == 0
+        || u32::from(width) > geometry.width
+        || u32::from(height) > geometry.height
+    {
+        return Err(NativeReplayError::InvalidSource(
+            "FRM1 frame geometry exceeds the sensor bounds".to_owned(),
+        ));
+    }
+    let expected_len = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .and_then(|bytes| bytes.checked_add(16))
+        .ok_or_else(|| {
+            NativeReplayError::InvalidSource("FRM1 payload length overflows usize".to_owned())
+        })?;
+    if data.len() != expected_len {
+        return Err(NativeReplayError::InvalidSource(format!(
+            "FRM1 payload length mismatch: expected {expected_len}, found {}",
+            data.len()
+        )));
+    }
+    Ok(())
+}

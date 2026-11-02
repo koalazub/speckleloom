@@ -2,8 +2,11 @@ namespace Capture.Wire;
 
 enum Source:ubyte { Camera, Synthetic, Replay }
 enum RecordingPhase:ubyte { Idle, Starting, Recording, Flushing, Completed, Failed }
+enum RecordingOutcome:ubyte { Unknown, Completed, FailedIncomplete, AbortedIncomplete, Rejected }
+enum RawEvidencePhase:ubyte { Idle, Recording, Finalizing, Complete, Failed }
+enum DerivedMcapPhase:ubyte { Idle, Live, LiveUnavailable, DerivingFromRaw, Complete, Unavailable }
 enum VisualizationPhase:ubyte { Disabled, Connecting, Connected, Failed }
-enum CommandKind:ubyte { StartRecording, StopRecording, PausePreview, ResumePreview, Shutdown, EnableRerun, DisableRerun }
+enum CommandKind:ubyte { StartRecording, StopRecording, PausePreview, ResumePreview, Shutdown, EnableRerun, DisableRerun, StartHotPixelBaseline, StopHotPixelBaseline }
 enum DeviceModel:ubyte { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
 enum ClockValue:ubyte { Internal, InternalWithOutputEnabled, External }
 enum ConnectionKind:ubyte { Unknown, UsbUnknown, UsbLow, UsbFull, UsbHigh, UsbSuper, UsbSuperPlus, Ethernet }
@@ -93,8 +96,21 @@ enum SensorConfigurationPolicy:ubyte { FreezeDuringRecording, ExplicitOverrideRe
 enum VisualizationSamplingPolicy:ubyte { ReplaceLatest, FixedRate }
 enum DisplayMode:ubyte { Manual, Automatic }
 enum DisplayPreset:ubyte { Balanced, Detail, Context }
+enum DisplayAdjustmentReason:ubyte { Unknown, Manual, AwaitingStatistics, TargetEventCount, MinimumWindow, MaximumWindow }
+enum DisplayAdjustmentProvenance:ubyte { Unknown, ApplicationPolicy, EventBatchSensorClock, ManualRequest }
 enum FeatureId:ubyte { NoiseFilter, AntiFlicker, AutoExposure }
 enum FeatureSupport:ubyte { NotImplemented, NotDeviceFeature }
+enum HotPixelBaselineStatus:ubyte {
+  Idle,
+  Running,
+  Completed,
+  Cancelled,
+  RejectedStaleGeneration,
+  RejectedAlreadyRunning,
+  RejectedUnknownGeneration,
+  RejectedNotIdle,
+  RejectedGeometry
+}
 
 table Int16Value { value:short; }
 table UInt16Value { value:ushort; }
@@ -147,6 +163,8 @@ table DeviceCapabilities {
   readback_mode:ReadbackMode;
   attributes:[AttributeCapability];
   features:[FeatureCapability];
+  mask_profile:PixelMaskProfile;
+  detection_profile:HotPixelDetectionProfile;
 }
 
 table Biases {
@@ -218,6 +236,8 @@ table ConfigurationState {
   error:string;
 }
 
+table CameraReconnectRequest { configuration:ConfigurationState (required); }
+
 table Device {
   name:string;
   serial:string;
@@ -249,6 +269,32 @@ table AcquisitionDiagnostics {
   dropped_packets_available:bool = false;
 }
 
+table RawEvidenceDiagnostics {
+  phase:RawEvidencePhase;
+  path:string;
+  bytes_written:ulong;
+  blocks_written:ulong;
+  blocks_admitted:ulong;
+  finalized:bool;
+  error:string;
+}
+
+table DerivedMcapDiagnostics {
+  phase:DerivedMcapPhase;
+  path:string;
+  events_written:ulong;
+  triggers_written:ulong;
+  bytes_written:ulong;
+  queue_bytes:ulong;
+  queue_high_water_bytes:ulong;
+  live_failures:ulong;
+  admission_failures:ulong;
+  recovery_attempts:uint;
+  derivation_elapsed_ms:ulong;
+  finalized:bool;
+  error:string;
+}
+
 table RecordingDiagnostics {
   phase:RecordingPhase;
   path:string;
@@ -258,6 +304,19 @@ table RecordingDiagnostics {
   queue_bytes:ulong;
   finalized:bool;
   error:string;
+  outcome:RecordingOutcome;
+  raw_evidence:RawEvidenceDiagnostics;
+  derived_mcap:DerivedMcapDiagnostics;
+}
+
+table DisplayAdjustmentDiagnostics {
+  applied_accumulation_ms:uint;
+  mode:DisplayMode;
+  preset:DisplayPreset;
+  reason:DisplayAdjustmentReason;
+  provenance:DisplayAdjustmentProvenance;
+  observed_batches:uint = null;
+  median_events_per_us:double = null;
 }
 
 table PreviewDiagnostics {
@@ -267,6 +326,7 @@ table PreviewDiagnostics {
   paused:bool;
   skipped_batches:ulong;
   processing_ms:double;
+  display_adjustment:DisplayAdjustmentDiagnostics;
 }
 
 table VisualizationDiagnostics {
@@ -282,6 +342,8 @@ table Diagnostics {
   recording:RecordingDiagnostics;
   preview:PreviewDiagnostics;
   visualization:VisualizationDiagnostics;
+  session_generation:ulong;
+  diagnostic_sequence:ulong;
 }
 
 table Frame {
@@ -302,14 +364,40 @@ table SessionFinished {
   error:string;
 }
 
+enum RecordingIntent:ubyte { Bench, ResearchDeclared }
+enum ContextValueState:ubyte { Unknown, NotApplicable, Known }
+enum LoadingMode:ubyte { Unknown, NotApplicable, NoContact, Pressure, Shear, Combined }
+enum CalibrationStatus:ubyte { Unknown, NotApplicable, Uncalibrated, OperatorDeclaredCalibrated }
+enum ContextUnit:ubyte { Unspecified, MicrometersPerSecond, MillimetersPerSecond, NewtonsPerSecond, Newtons, Millinewtons, RawCounts, Seconds, Milliseconds, Microseconds }
+
+table ContextText { state:ContextValueState; value:string; }
+table ContextQuantity { state:ContextValueState; value:double; unit:ContextUnit; }
+table RecordingContext {
+  schema_version:ushort = 1;
+  intent:RecordingIntent;
+  loading_mode:LoadingMode;
+  skin_sample:ContextText (required);
+  drift_rate:ContextQuantity (required);
+  contact_force:ContextQuantity (required);
+  contact_timing:ContextQuantity (required);
+  calibration_status:CalibrationStatus;
+  calibration_reference:ContextText (required);
+  reference_channel:ContextText (required);
+  rig_identity:ContextText (required);
+  profile_identity:ContextText (required);
+  profile_sha256:ContextText (required);
+}
+
 table Command {
   kind:CommandKind;
   path:string;
   accumulation_ms:uint;
+  recording_context:RecordingContext;
+  baseline_generation:ulong;
 }
 
 enum ReplayFilterKind:ubyte { Unknown, TemporalRange, SpatialRoi, Polarity, PerPixelRefractory, SpatiotemporalNeighbor }
-enum ReplayOperationKind:ubyte { Unknown, SetPlayback, Seek, StepBackward, StepForward, SetInPoint, SetOutPoint, SetRange, SetFilters, SetBypass, ResetFilters, ExportClip }
+enum ReplayOperationKind:ubyte { Unknown, SetPlayback, Seek, StepBackward, StepForward, SetInPoint, SetOutPoint, SetRange, SetFilters, SetBypass, ResetFilters, ExportClip, SetRate, RelocateSource, SetPlaybackLoop }
 enum ClipExportMode:ubyte { OriginalEvents, FilteredDerived }
 enum ReplayAnalysisOutcomeKind:ubyte { Unknown, Applied, Rejected, Exported, ExportFailed, ExportCancelled }
 
@@ -361,6 +449,9 @@ table ReplayTimelineDescriptor {
   next_step_target_us:ulong;
   width:uint;
   height:uint;
+  rate:double = 1.0;
+  activity_on:[uint];
+  activity_off:[uint];
 }
 
 table ReplayAnalysisSnapshot {
@@ -427,6 +518,7 @@ table ReplayAnalysisRequest {
   clip_mode:ClipExportMode;
   output_path:string;
   source_generation:ulong;
+  rate:double = 1.0;
 }
 
 table ReplayAnalysisResult {
@@ -450,7 +542,55 @@ table ReplayExportCancelRequest {
   export_request_id:ulong;
 }
 
-union Payload { DeviceList, SessionReady, Diagnostics, Frame, SessionError, SessionFinished, Command, DeviceCapabilities, ConfigurationState, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisProgressEvent, ReplayExportCancelRequest }
+enum PixelMaskSupport:ubyte { Unsupported, Supported }
+enum PixelMaskEncodingKind:ubyte { Unsupported, RowMajorCode, PackedCoordinateList, Bitmap }
+
+table PixelMaskProfile {
+  support:PixelMaskSupport;
+  width:uint;
+  height:uint;
+  maximum_entries:uint;
+  code_bits:uint;
+  word_count:uint;
+  word_bits:uint;
+  encoding:PixelMaskEncodingKind;
+  index_offset:uint;
+}
+
+table HotPixelDetectionProfile {
+  median_multiplier:uint;
+  minimum_events:ulong;
+  candidate_limit:uint;
+  baseline_window_us:ulong;
+}
+
+table HotPixelCandidate {
+  x:ushort;
+  y:ushort;
+  event_count:ulong;
+  rate_hz:double;
+}
+
+table HotPixelBaselineReport {
+  status:HotPixelBaselineStatus;
+  generation:ulong;
+  sensor_width:uint;
+  sensor_height:uint;
+  start_sensor_time_us:ulong;
+  end_sensor_time_us:ulong;
+  window_duration_us:ulong;
+  sampled_event_count:ulong;
+  median_rate_hz:double;
+  threshold_rate_hz:double;
+  candidate_count:uint;
+  overflow_count:uint;
+  candidates:[HotPixelCandidate];
+  pixel_mask:[ulong];
+  mask_profile:PixelMaskProfile;
+  detection_profile:HotPixelDetectionProfile;
+}
+
+union Payload { DeviceList, SessionReady, Diagnostics, Frame, SessionError, SessionFinished, Command, DeviceCapabilities, ConfigurationState, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisProgressEvent, ReplayExportCancelRequest, CameraReconnectRequest, HotPixelBaselineReport }
 
 table Envelope {
   version:ushort = 1;

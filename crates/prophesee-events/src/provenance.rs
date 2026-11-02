@@ -1,0 +1,495 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use mcap::records::{Metadata, op};
+use native_stream_types::recording_context::{
+    CONTEXT_METADATA_NAME, MAX_CONTEXT_FIELDS, MAX_CONTEXT_TEXT_BYTES, RecordingContext,
+};
+
+use super::{ScanContext, SensorRecord, observation_scan::ScanVisitor};
+
+const MAX_BENCH_FIELDS: usize = 64;
+const MAX_BENCH_TEXT_BYTES: usize = 4096;
+const MAX_BENCH_METADATA_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProvenanceError {
+    #[error("Recording provenance inspection cancelled")]
+    Cancelled,
+    #[error("{message}")]
+    CompletionMarkers { message: String },
+    #[error("Cannot inspect recording provenance source: {source}")]
+    InspectSource {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Recording provenance source must be a regular file")]
+    NotRegularFile,
+    #[error("Cannot open recording provenance source: {source}")]
+    OpenSource {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Cannot resolve recording provenance source: {source}")]
+    ResolveSource {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{message}")]
+    Scan { message: String },
+    #[error("{message}")]
+    Metadata { message: String },
+}
+
+impl From<String> for ProvenanceError {
+    fn from(message: String) -> Self {
+        Self::Scan { message }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StoredProvenance {
+    pub context_metadata: Option<BTreeMap<String, String>>,
+    pub configuration_metadata: Option<BTreeMap<String, String>>,
+    pub bench_metadata: Option<BTreeMap<String, String>>,
+    pub configuration_state_packet: Option<Vec<u8>>,
+    pub device_capabilities_packet: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionClassification {
+    Verified,
+    LegacyUnknown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordingInspection {
+    pub path: PathBuf,
+    pub recording_context: Option<RecordingContext>,
+    pub configuration_metadata: Option<BTreeMap<String, String>>,
+    pub bench_metadata: Option<BTreeMap<String, String>>,
+    pub configuration_state_packet: Option<Vec<u8>>,
+    pub device_capabilities_packet: Option<Vec<u8>>,
+    pub completion: CompletionClassification,
+    pub completion_description: String,
+    pub event_count: u64,
+    pub trigger_count: u64,
+    pub source_sha256: String,
+    pub notices: Vec<String>,
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<(), ProvenanceError> {
+    if cancelled.load(Ordering::Acquire) {
+        Err(ProvenanceError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+struct InspectionVisitor<'a, F> {
+    path: &'a Path,
+    cancelled: &'a AtomicBool,
+    checkpoint_hook: F,
+    failure: Option<ProvenanceError>,
+}
+
+impl<F: FnMut()> ScanVisitor for InspectionVisitor<'_, F> {
+    fn record(&mut self, _: SensorRecord, _: ScanContext) -> Result<(), String> {
+        match check_cancelled(self.cancelled) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let message = error.to_string();
+                self.failure = Some(error);
+                Err(message)
+            }
+        }
+    }
+
+    fn checkpoint(&mut self) -> Result<(), String> {
+        (self.checkpoint_hook)();
+        if let Err(error) = check_cancelled(self.cancelled) {
+            let message = error.to_string();
+            self.failure = Some(error);
+            return Err(message);
+        }
+        if let Err(message) = super::verify_recording_completion_markers(self.path) {
+            let error = ProvenanceError::CompletionMarkers { message };
+            let message = error.to_string();
+            self.failure = Some(error);
+            return Err(message);
+        }
+        Ok(())
+    }
+
+    fn check_cancelled(&self) -> Result<(), String> {
+        check_cancelled(self.cancelled).map_err(|error| error.to_string())
+    }
+
+    fn retain_configuration_packets(&self) -> bool {
+        true
+    }
+}
+
+pub fn inspect(
+    path: &Path,
+    cancelled: &AtomicBool,
+) -> Result<RecordingInspection, ProvenanceError> {
+    inspect_with_checkpoint(path, cancelled, || {})
+}
+
+fn inspect_with_checkpoint(
+    path: &Path,
+    cancelled: &AtomicBool,
+    checkpoint_hook: impl FnMut(),
+) -> Result<RecordingInspection, ProvenanceError> {
+    check_cancelled(cancelled)?;
+    super::verify_recording_completion_markers(path)
+        .map_err(|message| ProvenanceError::CompletionMarkers { message })?;
+    if !fs::metadata(path)
+        .map_err(|source| ProvenanceError::InspectSource { source })?
+        .is_file()
+    {
+        return Err(ProvenanceError::NotRegularFile);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|source| ProvenanceError::OpenSource { source })?;
+    let identity = super::file_identity(
+        &file
+            .metadata()
+            .map_err(|source| ProvenanceError::InspectSource { source })?,
+    );
+    super::verify_input_unchanged(path, &file, &identity)?;
+    let canonical = path
+        .canonicalize()
+        .map_err(|source| ProvenanceError::ResolveSource { source })?;
+    let mut visitor = InspectionVisitor {
+        path,
+        cancelled,
+        checkpoint_hook,
+        failure: None,
+    };
+    let scan = match super::scan_mcap_visiting(&mut file, &mut visitor, "provenance", None) {
+        Ok(scan) => scan,
+        Err(message) => {
+            return Err(visitor
+                .failure
+                .take()
+                .unwrap_or(ProvenanceError::Scan { message }));
+        }
+    };
+    check_cancelled(cancelled)?;
+    super::verify_input_unchanged(path, &file, &identity)?;
+    let stored = scan.stats.stored_provenance;
+    let recording_context = stored
+        .context_metadata
+        .as_ref()
+        .map(RecordingContext::from_metadata)
+        .transpose()
+        .map_err(|message| ProvenanceError::Metadata { message })?;
+    let completion = match &scan.stats.recording_completion {
+        super::RecordingCompletion::Verified(_) => CompletionClassification::Verified,
+        super::RecordingCompletion::LegacyUnknown => CompletionClassification::LegacyUnknown,
+    };
+    let mut notices = Vec::new();
+    if recording_context.is_none() {
+        notices.push(
+            "Authoritative recording context is absent; legacy context remains unknown.".into(),
+        );
+    } else {
+        notices.push(
+            "Recording context contains operator declarations, not validated research results."
+                .into(),
+        );
+    }
+    if stored.bench_metadata.is_some() {
+        notices.push("Bench metadata contains legacy declarations and mirrors; the separate recording_context record is authoritative.".into());
+    }
+    if stored.configuration_state_packet.is_none() {
+        notices.push("Recorded configuration-state packet is unavailable; bias and threshold readback remain unavailable.".into());
+    }
+    if stored.device_capabilities_packet.is_none() {
+        notices.push("Recorded device-capabilities packet is unavailable.".into());
+    }
+    if completion == CompletionClassification::LegacyUnknown {
+        notices.push(
+            "Acquisition completion is legacy_unknown because completion.pcapmsg is absent.".into(),
+        );
+    }
+    check_cancelled(cancelled)?;
+    super::verify_input_unchanged(path, &file, &identity)?;
+    Ok(RecordingInspection {
+        path: canonical,
+        recording_context,
+        configuration_metadata: stored.configuration_metadata,
+        bench_metadata: stored.bench_metadata,
+        configuration_state_packet: stored.configuration_state_packet,
+        device_capabilities_packet: stored.device_capabilities_packet,
+        completion,
+        completion_description: scan.stats.recording_completion.description(),
+        event_count: scan.stats.events.count,
+        trigger_count: scan.stats.triggers.count,
+        source_sha256: super::hex_digest(&scan.source_sha256),
+        notices,
+    })
+}
+
+pub(crate) fn bounded_metadata(
+    opcode: u8,
+    data: &[u8],
+) -> Result<Option<Metadata>, ProvenanceError> {
+    if opcode != op::METADATA {
+        return Ok(None);
+    }
+    let mut remaining = data;
+    let name = take_text(&mut remaining, super::MAX_MCAP_RECORD_BYTES)?;
+    let (max_fields, max_key, max_value, max_bytes) = match name.as_str() {
+        CONTEXT_METADATA_NAME => (MAX_CONTEXT_FIELDS, 64, MAX_CONTEXT_TEXT_BYTES, 16 * 1024),
+        "recording_configuration" => (
+            super::MAX_RECORDING_CONFIGURATION_FIELDS,
+            super::MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
+            super::MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
+            super::MAX_RECORDING_CONFIGURATION_BYTES,
+        ),
+        "bench" => (
+            MAX_BENCH_FIELDS,
+            MAX_BENCH_TEXT_BYTES,
+            MAX_BENCH_TEXT_BYTES,
+            MAX_BENCH_METADATA_BYTES,
+        ),
+        _ => return Ok(None),
+    };
+    if data.len() > max_bytes {
+        return Err(ProvenanceError::Metadata {
+            message: format!("MCAP {name} metadata exceeds its {max_bytes}-byte limit"),
+        });
+    }
+    let length = take_u32(&mut remaining)? as usize;
+    if length != remaining.len() {
+        return Err(ProvenanceError::Metadata {
+            message: format!("MCAP {name} metadata map length does not match its record"),
+        });
+    }
+    let mut fields = BTreeMap::new();
+    while !remaining.is_empty() {
+        if fields.len() >= max_fields {
+            return Err(ProvenanceError::Metadata {
+                message: format!("MCAP {name} metadata exceeds {max_fields} fields"),
+            });
+        }
+        let key = take_text(&mut remaining, max_key)?;
+        let value = take_text(&mut remaining, max_value)?;
+        if fields.insert(key.clone(), value).is_some() {
+            return Err(ProvenanceError::Metadata {
+                message: format!("MCAP {name} metadata has duplicate field {key}"),
+            });
+        }
+    }
+    Ok(Some(Metadata {
+        name,
+        metadata: fields,
+    }))
+}
+
+fn take_u32(data: &mut &[u8]) -> Result<u32, ProvenanceError> {
+    let bytes = data.get(..4).ok_or_else(|| ProvenanceError::Metadata {
+        message: "truncated MCAP metadata length".into(),
+    })?;
+    let value = u32::from_le_bytes(bytes.try_into().expect("four-byte metadata length"));
+    *data = &data[4..];
+    Ok(value)
+}
+
+fn take_text(data: &mut &[u8], limit: usize) -> Result<String, ProvenanceError> {
+    let length = take_u32(data)? as usize;
+    if length > limit {
+        return Err(ProvenanceError::Metadata {
+            message: format!("MCAP metadata text exceeds {limit} bytes"),
+        });
+    }
+    let value = data
+        .get(..length)
+        .ok_or_else(|| ProvenanceError::Metadata {
+            message: "truncated MCAP metadata text".into(),
+        })?;
+    let value = std::str::from_utf8(value)
+        .map_err(|error| ProvenanceError::Metadata {
+            message: format!("invalid MCAP metadata UTF-8: {error}"),
+        })?
+        .to_owned();
+    *data = &data[length..];
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeEvent};
+    use std::{
+        fs::{self, File},
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    fn fixture(path: &Path) {
+        let mut recorder = native_recording::NativeRecorder::start(
+            path,
+            &NativeDeviceInfo {
+                name: "synthetic-provenance-fixture".into(),
+                serial: "synthetic".into(),
+                width: 1,
+                height: 1,
+            },
+            None,
+        )
+        .unwrap();
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events: vec![NativeEvent {
+                    t_us: 1,
+                    x: 0,
+                    y: 0,
+                    on: true,
+                }],
+                triggers: Vec::new(),
+                sensor_clock_us: 1,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+    }
+
+    #[test]
+    fn provenance_local_cancellation_stops_during_scan_and_at_record_callbacks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cancel.mcap");
+        fixture(&path);
+        let original = fs::read(&path).unwrap();
+        let global_before = crate::INTERRUPTED.load(Ordering::SeqCst);
+        let cancelled = AtomicBool::new(false);
+        let mut checkpoints = 0;
+        let error = inspect_with_checkpoint(&path, &cancelled, || {
+            checkpoints += 1;
+            if checkpoints == 4 {
+                cancelled.store(true, Ordering::Release);
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(error, ProvenanceError::Cancelled));
+        assert!(
+            error.to_string().contains("inspection cancelled"),
+            "{error}"
+        );
+        assert_eq!(checkpoints, 4);
+        let mut visitor = InspectionVisitor {
+            path: &path,
+            cancelled: &cancelled,
+            checkpoint_hook: || {},
+            failure: None,
+        };
+        assert!(
+            visitor
+                .record(
+                    SensorRecord::Event(NativeEvent {
+                        t_us: 1,
+                        x: 0,
+                        y: 0,
+                        on: true,
+                    }),
+                    ScanContext {
+                        geometry: None,
+                        event_channel_declared: true,
+                        trigger_channel_declared: false
+                    }
+                )
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        assert!(
+            inspect(&path, &cancelled)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        assert_eq!(
+            inspect(&path, &AtomicBool::new(false)).unwrap().event_count,
+            1
+        );
+        assert_eq!(crate::INTERRUPTED.load(Ordering::SeqCst), global_before);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn provenance_rejects_source_mutation_or_replacement_during_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        for replacement in [false, true] {
+            let path = directory.path().join(format!("changed-{replacement}.mcap"));
+            fixture(&path);
+            let original = fs::read(&path).unwrap();
+            let modified = path.metadata().unwrap().modified().unwrap();
+            let mut checkpoints = 0;
+            let error = inspect_with_checkpoint(&path, &AtomicBool::new(false), || {
+                checkpoints += 1;
+                if checkpoints != 4 {
+                    return;
+                }
+                if replacement {
+                    let previous = path.with_extension("previous");
+                    fs::rename(&path, &previous).unwrap();
+                    fs::copy(previous, &path).unwrap();
+                } else {
+                    File::options()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_times(
+                            fs::FileTimes::new().set_modified(modified + Duration::from_secs(1)),
+                        )
+                        .unwrap();
+                }
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("changed"), "{error}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn provenance_rechecks_markers_during_full_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("marker.mcap");
+        fixture(&path);
+        let original = fs::read(&path).unwrap();
+        for suffix in [".incomplete", ".incomplete.recovery"] {
+            let marker = PathBuf::from(format!("{}{suffix}", path.display()));
+            let mut checkpoints = 0;
+            let error = inspect_with_checkpoint(&path, &AtomicBool::new(false), || {
+                checkpoints += 1;
+                if checkpoints == 4 {
+                    fs::write(&marker, b"unconfirmed fixture").unwrap();
+                }
+            })
+            .unwrap_err();
+            assert!(
+                matches!(error, ProvenanceError::CompletionMarkers { .. }),
+                "{error}"
+            );
+            assert!(error.to_string().contains("incomplete"), "{error}");
+            assert_eq!(checkpoints, 4);
+            fs::remove_file(marker).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+}

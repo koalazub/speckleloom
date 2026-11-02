@@ -1,5 +1,4 @@
 use super::*;
-use std::process::Command;
 
 fn fixture_batch(count: usize) -> Arc<NativeBatch> {
     Arc::new(NativeBatch {
@@ -141,19 +140,157 @@ fn production_handler_finalizes_an_empty_headless_session() {
     );
 }
 
-fn sensor_payloads(path: &std::path::Path) -> Vec<u8> {
-    let script = "import json,sys\nfrom mcap.reader import make_reader\nwith open(sys.argv[1], 'rb') as stream:\n rows=[[channel.topic,message.data.hex()] for _,channel,message in make_reader(stream).iter_messages() if channel.topic in ('/events','/triggers')]\nprint(json.dumps(rows,separators=(',',':')))";
-    let output = Command::new(backend_paths::python())
-        .args(["-I", "-B", "-c", script])
-        .arg(path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+#[test]
+fn production_lifecycle_renders_full_hd_geometry_before_finalizing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("full-hd.rrd");
+    let stats = Arc::new(Mutex::new(StreamStats::default()));
+    let bus = OutputBus::default();
+    let mut lifecycle = NativeRerunLifecycle::new(false);
+    handle_rerun_command(
+        &mut lifecycle,
+        WorkerCommand::EnableRerun(Some(path.clone())),
+        (1_280, 720),
+        &stats,
+        &bus,
     );
-    output.stdout
+    let batch = Arc::new(NativeBatch {
+        events: vec![
+            native_stream_types::NativeEvent {
+                t_us: 10_000,
+                x: 0,
+                y: 0,
+                on: true,
+            },
+            native_stream_types::NativeEvent {
+                t_us: 10_001,
+                x: 1_279,
+                y: 0,
+                on: false,
+            },
+            native_stream_types::NativeEvent {
+                t_us: 10_002,
+                x: 0,
+                y: 719,
+                on: true,
+            },
+            native_stream_types::NativeEvent {
+                t_us: 10_003,
+                x: 1_279,
+                y: 719,
+                on: false,
+            },
+        ],
+        triggers: vec![native_stream_types::NativeTrigger {
+            t_us: 10_000,
+            id: 1,
+            rising: true,
+        }],
+        sensor_clock_us: 10_003,
+        received_at: Instant::now(),
+        health: None,
+    });
+    lifecycle
+        .session
+        .as_ref()
+        .unwrap()
+        .submit(Arc::clone(&batch));
+    assert!(
+        lifecycle
+            .session
+            .as_ref()
+            .unwrap()
+            .wait_for_samples(4, Duration::from_secs(20))
+    );
+    handle_rerun_command(
+        &mut lifecycle,
+        WorkerCommand::DisableRerun,
+        (1_280, 720),
+        &stats,
+        &bus,
+    );
+    finalized(&mut lifecycle, &stats, &bus, &path);
+    assert!(path.metadata().unwrap().len() > 0);
+    assert_eq!(
+        stats.lock().unwrap().visualization.phase,
+        wire::VisualizationPhase::Disabled
+    );
+}
+
+#[test]
+fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
+    let directory = tempfile::tempdir().unwrap();
+    let first = directory.path().join("first-idle.rrd");
+    let second = directory.path().join("second-idle.rrd");
+    let stats = Arc::new(Mutex::new(StreamStats::default()));
+    let bus = OutputBus::default();
+    let (sender, receiver) = mpsc::sync_channel(16);
+    let mut lifecycle = NativeRerunLifecycle::new(false);
+    lifecycle.wake = Arc::new(move || {
+        let _ = sender.try_send(());
+    });
+    handle_rerun_command(
+        &mut lifecycle,
+        WorkerCommand::EnableRerun(Some(first.clone())),
+        (32, 24),
+        &stats,
+        &bus,
+    );
+    let generation = lifecycle.session.as_ref().unwrap().snapshot().generation;
+    handle_rerun_command(
+        &mut lifecycle,
+        WorkerCommand::DisableRerun,
+        (32, 24),
+        &stats,
+        &bus,
+    );
+    handle_rerun_command(
+        &mut lifecycle,
+        WorkerCommand::EnableRerun(Some(second.clone())),
+        (32, 24),
+        &stats,
+        &bus,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lifecycle
+        .session
+        .as_ref()
+        .is_none_or(|session| session.snapshot().generation <= generation)
+    {
+        receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("old session completion wakes the idle capture owner");
+        reap_native_rerun(&mut lifecycle, (32, 24), &stats, &bus);
+    }
+    handle_rerun_command(
+        &mut lifecycle,
+        WorkerCommand::DisableRerun,
+        (32, 24),
+        &stats,
+        &bus,
+    );
+    while lifecycle.session.is_some() {
+        receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("empty session finalization wakes the idle capture owner");
+        reap_native_rerun(&mut lifecycle, (32, 24), &stats, &bus);
+    }
+    for path in [first, second] {
+        assert!(path.metadata().unwrap().len() > 0);
+        assert!(!PathBuf::from(format!("{}.INCOMPLETE.txt", path.display())).exists());
+    }
+}
+
+fn sensor_payloads(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let bytes = std::fs::read(path).unwrap();
+    mcap::MessageStream::new(&bytes)
+        .unwrap()
+        .filter_map(|message| {
+            let message = message.unwrap();
+            matches!(message.channel.topic.as_str(), "/events" | "/triggers")
+                .then(|| (message.channel.topic.clone(), message.data.to_vec()))
+        })
+        .collect()
 }
 
 #[test]
@@ -184,12 +321,16 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
     queue
         .push_control(RecorderInput::Start(
             recorded_path.clone(),
-            recording_configuration_snapshot(None, None)
-                .expect("explicit unavailable recording snapshot"),
+            recording_configuration_snapshot(
+                None,
+                None,
+                HotPixelRecordingEvidence::Unavailable("no_completed_baseline"),
+            )
+            .expect("explicit unavailable recording snapshot"),
         ))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while stats.lock().unwrap().recording.phase != wire::RecordingPhase::Recording {
+    while stats.lock().unwrap().recording.phase() != wire::RecordingPhase::Recording {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
@@ -243,6 +384,9 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
         sensor_payloads(&baseline_path)
     );
     let recording = stats.lock().unwrap().recording.clone();
-    assert_eq!(recording.events_written, batch.events.len() as u64);
-    assert_eq!(recording.triggers_written, batch.triggers.len() as u64);
+    assert_eq!(recording.derived.events_written, batch.events.len() as u64);
+    assert_eq!(
+        recording.derived.triggers_written,
+        batch.triggers.len() as u64
+    );
 }

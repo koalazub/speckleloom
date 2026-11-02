@@ -9,23 +9,18 @@ fn persisted_defaults_select_idle_actions_and_active_sessions_reject_overrides()
         (
             settings::DefaultSource::Camera,
             Source::Camera,
-            "Connect camera",
+            "Start Camera Preview",
         ),
         (
             settings::DefaultSource::Replay,
             Source::Replay,
-            "Open recording for replay…",
+            "Open Recording…",
         ),
     ] {
         assert_eq!(source_from_default(preference), source);
         assert_eq!(ui_design::primary_action_label(source, false, false), label);
-        assert_eq!(
-            session_source_choice(Source::Synthetic, &Phase::Idle),
-            Some(Source::Synthetic)
-        );
         for phase in [Phase::Starting, Phase::Running, Phase::Stopping] {
-            assert!(phase_is_active(&phase));
-            assert_eq!(session_source_choice(Source::Camera, &phase), None);
+            assert!(phase.is_active());
         }
     }
 }
@@ -37,8 +32,10 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("preferences.conf");
-    let mut stored = settings::Settings::default();
-    stored.default_source = settings::DefaultSource::Replay;
+    let stored = settings::Settings {
+        default_source: settings::DefaultSource::Replay,
+        ..Default::default()
+    };
     stored.save_to(&path).unwrap();
     let stored = settings::Settings::load_outcome_from(&path)
         .unwrap()
@@ -47,12 +44,10 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     let window_preferences = preferences.clone();
     let supervisor = Supervisor::new();
     let window_supervisor = supervisor.clone();
-    let observations = LayoutObservations::default();
-    let window_observations = observations.clone();
     let (capture, window_cx) = cx.add_window_view(move |window, cx| {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let replay_analysis = cx.new(|cx| replay_analysis_ui::ReplayAnalysisPanel::new(cx));
+        let replay_analysis = cx.new(replay_analysis_ui::ReplayAnalysisPanel::new);
         let telemetry = cx.new(|cx| telemetry_ui::TelemetryPanel::new(window, cx));
         let selected_source =
             source_from_default(window_preferences.lock().unwrap().default_source);
@@ -67,6 +62,8 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             settings_handle: None,
             settings_subscription: None,
             camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            recording_context_handle: None,
+            provenance: ProvenanceWindowState::default(),
             supervisor: window_supervisor.clone(),
             _snapshot_subscription: window_supervisor.subscribe(),
             _snapshot_task: cx.spawn(async move |_, _| {}),
@@ -77,27 +74,40 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             selected_source,
             replay_selection_generation: 0,
             command_state: command_state::CommandState::default(),
-            preview_paused: false,
             frozen_frame: None,
             show_event_view: true,
+            preview_focus_mode: false,
             show_telemetry_details: false,
+            show_session_details: false,
             show_error_details: false,
             error_details_focus_handle: cx.focus_handle(),
             error_retry_focus_handle: cx.focus_handle(),
             connection_focus_handle: cx.focus_handle(),
-            layout_observations: Some(window_observations),
+            camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(),
+            camera_discovery_task: None,
+            camera_usb_event_pending: false,
+            calibrated_recording_deadline: None,
+            calibrated_recording_deadline_generation: None,
+            layout_observations: None,
+            layout_state: LayoutState::default(),
+            pending_recording_path: None,
+            inline_name_edit: Default::default(),
+            recording_clock: Default::default(),
             full_screen: false,
             output_path: PathBuf::new(),
-            replay_path: None,
+            replay_selection: crate::replay_selection::ReplaySelection::Empty,
+            replay_completion_handled: false,
+            pending_launch: None,
             paint_evidence: Default::default(),
             preview_textures: Default::default(),
             preview_errors: Default::default(),
+            preview_view: Default::default(),
+            preview_focus_handle: cx.focus_handle(),
             _subscriptions: vec![],
         }
     });
     let handle = window_cx.windows()[0];
     window_cx.simulate_window_resize(handle, gpui::size(px(1024.), px(768.)));
-    observations.0.borrow_mut().clear();
     window_cx.update(|window, app| window.draw(app).clear(app));
     assert_eq!(supervisor.snapshot().phase, Phase::Idle);
     assert_eq!(
@@ -105,36 +115,32 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         Source::Replay
     );
     assert_eq!(
-        capture.read_with(window_cx, |view, _| view.replay_path.clone()),
-        None
+        capture.read_with(window_cx, |view, _| view.replay_selection.clone()),
+        crate::replay_selection::ReplaySelection::Empty
     );
-    for (name, expected_source) in [
-        ("refresh-devices", Source::Replay),
-        ("source-synthetic", Source::Synthetic),
-    ] {
-        let bounds = observations
-            .0
-            .borrow()
-            .iter()
-            .rev()
-            .find(|(label, _)| *label == name)
-            .map(|(_, bounds)| *bounds)
-            .expect("rendered control bounds");
-        window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
-        window_cx.run_until_parked();
-        window_cx.update(|window, app| window.draw(app).clear(app));
-        assert_eq!(supervisor.snapshot().phase, Phase::Idle);
-        assert_eq!(
-            capture.read_with(window_cx, |view, _| view.selected_source),
-            expected_source
-        );
-        if name == "refresh-devices" {
-            assert_eq!(
-                capture.read_with(window_cx, |view, _| view.status.clone()),
-                "Camera availability is unknown until you choose Connect camera."
-            );
-        }
-    }
+    capture.update(window_cx, |view, cx| view.refresh(cx));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(supervisor.snapshot().phase, Phase::Idle);
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.selected_source),
+        Source::Replay
+    );
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.status.clone()),
+        "Check the camera's USB connection, then start the camera preview."
+    );
+
+    capture.update(window_cx, |view, cx| {
+        view.select_source(Source::Synthetic, cx)
+    });
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(supervisor.snapshot().phase, Phase::Idle);
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.selected_source),
+        Source::Synthetic
+    );
     assert_eq!(
         preferences.lock().unwrap().default_source,
         settings::DefaultSource::Replay
@@ -163,7 +169,16 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     let destination = directory.path().join("new-output");
     editor.update(window_cx, |settings, cx| {
         settings
-            .apply(None, None, Some(destination.clone()), None, cx)
+            .apply(
+                None,
+                None,
+                Some(destination.clone()),
+                None,
+                None,
+                None,
+                None,
+                cx,
+            )
             .unwrap()
     });
     window_cx.run_until_parked();

@@ -7,7 +7,7 @@ struct Host {
     focus: gpui::FocusHandle,
 }
 impl Render for Host {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
         div()
             .id("settings-test-host")
             .track_focus(&self.focus)
@@ -53,6 +53,84 @@ fn invalid_default_source_cannot_be_overwritten_without_explicit_recovery() {
     );
 }
 
+fn press_and_release_keys(window_cx: &mut gpui::VisualTestContext, keys: &'static str) {
+    for key in keys.split_whitespace() {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        window_cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        window_cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        window_cx.update(|window, app| window.draw(app).clear(app));
+    }
+}
+
+#[gpui::test]
+fn settings_choices_activate_from_the_keyboard_in_order(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("preferences.conf");
+    let shared = Arc::new(Mutex::new(Settings::default()));
+    let window_shared = shared.clone();
+    let window_path = path.clone();
+    let (_, window_cx) = cx.add_window_view(move |window, cx| {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let settings = cx
+            .new(|cx| SettingsWindow::new_with_path(window_shared, None, window_path, window, cx));
+        Host { settings, focus }
+    });
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(520.), px(580.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    press_and_release_keys(window_cx, "tab tab space");
+    window_cx.run_until_parked();
+    assert_eq!(shared.lock().unwrap().default_source, DefaultSource::Replay);
+    let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+    assert_eq!(loaded.default_source, DefaultSource::Replay);
+}
+
+#[gpui::test]
+fn window_size_choices_persist_without_touching_other_preferences(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("preferences.conf");
+    let shared = Arc::new(Mutex::new(Settings::default()));
+    let initial = shared.lock().unwrap().clone();
+    let window_shared = shared.clone();
+    let window_path = path.clone();
+    let (_, window_cx) = cx.add_window_view(move |window, cx| {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let settings = cx
+            .new(|cx| SettingsWindow::new_with_path(window_shared, None, window_path, window, cx));
+        Host { settings, focus }
+    });
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(520.), px(1400.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    for (selector, expected) in [
+        ("window-size-compact", WindowSize::Compact),
+        ("window-size-medium", WindowSize::Medium),
+        ("window-size-match-display", WindowSize::MatchDisplay),
+    ] {
+        let bounds = window_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("rendered window size control {selector}"));
+        window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        window_cx.run_until_parked();
+        window_cx.update(|window, app| window.draw(app).clear(app));
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(shared.lock().unwrap().window_size, expected);
+        assert_eq!(loaded.window_size, expected);
+        assert_eq!(loaded.output_dir, initial.output_dir);
+        assert_eq!(loaded.accumulation_ms, initial.accumulation_ms);
+        assert_eq!(loaded.fit_to_window, initial.fit_to_window);
+        assert_eq!(loaded.default_source, initial.default_source);
+    }
+}
+
 #[gpui::test]
 fn actual_default_source_controls_persist_without_writing_real_preferences(
     cx: &mut TestAppContext,
@@ -92,4 +170,186 @@ fn actual_default_source_controls_persist_without_writing_real_preferences(
         assert_eq!(loaded.accumulation_ms, initial.accumulation_ms);
         assert_eq!(loaded.fit_to_window, initial.fit_to_window);
     }
+}
+
+struct MountedSettings {
+    shared: Arc<Mutex<Settings>>,
+    path: PathBuf,
+    window: gpui::AnyWindowHandle,
+    _directory: tempfile::TempDir,
+}
+
+fn mount_settings(
+    cx: &mut TestAppContext,
+    value: Settings,
+    width: f32,
+    height: f32,
+    rem: f32,
+) -> MountedSettings {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("preferences.conf");
+    let shared = Arc::new(Mutex::new(value));
+    let window_shared = shared.clone();
+    let window_path = path.clone();
+    let (_, window_cx) = cx.add_window_view(move |window, cx| {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let settings = cx
+            .new(|cx| SettingsWindow::new_with_path(window_shared, None, window_path, window, cx));
+        Host { settings, focus }
+    });
+    let window = window_cx
+        .windows()
+        .last()
+        .copied()
+        .expect("settings test window");
+    window_cx.simulate_window_resize(window, gpui::size(px(width), px(height)));
+    window_cx.update(|window, app| {
+        window.set_rem_size(px(rem));
+        window.draw(app).clear(app);
+    });
+    MountedSettings {
+        shared,
+        path,
+        window,
+        _directory: directory,
+    }
+}
+
+#[gpui::test]
+fn every_settings_control_is_a_distinct_tab_stop(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 480.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let tab_stop_count = DEFAULT_SOURCE_CHOICES.len()
+        + WINDOW_SIZE_CHOICES.len()
+        + THEME_CHOICES.len()
+        + ACCUMULATION_CHOICES.len()
+        + PLAYBACK_ACTIONS.len()
+        + 4;
+    let mut seen = Vec::new();
+    for index in 0..tab_stop_count {
+        press_and_release_keys(&mut window_cx, "tab");
+        let focused = window_cx
+            .update(|window, cx| window.focused(cx))
+            .unwrap_or_else(|| panic!("no focused control after tab {}", index + 1));
+        assert!(
+            !seen.contains(&focused),
+            "tab order repeated a control before visiting all {tab_stop_count} controls"
+        );
+        seen.push(focused);
+    }
+    assert_eq!(seen.len(), tab_stop_count);
+}
+
+#[gpui::test]
+fn settings_actions_activate_from_enter_in_visual_order(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 480.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let expected_path = mounted
+        .shared
+        .lock()
+        .unwrap()
+        .output_dir
+        .display()
+        .to_string();
+    for _ in 0..(DEFAULT_SOURCE_CHOICES.len() + WINDOW_SIZE_CHOICES.len() + 2) {
+        press_and_release_keys(&mut window_cx, "tab");
+    }
+    press_and_release_keys(&mut window_cx, "enter");
+    window_cx.run_until_parked();
+    let copied = window_cx.update(|_, cx| cx.read_from_clipboard());
+    assert_eq!(copied.and_then(|item| item.text()), Some(expected_path));
+}
+
+#[gpui::test]
+fn settings_checkbox_activates_from_enter(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 1200.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let tab_stop_count = DEFAULT_SOURCE_CHOICES.len()
+        + WINDOW_SIZE_CHOICES.len()
+        + THEME_CHOICES.len()
+        + ACCUMULATION_CHOICES.len()
+        + 3;
+    for _ in 0..tab_stop_count {
+        press_and_release_keys(&mut window_cx, "tab");
+    }
+    press_and_release_keys(&mut window_cx, "enter");
+    window_cx.run_until_parked();
+    assert!(!mounted.shared.lock().unwrap().fit_to_window);
+    let loaded = Settings::load_outcome_from(&mounted.path).unwrap().unwrap();
+    assert!(!loaded.fit_to_window);
+    press_and_release_keys(&mut window_cx, "space");
+    window_cx.run_until_parked();
+    assert!(mounted.shared.lock().unwrap().fit_to_window);
+    let loaded = Settings::load_outcome_from(&mounted.path).unwrap().unwrap();
+    assert!(loaded.fit_to_window);
+}
+
+#[gpui::test]
+fn shortcut_editor_captures_a_key_and_persists_it(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 2200.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let bounds = window_cx
+        .debug_bounds("settings-shortcut-toggle_playback")
+        .expect("rendered shortcut editor");
+    window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    window_cx.run_until_parked();
+    window_cx.simulate_keystrokes("shift-space");
+    window_cx.run_until_parked();
+    assert_eq!(
+        mounted
+            .shared
+            .lock()
+            .unwrap()
+            .playback_shortcuts
+            .bindings(PlaybackAction::TogglePlayback),
+        ["shift-space".to_owned()]
+    );
+    let loaded = Settings::load_outcome_from(&mounted.path).unwrap().unwrap();
+    assert_eq!(
+        loaded
+            .playback_shortcuts
+            .bindings(PlaybackAction::TogglePlayback),
+        ["shift-space".to_owned()]
+    );
+}
+
+#[gpui::test]
+fn theme_choices_persist_and_update_the_mounted_appearance(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 1200.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let bounds = window_cx
+        .debug_bounds("theme-light")
+        .expect("rendered theme control");
+    window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    window_cx.run_until_parked();
+    assert_eq!(mounted.shared.lock().unwrap().theme, ThemeMode::Light);
+    let loaded = Settings::load_outcome_from(&mounted.path).unwrap().unwrap();
+    assert_eq!(loaded.theme, ThemeMode::Light);
+}
+
+#[gpui::test]
+fn off_preset_accumulation_shows_inline_validation_in_the_preview_group(cx: &mut TestAppContext) {
+    let mounted = mount_settings(
+        cx,
+        Settings {
+            accumulation_ms: 80,
+            ..Default::default()
+        },
+        640.0,
+        480.0,
+        16.0,
+    );
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let _notice = window_cx
+        .debug_bounds("settings-accumulation-notice")
+        .expect("inline accumulation validation");
+    let default_mounted = mount_settings(cx, Settings::default(), 640.0, 480.0, 16.0);
+    let mut default_cx = gpui::VisualTestContext::from_window(default_mounted.window, cx);
+    assert!(
+        default_cx
+            .debug_bounds("settings-accumulation-notice")
+            .is_none()
+    );
 }

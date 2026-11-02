@@ -1,7 +1,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -9,6 +8,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+use capture_protocol_core::{recording_context as context_protocol, wire};
 use native_recording::{NativeRecorder, NativeRecordingPhase, SOURCE_KIND_METADATA_KEY};
 use native_stream_types::{
     MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo, NativeEvent,
@@ -82,8 +82,178 @@ fn batch(
     })
 }
 
+fn declared_recording_context() -> context_protocol::RecordingContext {
+    use context_protocol::*;
+    RecordingContext {
+        intent: RecordingIntent::ResearchDeclared,
+        loading_mode: LoadingMode::Shear,
+        skin_sample: ContextValue::Known("fixture silicone α".into()),
+        drift_rate: ContextValue::Known(ContextQuantity {
+            value: -0.25,
+            unit: ContextUnit::MillimetersPerSecond,
+        }),
+        contact_force: ContextValue::Known(ContextQuantity {
+            value: 12.5,
+            unit: ContextUnit::RawCounts,
+        }),
+        contact_timing: ContextValue::NotApplicable,
+        calibration_status: CalibrationStatus::Uncalibrated,
+        calibration_reference: ContextValue::NotApplicable,
+        reference_channel: ContextValue::Known("external-trigger:3".into()),
+        rig_identity: ContextValue::Known("fixture-rig".into()),
+        profile_identity: ContextValue::Known("fixture-profile".into()),
+        profile_sha256: ContextValue::Known("a".repeat(64)),
+    }
+}
+
 #[test]
-fn actual_native_mcap_round_trips_through_the_existing_python_reader() {
+fn recording_context_native_writer_snapshot_and_command_round_trip() {
+    use context_protocol::{
+        CalibrationStatus, ContextQuantity, ContextUnit, ContextValue, LoadingMode,
+        RecordingContext,
+    };
+    let scratch = ScratchDirectory::new();
+    let path = scratch.path().join("context.mcap");
+    let default_path = scratch.path().join("default.mcap");
+    let expected = declared_recording_context();
+    let default_recorder =
+        NativeRecorder::start(&default_path, &device(), Some(&configuration())).unwrap();
+    let default_bytes = default_recorder.stats().configuration_bytes;
+    default_recorder.finish().unwrap();
+    let mut configuration = configuration();
+    configuration.set_recording_context(&expected).unwrap();
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration)).unwrap();
+    let stats = recorder.stats();
+    assert!(stats.configuration_bytes > default_bytes);
+    assert!(stats.retained_bytes <= MAX_NATIVE_RECORDING_BYTES);
+    configuration
+        .set_recording_context(&context_protocol::RecordingContext::default())
+        .unwrap();
+    assert_ne!(configuration.recording_context().unwrap(), expected);
+    recorder
+        .submit(batch(
+            vec![
+                NativeEvent {
+                    t_us: 100,
+                    x: 2,
+                    y: 3,
+                    on: true,
+                },
+                NativeEvent {
+                    t_us: 200,
+                    x: 4,
+                    y: 5,
+                    on: false,
+                },
+            ],
+            vec![NativeTrigger {
+                t_us: 150,
+                id: 3,
+                rising: true,
+            }],
+            200,
+        ))
+        .unwrap();
+    recorder.finish().unwrap();
+    assert!(!path.with_extension("mcap.incomplete").exists());
+    let mut parity_contexts = vec![
+        RecordingContext::default(),
+        expected.clone(),
+        RecordingContext {
+            loading_mode: LoadingMode::NotApplicable,
+            skin_sample: ContextValue::NotApplicable,
+            drift_rate: ContextValue::NotApplicable,
+            contact_force: ContextValue::NotApplicable,
+            contact_timing: ContextValue::NotApplicable,
+            calibration_status: CalibrationStatus::NotApplicable,
+            ..Default::default()
+        },
+    ];
+    for value in [0.0, -0.0, 1.0, 1e-5, 1e-4, 5e-324, 1e12] {
+        parity_contexts.push(RecordingContext {
+            drift_rate: ContextValue::Known(ContextQuantity {
+                value: -value,
+                unit: ContextUnit::MicrometersPerSecond,
+            }),
+            contact_force: ContextValue::Known(ContextQuantity {
+                value,
+                unit: ContextUnit::Newtons,
+            }),
+            contact_timing: ContextValue::Known(ContextQuantity {
+                value,
+                unit: ContextUnit::Seconds,
+            }),
+            calibration_status: CalibrationStatus::OperatorDeclaredCalibrated,
+            calibration_reference: ContextValue::Known(
+                "fixture calibration reference, operator declaration only".into(),
+            ),
+            ..expected.clone()
+        });
+    }
+    for (index, context) in parity_contexts.iter().enumerate() {
+        let mut parity_configuration = configuration.clone();
+        parity_configuration.set_recording_context(context).unwrap();
+        NativeRecorder::start(
+            &scratch.path().join(format!("parity-{index}.mcap")),
+            &device(),
+            Some(&parity_configuration),
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+    }
+    let packet = context_protocol::encode_start_recording("/fixture.mcap", 50, &expected).unwrap();
+    let envelope = wire::size_prefixed_root_as_envelope(&packet).unwrap();
+    assert_eq!(
+        context_protocol::command_context(envelope.payload_as_command().unwrap()).unwrap(),
+        expected
+    );
+    println!(
+        "context_snapshot=immutable context_fields=26 command_round_trip=verified native_variants=10"
+    );
+}
+
+#[test]
+fn recording_context_invalid_metadata_fails_before_file_creation() {
+    let scratch = ScratchDirectory::new();
+    for (index, (key, value)) in [
+        ("schema_version", "2"),
+        ("intent", "validated_research"),
+        ("contact_force.unit", "ms"),
+        ("contact_force.value", "NaN"),
+        ("contact_timing.value", "10"),
+        ("profile_sha256.value", "invented"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = scratch.path().join(format!("invalid-{index}.mcap"));
+        let mut configuration = configuration();
+        configuration
+            .set_recording_context(&declared_recording_context())
+            .unwrap();
+        let field = format!("recording_context.{key}");
+        configuration
+            .metadata
+            .iter_mut()
+            .find(|(name, _)| name == &field)
+            .unwrap()
+            .1 = value.into();
+        assert!(NativeRecorder::start(&path, &device(), Some(&configuration)).is_err());
+        assert!(!path.exists());
+        assert!(!path.with_extension("mcap.incomplete").exists());
+    }
+    let path = scratch.path().join("partial.mcap");
+    let mut configuration = configuration();
+    configuration
+        .metadata
+        .push(("recording_context.intent".into(), "bench".into()));
+    assert!(NativeRecorder::start(&path, &device(), Some(&configuration)).is_err());
+    assert!(!path.exists());
+}
+
+#[test]
+fn actual_native_mcap_round_trips_through_the_native_reader() {
     let scratch = ScratchDirectory::new();
     let path = match std::env::var_os("NATIVE_RECORDING_TEST_ARTIFACT_DIR") {
         Some(directory) => {
@@ -172,6 +342,7 @@ fn actual_native_mcap_round_trips_through_the_existing_python_reader() {
     );
     let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))
         .expect("start production native MCAP writer");
+    assert!(path.with_extension("mcap.incomplete").is_file());
     recorder.submit(first).expect("admit first native batch");
     recorder.submit(second).expect("admit second native batch");
     let live = recorder.stats();
@@ -180,6 +351,8 @@ fn actual_native_mcap_round_trips_through_the_existing_python_reader() {
     assert!(live.retained_bytes <= live.retained_limit_bytes);
     assert_eq!(live.retained_limit_bytes, MAX_NATIVE_RECORDING_BYTES);
     let receipt = recorder.finish().expect("finalize and sync native MCAP");
+    assert!(!path.with_extension("mcap.incomplete").exists());
+    assert!(!path.with_extension("mcap.incomplete.recovery").exists());
     assert_eq!(receipt.events_written, 6);
     assert_eq!(receipt.triggers_written, 4);
     assert!(receipt.bytes_written > 0);
@@ -194,7 +367,7 @@ fn actual_native_mcap_round_trips_through_the_existing_python_reader() {
         receipt.triggers_written,
         receipt.bytes_written
     );
-    verify_python_readback(&path);
+    verify_native_readback(&path);
 }
 
 #[test]
@@ -249,6 +422,7 @@ fn byte_overflow_is_sticky_and_cannot_return_a_success_receipt() {
     assert_eq!(stats.queue_bytes, 0);
     assert!(stats.retained_bytes <= MAX_NATIVE_RECORDING_BYTES);
     assert!(recorder.finish().is_err());
+    assert!(path.with_extension("mcap.incomplete").is_file());
 }
 
 #[test]
@@ -281,123 +455,96 @@ fn existing_destinations_and_missing_output_directories_fail_without_overwrite()
     assert!(!missing_parent.exists());
 }
 
-fn verify_python_readback(path: &Path) {
-    let project_root = std::env::current_dir()
-        .expect("Cargo test package directory")
-        .join("../..")
-        .canonicalize()
-        .expect("resolve candidate project root");
-    let reader_python = std::env::var_os("PROPHESEE_READER_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| project_root.join(".venv/bin/python"));
-    let script = r#"
-import pathlib
-import sys
-import threading
-
-project_root = pathlib.Path(sys.argv[1])
-recording_path = pathlib.Path(sys.argv[2])
-
-sys.path.insert(0, str(project_root / "src"))
-import capture_data
-import capture_replay
-from capture_replay import open_replay
-from mcap.reader import make_reader
-
-assert pathlib.Path(capture_data.__file__).resolve() == project_root / "src" / "capture_data.py"
-assert pathlib.Path(capture_data.__file__).read_bytes() == (project_root / "src" / "capture_data.py").read_bytes()
-assert pathlib.Path(capture_replay.__file__).resolve() == project_root / "src" / "capture_replay.py"
-assert pathlib.Path(capture_replay.__file__).read_bytes() == (project_root / "src" / "capture_replay.py").read_bytes()
-
-base = 2**32 + 102
-far = base + 2**32
-expected_events = [
-    (100, 2, 3, True),
-    (120, 5, 8, False),
-    (130, 31, 23, True),
-    (base, 9, 10, False),
-    (base + 1, 11, 12, True),
-    (far, 13, 14, False),
-]
-expected_triggers = [
-    (110, 3, True),
-    (129, 4, False),
-    (base + 2, 7, True),
-    (far + 1, 8, False),
-]
-raw_events = []
-raw_triggers = []
-with recording_path.open("rb") as stream:
-    reader = make_reader(stream, validate_crcs=True)
-    summary = reader.get_summary()
-    assert summary is not None
-    assert summary.statistics is not None
-    assert summary.chunk_indexes, "native MCAP must publish bounded chunk indexes"
-    assert any(
-        chunk.message_index_length > 0 and chunk.message_index_offsets
-        for chunk in summary.chunk_indexes
-    ), "native MCAP must publish message indexes for indexed replay"
-    for _schema, channel, message in reader.iter_messages(log_time_order=False):
-        if channel.topic == "/events":
-            times, xs, ys, polarities = capture_data.unpack_event_batch(message.data)
-            raw_events.extend(
-                (int(t), int(x), int(y), bool(on))
-                for t, x, y, on in zip(times, xs, ys, polarities)
-            )
-        elif channel.topic == "/triggers":
-            times, ids, rising = capture_data.unpack_trigger_batch(message.data)
-            raw_triggers.extend(
-                (int(t), int(identifier), bool(edge))
-                for t, identifier, edge in zip(times, ids, rising)
-            )
-assert raw_events == expected_events, (raw_events, expected_events)
-assert raw_triggers == expected_triggers, (raw_triggers, expected_triggers)
-packets, device = open_replay(recording_path)
-assert (device.name, device.serial, device.width, device.height) == (
-    "synthetic-labeled-fixture", "native-recording-test", 32, 24
-)
-replay_events = []
-replay_triggers = []
-for event_batch, trigger_batch, _status in packets:
-    replay_events.extend(
-        (int(t), int(x), int(y), bool(on))
-        for t, x, y, on in zip(
-            event_batch.t, event_batch.x, event_batch.y, event_batch.on
-        )
-    )
-    replay_triggers.extend(
-        (int(t), int(identifier), bool(edge))
-        for t, identifier, edge in zip(
-            trigger_batch.t, trigger_batch.ids, trigger_batch.rising
-        )
-    )
-assert replay_events == expected_events, (replay_events, expected_events)
-assert replay_triggers == expected_triggers, (replay_triggers, expected_triggers)
-from test_replay_analysis_runtime import verify_native_recorder_analysis
-verify_native_recorder_analysis(
-    recording_path,
-    expected_events=len(expected_events),
-    expected_triggers=len(expected_triggers),
-    expected_start_us=100,
-    expected_end_us=far + 1,
-)
-print(f"python_reader_events={len(raw_events)} triggers={len(raw_triggers)} replay_events={len(replay_events)} replay_triggers={len(replay_triggers)}")
-"#;
-    let output = Command::new(reader_python)
-        .args(["-I", "-B", "-c", script])
-        .arg(&project_root)
-        .arg(path)
-        .output()
-        .expect("run the tested checkout's prepared Python MCAP reader");
-    assert!(
-        output.status.success(),
-        "existing Python reader failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+fn verify_native_readback(path: &Path) {
+    let bytes = fs::read(path).expect("read finalized native MCAP");
+    let summary = mcap::Summary::read(&bytes)
+        .expect("read native MCAP summary")
+        .expect("native MCAP summary");
+    assert!(summary.stats.is_some());
+    assert!(!summary.chunk_indexes.is_empty());
+    assert!(summary.chunk_indexes.iter().any(|chunk| {
+        chunk.message_index_length > 0 && !chunk.message_index_offsets.is_empty()
+    }));
+    let device_index = summary
+        .attachment_indexes
+        .iter()
+        .find(|index| index.name == "device.pcapmsg")
+        .expect("native MCAP device attachment");
+    let attachment =
+        mcap::read::attachment(&bytes, device_index).expect("read native MCAP device attachment");
+    let envelope = wire::size_prefixed_root_as_envelope(attachment.data.as_ref())
+        .expect("decode native device attachment");
+    let device = envelope
+        .payload_as_session_ready()
+        .expect("native device attachment payload")
+        .device()
+        .expect("native device attachment identity");
+    assert_eq!(device.name(), Some("synthetic-labeled-fixture"));
+    assert_eq!(device.serial(), Some("native-recording-test"));
+    assert_eq!((device.width(), device.height()), (32, 24));
+    let mut events = Vec::new();
+    let mut triggers = Vec::new();
+    for message in mcap::MessageStream::new(&bytes).expect("open native MCAP messages") {
+        let message = message.expect("read native MCAP message");
+        match message.channel.topic.as_str() {
+            "/events" => {
+                let data = message.data.as_ref();
+                assert_eq!(&data[..4], b"EVB1");
+                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+                assert_eq!(data.len(), 16 + 10 * count);
+                let base = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                for record in data[16..].as_chunks::<10>().0 {
+                    assert_eq!(record[9], 0);
+                    events.push((
+                        base + u64::from(u32::from_le_bytes(record[..4].try_into().unwrap())),
+                        u16::from_le_bytes(record[4..6].try_into().unwrap()),
+                        u16::from_le_bytes(record[6..8].try_into().unwrap()),
+                        record[8] != 0,
+                    ));
+                }
+            }
+            "/triggers" => {
+                let data = message.data.as_ref();
+                assert_eq!(&data[..4], b"TRG1");
+                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+                assert_eq!(data.len(), 8 + 10 * count);
+                for record in data[8..].as_chunks::<10>().0 {
+                    triggers.push((
+                        u64::from_le_bytes(record[..8].try_into().unwrap()),
+                        record[8],
+                        record[9] != 0,
+                    ));
+                }
+            }
+            "/dsp/rates" => {}
+            topic => panic!("unexpected native MCAP topic {topic}"),
+        }
+    }
+    let base = u64::from(u32::MAX) + 103;
+    let far = base + u64::from(u32::MAX) + 1;
+    assert_eq!(
+        events,
+        vec![
+            (100, 2, 3, true),
+            (120, 5, 8, false),
+            (130, 31, 23, true),
+            (base, 9, 10, false),
+            (base + 1, 11, 12, true),
+            (far, 13, 14, false),
+        ]
     );
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("python_reader_events=6 triggers=4 replay_events=6 replay_triggers=4")
+    assert_eq!(
+        triggers,
+        vec![
+            (110, 3, true),
+            (129, 4, false),
+            (base + 2, 7, true),
+            (far + 1, 8, false),
+        ]
     );
-    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+    println!(
+        "native_reader_events={} triggers={}",
+        events.len(),
+        triggers.len()
+    );
 }

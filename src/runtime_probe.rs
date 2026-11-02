@@ -14,9 +14,12 @@ use std::task::{Context as TaskContext, Poll, Waker};
 #[cfg(target_os = "macos")]
 use std::fs::File;
 #[cfg(target_os = "macos")]
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "macos")]
 use std::thread::{self, JoinHandle};
+
+#[cfg(target_os = "macos")]
+use crate::unix_lifecycle::{Kqueue, event};
 
 #[derive(Clone)]
 struct EventNotifier {
@@ -27,7 +30,11 @@ struct EventNotifier {
 impl EventNotifier {
     fn notify(&self) {
         if self.sender.try_send(()).is_ok()
-            && let Some(waker) = self.waker.lock().ok().and_then(|mut slot| slot.take())
+            && let Some(waker) = self
+                .waker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
         {
             waker.wake();
         }
@@ -49,12 +56,15 @@ impl Future for EventReceiver {
             Err(TryRecvError::Disconnected) => return Poll::Ready(false),
             Err(TryRecvError::Empty) => {}
         }
-        *this.waker.lock().expect("runtime probe waker poisoned") = Some(context.waker().clone());
+        *this
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(context.waker().clone());
         match this.receiver.try_recv() {
             Ok(()) => {
                 this.waker
                     .lock()
-                    .expect("runtime probe waker poisoned")
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
                 Poll::Ready(true)
             }
@@ -66,9 +76,11 @@ impl Future for EventReceiver {
 
 impl Drop for EventReceiver {
     fn drop(&mut self) {
-        if let Ok(mut waker) = self.waker.lock() {
-            waker.take();
-        }
+        let mut waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        waker.take();
     }
 }
 
@@ -112,7 +124,7 @@ fn activate_notifier(notifier: EventNotifier) -> u64 {
     let id = NEXT_NOTIFIER_ID.fetch_add(1, Ordering::Relaxed);
     *ACTIVE_NOTIFIER
         .lock()
-        .expect("runtime probe notifier poisoned") = Some(ActiveNotifier { id, notifier });
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ActiveNotifier { id, notifier });
     ACTIVE_NOTIFIER_ENABLED.store(true, Ordering::Release);
     id
 }
@@ -173,54 +185,26 @@ const STOP_EVENT_ID: usize = 1;
 
 #[cfg(target_os = "macos")]
 fn vnode_event(ident: usize) -> libc::kevent {
-    libc::kevent {
-        ident: ident as libc::uintptr_t,
-        filter: libc::EVFILT_VNODE,
-        flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
-        fflags: libc::NOTE_WRITE
+    event(
+        ident,
+        libc::EVFILT_VNODE,
+        libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+        libc::NOTE_WRITE
             | libc::NOTE_EXTEND
             | libc::NOTE_ATTRIB
             | libc::NOTE_RENAME
             | libc::NOTE_DELETE,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    }
+    )
 }
 
 #[cfg(target_os = "macos")]
 fn user_event(flags: u16, fflags: u32) -> libc::kevent {
-    libc::kevent {
-        ident: STOP_EVENT_ID as libc::uintptr_t,
-        filter: libc::EVFILT_USER,
-        flags,
-        fflags,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn register_events(queue: &File, events: &[libc::kevent]) -> std::io::Result<()> {
-    let result = unsafe {
-        libc::kevent(
-            queue.as_raw_fd(),
-            events.as_ptr(),
-            events.len() as libc::c_int,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null(),
-        )
-    };
-    if result < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    event(STOP_EVENT_ID, libc::EVFILT_USER, flags, fflags)
 }
 
 #[cfg(target_os = "macos")]
 struct RequestWatcher {
-    queue: Arc<File>,
+    queue: Arc<Kqueue>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -228,18 +212,11 @@ struct RequestWatcher {
 impl RequestWatcher {
     fn start(directory: &Path, notifier: EventNotifier) -> std::io::Result<Self> {
         let directory_file = File::open(directory)?;
-        let queue_fd = unsafe { libc::kqueue() };
-        if queue_fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let queue = Arc::new(unsafe { File::from_raw_fd(queue_fd) });
-        register_events(
-            &queue,
-            &[
-                vnode_event(directory_file.as_raw_fd() as usize),
-                user_event(libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR, 0),
-            ],
-        )?;
+        let queue = Arc::new(Kqueue::new()?);
+        queue.register_changes(&[
+            vnode_event(directory_file.as_raw_fd() as usize),
+            user_event(libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR, 0),
+        ])?;
         let worker_queue = Arc::clone(&queue);
         let directory = directory.to_path_buf();
         let worker = thread::Builder::new()
@@ -255,13 +232,10 @@ impl RequestWatcher {
         let Some(worker) = self.worker.take() else {
             return;
         };
-        let _ = register_events(
-            &self.queue,
-            &[user_event(
-                libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
-                libc::NOTE_TRIGGER,
-            )],
-        );
+        let _ = self.queue.register_changes(&[user_event(
+            libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+            libc::NOTE_TRIGGER,
+        )]);
         let _ = worker.join();
     }
 }
@@ -275,7 +249,7 @@ impl Drop for RequestWatcher {
 
 #[cfg(target_os = "macos")]
 fn watch_directory(
-    queue: Arc<File>,
+    queue: Arc<Kqueue>,
     _directory_file: File,
     directory: &Path,
     notifier: EventNotifier,
@@ -285,27 +259,15 @@ fn watch_directory(
         notifier.notify();
     }
     loop {
-        let mut observed = std::mem::MaybeUninit::<libc::kevent>::uninit();
-        let result = unsafe {
-            libc::kevent(
-                queue.as_raw_fd(),
-                std::ptr::null(),
-                0,
-                observed.as_mut_ptr(),
-                1,
-                std::ptr::null(),
-            )
+        let mut events = [event(0, 0, 0, 0)];
+        let count = match queue.wait(&mut events, None) {
+            Ok(count) => count,
+            Err(_) => break,
         };
-        if result < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if result == 0 {
+        if count == 0 {
             continue;
         }
-        let observed = unsafe { observed.assume_init() };
+        let observed = events[0];
         if observed.filter == libc::EVFILT_USER
             && observed.ident == STOP_EVENT_ID as libc::uintptr_t
         {
@@ -347,7 +309,7 @@ fn synthetic_release_command(source: Source, paused: bool) -> Result<UiCommand, 
     })
 }
 
-pub fn start(window: &Window, cx: &mut Context<CaptureWindow>) {
+pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
     let Some(directory) = std::env::var_os("PROPHESEE_UI_TEST_DIR").map(PathBuf::from) else {
         return;
     };
@@ -414,9 +376,10 @@ pub fn start(window: &Window, cx: &mut Context<CaptureWindow>) {
                                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                                 }
                             },
+
                             "start_synthetic" => view.start_demo(cx),
                             "release_synthetic" => {
-                                let command = synthetic_release_command(view.source, view.preview_paused)?;
+                                let command = synthetic_release_command(view.source, view.preview_is_paused())?;
                                 let accumulation_ms = view.preferences.lock()
                                     .map_err(|_| "Preferences are unavailable".to_owned())?
                                     .accumulation_ms;
@@ -426,18 +389,19 @@ pub fn start(window: &Window, cx: &mut Context<CaptureWindow>) {
                             "start_recording" => view.start_recording(cx),
                             "stop_recording" => view.stop_recording(cx),
                             "stop_save" => view.stop(cx),
-                            "pause_preview" if !view.preview_paused => view.toggle_preview(cx),
-                            "resume_preview" if view.preview_paused => view.toggle_preview(cx),
+                            "pause_preview" if !view.preview_is_paused() => view.toggle_preview(cx),
+                            "resume_preview" if view.preview_is_paused() => view.toggle_preview(cx),
                             "pause_preview" | "resume_preview" => {},
                             "replay" => view.begin(crate::capture_protocol::Source::Replay, Some(PathBuf::from(&argument)), cx),
-                            "settings_accumulation" | "settings_fit" | "settings_output" => {
+                            "settings_accumulation" | "settings_fit" | "settings_output" | "settings_window_size" => {
                                 view.show_settings(cx);
                                 let handle = view.settings_handle.ok_or("Settings did not open")?;
                                 handle.update(cx, |settings, _, cx| {
                                     match action {
-                                        "settings_accumulation" => argument.parse::<u32>().map_err(|e| e.to_string()).and_then(|v| settings.apply(Some(v), None, None, cx)),
-                                        "settings_fit" => argument.parse::<bool>().map_err(|e| e.to_string()).and_then(|v| settings.apply(None, Some(v), None, cx)),
-                                        _ => settings.apply(None, None, Some(PathBuf::from(&argument)), cx),
+                                        "settings_accumulation" => argument.parse::<u32>().map_err(|e| e.to_string()).and_then(|v| settings.apply(Some(v), None, None, None, cx)),
+                                        "settings_fit" => argument.parse::<bool>().map_err(|e| e.to_string()).and_then(|v| settings.apply(None, Some(v), None, None, cx)),
+                                        "settings_window_size" => crate::settings::WindowSize::parse(&argument).ok_or_else(|| format!("Unknown window size: {argument}")).and_then(|v| settings.apply(None, None, None, Some(v), cx)),
+                                        _ => settings.apply(None, None, Some(PathBuf::from(&argument)), None, cx),
                                     }
                                 }).map_err(|e| e.to_string())??;
                             },
@@ -452,13 +416,17 @@ pub fn start(window: &Window, cx: &mut Context<CaptureWindow>) {
             let Ok((viewport, window_bounds)) = main_window.update(cx, |_, window, _| (window.viewport_size(), window.bounds())) else { break; };
             let evidence = this.update(cx, |view, cx| {
                 let s = view.supervisor.snapshot();
-                let prefs = view.preferences.lock().map(|p| p.clone()).unwrap_or_default();
+                let prefs = view
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
                 let (paint_sequence, positive, negative) = view.paint_evidence.get();
                 let settings_open = view.settings_handle.is_some_and(|h| h.read(cx).is_ok());
                 let mut evidence = format!("id={last_id}\npid={}\nphase={:?}\nsource={}\ntotal={}\nbytes={}\nframe={}\npaint_sequence={}\npositive={}\nnegative={}\npaused={}\nsettings_open={}\naccumulation={}\nfit={}\noutput={}\nrecording={}\nerror={}\nselected_source={}\nphase_label={}\nprimary_label={}\nviewport_width={}\nviewport_height={}\n",
                     std::process::id(), s.phase, view.source.label(), s.total_events, s.output_bytes,
                     s.frame.as_ref().map(|f| f.sequence).unwrap_or(0), paint_sequence, positive, negative,
-                    view.preview_paused, settings_open, prefs.accumulation_ms, prefs.fit_to_window,
+                    view.preview_is_paused(), settings_open, prefs.accumulation_ms, prefs.fit_to_window,
                     prefs.output_dir.display(), view.output_path.display(), error.replace(['\n','\r'], " "),
                     view.selected_source.label(), crate::ui_design::phase_label(view.source, &s.phase),
                     crate::ui_design::primary_action_label(view.selected_source,
@@ -490,8 +458,8 @@ pub fn start(window: &Window, cx: &mut Context<CaptureWindow>) {
                     evidence.push_str(&format!("replay_cursor={}\nreplay_start={}\nreplay_end={}\nreplay_playing={}\nreplay_in={}\nreplay_out={}\n",
                         timeline.cursor_us, timeline.sensor_time_range.start_us,
                         timeline.sensor_time_range.end_us_inclusive, timeline.playing,
-                        timeline.in_point_us.map(|value| value.to_string()).unwrap_or_default(),
-                        timeline.out_point_us_exclusive.map(|value| value.to_string()).unwrap_or_default()));
+                        timeline.in_point_us().map(|value| value.to_string()).unwrap_or_default(),
+                        timeline.out_point_us_exclusive().map(|value| value.to_string()).unwrap_or_default()));
                 }
                 if let Some(latency) = controller.last_scrub_paint_latency() {
                     evidence.push_str(&format!("replay_seek_to_paint_ms={}\n", latency.as_secs_f64() * 1000.0));

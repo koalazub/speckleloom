@@ -1,0 +1,294 @@
+use std::time::Duration;
+
+use flatbuffers::{FlatBufferBuilder, WIPOffset};
+use native_stream_types::{
+    HotPixelDetectionProfile, HotPixelProfile, PixelMaskEncoding, PixelMaskProfile,
+};
+
+use crate::wire;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotPixelProfileState {
+    Legacy,
+    Unsupported {
+        mask: PixelMaskProfile,
+        detection: HotPixelDetectionProfile,
+    },
+    Active(HotPixelProfile),
+}
+
+impl HotPixelProfileState {
+    pub const fn is_legacy(self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    pub const fn mask_profile(self) -> Option<PixelMaskProfile> {
+        match self {
+            Self::Legacy => None,
+            Self::Unsupported { mask, .. } => Some(mask),
+            Self::Active(profile) => Some(profile.mask),
+        }
+    }
+
+    pub const fn active(self) -> Option<HotPixelProfile> {
+        match self {
+            Self::Active(profile) => Some(profile),
+            Self::Legacy | Self::Unsupported { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelProfileError {
+    UnpairedProfiles,
+    UnknownSupport,
+    UnknownEncoding,
+    UnexpectedIndexOffset,
+    SupportEncodingMismatch,
+    InvalidMaskProfile,
+    InvalidDetectionProfile,
+    EntryCountOverflow,
+    WordCountOverflow,
+    CandidateLimitOverflow,
+    BaselineWindowOverflow,
+    LegacyStateCannotBeEncoded,
+    UnsupportedMaskState,
+    MaskWordCount,
+    UnreadableMaskEntry,
+    MaskEntryOutsideGeometry,
+    BitmapTailEntryOccupied,
+}
+
+pub(crate) fn decode_profile_state(
+    mask: Option<wire::PixelMaskProfile<'_>>,
+    detection: Option<wire::HotPixelDetectionProfile<'_>>,
+) -> Result<HotPixelProfileState, PixelProfileError> {
+    let (mask, detection) = match (mask, detection) {
+        (None, None) => return Ok(HotPixelProfileState::Legacy),
+        (Some(mask), Some(detection)) => (mask, detection),
+        _ => return Err(PixelProfileError::UnpairedProfiles),
+    };
+    let encoding = match mask.encoding() {
+        wire::PixelMaskEncodingKind::Unsupported => {
+            if mask.index_offset() != 0 {
+                return Err(PixelProfileError::UnexpectedIndexOffset);
+            }
+            PixelMaskEncoding::Unsupported
+        }
+        wire::PixelMaskEncodingKind::RowMajorCode => PixelMaskEncoding::RowMajorCode {
+            index_offset: mask.index_offset(),
+        },
+        wire::PixelMaskEncodingKind::PackedCoordinateList => {
+            if mask.index_offset() != 0 {
+                return Err(PixelProfileError::UnexpectedIndexOffset);
+            }
+            PixelMaskEncoding::PackedCoordinateList
+        }
+        wire::PixelMaskEncodingKind::Bitmap => {
+            if mask.index_offset() != 0 {
+                return Err(PixelProfileError::UnexpectedIndexOffset);
+            }
+            PixelMaskEncoding::Bitmap
+        }
+        _ => return Err(PixelProfileError::UnknownEncoding),
+    };
+    let mask_profile = PixelMaskProfile {
+        sensor_width: mask.width(),
+        sensor_height: mask.height(),
+        maximum_entries: usize::try_from(mask.maximum_entries())
+            .map_err(|_| PixelProfileError::EntryCountOverflow)?,
+        code_bits: mask.code_bits(),
+        word_count: usize::try_from(mask.word_count())
+            .map_err(|_| PixelProfileError::WordCountOverflow)?,
+        word_bits: mask.word_bits(),
+        encoding,
+    };
+    let supported = match mask.support() {
+        wire::PixelMaskSupport::Supported => true,
+        wire::PixelMaskSupport::Unsupported => false,
+        _ => return Err(PixelProfileError::UnknownSupport),
+    };
+    if supported != mask_profile.support().is_supported() {
+        return Err(PixelProfileError::SupportEncodingMismatch);
+    }
+    let detection_profile = HotPixelDetectionProfile {
+        median_multiplier: detection.median_multiplier(),
+        minimum_events: detection.minimum_events(),
+        candidate_limit: usize::try_from(detection.candidate_limit())
+            .map_err(|_| PixelProfileError::CandidateLimitOverflow)?,
+        baseline_window: Duration::from_micros(detection.baseline_window_us()),
+    };
+    detection_profile
+        .validate()
+        .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+    if supported {
+        mask_profile
+            .validate()
+            .map_err(|_| PixelProfileError::InvalidMaskProfile)?;
+        Ok(HotPixelProfileState::Active(HotPixelProfile {
+            mask: mask_profile,
+            detection: detection_profile,
+        }))
+    } else {
+        Ok(HotPixelProfileState::Unsupported {
+            mask: mask_profile,
+            detection: detection_profile,
+        })
+    }
+}
+
+fn encoding_kind(encoding: PixelMaskEncoding) -> (wire::PixelMaskEncodingKind, u32) {
+    match encoding {
+        PixelMaskEncoding::Unsupported => (wire::PixelMaskEncodingKind::Unsupported, 0),
+        PixelMaskEncoding::RowMajorCode { index_offset } => {
+            (wire::PixelMaskEncodingKind::RowMajorCode, index_offset)
+        }
+        PixelMaskEncoding::PackedCoordinateList => {
+            (wire::PixelMaskEncodingKind::PackedCoordinateList, 0)
+        }
+        PixelMaskEncoding::Bitmap => (wire::PixelMaskEncodingKind::Bitmap, 0),
+    }
+}
+
+fn validate_profile_state_for_encoding(
+    state: HotPixelProfileState,
+) -> Result<(), PixelProfileError> {
+    match state {
+        HotPixelProfileState::Legacy => Err(PixelProfileError::LegacyStateCannotBeEncoded),
+        HotPixelProfileState::Active(profile) => {
+            profile
+                .mask
+                .validate()
+                .map_err(|_| PixelProfileError::InvalidMaskProfile)?;
+            profile
+                .detection
+                .validate()
+                .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+            Ok(())
+        }
+        HotPixelProfileState::Unsupported { mask, detection } => {
+            if mask.support().is_supported()
+                || !matches!(mask.encoding, PixelMaskEncoding::Unsupported)
+            {
+                return Err(PixelProfileError::UnsupportedMaskState);
+            }
+            detection
+                .validate()
+                .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+            Ok(())
+        }
+    }
+}
+
+fn build_mask_profile<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    profile: PixelMaskProfile,
+) -> Result<WIPOffset<wire::PixelMaskProfile<'a>>, PixelProfileError> {
+    let maximum_entries = u32::try_from(profile.maximum_entries)
+        .map_err(|_| PixelProfileError::EntryCountOverflow)?;
+    let word_count =
+        u32::try_from(profile.word_count).map_err(|_| PixelProfileError::WordCountOverflow)?;
+    let (encoding, index_offset) = encoding_kind(profile.encoding);
+    let support = match profile.support() {
+        native_stream_types::PixelMaskSupport::Supported => wire::PixelMaskSupport::Supported,
+        native_stream_types::PixelMaskSupport::Unsupported => wire::PixelMaskSupport::Unsupported,
+    };
+    Ok(wire::PixelMaskProfile::create(
+        builder,
+        &wire::PixelMaskProfileArgs {
+            support,
+            width: profile.sensor_width,
+            height: profile.sensor_height,
+            maximum_entries,
+            code_bits: profile.code_bits,
+            word_count,
+            word_bits: profile.word_bits,
+            encoding,
+            index_offset,
+        },
+    ))
+}
+
+fn build_detection_profile<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    profile: HotPixelDetectionProfile,
+) -> Result<WIPOffset<wire::HotPixelDetectionProfile<'a>>, PixelProfileError> {
+    profile
+        .validate()
+        .map_err(|_| PixelProfileError::InvalidDetectionProfile)?;
+    let baseline_window_us = u64::try_from(profile.baseline_window.as_micros())
+        .map_err(|_| PixelProfileError::BaselineWindowOverflow)?;
+    if baseline_window_us == 0 {
+        return Err(PixelProfileError::InvalidDetectionProfile);
+    }
+    let candidate_limit = u32::try_from(profile.candidate_limit)
+        .map_err(|_| PixelProfileError::CandidateLimitOverflow)?;
+    Ok(wire::HotPixelDetectionProfile::create(
+        builder,
+        &wire::HotPixelDetectionProfileArgs {
+            median_multiplier: profile.median_multiplier,
+            minimum_events: profile.minimum_events,
+            candidate_limit,
+            baseline_window_us,
+        },
+    ))
+}
+
+pub(crate) fn build_profile_tables<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    state: HotPixelProfileState,
+) -> Result<
+    (
+        WIPOffset<wire::PixelMaskProfile<'a>>,
+        WIPOffset<wire::HotPixelDetectionProfile<'a>>,
+    ),
+    PixelProfileError,
+> {
+    validate_profile_state_for_encoding(state)?;
+    let (mask, detection) = match state {
+        HotPixelProfileState::Legacy => return Err(PixelProfileError::LegacyStateCannotBeEncoded),
+        HotPixelProfileState::Unsupported { mask, detection } => (mask, detection),
+        HotPixelProfileState::Active(profile) => (profile.mask, profile.detection),
+    };
+    Ok((
+        build_mask_profile(builder, mask)?,
+        build_detection_profile(builder, detection)?,
+    ))
+}
+
+pub(crate) fn validate_mask_entries(
+    profile: PixelMaskProfile,
+    mask: &[u64],
+) -> Result<(), PixelProfileError> {
+    if mask.len() != profile.word_count {
+        return Err(PixelProfileError::MaskWordCount);
+    }
+    if !profile.support().is_supported() {
+        return Err(PixelProfileError::UnsupportedMaskState);
+    }
+    let pixels = u64::from(profile.sensor_width) * u64::from(profile.sensor_height);
+    for slot in 0..profile.maximum_entries {
+        let code = profile
+            .read_entry(mask, slot)
+            .ok_or(PixelProfileError::UnreadableMaskEntry)?;
+        match profile.encoding {
+            PixelMaskEncoding::Bitmap => {
+                if (slot as u64) < pixels {
+                    continue;
+                }
+                if code != 0 {
+                    return Err(PixelProfileError::BitmapTailEntryOccupied);
+                }
+            }
+            PixelMaskEncoding::RowMajorCode { .. } | PixelMaskEncoding::PackedCoordinateList => {
+                if code != 0 && profile.pixel_from_code(code).is_none() {
+                    return Err(PixelProfileError::MaskEntryOutsideGeometry);
+                }
+            }
+            PixelMaskEncoding::Unsupported => {
+                return Err(PixelProfileError::UnsupportedMaskState);
+            }
+        }
+    }
+    Ok(())
+}

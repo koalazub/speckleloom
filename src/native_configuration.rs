@@ -119,17 +119,20 @@ pub fn application_sensor_configuration(
         pixel_mask: configuration.pixel_mask.to_vec(),
         mask_intersection_only: configuration.mask_intersection_only,
         enable_external_trigger: configuration.enable_external_trigger,
-        clock: match configuration.clock {
+        clock: match &configuration.clock {
             NativeSensorClock::Internal => wire::ClockValue::Internal,
             NativeSensorClock::InternalWithOutputEnabled => {
                 wire::ClockValue::InternalWithOutputEnabled
             }
             NativeSensorClock::External => wire::ClockValue::External,
         },
-        rate_limiter: configuration.rate_limiter.map(|rate_limiter| RateLimiter {
-            reference_period_us: rate_limiter.reference_period_us,
-            maximum_events_per_period: rate_limiter.maximum_events_per_period,
-        }),
+        rate_limiter: configuration
+            .rate_limiter
+            .as_ref()
+            .map(|rate_limiter| RateLimiter {
+                reference_period_us: rate_limiter.reference_period_us,
+                maximum_events_per_period: rate_limiter.maximum_events_per_period,
+            }),
         enable_output: configuration.enable_output,
     }
 }
@@ -182,17 +185,48 @@ pub fn native_transport_options() -> TransportOptions {
     }
 }
 
+pub fn validate_visualization_settings(settings: &VisualizationSettings) -> Result<(), String> {
+    if !(1..=240).contains(&settings.target_fps) {
+        return Err("native display target FPS must be between 1 and 240".into());
+    }
+    if !(1..=native_preview::MAX_ACCUMULATION_MS).contains(&settings.accumulation_ms) {
+        return Err("native display accumulation must be between 1 and 10000 ms".into());
+    }
+    if settings.sampling_policy != wire::VisualizationSamplingPolicy::ReplaceLatest {
+        return Err("native display only supports replace-latest sampling".into());
+    }
+    if !matches!(
+        settings.display_mode,
+        wire::DisplayMode::Manual | wire::DisplayMode::Automatic
+    ) {
+        return Err("unknown native display mode".into());
+    }
+    crate::native_display_policy::DisplayPolicy::for_preset(settings.display_preset)?;
+    Ok(())
+}
+
 pub fn initial_configuration_state(
     camera: &NativeCamera,
     generation: u64,
+    accumulation_ms: u32,
+    target_fps: u16,
+) -> Result<ConfigurationState, String> {
+    let sensor = camera.initial_sensor_configuration().ok_or_else(|| {
+        "this native camera model has no shared EVK4 configuration schema".to_owned()
+    })?;
+    initial_state_from_sensor(&sensor, generation, accumulation_ms, target_fps)
+}
+
+fn initial_state_from_sensor(
+    sensor: &NativeSensorConfiguration,
+    generation: u64,
+    accumulation_ms: u32,
+    target_fps: u16,
 ) -> Result<ConfigurationState, String> {
     if generation == 0 {
         return Err("native camera session generation must be nonzero".into());
     }
-    let sensor = camera.initial_sensor_configuration().ok_or_else(|| {
-        "this native camera model has no shared EVK4 configuration schema".to_owned()
-    })?;
-    let configuration = application_sensor_configuration(&sensor);
+    let configuration = application_sensor_configuration(sensor);
     let state = ConfigurationState {
         session_generation: generation,
         request_id: 1,
@@ -205,7 +239,11 @@ pub fn initial_configuration_state(
         readback_mode: wire::ReadbackMode::Unavailable,
         acknowledged_request_id: 1,
         transport: native_transport_options(),
-        visualization: VisualizationSettings::default(),
+        visualization: VisualizationSettings {
+            accumulation_ms,
+            target_fps,
+            ..VisualizationSettings::default()
+        },
         recording: RecordingState {
             phase: wire::RecordingPhase::Idle,
             output_path: None,
@@ -214,6 +252,7 @@ pub fn initial_configuration_state(
         },
         error: None,
     };
+    validate_visualization_settings(&state.visualization)?;
     configuration::validate_configuration_state(&state, None, None, None)
         .map_err(|error| format!("invalid initial native camera state: {error:?}"))?;
     Ok(state)
@@ -227,7 +266,12 @@ pub fn reopened_configuration_state(
     if generation <= previous.session_generation {
         return Err("reopened camera session generation must be fresh".into());
     }
-    let mut state = initial_configuration_state(camera, generation)?;
+    let mut state = initial_configuration_state(
+        camera,
+        generation,
+        previous.visualization.accumulation_ms,
+        previous.visualization.target_fps,
+    )?;
     state.transport = previous.transport.clone();
     state.visualization = previous.visualization.clone();
     Ok(state)
@@ -246,6 +290,8 @@ pub fn rejected_state(
     requested.readback_mode = previous.readback_mode;
     requested.acknowledged_request_id = previous.acknowledged_request_id;
     requested.recording = previous.recording.clone();
+    requested.transport = previous.transport.clone();
+    requested.visualization = previous.visualization.clone();
     requested.apply_status = wire::ApplyStatus::Rejected;
     requested.error = Some(error);
     requested
@@ -376,11 +422,13 @@ mod tests {
                 .contains("raw register value must fit u8")
         );
 
-        let mut oversized_rate_limiter = DeviceSensorConfiguration::default();
-        oversized_rate_limiter.rate_limiter = Some(RateLimiter {
-            reference_period_us: 200,
-            maximum_events_per_period: 1 << 22,
-        });
+        let oversized_rate_limiter = DeviceSensorConfiguration {
+            rate_limiter: Some(RateLimiter {
+                reference_period_us: 200,
+                maximum_events_per_period: 1 << 22,
+            }),
+            ..Default::default()
+        };
         assert!(
             native_sensor_configuration(&oversized_rate_limiter)
                 .unwrap_err()
@@ -483,5 +531,74 @@ mod tests {
         assert!(!system_time.readable);
         assert!(!system_time.writable);
         assert_eq!(system_time.readback_mode, wire::ReadbackMode::Unavailable);
+    }
+
+    #[test]
+    fn initial_display_state_uses_the_actual_cli_accumulation_and_display_rate() {
+        let state =
+            initial_state_from_sensor(&NativeSensorConfiguration::evk4_default(), 73, 20, 120)
+                .unwrap();
+        assert_eq!(state.visualization.accumulation_ms, 20);
+        assert_eq!(state.visualization.target_fps, 120);
+        assert_eq!(state.applied, Some(state.requested.clone()));
+        assert_eq!(state.readback_mode, wire::ReadbackMode::Unavailable);
+        assert!(
+            initial_state_from_sensor(&NativeSensorConfiguration::evk4_default(), 73, 0, 120)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unsupported_display_policies_are_rejected_without_changing_the_shadow() {
+        let previous = baseline_state();
+        let mut requested = previous.clone();
+        requested.request_id += 1;
+        requested.visualization.display_mode = wire::DisplayMode(255);
+        let error = validate_visualization_settings(&requested.visualization).unwrap_err();
+        let rejected = rejected_state(requested, &previous, error);
+        assert_eq!(rejected.visualization, previous.visualization);
+        assert_eq!(rejected.apply_status, wire::ApplyStatus::Rejected);
+        let mut settings = VisualizationSettings {
+            target_fps: 0,
+            ..Default::default()
+        };
+        assert!(validate_visualization_settings(&settings).is_err());
+        settings.target_fps = 30;
+        settings.display_preset = wire::DisplayPreset(255);
+        assert!(validate_visualization_settings(&settings).is_err());
+    }
+
+    #[test]
+    fn native_configuration_admits_all_display_modes_and_presets_during_recording() {
+        for mode in [wire::DisplayMode::Manual, wire::DisplayMode::Automatic] {
+            for preset in [
+                wire::DisplayPreset::Balanced,
+                wire::DisplayPreset::Detail,
+                wire::DisplayPreset::Context,
+            ] {
+                let mut previous = baseline_state();
+                previous.recording.phase = wire::RecordingPhase::Recording;
+                previous.recording.output_path = Some("trial.mcap".into());
+                let mut requested = previous.clone();
+                requested.request_id += 1;
+                requested.visualization.display_mode = mode;
+                requested.visualization.display_preset = preset;
+                validate_visualization_settings(&requested.visualization).unwrap();
+                let response = unchanged_sensor_state(requested.clone(), &previous);
+                let packet = configuration::encode_configuration_state(&response).unwrap();
+                let decoded =
+                    configuration::decode_configuration_state(&packet, Some(73), Some(1), None)
+                        .unwrap();
+                assert_eq!(decoded.visualization, requested.visualization);
+                assert_eq!(decoded.recording, previous.recording);
+                assert_eq!(decoded.requested, previous.requested);
+                assert_eq!(decoded.current, previous.current);
+                assert_eq!(decoded.current_origin, previous.current_origin);
+                assert_eq!(decoded.applied, previous.applied);
+                assert_eq!(decoded.applied_origin, previous.applied_origin);
+                assert_eq!(decoded.readback_mode, wire::ReadbackMode::Unavailable);
+                assert_eq!(decoded.acknowledged_request_id, requested.request_id);
+            }
+        }
     }
 }

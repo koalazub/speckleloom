@@ -1,17 +1,29 @@
+#![recursion_limit = "256"]
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 mod app_info;
 mod app_menu;
 mod backend_paths;
+mod camera_discovery;
 mod capture_protocol;
 mod command_state;
+mod context_text_input;
 mod device_controls_ui;
+mod display_capabilities;
 mod event_view;
+mod gpui_task;
+mod inline_name_edit;
 mod native_event_job;
+mod native_termination;
+mod native_usb;
 mod output_folder;
+mod playback_shortcuts;
 mod preview_texture;
 mod process_supervisor;
+mod recording_context_ui;
 mod recording_policy;
+mod recording_presentation;
+mod recording_provenance;
 mod replay_analysis_ui;
 pub(crate) mod replay_analysis_wire;
 mod replay_selection;
@@ -19,10 +31,24 @@ mod rerun_link;
 mod runtime_probe;
 mod session_diagnostics;
 mod settings;
+mod shell_layout;
 mod telemetry_ui;
 mod ui_design;
+mod unix_lifecycle;
 use capture_protocol::Source;
-use process_supervisor::{Launch, Phase, Snapshot, SnapshotSubscription, Supervisor};
+use context_text_input::{ContextTextInput, ContextTextInputEvent};
+use inline_name_edit::{InlineNameEditState, InlineNameSession, InlineNameTarget};
+use native_termination::{
+    ShutdownAction, ShutdownCleanup, ShutdownCoordinator, ShutdownIntent, ShutdownSettlement,
+    ShutdownStart,
+};
+use process_supervisor::{
+    CalibratedRecordingAdvance, CalibratedRecordingCancellationReason, CalibratedRecordingStage,
+    CompletionReason, HotPixelMaskSelection, Launch, Phase, Snapshot, SnapshotSubscription,
+    Supervisor,
+};
+use recording_presentation::RecordingPresentation;
+use shell_layout::{LayoutState, RailSide};
 use std::{
     future::{Future, poll_fn},
     path::{Path, PathBuf},
@@ -31,11 +57,51 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-type CameraControlsHandle =
-    std::rc::Rc<std::cell::RefCell<Option<WindowHandle<device_controls_ui::DeviceControlsWindow>>>>;
+#[cfg(test)]
+pub(crate) fn test_child_binary() -> PathBuf {
+    let current = std::env::current_exe().expect("current test executable");
+    current
+        .ancestors()
+        .filter_map(|directory| {
+            let candidate = directory.join("test_child");
+            candidate.is_file().then_some(candidate)
+        })
+        .next()
+        .unwrap_or_else(|| {
+            panic!(
+                "test_child binary missing above {}; run through just rust-test",
+                current.display()
+            )
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_child(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::copy(test_child_binary(), path).expect("copy test child");
+    let mut permissions = std::fs::metadata(path)
+        .expect("stat test child")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(path, permissions).expect("make test child executable");
+}
+
+type CameraControlsWindow = WindowHandle<device_controls_ui::DeviceControlsWindow>;
+type CameraControlsHandle = std::rc::Rc<std::cell::RefCell<Option<CameraControlsWindow>>>;
+
+type LayoutRecord = (&'static str, Bounds<Pixels>);
+type LayoutRecords = Vec<LayoutRecord>;
 
 #[derive(Clone, Default)]
-struct LayoutObservations(std::rc::Rc<std::cell::RefCell<Vec<(&'static str, Bounds<Pixels>)>>>);
+struct LayoutObservations(std::rc::Rc<std::cell::RefCell<LayoutRecords>>);
+
+#[derive(Clone, Debug)]
+enum PendingLaunch {
+    Replay(replay_selection::ReplayRequest),
+    Source(Source),
+    ConnectCamera,
+}
 
 struct CaptureWindow {
     status: String,
@@ -48,54 +114,303 @@ struct CaptureWindow {
     settings_handle: Option<WindowHandle<SettingsShell>>,
     settings_subscription: Option<Subscription>,
     camera_controls_handle: CameraControlsHandle,
+    recording_context_handle: Option<WindowHandle<recording_context_ui::RecordingContextWindow>>,
+    provenance: ProvenanceWindowState,
     supervisor: Supervisor,
     _snapshot_subscription: SnapshotSubscription,
     _snapshot_task: Task<()>,
-    close_state: std::rc::Rc<std::cell::RefCell<CloseWaitState>>,
+    close_state: std::rc::Rc<std::cell::RefCell<ShutdownCoordinator>>,
     source: Source,
     replay_analysis: Entity<replay_analysis_ui::ReplayAnalysisPanel>,
     telemetry: Entity<telemetry_ui::TelemetryPanel>,
     selected_source: Source,
     replay_selection_generation: u64,
     command_state: command_state::CommandState,
-    preview_paused: bool,
     frozen_frame: Option<std::sync::Arc<process_supervisor::PreviewFrame>>,
     show_event_view: bool,
+    preview_focus_mode: bool,
     show_telemetry_details: bool,
+    show_session_details: bool,
     show_error_details: bool,
     error_details_focus_handle: FocusHandle,
     error_retry_focus_handle: FocusHandle,
     connection_focus_handle: FocusHandle,
+    camera_discovery: camera_discovery::CameraDiscovery,
+    camera_discovery_task: Option<Task<()>>,
+    camera_usb_event_pending: bool,
+    calibrated_recording_deadline: Option<Task<()>>,
+    calibrated_recording_deadline_generation: Option<u64>,
     layout_observations: Option<LayoutObservations>,
+    layout_state: LayoutState,
+    pending_recording_path: Option<PathBuf>,
+    inline_name_edit: InlineNameEditState<InlineNameSession>,
+    recording_clock: recording_presentation::RecordingClock,
     full_screen: bool,
     output_path: PathBuf,
-    replay_path: Option<PathBuf>,
+    replay_selection: replay_selection::ReplaySelection,
+    replay_completion_handled: bool,
+    pending_launch: Option<PendingLaunch>,
     paint_evidence: std::rc::Rc<std::cell::Cell<(u64, u64, u64)>>,
     preview_textures: std::rc::Rc<std::cell::RefCell<preview_texture::PreviewTextureKeeper>>,
     preview_errors: std::rc::Rc<std::cell::RefCell<PreviewRendererErrors>>,
+    preview_view: std::rc::Rc<std::cell::RefCell<PreviewView>>,
+    preview_focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PreviewView {
+    zoom: f32,
+    pan: (f32, f32),
+    drag_origin: Option<(f32, f32)>,
+    bounds: Option<Bounds<Pixels>>,
+    frame_size: Option<(u32, u32)>,
+    fit_to_window: bool,
+}
+
+impl Default for PreviewView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            drag_origin: None,
+            bounds: None,
+            frame_size: None,
+            fit_to_window: true,
+        }
+    }
+}
+
+impl PreviewView {
+    fn reset(&mut self) {
+        self.zoom = 1.0;
+        self.pan = (0.0, 0.0);
+        self.drag_origin = None;
+    }
+
+    fn clamp(&mut self) {
+        self.zoom = self.zoom.clamp(event_view::MIN_ZOOM, event_view::MAX_ZOOM);
+        if let Some(bounds) = self.bounds
+            && let Some(base) = self.base_rect(bounds)
+        {
+            self.pan = event_view::clamp_pan(
+                base,
+                bounds.size.width.into(),
+                bounds.size.height.into(),
+                self.zoom,
+                self.pan.0,
+                self.pan.1,
+            );
+        }
+    }
+
+    fn base_rect(&self, bounds: Bounds<Pixels>) -> Option<event_view::FitRect> {
+        let frame = self.frame_size?;
+        event_view::base_rect(
+            frame.0,
+            frame.1,
+            bounds.size.width.into(),
+            bounds.size.height.into(),
+            self.fit_to_window,
+        )
+    }
+}
+
+enum PreviewRenderFailure {
+    Paint(String),
+    Release(String),
+    Both { paint: String, release: String },
 }
 
 #[derive(Default)]
 struct PreviewRendererErrors {
-    paint: Option<String>,
-    release: Option<String>,
+    failure: Option<PreviewRenderFailure>,
+}
+
+impl PreviewRendererErrors {
+    fn paint_message(&self) -> Option<&str> {
+        match self.failure.as_ref()? {
+            PreviewRenderFailure::Paint(paint) | PreviewRenderFailure::Both { paint, .. } => {
+                Some(paint)
+            }
+            PreviewRenderFailure::Release(_) => None,
+        }
+    }
+
+    fn release_message(&self) -> Option<&str> {
+        match self.failure.as_ref()? {
+            PreviewRenderFailure::Release(release) | PreviewRenderFailure::Both { release, .. } => {
+                Some(release)
+            }
+            PreviewRenderFailure::Paint(_) => None,
+        }
+    }
+
+    fn set_paint(&mut self, message: String) {
+        self.failure = Some(match self.failure.take() {
+            Some(PreviewRenderFailure::Release(release)) => PreviewRenderFailure::Both {
+                paint: message,
+                release,
+            },
+            Some(PreviewRenderFailure::Both { release, .. }) => PreviewRenderFailure::Both {
+                paint: message,
+                release,
+            },
+            Some(PreviewRenderFailure::Paint(_)) | None => PreviewRenderFailure::Paint(message),
+        });
+    }
+
+    fn clear_paint(&mut self) -> bool {
+        match self.failure.take() {
+            Some(PreviewRenderFailure::Paint(_)) => {
+                self.failure = None;
+                true
+            }
+            Some(PreviewRenderFailure::Both { release, .. }) => {
+                self.failure = Some(PreviewRenderFailure::Release(release));
+                true
+            }
+            other => {
+                self.failure = other;
+                false
+            }
+        }
+    }
+
+    fn set_release(&mut self, message: String) {
+        self.failure = Some(match self.failure.take() {
+            Some(PreviewRenderFailure::Paint(paint)) => PreviewRenderFailure::Both {
+                paint,
+                release: message,
+            },
+            Some(PreviewRenderFailure::Both { paint, .. }) => PreviewRenderFailure::Both {
+                paint,
+                release: message,
+            },
+            Some(PreviewRenderFailure::Release(_)) | None => PreviewRenderFailure::Release(message),
+        });
+    }
+
+    fn clear_release(&mut self) {
+        self.failure = match self.failure.take() {
+            Some(PreviewRenderFailure::Release(_)) => None,
+            Some(PreviewRenderFailure::Both { paint, .. }) => {
+                Some(PreviewRenderFailure::Paint(paint))
+            }
+            other => other,
+        };
+    }
 }
 
 #[derive(Default)]
-struct CloseWaitState {
-    task: Option<Task<()>>,
-    subscription: Option<SnapshotSubscription>,
-    pending: bool,
-    quit: bool,
+enum ProvenanceWindowPhase {
+    #[default]
+    Closed,
+    Inspecting {
+        handle: Option<WindowHandle<recording_context_ui::RecordingContextWindow>>,
+        task: Task<()>,
+        cancellation: recording_provenance::InspectionCancellation,
+    },
+    Open {
+        handle: WindowHandle<recording_context_ui::RecordingContextWindow>,
+    },
 }
+
+#[derive(Default)]
+struct ProvenanceWindowState {
+    generation: u64,
+    phase: ProvenanceWindowPhase,
+}
+
+impl ProvenanceWindowState {
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = match std::mem::take(&mut self.phase) {
+            ProvenanceWindowPhase::Inspecting {
+                handle: Some(handle),
+                ..
+            }
+            | ProvenanceWindowPhase::Open { handle } => ProvenanceWindowPhase::Open { handle },
+            ProvenanceWindowPhase::Inspecting { handle: None, .. }
+            | ProvenanceWindowPhase::Closed => ProvenanceWindowPhase::Closed,
+        };
+    }
+
+    fn begin_inspection(
+        &mut self,
+        task: Task<()>,
+        cancellation: recording_provenance::InspectionCancellation,
+    ) {
+        let handle = match std::mem::take(&mut self.phase) {
+            ProvenanceWindowPhase::Inspecting { handle, .. } => handle,
+            ProvenanceWindowPhase::Open { handle } => Some(handle),
+            ProvenanceWindowPhase::Closed => None,
+        };
+        self.phase = ProvenanceWindowPhase::Inspecting {
+            handle,
+            task,
+            cancellation,
+        };
+    }
+
+    fn finish_inspection(&mut self) {
+        self.phase = match std::mem::take(&mut self.phase) {
+            ProvenanceWindowPhase::Inspecting {
+                handle: Some(handle),
+                ..
+            }
+            | ProvenanceWindowPhase::Open { handle } => ProvenanceWindowPhase::Open { handle },
+            ProvenanceWindowPhase::Inspecting { handle: None, .. }
+            | ProvenanceWindowPhase::Closed => ProvenanceWindowPhase::Closed,
+        };
+    }
+
+    fn open(
+        &mut self,
+        handle: WindowHandle<recording_context_ui::RecordingContextWindow>,
+    ) -> Option<WindowHandle<recording_context_ui::RecordingContextWindow>> {
+        let previous = match std::mem::take(&mut self.phase) {
+            ProvenanceWindowPhase::Inspecting { handle, .. } => handle,
+            ProvenanceWindowPhase::Open { handle } => Some(handle),
+            ProvenanceWindowPhase::Closed => None,
+        };
+        self.phase = ProvenanceWindowPhase::Open { handle };
+        previous
+    }
+
+    fn is_inspecting(&self) -> bool {
+        matches!(self.phase, ProvenanceWindowPhase::Inspecting { .. })
+    }
+
+    fn active_handle(&self) -> Option<WindowHandle<recording_context_ui::RecordingContextWindow>> {
+        match &self.phase {
+            ProvenanceWindowPhase::Inspecting { handle, .. } => *handle,
+            ProvenanceWindowPhase::Open { handle } => Some(*handle),
+            ProvenanceWindowPhase::Closed => None,
+        }
+    }
+
+    fn clear_handle(&mut self) {
+        self.phase = match std::mem::take(&mut self.phase) {
+            ProvenanceWindowPhase::Inspecting {
+                task, cancellation, ..
+            } => ProvenanceWindowPhase::Inspecting {
+                handle: None,
+                task,
+                cancellation,
+            },
+            ProvenanceWindowPhase::Open { .. } | ProvenanceWindowPhase::Closed => {
+                ProvenanceWindowPhase::Closed
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+type CloseWaitState = ShutdownCoordinator;
 
 fn supervisor_is_active(supervisor: &Supervisor) -> bool {
-    phase_is_active(&supervisor.snapshot().phase)
-}
-
-fn phase_is_active(phase: &Phase) -> bool {
-    matches!(phase, Phase::Starting | Phase::Running | Phase::Stopping)
+    supervisor.snapshot().phase.is_active()
 }
 
 fn source_from_default(default_source: settings::DefaultSource) -> Source {
@@ -105,49 +420,85 @@ fn source_from_default(default_source: settings::DefaultSource) -> Source {
     }
 }
 
-fn session_source_choice(requested: Source, phase: &Phase) -> Option<Source> {
-    (!phase_is_active(phase)).then_some(requested)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraDiscoveryOrigin {
+    Startup,
+    Manual,
+    UsbEvent,
 }
 
 fn replay_analysis_failure(source: Source, snapshot: &Snapshot) -> Option<String> {
-    if source != Source::Replay {
+    if source != Source::Replay || snapshot.phase != Phase::Error {
         return None;
     }
-    match (&snapshot.phase, snapshot.message.as_str()) {
-        (Phase::Error, _) => Some(
-            session_diagnostics::SessionDiagnostic::primary(&snapshot.session_errors).map_or_else(
-                || snapshot.message.clone(),
-                |diagnostic| diagnostic.copy_text(),
-            ),
+    Some(
+        session_diagnostics::SessionDiagnostic::primary(&snapshot.session_errors).map_or_else(
+            || snapshot.message.clone(),
+            |diagnostic| diagnostic.copy_text(),
         ),
-        (Phase::Completed, "Completed") => {
-            Some("Replay analysis exited unexpectedly: Completed".into())
+    )
+}
+
+fn replay_completion(reason: Option<CompletionReason>) -> replay_selection::ReplayCompletion {
+    match reason {
+        Some(CompletionReason::NaturalEnd) => replay_selection::ReplayCompletion::NaturalEnd,
+        Some(CompletionReason::OperatorStop) => replay_selection::ReplayCompletion::OperatorStop,
+        Some(CompletionReason::Failed) | None => replay_selection::ReplayCompletion::Failure,
+    }
+}
+
+fn replay_completion_status(completion: replay_selection::ReplayCompletion) -> &'static str {
+    match completion {
+        replay_selection::ReplayCompletion::NaturalEnd => {
+            "Replay finished. Replay from Start to watch it again."
         }
-        _ => None,
+        replay_selection::ReplayCompletion::OperatorStop => {
+            "Replay stopped. Replay from Start to watch it again."
+        }
+        replay_selection::ReplayCompletion::Failure => {
+            "Replay ended with an error. Check the details, then try again."
+        }
     }
 }
 
 fn replay_worker_arguments(
     replay_path: &Path,
-    worker_path: &Path,
     accumulation_ms: u32,
+    preview_fps: u16,
+    playback: replay_selection::PlaybackSelection,
+    playback_loop: bool,
 ) -> Vec<String> {
-    vec![
-        "-I".into(),
-        "-B".into(),
-        worker_path.display().to_string(),
+    let mut arguments = vec![
         "replay".into(),
         "--input".into(),
         replay_path.display().to_string(),
         "--accumulation-ms".into(),
         accumulation_ms.to_string(),
-        "--replay-analysis".into(),
-    ]
+        "--preview-fps".into(),
+        preview_fps.to_string(),
+    ];
+    if let Some(range) = playback.committed() {
+        arguments.extend([
+            "--playback-start-us".into(),
+            range.start_us.to_string(),
+            "--playback-end-us-exclusive".into(),
+            u64::try_from(range.end_us_exclusive)
+                .unwrap_or(u64::MAX)
+                .to_string(),
+        ]);
+    }
+    if playback_loop {
+        arguments.push("--playback-loop".into());
+    }
+    arguments
 }
 
 #[cfg(test)]
 mod replay_analysis_wiring_tests {
-    use super::{replay_analysis_failure, replay_worker_arguments};
+    use super::{
+        replay_analysis_failure, replay_completion, replay_completion_status,
+        replay_worker_arguments,
+    };
     use crate::{
         capture_protocol::Source,
         process_supervisor::{Phase, Snapshot},
@@ -163,19 +514,44 @@ mod replay_analysis_wiring_tests {
         assert_eq!(
             replay_worker_arguments(
                 Path::new("/captures/replay with spaces 事件.mcap"),
-                Path::new("/resources/capture_worker.py"),
                 25,
+                120,
+                crate::replay_selection::PlaybackSelection::Empty,
+                false,
             ),
-            [
-                "-I",
-                "-B",
-                "/resources/capture_worker.py",
-                "replay",
-                "--input",
-                "/captures/replay with spaces 事件.mcap",
-                "--accumulation-ms",
-                "25",
-                "--replay-analysis",
+            vec![
+                "replay".to_owned(),
+                "--input".to_owned(),
+                "/captures/replay with spaces 事件.mcap".to_owned(),
+                "--accumulation-ms".to_owned(),
+                "25".to_owned(),
+                "--preview-fps".to_owned(),
+                "120".to_owned(),
+            ]
+        );
+        assert_eq!(
+            replay_worker_arguments(
+                Path::new("/captures/selection.mcap"),
+                25,
+                120,
+                crate::replay_selection::PlaybackSelection::Committed(
+                    crate::replay_selection::SensorTimeRange::new(1_000, 2_000).unwrap(),
+                ),
+                true,
+            ),
+            vec![
+                "replay".to_owned(),
+                "--input".to_owned(),
+                "/captures/selection.mcap".to_owned(),
+                "--accumulation-ms".to_owned(),
+                "25".to_owned(),
+                "--preview-fps".to_owned(),
+                "120".to_owned(),
+                "--playback-start-us".to_owned(),
+                "1000".to_owned(),
+                "--playback-end-us-exclusive".to_owned(),
+                "2000".to_owned(),
+                "--playback-loop".to_owned(),
             ]
         );
 
@@ -211,15 +587,14 @@ mod replay_analysis_wiring_tests {
 
         let natural_exit = Snapshot {
             phase: Phase::Completed,
+            completion_reason: Some(crate::process_supervisor::CompletionReason::NaturalEnd),
             message: "Completed".into(),
             ..Snapshot::default()
         };
-        assert_eq!(
-            replay_analysis_failure(Source::Replay, &natural_exit),
-            Some("Replay analysis exited unexpectedly: Completed".into())
-        );
+        assert_eq!(replay_analysis_failure(Source::Replay, &natural_exit), None);
         let intentional_exit = Snapshot {
             phase: Phase::Completed,
+            completion_reason: Some(crate::process_supervisor::CompletionReason::OperatorStop),
             message: "Completed; output flushed and process reaped".into(),
             stderr: "normal shutdown".into(),
             ..Snapshot::default()
@@ -229,13 +604,45 @@ mod replay_analysis_wiring_tests {
             None
         );
     }
+
+    #[test]
+    fn replay_completion_reasons_keep_natural_eof_out_of_the_failure_path() {
+        use crate::process_supervisor::CompletionReason;
+        use crate::replay_selection::ReplayCompletion;
+
+        assert_eq!(
+            replay_completion(Some(CompletionReason::NaturalEnd)),
+            ReplayCompletion::NaturalEnd
+        );
+        assert_eq!(
+            replay_completion(Some(CompletionReason::OperatorStop)),
+            ReplayCompletion::OperatorStop
+        );
+        assert_eq!(
+            replay_completion(Some(CompletionReason::Failed)),
+            ReplayCompletion::Failure
+        );
+        assert_eq!(replay_completion(None), ReplayCompletion::Failure);
+        assert_eq!(
+            replay_completion_status(ReplayCompletion::NaturalEnd),
+            "Replay finished. Replay from Start to watch it again."
+        );
+        assert_eq!(
+            replay_completion_status(ReplayCompletion::OperatorStop),
+            "Replay stopped. Replay from Start to watch it again."
+        );
+        assert_ne!(
+            replay_completion_status(ReplayCompletion::NaturalEnd),
+            replay_completion_status(ReplayCompletion::OperatorStop)
+        );
+    }
 }
 
 pub(crate) fn spawn_snapshot_updates<T>(
-    cx: &mut Context<T>,
+    cx: &mut Context<'_, T>,
     supervisor: Supervisor,
     subscription: SnapshotSubscription,
-    mut update: impl FnMut(&mut T, &Snapshot, &mut Context<T>) + 'static,
+    mut update: impl FnMut(&mut T, &Snapshot, &mut Context<'_, T>) + 'static,
 ) -> Task<()>
 where
     T: 'static,
@@ -256,6 +663,7 @@ where
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn wait_for_supervisor_terminal(
     supervisor: &Supervisor,
     subscription: &SnapshotSubscription,
@@ -277,113 +685,112 @@ async fn wait_for_owned_jobs_with_deadline(
     executor: &BackgroundExecutor,
     timeout: Duration,
 ) -> bool {
-    let mut terminal = Box::pin(wait_for_supervisor_terminal(supervisor, subscription));
     let mut job_subscription = jobs.subscribe();
-    let mut job_terminal = Box::pin(async {
-        while jobs.snapshot().status.is_active() {
-            if !job_subscription.changed().await {
-                return !jobs.snapshot().status.is_active();
-            }
-        }
-        true
-    });
     let mut timer = Box::pin(executor.timer(timeout));
-    let mut capture_stopped = false;
-    let mut job_stopped = false;
-    poll_fn(|cx| {
-        if !capture_stopped && let Poll::Ready(stopped) = terminal.as_mut().poll(cx) {
-            if !stopped {
+    loop {
+        if !supervisor_is_active(supervisor) && !jobs.snapshot().status.is_active() {
+            return true;
+        }
+        let mut capture_changed = Box::pin(subscription.changed());
+        let mut job_changed = Box::pin(job_subscription.changed());
+        let changed = poll_fn(|cx| {
+            if timer.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(false);
             }
-            capture_stopped = true;
-        }
-        if !job_stopped && let Poll::Ready(stopped) = job_terminal.as_mut().poll(cx) {
-            if !stopped {
-                return Poll::Ready(false);
+            if let Poll::Ready(changed) = capture_changed.as_mut().poll(cx) {
+                return Poll::Ready(changed);
             }
-            job_stopped = true;
+            job_changed.as_mut().poll(cx)
+        })
+        .await;
+        if !changed {
+            return !supervisor_is_active(supervisor) && !jobs.snapshot().status.is_active();
         }
-        if capture_stopped && job_stopped {
-            return Poll::Ready(true);
+    }
+}
+
+fn apply_shutdown_settlement(
+    cleanup: &ShutdownCleanup,
+    settlement: ShutdownSettlement,
+    window: &mut Window,
+    app: &mut App,
+) {
+    let action = cleanup.coordinator().borrow().action();
+    match action {
+        ShutdownAction::RemoveWindow => window.remove_window(),
+        ShutdownAction::QuitApplication => app.quit(),
+        ShutdownAction::ReplyToAppKit(_) => native_termination::wake_termination_hook(),
+        ShutdownAction::None | ShutdownAction::Wait => {
+            if settlement.outcome.rejected()
+                && !cleanup.coordinator().borrow().appkit_reply_pending()
+            {
+                window.refresh();
+            }
         }
-        if timer.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(
-                !supervisor_is_active(supervisor) && !jobs.snapshot().status.is_active(),
-            );
-        }
-        Poll::Pending
-    })
-    .await
+    }
 }
 
 fn begin_close_when_stopped(
     supervisor: Supervisor,
     native_jobs: native_event_job::NativeEventJobManager,
-    close_state: &std::rc::Rc<std::cell::RefCell<CloseWaitState>>,
+    close_state: &std::rc::Rc<std::cell::RefCell<ShutdownCoordinator>>,
     window: &mut Window,
     cx: &mut App,
-    quit: bool,
+    intent: ShutdownIntent,
     timeout: Duration,
 ) {
-    if !supervisor_is_active(&supervisor) && !native_jobs.snapshot().status.is_active() {
-        if quit {
-            cx.quit();
-        } else {
-            window.remove_window();
-        }
-        return;
-    }
-    let subscription = supervisor.subscribe();
-    {
-        let mut state = close_state.borrow_mut();
-        if state.pending {
-            state.quit |= quit;
-            return;
-        }
-        state.pending = true;
-        state.quit = quit;
-        state.subscription = Some(subscription.clone());
-    }
-    supervisor.stop();
-    let _ = native_jobs.cancel();
-    let executor = cx.background_executor().clone();
-    let close_state_weak = std::rc::Rc::downgrade(close_state);
-    let task = window.spawn(cx, async move |cx| {
-        let terminal = wait_for_owned_jobs_with_deadline(
-            &supervisor,
-            &subscription,
-            &native_jobs,
-            &executor,
-            timeout,
-        )
-        .await;
-        let quit = close_state_weak
-            .upgrade()
-            .map(|state| {
-                let mut state = state.borrow_mut();
-                state.pending = false;
-                state.subscription = None;
-                state.quit
-            })
-            .unwrap_or(quit);
-        if terminal {
-            let _ = cx.update(|window, app| {
-                if quit {
-                    app.quit();
-                } else {
-                    window.remove_window();
-                }
+    let cleanup = ShutdownCleanup::new(supervisor, native_jobs, close_state.clone());
+    match cleanup.begin(intent, timeout, std::time::Instant::now()) {
+        ShutdownStart::Wait(wait) => {
+            let generation = wait.generation();
+            let executor = cx.background_executor().clone();
+            let task = window.spawn(cx, async move |cx| {
+                wait.wait(&executor).await;
+                let _ = cx.update(|window, app| {
+                    if let Some(settlement) = cleanup.settle(generation, std::time::Instant::now())
+                    {
+                        apply_shutdown_settlement(&cleanup, settlement, window, app);
+                    }
+                });
             });
+            close_state.borrow_mut().store_task(task);
         }
-    });
-    close_state.borrow_mut().task = Some(task);
+        ShutdownStart::Immediate { generation } => {
+            if let Some(settlement) = cleanup.settle(generation, std::time::Instant::now()) {
+                apply_shutdown_settlement(&cleanup, settlement, window, cx);
+            }
+        }
+        ShutdownStart::Deferred { .. } | ShutdownStart::AlreadySettled => {}
+    }
 }
 
 struct SettingsShell {
     settings: Entity<settings::SettingsWindow>,
-    supervisor: Supervisor,
-    camera_controls_handle: CameraControlsHandle,
     _bounds_subscription: Option<Subscription>,
+}
+
+fn settings_window_size(visible_width: f32, visible_height: f32) -> (f32, f32) {
+    let axis = |visible: f32, ratio: f32, minimum: f32, maximum: f32| {
+        if visible.is_finite() && visible > 0.0 {
+            (visible * ratio).clamp(minimum.min(visible), maximum.min(visible))
+        } else {
+            minimum
+        }
+    };
+    (
+        axis(
+            visible_width,
+            ui_design::SETTINGS_PREFERRED_WIDTH_RATIO,
+            ui_design::SETTINGS_MIN_WIDTH,
+            ui_design::SETTINGS_MAX_WIDTH,
+        ),
+        axis(
+            visible_height,
+            ui_design::SETTINGS_PREFERRED_HEIGHT_RATIO,
+            ui_design::SETTINGS_MIN_HEIGHT,
+            ui_design::SETTINGS_MAX_HEIGHT,
+        ),
+    )
 }
 
 impl SettingsShell {
@@ -392,17 +799,14 @@ impl SettingsShell {
         accumulation: Option<u32>,
         fit: Option<bool>,
         output: Option<PathBuf>,
-        cx: &mut Context<Self>,
+        window_size: Option<settings::WindowSize>,
+        cx: &mut Context<'_, Self>,
     ) -> Result<(), String> {
         self.settings
             .update(cx, |settings, cx| {
-                settings.apply(accumulation, fit, output, None, cx)
+                settings.apply(accumulation, fit, output, None, window_size, None, None, cx)
             })
             .map_err(|error| error.to_string())
-    }
-
-    fn open_camera_controls(&mut self, cx: &mut App) {
-        open_camera_controls(self.supervisor.clone(), &self.camera_controls_handle, cx);
     }
 }
 
@@ -412,11 +816,11 @@ fn open_camera_controls(
     cx: &mut App,
 ) {
     let existing = *camera_controls_handle.borrow();
-    if let Some(handle) = existing {
-        if handle.read(cx).is_ok() {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-            return;
-        }
+    if let Some(handle) = existing
+        && handle.read(cx).is_ok()
+    {
+        let _ = handle.update(cx, |_, window, _| window.activate_window());
+        return;
     }
     match device_controls_ui::open_window(supervisor, cx) {
         Ok(handle) => *camera_controls_handle.borrow_mut() = Some(handle),
@@ -425,7 +829,7 @@ fn open_camera_controls(
 }
 
 impl Render for SettingsShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if self._bounds_subscription.is_none() && runtime_probe::enabled() {
             self._bounds_subscription = Some(cx.observe_window_bounds(_window, |_, _, cx| {
                 runtime_probe::notify();
@@ -435,39 +839,41 @@ impl Render for SettingsShell {
         let p = ui_design::Palette::for_appearance(_window.appearance());
         div()
             .id("settings-shell")
+            .debug_selector(|| "settings-shell".to_owned())
             .size_full()
-            .p_4()
             .flex()
             .flex_col()
             .gap_3()
             .bg(rgb(p.background))
             .text_color(rgb(p.text))
-            .child(
-                div()
-                    .id("settings-camera-controls")
-                    .min_h(px(40.))
-                    .px_3()
-                    .py_2()
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .rounded_md()
-                    .bg(rgb(p.inset))
-                    .cursor_pointer()
-                    .child("Camera controls")
-                    .on_click(cx.listener(|this, _, _, cx| this.open_camera_controls(cx))),
-            )
+            .font_family(ui_design::SYSTEM_FONT_FAMILY)
             .child(self.settings.clone())
     }
 }
 
 impl PreviewRendererErrors {
     fn message(&self) -> Option<String> {
-        match (&self.paint, &self.release) {
+        match (&self.paint_message(), &self.release_message()) {
+            (Some(_), Some(_)) => {
+                Some("Preview couldn't draw or clean up. Restart the preview to recover.".into())
+            }
+            (Some(_), None) => {
+                Some("Preview couldn't draw. Restart the preview to recover.".into())
+            }
+            (None, Some(_)) => {
+                Some("Preview cleanup failed. Restart the preview to recover.".into())
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match (self.paint_message(), self.release_message()) {
             (Some(paint), Some(release)) => Some(format!(
-                "Preview paint failed: {paint}; texture cleanup failed: {release}"
+                "Preview paint: {paint}\nPreview cleanup: {release}"
             )),
-            (Some(paint), None) => Some(format!("Preview paint failed: {paint}")),
-            (None, Some(release)) => Some(format!("Preview texture cleanup failed: {release}")),
+            (Some(paint), None) => Some(format!("Preview paint: {paint}")),
+            (None, Some(release)) => Some(format!("Preview cleanup: {release}")),
             (None, None) => None,
         }
     }
@@ -488,43 +894,316 @@ fn schedule_preview_retirement(
             .borrow_mut()
             .complete_retirement(&retired, result.is_ok());
         match result {
-            Ok(()) => errors.borrow_mut().release = None,
-            Err(error) => errors.borrow_mut().release = Some(error.to_string()),
+            Ok(()) => errors.borrow_mut().clear_release(),
+            Err(error) => errors.borrow_mut().set_release(error.to_string()),
         }
         cx.notify(view_id);
     });
 }
 
 impl CaptureWindow {
-    fn activate_connection(&mut self, cx: &mut Context<Self>) {
-        if supervisor_is_active(&self.supervisor) {
-            self.show_camera_controls(cx);
-        } else {
-            self.retry_camera(cx);
+    fn choose_recording_provenance(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
         }
+        self.provenance.cancel();
+        let generation = self.provenance.generation;
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Inspect recording file".into()),
+        });
+        self.status = "Choose a recording to inspect…".into();
+        cx.spawn(async move |this, cx| {
+            let selection = selected.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.provenance.generation != generation
+                    || this.close_state.borrow().blocks_actions()
+                {
+                    return;
+                }
+                match selection {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                        this.inspect_recording_provenance(paths[0].clone(), cx);
+                    }
+                    Ok(Ok(None)) => this.status = "No recording inspected.".into(),
+                    Ok(Ok(Some(_))) => this.status = "Choose one recording to inspect.".into(),
+                    Ok(Err(_)) => this.status = "Couldn't open the file picker. Try again.".into(),
+                    Err(_) => this.status = "The file picker closed. Try again.".into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn inspect_recording_provenance(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        self.provenance.cancel();
+        let generation = self.provenance.generation;
+        let cancellation = recording_provenance::InspectionCancellation::default();
+        let token = cancellation.token();
+        self.status = format!("Reading recording details from {}…", path.display());
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { recording_provenance::load(&path, &token) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.provenance.generation != generation
+                    || this.close_state.borrow().blocks_actions()
+                {
+                    return;
+                }
+                this.provenance.finish_inspection();
+                match result {
+                    Ok(provenance) => match recording_context_ui::open_inspector(provenance, cx) {
+                        Ok(handle) => {
+                            if let Some(previous) = this.provenance.open(handle) {
+                                let _ = previous.update(cx, |_, window, _| window.remove_window());
+                            }
+                            this.status = "Recording details loaded.".into();
+                        }
+                        Err(_) => {
+                            this.status = "Couldn't open the recording details. Try again.".into()
+                        }
+                    },
+                    Err(_) => {
+                        this.status =
+                            "Couldn't read that recording. Choose another MCAP file.".into()
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.provenance.begin_inspection(task, cancellation);
+        cx.notify();
+    }
+
+    fn cancel_provenance_inspection(&mut self, cx: &mut Context<'_, Self>) {
+        self.provenance.cancel();
+        self.status = "Inspection cancelled.".into();
+        cx.notify();
+    }
+
+    fn open_recording_context(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        if let Some(handle) = self.recording_context_handle
+            && handle.read(cx).is_ok()
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        match recording_context_ui::open_editor(self.supervisor.clone(), cx) {
+            Ok(handle) => self.recording_context_handle = Some(handle),
+            Err(_) => self.status = "Couldn't open recording context. Try again.".into(),
+        }
+        cx.notify();
+    }
+
+    fn refresh(&mut self, cx: &mut Context<'_, Self>) {
         if supervisor_is_active(&self.supervisor) {
             return;
         }
         self.status = if self.device_available {
-            "Camera was previously connected. Use Connect camera to start a new preview."
+            "Camera was connected before. Start the camera preview to use it again.".into()
         } else {
-            "Camera availability is unknown until you choose Connect camera."
-        }
-        .into();
+            "Check the camera's USB connection, then start the camera preview.".into()
+        };
         cx.notify();
     }
 
-    fn choose_output(&mut self, cx: &mut Context<Self>) {
+    fn camera_activity(&self) -> camera_discovery::CameraAvailability {
+        let snapshot = self.supervisor.snapshot();
+        let session_active = snapshot.phase.is_active();
+        let recording_active = self.command_state.recording_active() == Some(true);
+        let replay_active = session_active
+            && (self.source == Source::Replay || snapshot.source == Some(Source::Replay));
+        camera_discovery::CameraAvailability::resolve(
+            self.close_state.borrow().blocks_actions(),
+            recording_active,
+            replay_active,
+            session_active,
+            self.replay_selection.is_loaded(),
+        )
+    }
+
+    fn camera_worker_active(&self) -> bool {
+        let snapshot = self.supervisor.snapshot();
+        snapshot.phase.is_active() && snapshot.source == Some(Source::Camera)
+    }
+
+    fn shell_action_source(&self) -> Source {
+        if supervisor_is_active(&self.supervisor) {
+            self.source
+        } else {
+            self.selected_source
+        }
+    }
+
+    fn start_camera_discovery(&mut self, cx: &mut Context<'_, Self>) {
+        if matches!(
+            self.camera_discovery.state(),
+            camera_discovery::CameraDiscoveryState::Unknown
+        ) {
+            self.request_camera_discovery(CameraDiscoveryOrigin::Startup, cx);
+        }
+    }
+
+    fn request_camera_discovery(
+        &mut self,
+        origin: CameraDiscoveryOrigin,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.close_state.borrow().blocks_actions() {
+            return;
+        }
+        let generation = self.camera_discovery.begin_search();
+        let source = self.camera_discovery.source();
+        self.camera_discovery_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { source.discover() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_camera_discovery(generation, origin, result, cx)
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_camera_discovery(
+        &mut self,
+        generation: u64,
+        origin: CameraDiscoveryOrigin,
+        result: Result<Vec<native_camera::DiscoveredCamera>, native_camera::CameraDiscoveryError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.close_state.borrow().blocks_actions()
+            || !self.camera_discovery.finish(generation, result)
+        {
+            return;
+        }
+        match origin {
+            CameraDiscoveryOrigin::Manual => self.finish_manual_camera_connect(cx),
+            CameraDiscoveryOrigin::Startup | CameraDiscoveryOrigin::UsbEvent => {
+                self.reconcile_camera_auto_connect(cx)
+            }
+        }
+        cx.notify();
+    }
+
+    fn finish_manual_camera_connect(&mut self, cx: &mut Context<'_, Self>) {
+        let decision = camera_discovery::manual_connect_decision(
+            self.camera_discovery.state(),
+            self.camera_activity(),
+        );
+        match decision {
+            camera_discovery::ManualConnectDecision::Connect(camera) => {
+                self.selected_source = Source::Camera;
+                self.start_camera(cx);
+                self.status = format!(
+                    "{} detected. Starting the camera preview…",
+                    camera.display_name
+                );
+            }
+            decision => {
+                if let Some(message) = decision.status_message() {
+                    self.status = message;
+                }
+            }
+        }
+    }
+
+    fn reconcile_camera_auto_connect(&mut self, cx: &mut Context<'_, Self>) {
+        if self.close_state.borrow().blocks_actions() {
+            return;
+        }
+        match self
+            .camera_discovery
+            .update_auto_connect(self.camera_activity())
+        {
+            camera_discovery::AutoConnectDecision::Connect(camera) => {
+                self.selected_source = Source::Camera;
+                self.start_camera(cx);
+                self.status = format!(
+                    "{} detected. Starting the camera preview…",
+                    camera.display_name
+                );
+            }
+            camera_discovery::AutoConnectDecision::Prompt(notice) => {
+                self.status = format!("{}: {}", notice.label(), notice.description());
+            }
+            camera_discovery::AutoConnectDecision::Multiple { supported_count } => {
+                self.status = format!(
+                    "{supported_count} supported cameras are connected. Disconnect all but one, then choose Connect Camera."
+                );
+            }
+            camera_discovery::AutoConnectDecision::Idle => {}
+        }
+    }
+
+    fn connect_camera(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        if self.command_state.recording_active() == Some(true) {
+            self.status = "Stop Recording before connecting a camera.".into();
+            cx.notify();
+            return;
+        }
+        if supervisor_is_active(&self.supervisor) {
+            self.pending_launch = Some(PendingLaunch::ConnectCamera);
+            self.supervisor.stop();
+            self.status = "Stopping the active session to connect the camera…".into();
+            cx.notify();
+            return;
+        }
+        self.status = "Checking for camera…".into();
+        self.request_camera_discovery(CameraDiscoveryOrigin::Manual, cx);
+    }
+
+    fn handle_usb_event(&mut self, event: native_usb::UsbEvent, cx: &mut Context<'_, Self>) {
+        if self.close_state.borrow().blocks_actions() {
+            return;
+        }
+        if self.camera_worker_active() {
+            self.camera_usb_event_pending = true;
+            return;
+        }
+        self.camera_usb_event_pending = false;
+        let origin = match event {
+            native_usb::UsbEvent::Attached | native_usb::UsbEvent::Detached => {
+                CameraDiscoveryOrigin::UsbEvent
+            }
+        };
+        self.request_camera_discovery(origin, cx);
+    }
+
+    fn resume_camera_discovery(&mut self, cx: &mut Context<'_, Self>) {
+        if self.camera_usb_event_pending
+            && !self.camera_worker_active()
+            && !self.close_state.borrow().blocks_actions()
+        {
+            self.camera_usb_event_pending = false;
+            self.request_camera_discovery(CameraDiscoveryOrigin::UsbEvent, cx);
+        }
+    }
+
+    fn choose_output(&mut self, cx: &mut Context<'_, Self>) {
         if matches!(
             self.supervisor.snapshot().phase,
             Phase::Starting | Phase::Running | Phase::Stopping
         ) {
             return;
         }
-        self.status = "Choose a recording folder…".into();
+        self.status = "Choose a folder for new recordings…".into();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { Command::new("/usr/bin/osascript").args(["-e", r#"POSIX path of (choose folder with prompt "Choose recording destination")"#]).output() }).await;
@@ -532,16 +1211,22 @@ impl CaptureWindow {
                 match result {
                     Ok(output) if output.status.success() => {
                         let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-                        if let Ok(mut prefs) = this.preferences.lock() { prefs.output_dir = path; } else { this.status = "Settings are busy.".into(); cx.notify(); return; }
-                        this.status = "Saving output destination…".into();
+                        {
+                            let mut prefs = this
+                                .preferences
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            prefs.output_dir = path;
+                        }
+                        this.status = "Saving the new folder…".into();
                         let shared = this.preferences.clone();
                         cx.spawn(async move |this, cx| {
                             let result = cx.background_executor().spawn(async move { settings::Settings::save_shared(&shared) }).await;
-                            let _ = this.update(cx, |this, cx| { this.status = match result { Ok(()) => "Output destination updated and saved.".into(), Err(error) => format!("Destination selected, but settings could not be saved: {error}") }; cx.notify(); });
+                            let _ = this.update(cx, |this, cx| { this.status = match result { Ok(()) => "Recordings will be saved in the new folder.".into(), Err(_) => "Folder changed, but the setting couldn't be saved. Open Settings to review it.".into() }; cx.notify(); });
                         }).detach();
                     }
-                    Ok(_) => this.status = "Folder selection cancelled or unavailable.".into(),
-                    Err(error) => this.status = format!("Folder chooser failed: {error}"),
+                    Ok(_) => this.status = "No folder chosen.".into(),
+                    Err(_) => this.status = "Couldn't open the folder picker. Try again.".into(),
                 }
                 cx.notify();
             });
@@ -551,11 +1236,17 @@ impl CaptureWindow {
     fn observe_settings(
         &mut self,
         settings: &Entity<settings::SettingsWindow>,
-        cx: &mut Context<Self>,
+        cx: &mut Context<'_, Self>,
     ) {
         self.settings_subscription = Some(cx.subscribe(
             settings,
             |this, _, _: &settings::SettingsChanged, cx| {
+                let theme = this
+                    .preferences
+                    .lock()
+                    .map(|settings| settings.theme)
+                    .unwrap_or_default();
+                cx.set_window_appearance(theme.appearance());
                 let snapshot = this.supervisor.snapshot();
                 this.sync_replay_panel(&snapshot, cx);
                 cx.notify();
@@ -563,27 +1254,34 @@ impl CaptureWindow {
         ));
     }
 
-    fn show_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.settings_handle {
-            if handle.read(cx).is_ok() {
-                let _ = handle.update(cx, |_, window, _| window.activate_window());
-                if runtime_probe::enabled() {
-                    runtime_probe::notify();
-                }
-                return;
+    fn show_settings(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(handle) = self.settings_handle
+            && handle.read(cx).is_ok()
+        {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if runtime_probe::enabled() {
+                runtime_probe::notify();
             }
+            return;
         }
         let shared = self.preferences.clone();
         let recovery = self
             .settings_recovery_path
             .clone()
             .zip(self.settings_load_warning.clone());
-        let supervisor = self.supervisor.clone();
-        let camera_controls_handle = self.camera_controls_handle.clone();
-        let settings_bounds = Bounds::centered(None, size(px(520.), px(580.)), cx);
-        if let Ok(handle) = cx.open_window(
+        let display = display_capabilities::main_display();
+        let (settings_width, settings_height) =
+            settings_window_size(display.visible_width as f32, display.visible_height as f32);
+        let settings_bounds =
+            Bounds::centered(None, size(px(settings_width), px(settings_height)), cx);
+        if let Ok(handle) = gpui_task::open_window_now(
+            cx,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(settings_bounds)),
+                window_min_size: Some(size(
+                    px(ui_design::SETTINGS_MIN_WIDTH),
+                    px(ui_design::SETTINGS_MIN_HEIGHT),
+                )),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Settings".into()),
                     ..Default::default()
@@ -595,8 +1293,6 @@ impl CaptureWindow {
                     cx.new(|cx| settings::SettingsWindow::new(shared, recovery, window, cx));
                 cx.new(|_| SettingsShell {
                     settings,
-                    supervisor,
-                    camera_controls_handle,
                     _bounds_subscription: None,
                 })
             },
@@ -616,8 +1312,43 @@ impl CaptureWindow {
         open_camera_controls(self.supervisor.clone(), &self.camera_controls_handle, cx);
     }
 
-    fn fit_preview(&mut self, cx: &mut Context<Self>) {
-        if let Ok(mut preferences) = self.preferences.lock() {
+    fn playback_shortcuts(&self) -> playback_shortcuts::PlaybackShortcuts {
+        self.preferences
+            .lock()
+            .map(|settings| settings.playback_shortcuts.clone())
+            .unwrap_or_default()
+    }
+
+    fn dispatch_playback_shortcut(
+        &mut self,
+        action: playback_shortcuts::PlaybackAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use playback_shortcuts::PlaybackAction;
+        match action {
+            PlaybackAction::ToggleLoop => self.toggle_replay_loop(cx),
+            PlaybackAction::SetInPoint => self
+                .replay_analysis
+                .update(cx, |panel, cx| panel.request_set_in_point(cx)),
+            PlaybackAction::SetOutPoint => self
+                .replay_analysis
+                .update(cx, |panel, cx| panel.request_set_out_point(cx)),
+            PlaybackAction::ClearRange => self
+                .replay_analysis
+                .update(cx, |panel, cx| panel.request_clear_range(cx)),
+            action => self
+                .replay_analysis
+                .update(cx, |panel, cx| panel.activate_playback_shortcut(action, cx)),
+        }
+    }
+
+    fn fit_preview(&mut self, cx: &mut Context<'_, Self>) {
+        self.preview_view.borrow_mut().reset();
+        {
+            let mut preferences = self
+                .preferences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             preferences.fit_to_window = true;
         }
         let shared = self.preferences.clone();
@@ -626,9 +1357,10 @@ impl CaptureWindow {
                 .background_executor()
                 .spawn(async move { settings::Settings::save_shared(&shared) })
                 .await;
-            if let Err(error) = result {
+            if result.is_err() {
                 let _ = this.update(cx, |this, cx| {
-                    this.status = error;
+                    this.status =
+                        "Couldn't save the preview setting. Open Settings to review it.".into();
                     cx.notify();
                 });
             }
@@ -637,11 +1369,61 @@ impl CaptureWindow {
         cx.notify();
     }
 
-    fn output_folder(&mut self, cx: &mut Context<Self>) {
+    fn zoom_preview(
+        &mut self,
+        factor: f32,
+        anchor: Option<(f32, f32)>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut view = self.preview_view.borrow_mut();
+        let Some(bounds) = view.bounds else {
+            return;
+        };
+        let Some(base) = view.base_rect(bounds) else {
+            return;
+        };
+        let next_zoom = (view.zoom * factor).clamp(event_view::MIN_ZOOM, event_view::MAX_ZOOM);
+        view.pan = anchor.map_or_else(
+            || view.pan,
+            |(x, y)| {
+                event_view::pan_for_cursor(
+                    base,
+                    event_view::Viewport {
+                        width: bounds.size.width.into(),
+                        height: bounds.size.height.into(),
+                    },
+                    view.zoom,
+                    view.pan,
+                    next_zoom,
+                    (x, y),
+                )
+            },
+        );
+        view.zoom = next_zoom;
+        view.clamp();
+        drop(view);
+        cx.notify();
+    }
+
+    fn pan_preview(&mut self, dx: f32, dy: f32, cx: &mut Context<'_, Self>) {
+        let mut view = self.preview_view.borrow_mut();
+        view.pan.0 += dx;
+        view.pan.1 += dy;
+        view.clamp();
+        drop(view);
+        cx.notify();
+    }
+
+    fn reset_preview_view(&mut self) {
+        self.preview_view.borrow_mut().reset();
+        self.preview_focus_mode = false;
+    }
+
+    fn output_folder(&mut self, cx: &mut Context<'_, Self>) {
         let folder = match self.preferences.lock() {
             Ok(preferences) => preferences.output_dir.clone(),
             Err(_) => {
-                self.status = "Settings are unavailable; the output folder cannot open.".into();
+                self.status = "Settings are unavailable. Open Settings to review them.".into();
                 cx.notify();
                 return;
             }
@@ -653,7 +1435,9 @@ impl CaptureWindow {
                 .await;
             if let Err(error) = result {
                 let _ = this.update(cx, |this, cx| {
-                    this.status = error;
+                    this.status = format!(
+                        "Couldn't open the recordings folder. {error} Check the destination in Settings."
+                    );
                     cx.notify();
                 });
             }
@@ -681,21 +1465,29 @@ impl CaptureWindow {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    fn close_when_stopped(&mut self, window: &mut Window, cx: &mut App, quit: bool) {
+    fn close_when_stopped(&mut self, window: &mut Window, cx: &mut App, intent: ShutdownIntent) {
+        self.pending_launch = None;
+        self.provenance.cancel();
+        self.camera_discovery.cancel();
+        self.camera_discovery_task = None;
         begin_close_when_stopped(
             self.supervisor.clone(),
             self.replay_analysis.read(cx).native_jobs(),
             &self.close_state,
             window,
             cx,
-            quit,
-            Duration::from_secs(8),
+            intent,
+            native_termination::WINDOW_CLOSE_TIMEOUT,
         );
     }
 
-    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+    fn preview_is_paused(&self) -> bool {
+        self.command_state.preview_paused() == Some(true)
+    }
+
+    fn toggle_preview(&mut self, cx: &mut Context<'_, Self>) {
         let Some(paused) = self.command_state.preview_paused() else {
-            self.status = "Preview state is unknown; waiting for worker diagnostics.".into();
+            self.status = "Preview status isn't available yet. Wait for the preview to start, then try again.".into();
             cx.notify();
             return;
         };
@@ -709,24 +1501,29 @@ impl CaptureWindow {
             capture_protocol::UiCommand::ResumePreview
         };
         match self.supervisor.command(command, String::new(), 0) {
-            Ok(()) => self.command_state.request_preview(target),
+            Ok(()) => {
+                if let Err(error) = self.command_state.request_preview(target) {
+                    self.status = format!("Preview command was not queued: {error}. Try again.");
+                }
+            }
             Err(error) => self.command_state.reject_preview(&error),
         }
         cx.notify();
     }
 
-    fn toggle_telemetry_details(&mut self, cx: &mut Context<Self>) {
+    fn toggle_telemetry_details(&mut self, cx: &mut Context<'_, Self>) {
         self.show_telemetry_details = !self.show_telemetry_details;
         cx.notify();
     }
 
-    fn toggle_error_details(&mut self, cx: &mut Context<Self>) {
+    fn toggle_error_details(&mut self, cx: &mut Context<'_, Self>) {
         self.show_error_details = !self.show_error_details;
         cx.notify();
     }
 
-    fn retry_camera(&mut self, cx: &mut Context<Self>) {
+    fn retry_camera(&mut self, cx: &mut Context<'_, Self>) {
         self.show_error_details = false;
+        self.show_session_details = false;
         self.begin(Source::Camera, None, cx);
     }
 
@@ -739,42 +1536,558 @@ impl CaptureWindow {
         }
     }
 
-    fn start_recording(&mut self, cx: &mut Context<Self>) {
+    fn start_recording(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
         if !matches!(self.supervisor.snapshot().phase, Phase::Running)
             || !self.command_state.recording_can_start()
         {
-            self.status = "Recording state is unavailable or already active.".into();
+            self.status = "Start the preview before recording.".into();
             cx.notify();
             return;
         }
         let prefs = self
             .preferences
             .lock()
-            .map(|value| value.clone())
-            .unwrap_or_default();
-        let output = recording_policy::session_stem(
-            &prefs.output_dir,
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default(),
-        )
-        .with_extension("mcap");
-        let output_path = output.display().to_string();
-        match self.supervisor.command(
-            capture_protocol::UiCommand::StartRecording,
-            output_path.clone(),
-            prefs.accumulation_ms,
-        ) {
-            Ok(()) => {
-                self.output_path = output;
-                self.command_state.request_recording_start(output_path);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let started_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(started_at) => started_at,
+            Err(error) => {
+                self.status = format!(
+                    "Recording was not started: the system clock is invalid ({error}). Set the clock, then try again."
+                );
+                cx.notify();
+                return;
             }
-            Err(error) => self.command_state.reject_recording(&error),
+        };
+        let output = self.pending_recording_path.clone().unwrap_or_else(|| {
+            recording_policy::session_stem(&prefs.output_dir, started_at).with_extension("mcap")
+        });
+        if output.exists() {
+            self.status = format!(
+                "A file already exists at {}. Choose another recording name.",
+                output.display()
+            );
+            cx.notify();
+            return;
+        }
+        let output_path = output.display().to_string();
+        match self.source {
+            Source::Camera | Source::Synthetic => match self
+                .supervisor
+                .start_recording(output_path.clone(), prefs.accumulation_ms)
+            {
+                Ok(()) => {
+                    self.pending_recording_path = None;
+                    self.inline_name_edit.cancel();
+                    self.output_path = output;
+                    if let Err(error) = self.command_state.request_recording_start(output_path) {
+                        self.status =
+                            format!("Recording command was not queued: {error}. Try again.");
+                    }
+                }
+                Err(error) => self.command_state.reject_recording(&error),
+            },
+            Source::Replay => {
+                self.status = "Recording is unavailable during replay.".into();
+            }
         }
         cx.notify();
     }
 
-    fn stop_recording(&mut self, cx: &mut Context<Self>) {
+    fn begin_pending_recording_name(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.close_state.borrow().blocks_actions() {
+            return;
+        }
+        if matches!(
+            self.command_state.recording_phase(),
+            Some(
+                capture_protocol::wire::RecordingPhase::Starting
+                    | capture_protocol::wire::RecordingPhase::Recording
+                    | capture_protocol::wire::RecordingPhase::Flushing
+            )
+        ) {
+            self.status = "Stop Recording before choosing another name.".into();
+            cx.notify();
+            return;
+        }
+        let prefs = self
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let suggested = self
+            .pending_recording_path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                let started_at = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default();
+                recording_policy::session_stem(&prefs.output_dir, started_at)
+                    .with_extension("mcap")
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "recording.mcap".into())
+            });
+        self.open_inline_name_edit(InlineNameTarget::NextRecording, suggested, window, cx);
+    }
+
+    fn begin_loaded_recording_rename(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.source != Source::Replay {
+            self.status = "Open a recording before renaming it.".into();
+            cx.notify();
+            return;
+        }
+        if matches!(
+            self.supervisor.snapshot().phase,
+            Phase::Starting | Phase::Stopping
+        ) {
+            self.status = "Wait for replay to finish loading or stopping.".into();
+            cx.notify();
+            return;
+        }
+        let Some(current) = self.replay_selection.display_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let initial = inline_name_edit::display_file_name(&current);
+        self.open_inline_name_edit(InlineNameTarget::LoadedRecording, initial, window, cx);
+    }
+
+    fn open_inline_name_edit(
+        &mut self,
+        target: InlineNameTarget,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let input = cx.new(|cx| ContextTextInput::new(target.input_label(), initial.clone(), cx));
+        input.update(cx, |input, cx| {
+            input.select_range(inline_name_edit::stem_byte_range(&initial), cx)
+        });
+        let subscriptions = vec![
+            cx.subscribe(
+                &input,
+                |this, _, event: &ContextTextInputEvent, cx| match event {
+                    ContextTextInputEvent::Submit(text) => {
+                        this.commit_inline_name(text.clone(), cx)
+                    }
+                    ContextTextInputEvent::Cancel => this.cancel_inline_name(cx),
+                },
+            ),
+            cx.observe(&input, |this, input, cx| {
+                if !input.read(cx).has_error() && this.inline_name_edit.error().is_some() {
+                    this.inline_name_edit.clear_error();
+                    cx.notify();
+                }
+            }),
+        ];
+        self.inline_name_edit = InlineNameEditState::begin(
+            target,
+            InlineNameSession {
+                input: input.clone(),
+                _subscriptions: subscriptions,
+            },
+        );
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn commit_inline_name(&mut self, typed: String, cx: &mut Context<'_, Self>) {
+        let Some(target) = self.inline_name_edit.target() else {
+            return;
+        };
+        let Some(input) = self
+            .inline_name_edit
+            .payload()
+            .map(|session| session.input.clone())
+        else {
+            return;
+        };
+        match target {
+            InlineNameTarget::LoadedRecording => {
+                let Some(current) = self.replay_selection.display_path().map(Path::to_path_buf)
+                else {
+                    self.reject_inline_name(
+                        &input,
+                        "Open a recording before renaming it.".into(),
+                        cx,
+                    );
+                    return;
+                };
+                let destination =
+                    match inline_name_edit::resolve_rename_destination(&current, &typed) {
+                        Ok(destination) => destination,
+                        Err(error) => {
+                            self.reject_inline_name(&input, error.message(), cx);
+                            return;
+                        }
+                    };
+                if inline_name_edit::same_file(&destination, &current) {
+                    self.inline_name_edit.finish();
+                    cx.notify();
+                    return;
+                }
+                match self.apply_recording_rename(current, destination, cx) {
+                    RecordingRenameOutcome::Applied => {
+                        self.inline_name_edit.finish();
+                    }
+                    RecordingRenameOutcome::Rejected => {
+                        let message = self.status.clone();
+                        self.reject_inline_name(&input, message, cx);
+                        return;
+                    }
+                }
+            }
+            InlineNameTarget::NextRecording => {
+                let prefs = self
+                    .preferences
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                let destination = match inline_name_edit::resolve_pending_destination(
+                    &prefs.output_dir,
+                    &typed,
+                    self.pending_recording_path.as_deref(),
+                ) {
+                    Ok(destination) => destination,
+                    Err(error) => {
+                        self.reject_inline_name(&input, error.message(), cx);
+                        return;
+                    }
+                };
+                let name = destination
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| destination.display().to_string());
+                self.pending_recording_path = Some(destination);
+                self.inline_name_edit.finish();
+                self.status = format!("Next recording will be saved as {name}.");
+            }
+        }
+        cx.notify();
+    }
+
+    fn reject_inline_name(
+        &mut self,
+        input: &Entity<ContextTextInput>,
+        message: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        input.update(cx, |input, cx| input.set_error(Some(message.clone()), cx));
+        self.inline_name_edit.set_error(message.clone());
+        self.status = message;
+        cx.notify();
+    }
+
+    fn cancel_inline_name(&mut self, cx: &mut Context<'_, Self>) {
+        if self.inline_name_edit.cancel().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn apply_recording_rename(
+        &mut self,
+        current: PathBuf,
+        destination: PathBuf,
+        cx: &mut Context<'_, Self>,
+    ) -> RecordingRenameOutcome {
+        if self.replay_analysis.read(cx).export_active() {
+            self.status =
+                "Wait for the clip export to finish before renaming the recording.".into();
+            return RecordingRenameOutcome::Rejected;
+        }
+        let destination = normalize_mcap_destination(destination);
+        if self.replay_selection.source_kind() == Some(replay_selection::ReplaySourceKind::RawEvt3)
+        {
+            let Some(current) = self.replay_selection.evidence_path().map(Path::to_path_buf) else {
+                self.status = "The raw recording is no longer loaded. Reopen it.".into();
+                return RecordingRenameOutcome::Rejected;
+            };
+            let raw_destination = destination.with_extension("evt3");
+            if inline_name_edit::same_file(&raw_destination, &current) {
+                return RecordingRenameOutcome::Applied;
+            }
+            if raw_destination.exists() {
+                self.status = format!(
+                    "Raw evidence already exists at {}. Choose another name.",
+                    raw_destination.display()
+                );
+                return RecordingRenameOutcome::Rejected;
+            }
+            let sidecar = prophesee_events::raw_evt3::checkpoint_sidecar_path(&current);
+            let sidecar_destination =
+                prophesee_events::raw_evt3::checkpoint_sidecar_path(&raw_destination);
+            if sidecar.is_file() && sidecar_destination.exists() {
+                self.status = format!(
+                    "Checkpoint evidence already exists at {}. Choose another name.",
+                    sidecar_destination.display()
+                );
+                return RecordingRenameOutcome::Rejected;
+            }
+            let mut errors = Vec::new();
+            if let Err(error) = std::fs::rename(&current, &raw_destination) {
+                errors.push(format!("raw EVT3: {error}"));
+            }
+            if sidecar.is_file()
+                && let Err(error) = std::fs::rename(&sidecar, &sidecar_destination)
+            {
+                errors.push(format!("checkpoint sidecar: {error}"));
+            }
+            if !errors.is_empty() {
+                self.status = format!(
+                    "The recording was partly renamed: {}. Check both names before continuing.",
+                    errors.join("; ")
+                );
+                return RecordingRenameOutcome::Rejected;
+            }
+            if let Err(error) = self
+                .replay_selection
+                .relocate_source(raw_destination.clone())
+            {
+                self.status = error.to_string();
+                return RecordingRenameOutcome::Rejected;
+            }
+            self.output_path = raw_destination;
+            if let Some(cache) = self.replay_selection.path().map(Path::to_path_buf) {
+                self.replay_analysis.update(cx, |panel, cx| {
+                    panel.set_native_source_path(Some(cache), cx);
+                });
+            }
+            self.status = format!(
+                "Renamed recording to {}.",
+                destination
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| destination.display().to_string())
+            );
+            return RecordingRenameOutcome::Applied;
+        }
+
+        if inline_name_edit::same_file(&destination, &current) {
+            return RecordingRenameOutcome::Applied;
+        }
+        if destination.exists() {
+            self.status = format!(
+                "A file already exists at {}. Choose another name.",
+                destination.display()
+            );
+            return RecordingRenameOutcome::Rejected;
+        }
+        let raw = current.with_extension("evt3");
+        let raw_destination = destination.with_extension("evt3");
+        let sidecar = prophesee_events::raw_evt3::checkpoint_sidecar_path(&current);
+        let sidecar_destination = prophesee_events::raw_evt3::checkpoint_sidecar_path(&destination);
+        if raw.is_file() && raw_destination.exists() {
+            self.status = format!(
+                "Raw evidence already exists at {}. Choose another name.",
+                raw_destination.display()
+            );
+            return RecordingRenameOutcome::Rejected;
+        }
+        if sidecar.is_file() && sidecar_destination.exists() {
+            self.status = format!(
+                "Checkpoint evidence already exists at {}. Choose another name.",
+                sidecar_destination.display()
+            );
+            return RecordingRenameOutcome::Rejected;
+        }
+        let mut errors = Vec::new();
+        if raw.is_file()
+            && let Err(error) = std::fs::rename(&raw, &raw_destination)
+        {
+            errors.push(format!("raw evidence: {error}"));
+        }
+        if let Err(error) = std::fs::rename(&current, &destination) {
+            errors.push(format!("MCAP: {error}"));
+        }
+        if sidecar.is_file()
+            && let Err(error) = std::fs::rename(&sidecar, &sidecar_destination)
+        {
+            errors.push(format!("checkpoint sidecar: {error}"));
+        }
+        if !errors.is_empty() {
+            self.status = format!(
+                "The recording was partly renamed: {}. Check both names before continuing.",
+                errors.join("; ")
+            );
+            return RecordingRenameOutcome::Rejected;
+        }
+        match replay_selection::ReplayRequest::validate(destination.clone()) {
+            Ok(request) => {
+                self.replay_selection.load(request);
+                self.output_path = destination.clone();
+                self.replay_analysis.update(cx, |panel, cx| {
+                    panel.relocate_source(destination.clone(), cx);
+                });
+                self.status = format!(
+                    "Renamed recording to {}.",
+                    destination
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| destination.display().to_string())
+                );
+                RecordingRenameOutcome::Applied
+            }
+            Err(error) => {
+                self.status = format!("The recording was renamed but is not a valid MCAP: {error}");
+                RecordingRenameOutcome::Rejected
+            }
+        }
+    }
+
+    fn start_calibration(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        if !matches!(self.supervisor.snapshot().phase, Phase::Running)
+            || !self.command_state.recording_can_start()
+        {
+            self.status = "Start the camera preview before calibrating.".into();
+            cx.notify();
+            return;
+        }
+        let prefs = self
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let started_at = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(started_at) => started_at,
+            Err(error) => {
+                self.status = format!(
+                    "Calibration was not started: the system clock is invalid ({error}). Set the clock, then try again."
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let destination = self.pending_recording_path.clone().unwrap_or_else(|| {
+            recording_policy::session_stem(&prefs.output_dir, started_at).with_extension("mcap")
+        });
+        if destination.exists() {
+            self.status = format!(
+                "A file already exists at {}. Choose another recording name.",
+                destination.display()
+            );
+            cx.notify();
+            return;
+        }
+        match self.supervisor.start_calibrated_recording(
+            destination.display().to_string(),
+            prefs.accumulation_ms,
+            HotPixelMaskSelection::Detected,
+            true,
+            false,
+        ) {
+            Ok(()) => {
+                self.pending_recording_path = None;
+                self.inline_name_edit.cancel();
+                self.status = "Measuring hot pixels…".into();
+                self.arm_calibrated_recording_deadline(cx);
+            }
+            Err(error) => {
+                self.status = format!("Calibration was not started: {error}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn calibrated_recording_status(&self) -> Option<String> {
+        let state = self.supervisor.calibrated_recording();
+        match state.stage() {
+            CalibratedRecordingStage::Idle => None,
+            CalibratedRecordingStage::Baseline
+            | CalibratedRecordingStage::Apply
+            | CalibratedRecordingStage::Reopen
+            | CalibratedRecordingStage::Verification
+            | CalibratedRecordingStage::RecordingStart => Some(format!(
+                "Calibrating hot pixels: {} in progress. Recording stays off until it finishes or is cancelled.",
+                state.stage().label()
+            )),
+            CalibratedRecordingStage::Completed => {
+                Some(if state.plan().is_some_and(|plan| plan.start_recording) {
+                    "Hot-pixel mask applied and verified. Recording start submitted.".into()
+                } else {
+                    "Hot-pixel mask applied and verified. Recording is ready.".into()
+                })
+            }
+            CalibratedRecordingStage::Failed => state
+                .failure()
+                .map(process_supervisor::CalibratedRecordingFailure::copy)
+                .or_else(|| Some("Hot-pixel calibration failed.".into())),
+            CalibratedRecordingStage::Cancelled => state
+                .cancellation()
+                .map(process_supervisor::CalibratedRecordingCancellation::copy)
+                .or_else(|| Some("Hot-pixel calibration was cancelled.".into())),
+        }
+    }
+
+    fn advance_calibrated_recording(&mut self, cx: &mut Context<'_, Self>) {
+        let before = self.supervisor.calibrated_recording();
+        if before.is_active() {
+            let advance = self.supervisor.advance_calibrated_recording();
+            let after = self.supervisor.calibrated_recording();
+            self.arm_calibrated_recording_deadline(cx);
+            if before.stage() != after.stage() {
+                self.status = self
+                    .calibrated_recording_status()
+                    .unwrap_or_else(|| "Calibrating hot pixels…".into());
+                cx.notify();
+            }
+            if let CalibratedRecordingAdvance::Failed(failure) = &advance {
+                self.status = failure.copy();
+                cx.notify();
+            }
+            if matches!(advance, CalibratedRecordingAdvance::Completed) {
+                self.status = self
+                    .calibrated_recording_status()
+                    .unwrap_or_else(|| "Hot-pixel calibration completed.".into());
+                cx.notify();
+            }
+        } else {
+            self.arm_calibrated_recording_deadline(cx);
+        }
+    }
+
+    fn arm_calibrated_recording_deadline(&mut self, cx: &mut Context<'_, Self>) {
+        let state = self.supervisor.calibrated_recording();
+        let Some((generation, remaining)) = state.baseline_deadline() else {
+            self.calibrated_recording_deadline = None;
+            self.calibrated_recording_deadline_generation = None;
+            return;
+        };
+        if self.calibrated_recording_deadline_generation == Some(generation) {
+            return;
+        }
+        self.calibrated_recording_deadline_generation = Some(generation);
+        self.calibrated_recording_deadline = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(remaining.max(Duration::from_millis(10)))
+                .await;
+            let _ = this.update(cx, |view, cx| view.advance_calibrated_recording(cx));
+        }));
+    }
+
+    fn cancel_calibrated_recording(&mut self, cx: &mut Context<'_, Self>) {
+        match self
+            .supervisor
+            .cancel_calibrated_recording(CalibratedRecordingCancellationReason::OperatorRequested)
+        {
+            Some(cancellation) => {
+                self.status = cancellation.copy();
+                self.calibrated_recording_deadline = None;
+                self.calibrated_recording_deadline_generation = None;
+            }
+            None => self.status = "No hot-pixel calibration is active.".into(),
+        }
+        cx.notify();
+    }
+
+    fn stop_recording(&mut self, cx: &mut Context<'_, Self>) {
         if self.command_state.recording_phase()
             != Some(capture_protocol::wire::RecordingPhase::Recording)
             || self.command_state.recording_pending()
@@ -791,69 +2104,163 @@ impl CaptureWindow {
             .supervisor
             .command(capture_protocol::UiCommand::StopRecording, String::new(), 0)
         {
-            Ok(()) => self.command_state.request_recording_stop(path),
+            Ok(()) => {
+                if let Err(error) = self.command_state.request_recording_stop(path) {
+                    self.status = format!("Recording command was not queued: {error}. Try again.");
+                }
+            }
             Err(error) => self.command_state.reject_recording(&error),
         }
         cx.notify();
     }
 
-    fn toggle_rerun(&mut self, cx: &mut Context<Self>) {
+    fn toggle_rerun(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
         let Some((command, target)) = self.command_state.rerun_command_target() else {
             return;
         };
         match self.supervisor.command(command, String::new(), 0) {
-            Ok(()) => self.command_state.request_rerun(target),
+            Ok(()) => {
+                if let Err(error) = self.command_state.request_rerun(target) {
+                    self.status = format!("Rerun command was not queued: {error}. Try again.");
+                }
+            }
             Err(error) => self.command_state.reject_rerun(&error),
         }
         cx.notify();
     }
 
-    fn source_label(&self) -> &'static str {
-        self.selected_source.label()
-    }
-
-    fn select_source(&mut self, source: Source, cx: &mut Context<Self>) {
-        let phase = self.supervisor.snapshot().phase;
-        let Some(source) = session_source_choice(source, &phase) else {
+    fn select_source(&mut self, source: Source, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
             return;
-        };
+        }
+        if self.command_state.recording_active() == Some(true) {
+            self.status = "Stop Recording before switching sources.".into();
+            cx.notify();
+            return;
+        }
         self.selected_source = source;
+        if source != Source::Replay
+            && self
+                .inline_name_edit
+                .is_editing(InlineNameTarget::LoadedRecording)
+        {
+            self.inline_name_edit.cancel();
+        }
         self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
+        self.reset_preview_view();
+        if supervisor_is_active(&self.supervisor) && source != self.source {
+            self.status = if source == Source::Replay {
+                "Stopping the active session to choose a recording…".into()
+            } else {
+                self.pending_launch = Some(PendingLaunch::Source(source));
+                "Stopping the active session to switch sources…".into()
+            };
+            self.supervisor.stop();
+        }
         cx.notify();
     }
 
-    fn activate_primary(&mut self, cx: &mut Context<Self>) {
-        match self.supervisor.snapshot().phase {
-            Phase::Starting | Phase::Running => self.stop(cx),
-            Phase::Stopping => {}
-            _ if self.selected_source == Source::Camera => self.start_camera(cx),
-            _ if self.selected_source == Source::Replay => self.open_recording(cx),
-            _ => self.start_demo(cx),
+    fn activate_primary(&mut self, cx: &mut Context<'_, Self>) {
+        let snapshot = self.supervisor.snapshot();
+        let actions = ui_design::ShellActions::new_with_recording(
+            self.shell_action_source(),
+            &snapshot.phase,
+            false,
+            self.close_state.borrow().blocks_actions(),
+            self.replay_selection.is_loaded(),
+            self.replay_selection.looping(),
+            self.command_state.recording_active() == Some(true),
+        );
+        match actions.primary_action {
+            ui_design::PrimaryAction::StopReplay | ui_design::PrimaryAction::StopPreview => {
+                self.stop(cx)
+            }
+            ui_design::PrimaryAction::StoppingReplay
+            | ui_design::PrimaryAction::StoppingPreview => {}
+            ui_design::PrimaryAction::ReplayRecording => self.replay_from_start(cx),
+            ui_design::PrimaryAction::OpenRecording => self.open_recording(cx),
+            ui_design::PrimaryAction::StartCamera => self.start_camera(cx),
+            ui_design::PrimaryAction::StartSynthetic => self.start_demo(cx),
         }
     }
 
-    fn start_demo(&mut self, cx: &mut Context<Self>) {
+    fn replay_from_start(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        if supervisor_is_active(&self.supervisor) {
+            return;
+        }
+        let Some(request) = self.replay_selection.restart_request() else {
+            self.status = "Open a recording.".into();
+            cx.notify();
+            return;
+        };
+        self.begin_validated(Source::Replay, Some(request), cx);
+    }
+
+    fn toggle_replay_loop(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.replay_selection.is_loaded() || self.close_state.borrow().blocks_actions() {
+            return;
+        }
+        let phase = self.supervisor.snapshot().phase;
+        if matches!(phase, Phase::Error | Phase::Stopping) {
+            cx.notify();
+            return;
+        }
+        let (in_point, out_point) = self.replay_analysis.read(cx).playback_draft();
+        if let Ok(selection) =
+            replay_selection::PlaybackSelection::from_endpoints(in_point, out_point)
+        {
+            self.replay_selection.set_playback_selection(selection);
+        }
+        self.replay_selection.toggle_looping();
+        let looping = self.replay_selection.looping();
+        self.replay_analysis.update(cx, |panel, cx| {
+            panel.request_playback_loop(looping, cx);
+        });
+        cx.notify();
+    }
+
+    fn start_demo(&mut self, cx: &mut Context<'_, Self>) {
         self.begin(Source::Synthetic, None, cx);
     }
 
-    fn start_camera(&mut self, cx: &mut Context<Self>) {
+    fn start_camera(&mut self, cx: &mut Context<'_, Self>) {
         if supervisor_is_active(&self.supervisor) {
             return;
+        }
+        let detected_identity = {
+            let supported = self.camera_discovery.state().supported_cameras();
+            match supported.as_slice() {
+                [camera] => Some(camera.identity()),
+                _ => None,
+            }
+        };
+        if let Some(identity) = detected_identity {
+            self.camera_discovery.mark_active_identity(identity);
         }
         self.begin(Source::Camera, None, cx);
     }
 
-    fn receive_replay_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        if supervisor_is_active(&self.supervisor)
-            || self.command_state.recording_active() == Some(true)
-        {
-            self.status =
-                "Stop the active session or recording before replaying another file.".into();
+    fn receive_replay_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        if self.command_state.recording_active() == Some(true) {
+            self.status = "Stop Recording before replaying another file.".into();
             cx.notify();
             return;
         }
         let paths = paths.paths().to_vec();
-        self.status = "Checking the selected MCAP recording…".into();
+        self.status = if paths.len() == 1 && replay_selection::is_raw_evt3(&paths[0]) {
+            "Opening raw EVT3 recording…".into()
+        } else {
+            "Opening the recording…".into()
+        };
         self.select_replay(cx, move || {
             Ok(
                 match replay_selection::ReplayRequest::from_external_paths(&paths) {
@@ -868,9 +2275,11 @@ impl CaptureWindow {
         &mut self,
         generation: u64,
         result: Result<replay_selection::PickerOutcome, String>,
-        cx: &mut Context<Self>,
+        cx: &mut Context<'_, Self>,
     ) {
-        if generation != self.replay_selection_generation || self.close_state.borrow().pending {
+        if generation != self.replay_selection_generation
+            || self.close_state.borrow().blocks_actions()
+        {
             return;
         }
         match result {
@@ -878,11 +2287,15 @@ impl CaptureWindow {
                 self.begin_validated(Source::Replay, Some(request), cx)
             }
             Ok(replay_selection::PickerOutcome::Cancelled) => {
-                self.status = "Replay file selection cancelled.".into();
+                self.status = if supervisor_is_active(&self.supervisor) {
+                    "No recording opened. The current replay continues.".into()
+                } else {
+                    "No recording opened.".into()
+                };
             }
             Ok(replay_selection::PickerOutcome::Rejected(error)) => self.status = error.to_string(),
-            Ok(replay_selection::PickerOutcome::Failed(error)) | Err(error) => {
-                self.status = format!("Replay file selection failed: {error}");
+            Err(error) => {
+                self.status = format!("Couldn't open that recording. {error} Choose another file.");
             }
         }
         cx.notify();
@@ -890,7 +2303,7 @@ impl CaptureWindow {
 
     fn select_replay(
         &mut self,
-        cx: &mut Context<Self>,
+        cx: &mut Context<'_, Self>,
         operation: impl FnOnce() -> Result<replay_selection::PickerOutcome, String> + Send + 'static,
     ) {
         self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
@@ -908,34 +2321,59 @@ impl CaptureWindow {
         .detach();
     }
 
-    fn open_recording(&mut self, cx: &mut Context<Self>) {
-        if supervisor_is_active(&self.supervisor)
-            || self.command_state.recording_active() == Some(true)
-        {
-            self.status =
-                "Stop the active session or recording before opening a replay file.".into();
+    fn open_recording(&mut self, cx: &mut Context<'_, Self>) {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        if self.command_state.recording_active() == Some(true) {
+            self.status = "Stop Recording before opening another file.".into();
             cx.notify();
             return;
         }
-        let output_directory = match self.preferences.lock() {
-            Ok(preferences) => preferences.output_dir.clone(),
-            Err(_) => {
-                self.status = "Settings are busy; the replay file picker cannot open.".into();
-                cx.notify();
-                return;
-            }
-        };
-        self.status = "Choose an MCAP recording…".into();
-        self.select_replay(cx, move || {
-            let picker = replay_selection::ReplayPicker::new(output_directory)
-                .map_err(|error| format!("Replay destination is unavailable: {error}"))?;
-            picker.choose().map_err(|error| error.to_string())
+        self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
+        let generation = self.replay_selection_generation;
+        self.status = "Opening recording…".into();
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open Recording".into()),
         });
+        cx.spawn(async move |this, cx| {
+            let selection = selected.await;
+            if let Ok(Ok(Some(paths))) = &selection
+                && paths.len() == 1
+                && replay_selection::is_raw_evt3(&paths[0])
+            {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = "Opening raw EVT3 recording…".into();
+                    cx.notify();
+                });
+            }
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match selection {
+                        Ok(Ok(paths)) => Ok(replay_selection::classify_prompt_selection(paths)),
+                        Ok(Err(error)) => Err(error.to_string()),
+                        Err(_) => Err("The file picker closed.".to_owned()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_replay_selection(generation, result, cx)
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
-    fn sync_replay_panel(&mut self, snapshot: &Snapshot, cx: &mut Context<Self>) {
-        let export_directory = match self.preferences.lock() {
-            Ok(settings) => settings.output_dir.clone(),
+    fn sync_replay_panel(&mut self, snapshot: &Snapshot, cx: &mut Context<'_, Self>) {
+        let (export_directory, playback_shortcuts) = match self.preferences.lock() {
+            Ok(settings) => (
+                settings.output_dir.clone(),
+                settings.playback_shortcuts.clone(),
+            ),
             Err(_) => {
                 self.status =
                     "Settings are unavailable; replay export destination cannot be updated.".into();
@@ -954,6 +2392,7 @@ impl CaptureWindow {
             recording_active: self.command_state.recording_active() != Some(false),
             replay_session_active: self.source == Source::Replay
                 && matches!(snapshot.phase, Phase::Starting | Phase::Running),
+            replay_completed: self.source == Source::Replay && snapshot.phase == Phase::Completed,
             source_generation: snapshot
                 .replay_analysis_ready
                 .as_ref()
@@ -963,20 +2402,21 @@ impl CaptureWindow {
         };
         let panel = self.replay_analysis.clone();
         let supervisor = self.supervisor.clone();
-        let replay_path = self.replay_path.clone();
-        let _ = panel.update(cx, |panel, cx| {
+        let replay_path = self.replay_selection.path().map(Path::to_path_buf);
+        panel.update(cx, |panel, cx| {
             panel.set_supervisor(supervisor.clone());
+            panel.set_playback_shortcuts(playback_shortcuts, cx);
             panel.set_native_source_path(replay_path.clone(), cx);
             panel.set_host_context(host, cx);
-            if let Some(ready) = snapshot.replay_analysis_ready.as_ref() {
-                if panel.connected_generation() != Some(ready.generation) {
-                    let _ = panel.accept_timeline_for_source(
-                        ready.generation.0,
-                        ready.generation,
-                        ready.snapshot.clone(),
-                        cx,
-                    );
-                }
+            if let Some(ready) = snapshot.replay_analysis_ready.as_ref()
+                && panel.connected_generation() != Some(ready.generation)
+            {
+                let _ = panel.accept_timeline_for_source(
+                    ready.generation.0,
+                    ready.generation,
+                    ready.snapshot.clone(),
+                    cx,
+                );
             }
             for event in supervisor.take_replay_analysis_events() {
                 match event {
@@ -985,7 +2425,7 @@ impl CaptureWindow {
                     }
                     process_supervisor::ReplayAnalysisEvent::Result(result) => {
                         panel.receive_result_with_preview(
-                            result,
+                            *result,
                             snapshot.frame.as_ref().map(|frame| frame.sequence),
                             cx,
                         );
@@ -996,14 +2436,61 @@ impl CaptureWindow {
         });
     }
 
-    fn begin(&mut self, source: Source, input: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn reject_during_close(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        if !self.close_state.borrow().blocks_actions() {
+            return false;
+        }
+        self.status = "Closing the session; wait for cleanup to finish.".into();
+        cx.notify();
+        true
+    }
+
+    fn start_pending_launch(&mut self, cx: &mut Context<'_, Self>) {
+        if supervisor_is_active(&self.supervisor) || self.close_state.borrow().blocks_actions() {
+            return;
+        }
+        match self.pending_launch.take() {
+            Some(PendingLaunch::Replay(request)) => {
+                self.begin_validated(Source::Replay, Some(request), cx);
+            }
+            Some(PendingLaunch::Source(source)) => {
+                self.begin_validated(source, None, cx);
+            }
+            Some(PendingLaunch::ConnectCamera) => {
+                self.request_camera_discovery(CameraDiscoveryOrigin::Manual, cx);
+            }
+            None => {}
+        }
+    }
+
+    fn handle_replay_completion(&mut self, snapshot: &Snapshot) {
+        if self.source != Source::Replay {
+            return;
+        }
+        if snapshot.phase == Phase::Error {
+            self.replay_completion_handled = false;
+            return;
+        }
+        if snapshot.phase != Phase::Completed || self.replay_completion_handled {
+            return;
+        }
+        self.replay_completion_handled = true;
+        if self.close_state.borrow().blocks_actions() {
+            return;
+        }
+        self.status =
+            replay_completion_status(replay_completion(snapshot.completion_reason)).into();
+    }
+
+    fn begin(&mut self, source: Source, input: Option<PathBuf>, cx: &mut Context<'_, Self>) {
         let replay = match (source, input) {
             (Source::Replay, Some(path)) => {
                 self.receive_replay_drop(&ExternalPaths(vec![path].into()), cx);
                 return;
             }
             (Source::Replay, None) => {
-                self.status = "Replay requires a validated MCAP recording.".into();
+                self.status =
+                    "Replay requires a validated MCAP recording or raw EVT3 evidence.".into();
                 cx.notify();
                 return;
             }
@@ -1021,21 +2508,48 @@ impl CaptureWindow {
         &mut self,
         source: Source,
         replay: Option<replay_selection::ReplayRequest>,
-        cx: &mut Context<Self>,
+        cx: &mut Context<'_, Self>,
     ) {
-        if supervisor_is_active(&self.supervisor)
-            || self.command_state.recording_active() == Some(true)
-        {
+        if self.reject_during_close(cx) {
+            return;
+        }
+        self.reset_preview_view();
+        if self.command_state.recording_active() == Some(true) {
             self.status =
                 "An active capture or recording must stop before changing sources.".into();
             cx.notify();
             return;
         }
+        if supervisor_is_active(&self.supervisor) {
+            let pending = match replay {
+                Some(request) => PendingLaunch::Replay(request),
+                None if source == Source::Camera => PendingLaunch::ConnectCamera,
+                None => {
+                    self.status =
+                        "An active capture or recording must stop before changing sources.".into();
+                    cx.notify();
+                    return;
+                }
+            };
+            self.pending_launch = Some(pending);
+            self.supervisor.stop();
+            self.status = "Stopping the active session to switch sources…".into();
+            cx.notify();
+            return;
+        }
         self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
+        self.replay_completion_handled = false;
         let replay_path = match (source, replay) {
-            (Source::Replay, Some(request)) => Some(request.path().to_path_buf()),
+            (Source::Replay, Some(request)) => {
+                let path = request.path().to_path_buf();
+                self.replay_selection.load(request);
+                self.source = Source::Replay;
+                self.selected_source = Source::Replay;
+                Some(path)
+            }
             (Source::Replay, None) => {
-                self.status = "Replay requires a validated MCAP recording.".into();
+                self.status =
+                    "Replay requires a validated MCAP recording or raw EVT3 evidence.".into();
                 cx.notify();
                 return;
             }
@@ -1046,48 +2560,62 @@ impl CaptureWindow {
             }
             (_, None) => None,
         };
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
+        let looping = self.replay_selection.looping();
+        let playback = if looping {
+            self.replay_selection.playback_selection()
+        } else {
+            replay_selection::PlaybackSelection::Empty
+        };
+        let stamp = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                self.status = format!(
+                    "Capture was not started: the system clock is invalid ({error}). Set the clock, then try again."
+                );
+                cx.notify();
+                return;
+            }
+        };
         let prefs = self
             .preferences
             .lock()
-            .map(|v| v.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let output = if source != Source::Replay {
             recording_policy::session_stem(&prefs.output_dir, stamp).with_extension("mcap")
         } else {
             PathBuf::new()
         };
         let mut args = Vec::new();
+        let display = display_capabilities::main_display();
         match source {
             Source::Camera => args.extend([
                 "camera".into(),
                 "--accumulation-ms".into(),
                 prefs.accumulation_ms.to_string(),
+                "--preview-fps".into(),
+                display.max_fps.to_string(),
             ]),
             Source::Synthetic => args.extend([
-                "-I".into(),
-                "-B".into(),
-                backend_paths::resource("capture_worker.py")
-                    .display()
-                    .to_string(),
                 "synthetic".into(),
-                "--duration".into(),
-                "3600".into(),
                 "--accumulation-ms".into(),
                 prefs.accumulation_ms.to_string(),
+                "--preview-fps".into(),
+                display.max_fps.to_string(),
             ]),
             Source::Replay => {
                 let Some(path) = replay_path.as_ref() else {
-                    self.status = "Replay requires a validated MCAP recording.".into();
+                    self.status =
+                        "Replay requires a validated MCAP recording or raw EVT3 evidence.".into();
                     cx.notify();
                     return;
                 };
                 args.extend(replay_worker_arguments(
                     path,
-                    &backend_paths::resource("capture_worker.py"),
                     prefs.accumulation_ms,
+                    display.max_fps,
+                    playback,
+                    looping,
                 ));
             }
         }
@@ -1100,8 +2628,7 @@ impl CaptureWindow {
         match self.supervisor.start_source(launch, Some(source)) {
             Ok(()) => {
                 self.command_state.begin_source(source);
-                self.output_path = output.clone();
-                self.replay_path = replay_path.clone();
+                self.output_path = output;
                 self.source = source;
                 self.selected_source = source;
                 self.frozen_frame = None;
@@ -1114,18 +2641,17 @@ impl CaptureWindow {
                         )
                     )
                 } else {
-                    format!(
-                        "Starting {} preview only; no recording file is open.",
-                        source.label()
-                    )
+                    format!("Starting {} preview; no recording file.", source.label())
                 };
             }
-            Err(error) => self.status = format!("Could not start {}: {error}", source.label()),
+            Err(error) => {
+                self.status = format!("Could not start {}: {error}. Try again.", source.label())
+            }
         }
         cx.notify();
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    fn stop(&mut self, cx: &mut Context<'_, Self>) {
         if matches!(
             self.supervisor.snapshot().phase,
             Phase::Starting | Phase::Running
@@ -1141,8 +2667,238 @@ impl CaptureWindow {
     }
 }
 
+fn setup_card(
+    capture: &CaptureWindow,
+    s: &Snapshot,
+    p: ui_design::Palette,
+    output_folder_name: String,
+    cx: &mut Context<'_, CaptureWindow>,
+) -> Div {
+    let active = matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping);
+    let connection = ui_design::CameraConnectionState::from_snapshot(s);
+    let connection_color = connection.color(p);
+    let discovery = capture.camera_discovery.state();
+    let hardware_state = discovery.hardware_state();
+    let hardware_label = discovery.hardware_label();
+    let hardware_detail = discovery.hardware_detail();
+    let hardware_color = hardware_state.color(p);
+    let camera_controls = observe_layout(
+        button(
+            "camera-controls",
+            "Camera Controls",
+            p,
+            false,
+            cx.listener(|this, _, _, cx| this.show_camera_controls(cx)),
+            true,
+        )
+        .w_full()
+        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+        .track_focus(&capture.connection_focus_handle.clone())
+        .aria_description("Open sensor, hot-pixel and display controls."),
+        "camera-controls",
+        capture.layout_observations.clone(),
+    );
+    card(card_title("Setup"), p)
+        .child(section_label("CAMERA HARDWARE", p))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(hardware_color))
+                        .child(hardware_label),
+                )
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child(hardware_detail),
+                ),
+        )
+        .child(section_label("PREVIEW", p))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(connection_color))
+                        .child(connection.label()),
+                )
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child(
+                            if connection == ui_design::CameraConnectionState::Connected {
+                                capture.device.clone()
+                            } else {
+                                connection.description().to_owned()
+                            },
+                        ),
+                ),
+        )
+        .child(observe_layout(
+            button(
+                "refresh-devices",
+                "Recheck Camera",
+                p,
+                false,
+                cx.listener(|this, _, _, cx| this.refresh(cx)),
+                !active,
+            )
+            .w_full()
+            .aria_description(if active {
+                "Stop the preview to check the camera again."
+            } else {
+                "Checks USB for a supported camera and updates the camera state."
+            }),
+            "refresh-devices",
+            capture.layout_observations.clone(),
+        ))
+        .child(camera_controls)
+        .child(section_label("DESTINATION", p))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .overflow_hidden()
+                        .child(output_folder_name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child("New recordings save here."),
+                ),
+        )
+        .child(section_label("RECORDING DETAILS", p))
+        .child(quiet_caption(recording_context_summary(s), p))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Next recording"),
+                        )
+                        .child(quiet_caption(
+                            "Saved with the next MCAP. Existing files stay unchanged.",
+                            p,
+                        )),
+                )
+                .child(observe_layout(
+                    button(
+                        "recording-context",
+                        "Edit Recording Context",
+                        p,
+                        false,
+                        cx.listener(|this, _, _, cx| this.open_recording_context(cx)),
+                        !capture.close_state.borrow().blocks_actions(),
+                    )
+                    .w_full(),
+                    "recording-context",
+                    capture.layout_observations.clone(),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Existing recording"),
+                        )
+                        .child(quiet_caption(
+                            "Reads one saved MCAP. The file stays unchanged.",
+                            p,
+                        )),
+                )
+                .child(observe_layout(
+                    button(
+                        "recording-provenance",
+                        "Inspect Recording File",
+                        p,
+                        false,
+                        cx.listener(|this, _, _, cx| this.choose_recording_provenance(cx)),
+                        !capture.close_state.borrow().blocks_actions(),
+                    )
+                    .w_full(),
+                    "recording-provenance",
+                    capture.layout_observations.clone(),
+                )),
+        )
+        .when(capture.provenance.is_inspecting(), |setup| {
+            setup.child(
+                button(
+                    "cancel-provenance-inspection",
+                    "Cancel Inspection",
+                    p,
+                    false,
+                    cx.listener(|this, _, _, cx| this.cancel_provenance_inspection(cx)),
+                    true,
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        this.cancel_provenance_inspection(cx);
+                    }
+                })),
+            )
+        })
+        .child(
+            div()
+                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                .text_color(rgb(p.secondary))
+                .child("Synthetic and Replay never write a capture file."),
+        )
+}
 impl Drop for CaptureWindow {
     fn drop(&mut self) {
+        native_usb::remove();
+        self.camera_discovery.cancel();
+        self.camera_discovery_task = None;
         let supervisor = self.supervisor.clone();
         if matches!(
             supervisor.snapshot().phase,
@@ -1155,7 +2911,7 @@ impl Drop for CaptureWindow {
 }
 
 impl Render for CaptureWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let view_id = cx.entity_id();
         if !self.show_event_view {
             self.preview_textures.borrow_mut().record_painted(None);
@@ -1170,306 +2926,49 @@ impl Render for CaptureWindow {
         let viewport = window.viewport_size();
         let viewport_width: f32 = viewport.width.into();
         let viewport_height: f32 = viewport.height.into();
-        let layout = ui_design::capture_layout(viewport_width, viewport_height);
+        let layout = ui_design::shell_layout(viewport_width, viewport_height);
         let s = self.supervisor.snapshot();
+        let sensor_clock_us = s
+            .diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.acquisition.sensor_clock_us);
+        let recording_phase = self.command_state.recording_phase();
+        let recording_live = matches!(
+            recording_phase,
+            Some(
+                capture_protocol::wire::RecordingPhase::Starting
+                    | capture_protocol::wire::RecordingPhase::Recording
+                    | capture_protocol::wire::RecordingPhase::Flushing
+            )
+        );
+        let recording_elapsed = self
+            .recording_clock
+            .elapsed(std::time::Instant::now(), sensor_clock_us)
+            .map(recording_presentation::format_elapsed)
+            .unwrap_or_else(|| "00:00".to_owned());
+        let recording_elapsed_label = recording_elapsed.clone();
+        let recording_color = match recording_phase {
+            Some(capture_protocol::wire::RecordingPhase::Starting)
+            | Some(capture_protocol::wire::RecordingPhase::Flushing) => p.warning,
+            Some(capture_protocol::wire::RecordingPhase::Recording) => p.danger,
+            _ => p.secondary,
+        };
+        let recording_status_text = format!(
+            "{} {}",
+            recording_presentation::recording_symbol(recording_phase),
+            recording_presentation::recording_summary(recording_phase)
+        );
         let active = matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping);
         let preferences = self
             .preferences
             .lock()
-            .map(|v| v.clone())
-            .unwrap_or_default();
-        cx.set_menus(app_menu::menus(
-            active,
-            self.device_available,
-            self.command_state.preview_paused() == Some(true),
-            self.full_screen,
-        ));
-        let phase = ui_design::phase_label(self.source, &s.phase);
-        let connection = ui_design::CameraConnectionState::from_snapshot(&s);
-        let connection_color = connection.color(p);
-        let primary_label = ui_design::primary_action_label(
-            self.selected_source,
-            matches!(s.phase, Phase::Starting | Phase::Running),
-            s.phase == Phase::Stopping,
-        );
-        let primary_enabled = ui_design::primary_action_enabled(
-            self.selected_source == Source::Camera,
-            self.device_available || self.selected_source == Source::Camera,
-            active,
-            s.phase == Phase::Stopping,
-        );
-        let status_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Prophesee Capture"),
-            )
-            .when(self.selected_source == Source::Camera, |row| {
-                row.child(
-                    button(
-                        "camera-connection",
-                        connection.label(),
-                        p,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.activate_connection(cx);
-                        }),
-                        !matches!(s.phase, Phase::Starting | Phase::Stopping),
-                    )
-                    .track_focus(
-                        &self
-                            .connection_focus_handle
-                            .clone()
-                            .tab_stop(!matches!(s.phase, Phase::Starting | Phase::Stopping)),
-                    )
-                    .role(Role::Button)
-                    .aria_description(connection.description())
-                    .text_color(rgb(connection_color))
-                    .border_color(rgb(connection_color))
-                    .on_key_down(cx.listener(
-                        |this, event: &KeyDownEvent, _, cx| {
-                            if !event.is_held
-                                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-                                && !matches!(
-                                    this.supervisor.snapshot().phase,
-                                    Phase::Starting | Phase::Stopping
-                                )
-                            {
-                                this.activate_connection(cx);
-                                cx.stop_propagation();
-                            }
-                        },
-                    )),
-                )
-            })
-            .when(self.selected_source != Source::Camera, |row| {
-                row.child(div().text_color(rgb(p.secondary)).child(format!(
-                    "{} · {}",
-                    self.source_label(),
-                    phase
-                )))
-            });
-        let compact_toolbar = viewport_width < ui_design::MIN_SINGLE_ROW_TOOLBAR_WIDTH;
-        let camera_choice = observe_layout(
-            source_choice(
-                "source-camera",
-                "Camera",
-                p,
-                self.selected_source == Source::Camera,
-                !active,
-                cx.listener(|this, _, _, cx| this.select_source(Source::Camera, cx)),
-            ),
-            "source-camera",
-            self.layout_observations.clone(),
-        );
-        let synthetic_choice = observe_layout(
-            source_choice(
-                "source-synthetic",
-                "Synthetic demo",
-                p,
-                self.selected_source == Source::Synthetic,
-                !active,
-                cx.listener(|this, _, _, cx| this.select_source(Source::Synthetic, cx)),
-            ),
-            "source-synthetic",
-            self.layout_observations.clone(),
-        );
-        let camera_controls = observe_layout(
-            button(
-                "camera-controls",
-                "Camera controls",
-                p,
-                false,
-                cx.listener(|this, _, _, cx| this.show_camera_controls(cx)),
-                true,
-            ),
-            "camera-controls",
-            self.layout_observations.clone(),
-        );
-        let primary_capture = observe_layout(
-            button(
-                "primary-capture",
-                if self.selected_source == Source::Camera && !active {
-                    "Connect camera"
-                } else {
-                    primary_label
-                },
-                p,
-                true,
-                cx.listener(|this, _, _, cx| this.activate_primary(cx)),
-                primary_enabled,
-            ),
-            "primary-capture",
-            self.layout_observations.clone(),
-        );
-        let record_toggle = observe_layout(
-            button(
-                "record-toggle",
-                self.command_state.recording_label(),
-                p,
-                true,
-                cx.listener(|this, _, _, cx| {
-                    if this.command_state.recording_can_stop() {
-                        this.stop_recording(cx)
-                    } else if this.command_state.recording_can_start() {
-                        this.start_recording(cx)
-                    }
-                }),
-                matches!(s.phase, Phase::Running)
-                    && self.source != Source::Replay
-                    && (self.command_state.recording_can_start()
-                        || self.command_state.recording_can_stop()),
-            ),
-            "record-toggle",
-            self.layout_observations.clone(),
-        );
-        let rerun_toggle = observe_layout(
-            button(
-                "rerun-toggle",
-                self.command_state.rerun_label(),
-                p,
-                false,
-                cx.listener(|this, _, _, cx| this.toggle_rerun(cx)),
-                matches!(s.phase, Phase::Running) && self.command_state.rerun_action_available(),
-            ),
-            "rerun-toggle",
-            self.layout_observations.clone(),
-        );
-        let toolbar_actions = if self.source == Source::Replay {
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(primary_capture)
-        } else if compact_toolbar {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(camera_choice)
-                        .child(synthetic_choice)
-                        .child(camera_controls),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_nowrap()
-                        .items_stretch()
-                        .gap_1()
-                        .child(primary_capture.flex_1().min_w_0())
-                        .child(record_toggle.flex_1().min_w_0())
-                        .child(rerun_toggle.flex_1().min_w_0()),
-                )
-        } else {
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(camera_choice)
-                .child(synthetic_choice)
-                .child(camera_controls)
-                .child(primary_capture)
-                .child(record_toggle)
-                .child(rerun_toggle)
-        };
-        let top_bar = div()
-            .id("capture-toolbar")
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.border))
-            .rounded_lg()
-            .child(status_row)
-            .child(toolbar_actions)
-            .when(compact_toolbar, |bar| bar.gap_1().py_2())
-            .when_some(self.layout_observations.clone(), |bar, observations| {
-                bar.child(layout_marker("capture-toolbar", observations))
-            });
-
-        let setup = card(card_title("Setup"), p)
-            .child(div().text_color(rgb(p.secondary)).child("DEVICE"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().min_w_0().child(
-                        if connection == ui_design::CameraConnectionState::Connected {
-                            self.device.clone()
-                        } else {
-                            connection.description().to_owned()
-                        },
-                    ))
-                    .child(observe_layout(
-                        button(
-                            "refresh-devices",
-                            "Connection info",
-                            p,
-                            false,
-                            cx.listener(|this, _, _, cx| this.refresh(cx)),
-                            !active,
-                        ),
-                        "refresh-devices",
-                        self.layout_observations.clone(),
-                    )),
-            )
-            .child(
-                div()
-                    .mt_1()
-                    .text_color(rgb(p.secondary))
-                    .child("DESTINATION"),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(preferences.output_dir.display().to_string()),
-            )
-            .child(button(
-                "choose-folder",
-                "Change destination…",
-                p,
-                false,
-                cx.listener(|this, _, _, cx| this.choose_output(cx)),
-                !active,
-            ))
-            .child(button(
-                "open-recording",
-                "Open recording for replay…",
-                p,
-                false,
-                cx.listener(|this, _, _, cx| this.open_recording(cx)),
-                !active,
-            ))
-            .child(div().text_color(rgb(p.secondary)).child(
-                "Camera requires a connected EVK4 or EVK3 HD. Synthetic demo is labeled test data.",
-            ));
-
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let output_folder_name = preferences
+            .output_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| preferences.output_dir.display().to_string());
         let preview_frame = if !active || !self.show_event_view {
             None
         } else if self.command_state.preview_paused() == Some(true) {
@@ -1480,111 +2979,805 @@ impl Render for CaptureWindow {
         if active && self.command_state.preview_paused() != Some(true) && s.frame.is_some() {
             self.frozen_frame = s.frame.clone();
         }
+        let actions = ui_design::ShellActions::new_with_recording(
+            self.shell_action_source(),
+            &s.phase,
+            preview_frame.is_some(),
+            self.close_state.borrow().blocks_actions(),
+            self.replay_selection.is_loaded(),
+            self.replay_selection.looping(),
+            self.command_state.recording_active() == Some(true),
+        );
+        let preview_toggle =
+            if matches!(s.phase, Phase::Running) && self.command_state.preview_action_available() {
+                if self.command_state.preview_paused() == Some(true) {
+                    app_menu::PreviewToggle::Resume
+                } else {
+                    app_menu::PreviewToggle::Pause
+                }
+            } else {
+                app_menu::PreviewToggle::Unavailable
+            };
+        let menu_state = app_menu::MenuState::new(
+            &s,
+            actions,
+            app_menu::MenuViewState {
+                rerun: if self.command_state.rerun_action_available() {
+                    app_menu::RerunAvailability::Available
+                } else {
+                    app_menu::RerunAvailability::Unavailable
+                },
+                preview_visibility: if self.show_event_view {
+                    app_menu::PreviewVisibility::Visible
+                } else {
+                    app_menu::PreviewVisibility::Hidden
+                },
+                preview_toggle,
+                window_mode: if self.full_screen {
+                    app_menu::WindowMode::FullScreen
+                } else {
+                    app_menu::WindowMode::Windowed
+                },
+            },
+        );
+        cx.set_menus(app_menu::menus(&menu_state));
+        let phase = ui_design::phase_label(self.source, &s.phase);
+        let connection = ui_design::CameraConnectionState::from_snapshot(&s);
+        let connection_color = connection.color(p);
+        let discovery = self.camera_discovery.state();
+        let hardware_state = discovery.hardware_state();
+        let hardware_label = discovery.hardware_label();
+        let hardware_detail = discovery.hardware_detail();
+        let hardware_color = hardware_state.color(p);
+        let discovery_searching = discovery.is_searching();
+        let connect_camera_label = if discovery_searching {
+            "Checking for Camera…"
+        } else {
+            "Connect Camera"
+        };
+        let connect_camera_enabled = self.command_state.recording_active() != Some(true)
+            && !self.close_state.borrow().blocks_actions()
+            && !discovery_searching;
+        let attach_prompt = self.camera_discovery.auto_connect_prompt().cloned();
+        let primary_label = actions.primary_label;
+        let primary_enabled = actions.primary.is_enabled();
+        let replay_file_name = self.replay_selection.display_path().and_then(|path| {
+            let mut display = path.to_path_buf();
+            display.set_extension("mcap");
+            display
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        let replay_mode = self.source == Source::Replay || self.selected_source == Source::Replay;
+        let focus_mode = self.preview_focus_mode && actions.focus.is_visible();
+        let mode_detail = if self.selected_source == Source::Replay {
+            match replay_file_name.as_deref() {
+                Some(_) => format!("Replay · {phase}"),
+                None => format!("Replay · {phase} · No recording open"),
+            }
+        } else {
+            phase.to_owned()
+        };
+        let can_rename = self.selected_source == Source::Replay
+            && self.replay_selection.display_path().is_some();
+        let replay_name_editing = self
+            .inline_name_edit
+            .is_editing(InlineNameTarget::LoadedRecording);
+        let replay_name_input = if replay_name_editing {
+            self.inline_name_edit
+                .payload()
+                .map(|session| session.input.clone())
+        } else {
+            None
+        };
+        let replay_name_error = if replay_name_editing {
+            self.inline_name_edit.error().map(str::to_owned)
+        } else {
+            None
+        };
+        let title_text = if self.selected_source == Source::Replay {
+            replay_file_name.unwrap_or_else(|| "Prophesee Capture".into())
+        } else {
+            "Prophesee Capture".into()
+        };
+        let title_text = if can_rename && !replay_name_editing {
+            format!("{title_text}  ✎")
+        } else {
+            title_text
+        };
+        let mode_line = mode_detail;
+        let title_line = if let Some(input) = replay_name_input {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(input)
+                .when_some(replay_name_error, |column, error| {
+                    column.child(
+                        div()
+                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                            .text_color(rgb(p.danger))
+                            .child(error),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child(InlineNameTarget::LoadedRecording.cancel_hint()),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(rems(ui_design::TITLE_TEXT_REM))
+                .line_height(rems(ui_design::TITLE_LINE_HEIGHT_REM))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title_text)
+                .into_any_element()
+        };
+        let title_block = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(title_line)
+            .child(
+                div()
+                    .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                    .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                    .text_color(rgb(p.secondary))
+                    .child(mode_line),
+            );
+        let title_block =
+            if can_rename && !replay_name_editing {
+                title_block
+                    .id("replay-title-rename")
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .role(Role::Button)
+                    .aria_label("Rename loaded recording")
+                    .aria_keyshortcuts("Enter Space")
+                    .focus_visible(|style| style.border_color(rgb(p.accent)))
+                    .cursor_pointer()
+                    .aria_description("Rename the loaded recording")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.begin_loaded_recording_rename(window, cx)
+                    }))
+            } else if replay_name_editing {
+                title_block.id("replay-title-editing")
+            } else {
+                title_block.id("replay-title")
+            };
+        let mut status_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(title_block)
+            .when(recording_live, |row| {
+                row.child(observe_layout(
+                    status_chip(
+                        "recording-state",
+                        recording_status_text.clone(),
+                        "A recording is active.",
+                        recording_color,
+                        p,
+                    ),
+                    "recording-state",
+                    self.layout_observations.clone(),
+                ))
+                .child(observe_layout(
+                    status_chip(
+                        "recording-elapsed",
+                        recording_elapsed_label.clone(),
+                        "Elapsed recording time.",
+                        recording_color,
+                        p,
+                    ),
+                    "recording-elapsed",
+                    self.layout_observations.clone(),
+                ))
+            })
+            .when(
+                self.selected_source == Source::Camera && !recording_live,
+                |row| {
+                    row.child(observe_layout(
+                        status_chip(
+                            "camera-hardware",
+                            hardware_label.clone(),
+                            hardware_detail.clone(),
+                            hardware_color,
+                            p,
+                        ),
+                        "camera-hardware",
+                        self.layout_observations.clone(),
+                    ))
+                    .child(observe_layout(
+                        status_chip(
+                            "camera-connection",
+                            connection.label(),
+                            connection.description(),
+                            connection_color,
+                            p,
+                        ),
+                        "camera-connection",
+                        self.layout_observations.clone(),
+                    ))
+                },
+            );
+        status_row = status_row.when(
+            self.source == Source::Replay
+                && s.replay_analysis_ready.is_none()
+                && matches!(s.phase, Phase::Starting | Phase::Running),
+            |row| {
+                row.child(observe_layout(
+                    button(
+                        "replace-replay",
+                        "Open Another…",
+                        p,
+                        false,
+                        cx.listener(|this, _, _, cx| this.open_recording(cx)),
+                        !self.close_state.borrow().blocks_actions(),
+                    )
+                    .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+                    .px_3()
+                    .aria_description("Choose a different recording while this one loads."),
+                    "replace-replay",
+                    self.layout_observations.clone(),
+                ))
+            },
+        );
+        let camera_choice = observe_layout(
+            source_choice(
+                "source-camera",
+                "Camera",
+                ui_design::source_description(Source::Camera),
+                p,
+                self.selected_source == Source::Camera,
+                !self.close_state.borrow().blocks_actions(),
+                cx.listener(|this, _, _, cx| this.select_source(Source::Camera, cx)),
+            ),
+            "source-camera",
+            self.layout_observations.clone(),
+        );
+        let synthetic_choice = observe_layout(
+            source_choice(
+                "source-synthetic",
+                "Synthetic",
+                ui_design::source_description(Source::Synthetic),
+                p,
+                self.selected_source == Source::Synthetic,
+                !self.close_state.borrow().blocks_actions(),
+                cx.listener(|this, _, _, cx| this.select_source(Source::Synthetic, cx)),
+            ),
+            "source-synthetic",
+            self.layout_observations.clone(),
+        );
+        let replay_choice = observe_layout(
+            source_choice(
+                "source-replay",
+                "Replay recording",
+                ui_design::source_description(Source::Replay),
+                p,
+                self.selected_source == Source::Replay,
+                !self.close_state.borrow().blocks_actions(),
+                cx.listener(|this, _, _, cx| this.select_source(Source::Replay, cx)),
+            ),
+            "source-replay",
+            self.layout_observations.clone(),
+        );
+        let connect_camera = observe_layout(
+            button(
+                "connect-camera",
+                connect_camera_label,
+                p,
+                false,
+                cx.listener(|this, _, _, cx| this.connect_camera(cx)),
+                connect_camera_enabled,
+            )
+            .w_full()
+            .min_h(px(ui_design::CONTROL_MIN_HEIGHT))
+            .aria_description(
+                "Checks the USB connection and starts the camera preview when exactly one supported camera is connected.",
+            ),
+            "connect-camera",
+            self.layout_observations.clone(),
+        );
+        let source_group = div()
+            .id("source-group")
+            .role(Role::RadioGroup)
+            .aria_label("Source")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(ui_design::RAIL_CONTROL_GAP))
+            .child(camera_choice)
+            .child(synthetic_choice)
+            .child(replay_choice);
+        let camera_connect_group = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(ui_design::RAIL_CONTROL_GAP))
+            .child(connect_camera)
+            .when_some(attach_prompt, |group, notice| {
+                group.child(observe_layout(
+                    div()
+                        .id("camera-detection-prompt")
+                        .role(Role::Status)
+                        .aria_label(notice.label())
+                        .aria_description(notice.description())
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(p.accent))
+                        .bg(rgb(p.inset))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.accent))
+                                .child(notice.label()),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(p.secondary))
+                                .child(notice.description()),
+                        ),
+                    "camera-detection-prompt",
+                    self.layout_observations.clone(),
+                ))
+            });
+        let mut primary_capture = observe_layout(
+            button(
+                "primary-capture",
+                primary_label,
+                p,
+                true,
+                cx.listener(|this, _, _, cx| this.activate_primary(cx)),
+                primary_enabled,
+            )
+            .min_h(px(ui_design::PRIMARY_CONTROL_MIN_HEIGHT))
+            .w_full()
+            .px_4()
+            .font_weight(FontWeight::SEMIBOLD)
+            .when_some(actions.primary.blocked_reason(), |element, reason| {
+                element.aria_description(reason)
+            }),
+            "primary-capture",
+            self.layout_observations.clone(),
+        );
+        if actions.primary_action == ui_design::PrimaryAction::OpenRecording {
+            primary_capture = observe_layout(
+                primary_capture,
+                "open-recording-action",
+                self.layout_observations.clone(),
+            );
+        }
+        let calibrated_recording = self.supervisor.calibrated_recording();
+        let calibrated_active = calibrated_recording.is_active();
+        let record_label = self.command_state.recording_label();
+        let record_enabled = matches!(s.phase, Phase::Running)
+            && self.source != Source::Replay
+            && !calibrated_active
+            && (self.command_state.recording_can_start()
+                || self.command_state.recording_can_stop());
+        let record_toggle = observe_layout(
+            button_toned(
+                "record-toggle",
+                record_label,
+                p,
+                if matches!(
+                    recording_phase,
+                    Some(capture_protocol::wire::RecordingPhase::Recording)
+                ) {
+                    ui_design::ButtonTone::Danger
+                } else {
+                    ui_design::ButtonTone::Primary
+                },
+                cx.listener(|this, _, _, cx| {
+                    if this.command_state.recording_can_stop() {
+                        this.stop_recording(cx)
+                    } else if this.command_state.recording_can_start() {
+                        this.start_recording(cx)
+                    }
+                }),
+                record_enabled,
+            )
+            .w_full()
+            .min_h(px(ui_design::PRIMARY_CONTROL_MIN_HEIGHT))
+            .font_weight(FontWeight::SEMIBOLD)
+            .aria_description(if recording_live {
+                "Stops the active recording and saves it. The preview keeps running."
+            } else {
+                "Starts an MCAP recording; hot-pixel calibration stays separate."
+            }),
+            "record-toggle",
+            self.layout_observations.clone(),
+        );
+        let calibrate_enabled = self.source == Source::Camera
+            && matches!(s.phase, Phase::Running)
+            && !self.close_state.borrow().blocks_actions()
+            && (calibrated_active || self.command_state.recording_can_start());
+        let calibrate_toggle = observe_layout(
+            button(
+                "calibrate-toggle",
+                if calibrated_active {
+                    "Cancel Calibration"
+                } else {
+                    "Calibrate and Record"
+                },
+                p,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    if this.supervisor.calibrated_recording().is_active() {
+                        this.cancel_calibrated_recording(cx)
+                    } else {
+                        this.start_calibration(cx)
+                    }
+                }),
+                calibrate_enabled,
+            )
+            .aria_description(
+                "Measures and applies the hot-pixel mask, reopens and verifies the camera, then starts recording.",
+            ),
+            "calibrate-toggle",
+            self.layout_observations.clone(),
+        );
+        let rerun_toggle = observe_layout(
+            button(
+                "rerun-toggle",
+                self.command_state.rerun_label(),
+                p,
+                false,
+                cx.listener(|this, _, _, cx| this.toggle_rerun(cx)),
+                matches!(s.phase, Phase::Running)
+                    && self.source == Source::Camera
+                    && self.command_state.rerun_action_available(),
+            )
+            .aria_description("Sends live events to the Rerun viewer."),
+            "rerun-toggle",
+            self.layout_observations.clone(),
+        );
+        let rail_open = observe_layout(
+            observe_layout(
+                button(
+                    "open-recording-rail",
+                    ui_design::OPEN_RECORDING_LABEL,
+                    p,
+                    false,
+                    cx.listener(|this, _, _, cx| this.open_recording(cx)),
+                    actions.open_recording.is_enabled(),
+                )
+                .w_full()
+                .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+                .aria_description(
+                    "Choose an MCAP or raw EVT3 recording. Replay starts from the beginning; the source file stays unchanged.",
+                )
+            .when_some(actions.open_recording.blocked_reason(), |element, reason| {
+                    element.aria_description(reason)
+                }),
+                "open-recording-rail",
+                self.layout_observations.clone(),
+            ),
+            "open-recording-action",
+            self.layout_observations.clone(),
+        );
+        let replay_restart = observe_layout(
+            button(
+                "replay-from-start",
+                ui_design::REPLAY_FROM_START_LABEL,
+                p,
+                false,
+                cx.listener(|this, _, _, cx| this.replay_from_start(cx)),
+                actions.replay_restart.is_enabled(),
+            )
+            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+            .aria_description("Start the loaded recording again from the beginning."),
+            "replay-from-start",
+            self.layout_observations.clone(),
+        );
+        let replay_loop = observe_layout(
+            replay_loop_toggle(
+                actions.replay_loop_checked,
+                actions.replay_loop.is_enabled(),
+                p,
+                cx.listener(|this, _, _, cx| this.toggle_replay_loop(cx)),
+            )
+            .aria_description(
+                actions.replay_loop.blocked_reason().unwrap_or(
+                    "Replay the In/Out selection repeatedly; with no selection, loop the whole recording.",
+                ),
+            ),
+            "replay-loop-toggle",
+            self.layout_observations.clone(),
+        );
+        let focus_toggle = observe_layout(
+            button(
+                "preview-focus-toggle",
+                "Enter Focus View",
+                p,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.preview_focus_mode = true;
+                    this.preview_focus_handle.focus(window, cx);
+                    cx.notify();
+                }),
+                actions.focus.is_enabled(),
+            )
+            .w_full()
+            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+            .aria_description(
+                "Hides both rails and the replay timeline so the preview fills the window. Escape returns.",
+            ),
+            "preview-focus-toggle",
+            self.layout_observations.clone(),
+        );
+        let focus_exit = observe_layout(
+            button(
+                "preview-focus-exit",
+                "Exit Focus View",
+                p,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.preview_focus_mode = false;
+                    cx.notify();
+                }),
+                true,
+            )
+            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+            .aria_description("Returns to the source rail, replay timeline and inspection rail."),
+            "preview-focus-exit",
+            self.layout_observations.clone(),
+        );
+        let replay_actions = replay_mode.then(|| {
+            div()
+                .id("replay-playback-actions")
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .when(actions.replay_restart.is_visible(), |row| {
+                    row.child(replay_restart)
+                })
+                .when(actions.replay_loop.is_visible(), |row| {
+                    row.child(replay_loop)
+                })
+                .into_any_element()
+        });
+        let top_bar = div()
+            .id("capture-toolbar")
+            .role(Role::Toolbar)
+            .aria_label("Session header")
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(rgb(p.surface))
+            .border_1()
+            .border_color(rgb(p.border))
+            .rounded_lg()
+            .child(status_row)
+            .when_some(self.layout_observations.clone(), |bar, observations| {
+                bar.child(layout_marker("capture-toolbar", observations))
+            });
+
+        let setup = setup_card(self, &s, p, output_folder_name.clone(), cx);
         let paint_evidence = self.paint_evidence.clone();
         let telemetry = self.telemetry.clone();
         let replay_analysis = self.replay_analysis.clone();
         let preview_source = self.source;
         let preview_textures = self.preview_textures.clone();
         let preview_errors = self.preview_errors.clone();
+        let preview_view = self.preview_view.clone();
         let canvas_frame = preview_frame.clone();
-        let preview_height = layout.preview_height;
+        let preview_zoom_percent = (self.preview_view.borrow().zoom * 100.0).round() as u32;
         let preview_legend = div()
             .flex()
             .flex_wrap()
             .gap_4()
+            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
             .text_color(rgb(p.secondary))
-            .child("Positive · amber")
-            .child("Negative · cyan")
-            .when(preview_frame.is_some() && !layout.compact_preview, |row| {
-                row.child(div().child(format!(
-                    "Preview {}×{}",
-                    preview_frame.as_ref().unwrap().width,
-                    preview_frame.as_ref().unwrap().height
-                )))
-            });
-        let preview_title = if self.source == Source::Replay {
-            div()
-        } else if layout.compact_preview {
-            card_title("Event preview")
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .text_size(px(ui_design::METRIC_FONT_SIZE))
-                        .line_height(px(20.))
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(rgb(p.secondary))
-                        .child("Positive · amber")
-                        .child("Negative · cyan"),
-                )
+            .child("ON · orange")
+            .child("OFF · cyan");
+        let preview_caption = if let Some(frame) = canvas_frame.as_ref() {
+            format!("{}×{} sensor", frame.sensor_width, frame.sensor_height)
+        } else if s.phase == Phase::Error {
+            "Preview unavailable".to_owned()
+        } else if !active {
+            ui_design::source_prompt(self.selected_source).to_owned()
         } else {
-            card_title("Event preview")
+            "Waiting for events…".to_owned()
         };
-        let preview = card(preview_title, p)
-            .when(layout.compact_preview, |preview| preview.py_2().gap_2())
-            .when(self.source == Source::Replay, |preview| {
-                preview.p_2().gap_1().flex_1().min_h_0()
-            })
-            .when(self.source == Source::Replay, |preview| {
-                preview.child(replay_panel_slot(
-                    self.replay_analysis.clone(),
-                    self.layout_observations.clone(),
+        let preview_title = div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(card_title("Event preview"))
+            .child(
+                ui_design::single_line(preview_caption)
+                    .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                    .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                    .text_color(rgb(p.secondary)),
+            );
+        let preview_footer = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(preview_legend)
+            .when(self.source != Source::Replay, |footer| {
+                footer.child(button(
+                    "toggle-preview",
+                    self.command_state.preview_label(),
+                    p,
+                    false,
+                    cx.listener(|this, _, _, cx| this.toggle_preview(cx)),
+                    matches!(s.phase, Phase::Running)
+                        && self.command_state.preview_action_available(),
                 ))
+            });
+        let preview = card(preview_title, p)
+            .id("preview-card")
+            .relative()
+            .flex_1()
+            .min_h(px(ui_design::MIN_PREVIEW_HEIGHT))
+            .when(!layout.rails, |preview| {
+                preview
+                    .py_2()
+                    .gap_2()
+                    .min_h(px(ui_design::MIN_PREVIEW_HEIGHT))
+                    .flex_shrink_0()
             })
-            .when(self.source != Source::Replay, |preview| {
-                preview.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().min_w_0().text_color(rgb(p.secondary)).child(
-                            if let Some(frame) = canvas_frame.as_ref() {
-                                format!("{}×{} sensor", frame.sensor_width, frame.sensor_height)
-                            } else if s.phase == Phase::Error {
-                                "Preview unavailable. See session status.".to_string()
-                            } else if !active {
-                                "Select a source to start preview.".to_string()
-                            } else {
-                                "Waiting for events…".to_string()
-                            },
-                        ))
-                        .when(self.source != Source::Replay, |row| {
-                            row.child(button(
-                                "toggle-preview",
-                                self.command_state.preview_label(),
-                                p,
-                                false,
-                                cx.listener(|this, _, _, cx| this.toggle_preview(cx)),
-                                matches!(s.phase, Phase::Running)
-                                    && self.command_state.preview_action_available(),
-                            ))
-                        })
-                        .child(button(
-                            "fit-preview",
-                            "Fit",
-                            p,
-                            false,
-                            cx.listener(|this, _, _, cx| this.fit_preview(cx)),
-                            !preferences.fit_to_window,
-                        )),
-                )
-            })
+            .when(focus_mode, |preview| preview.p_2().gap_0())
             .child(
                 div()
                     .id("event-image")
-                    .h(px(preview_height))
-                    .when(self.source == Source::Replay, |image| {
-                        image.flex_1().min_h(px(ui_design::MIN_PREVIEW_HEIGHT))
-                    })
+                    .relative()
+                    .flex_1()
+                    .min_h(px(if layout.rails && !focus_mode {
+                        0.0
+                    } else {
+                        ui_design::MIN_PREVIEW_HEIGHT + 2.0 * ui_design::PREVIEW_PANE_BORDER
+                    }))
+                    .when(!layout.rails, |image| image.flex_shrink_0())
                     .w_full()
                     .bg(rgb(p.inset))
                     .rounded_md()
+                    .overflow_hidden()
+                    .track_focus(&self.preview_focus_handle)
+                    .focus(|style| style.bg(rgb(p.surface)))
+                    .border_2()
+                    .border_color(rgb(p.inset))
+                    .focus(|style| style.border_color(rgb(p.accent)))
+                    .role(Role::Group)
+                    .aria_label("Event preview")
+                    .aria_description(
+                        "Scroll or pinch to zoom, drag to pan, double-click to fit. Use plus, minus, zero or arrow keys when focused.",
+                    )
+                    .cursor_pointer()
+                    .on_scroll(cx.listener(
+                        |this, event: &gpui::ScrollEvent, _, cx| {
+                            let Some(bounds) = this.preview_view.borrow().bounds else {
+                                return;
+                            };
+                            let anchor = (
+                                f32::from(event.position.x - bounds.origin.x),
+                                f32::from(event.position.y - bounds.origin.y),
+                            );
+                            let amount = match event.delta {
+                                ScrollDelta::Pixels(delta) => f32::from(delta.y) * 0.01,
+                                ScrollDelta::Lines(delta) => delta.y * 0.12,
+                            };
+                            this.zoom_preview((-amount).exp2(), Some(anchor), cx);
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                        let Some(bounds) = this.preview_view.borrow().bounds else {
+                            return;
+                        };
+                        let anchor = (
+                            f32::from(event.position.x - bounds.origin.x),
+                            f32::from(event.position.y - bounds.origin.y),
+                        );
+                        this.zoom_preview((1.0 + event.delta).max(0.1), Some(anchor), cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.preview_focus_handle.focus(window, cx);
+                            if this.preview_view.borrow().zoom > event_view::MIN_ZOOM {
+                                this.preview_view.borrow_mut().drag_origin =
+                                    Some((f32::from(event.position.x), f32::from(event.position.y)));
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if !event.dragging() {
+                            return;
+                        }
+                        let previous = this
+                            .preview_view
+                            .borrow_mut()
+                            .drag_origin
+                            .replace((f32::from(event.position.x), f32::from(event.position.y)));
+                        if let Some(previous) = previous {
+                            this.pan_preview(
+                                f32::from(event.position.x) - previous.0,
+                                f32::from(event.position.y) - previous.1,
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.preview_view.borrow_mut().drag_origin = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                        if event.click_count() >= 2 {
+                            this.fit_preview(cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if this.source == Source::Replay
+                            && !event.is_held
+                            && let Some(action) =
+                                this.playback_shortcuts().action_for(&event.keystroke)
+                        {
+                            this.dispatch_playback_shortcut(action, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        let step = if event.keystroke.modifiers.shift {
+                            120.0
+                        } else {
+                            40.0
+                        };
+                        match event.keystroke.key.as_str() {
+                            "escape" if this.preview_focus_mode => {
+                                this.preview_focus_mode = false;
+                                cx.notify();
+                            }
+                            "space" => this.toggle_preview(cx),
+                            "+" | "=" => this.zoom_preview(1.25, None, cx),
+                            "-" | "_" => this.zoom_preview(0.8, None, cx),
+                            "0" => this.fit_preview(cx),
+                            "left" => this.pan_preview(step, 0.0, cx),
+                            "right" => this.pan_preview(-step, 0.0, cx),
+                            "up" => this.pan_preview(0.0, step, cx),
+                            "down" => this.pan_preview(0.0, -step, cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
                     .child(
                         canvas(
                             move |_, _, _| {},
@@ -1602,22 +3795,25 @@ impl Render for CaptureWindow {
                                     );
                                     return;
                                 };
-                                let rect = if preferences.fit_to_window {
-                                    event_view::aspect_fit(
-                                        frame.width,
-                                        frame.height,
+                                let rect = {
+                                    let mut view = preview_view.borrow_mut();
+                                    view.bounds = Some(bounds);
+                                    view.frame_size = Some((frame.sensor_width, frame.sensor_height));
+                                    view.fit_to_window = preferences.fit_to_window;
+                                    view.clamp();
+                                    let Some(base) = view.base_rect(bounds) else {
+                                        return;
+                                    };
+                                    event_view::navigated_rect(
+                                        base,
                                         bounds.size.width.into(),
                                         bounds.size.height.into(),
+                                        view.zoom,
+                                        view.pan.0,
+                                        view.pan.1,
                                     )
-                                } else {
-                                    Some(event_view::FitRect {
-                                        x: 0.0,
-                                        y: 0.0,
-                                        width: bounds.size.width.into(),
-                                        height: bounds.size.height.into(),
-                                    })
                                 };
-                                if let Some(rect) = rect {
+                                {
                                     let image_bounds = Bounds::new(
                                         bounds.origin + point(px(rect.x), px(rect.y)),
                                         size(px(rect.width), px(rect.height)),
@@ -1634,10 +3830,8 @@ impl Render for CaptureWindow {
                                             preview_textures
                                                 .borrow_mut()
                                                 .record_painted(Some(frame.clone()));
-                                            let changed = {
-                                                let mut errors = preview_errors.borrow_mut();
-                                                errors.paint.take().is_some()
-                                            };
+                                            let changed =
+                                                preview_errors.borrow_mut().clear_paint();
                                             if changed {
                                                 cx.notify(view_id);
                                             }
@@ -1652,7 +3846,7 @@ impl Render for CaptureWindow {
                                                     std::sync::Arc::ptr_eq(requested, &frame)
                                                 });
                                             if is_requested {
-                                                let _ = telemetry.update(cx, |panel, cx| {
+                                                telemetry.update(cx, |panel, cx| {
                                                     panel.observe_painted_frame(
                                                         preview_source,
                                                         frame.sequence,
@@ -1695,11 +3889,11 @@ impl Render for CaptureWindow {
                                             let message = error.to_string();
                                             let changed = {
                                                 let mut errors = preview_errors.borrow_mut();
-                                                if errors.paint.as_deref() == Some(message.as_str())
+                                                if errors.paint_message() == Some(message.as_str())
                                                 {
                                                     false
                                                 } else {
-                                                    errors.paint = Some(message);
+                                                    errors.set_paint(message);
                                                     true
                                                 }
                                             };
@@ -1713,41 +3907,385 @@ impl Render for CaptureWindow {
                         )
                         .size_full(),
                     )
+                    .when(
+                        preview_frame.is_none() && s.phase != Phase::Error,
+                        |image| {
+                            image.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .px_4()
+                                            .py_2()
+                                            .rounded_md()
+                                            .bg(rgb(p.surface))
+                                            .border_1()
+                                            .border_color(rgb(p.border))
+                                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                                            .text_color(rgb(p.secondary))
+                                            .child(if active {
+                                                "Waiting for events…"
+                                            } else {
+                                                "Preview is off"
+                                            }),
+                                    ),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_2()
+                            .right_2()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .p_1()
+                            .rounded_md()
+                            .bg(rgb(p.surface))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .child(button(
+                                "preview-zoom-out",
+                                "−",
+                                p,
+                                false,
+                                cx.listener(|this, _, _, cx| this.zoom_preview(0.8, None, cx)),
+                                self.preview_view.borrow().zoom > event_view::MIN_ZOOM,
+                            )
+                            .aria_label("Zoom out")
+                            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT)))
+                            .child(
+                                div()
+                                    .min_w(px(46.0))
+                                    .text_align(TextAlign::Center)
+                                    .font_family(ui_design::METRIC_FONT_FAMILY)
+                                    .text_size(px(ui_design::METRIC_FONT_SIZE))
+                                    .child(format!("{preview_zoom_percent}%")),
+                            )
+                            .child(button(
+                                "preview-zoom-in",
+                                "+",
+                                p,
+                                false,
+                                cx.listener(|this, _, _, cx| this.zoom_preview(1.25, None, cx)),
+                                self.preview_view.borrow().zoom < event_view::MAX_ZOOM,
+                            )
+                            .aria_label("Zoom in")
+                            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT)))
+                            .child(button(
+                                "preview-fit",
+                                "Fit",
+                                p,
+                                false,
+                                cx.listener(|this, _, _, cx| this.fit_preview(cx)),
+                                self.preview_view.borrow().zoom > event_view::MIN_ZOOM
+                                    || self.preview_view.borrow().pan != (0.0, 0.0),
+                            )
+                            .aria_label("Fit event preview")
+                            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT)))
+                            .when(focus_mode, |bar| bar.child(focus_exit)),
+                    )
+                    .when(!layout.rails, |image| {
+                        image.child(
+                            div()
+                                .absolute()
+                                .bottom_2()
+                                .left_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(p.surface))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(p.secondary))
+                                .child("Scroll to zoom · Drag to pan · Double-click to fit"),
+                        )
+                    })
                     .when_some(self.layout_observations.clone(), |image, observations| {
                         image.child(layout_marker("event-image", observations))
                     }),
             )
-            .when(
-                !layout.compact_preview && self.source != Source::Replay,
-                |preview| preview.child(preview_legend),
+            .when(!focus_mode, |preview| preview.child(preview_footer))
+            .when_some(self.layout_observations.clone(), |preview, observations| {
+                preview.child(layout_marker("preview-card", observations))
+            });
+
+        let recording_phase = self.command_state.recording_phase();
+        let recording_file = self
+            .command_state
+            .recording_path()
+            .and_then(|path| Path::new(path).file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let recording = RecordingPresentation::from_state(
+            recording_phase,
+            active,
+            recording_file.as_deref(),
+            self.pending_recording_path.as_deref(),
+            &output_folder_name,
+        );
+        let recording_status_color = recording.tone.color(p);
+        let recording_note = recording.note;
+        let can_name_recording = recording.editable;
+        let recording_name = recording.name.clone();
+        let recording_file_context = recording.context.clone();
+        let pending_name_editing = self
+            .inline_name_edit
+            .is_editing(InlineNameTarget::NextRecording);
+        let pending_name_input = if pending_name_editing {
+            self.inline_name_edit
+                .payload()
+                .map(|session| session.input.clone())
+        } else {
+            None
+        };
+        let pending_name_error = if pending_name_editing {
+            self.inline_name_edit.error().map(str::to_owned)
+        } else {
+            None
+        };
+        let recording_name_body = if let Some(input) = pending_name_input {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child("FILE NAME"),
+                )
+                .child(input)
+                .when_some(pending_name_error, |column, error| {
+                    column.child(
+                        div()
+                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                            .text_color(rgb(p.danger))
+                            .child(error),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child(InlineNameTarget::NextRecording.cancel_hint()),
+                )
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child("FILE NAME"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(recording_name),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child(recording_file_context),
+                )
+        };
+        let recording_name_row = div()
+            .id("recording-name-action")
+            .tab_index(0)
+            .tab_stop(can_name_recording && !pending_name_editing)
+            .role(if pending_name_editing {
+                Role::Group
+            } else {
+                Role::Button
+            })
+            .aria_label(if pending_name_editing {
+                "Recording file name editor"
+            } else {
+                "Recording file name"
+            })
+            .aria_keyshortcuts("Enter Space")
+            .focus_visible(|style| style.border_color(rgb(p.accent)))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(p.control_border))
+            .bg(rgb(p.inset))
+            .when(can_name_recording && !pending_name_editing, |row| {
+                row.cursor_pointer()
+                    .hover(|style| style.border_color(rgb(p.accent)).bg(rgb(p.surface)))
+            })
+            .child(recording_name_body)
+            .when(!pending_name_editing, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(rems(ui_design::SECTION_TEXT_REM))
+                        .text_color(rgb(if can_name_recording {
+                            p.accent
+                        } else {
+                            p.disabled_text
+                        }))
+                        .child("✎"),
+                )
+            })
+            .when(can_name_recording && !pending_name_editing, |row| {
+                row.aria_description("Choose the file name for the next recording")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.begin_pending_recording_name(window, cx)
+                    }))
+            });
+        let calibration_status = self.calibrated_recording_status();
+        let calibration_warning = (self.source == Source::Camera
+            && !calibrated_active
+            && !s.hot_pixel_calibration.is_current())
+        .then_some("No current hot-pixel mask. Hot pixels stay unmasked in the recording.");
+        let recording_status_block = ui_design::text_stack()
+            .id("recording-status")
+            .debug_selector(|| "recording-status".to_owned())
+            .role(Role::Status)
+            .aria_label(recording_status_text.clone())
+            .child(
+                ui_design::single_line(recording_status_text.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(recording_status_color)),
+            )
+            .when(recording_live, |status| {
+                status.child(
+                    ui_design::single_line(format!("Elapsed {recording_elapsed_label}"))
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary)),
+                )
+            });
+        let recording_controls = card(card_title("Recording"), p)
+            .child(recording_name_row)
+            .child(recording_status_block)
+            .child(record_toggle)
+            .child(calibrate_toggle.w_full())
+            .when_some(calibration_status, |card, status| {
+                card.child(quiet_caption(status, p))
+            })
+            .when_some(calibration_warning, |card, warning| {
+                card.child(quiet_caption(warning, p))
+            })
+            .child(
+                ui_design::action_row()
+                    .child(
+                        button(
+                            "choose-folder",
+                            "Change Folder",
+                            p,
+                            false,
+                            cx.listener(|this, _, _, cx| this.choose_output(cx)),
+                            !active,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        button(
+                            "open-output-folder",
+                            "Open Folder",
+                            p,
+                            false,
+                            cx.listener(|this, _, _, cx| this.output_folder(cx)),
+                            true,
+                        )
+                        .flex_1(),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                    .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                    .text_color(rgb(p.secondary))
+                    .child(recording_note),
+            )
+            .when_some(
+                self.layout_observations.clone(),
+                |controls, observations| {
+                    controls.child(layout_marker("session-controls", observations))
+                },
             );
 
         let telemetry_summary_text = self.telemetry.read(cx).compact_summary();
+        let telemetry_parts = telemetry_summary_text
+            .split(" · ")
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let telemetry_summary = div()
             .id("telemetry-summary")
             .w_full()
             .min_w_0()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
+            .items_stretch()
             .gap_2()
             .px_3()
-            .py_1()
+            .py_2()
             .bg(rgb(p.surface))
             .border_1()
             .border_color(rgb(p.border))
             .rounded_md()
             .child(
                 div()
-                    .flex_1()
+                    .w_full()
                     .min_w_0()
-                    .font_family(ui_design::METRIC_FONT_FAMILY)
-                    .text_size(px(ui_design::METRIC_FONT_SIZE))
-                    .line_height(px(20.))
-                    .text_color(rgb(p.secondary))
-                    .child(telemetry_summary_text),
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(telemetry_parts.into_iter().map(|part| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(p.inset))
+                            .font_family(ui_design::METRIC_FONT_FAMILY)
+                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                            .text_color(rgb(p.secondary))
+                            .child(part)
+                    })),
             )
-            .child(observe_layout(
+            .child(div().w_full().flex().justify_end().child(observe_layout(
                 button(
                     "telemetry-details-toggle",
                     telemetry_details_label(self.show_telemetry_details),
@@ -1758,7 +4296,7 @@ impl Render for CaptureWindow {
                 ),
                 "telemetry-details-toggle",
                 self.layout_observations.clone(),
-            ))
+            )))
             .when_some(self.layout_observations.clone(), |summary, observations| {
                 summary.child(layout_marker("telemetry-summary", observations))
             });
@@ -1771,12 +4309,9 @@ impl Render for CaptureWindow {
                 details.child(layout_marker("telemetry-details", observations))
             });
         let preview_error = self.preview_errors.borrow().message();
+        let preview_error_detail = self.preview_errors.borrow().detail();
         let preview_failed = preview_error.is_some();
         let command_message = self.command_state.message().map(str::to_owned);
-        let replay_error_presented_in_panel = self.source == Source::Replay
-            && replay_analysis_failure(self.source, &s).is_some()
-            && !preview_failed
-            && !self.command_state.has_error();
         let session_diagnostic = session_diagnostics::SessionDiagnostic::primary(&s.session_errors)
             .cloned()
             .or_else(|| {
@@ -1784,6 +4319,65 @@ impl Render for CaptureWindow {
                     session_diagnostics::SessionDiagnostic::from_terminal(s.source, &s.message)
                 })
             });
+        let mut detail_parts = Vec::new();
+        if !self.status.is_empty() {
+            detail_parts.push(self.status.clone());
+        }
+        if !s.message.is_empty()
+            && !detail_parts
+                .iter()
+                .any(|part| part.contains(s.message.as_str()))
+        {
+            detail_parts.push(s.message.clone());
+        }
+        if let Some(message) = command_message.as_ref()
+            && !detail_parts
+                .iter()
+                .any(|part| part.contains(message.as_str()))
+        {
+            detail_parts.push(message.clone());
+        }
+        if let Some(detail) = preview_error_detail.as_ref()
+            && !detail_parts
+                .iter()
+                .any(|part| part.contains(detail.as_str()))
+        {
+            detail_parts.push(detail.clone());
+        }
+        if let Some(warning) = self.settings_load_warning.as_ref()
+            && !detail_parts
+                .iter()
+                .any(|part| part.contains(warning.as_str()))
+        {
+            detail_parts.push(format!("Settings: {warning}"));
+        }
+        let session_detail_text = detail_parts.join("\n");
+        let session_details_available = !session_detail_text.is_empty() || s.diagnostics.is_some();
+        let status_text = if let Some(error) = preview_error {
+            error
+        } else if s.phase == Phase::Error {
+            "Session failed. Check the details, then try again.".to_owned()
+        } else if let Some(message) = command_message
+            .as_deref()
+            .filter(|_| self.command_state.has_error())
+        {
+            command_error_recovery(message)
+        } else if (s.phase == Phase::Idle
+            || (self.source == Source::Replay && s.phase == Phase::Completed))
+            && !self.status.is_empty()
+        {
+            self.status.clone()
+        } else {
+            phase.to_owned()
+        };
+        let status_symbol =
+            if s.phase == Phase::Error || preview_failed || self.command_state.has_error() {
+                "!"
+            } else if active {
+                "●"
+            } else {
+                "○"
+            };
         let session_message = if let Some(diagnostic) = session_diagnostic {
             let camera_disconnected =
                 diagnostic.kind == session_diagnostics::DiagnosticKind::CameraUnavailable;
@@ -1792,9 +4386,9 @@ impl Render for CaptureWindow {
                 button(
                     "session-error-details-toggle",
                     if self.show_error_details {
-                        "Hide details"
+                        "Hide Details"
                     } else {
-                        "Show details"
+                        "Show Details"
                     },
                     p,
                     false,
@@ -1810,7 +4404,7 @@ impl Render for CaptureWindow {
             let copy_button = observe_layout(
                 button(
                     "session-error-copy",
-                    "Copy details",
+                    "Copy Details",
                     p,
                     false,
                     cx.listener(|this, _, _, cx| this.copy_session_error_details(cx)),
@@ -1822,9 +4416,9 @@ impl Render for CaptureWindow {
             let retry_button = observe_layout(
                 button(
                     "session-error-retry",
-                    "Retry camera",
+                    "Retry Camera",
                     p,
-                    true,
+                    false,
                     cx.listener(|this, _, _, cx| this.retry_camera(cx)),
                     retry_enabled,
                 )
@@ -1847,6 +4441,7 @@ impl Render for CaptureWindow {
                 .child(copy_button);
             let panel = div()
                 .id("session-error-panel")
+                .role(Role::Alert)
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -1865,8 +4460,10 @@ impl Render for CaptureWindow {
                 .child(
                     div()
                         .id("session-error-title")
+                        .text_size(rems(ui_design::SECTION_TEXT_REM))
+                        .line_height(rems(ui_design::SECTION_LINE_HEIGHT_REM))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(diagnostic.title()),
+                        .child(format!("! {}", diagnostic.title())),
                 )
                 .when(!camera_disconnected, |panel| {
                     panel.child(div().id("session-error-cause").child(diagnostic.cause()))
@@ -1887,8 +4484,8 @@ impl Render for CaptureWindow {
                             .max_h(px(120.))
                             .overflow_y_scroll()
                             .font_family(ui_design::METRIC_FONT_FAMILY)
-                            .text_size(px(ui_design::METRIC_FONT_SIZE))
-                            .line_height(px(18.))
+                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
                             .text_color(rgb(p.secondary))
                             .child(diagnostic.display_detail())
                             .when_some(
@@ -1907,6 +4504,7 @@ impl Render for CaptureWindow {
                 });
             div()
                 .id("session-status")
+                .role(Role::Status)
                 .w_full()
                 .min_w_0()
                 .child(panel)
@@ -1914,10 +4512,77 @@ impl Render for CaptureWindow {
                     status.child(layout_marker("session-status", observations))
                 })
         } else {
+            let details_toggle = session_details_available.then(|| {
+                observe_layout(
+                    button(
+                        "session-details-toggle",
+                        session_details_label(self.show_session_details),
+                        p,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_session_details = !this.show_session_details;
+                            cx.notify();
+                        }),
+                        true,
+                    )
+                    .role(Role::Button)
+                    .aria_expanded(self.show_session_details),
+                    "session-details-toggle",
+                    self.layout_observations.clone(),
+                )
+            });
+            let details_panel =
+                (self.show_session_details && session_details_available).then(|| {
+                    div()
+                        .id("session-details")
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .rounded_md()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Session details"),
+                        )
+                        .child(
+                            div()
+                                .id("session-details-text")
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(120.))
+                                .overflow_y_scroll()
+                                .font_family(ui_design::METRIC_FONT_FAMILY)
+                                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(p.secondary))
+                                .child(session_detail_text.clone()),
+                        )
+                        .child(div().flex().flex_wrap().gap_2().child(button(
+                            "session-details-copy",
+                            "Copy Diagnostics",
+                            p,
+                            false,
+                            cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)),
+                            true,
+                        )))
+                        .when_some(self.layout_observations.clone(), |details, observations| {
+                            details.child(layout_marker("session-details-bounds", observations))
+                        })
+                });
             div()
                 .id("session-status")
+                .role(Role::Status)
                 .w_full()
                 .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_2()
                 .text_color(rgb(
                     if s.phase == Phase::Error || preview_failed || self.command_state.has_error() {
                         p.danger
@@ -1925,83 +4590,387 @@ impl Render for CaptureWindow {
                         p.secondary
                     },
                 ))
-                .child(preview_error.unwrap_or_else(|| {
-                    command_message.unwrap_or_else(|| {
-                        if self.status.is_empty() {
-                            s.message.clone()
-                        } else {
-                            self.status.clone()
-                        }
-                    })
-                }))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(format!("{status_symbol} {status_text}")),
+                )
+                .when_some(details_toggle, |status, details_toggle| {
+                    status.child(ui_design::action_row().child(details_toggle))
+                })
+                .when_some(details_panel, |status, details_panel| {
+                    status.child(details_panel)
+                })
                 .when_some(self.layout_observations.clone(), |status, observations| {
                     status.child(layout_marker("session-status", observations))
                 })
         };
-        let camera_error = self.source == Source::Camera && s.phase == Phase::Error;
-        let mut session_message = Some(session_message);
-        let mut details = div()
+        let settings_notice = self.settings_load_warning.as_ref().map(|_| {
+            div()
+                .id("settings-warning")
+                .w_full()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .bg(rgb(p.surface))
+                .border_1()
+                .border_color(rgb(p.warning))
+                .rounded_md()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .text_color(rgb(p.text))
+                        .child("Settings couldn't be loaded. Defaults are active."),
+                )
+                .child(ui_design::action_row().child(button(
+                    "settings-warning-open",
+                    "Review Settings",
+                    p,
+                    false,
+                    cx.listener(|this, _, _, cx| this.show_settings(cx)),
+                    true,
+                )))
+        });
+        let replay_sections = if replay_mode && !focus_mode {
+            let panel = self.replay_analysis.clone();
+            Some(panel.update(cx, |panel, panel_cx| {
+                panel.render_sections(
+                    window,
+                    panel_cx,
+                    replay_analysis_ui::ReplaySectionLayout::Preview,
+                )
+            }))
+        } else {
+            None
+        };
+        let (
+            replay_transport,
+            replay_time_display,
+            replay_selection_controls,
+            replay_timeline,
+            replay_filters,
+            replay_export,
+            replay_rerun,
+        ) = match replay_sections {
+            Some(sections) => (
+                Some(sections.transport),
+                sections.time_display,
+                sections.selection,
+                Some(sections.timeline),
+                Some(sections.filters),
+                Some(sections.export),
+                Some(sections.rerun),
+            ),
+            None => (None, None, None, None, None, None, None),
+        };
+        let mut left_rail = div()
+            .id("shell-left-rail")
+            .role(Role::Group)
+            .aria_label("Source and session controls")
             .flex()
             .flex_col()
-            .gap_3()
-            .when(layout.compact_preview, |details| details.gap_2())
+            .gap(px(ui_design::RAIL_SECTION_GAP))
             .min_w_0()
-            .flex_1()
-            .when(self.source == Source::Replay, |details| {
-                details.h_full().min_h_0()
+            .p_3()
+            .bg(rgb(p.surface))
+            .border_1()
+            .border_color(rgb(p.border))
+            .rounded_lg()
+            .text_color(rgb(p.text));
+        if layout.rails {
+            left_rail = left_rail
+                .w(px(self.layout_state.width(RailSide::Left)))
+                .min_w(px(ui_design::RAIL_MIN_WIDTH))
+                .flex_shrink(0.0)
+                .h_full()
+                .min_h_0()
+                .overflow_y_scroll();
+        } else {
+            left_rail = left_rail.w_full();
+        }
+        let left_rail = left_rail
+            .child(rail_section_header(RailSide::Left, "SOURCE", p, cx))
+            .child(source_group)
+            .child(camera_connect_group)
+            .child(primary_capture)
+            .when(actions.open_recording.is_visible(), |rail| {
+                rail.child(rail_open)
+            })
+            .when_some(
+                actions
+                    .open_recording
+                    .blocked_reason()
+                    .filter(|_| actions.open_recording.is_visible()),
+                |rail, reason| rail.child(quiet_caption(reason, p)),
+            )
+            .when(actions.focus.is_visible(), |rail| {
+                rail.child(section_label("VIEW", p)).child(focus_toggle)
+            })
+            .when(self.source != Source::Replay, |rail| {
+                rail.child(recording_controls).child(setup)
+            })
+            .when(replay_mode, |rail| {
+                rail.child(section_label("CLIP & FILTERS", p))
+                    .when_some(replay_selection_controls, |rail, section| {
+                        rail.child(replay_section_slot(
+                            "replay-selection-slot",
+                            "replay-selection-mount",
+                            section,
+                            self.layout_observations.clone(),
+                        ))
+                    })
+                    .when_some(replay_filters, |rail, section| {
+                        rail.child(replay_section_slot(
+                            "replay-filter-slot",
+                            "replay-filter-mount",
+                            section,
+                            self.layout_observations.clone(),
+                        ))
+                    })
+                    .when_some(replay_export, |rail, section| {
+                        rail.child(replay_section_slot(
+                            "replay-export-slot",
+                            "replay-export-mount",
+                            section,
+                            self.layout_observations.clone(),
+                        ))
+                    })
             });
-        if camera_error && !replay_error_presented_in_panel {
-            if let Some(message) = session_message.take() {
-                details = details.child(message);
-            }
+        let left_rail = observe_layout(
+            left_rail,
+            "shell-left-rail",
+            self.layout_observations.clone(),
+        );
+        let mut right_rail = div()
+            .id("shell-right-rail")
+            .role(Role::Group)
+            .aria_label("Inspection, telemetry and diagnostics")
+            .flex()
+            .flex_col()
+            .gap(px(ui_design::RAIL_SECTION_GAP))
+            .min_w_0()
+            .p_3()
+            .bg(rgb(p.surface))
+            .border_1()
+            .border_color(rgb(p.border))
+            .rounded_lg()
+            .text_color(rgb(p.text));
+        if layout.rails {
+            right_rail = right_rail
+                .w(px(self.layout_state.width(RailSide::Right)))
+                .min_w(px(ui_design::RAIL_MIN_WIDTH))
+                .flex_shrink(0.0)
+                .h_full()
+                .min_h_0()
+                .overflow_y_scroll();
+        } else {
+            right_rail = right_rail.w_full();
         }
-        if self.show_event_view {
-            details = details.child(preview);
+        let right_rail = right_rail
+            .child(rail_section_header(RailSide::Right, "RERUN", p, cx))
+            .when_some(replay_rerun, |rail, section| {
+                rail.child(replay_section_slot(
+                    "replay-rerun-slot",
+                    "replay-rerun-mount",
+                    section,
+                    self.layout_observations.clone(),
+                ))
+            })
+            .when(self.source != Source::Replay, |rail| {
+                rail.child(rerun_toggle.w_full())
+                    .child(quiet_caption("Sends live events to Rerun.", p))
+            })
+            .child(section_label("TELEMETRY", p))
+            .child(telemetry_summary)
+            .when(self.show_telemetry_details, |rail| {
+                rail.child(telemetry_details)
+            })
+            .child(section_label("DIAGNOSTICS", p))
+            .child(session_message)
+            .when_some(settings_notice, |rail, notice| rail.child(notice));
+        let right_rail = observe_layout(
+            right_rail,
+            "shell-right-rail",
+            self.layout_observations.clone(),
+        );
+        let mut center = div()
+            .id("shell-center")
+            .role(Role::Group)
+            .aria_label("Event preview and replay timeline")
+            .flex()
+            .flex_col()
+            .gap(px(0.0))
+            .min_w_0()
+            .min_h_0();
+        if layout.rails {
+            center = center
+                .flex_basis(px(0.0))
+                .flex_grow(ui_design::PREVIEW_FLEX_WEIGHT)
+                .flex_shrink(1.0)
+                .h_full()
+                .min_w(px(0.0));
+        } else {
+            center = center.w_full().flex_shrink_0();
         }
-        if self.source != Source::Replay {
-            if let Some(warning) = self.settings_load_warning.clone() {
-                details = details.child(
+        let preview_visible = self.show_event_view;
+        let center = center
+            .when(preview_visible, |center| center.child(preview))
+            .when_some(replay_transport, |center, transport| {
+                let mut controls = div()
+                    .id("replay-controls-card")
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .bg(rgb(p.surface))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .rounded_lg();
+                if replay_time_display.is_some() || replay_actions.is_some() {
+                    controls = controls.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .when_some(replay_time_display, |row, time| row.child(time))
+                            .child(div().flex_1())
+                            .when_some(replay_actions, |row, actions| row.child(actions)),
+                    );
+                }
+                if let Some(section) = replay_timeline {
+                    controls = controls.child(replay_section_slot(
+                        "replay-timeline-slot",
+                        "replay-timeline-mount",
+                        section,
+                        self.layout_observations.clone(),
+                    ));
+                }
+                controls = controls.child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_color(rgb(p.danger))
-                        .child(format!("Preferences warning: {warning}")),
+                        .flex()
+                        .justify_center()
+                        .child(transport),
                 );
+                center.child(controls)
+            });
+        let center = observe_layout(center, "shell-center", self.layout_observations.clone());
+        let body = if focus_mode {
+            div()
+                .id("capture-body")
+                .role(Role::Main)
+                .aria_label("Event preview")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .p_2()
+                .child(center)
+                .when_some(self.layout_observations.clone(), |body, observations| {
+                    body.child(layout_marker("capture-body", observations))
+                })
+        } else if layout.rails {
+            let mut row = div()
+                .id("capture-body")
+                .role(Role::Main)
+                .aria_label("Capture workspace")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_stretch()
+                .overflow_hidden()
+                .gap(px(0.0))
+                .p(px(ui_design::VIEWPORT_INSET));
+            if self.layout_state.is_collapsed(RailSide::Left) {
+                row = row.child(collapsed_rail(
+                    RailSide::Left,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.layout_state.toggle_collapsed(RailSide::Left, false);
+                        cx.notify();
+                    }),
+                ));
+            } else {
+                row = row
+                    .child(left_rail)
+                    .child(split_handle(RailSide::Left, p, cx));
             }
-            if !camera_error {
-                details = details.child(telemetry_summary);
+            row = row.child(center);
+            if self.layout_state.is_collapsed(RailSide::Right) {
+                row = row.child(collapsed_rail(
+                    RailSide::Right,
+                    p,
+                    cx.listener(|this, _, _, cx| {
+                        this.layout_state.toggle_collapsed(RailSide::Right, false);
+                        cx.notify();
+                    }),
+                ));
+            } else {
+                row = row
+                    .child(split_handle(RailSide::Right, p, cx))
+                    .child(right_rail);
             }
-        }
-        if !camera_error && !replay_error_presented_in_panel {
-            if let Some(message) = session_message.take() {
-                details = details.child(message);
-            }
-        }
-        if self.source != Source::Replay && !camera_error && self.show_telemetry_details {
-            details = details.child(telemetry_details);
-        }
-        let workspace = if self.source == Source::Replay {
-            details
-        } else if layout.side_panel {
-            div().flex().gap_4().items_start().child(details).child(
-                div()
-                    .w(px(ui_design::SETUP_SIDEBAR_WIDTH))
-                    .flex_shrink_0()
-                    .child(setup),
-            )
+            row.when_some(self.layout_observations.clone(), |body, observations| {
+                body.child(layout_marker("capture-body", observations))
+            })
         } else {
-            div().flex().flex_col().gap_3().child(details).child(setup)
+            div()
+                .id("capture-body")
+                .role(Role::Main)
+                .aria_label("Capture workspace")
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p(px(ui_design::VIEWPORT_INSET))
+                .child(
+                    div()
+                        .id("capture-scroll")
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(ui_design::RAIL_SECTION_GAP))
+                        .child(center)
+                        .child(left_rail)
+                        .child(right_rail)
+                        .when_some(self.layout_observations.clone(), |scroll, observations| {
+                            scroll.child(layout_marker("capture-scroll", observations))
+                        }),
+                )
+                .when_some(self.layout_observations.clone(), |body, observations| {
+                    body.child(layout_marker("capture-body", observations))
+                })
         };
-        let workspace_content = div()
-            .w_full()
-            .p_3()
-            .when(self.source == Source::Replay, |content| content.h_full())
-            .child(workspace);
 
         div()
             .id("capture-root")
+            .role(Role::Application)
+            .aria_label("Prophesee Capture")
             .track_focus(&self.focus_handle)
             .tab_group()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if this.source != Source::Replay || event.is_held {
+                    return;
+                }
+                if this.inline_name_edit.target().is_some()
+                    || this.replay_analysis.read(cx).text_entry_active()
+                {
+                    return;
+                }
+                if let Some(action) = this.playback_shortcuts().action_for(&event.keystroke) {
+                    this.dispatch_playback_shortcut(action, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift {
@@ -2017,39 +4986,23 @@ impl Render for CaptureWindow {
             .h(window.viewport_size().height)
             .bg(rgb(p.background))
             .text_color(rgb(p.text))
-            .font_family("Helvetica")
-            .text_size(px(ui_design::FONT_SIZE))
-            .line_height(px(21.))
+            .font_family(ui_design::SYSTEM_FONT_FAMILY)
+            .text_size(rems(ui_design::BODY_TEXT_REM))
+            .line_height(rems(ui_design::BODY_LINE_HEIGHT_REM))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(div().w_full().p_3().pb_0().flex_shrink_0().child(top_bar))
-            .child(
-                div()
-                    .id("capture-body")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .items_stretch()
-                    .overflow_hidden()
-                    .gap_4()
-                    .child(
-                        div()
-                            .id("capture-scroll")
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(workspace_content)
-                            .when_some(self.layout_observations.clone(), |scroll, observations| {
-                                scroll.child(layout_marker("capture-scroll", observations))
-                            }),
-                    )
-                    .when_some(self.layout_observations.clone(), |body, observations| {
-                        body.child(layout_marker("capture-body", observations))
-                    }),
-            )
+            .when(!focus_mode, |root| {
+                root.child(
+                    div()
+                        .w_full()
+                        .p(px(ui_design::VIEWPORT_INSET))
+                        .pb_0()
+                        .flex_shrink_0()
+                        .child(top_bar),
+                )
+            })
+            .child(body)
             .child(
                 div()
                     .id("replay-drop-feedback")
@@ -2075,9 +5028,9 @@ impl Render for CaptureWindow {
                             .flex_col()
                             .items_center()
                             .gap_2()
-                            .child("Drop one MCAP recording to replay")
+                            .child("Drop one MCAP or raw EVT3 recording to replay")
                             .child(div().text_color(rgb(p.secondary)).child(
-                                "Directories, multiple files, and other formats are not supported.",
+                                "Folders, multiple files and other formats are not supported.",
                             )),
                     )
                     .drag_over::<ExternalPaths>(|style, _, _, _| style.visible()),
@@ -2092,6 +5045,16 @@ impl Render for CaptureWindow {
             )
             .on_action(
                 cx.listener(|this, _: &app_menu::OpenRecording, _, cx| this.open_recording(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &app_menu::OpenRecordingContext, _, cx| {
+                    this.open_recording_context(cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &app_menu::InspectRecordingProvenance, _, cx| {
+                    this.choose_recording_provenance(cx)
+                }),
             )
             .on_action(cx.listener(|this, _: &app_menu::OpenRerun, _, cx| this.toggle_rerun(cx)))
             .on_action(cx.listener(|this, _: &app_menu::StartCamera, _, cx| this.start_camera(cx)))
@@ -2119,10 +5082,10 @@ impl Render for CaptureWindow {
                 cx.listener(|this, _: &app_menu::CopyDiagnostics, _, cx| this.copy_diagnostics(cx)),
             )
             .on_action(cx.listener(|this, _: &app_menu::CloseWindow, window, cx| {
-                this.close_when_stopped(window, cx, false)
+                this.close_when_stopped(window, cx, ShutdownIntent::CloseWindow)
             }))
             .on_action(cx.listener(|this, _: &app_menu::QuitApp, window, cx| {
-                this.close_when_stopped(window, cx, true)
+                this.close_when_stopped(window, cx, ShutdownIntent::QuitApplication)
             }))
             .on_action(cx.listener(|_, _: &app_menu::HideApp, _, cx| cx.hide()))
             .on_action(cx.listener(|_, _: &app_menu::HideOthers, _, cx| cx.hide_other_apps()))
@@ -2138,6 +5101,23 @@ impl Render for CaptureWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingRenameOutcome {
+    Applied,
+    Rejected,
+}
+
+fn normalize_mcap_destination(mut path: PathBuf) -> PathBuf {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcap"))
+    {
+        path.set_extension("mcap");
+    }
+    path
+}
+
 fn display<T: std::fmt::Display>(value: Option<T>) -> String {
     value
         .map(|value| value.to_string())
@@ -2146,9 +5126,92 @@ fn display<T: std::fmt::Display>(value: Option<T>) -> String {
 
 fn telemetry_details_label(showing: bool) -> &'static str {
     if showing {
-        "Hide detailed telemetry"
+        "Hide Metrics"
     } else {
-        "Show detailed telemetry"
+        "Show All Metrics"
+    }
+}
+
+fn session_details_label(showing: bool) -> &'static str {
+    if showing {
+        "Hide Details"
+    } else {
+        "Show Details"
+    }
+}
+
+fn section_label(text: &'static str, p: ui_design::Palette) -> Div {
+    div()
+        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(p.secondary))
+        .child(text)
+}
+
+fn quiet_caption(text: impl IntoElement, p: ui_design::Palette) -> Div {
+    div()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+        .text_color(rgb(p.secondary))
+        .child(text)
+}
+
+fn status_chip(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    color: u32,
+    p: ui_design::Palette,
+) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .role(Role::Status)
+        .aria_label(label.clone())
+        .aria_description(description)
+        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+        .px_2()
+        .py_1()
+        .flex()
+        .items_center()
+        .border_1()
+        .border_color(rgb(color))
+        .rounded_md()
+        .bg(rgb(p.inset))
+        .text_color(rgb(color))
+        .child(label)
+}
+
+fn recording_context_summary(snapshot: &Snapshot) -> String {
+    if snapshot.recording_context_locked {
+        "Context frozen for this recording.".into()
+    } else if snapshot.recording_context.intent
+        == native_stream_types::recording_context::RecordingIntent::ResearchDeclared
+    {
+        "Next recording: research (operator-declared).".into()
+    } else {
+        "Next recording: bench capture.".into()
+    }
+}
+
+fn command_error_recovery(message: &str) -> String {
+    let message = message
+        .trim()
+        .trim_end_matches('.')
+        .replace("backend failure", "failed");
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("recording") {
+        format!("{message}. Check the save folder, then try again.")
+    } else if lower.contains("rerun") || lower.contains("viewer") {
+        format!("{message}. Check the Rerun connection, then try again.")
+    } else if lower.contains("preview") {
+        format!("{message}. Restart the preview to try again.")
+    } else {
+        format!("{message}. Try again.")
     }
 }
 
@@ -2164,18 +5227,17 @@ fn layout_marker(name: &'static str, observations: LayoutObservations) -> impl I
     .h_full()
 }
 
-fn replay_panel_slot(
-    panel: Entity<replay_analysis_ui::ReplayAnalysisPanel>,
+fn replay_section_slot(
+    id: &'static str,
+    marker: &'static str,
+    section: AnyElement,
     observations: Option<LayoutObservations>,
 ) -> Stateful<Div> {
-    div()
-        .id("replay-analysis-slot")
-        .w_full()
-        .min_w_0()
-        .child(panel)
-        .when_some(observations, |slot, observations| {
-            slot.child(layout_marker("replay-panel-mount", observations))
-        })
+    observe_layout(
+        div().id(id).w_full().min_w_0().child(section),
+        marker,
+        observations,
+    )
 }
 
 fn observe_layout(
@@ -2190,8 +5252,10 @@ fn observe_layout(
 
 fn card_title(title: &'static str) -> Div {
     div()
-        .text_size(px(16.))
-        .line_height(px(24.))
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(rems(ui_design::SECTION_TEXT_REM))
+        .line_height(rems(ui_design::SECTION_LINE_HEIGHT_REM))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }
@@ -2214,6 +5278,7 @@ fn card(title: impl IntoElement, p: ui_design::Palette) -> Div {
 fn source_choice(
     id: &'static str,
     label: &'static str,
+    description: &'static str,
     p: ui_design::Palette,
     selected: bool,
     enabled: bool,
@@ -2221,10 +5286,267 @@ fn source_choice(
 ) -> Stateful<Div> {
     button(id, label, p, selected, click, enabled)
         .role(Role::RadioButton)
+        .aria_description(description)
+        .aria_keyshortcuts("Enter Space")
+        .w_full()
+        .min_w_0()
+        .min_h(px(ui_design::CONTROL_MIN_HEIGHT))
         .aria_toggled(if selected {
             gpui::Toggled::True
         } else {
             gpui::Toggled::False
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayLoopPresentation {
+    label: &'static str,
+    accessible_label: &'static str,
+    toggled: gpui::Toggled,
+}
+
+fn replay_loop_presentation(checked: bool) -> ReplayLoopPresentation {
+    ReplayLoopPresentation {
+        label: ui_design::LOOP_REPLAY_LABEL,
+        accessible_label: "Loop playback over the selected In and Out points",
+        toggled: checked.into(),
+    }
+}
+
+fn replay_loop_toggle(
+    checked: bool,
+    enabled: bool,
+    p: ui_design::Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let presentation = replay_loop_presentation(checked);
+    div()
+        .id("replay-loop-toggle")
+        .debug_selector(|| "replay-loop-toggle".to_string())
+        .tab_index(0)
+        .tab_stop(enabled)
+        .role(Role::CheckBox)
+        .aria_label(presentation.accessible_label)
+        .aria_keyshortcuts("Enter Space")
+        .aria_toggled(presentation.toggled)
+        .focus_visible(|style| style.border_color(rgb(p.accent)))
+        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+        .px_3()
+        .py_0()
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_md()
+        .border_2()
+        .border_color(rgb(if enabled {
+            p.control_border
+        } else {
+            p.disabled
+        }))
+        .bg(rgb(if !enabled {
+            p.disabled
+        } else if checked {
+            p.accent
+        } else {
+            p.surface
+        }))
+        .text_color(rgb(if !enabled {
+            p.disabled_text
+        } else if checked {
+            p.on_accent
+        } else {
+            p.text
+        }))
+        .text_size(rems(ui_design::BODY_TEXT_REM))
+        .line_height(rems(ui_design::BODY_LINE_HEIGHT_REM))
+        .font_weight(FontWeight::MEDIUM)
+        .when(enabled, |element| {
+            element
+                .cursor_pointer()
+                .hover(|style| style.border_color(rgb(p.accent)))
+        })
+        .child(presentation.label)
+        .on_click(move |event, window, cx| {
+            if enabled {
+                click(event, window, cx);
+            }
+        })
+}
+
+fn split_handle(
+    side: RailSide,
+    p: ui_design::Palette,
+    cx: &mut Context<'_, CaptureWindow>,
+) -> Stateful<Div> {
+    let id = match side {
+        RailSide::Left => "left-rail-resize",
+        RailSide::Right => "right-rail-resize",
+    };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(ui_design::COLUMN_GUTTER_WIDTH))
+        .h_full()
+        .cursor(CursorStyle::ResizeLeftRight)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.layout_state
+                    .begin_drag(side, f32::from(event.position.x));
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            if !event.dragging() {
+                return;
+            }
+            this.layout_state.resize(
+                f32::from(window.viewport_size().width),
+                f32::from(event.position.x),
+            );
+            cx.notify();
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.layout_state.finish_drag();
+                cx.notify();
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.layout_state.finish_drag();
+                cx.notify();
+            }),
+        )
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            if event.click_count() < 2 {
+                return;
+            }
+            this.layout_state.reset_width(side);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .w(px(ui_design::RAIL_DIVIDER_WIDTH))
+                .h_full()
+                .bg(rgb(p.border)),
+        )
+        .hover(|style| style.bg(rgb(p.inset)))
+}
+
+fn rail_section_header(
+    side: RailSide,
+    label: &'static str,
+    p: ui_design::Palette,
+    cx: &Context<'_, CaptureWindow>,
+) -> Div {
+    let button_id = match side {
+        RailSide::Left => "left-rail-collapse",
+        RailSide::Right => "right-rail-collapse",
+    };
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(section_label(label, p))
+        .child(icon_button(
+            button_id,
+            side.collapse_label(),
+            side.collapse_glyph(),
+            p,
+            cx.listener(move |this, _, _, cx| {
+                this.layout_state.toggle_collapsed(side, true);
+                cx.notify();
+            }),
+            true,
+        ))
+}
+
+fn collapsed_rail(
+    side: RailSide,
+    p: ui_design::Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let container_id = match side {
+        RailSide::Left => "left-rail-collapsed",
+        RailSide::Right => "right-rail-collapsed",
+    };
+    let button_id = match side {
+        RailSide::Left => "left-rail-expand",
+        RailSide::Right => "right-rail-expand",
+    };
+    div()
+        .id(container_id)
+        .debug_selector(move || container_id.to_string())
+        .w(px(ui_design::COLLAPSED_RAIL_WIDTH))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt_3()
+        .bg(rgb(p.surface))
+        .border_1()
+        .border_color(rgb(p.border))
+        .rounded_md()
+        .child(icon_button(
+            button_id,
+            side.expand_label(),
+            side.expand_glyph(),
+            p,
+            click,
+            true,
+        ))
+}
+
+fn icon_button(
+    id: &'static str,
+    label: &'static str,
+    glyph: &'static str,
+    p: ui_design::Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    enabled: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .tab_index(0)
+        .tab_stop(enabled)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_keyshortcuts("Enter Space")
+        .focus_visible(|style| style.border_color(rgb(p.accent)))
+        .min_w(px(ui_design::ICON_BUTTON_MIN_SIZE))
+        .min_h(px(ui_design::ICON_BUTTON_MIN_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(p.control_border))
+        .bg(rgb(p.surface))
+        .text_color(rgb(p.text))
+        .text_size(rems(ui_design::SECTION_TEXT_REM))
+        .line_height(rems(ui_design::SECTION_LINE_HEIGHT_REM))
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.border_color(rgb(p.accent)))
+        })
+        .child(glyph)
+        .on_click(move |event, window, cx| {
+            if enabled {
+                click(event, window, cx);
+            }
         })
 }
 
@@ -2236,43 +5558,94 @@ fn button(
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     enabled: bool,
 ) -> Stateful<Div> {
+    button_toned(
+        id,
+        label,
+        p,
+        if primary {
+            ui_design::ButtonTone::Primary
+        } else {
+            ui_design::ButtonTone::Secondary
+        },
+        click,
+        enabled,
+    )
+}
+
+fn button_toned(
+    id: &'static str,
+    label: &'static str,
+    p: ui_design::Palette,
+    tone: ui_design::ButtonTone,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    enabled: bool,
+) -> Stateful<Div> {
     let (background, foreground) = if !enabled {
         (p.disabled, p.disabled_text)
-    } else if primary {
-        (p.accent, p.on_accent)
     } else {
-        (p.surface, p.text)
+        match tone {
+            ui_design::ButtonTone::Primary => (p.accent, p.on_accent),
+            ui_design::ButtonTone::Secondary => (p.surface, p.text),
+            ui_design::ButtonTone::Danger => (p.danger, p.on_danger),
+        }
     };
+    let focus_color = match tone {
+        ui_design::ButtonTone::Primary => p.on_accent,
+        ui_design::ButtonTone::Secondary => p.accent,
+        ui_design::ButtonTone::Danger => p.on_danger,
+    };
+    let emphasized = matches!(
+        tone,
+        ui_design::ButtonTone::Primary | ui_design::ButtonTone::Danger
+    );
     div()
         .id(id)
+        .debug_selector(move || id.to_string())
         .tab_index(0)
         .tab_stop(enabled)
         .role(Role::Button)
         .aria_label(label)
-        .focus_visible(|style| {
-            style.border_color(rgb(if primary { p.on_accent } else { p.accent }))
-        })
-        .min_h(px(38.))
-        .px_2()
-        .py_2()
+        .aria_keyshortcuts("Enter Space")
+        .focus_visible(|style| style.border_color(rgb(focus_color)))
+        .min_h(px(if emphasized {
+            ui_design::PRIMARY_CONTROL_MIN_HEIGHT
+        } else {
+            ui_design::CONTROL_MIN_HEIGHT
+        }))
+        .px_3()
+        .py_0()
+        .flex()
+        .flex_none()
+        .items_center()
         .rounded_md()
         .border_2()
-        .border_color(rgb(if primary && enabled {
-            p.accent
+        .border_color(rgb(if emphasized && enabled {
+            match tone {
+                ui_design::ButtonTone::Primary => p.accent,
+                ui_design::ButtonTone::Danger => p.danger,
+                ui_design::ButtonTone::Secondary => p.control_border,
+            }
         } else {
             p.control_border
         }))
         .bg(rgb(background))
         .text_color(rgb(foreground))
-        .text_size(px(ui_design::FONT_SIZE))
-        .line_height(px(21.))
+        .text_size(rems(ui_design::BODY_TEXT_REM))
+        .line_height(rems(ui_design::BODY_LINE_HEIGHT_REM))
         .font_weight(FontWeight::MEDIUM)
         .when(enabled, |button| {
             button
                 .cursor_pointer()
                 .hover(|style| style.border_color(rgb(p.accent)))
         })
-        .child(label)
+        .child(
+            div()
+                .min_w(px(0.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(label),
+        )
         .on_click(move |event, window, cx| {
             if enabled {
                 click(event, window, cx);
@@ -2281,8 +5654,140 @@ fn button(
 }
 
 #[cfg(test)]
+mod copy_tests {
+    use super::{
+        Snapshot, command_error_recovery, recording_context_summary, session_details_label,
+    };
+    use crate::capture_protocol::wire::RecordingPhase;
+    use crate::recording_presentation::recording_summary;
+    use native_stream_types::recording_context::RecordingIntent;
+
+    #[test]
+    fn recording_and_details_copy_stay_short_and_actionable() {
+        assert_eq!(
+            recording_summary(Some(RecordingPhase::Idle)),
+            "Not recording"
+        );
+        assert_eq!(
+            recording_summary(Some(RecordingPhase::Recording)),
+            "Recording"
+        );
+        assert_eq!(
+            recording_summary(Some(RecordingPhase::Flushing)),
+            "Saving recording…"
+        );
+        assert_eq!(
+            recording_summary(Some(RecordingPhase::Completed)),
+            "Recording saved"
+        );
+        assert_eq!(
+            recording_summary(Some(RecordingPhase::Failed)),
+            "Recording failed"
+        );
+        assert_eq!(session_details_label(false), "Show Details");
+        assert_eq!(session_details_label(true), "Hide Details");
+    }
+
+    #[test]
+    fn recording_details_summary_names_the_next_context_once() {
+        let mut snapshot = Snapshot::default();
+        assert_eq!(
+            recording_context_summary(&snapshot),
+            "Next recording: bench capture."
+        );
+        snapshot.recording_context.intent = RecordingIntent::ResearchDeclared;
+        assert_eq!(
+            recording_context_summary(&snapshot),
+            "Next recording: research (operator-declared)."
+        );
+        snapshot.recording_context_locked = true;
+        assert_eq!(
+            recording_context_summary(&snapshot),
+            "Context frozen for this recording."
+        );
+    }
+
+    #[test]
+    fn command_errors_end_with_a_recovery_step() {
+        assert!(
+            command_error_recovery("Recording backend failure: disk full")
+                .contains("Check the save folder")
+        );
+        assert!(
+            command_error_recovery("Rerun backend failure: offline")
+                .contains("Check the Rerun connection")
+        );
+        assert!(command_error_recovery("Preview command rejected").contains("Restart the preview"));
+        assert!(command_error_recovery("Unexpected failure").contains("Try again"));
+    }
+}
+
+#[cfg(test)]
+mod settings_shell_tests {
+    use super::{SettingsShell, settings, settings_window_size, ui_design};
+    use ::core::prelude::v1::test;
+    use gpui::{AppContext, TestAppContext, px, size};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn settings_window_size_follows_the_visible_frame_and_stays_bounded() {
+        let (small_width, small_height) = settings_window_size(640.0, 480.0);
+        assert_eq!(small_width, ui_design::SETTINGS_MIN_WIDTH);
+        assert_eq!(
+            small_height,
+            480.0 * ui_design::SETTINGS_PREFERRED_HEIGHT_RATIO
+        );
+        assert!(small_width <= 640.0);
+        assert!(small_height <= 480.0);
+        assert_eq!(
+            settings_window_size(0.0, f32::NAN),
+            (
+                ui_design::SETTINGS_MIN_WIDTH,
+                ui_design::SETTINGS_MIN_HEIGHT
+            )
+        );
+
+        let (large_width, large_height) = settings_window_size(3000.0, 2000.0);
+        assert_eq!(large_width, ui_design::SETTINGS_MAX_WIDTH);
+        assert_eq!(large_height, ui_design::SETTINGS_MAX_HEIGHT);
+        assert!(large_width < 3000.0 * 0.3);
+        assert!(large_height < 2000.0 * 0.5);
+    }
+
+    #[gpui::test]
+    async fn mounted_settings_shell_leaves_the_root_as_the_only_padded_surface(
+        cx: &mut TestAppContext,
+    ) {
+        let shared = Arc::new(Mutex::new(settings::Settings::default()));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.conf");
+        let (_shell, window_cx) = cx.add_window_view(move |window, view_cx| {
+            let settings = view_cx
+                .new(|cx| settings::SettingsWindow::new_with_path(shared, None, path, window, cx));
+            SettingsShell {
+                settings,
+                _bounds_subscription: None,
+            }
+        });
+        let handle = window_cx.windows()[0];
+        window_cx.simulate_window_resize(handle, size(px(520.), px(580.)));
+        window_cx.update(|window, app| window.draw(app).clear(app));
+        let shell = window_cx.debug_bounds("settings-shell").unwrap();
+        let root = window_cx.debug_bounds("settings-root").unwrap();
+        assert!((f32::from(shell.origin.x) - f32::from(root.origin.x)).abs() < 1.0);
+        assert!((f32::from(shell.origin.y) - f32::from(root.origin.y)).abs() < 1.0);
+        assert!((f32::from(shell.size.width) - f32::from(root.size.width)).abs() < 1.0);
+        assert!((f32::from(shell.size.height) - f32::from(root.size.height)).abs() < 1.0);
+    }
+}
+
+#[cfg(test)]
 #[path = "source_default_tests.rs"]
 mod source_default_tests;
+
+#[cfg(test)]
+#[path = "shell_layout_tests.rs"]
+mod shell_layout_tests;
 
 fn main() {
     let settings_path = settings::Settings::file_path();
@@ -2297,92 +5802,224 @@ fn main() {
             ),
         };
     let selected_source = source_from_default(settings_value.default_source);
+    let initial_window_size = settings_value.window_size;
+    let initial_theme = settings_value.theme;
     let settings = std::sync::Arc::new(std::sync::Mutex::new(settings_value));
     let global_capture =
         std::rc::Rc::new(std::cell::RefCell::new(None::<WindowHandle<CaptureWindow>>));
     let action_capture = global_capture.clone();
     gpui_platform::application().run(move |cx| {
-            cx.set_menus(app_menu::menus(false, false, false, false));
-            let capture = action_capture.clone();
-            cx.on_action(move |_: &app_menu::OpenSettings, cx| {
-                if let Some(handle) = *capture.borrow() {
-                    let _ = handle.update(cx, |this, _, cx| this.show_settings(cx));
-                }
-            });
-            let capture = action_capture.clone();
-            cx.on_action(move |_: &app_menu::QuitApp, cx| {
-                if let Some(handle) = *capture.borrow() {
-                    let _ = handle.update(cx, |this, window, cx| this.close_when_stopped(window, cx, true));
-                } else { cx.quit(); }
-            });
-            let capture = action_capture.clone();
-            cx.on_action(move |_: &app_menu::CloseWindow, cx| {
-                if let Some(handle) = *capture.borrow() {
-                    let _ = handle.update(cx, |this, window, cx| {
-                        let controls = *this.camera_controls_handle.borrow();
-                        if let Some(settings) = this.settings_handle.filter(|h| cx.active_window() == Some((*h).into())) {
-                            this.settings_handle = None;
-                            let _ = settings.update(cx, |_, window, _| window.remove_window());
-                            if runtime_probe::enabled() {
-                                runtime_probe::notify();
-                            }
-                        } else if let Some(controls) = controls.filter(|h| cx.active_window() == Some((*h).into())) {
-                            this.camera_controls_handle.borrow_mut().take();
-                            let _ = controls.update(cx, |_, window, _| window.remove_window());
-                        } else {
-                            this.close_when_stopped(window, cx, false);
-                        }
-                    });
-                }
-            });
-            cx.on_action(move |_: &app_menu::About, cx| {
-                if let Err(error) = app_info::open_about(cx) {
-                    eprintln!("Could not open About window: {error}");
-                }
-            });
-            cx.on_action(|_: &app_menu::HideApp, cx| cx.hide());
-            cx.on_action(|_: &app_menu::HideOthers, cx| cx.hide_other_apps());
-            cx.on_action(|_: &app_menu::ShowAll, cx| cx.unhide_other_apps());
-            macro_rules! capture_action {
-                ($action:ty, $body:expr) => {{
-                    let capture = action_capture.clone();
-                    cx.on_action(move |_: &$action, cx| {
-                        if let Some(handle) = *capture.borrow() {
-                            let _ = handle.update(cx, $body);
-                        }
-                    });
-                }};
+        cx.set_menus(app_menu::menus(&app_menu::MenuState::default()));
+        let capture = action_capture.clone();
+        cx.on_action(move |_: &app_menu::OpenSettings, cx| {
+            if let Some(handle) = *capture.borrow() {
+                let _ = handle.update(cx, |this, _, cx| this.show_settings(cx));
             }
-            capture_action!(app_menu::OpenRecording, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.open_recording(cx));
-            capture_action!(app_menu::OpenRerun, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.toggle_rerun(cx));
-            capture_action!(app_menu::StartCamera, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.start_camera(cx));
-            capture_action!(app_menu::StartSynthetic, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.start_demo(cx));
-            capture_action!(app_menu::StopAndSave, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.stop(cx));
-            capture_action!(app_menu::OpenOutputFolder, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.output_folder(cx));
-            capture_action!(app_menu::TogglePreview, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.toggle_preview(cx));
-            capture_action!(app_menu::ToggleEventView, |this: &mut CaptureWindow, _: &mut Window, cx: &mut Context<CaptureWindow>| { this.show_event_view = !this.show_event_view; cx.notify(); });
-            capture_action!(app_menu::FitPreview, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.fit_preview(cx));
-            capture_action!(app_menu::CopyDiagnostics, |this, _: &mut Window, cx: &mut Context<CaptureWindow>| this.copy_diagnostics(cx));
-            capture_action!(app_menu::ToggleFullScreen, |this: &mut CaptureWindow, window: &mut Window, cx: &mut Context<CaptureWindow>| { window.toggle_fullscreen(); this.full_screen = !this.full_screen; cx.notify(); });
-            cx.bind_keys([
-                KeyBinding::new("cmd-,", app_menu::OpenSettings, None),
-                KeyBinding::new("cmd-o", app_menu::OpenRecording, None),
-                KeyBinding::new("cmd-w", app_menu::CloseWindow, None),
-                KeyBinding::new("cmd-q", app_menu::QuitApp, None),
-                KeyBinding::new("cmd-c", app_menu::CopyDiagnostics, None),
-                KeyBinding::new("cmd-h", app_menu::HideApp, None),
-                KeyBinding::new("cmd-alt-h", app_menu::HideOthers, None),
-            ]);
+        });
+        let capture = action_capture.clone();
+        cx.on_action(move |_: &app_menu::QuitApp, cx| {
+            if let Some(handle) = *capture.borrow() {
+                let _ = handle.update(cx, |this, window, cx| {
+                    this.close_when_stopped(window, cx, ShutdownIntent::QuitApplication)
+                });
+            } else {
+                cx.quit();
+            }
+        });
+        let capture = action_capture.clone();
+        cx.on_action(move |_: &app_menu::CloseWindow, cx| {
+            if let Some(handle) = *capture.borrow() {
+                let _ = handle.update(cx, |this, window, cx| {
+                    let controls = *this.camera_controls_handle.borrow();
+                    if let Some(settings) = this
+                        .settings_handle
+                        .filter(|h| cx.active_window() == Some((*h).into()))
+                    {
+                        this.settings_handle = None;
+                        let _ = settings.update(cx, |_, window, _| window.remove_window());
+                        if runtime_probe::enabled() {
+                            runtime_probe::notify();
+                        }
+                    } else if let Some(controls) =
+                        controls.filter(|h| cx.active_window() == Some((*h).into()))
+                    {
+                        this.camera_controls_handle.borrow_mut().take();
+                        let _ = controls.update(cx, |_, window, _| window.remove_window());
+                    } else if let Some(context) = this
+                        .recording_context_handle
+                        .filter(|h| cx.active_window() == Some((*h).into()))
+                    {
+                        this.recording_context_handle = None;
+                        let _ = context.update(cx, |_, window, _| window.remove_window());
+                    } else if let Some(provenance) = this
+                        .provenance
+                        .active_handle()
+                        .filter(|h| cx.active_window() == Some((*h).into()))
+                    {
+                        this.provenance.clear_handle();
+                        let _ = provenance.update(cx, |_, window, _| window.remove_window());
+                    } else {
+                        this.close_when_stopped(window, cx, ShutdownIntent::CloseWindow);
+                    }
+                });
+            }
+        });
+        cx.on_action(move |_: &app_menu::About, cx| {
+            if let Err(error) = app_info::open_about(cx) {
+                eprintln!("Could not open About window: {error}");
+            }
+        });
+        cx.on_action(|_: &app_menu::HideApp, cx| cx.hide());
+        cx.on_action(|_: &app_menu::HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &app_menu::ShowAll, cx| cx.unhide_other_apps());
+        macro_rules! capture_action {
+            ($action:ty, $body:expr) => {{
+                let capture = action_capture.clone();
+                cx.on_action(move |_: &$action, cx| {
+                    if let Some(handle) = *capture.borrow() {
+                        let _ = handle.update(cx, $body);
+                    }
+                });
+            }};
+        }
+        capture_action!(app_menu::OpenRecording, |this,
+                                                  _: &mut Window,
+                                                  cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this.open_recording(cx));
+        capture_action!(app_menu::OpenRecordingContext, |this,
+                                                         _: &mut Window,
+                                                         cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this
+            .open_recording_context(cx));
+        capture_action!(app_menu::InspectRecordingProvenance, |this,
+                                                               _: &mut Window,
+                                                               cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this
+            .choose_recording_provenance(cx));
+        capture_action!(app_menu::OpenRerun, |this,
+                                              _: &mut Window,
+                                              cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this.toggle_rerun(cx));
+        capture_action!(app_menu::StartCamera, |this,
+                                                _: &mut Window,
+                                                cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this.start_camera(cx));
+        capture_action!(app_menu::StartSynthetic, |this,
+                                                   _: &mut Window,
+                                                   cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this.start_demo(cx));
+        capture_action!(app_menu::StopAndSave, |this,
+                                                _: &mut Window,
+                                                cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this.stop(cx));
+        capture_action!(app_menu::OpenOutputFolder, |this,
+                                                     _: &mut Window,
+                                                     cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this
+            .output_folder(cx));
+        capture_action!(app_menu::TogglePreview, |this,
+                                                  _: &mut Window,
+                                                  cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this.toggle_preview(cx));
+        capture_action!(app_menu::ToggleEventView, |this: &mut CaptureWindow,
+                                                    _: &mut Window,
+                                                    cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| {
+            this.show_event_view = !this.show_event_view;
+            cx.notify();
+        });
+        capture_action!(app_menu::FitPreview, |this,
+                                               _: &mut Window,
+                                               cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this.fit_preview(cx));
+        capture_action!(app_menu::ZoomInPreview, |this,
+                                                  _: &mut Window,
+                                                  cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this
+            .zoom_preview(1.25, None, cx));
+        capture_action!(app_menu::ZoomOutPreview, |this,
+                                                   _: &mut Window,
+                                                   cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this
+            .zoom_preview(0.8, None, cx));
+        capture_action!(app_menu::CopyDiagnostics, |this,
+                                                    _: &mut Window,
+                                                    cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| this
+            .copy_diagnostics(cx));
+        capture_action!(app_menu::ToggleFullScreen, |this: &mut CaptureWindow,
+                                                     window: &mut Window,
+                                                     cx: &mut Context<
+            '_,
+            CaptureWindow,
+        >| {
+            window.toggle_fullscreen();
+            this.full_screen = !this.full_screen;
+            cx.notify();
+        });
+        cx.on_action(|_: &app_menu::MinimizeWindow, cx| {
+            if let Some(handle) = cx.active_window() {
+                let _ = handle.update(cx, |_, window, _| window.minimize_window());
+            }
+        });
+        cx.on_action(|_: &app_menu::ZoomWindow, cx| {
+            if let Some(handle) = cx.active_window() {
+                let _ = handle.update(cx, |_, window, _| window.zoom_window());
+            }
+        });
+        cx.on_action(|_: &app_menu::BringAllToFront, cx| {
+            cx.activate(true);
+            if let Some(handle) = cx.active_window() {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
+        });
+        cx.bind_keys(app_menu::key_bindings());
         let camera_controls_handle: CameraControlsHandle =
             std::rc::Rc::new(std::cell::RefCell::new(None));
-        // No forced theme. The window's effective macOS appearance is the authority.
-        cx.set_window_appearance(None);
+        cx.set_window_appearance(initial_theme.appearance());
         cx.activate(true);
-        let main_handle = cx.open_window(
+        let display = display_capabilities::main_display();
+        let (window_width, window_height) = if display.visible_width as f32 >= ui_design::MIN_WIDTH
+            && display.visible_height as f32 >= ui_design::MIN_HEIGHT
+        {
+            initial_window_size.dimensions(display)
+        } else {
+            (ui_design::DEFAULT_WIDTH, ui_design::DEFAULT_HEIGHT)
+        };
+        let main_handle = gpui_task::open_window_now(
+            cx,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(ui_design::DEFAULT_WIDTH), px(ui_design::DEFAULT_HEIGHT)),
+                    size(px(window_width), px(window_height)),
                     cx,
                 ))),
                 window_min_size: Some(size(px(ui_design::MIN_WIDTH), px(ui_design::MIN_HEIGHT))),
@@ -2403,7 +6040,7 @@ fn main() {
                             px(24.),
                             &[TextRun {
                                 len: text.len(),
-                                font: font("Helvetica"),
+                                font: font(ui_design::SYSTEM_FONT_FAMILY),
                                 color: white(),
                                 ..Default::default()
                             }],
@@ -2421,14 +6058,16 @@ fn main() {
                         eprintln!("GPUI text backend: PASS, {} distinct glyphs", glyphs.len());
                     }
                     let supervisor = Supervisor::new();
-                    let replay_analysis = cx.new(|cx| replay_analysis_ui::ReplayAnalysisPanel::new(cx));
+                    let replay_analysis = cx.new(replay_analysis_ui::ReplayAnalysisPanel::new);
                     let closing_native_jobs = replay_analysis.read(cx).native_jobs();
                     let closing_supervisor = supervisor.clone();
                     let close_state =
-                        std::rc::Rc::new(std::cell::RefCell::new(CloseWaitState::default()));
+                        std::rc::Rc::new(std::cell::RefCell::new(ShutdownCoordinator::default()));
                     let close_state_weak = std::rc::Rc::downgrade(&close_state);
                     window.on_window_should_close(cx, move |window, cx| {
-                        if !supervisor_is_active(&closing_supervisor) && !closing_native_jobs.snapshot().status.is_active() {
+                        if !supervisor_is_active(&closing_supervisor)
+                            && !closing_native_jobs.snapshot().status.is_active()
+                        {
                             return true;
                         }
                         let Some(close_state) = close_state_weak.upgrade() else {
@@ -2440,12 +6079,15 @@ fn main() {
                             &close_state,
                             window,
                             cx,
-                            false,
-                            Duration::from_secs(6),
+                            ShutdownIntent::CloseWindow,
+                            native_termination::WINDOW_SHOULD_CLOSE_TIMEOUT,
                         );
                         false
                     });
-                    let appearance = cx.observe_window_appearance(window, |_: &mut CaptureWindow, _, cx| cx.notify());
+                    let appearance = cx
+                        .observe_window_appearance(window, |_: &mut CaptureWindow, _, cx| {
+                            cx.notify()
+                        });
                     let bounds = cx.observe_window_bounds(window, |_, _, cx| {
                         if runtime_probe::enabled() {
                             runtime_probe::notify();
@@ -2455,10 +6097,11 @@ fn main() {
                     let focus_handle = cx.focus_handle();
                     focus_handle.focus(window, cx);
                     let telemetry = cx.new(|cx| telemetry_ui::TelemetryPanel::new(window, cx));
-                    let replay_subscription = cx.observe(&replay_analysis, |this: &mut CaptureWindow, panel, cx| {
-                        let supervisor = this.supervisor.clone();
-                        panel.update(cx, |panel, cx| panel.dispatch_requests(&supervisor, cx));
-                    });
+                    let replay_subscription =
+                        cx.observe(&replay_analysis, |this: &mut CaptureWindow, panel, cx| {
+                            let supervisor = this.supervisor.clone();
+                            panel.update(cx, |panel, cx| panel.dispatch_requests(&supervisor, cx));
+                        });
                     let snapshot_subscription = supervisor.subscribe();
                     let snapshot_task = spawn_snapshot_updates(
                         cx,
@@ -2474,17 +6117,28 @@ fn main() {
                                 };
                             }
                             let previous_generation = this.command_state.source_generation();
-                            let source_changed = snapshot.source.is_some_and(|source| source != this.source);
+                            let source_changed =
+                                snapshot.source.is_some_and(|source| source != this.source);
                             let previous_paused = this.command_state.preview_paused();
-                            this.command_state.reconcile(snapshot);
+                            let delivery_failure = snapshot.control_delivery_failure.as_ref();
+                            this.command_state
+                                .reconcile_with_delivery(snapshot, delivery_failure);
+                            this.recording_clock.observe(
+                                this.command_state.recording_phase(),
+                                snapshot.diagnostics.as_ref().and_then(|diagnostics| {
+                                    diagnostics.acquisition.sensor_clock_us
+                                }),
+                                std::time::Instant::now(),
+                            );
+                            if this.source == Source::Camera {
+                                this.advance_calibrated_recording(cx);
+                            }
                             if snapshot.phase == Phase::Starting
                                 || source_changed
                                 || previous_generation != this.command_state.source_generation()
                             {
                                 this.show_error_details = false;
-                            }
-                            if let Some(paused) = this.command_state.preview_paused() {
-                                this.preview_paused = paused;
+                                this.show_session_details = false;
                             }
                             if previous_paused != this.command_state.preview_paused() {
                                 this.frozen_frame =
@@ -2494,22 +6148,29 @@ fn main() {
                                         None
                                     };
                             }
-                            if this.command_state.message().is_none() && snapshot.phase != Phase::Idle {
+                            if this.command_state.message().is_none()
+                                && snapshot.phase != Phase::Idle
+                            {
                                 this.status = snapshot.message.clone();
                             }
+                            if this.source == Source::Replay && !snapshot.phase.is_active() {
+                                this.preview_focus_mode = false;
+                            }
+                            this.handle_replay_completion(snapshot);
                             this.sync_replay_panel(snapshot, cx);
+                            this.start_pending_launch(cx);
+                            this.resume_camera_discovery(cx);
+                            this.reconcile_camera_auto_connect(cx);
                             let telemetry = this.telemetry.clone();
-                            let _ = telemetry.update(cx, |panel, cx| {
-                                panel.update_snapshot(snapshot, cx)
-                            });
+                            telemetry.update(cx, |panel, cx| panel.update_snapshot(snapshot, cx));
                             cx.notify();
                         },
                     );
                     CaptureWindow {
                         focus_handle,
                         status: settings_load_warning.as_ref().map_or_else(
-                            || "Ready. Choose Camera, Synthetic demo, or open an existing recording.".into(),
-                            |warning| format!("Settings could not be loaded; defaults are active. {warning}"),
+                            || "Ready. Choose Camera, Synthetic or Replay recording.".into(),
+                            |_| "Settings need attention. Defaults are active.".into(),
                         ),
                         device: "Not checked".into(),
                         device_available: false,
@@ -2519,6 +6180,8 @@ fn main() {
                         settings_handle: None,
                         settings_subscription: None,
                         camera_controls_handle,
+                        recording_context_handle: None,
+                        provenance: ProvenanceWindowState::default(),
                         supervisor,
                         _snapshot_subscription: snapshot_subscription,
                         _snapshot_task: snapshot_task,
@@ -2529,27 +6192,57 @@ fn main() {
                         selected_source,
                         replay_selection_generation: 0,
                         command_state: command_state::CommandState::default(),
-                        preview_paused: false,
                         frozen_frame: None,
                         show_event_view: true,
+                        preview_focus_mode: false,
                         show_telemetry_details: false,
+                        show_session_details: false,
                         show_error_details: false,
                         error_details_focus_handle: cx.focus_handle(),
                         error_retry_focus_handle: cx.focus_handle(),
                         connection_focus_handle: cx.focus_handle(),
+                        camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(),
+                        camera_discovery_task: None,
+                        camera_usb_event_pending: false,
+                        calibrated_recording_deadline: None,
+                        calibrated_recording_deadline_generation: None,
                         layout_observations: None,
+                        layout_state: LayoutState::default(),
+                        pending_recording_path: None,
+                        inline_name_edit: Default::default(),
+                        recording_clock: Default::default(),
                         full_screen: false,
                         output_path: PathBuf::new(),
-                        replay_path: None,
+                        replay_selection: crate::replay_selection::ReplaySelection::Empty,
+                        replay_completion_handled: false,
+                        pending_launch: None,
                         paint_evidence: Default::default(),
                         preview_textures: Default::default(),
                         preview_errors: Default::default(),
+                        preview_view: Default::default(),
+                        preview_focus_handle: cx.focus_handle(),
                         _subscriptions: vec![appearance, bounds, replay_subscription],
                     }
                 })
             },
-        ).expect("failed to open GPUI window");
+        )
+        .expect("failed to open GPUI window");
         *global_capture.borrow_mut() = Some(main_handle);
+        main_handle
+            .update(cx, |view, _, cx| {
+                if let Err(error) = native_usb::install(cx.to_async(), cx.entity()) {
+                    eprintln!("USB camera detection is unavailable: {error}");
+                }
+                view.start_camera_discovery(cx);
+                native_termination::install(
+                    view.supervisor.clone(),
+                    view.replay_analysis.read(cx).native_jobs(),
+                    view.close_state.clone(),
+                    cx.background_executor().clone(),
+                )
+                .expect("failed to install native termination cleanup");
+            })
+            .expect("failed to attach native termination cleanup");
         let _ = main_handle.update(cx, |_, window, cx| runtime_probe::start(window, cx));
     });
 }
@@ -2557,8 +6250,8 @@ fn main() {
 #[cfg(test)]
 mod replay_drop_tests {
     use super::{
-        CaptureWindow, CloseWaitState, Launch, Phase, Source, Supervisor, settings,
-        wait_for_supervisor_terminal,
+        CaptureWindow, Launch, LayoutState, Phase, ShutdownCoordinator, ShutdownIntent, Source,
+        Supervisor, settings, wait_for_supervisor_terminal,
     };
     use gpui::{
         AppContext, ExternalPaths, FileDropEvent, InputEvent, TestAppContext, WindowOptions, point,
@@ -2585,24 +6278,51 @@ mod replay_drop_tests {
         }
 
         fn mcap(&self, name: &str) -> PathBuf {
+            use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeEvent};
+            use std::time::Instant;
+
             let path = self.0.join(name);
-            let fixture_module = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-            let output = std::process::Command::new(crate::backend_paths::python())
-                .args([
-                    "-I",
-                    "-B",
-                    "-c",
-                    "import pathlib, sys; sys.path.insert(0, sys.argv[1]); from test_capture_replay import _record_fixture; _record_fixture(pathlib.Path(sys.argv[2]))",
-                ])
-                .arg(fixture_module)
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "RecordingSink MCAP fixture failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            let mut recorder = native_recording::NativeRecorder::start(
+                &path,
+                &NativeDeviceInfo {
+                    name: "Native replay fixture".into(),
+                    serial: "native-replay-fixture".into(),
+                    width: 4,
+                    height: 3,
+                },
+                None,
+            )
+            .expect("start native MCAP fixture writer");
+            let base = 8_000_000_u64;
+            recorder
+                .submit(Arc::new(NativeBatch {
+                    events: vec![
+                        NativeEvent {
+                            t_us: base + 10,
+                            x: 1,
+                            y: 0,
+                            on: true,
+                        },
+                        NativeEvent {
+                            t_us: base + 20,
+                            x: 2,
+                            y: 1,
+                            on: false,
+                        },
+                        NativeEvent {
+                            t_us: base + 30,
+                            x: 3,
+                            y: 2,
+                            on: true,
+                        },
+                    ],
+                    triggers: Vec::new(),
+                    sensor_clock_us: base + 30,
+                    received_at: Instant::now(),
+                    health: None,
+                }))
+                .expect("submit native MCAP fixture batch");
+            recorder.finish().expect("finalize native MCAP fixture");
             path
         }
     }
@@ -2618,81 +6338,219 @@ mod replay_drop_tests {
     }
 
     #[gpui::test]
-    async fn root_dispatches_external_path_drop_and_preserves_active_session(
-        cx: &mut TestAppContext,
-    ) {
+    async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let supervisor = Supervisor::new();
         let preferences = Arc::new(Mutex::new(settings::Settings::default()));
-        let root = cx.update(|app| {
-            app.open_window(WindowOptions::default(), {
-                let supervisor = supervisor.clone();
-                let preferences = preferences.clone();
-                move |window, app| {
-                    app.new(|view_cx| {
-                        let focus_handle = view_cx.focus_handle();
-                        focus_handle.focus(window, view_cx);
-                        let subscription = supervisor.subscribe();
-                        let task = view_cx.spawn(async move |_, _| {});
-                        CaptureWindow {
-                            status: "Ready".into(),
-                            focus_handle,
-                            device: "Not checked".into(),
-                            device_available: false,
-                            preferences,
-                            settings_load_warning: None,
-                            settings_recovery_path: None,
-                            settings_handle: None,
-                            settings_subscription: None,
-                            camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
-                            supervisor: supervisor.clone(),
-                            _snapshot_subscription: subscription,
-                            _snapshot_task: task,
-                            close_state: std::rc::Rc::new(std::cell::RefCell::new(
-                                CloseWaitState::default(),
-                            )),
-                            source: Source::Camera,
-                            replay_analysis: view_cx
-                                .new(|cx| crate::replay_analysis_ui::ReplayAnalysisPanel::new(cx)),
-                            telemetry: view_cx
-                                .new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
-                            selected_source: Source::Camera,
-                            replay_selection_generation: 0,
-                            command_state: super::command_state::CommandState::default(),
-                            preview_paused: false,
-                            frozen_frame: None,
-                            show_event_view: true,
-                            show_telemetry_details: false,
-                            show_error_details: false,
-                            error_details_focus_handle: view_cx.focus_handle(),
-                            error_retry_focus_handle: view_cx.focus_handle(),
-                            connection_focus_handle: view_cx.focus_handle(),
-                            layout_observations: None,
-                            full_screen: false,
-                            output_path: PathBuf::new(),
-                            replay_path: None,
-                            paint_evidence: Default::default(),
-                            preview_textures: Default::default(),
-                            preview_errors: Default::default(),
-                            _subscriptions: Vec::new(),
-                        }
-                    })
-                }
+        let root = cx
+            .update(|app| {
+                crate::gpui_task::open_window_task(app, WindowOptions::default(), {
+                    let supervisor = supervisor.clone();
+                    let preferences = preferences.clone();
+                    move |window, app| {
+                        app.new(|view_cx| {
+                            let focus_handle = view_cx.focus_handle();
+                            focus_handle.focus(window, view_cx);
+                            let subscription = supervisor.subscribe();
+                            let task = view_cx.spawn(async move |_, _| {});
+                            CaptureWindow {
+                                status: "Ready".into(),
+                                focus_handle,
+                                device: "Not checked".into(),
+                                device_available: false,
+                                preferences,
+                                settings_load_warning: None,
+                                settings_recovery_path: None,
+                                settings_handle: None,
+                                settings_subscription: None,
+                                camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(
+                                    None,
+                                )),
+                                recording_context_handle: None,
+                                provenance: super::ProvenanceWindowState::default(),
+                                supervisor: supervisor.clone(),
+                                _snapshot_subscription: subscription,
+                                _snapshot_task: task,
+                                close_state: std::rc::Rc::new(std::cell::RefCell::new(
+                                    ShutdownCoordinator::default(),
+                                )),
+                                source: Source::Camera,
+                                replay_analysis: view_cx
+                                    .new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
+                                telemetry: view_cx
+                                    .new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
+                                selected_source: Source::Camera,
+                                replay_selection_generation: 0,
+                                command_state: super::command_state::CommandState::default(),
+                                frozen_frame: None,
+                                show_event_view: true,
+                                preview_focus_mode: false,
+                                show_telemetry_details: false,
+                                show_session_details: false,
+                                show_error_details: false,
+                                error_details_focus_handle: view_cx.focus_handle(),
+                                error_retry_focus_handle: view_cx.focus_handle(),
+                                connection_focus_handle: view_cx.focus_handle(),
+                                camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(
+                                ),
+                                camera_discovery_task: None,
+                                camera_usb_event_pending: false,
+                                calibrated_recording_deadline: None,
+                                calibrated_recording_deadline_generation: None,
+                                layout_observations: None,
+                                layout_state: LayoutState::default(),
+                                pending_recording_path: None,
+                                inline_name_edit: Default::default(),
+                                recording_clock: Default::default(),
+                                full_screen: false,
+                                output_path: PathBuf::new(),
+                                replay_selection: crate::replay_selection::ReplaySelection::Empty,
+                                replay_completion_handled: false,
+                                pending_launch: None,
+                                paint_evidence: Default::default(),
+                                preview_textures: Default::default(),
+                                preview_errors: Default::default(),
+                                preview_view: Default::default(),
+                                preview_focus_handle: view_cx.focus_handle(),
+                                _subscriptions: Vec::new(),
+                            }
+                        })
+                    }
+                })
             })
-            .unwrap()
-        });
+            .await
+            .unwrap();
         let fixture = Fixture::new();
+        root.update(cx, |view, _, cx| {
+            view.close_state
+                .borrow_mut()
+                .force_requested_for_test(ShutdownIntent::CloseWindow);
+            let original_phase = supervisor.snapshot().phase;
+            let original_selection = view.replay_selection_generation;
+            view.begin_validated(Source::Synthetic, None, cx);
+            assert_eq!(supervisor.snapshot().phase, original_phase);
+            assert_eq!(view.replay_selection_generation, original_selection);
+            assert!(view.status.contains("cleanup"));
+            *view.close_state.borrow_mut() = ShutdownCoordinator::default();
+        })
+        .unwrap();
+
+        let active_snapshot = {
+            use crate::capture_protocol::{self, wire};
+            let mut builder = flatbuffers::FlatBufferBuilder::new();
+            let recording = wire::RecordingDiagnostics::create(
+                &mut builder,
+                &wire::RecordingDiagnosticsArgs::default(),
+            );
+            let visualization = wire::VisualizationDiagnostics::create(
+                &mut builder,
+                &wire::VisualizationDiagnosticsArgs::default(),
+            );
+            let diagnostics = wire::Diagnostics::create(
+                &mut builder,
+                &wire::DiagnosticsArgs {
+                    recording: Some(recording),
+                    visualization: Some(visualization),
+                    session_generation: 1,
+                    diagnostic_sequence: 1,
+                    ..Default::default()
+                },
+            );
+            let envelope = wire::Envelope::create(
+                &mut builder,
+                &wire::EnvelopeArgs {
+                    version: 1,
+                    payload_type: wire::Payload::Diagnostics,
+                    payload: Some(diagnostics.as_union_value()),
+                },
+            );
+            builder.finish_size_prefixed(envelope, Some("PCAP"));
+            let capture_protocol::Message::Diagnostics(diagnostics) =
+                capture_protocol::decode_size_prefixed(builder.finished_data(), &mut 0).unwrap()
+            else {
+                panic!("fixture diagnostics failed to decode");
+            };
+            super::Snapshot {
+                phase: Phase::Running,
+                source: Some(Source::Synthetic),
+                diagnostics: Some(diagnostics),
+                ..super::Snapshot::default()
+            }
+        };
+        let command_receiver = supervisor.install_test_control_channel(active_snapshot.clone());
+        root.update(cx, |view, _, cx| {
+            view.command_state.reconcile(&active_snapshot);
+            assert!(view.command_state.recording_can_start());
+            assert!(view.command_state.rerun_command_target().is_some());
+            view.close_state
+                .borrow_mut()
+                .force_requested_for_test(ShutdownIntent::CloseWindow);
+            view.start_recording(cx);
+            view.toggle_rerun(cx);
+            assert!(command_receiver.try_recv().is_err());
+            assert!(!view.command_state.recording_pending());
+            assert!(!view.command_state.rerun_pending());
+            assert!(view.output_path.as_os_str().is_empty());
+            *view.close_state.borrow_mut() = ShutdownCoordinator::default();
+            view.start_recording(cx);
+            view.toggle_rerun(cx);
+            assert!(view.command_state.recording_pending());
+            assert!(view.command_state.rerun_pending());
+            assert!(matches!(
+                command_receiver.try_recv().unwrap(),
+                crate::process_supervisor::Control::StartRecording(_)
+            ));
+            assert!(matches!(
+                command_receiver.try_recv().unwrap(),
+                crate::process_supervisor::Control::Command(
+                    crate::capture_protocol::UiCommand::EnableRerun,
+                    _,
+                    _
+                )
+            ));
+            view.command_state = Default::default();
+            view.output_path = PathBuf::new();
+        })
+        .unwrap();
+        drop(command_receiver);
+
+        let close_receiver = supervisor.install_test_control_channel(super::Snapshot {
+            phase: Phase::Running,
+            ..super::Snapshot::default()
+        });
+        root.update(cx, |view, window, cx| {
+            let jobs = view.replay_analysis.read(cx).native_jobs();
+            super::begin_close_when_stopped(
+                supervisor.clone(),
+                jobs.clone(),
+                &view.close_state,
+                window,
+                cx,
+                ShutdownIntent::CloseWindow,
+                std::time::Duration::ZERO,
+            );
+            assert!(view.close_state.borrow().blocks_actions());
+            assert!(!jobs.can_start());
+        })
+        .unwrap();
+        cx.run_until_parked();
+        root.update(cx, |view, _, cx| {
+            assert!(!view.close_state.borrow().blocks_actions());
+            assert!(view.replay_analysis.read(cx).native_jobs().can_start());
+            assert_eq!(supervisor.snapshot().phase, Phase::Running);
+        })
+        .unwrap();
+        drop(close_receiver);
+        let _ = supervisor.install_test_control_channel(super::Snapshot::default());
         let recording = fixture.mcap("Replay with spaces 事件.mcap");
         let ready_subscription = supervisor.subscribe();
-        const READY_MARKER: &str = "replay-drop-active-session-ready";
         supervisor
             .start(Launch {
-                program: super::backend_paths::python(),
+                program: super::backend_paths::native_replay_worker(),
                 args: vec![
-                    "-c".into(),
-                    format!(
-                        "import signal,sys; signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); print('{READY_MARKER}', file=sys.stderr, flush=True); sys.stdin.buffer.read(1)"
-                    ),
+                    "replay".into(),
+                    "--input".into(),
+                    recording.display().to_string(),
                 ],
                 output: PathBuf::new(),
                 telemetry: false,
@@ -2700,7 +6558,7 @@ mod replay_drop_tests {
             .unwrap();
         loop {
             let snapshot = supervisor.snapshot();
-            if snapshot.phase == Phase::Running && snapshot.stderr.contains(READY_MARKER) {
+            if snapshot.phase == Phase::Running {
                 break;
             }
             assert!(
@@ -2712,7 +6570,7 @@ mod replay_drop_tests {
             window.dispatch_event(
                 FileDropEvent::Entered {
                     position: point(px(20.), px(20.)),
-                    paths: external_paths([recording]),
+                    paths: external_paths([recording.clone()]),
                 }
                 .to_platform_input(),
                 cx,
@@ -2727,11 +6585,17 @@ mod replay_drop_tests {
         })
         .unwrap();
         let status = root.read_with(cx, |view, _| view.status.clone()).unwrap();
-        assert_eq!(
-            status,
-            "Stop the active session or recording before replaying another file."
+        assert_eq!(status, "Opening the recording…");
+        cx.run_until_parked();
+        let pending_swap = root
+            .read_with(cx, |view, _| view.pending_launch.is_some())
+            .unwrap();
+        assert!(
+            pending_swap,
+            "a drop while the preview is running must queue the replay swap"
         );
-        assert_eq!(supervisor.snapshot().phase, Phase::Running);
+        root.update(cx, |view, _, _| view.pending_launch = None)
+            .unwrap();
         supervisor.stop();
         assert!(wait_for_supervisor_terminal(&supervisor, &ready_subscription).await);
         let replay_subscription = supervisor.subscribe();
@@ -2776,11 +6640,265 @@ mod replay_drop_tests {
             root.read_with(cx, |view, _| view.source).unwrap(),
             Source::Replay
         );
+        let first_generation = supervisor
+            .snapshot()
+            .replay_analysis_ready
+            .as_ref()
+            .expect("first replay analysis ready")
+            .generation
+            .0;
+        let second_replay = fixture.mcap("Replay swap 事件.mcap");
+        cx.update_window(root.into(), |_, window, cx| {
+            window.dispatch_event(
+                FileDropEvent::Entered {
+                    position: point(px(20.), px(20.)),
+                    paths: external_paths([second_replay.clone()]),
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(
+                FileDropEvent::Submit {
+                    position: point(px(20.), px(20.)),
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        loop {
+            let snapshot = supervisor.snapshot();
+            let pending_swap = root
+                .read_with(cx, |view, _| view.pending_launch.is_some())
+                .unwrap();
+            if snapshot.phase == Phase::Completed && pending_swap {
+                root.update(cx, |view, _, cx| {
+                    view.start_pending_launch(cx);
+                })
+                .unwrap();
+                continue;
+            }
+            if snapshot.phase == Phase::Running
+                && snapshot
+                    .replay_analysis_ready
+                    .as_ref()
+                    .is_some_and(|ready| ready.generation.0 != first_generation)
+            {
+                break;
+            }
+            assert!(
+                replay_subscription.changed().await,
+                "supervisor subscription closed during replay swap"
+            );
+        }
+        assert_eq!(
+            root.read_with(cx, |view, _| {
+                view.replay_selection
+                    .path()
+                    .map(std::path::Path::to_path_buf)
+            })
+            .unwrap(),
+            Some(second_replay)
+        );
+        assert_eq!(
+            root.read_with(cx, |view, _| view.source).unwrap(),
+            Source::Replay
+        );
         supervisor.stop();
         assert!(wait_for_supervisor_terminal(&supervisor, &replay_subscription).await);
         assert_eq!(supervisor.snapshot().phase, Phase::Completed);
         cx.update_window(root.into(), |_, window, _| window.remove_window())
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn open_recording_prompt_validates_the_selected_file_off_the_ui_thread(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let invalid = directory.path().join("source.mcap");
+        fs::write(&invalid, b"not an MCAP").unwrap();
+        let supervisor = Supervisor::new();
+        let preferences = Arc::new(Mutex::new(settings::Settings::default()));
+        let window_supervisor = supervisor.clone();
+        let (view, _) = cx.add_window_view(move |window, view_cx| {
+            let focus_handle = view_cx.focus_handle();
+            focus_handle.focus(window, view_cx);
+            let subscription = window_supervisor.subscribe();
+            let task = view_cx.spawn(async move |_, _| {});
+            CaptureWindow {
+                status: "Ready".into(),
+                focus_handle,
+                device: "Not checked".into(),
+                device_available: false,
+                preferences,
+                settings_load_warning: None,
+                settings_recovery_path: None,
+                settings_handle: None,
+                settings_subscription: None,
+                camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
+                recording_context_handle: None,
+                provenance: super::ProvenanceWindowState::default(),
+                supervisor: window_supervisor.clone(),
+                _snapshot_subscription: subscription,
+                _snapshot_task: task,
+                close_state: std::rc::Rc::new(std::cell::RefCell::new(
+                    ShutdownCoordinator::default(),
+                )),
+                source: Source::Replay,
+                replay_analysis: view_cx.new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
+                telemetry: view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
+                selected_source: Source::Replay,
+                replay_selection_generation: 0,
+                command_state: super::command_state::CommandState::default(),
+                frozen_frame: None,
+                show_event_view: true,
+                preview_focus_mode: false,
+                show_telemetry_details: false,
+                show_session_details: false,
+                show_error_details: false,
+                error_details_focus_handle: view_cx.focus_handle(),
+                error_retry_focus_handle: view_cx.focus_handle(),
+                connection_focus_handle: view_cx.focus_handle(),
+                camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(),
+                camera_discovery_task: None,
+                camera_usb_event_pending: false,
+                calibrated_recording_deadline: None,
+                calibrated_recording_deadline_generation: None,
+                layout_observations: None,
+                layout_state: LayoutState::default(),
+                pending_recording_path: None,
+                inline_name_edit: Default::default(),
+                recording_clock: Default::default(),
+                full_screen: false,
+                output_path: PathBuf::new(),
+                replay_selection: crate::replay_selection::ReplaySelection::Empty,
+                replay_completion_handled: false,
+                pending_launch: None,
+                paint_evidence: Default::default(),
+                preview_textures: Default::default(),
+                preview_errors: Default::default(),
+                preview_view: Default::default(),
+                preview_focus_handle: view_cx.focus_handle(),
+                _subscriptions: Vec::new(),
+            }
+        });
+        let selected = invalid.clone();
+        view.update(cx, |view, cx| view.open_recording(cx));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |options| {
+            assert!(options.files);
+            assert!(!options.directories);
+            assert!(!options.multiple);
+            Some(vec![selected.clone()])
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.status.contains("valid MCAP"),
+                "unexpected status: {}",
+                view.status
+            );
+            assert_eq!(view.supervisor.snapshot().phase, Phase::Idle);
+        });
+    }
+
+    #[gpui::test]
+    async fn opening_a_recording_from_the_camera_tab_selects_and_starts_replay(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let fixture = Fixture::new();
+        let recording = fixture.mcap("camera opens replay.mcap");
+        let supervisor = Supervisor::new();
+        let preferences = Arc::new(Mutex::new(settings::Settings::default()));
+        let window_supervisor = supervisor.clone();
+        let (view, _) = cx.add_window_view(move |window, view_cx| {
+            let focus_handle = view_cx.focus_handle();
+            focus_handle.focus(window, view_cx);
+            let subscription = window_supervisor.subscribe();
+            let task = view_cx.spawn(async move |_, _| {});
+            CaptureWindow {
+                status: "Ready".into(),
+                focus_handle,
+                device: "Not checked".into(),
+                device_available: false,
+                preferences,
+                settings_load_warning: None,
+                settings_recovery_path: None,
+                settings_handle: None,
+                settings_subscription: None,
+                camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
+                recording_context_handle: None,
+                provenance: super::ProvenanceWindowState::default(),
+                supervisor: window_supervisor.clone(),
+                _snapshot_subscription: subscription,
+                _snapshot_task: task,
+                close_state: std::rc::Rc::new(std::cell::RefCell::new(
+                    ShutdownCoordinator::default(),
+                )),
+                source: Source::Camera,
+                replay_analysis: view_cx.new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
+                telemetry: view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
+                selected_source: Source::Camera,
+                replay_selection_generation: 0,
+                command_state: super::command_state::CommandState::default(),
+                frozen_frame: None,
+                show_event_view: true,
+                preview_focus_mode: false,
+                show_telemetry_details: false,
+                show_session_details: false,
+                show_error_details: false,
+                error_details_focus_handle: view_cx.focus_handle(),
+                error_retry_focus_handle: view_cx.focus_handle(),
+                connection_focus_handle: view_cx.focus_handle(),
+                camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(),
+                camera_discovery_task: None,
+                camera_usb_event_pending: false,
+                calibrated_recording_deadline: None,
+                calibrated_recording_deadline_generation: None,
+                layout_observations: None,
+                layout_state: LayoutState::default(),
+                pending_recording_path: None,
+                inline_name_edit: Default::default(),
+                recording_clock: Default::default(),
+                full_screen: false,
+                output_path: PathBuf::new(),
+                replay_selection: crate::replay_selection::ReplaySelection::Empty,
+                replay_completion_handled: false,
+                pending_launch: None,
+                paint_evidence: Default::default(),
+                preview_textures: Default::default(),
+                preview_errors: Default::default(),
+                preview_view: Default::default(),
+                preview_focus_handle: view_cx.focus_handle(),
+                _subscriptions: Vec::new(),
+            }
+        });
+        let subscription = supervisor.subscribe();
+        let selected = recording.clone();
+        view.update(cx, |view, cx| view.open_recording(cx));
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(move |_| Some(vec![selected.clone()]));
+        cx.run_until_parked();
+        loop {
+            let snapshot = supervisor.snapshot();
+            if snapshot.source == Some(Source::Replay) {
+                assert_ne!(snapshot.phase, Phase::Error, "{}", snapshot.message);
+                if snapshot.phase == Phase::Running {
+                    break;
+                }
+            }
+            assert!(subscription.changed().await);
+        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.source, Source::Replay);
+            assert_eq!(view.selected_source, Source::Replay);
+            assert_eq!(view.replay_selection.path(), Some(recording.as_path()));
+        });
+        supervisor.stop();
+        assert!(wait_for_supervisor_terminal(&supervisor, &subscription).await);
     }
 }
 
@@ -2788,7 +6906,7 @@ mod replay_drop_tests {
 mod notification_tests {
     use super::{
         Launch, Phase, Snapshot, SnapshotSubscription, Supervisor, spawn_snapshot_updates,
-        wait_for_supervisor_terminal,
+        wait_for_owned_jobs_with_deadline, wait_for_supervisor_terminal,
     };
     use gpui::{AppContext, Context, Render, Styled, Task, TestAppContext, Window, div};
     use std::{
@@ -2801,7 +6919,74 @@ mod notification_tests {
         task::Poll,
     };
 
-    const READY_MARKER: &str = "native-ui-supervisor-ready";
+    #[gpui::test]
+    async fn close_wait_includes_native_cli_escalation_and_reaping(cx: &mut TestAppContext) {
+        use std::{fs, time::Duration};
+        cx.executor().allow_parking();
+        let scratch = tempfile::tempdir().unwrap();
+        let executable = scratch.path().join("owned-cli");
+        let source = scratch.path().join("source.mcap");
+        fs::write(&source, b"unchanged fixture source").unwrap();
+        crate::install_test_child(&executable);
+        let jobs = crate::native_event_job::NativeEventJobManager::default();
+        let mut changes = jobs.subscribe();
+        jobs.start(
+            executable,
+            crate::native_event_job::NativeEventJobKind::ExportArrays,
+            source.clone(),
+            Some(scratch.path().join("export")),
+        )
+        .unwrap();
+        let process_id = loop {
+            let snapshot = jobs.snapshot();
+            if let Some(process_id) = snapshot
+                .diagnostics
+                .lines()
+                .find_map(|line| line.strip_prefix("CLOSE_JOB_PID="))
+            {
+                break process_id.parse::<i32>().unwrap();
+            }
+            assert!(snapshot.status.is_active());
+            assert!(changes.changed().await);
+        };
+        let supervisor = Supervisor::new();
+        let subscription = supervisor.subscribe();
+        let mut close_wait = Box::pin(wait_for_owned_jobs_with_deadline(
+            &supervisor,
+            &subscription,
+            &jobs,
+            &cx.background_executor,
+            Duration::from_secs(8),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(close_wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let capture_receiver = supervisor.install_test_control_channel(Snapshot {
+            phase: Phase::Running,
+            ..Snapshot::default()
+        });
+        jobs.cancel().unwrap();
+        while jobs.snapshot().status.is_active() {
+            assert!(changes.changed().await);
+        }
+        std::future::poll_fn(|cx| {
+            assert!(close_wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(capture_receiver);
+        let _ = supervisor.install_test_control_channel(Snapshot::default());
+        assert!(close_wait.await);
+        assert!(!jobs.snapshot().status.is_active());
+        assert_eq!(unsafe { libc::kill(process_id, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert_eq!(fs::read(source).unwrap(), b"unchanged fixture source");
+    }
 
     struct DeferredRetirementProbe {
         textures: std::rc::Rc<std::cell::RefCell<crate::preview_texture::PreviewTextureKeeper>>,
@@ -2812,7 +6997,7 @@ mod notification_tests {
         fn render(
             &mut self,
             window: &mut Window,
-            cx: &mut Context<Self>,
+            cx: &mut Context<'_, Self>,
         ) -> impl gpui::IntoElement {
             super::schedule_preview_retirement(
                 window,
@@ -2832,8 +7017,6 @@ mod notification_tests {
         use std::sync::Arc;
 
         let first = Arc::new(PreviewFrame {
-            width: 1,
-            height: 1,
             sequence: 1,
             sensor_clock_us: 1,
             pixels: vec![0],
@@ -2844,8 +7027,6 @@ mod notification_tests {
             sensor_height: 1,
         });
         let second = Arc::new(PreviewFrame {
-            width: 1,
-            height: 1,
             sequence: 2,
             sensor_clock_us: 2,
             pixels: vec![0],
@@ -2872,7 +7053,7 @@ mod notification_tests {
         cx.run_until_parked();
 
         assert_eq!(textures.borrow().retained_texture_count(), 2);
-        assert!(errors.borrow().release.is_none());
+        assert!(errors.borrow().release_message().is_none());
     }
 
     struct SnapshotConsumerProbe {
@@ -2883,7 +7064,7 @@ mod notification_tests {
     }
 
     impl SnapshotConsumerProbe {
-        fn new(cx: &mut Context<Self>, supervisor: Supervisor) -> Self {
+        fn new(cx: &mut Context<'_, Self>, supervisor: Supervisor) -> Self {
             let subscription = supervisor.subscribe();
             let updates = Arc::new(AtomicUsize::new(0));
             let updates_in_task = updates.clone();
@@ -2935,24 +7116,19 @@ mod notification_tests {
         cx.run_until_parked();
         supervisor
             .start(Launch {
-                program: super::backend_paths::python(),
-                args: vec![
-                    "-c".into(),
-                    format!(
-                        "import signal,sys; signal.signal(signal.SIGINT, lambda *_: sys.exit(0)); print('{READY_MARKER}', file=sys.stderr, flush=True); sys.stdin.buffer.read(1)"
-                    ),
-                ],
+                program: super::backend_paths::native_replay_worker(),
+                args: vec!["synthetic".into()],
                 output: PathBuf::new(),
                 telemetry: false,
             })
             .unwrap();
         let ready = wait_for_snapshot(&supervisor, &ready_subscription, |snapshot| {
-            snapshot.stderr.contains(READY_MARKER)
+            snapshot.phase == Phase::Running && snapshot.diagnostics.is_some()
         })
         .await;
         assert_eq!(ready.phase, Phase::Running);
         cx.run_until_parked();
-        assert!(first.read_with(cx, |view, _| view.latest.stderr.contains(READY_MARKER)));
+        assert!(first.read_with(cx, |view, _| matches!(view.latest.phase, Phase::Running)));
         let updates_before_release =
             second.read_with(cx, |view, _| view.updates.load(Ordering::Relaxed));
         assert!(updates_before_release > 0);
@@ -2986,150 +7162,341 @@ mod notification_tests {
 }
 
 #[cfg(test)]
-mod responsive_layout_tests {
+mod shell_activation_tests {
     use super::{
-        CaptureWindow, CloseWaitState, Launch, LayoutObservations, Phase, Source, Supervisor,
-        settings, telemetry_details_label,
+        app_menu, button, replay_loop_presentation, replay_loop_toggle, source_choice, ui_design,
     };
-    use crate::ui_design;
-    use gpui::{AppContext, Bounds, Pixels, TestAppContext, px, size};
-    use std::{
-        path::PathBuf,
-        sync::{Arc, Mutex},
-        time::{Duration, Instant},
+    use gpui::{
+        Context, Entity, FocusHandle, Focusable, InteractiveElement, KeyDownEvent, KeyUpEvent,
+        Keystroke, Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext,
+        Window, WindowAppearance, div, px, size,
     };
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    type LayoutRecord = (&'static str, Bounds<Pixels>);
-
-    fn bounds_for(records: &[LayoutRecord], name: &'static str) -> Bounds<Pixels> {
-        records
-            .iter()
-            .rev()
-            .find(|(candidate, _)| *candidate == name)
-            .map(|(_, bounds)| bounds.clone())
-            .unwrap_or_else(|| panic!("missing laid-out element {name}"))
+    #[derive(Clone)]
+    struct ActivationCounts {
+        primary: Rc<Cell<usize>>,
+        source: Rc<Cell<usize>>,
+        replay_loop: Rc<Cell<usize>>,
+        replay_loop_checked: Rc<Cell<bool>>,
+        disabled: Rc<Cell<usize>>,
+        preview_toggles: Rc<Cell<usize>>,
     }
 
-    fn edges(bounds: &Bounds<Pixels>) -> (f32, f32, f32, f32) {
-        (
-            bounds.origin.x.into(),
-            bounds.origin.y.into(),
-            (bounds.origin.x + bounds.size.width).into(),
-            (bounds.origin.y + bounds.size.height).into(),
-        )
-    }
-
-    fn assert_inside(
-        outer: &Bounds<Pixels>,
-        inner: &Bounds<Pixels>,
-        name: &str,
-        records: &[LayoutRecord],
-    ) {
-        let (left, top, right, bottom) = edges(inner);
-        let (outer_left, outer_top, outer_right, outer_bottom) = edges(outer);
-        let layout_context = [
-            "capture-toolbar",
-            "capture-body",
-            "capture-scroll",
-            "source-camera",
-            "source-synthetic",
-            "camera-controls",
-            "primary-capture",
-            "record-toggle",
-            "rerun-toggle",
-            "event-image",
-            "telemetry-summary",
-            "session-status",
-        ]
-        .into_iter()
-        .filter_map(|target| {
-            records
-                .iter()
-                .rev()
-                .find(|(candidate, _)| *candidate == target)
-                .map(|(_, bounds)| format!("{target}={bounds:?}"))
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-        assert!(left >= outer_left - 1.0, "{name} escaped the leading edge");
-        assert!(top >= outer_top - 1.0, "{name} escaped the top edge");
-        assert!(right <= outer_right + 1.0, "{name} overflowed horizontally");
-        assert!(
-            bottom <= outer_bottom + 1.0,
-            "{name} overflowed vertically: inner={inner:?}, outer={outer:?}; {layout_context}"
-        );
-        assert!(inner.size.width > px(0.0), "{name} has no laid-out width");
-        assert!(inner.size.height > px(0.0), "{name} has no laid-out height");
-    }
-
-    fn overlaps(left: &Bounds<Pixels>, right: &Bounds<Pixels>) -> bool {
-        let (left_x, left_y, left_right, left_bottom) = edges(left);
-        let (right_x, right_y, right_right, right_bottom) = edges(right);
-        left_x < right_right
-            && right_x < left_right
-            && left_y < right_bottom
-            && right_y < left_bottom
-    }
-
-    fn camera_unavailable_fixture_packet() -> Vec<u8> {
-        let mut builder = flatbuffers::FlatBufferBuilder::new();
-        let category = builder.create_string("camera_unavailable");
-        let detail = builder.create_string(&format!(
-            "could not open a Prophesee EVK4 or EVK3 HD camera; EVK4: device not found; EVK3 HD: device not found; fixture detail {}",
-            "USB lookup".repeat(80)
-        ));
-        let error = crate::capture_protocol::wire::SessionError::create(
-            &mut builder,
-            &crate::capture_protocol::wire::SessionErrorArgs {
-                category: Some(category),
-                message: Some(detail),
-            },
-        );
-        let envelope = crate::capture_protocol::wire::Envelope::create(
-            &mut builder,
-            &crate::capture_protocol::wire::EnvelopeArgs {
-                version: 1,
-                payload_type: crate::capture_protocol::wire::Payload::SessionError,
-                payload: Some(error.as_union_value()),
-            },
-        );
-        builder.finish_size_prefixed(envelope, Some("PCAP"));
-        builder.finished_data().to_vec()
-    }
-
-    fn press_and_release_keys(window_cx: &mut gpui::VisualTestContext, keys: &str) {
-        for key in keys.split_whitespace() {
-            let keystroke = gpui::Keystroke::parse(key).unwrap();
-            window_cx.simulate_event(gpui::KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: false,
-                prefer_character_input: false,
-            });
-            window_cx.simulate_event(gpui::KeyUpEvent { keystroke });
-            window_cx.update(|window, app| window.draw(app).clear(app));
+    impl ActivationCounts {
+        fn new() -> Self {
+            Self {
+                primary: Rc::new(Cell::new(0)),
+                source: Rc::new(Cell::new(0)),
+                replay_loop: Rc::new(Cell::new(0)),
+                replay_loop_checked: Rc::new(Cell::new(false)),
+                disabled: Rc::new(Cell::new(0)),
+                preview_toggles: Rc::new(Cell::new(0)),
+            }
         }
     }
 
+    struct ActivationFixture {
+        focus_handle: FocusHandle,
+        counts: ActivationCounts,
+    }
+
+    impl Focusable for ActivationFixture {
+        fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl Render for ActivationFixture {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            cx: &mut Context<'_, Self>,
+        ) -> impl gpui::IntoElement {
+            let palette = ui_design::Palette::for_appearance(WindowAppearance::Dark);
+            let primary = self.counts.primary.clone();
+            let source = self.counts.source.clone();
+            let replay_loop = self.counts.replay_loop.clone();
+            let replay_loop_checked = self.counts.replay_loop_checked.clone();
+            let disabled = self.counts.disabled.clone();
+            div()
+                .id("activation-fixture")
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(button(
+                    "primary-capture",
+                    "Start Camera Preview",
+                    palette,
+                    true,
+                    move |_, _, _| primary.set(primary.get() + 1),
+                    true,
+                ))
+                .child(source_choice(
+                    "source-camera",
+                    "Camera",
+                    "Preview a connected event camera. Recording stays separate.",
+                    palette,
+                    true,
+                    true,
+                    move |_, _, _| source.set(source.get() + 1),
+                ))
+                .child(replay_loop_toggle(false, true, palette, move |_, _, _| {
+                    replay_loop.set(replay_loop.get() + 1);
+                    replay_loop_checked.set(!replay_loop_checked.get());
+                }))
+                .child(button(
+                    "disabled-capture",
+                    "Stop Preview",
+                    palette,
+                    false,
+                    move |_, _, _| disabled.set(disabled.get() + 1),
+                    false,
+                ))
+                .on_action(cx.listener(|this, _: &app_menu::TogglePreview, _, cx| {
+                    this.counts
+                        .preview_toggles
+                        .set(this.counts.preview_toggles.get() + 1);
+                    cx.notify();
+                }))
+        }
+    }
+
+    fn draw(window_cx: &mut VisualTestContext) {
+        window_cx.update(|window, app| {
+            window.draw(app).clear(app);
+        });
+    }
+
+    fn mount(
+        cx: &mut TestAppContext,
+        counts: ActivationCounts,
+    ) -> (Entity<ActivationFixture>, &mut VisualTestContext) {
+        let (fixture, window_cx) = cx.add_window_view(move |window, cx| {
+            let focus_handle = cx.focus_handle();
+            focus_handle.focus(window, cx);
+            ActivationFixture {
+                focus_handle,
+                counts,
+            }
+        });
+        let window_handle = window_cx.windows()[0];
+        window_cx.simulate_window_resize(window_handle, size(px(720.), px(560.)));
+        draw(window_cx);
+        (fixture, window_cx)
+    }
+
+    fn click(window_cx: &mut VisualTestContext, selector: &'static str) {
+        let bounds = window_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing laid-out control {selector}"));
+        window_cx.simulate_click(bounds.center(), Modifiers::default());
+        draw(window_cx);
+    }
+
+    fn press(window_cx: &mut VisualTestContext, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        window_cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        window_cx.simulate_event(KeyUpEvent { keystroke });
+        draw(window_cx);
+    }
+
     #[gpui::test]
-    fn mounted_capture_view_reflows_controls_preview_telemetry_and_replay(cx: &mut TestAppContext) {
-        let observations = LayoutObservations::default();
-        let supervisor = Supervisor::new();
+    fn focused_shell_controls_activate_from_enter_and_space_like_clicks(cx: &mut TestAppContext) {
+        let counts = ActivationCounts::new();
+        let (fixture, window_cx) = mount(cx, counts.clone());
+
+        click(window_cx, "primary-capture");
+        assert_eq!(counts.primary.get(), 1);
+        press(window_cx, "enter");
+        assert_eq!(counts.primary.get(), 2);
+        press(window_cx, "space");
+        assert_eq!(counts.primary.get(), 3);
+
+        click(window_cx, "source-camera");
+        assert_eq!(counts.source.get(), 1);
+        press(window_cx, "enter");
+        assert_eq!(counts.source.get(), 2);
+        press(window_cx, "space");
+        assert_eq!(counts.source.get(), 3);
+
+        click(window_cx, "replay-loop-toggle");
+        assert_eq!(counts.replay_loop.get(), 1);
+        press(window_cx, "enter");
+        assert_eq!(counts.replay_loop.get(), 2);
+        press(window_cx, "space");
+        assert_eq!(counts.replay_loop.get(), 3);
+        assert_eq!(counts.disabled.get(), 0);
+
+        assert_eq!(
+            fixture.read_with(window_cx, |fixture, _| fixture.counts.primary.get()),
+            3
+        );
+    }
+
+    #[gpui::test]
+    fn focused_loop_replay_toggle_flips_exactly_once_per_space_press(cx: &mut TestAppContext) {
+        let counts = ActivationCounts::new();
+        let (_fixture, window_cx) = mount(cx, counts.clone());
+        click(window_cx, "replay-loop-toggle");
+        let clicked = counts.replay_loop_checked.get();
+
+        press(window_cx, "space");
+        assert_eq!(counts.replay_loop.get(), 2);
+        assert_ne!(counts.replay_loop_checked.get(), clicked);
+
+        let first_space = counts.replay_loop_checked.get();
+        press(window_cx, "space");
+        assert_eq!(counts.replay_loop.get(), 3);
+        assert_ne!(counts.replay_loop_checked.get(), first_space);
+    }
+
+    #[gpui::test]
+    fn disabled_shell_control_ignores_click_and_keyboard_activation(cx: &mut TestAppContext) {
+        let counts = ActivationCounts::new();
+        let (_fixture, window_cx) = mount(cx, counts.clone());
+
+        click(window_cx, "disabled-capture");
+        assert_eq!(counts.disabled.get(), 0);
+        press(window_cx, "enter");
+        assert_eq!(counts.disabled.get(), 0);
+        press(window_cx, "space");
+        assert_eq!(counts.disabled.get(), 0);
+    }
+
+    #[gpui::test]
+    fn app_bindings_leave_space_to_focused_shell_controls(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(app_menu::key_bindings()));
+        let counts = ActivationCounts::new();
+        let (_fixture, window_cx) = mount(cx, counts.clone());
+
+        click(window_cx, "primary-capture");
+        counts.primary.set(0);
+        press(window_cx, "space");
+        assert_eq!(counts.primary.get(), 1);
+        assert_eq!(counts.preview_toggles.get(), 0);
+
+        click(window_cx, "source-camera");
+        counts.source.set(0);
+        press(window_cx, "space");
+        assert_eq!(counts.source.get(), 1);
+        assert_eq!(counts.preview_toggles.get(), 0);
+
+        click(window_cx, "replay-loop-toggle");
+        counts.replay_loop.set(0);
+        press(window_cx, "space");
+        assert_eq!(counts.replay_loop.get(), 1);
+        assert_eq!(counts.preview_toggles.get(), 0);
+    }
+
+    #[test]
+    fn loop_toggle_uses_an_icon_with_text_and_keeps_checked_state_accessible() {
+        let idle = replay_loop_presentation(false);
+        let checked = replay_loop_presentation(true);
+        assert_eq!(ui_design::LOOP_REPLAY_LABEL, "↻ Loop");
+        assert!(idle.label.starts_with('↻'));
+        assert_eq!(idle.label, checked.label);
+        assert_ne!(idle.label, "Loop Replay");
+        assert!(!idle.accessible_label.contains("Loop Replay"));
+        assert_eq!(idle.toggled, gpui::Toggled::False);
+        assert_eq!(checked.toggled, gpui::Toggled::True);
+    }
+}
+
+#[cfg(test)]
+mod preview_key_tests {
+    use super::{
+        CaptureWindow, LayoutState, Phase, ProvenanceWindowState, ShutdownCoordinator, Snapshot,
+        Source, Supervisor, app_menu, command_state, inline_name_edit, replay_analysis_ui,
+        replay_selection, settings, telemetry_ui,
+    };
+    use crate::capture_protocol::{self, UiCommand};
+    use crate::process_supervisor::Control;
+    use gpui::{
+        AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext,
+        px, size,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    fn preview_snapshot(paused: bool, diagnostic_sequence: u64) -> Snapshot {
+        Snapshot {
+            phase: Phase::Running,
+            source: Some(Source::Synthetic),
+            diagnostics: Some(capture_protocol::Diagnostics {
+                acquisition: capture_protocol::AcquisitionDiagnostics {
+                    sensor_clock_us: None,
+                    total_events: None,
+                    positive_events: None,
+                    negative_events: None,
+                    total_rate_hz: None,
+                    positive_rate_hz: None,
+                    negative_rate_hz: None,
+                    backlog: None,
+                    dropped_packets: None,
+                    dropped_packets_available: false,
+                    delivery_latency_ms: None,
+                    driver_status_available: false,
+                },
+                recording: capture_protocol::RecordingDiagnostics {
+                    phase: Some(capture_protocol::wire::RecordingPhase::Idle),
+                    path: None,
+                    bytes_written: None,
+                    events_written: None,
+                    triggers_written: None,
+                    queue_bytes: None,
+                    finalized: false,
+                    error: None,
+                    outcome: capture_protocol::wire::RecordingOutcome::Unknown,
+                    raw_evidence: Default::default(),
+                    derived_mcap: Default::default(),
+                },
+                preview: capture_protocol::PreviewDiagnostics {
+                    sequence: Some(diagnostic_sequence),
+                    fps: None,
+                    accumulation_ms: None,
+                    paused,
+                    skipped_batches: None,
+                    processing_ms: None,
+                    display_adjustment: None,
+                },
+                visualization: capture_protocol::VisualizationDiagnostics {
+                    phase: Some(capture_protocol::wire::VisualizationPhase::Disabled),
+                    sampled_events: None,
+                    skipped_batches: None,
+                    queue_bytes: None,
+                    error: None,
+                },
+                session_generation: 1,
+                diagnostic_sequence,
+            }),
+            ..Snapshot::default()
+        }
+    }
+
+    fn mount_capture(
+        cx: &mut TestAppContext,
+        supervisor: Supervisor,
+    ) -> (Entity<CaptureWindow>, &mut VisualTestContext) {
         let preferences = Arc::new(Mutex::new(settings::Settings::default()));
-        let supervisor_for_view = supervisor.clone();
-        let preferences_for_view = preferences.clone();
-        let observations_for_view = observations.clone();
-        let (capture, window_cx) = cx.add_window_view(move |window, view_cx| {
-            let supervisor = supervisor_for_view.clone();
-            let preferences = preferences_for_view.clone();
+        cx.add_window_view(move |window, view_cx| {
             let focus_handle = view_cx.focus_handle();
             focus_handle.focus(window, view_cx);
             let subscription = supervisor.subscribe();
             let task = view_cx.spawn(async move |_, _| {});
-            let replay_analysis =
-                view_cx.new(|cx| crate::replay_analysis_ui::ReplayAnalysisPanel::new(cx));
-            let telemetry = view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx));
+            let replay_analysis = view_cx.new(replay_analysis_ui::ReplayAnalysisPanel::new);
+            let telemetry = view_cx.new(|cx| telemetry_ui::TelemetryPanel::new(window, cx));
             CaptureWindow {
-                status: "Layout regression fixture".into(),
+                status: "Preview key fixture".into(),
                 focus_handle,
                 device: "Not checked".into(),
                 device_available: false,
@@ -3138,346 +7505,256 @@ mod responsive_layout_tests {
                 settings_recovery_path: None,
                 settings_handle: None,
                 settings_subscription: None,
-                camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
+                camera_controls_handle: Rc::new(RefCell::new(None)),
+                recording_context_handle: None,
+                provenance: ProvenanceWindowState::default(),
                 supervisor,
                 _snapshot_subscription: subscription,
                 _snapshot_task: task,
-                close_state: std::rc::Rc::new(std::cell::RefCell::new(CloseWaitState::default())),
+                close_state: Rc::new(RefCell::new(ShutdownCoordinator::default())),
                 source: Source::Synthetic,
                 replay_analysis,
                 telemetry,
                 selected_source: Source::Synthetic,
                 replay_selection_generation: 0,
-                command_state: crate::command_state::CommandState::default(),
-                preview_paused: false,
+                command_state: command_state::CommandState::default(),
                 frozen_frame: None,
                 show_event_view: true,
+                preview_focus_mode: false,
                 show_telemetry_details: false,
+                show_session_details: false,
                 show_error_details: false,
                 error_details_focus_handle: view_cx.focus_handle(),
                 error_retry_focus_handle: view_cx.focus_handle(),
                 connection_focus_handle: view_cx.focus_handle(),
-                layout_observations: Some(observations_for_view),
+                camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(),
+                camera_discovery_task: None,
+                camera_usb_event_pending: false,
+                calibrated_recording_deadline: None,
+                calibrated_recording_deadline_generation: None,
+                layout_observations: None,
+                layout_state: LayoutState::default(),
+                pending_recording_path: None,
+                inline_name_edit: Default::default(),
+                recording_clock: Default::default(),
                 full_screen: false,
-                output_path: PathBuf::new(),
-                replay_path: None,
+                output_path: std::path::PathBuf::new(),
+                replay_selection: replay_selection::ReplaySelection::Empty,
+                replay_completion_handled: false,
+                pending_launch: None,
                 paint_evidence: Default::default(),
                 preview_textures: Default::default(),
                 preview_errors: Default::default(),
+                preview_view: Default::default(),
+                preview_focus_handle: view_cx.focus_handle(),
                 _subscriptions: Vec::new(),
             }
-        });
-        let window_handle = window_cx
-            .windows()
-            .into_iter()
-            .next()
-            .expect("capture fixture window");
+        })
+    }
 
-        for (width, height, source) in [
-            (640.0, 480.0, Source::Synthetic),
-            (1024.0, 768.0, Source::Synthetic),
-            (640.0, 480.0, Source::Replay),
-            (1024.0, 768.0, Source::Replay),
-            (1280.0, 480.0, Source::Replay),
-            (1440.0, 900.0, Source::Replay),
-        ] {
-            capture.update(window_cx, |view, cx| {
-                view.source = source;
-                view.selected_source = if source == Source::Replay {
-                    Source::Replay
-                } else {
-                    Source::Synthetic
-                };
-                view.show_telemetry_details = false;
-                cx.notify();
-            });
-            window_cx.simulate_window_resize(window_handle, size(px(width), px(height)));
-            observations.0.borrow_mut().clear();
-            window_cx.update(|window, app| {
-                window.draw(app).clear(app);
-            });
-            let records = observations.0.borrow().clone();
-            let root = bounds_for(&records, "capture-root");
-            let preview = bounds_for(&records, "event-image");
-            let primary = bounds_for(&records, "primary-capture");
-            for name in ["capture-toolbar", "primary-capture", "session-status"] {
-                assert_inside(&root, &bounds_for(&records, name), name, &records);
-            }
-            assert_inside(&root, &preview, "event-image", &records);
-            assert!(preview.size.height >= px(ui_design::MIN_PREVIEW_HEIGHT));
-            assert!(!overlaps(&primary, &preview));
-            assert_eq!(
-                records
-                    .iter()
-                    .filter(|(name, _)| *name == "capture-scroll")
-                    .count(),
-                1
-            );
-
-            if source == Source::Replay {
-                for name in [
-                    "camera-controls",
-                    "record-toggle",
-                    "rerun-toggle",
-                    "telemetry-summary",
-                    "telemetry-details-toggle",
-                    "settings-sidebar",
-                ] {
-                    assert!(
-                        records.iter().all(|(actual, _)| *actual != name),
-                        "replay rendered camera-only control {name}: {records:?}"
-                    );
-                }
-                let panel = bounds_for(&records, "replay-panel-mount");
-                let scroll = bounds_for(&records, "capture-scroll");
-                let (panel_left, panel_top, panel_right, panel_bottom) = edges(&panel);
-                let (scroll_left, _, scroll_right, _) = edges(&scroll);
-                assert_inside(&root, &panel, "replay-panel-mount", &records);
-                assert!(panel_left >= scroll_left - 1.0);
-                assert!(panel_right <= scroll_right + 1.0);
-                assert!(panel_bottom <= edges(&preview).1 + 1.0);
-                assert!(panel_top < edges(&preview).1);
-                assert!(panel.size.width > px(900.0) || width < 900.0);
-            } else {
-                let summary = bounds_for(&records, "telemetry-summary");
-                let disclosure = bounds_for(&records, "telemetry-details-toggle");
-                for name in [
-                    "source-camera",
-                    "source-synthetic",
-                    "camera-controls",
-                    "record-toggle",
-                    "rerun-toggle",
-                    "telemetry-summary",
-                    "telemetry-details-toggle",
-                ] {
-                    assert_inside(&root, &bounds_for(&records, name), name, &records);
-                }
-                assert_inside(&summary, &disclosure, "telemetry-details-toggle", &records);
-                assert!(edges(&summary).1 >= edges(&preview).3 - 1.0);
-                if width < ui_design::MIN_SINGLE_ROW_TOOLBAR_WIDTH {
-                    let source_row_y = edges(&bounds_for(&records, "source-camera")).1;
-                    let action_row_y = edges(&primary).1;
-                    for name in ["source-synthetic", "camera-controls"] {
-                        assert!((edges(&bounds_for(&records, name)).1 - source_row_y).abs() < 1.0);
-                    }
-                    for name in ["record-toggle", "rerun-toggle"] {
-                        let bounds = bounds_for(&records, name);
-                        assert!(
-                            (edges(&bounds).1 - action_row_y).abs() < 1.0,
-                            "{name} is outside the primary-action row at {width}x{height}: action={primary:?}, control={bounds:?}; records={records:?}"
-                        );
-                    }
-                    assert!(action_row_y > source_row_y);
-                }
-                assert_eq!(telemetry_details_label(false), "Show detailed telemetry");
-                assert!(disclosure.size.width > px(0.0));
-                assert!(
-                    records
-                        .iter()
-                        .all(|(name, _)| *name != "replay-analysis-sidebar")
-                );
-            }
-
-            let replay_mounts = records
-                .iter()
-                .filter(|(name, _)| *name == "replay-panel-mount")
-                .count();
-            assert_eq!(replay_mounts, usize::from(source == Source::Replay));
-        }
-
-        capture.update(window_cx, |view, cx| {
-            view.source = Source::Synthetic;
-            view.selected_source = Source::Synthetic;
-            view.toggle_telemetry_details(cx);
-        });
-        observations.0.borrow_mut().clear();
-        window_cx.simulate_window_resize(window_handle, size(px(1500.0), px(1400.0)));
+    fn draw(window_cx: &mut VisualTestContext) {
         window_cx.update(|window, app| {
             window.draw(app).clear(app);
         });
-        let records = observations.0.borrow().clone();
-        let root = bounds_for(&records, "capture-root");
-        let details = bounds_for(&records, "telemetry-details");
-        assert_inside(&root, &details, "telemetry-details", &records);
-        assert_eq!(telemetry_details_label(true), "Hide detailed telemetry");
+    }
 
-        window_cx.update(|window, app| {
-            capture.update(app, |view, cx| {
-                view.source = Source::Synthetic;
-                view.selected_source = Source::Synthetic;
-                view.show_telemetry_details = false;
-                view.focus_handle.focus(window, cx);
-                cx.notify();
-            });
-            window.draw(app).clear(app);
+    fn press(window_cx: &mut VisualTestContext, key: &'static str) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        window_cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
         });
-        press_and_release_keys(window_cx, "tab enter");
-        assert_eq!(
-            capture.read_with(window_cx, |view, _| view.selected_source),
-            Source::Camera
-        );
-        assert_eq!(
-            supervisor.snapshot().phase,
-            crate::process_supervisor::Phase::Idle
-        );
-        press_and_release_keys(window_cx, "tab space");
-        assert_eq!(
-            capture.read_with(window_cx, |view, _| view.selected_source),
-            Source::Synthetic
-        );
-        assert_eq!(
-            supervisor.snapshot().phase,
-            crate::process_supervisor::Phase::Idle
-        );
-        press_and_release_keys(window_cx, "tab tab tab enter");
-        assert!(capture.read_with(window_cx, |view, _| view.show_telemetry_details));
-        press_and_release_keys(window_cx, "space");
-        assert!(!capture.read_with(window_cx, |view, _| view.show_telemetry_details));
+        window_cx.simulate_event(KeyUpEvent { keystroke });
+        draw(window_cx);
     }
 
     #[gpui::test]
-    fn mounted_minimum_window_camera_error_exposes_keyboard_details_and_retry(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    fn space_on_focused_preview_toggles_pause_and_resume(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys(app_menu::key_bindings()));
         let supervisor = Supervisor::new();
-        let subscription = supervisor.subscribe();
-        let bytes = camera_unavailable_fixture_packet();
-        let encoded = bytes
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        supervisor
-            .start_source(
-                Launch {
-                    program: super::backend_paths::python(),
-                    args: vec![
-                        "-I".into(),
-                        "-B".into(),
-                        "-c".into(),
-                        format!(
-                            "import sys; sys.stdout.buffer.write(bytes.fromhex('{encoded}')); sys.stdout.flush()"
-                        ),
-                    ],
-                    output: PathBuf::new(),
-                    telemetry: false,
-                },
-                Some(Source::Camera),
-            )
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let snapshot = loop {
-            let snapshot = supervisor.snapshot();
-            if snapshot.phase == Phase::Error && !snapshot.session_errors.is_empty() {
-                break snapshot;
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero(),
-                "camera diagnostic fixture timed out: {snapshot:?}"
-            );
-            assert!(subscription.wait_timeout(remaining));
-        };
-        assert_eq!(snapshot.session_errors[0].title(), "No camera connected");
-        assert_eq!(snapshot.session_errors[0].category, "camera_unavailable");
-        assert!(
-            snapshot.session_errors[0].detail.len()
-                <= crate::session_diagnostics::MAX_DIAGNOSTIC_DETAIL_BYTES
-        );
-        assert_eq!(snapshot.session_errors.len(), 1);
+        let active = preview_snapshot(false, 1);
+        let commands = supervisor.install_test_control_channel(active.clone());
+        let (capture, window_cx) = mount_capture(cx, supervisor.clone());
+        let window_handle = window_cx.windows()[0];
+        window_cx.simulate_window_resize(window_handle, size(px(1100.), px(800.)));
+        capture.update(window_cx, |view, _| view.command_state.reconcile(&active));
+        draw(window_cx);
+        let preview_focus =
+            capture.read_with(window_cx, |view, _| view.preview_focus_handle.clone());
+        window_cx.update(|window, app| preview_focus.focus(window, app));
+        draw(window_cx);
 
-        let observations = LayoutObservations::default();
-        let preferences = Arc::new(Mutex::new(settings::Settings::default()));
-        let (capture, window_cx) = cx.add_window_view({
-            let supervisor = supervisor.clone();
-            let preferences = preferences.clone();
-            let observations = observations.clone();
-            move |window, view_cx| {
-                let focus_handle = view_cx.focus_handle();
-                focus_handle.focus(window, view_cx);
-                let subscription = supervisor.subscribe();
-                let task = view_cx.spawn(async move |_, _| {});
-                CaptureWindow {
-                    status: "Camera diagnostic fixture".into(),
-                    focus_handle,
-                    device: "Not checked".into(),
-                    device_available: false,
-                    preferences,
-                    settings_load_warning: None,
-                    settings_recovery_path: None,
-                    settings_handle: None,
-                    settings_subscription: None,
-                    camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
-                    supervisor,
-                    _snapshot_subscription: subscription,
-                    _snapshot_task: task,
-                    close_state: std::rc::Rc::new(std::cell::RefCell::new(
-                        CloseWaitState::default(),
-                    )),
-                    source: Source::Camera,
-                    replay_analysis: view_cx
-                        .new(|cx| crate::replay_analysis_ui::ReplayAnalysisPanel::new(cx)),
-                    telemetry: view_cx
-                        .new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
-                    selected_source: Source::Camera,
-                    replay_selection_generation: 0,
-                    command_state: crate::command_state::CommandState::default(),
-                    preview_paused: false,
-                    frozen_frame: None,
-                    show_event_view: true,
-                    show_telemetry_details: false,
-                    show_error_details: false,
-                    error_details_focus_handle: view_cx.focus_handle(),
-                    error_retry_focus_handle: view_cx.focus_handle(),
-                    connection_focus_handle: view_cx.focus_handle(),
-                    layout_observations: Some(observations),
-                    full_screen: false,
-                    output_path: PathBuf::new(),
-                    replay_path: None,
-                    paint_evidence: Default::default(),
-                    preview_textures: Default::default(),
-                    preview_errors: Default::default(),
-                    _subscriptions: Vec::new(),
-                }
-            }
-        });
-        let window_handle = window_cx.windows().into_iter().next().unwrap();
-        window_cx.simulate_window_resize(window_handle, size(px(640.0), px(480.0)));
-        window_cx.update(|window, app| window.draw(app).clear(app));
-        let records = observations.0.borrow().clone();
-        let root = bounds_for(&records, "capture-root");
-        let panel = bounds_for(&records, "session-error-panel-bounds");
-        let retry = bounds_for(&records, "session-error-retry");
-        let details_toggle = bounds_for(&records, "session-error-details-toggle");
-        assert_inside(&root, &panel, "session-error-panel", &records);
-        assert_inside(&panel, &retry, "session-error-retry", &records);
-        assert_inside(
-            &panel,
-            &details_toggle,
-            "session-error-details-toggle",
-            &records,
+        press(window_cx, "space");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Control::Command(UiCommand::PausePreview, _, _))
+        ));
+        assert!(capture.read_with(window_cx, |view, _| view.command_state.preview_pending()));
+
+        let paused = preview_snapshot(true, 2);
+        capture.update(window_cx, |view, _| view.command_state.reconcile(&paused));
+        draw(window_cx);
+        assert!(!capture.read_with(window_cx, |view, _| view.command_state.preview_pending()));
+        assert_eq!(
+            capture.read_with(window_cx, |view, _| view.command_state.preview_paused()),
+            Some(true)
         );
 
-        let (details_focus, retry_focus) = capture.read_with(window_cx, |view, _| {
-            (
-                view.error_details_focus_handle.clone(),
-                view.error_retry_focus_handle.clone(),
-            )
+        press(window_cx, "space");
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Control::Command(UiCommand::ResumePreview, _, _))
+        ));
+        assert!(capture.read_with(window_cx, |view, _| view.command_state.preview_pending()));
+    }
+
+    #[gpui::test]
+    async fn pending_recording_name_opens_rejects_commits_and_cancels_inline(
+        cx: &mut TestAppContext,
+    ) {
+        let (capture, window_cx) = mount_capture(cx, Supervisor::new());
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let output_dir = directory.path().to_path_buf();
+        capture.update(window_cx, |view, _| {
+            view.preferences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .output_dir = output_dir.clone();
         });
-        window_cx.update(|window, app| details_focus.focus(window, app));
-        press_and_release_keys(window_cx, "enter");
-        assert!(capture.read_with(window_cx, |view, _| view.show_error_details));
-        press_and_release_keys(window_cx, "shift-tab");
-        let (retry_focused, focused) = window_cx.update(|window, app| {
-            (
-                retry_focus.contains_focused(window, app),
-                window.focused(app),
-            )
+
+        window_cx.update(|window, app| {
+            capture.update(app, |view, cx| {
+                view.begin_pending_recording_name(window, cx)
+            });
         });
-        assert!(
-            retry_focused,
-            "Retry camera is not reachable by keyboard: focused={focused:?}, retry={retry_focus:?}, details={details_focus:?}"
+        assert!(capture.read_with(window_cx, |view, _| {
+            view.inline_name_edit
+                .is_editing(inline_name_edit::InlineNameTarget::NextRecording)
+        }));
+        let initial = capture
+            .read_with(window_cx, |view, cx| {
+                view.inline_name_edit
+                    .payload()
+                    .map(|session| session.input.read(cx).text().to_owned())
+            })
+            .expect("inline editor input");
+        assert!(initial.ends_with(".mcap"));
+
+        capture.update(window_cx, |view, cx| view.cancel_inline_name(cx));
+        assert!(capture.read_with(window_cx, |view, _| {
+            view.inline_name_edit.target().is_none()
+        }));
+        assert!(capture.read_with(window_cx, |view, _| view.pending_recording_path.is_none()));
+
+        window_cx.update(|window, app| {
+            capture.update(app, |view, cx| {
+                view.begin_pending_recording_name(window, cx)
+            });
+        });
+        capture.update(window_cx, |view, cx| {
+            view.commit_inline_name("..bad".into(), cx)
+        });
+        assert!(capture.read_with(window_cx, |view, _| view.inline_name_edit.error().is_some()));
+        assert!(capture.read_with(window_cx, |view, _| view.pending_recording_path.is_none()));
+
+        capture.update(window_cx, |view, cx| {
+            view.commit_inline_name("trial".into(), cx)
+        });
+        assert!(capture.read_with(window_cx, |view, _| {
+            view.inline_name_edit.target().is_none()
+        }));
+        assert_eq!(
+            capture.read_with(window_cx, |view, _| view.pending_recording_path.clone()),
+            Some(output_dir.join("trial.mcap"))
         );
-        assert!(supervisor.snapshot().session_errors[0].can_retry_camera());
-        assert_eq!(supervisor.snapshot().source, Some(Source::Camera));
+
+        let taken = output_dir.join("taken.mcap");
+        std::fs::write(&taken, b"taken").expect("taken file");
+        window_cx.update(|window, app| {
+            capture.update(app, |view, cx| {
+                view.begin_pending_recording_name(window, cx)
+            });
+        });
+        capture.update(window_cx, |view, cx| {
+            view.commit_inline_name("taken".into(), cx)
+        });
+        assert!(capture.read_with(window_cx, |view, _| view.inline_name_edit.error().is_some()));
+        assert_eq!(
+            capture.read_with(window_cx, |view, _| view.pending_recording_path.clone()),
+            Some(output_dir.join("trial.mcap"))
+        );
+        capture.update(window_cx, |view, cx| view.cancel_inline_name(cx));
+    }
+
+    #[gpui::test]
+    async fn loaded_recording_name_renames_inline_and_rejects_collisions(cx: &mut TestAppContext) {
+        let (capture, window_cx) = mount_capture(cx, Supervisor::new());
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let current = directory.path().join("trial.mcap");
+        std::fs::write(&current, b"\x89MCAP0\r\n").expect("recording fixture");
+        let request =
+            replay_selection::ReplayRequest::validate(current.clone()).expect("valid recording");
+        capture.update(window_cx, |view, _| {
+            view.source = Source::Replay;
+            view.selected_source = Source::Replay;
+            view.replay_selection.load(request);
+        });
+
+        window_cx.update(|window, app| {
+            capture.update(app, |view, cx| {
+                view.begin_loaded_recording_rename(window, cx)
+            });
+        });
+        assert!(capture.read_with(window_cx, |view, _| {
+            view.inline_name_edit
+                .is_editing(inline_name_edit::InlineNameTarget::LoadedRecording)
+        }));
+        capture.update(window_cx, |view, cx| {
+            view.commit_inline_name("renamed".into(), cx)
+        });
+        assert!(capture.read_with(window_cx, |view, _| {
+            view.inline_name_edit.target().is_none()
+        }));
+        let renamed = directory.path().join("renamed.mcap");
+        assert!(renamed.exists());
+        assert!(!current.exists());
+        assert_eq!(
+            capture.read_with(window_cx, |view, _| view.output_path.clone()),
+            renamed
+        );
+        assert_eq!(
+            capture.read_with(window_cx, |view, _| {
+                view.replay_selection
+                    .display_path()
+                    .map(|path| path.to_path_buf())
+            }),
+            Some(renamed.clone())
+        );
+
+        let taken = directory.path().join("taken.mcap");
+        std::fs::write(&taken, b"\x89MCAP0\r\n").expect("taken fixture");
+        window_cx.update(|window, app| {
+            capture.update(app, |view, cx| {
+                view.begin_loaded_recording_rename(window, cx)
+            });
+        });
+        capture.update(window_cx, |view, cx| {
+            view.commit_inline_name("taken".into(), cx)
+        });
+        assert!(capture.read_with(window_cx, |view, _| view.inline_name_edit.error().is_some()));
+        assert!(capture.read_with(window_cx, |view, _| {
+            view.inline_name_edit
+                .is_editing(inline_name_edit::InlineNameTarget::LoadedRecording)
+        }));
+        assert_eq!(
+            capture.read_with(window_cx, |view, _| {
+                view.replay_selection
+                    .display_path()
+                    .map(|path| path.to_path_buf())
+            }),
+            Some(renamed)
+        );
+        capture.update(window_cx, |view, cx| view.cancel_inline_name(cx));
     }
 }

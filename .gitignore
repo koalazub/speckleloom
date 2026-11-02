@@ -2,9 +2,8 @@ target/
 .build/
 .swiftpm/
 dist/
-__pycache__/
-*.pyc
 result
+.direnv/
 .DS_Store
 *.raw
 *.npz

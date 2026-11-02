@@ -1,0 +1,1634 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use crate::format::{
+    ATTACHMENT_ENTRY_HEADER_BYTES, ATTACHMENT_MAGIC, BLOCK_BODY_BYTES, BLOCK_MAGIC,
+    COMPLETION_BODY_BYTES, COMPLETION_RECORD_BYTES, Crc32, FILE_HEADER_FIXED_BYTES, FILE_MAGIC,
+    RECORD_HEADER_BYTES, RECORD_TRAILER_BYTES,
+};
+use crate::writer::EvidenceSink;
+use crate::{
+    AdmissionError, AttachmentKind, CONTAINER_NAME, CONTAINER_NAME_LEGACY, CONTAINER_VERSION,
+    ContainerVersion, EvidenceManifest, Evt3Encoding, HostReceipt, IncompleteReason, ManifestEntry,
+    RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt,
+    RawEvt3Spec, RawEvt3Stream, RawEvt3StreamItem, RawEvt3Writer, RecoveredRecording,
+    RecoveryIssue, RecoveryOutcome, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+};
+
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+
+struct TestDirectory {
+    path: PathBuf,
+}
+
+impl TestDirectory {
+    fn new() -> Self {
+        let unique = NEXT_DIRECTORY.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "native-raw-evt3-{}-{unique}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn source() -> SourceIdentity {
+    SourceIdentity::new(
+        SourceKind::Camera,
+        SourceModel::PropheseeEvk4,
+        "Prophesee EVK4",
+        "EVK4-0001",
+    )
+    .unwrap()
+}
+
+fn spec() -> RawEvt3Spec {
+    RawEvt3Spec::new(
+        source(),
+        SensorGeometry::new(1280, 720).unwrap(),
+        1_700_000_000_000_000_000,
+        [0x11; 16],
+    )
+    .with_manifest_entries(vec![
+        ManifestEntry::new("config.biases.pr", "12"),
+        ManifestEntry::new("provenance.driver_version", "0.17.0"),
+    ])
+}
+
+fn pool(slots: usize, block_capacity_bytes: usize) -> RawEvt3PoolConfig {
+    RawEvt3PoolConfig::new(slots, block_capacity_bytes).unwrap()
+}
+
+fn payload(length: usize, seed: u64) -> Vec<u8> {
+    (0..length)
+        .map(|index| ((index as u64 * 31 + seed) % 251) as u8)
+        .collect()
+}
+
+fn receipt(index: u64) -> HostReceipt {
+    HostReceipt {
+        unix_ns: 1_700_000_001_000_000_000 + index * 1000,
+        monotonic_ns: index * 1_000_000,
+    }
+}
+
+fn write_blocks(path: &Path, payloads: &[Vec<u8>]) -> RawEvt3Receipt {
+    let writer = RawEvt3Writer::create(path, spec(), pool(4, 128)).unwrap();
+    for (index, block) in payloads.iter().enumerate() {
+        writer.admit_block(receipt(index as u64), block).unwrap();
+    }
+    writer.finish()
+}
+
+fn complete_marker(receipt: &RawEvt3Receipt) -> crate::CompletionMarker {
+    match &receipt.outcome {
+        RawEvt3Outcome::Complete(marker) => *marker,
+        RawEvt3Outcome::Incomplete(reason) => panic!("expected completion, got {reason}"),
+    }
+}
+
+fn incomplete_reason(receipt: &RawEvt3Receipt) -> &IncompleteReason {
+    match &receipt.outcome {
+        RawEvt3Outcome::Complete(_) => panic!("expected an incomplete receipt"),
+        RawEvt3Outcome::Incomplete(reason) => reason,
+    }
+}
+
+#[test]
+fn container_roundtrip_preserves_every_block_byte_and_order() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("roundtrip.evt3");
+    let payloads = vec![payload(2, 1), payload(32, 2), payload(64, 3), payload(4, 4)];
+    let finish = write_blocks(&path, &payloads);
+    let marker = complete_marker(&finish);
+
+    assert_eq!(marker.block_count, payloads.len() as u64);
+    assert_eq!(
+        marker.payload_bytes,
+        payloads.iter().map(Vec::len).sum::<usize>() as u64
+    );
+    assert_eq!(finish.blocks_accepted, payloads.len() as u64);
+    assert_eq!(finish.blocks_written, payloads.len() as u64);
+    assert_eq!(finish.blocks_unwritten, 0);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.header.version, CONTAINER_VERSION);
+    assert_eq!(recovered.header.encoding, Evt3Encoding::Evt3);
+    assert_eq!(
+        recovered.header.geometry,
+        SensorGeometry::new(1280, 720).unwrap()
+    );
+    assert_eq!(recovered.header.source, source());
+    assert_eq!(recovered.header.created_unix_ns, 1_700_000_000_000_000_000);
+    assert_eq!(recovered.header.session_id, [0x11; 16]);
+    assert_eq!(recovered.manifest.get("source.serial"), Some("EVK4-0001"));
+    assert_eq!(
+        recovered.manifest.get("config.sensor.width_px"),
+        Some("1280")
+    );
+    assert_eq!(
+        recovered.manifest.get("config.sensor.height_px"),
+        Some("720")
+    );
+    assert_eq!(
+        recovered.manifest.get("provenance.session_id"),
+        Some("11111111111111111111111111111111")
+    );
+    assert_eq!(
+        recovered.manifest.get("provenance.container"),
+        Some(CONTAINER_NAME)
+    );
+    assert_eq!(recovered.manifest.get("config.biases.pr"), Some("12"));
+    assert_eq!(
+        recovered.manifest.get("provenance.driver_version"),
+        Some("0.17.0")
+    );
+    assert_eq!(recovered.blocks.len(), payloads.len());
+    let mut prior_offset = 0;
+    for (index, (block, expected)) in recovered.blocks.iter().zip(&payloads).enumerate() {
+        assert_eq!(block.sequence, index as u64);
+        assert_eq!(block.host_receipt_unix_ns, receipt(index as u64).unix_ns);
+        assert_eq!(
+            block.host_receipt_monotonic_ns,
+            receipt(index as u64).monotonic_ns
+        );
+        assert_eq!(&block.payload, expected);
+        assert!(block.record_offset_bytes > prior_offset);
+        assert_eq!(
+            block.record_bytes,
+            (RECORD_HEADER_BYTES + BLOCK_BODY_BYTES + expected.len() + RECORD_TRAILER_BYTES) as u64
+        );
+        prior_offset = block.record_offset_bytes;
+    }
+    assert_eq!(recovered.outcome, RecoveryOutcome::Complete(marker));
+    assert_eq!(recovered.file_bytes, finish.file_bytes_written);
+
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(&raw[..8], &FILE_MAGIC);
+    assert!(
+        raw.windows(4)
+            .any(|window| window == BLOCK_MAGIC.to_le_bytes().as_slice())
+    );
+    assert_ne!(raw, payloads.concat());
+}
+
+#[test]
+fn existing_path_is_never_overwritten() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("existing.evt3");
+    fs::write(&path, b"preexisting research evidence").unwrap();
+    match RawEvt3Writer::create(&path, spec(), pool(4, 64)) {
+        Err(RawEvt3Error::AlreadyExists(reported)) => assert_eq!(reported, path),
+        Err(other) => panic!("expected an existing-file error, got {other}"),
+        Ok(_) => panic!("the writer accepted an existing path"),
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"preexisting research evidence");
+}
+
+#[test]
+fn reserved_manifest_override_is_rejected_before_file_creation() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("reserved.evt3");
+    let mut spec = spec();
+    spec.manifest_entries
+        .push(ManifestEntry::new("provenance.container", "forged"));
+    match RawEvt3Writer::create(&path, spec, pool(4, 64)) {
+        Err(RawEvt3Error::InvalidConfiguration(message)) => {
+            assert!(message.contains("reserved"))
+        }
+        Err(other) => panic!("expected a manifest rejection, got {other}"),
+        Ok(_) => panic!("the writer accepted a reserved manifest key"),
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn invalid_pool_is_rejected_before_file_creation() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("pool.evt3");
+    for (slots, capacity) in [(0, 64), (1, 0), (1, 63), (1, 65), (4097, 2)] {
+        let invalid = RawEvt3PoolConfig {
+            slots,
+            block_capacity_bytes: capacity,
+        };
+        match RawEvt3Writer::create(&path, spec(), invalid) {
+            Err(RawEvt3Error::InvalidConfiguration(_)) => {}
+            Err(other) => panic!("expected a pool rejection, got {other}"),
+            Ok(_) => panic!("the writer accepted an invalid pool"),
+        }
+        assert!(!path.exists());
+    }
+    assert!(RawEvt3PoolConfig::new(4, 64).is_ok());
+}
+
+#[test]
+fn empty_oversized_unaligned_and_unknown_receipts_latch_incomplete() {
+    let cases: [(&str, Vec<u8>, IncompleteReason, HostReceipt); 4] = [
+        (
+            "empty",
+            Vec::new(),
+            IncompleteReason::EmptyBlock,
+            receipt(0),
+        ),
+        (
+            "unaligned",
+            vec![0u8; 3],
+            IncompleteReason::UnalignedBlock { length_bytes: 3 },
+            receipt(1),
+        ),
+        (
+            "oversized",
+            vec![0u8; 130],
+            IncompleteReason::BlockTooLarge {
+                length_bytes: 130,
+                capacity_bytes: 128,
+            },
+            receipt(2),
+        ),
+        (
+            "unknown-time",
+            vec![0u8; 4],
+            IncompleteReason::InvalidReceiptTimestamp,
+            HostReceipt {
+                unix_ns: 0,
+                monotonic_ns: 1,
+            },
+        ),
+    ];
+    for (name, block, expected, host_receipt) in cases {
+        let directory = TestDirectory::new();
+        let path = directory.path().join(format!("{name}.evt3"));
+        let writer = RawEvt3Writer::create(&path, spec(), pool(4, 128)).unwrap();
+        match writer.admit_block(host_receipt, &block) {
+            Err(AdmissionError::Incomplete(reason)) => assert_eq!(reason, expected),
+            Err(other) => panic!("{name}: unexpected admission error {other}"),
+            Ok(sequence) => panic!("{name}: admission unexpectedly returned {sequence}"),
+        }
+        assert_eq!(writer.stats().incomplete, Some(expected.clone()));
+        match writer.admit_block(receipt(9), &payload(4, 1)) {
+            Err(AdmissionError::Incomplete(reason)) => assert_eq!(reason, expected),
+            other => panic!("{name}: incomplete writer accepted another block: {other:?}"),
+        }
+        let finish = writer.finish();
+        assert_eq!(incomplete_reason(&finish), &expected);
+        assert_eq!(finish.blocks_accepted, 0);
+        assert_eq!(finish.blocks_written, 0);
+        let recovered = RecoveredRecording::read(&path).unwrap();
+        assert!(recovered.blocks.is_empty());
+        assert!(matches!(
+            recovered.outcome,
+            RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+        ));
+    }
+}
+
+#[test]
+fn non_monotonic_host_receipts_latch_incomplete_after_the_first_block() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("receipt-order.evt3");
+    let writer = RawEvt3Writer::create(&path, spec(), pool(4, 64)).unwrap();
+    writer.admit_block(receipt(5), &payload(8, 1)).unwrap();
+    match writer.admit_block(
+        HostReceipt {
+            unix_ns: receipt(6).unix_ns,
+            monotonic_ns: receipt(5).monotonic_ns - 1,
+        },
+        &payload(8, 2),
+    ) {
+        Err(AdmissionError::Incomplete(IncompleteReason::NonMonotonicReceipt {
+            previous_monotonic_ns,
+            monotonic_ns,
+        })) => {
+            assert_eq!(previous_monotonic_ns, receipt(5).monotonic_ns);
+            assert_eq!(monotonic_ns, receipt(5).monotonic_ns - 1);
+        }
+        other => panic!("unexpected admission result: {other:?}"),
+    }
+    let finish = writer.finish();
+    assert!(matches!(
+        incomplete_reason(&finish),
+        IncompleteReason::NonMonotonicReceipt { .. }
+    ));
+    assert_eq!(finish.blocks_accepted, 1);
+    assert_eq!(finish.blocks_written, 1);
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert_eq!(recovered.blocks[0].payload, payload(8, 1));
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+    ));
+}
+
+struct BlockingState {
+    armed: bool,
+    block_started: bool,
+    released: bool,
+}
+
+struct BlockingSink {
+    state: Arc<(Mutex<BlockingState>, Condvar)>,
+}
+
+impl BlockingSink {
+    fn new() -> (Self, Arc<(Mutex<BlockingState>, Condvar)>) {
+        let state = Arc::new((
+            Mutex::new(BlockingState {
+                armed: false,
+                block_started: false,
+                released: false,
+            }),
+            Condvar::new(),
+        ));
+        (
+            Self {
+                state: state.clone(),
+            },
+            state,
+        )
+    }
+}
+
+impl EvidenceSink for BlockingSink {
+    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.starts_with(&BLOCK_MAGIC.to_le_bytes()) {
+            let (lock, changed) = &*self.state;
+            let mut state = lock.lock().unwrap();
+            if state.armed {
+                state.armed = false;
+                state.block_started = true;
+                changed.notify_all();
+                while !state.released {
+                    state = changed.wait(state).unwrap();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn wait_for_blocked_writer(state: &Arc<(Mutex<BlockingState>, Condvar)>) {
+    let (lock, changed) = &**state;
+    let mut guard = lock.lock().unwrap();
+    let deadline = Duration::from_secs(5);
+    while !guard.block_started {
+        let (next, timed_out) = changed.wait_timeout(guard, deadline).unwrap();
+        guard = next;
+        assert!(
+            !timed_out.timed_out(),
+            "writer never reached the blocking sink"
+        );
+    }
+}
+
+fn release_blocked_writer(state: &Arc<(Mutex<BlockingState>, Condvar)>) {
+    let (lock, changed) = &**state;
+    let mut guard = lock.lock().unwrap();
+    guard.released = true;
+    changed.notify_all();
+}
+
+#[test]
+fn pool_overflow_never_waits_for_the_sink_and_latches_incomplete() {
+    let (sink, state) = BlockingSink::new();
+    let writer = RawEvt3Writer::create_with_sink(spec(), pool(1, 16), Box::new(sink)).unwrap();
+    {
+        let mut guard = state.0.lock().unwrap();
+        guard.armed = true;
+    }
+    writer.admit_block(receipt(0), &payload(4, 1)).unwrap();
+    wait_for_blocked_writer(&state);
+    let blocked_stats = writer.stats();
+    assert_eq!(blocked_stats.pool_slots, 1);
+    assert_eq!(blocked_stats.pool_slot_capacity_bytes, 16);
+    assert_eq!(blocked_stats.free_slots, 0);
+    assert_eq!(blocked_stats.in_flight_blocks, 1);
+    assert_eq!(blocked_stats.accepted_blocks, 1);
+
+    let (sender, receiver) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let result = writer.admit_block(receipt(1), &payload(4, 2));
+            sender.send(result).unwrap();
+        });
+        let result = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("raw admission waited for the blocked sink");
+        match result {
+            Err(AdmissionError::Incomplete(IncompleteReason::PoolExhausted { slots })) => {
+                assert_eq!(slots, 1)
+            }
+            other => panic!("unexpected admission result: {other:?}"),
+        }
+    });
+
+    release_blocked_writer(&state);
+    let finish = writer.finish();
+    assert!(matches!(
+        incomplete_reason(&finish),
+        IncompleteReason::PoolExhausted { slots: 1 }
+    ));
+    assert_eq!(finish.blocks_accepted, 1);
+    assert_eq!(finish.blocks_written, 1);
+    assert_eq!(finish.blocks_unwritten, 0);
+    assert_eq!(finish.queue_high_water_blocks, 1);
+}
+
+struct FailingFileSink {
+    file: File,
+    calls: usize,
+    fail_on_call: usize,
+    error_kind: io::ErrorKind,
+}
+
+impl FailingFileSink {
+    fn new(path: &Path, fail_on_call: usize, error_kind: io::ErrorKind) -> io::Result<Self> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Ok(Self {
+            file,
+            calls: 0,
+            fail_on_call,
+            error_kind,
+        })
+    }
+}
+
+impl EvidenceSink for FailingFileSink {
+    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.calls += 1;
+        if self.calls == self.fail_on_call {
+            return Err(io::Error::new(
+                self.error_kind,
+                "injected transport failure for the raw container sink",
+            ));
+        }
+        self.file.write_all(bytes)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+#[test]
+fn disk_full_and_unplug_latch_incomplete_and_keep_the_written_prefix() {
+    for (name, error_kind) in [
+        ("disk-full", io::ErrorKind::StorageFull),
+        ("unplug", io::ErrorKind::BrokenPipe),
+    ] {
+        let directory = TestDirectory::new();
+        let path = directory.path().join(format!("{name}.evt3"));
+        let sink = FailingFileSink::new(&path, 3, error_kind).unwrap();
+        let writer = RawEvt3Writer::create_with_sink(spec(), pool(4, 64), Box::new(sink)).unwrap();
+        writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+        writer.admit_block(receipt(1), &payload(8, 2)).unwrap();
+        let finish = writer.finish();
+        match incomplete_reason(&finish) {
+            IncompleteReason::SinkFailure { operation, message } => {
+                assert_eq!(operation, "write_block");
+                assert!(message.contains("injected transport failure"));
+            }
+            other => panic!("{name}: unexpected incomplete reason {other}"),
+        }
+        assert_eq!(finish.blocks_accepted, 2);
+        assert_eq!(finish.blocks_written, 1);
+        assert_eq!(finish.blocks_unwritten, 1);
+
+        let recovered = RecoveredRecording::read(&path).unwrap();
+        assert_eq!(recovered.blocks.len(), 1);
+        assert_eq!(recovered.blocks[0].sequence, 0);
+        assert_eq!(recovered.blocks[0].payload, payload(8, 1));
+        assert!(matches!(
+            recovered.outcome,
+            RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+        ));
+    }
+}
+
+struct FailingSyncSink {
+    file: File,
+    sync_calls: usize,
+    fail_on_sync_call: usize,
+    error_kind: io::ErrorKind,
+}
+
+impl FailingSyncSink {
+    fn new(path: &Path, fail_on_sync_call: usize, error_kind: io::ErrorKind) -> io::Result<Self> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Ok(Self {
+            file,
+            sync_calls: 0,
+            fail_on_sync_call,
+            error_kind,
+        })
+    }
+}
+
+impl EvidenceSink for FailingSyncSink {
+    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_all(bytes)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.sync_calls += 1;
+        if self.sync_calls == self.fail_on_sync_call {
+            return Err(io::Error::new(
+                self.error_kind,
+                "injected sync failure for the raw container sink",
+            ));
+        }
+        self.file.sync_all()
+    }
+}
+
+#[test]
+fn sync_failure_latches_incomplete_without_a_completion_marker() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("sync-failure.evt3");
+    let sink = FailingSyncSink::new(&path, 2, io::ErrorKind::StorageFull).unwrap();
+    let writer = RawEvt3Writer::create_with_sink(spec(), pool(4, 64), Box::new(sink)).unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    let finish = writer.finish();
+    match incomplete_reason(&finish) {
+        IncompleteReason::SinkFailure { operation, message } => {
+            assert_eq!(operation, "sync_container_data");
+            assert!(message.contains("injected sync failure"));
+        }
+        other => panic!("unexpected incomplete reason {other}"),
+    }
+    assert_eq!(finish.blocks_written, 1);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert_eq!(recovered.blocks[0].payload, payload(8, 1));
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+    ));
+}
+
+#[test]
+fn cancellation_drains_accepted_blocks_without_a_completion_marker() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("cancelled.evt3");
+    let payloads = vec![payload(8, 1), payload(16, 2), payload(4, 3)];
+    let writer = RawEvt3Writer::create(&path, spec(), pool(4, 64)).unwrap();
+    for (index, block) in payloads.iter().enumerate() {
+        writer.admit_block(receipt(index as u64), block).unwrap();
+    }
+    writer.cancel();
+    match writer.admit_block(receipt(9), &payload(4, 9)) {
+        Err(AdmissionError::Incomplete(IncompleteReason::Cancelled)) => {}
+        other => panic!("unexpected admission result after cancellation: {other:?}"),
+    }
+    let finish = writer.finish();
+    assert!(matches!(
+        incomplete_reason(&finish),
+        IncompleteReason::Cancelled
+    ));
+    assert_eq!(finish.blocks_accepted, 3);
+    assert_eq!(finish.blocks_written, 3);
+    assert_eq!(finish.blocks_unwritten, 0);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 3);
+    for (block, expected) in recovered.blocks.iter().zip(&payloads) {
+        assert_eq!(&block.payload, expected);
+    }
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+    ));
+}
+
+#[test]
+fn dropping_an_unfinished_writer_leaves_the_recording_incomplete() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("dropped.evt3");
+    let writer = RawEvt3Writer::create(&path, spec(), pool(4, 64)).unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    drop(writer);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert_eq!(recovered.blocks[0].payload, payload(8, 1));
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+    ));
+}
+
+#[test]
+fn finish_without_blocks_writes_a_zero_count_completion_marker() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("empty.evt3");
+    let writer = RawEvt3Writer::create(&path, spec(), pool(4, 64)).unwrap();
+    let finish = writer.finish();
+    let marker = complete_marker(&finish);
+    assert_eq!(marker.block_count, 0);
+    assert_eq!(marker.payload_bytes, 0);
+    assert_eq!(marker.payload_crc32, 0);
+    assert!(marker.completed_unix_ns > 0);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert!(recovered.blocks.is_empty());
+    assert_eq!(recovered.outcome, RecoveryOutcome::Complete(marker));
+    assert_eq!(recovered.file_bytes, finish.file_bytes_written);
+}
+
+#[test]
+fn truncation_before_the_completion_marker_recovers_all_blocks() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("no-completion.evt3");
+    let payloads = vec![payload(8, 1), payload(12, 2)];
+    let finish = write_blocks(&path, &payloads);
+    assert_eq!(finish.blocks_written, 2);
+    let complete_len = fs::metadata(&path).unwrap().len();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(complete_len - COMPLETION_RECORD_BYTES as u64)
+        .unwrap();
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 2);
+    assert_eq!(recovered.blocks[0].payload, payloads[0]);
+    assert_eq!(recovered.blocks[1].payload, payloads[1]);
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+    ));
+}
+
+#[test]
+fn truncation_inside_the_completion_marker_is_incomplete() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("partial-completion.evt3");
+    let payloads = vec![payload(8, 1), payload(12, 2)];
+    write_blocks(&path, &payloads);
+    let complete_len = fs::metadata(&path).unwrap().len();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(complete_len - 3)
+        .unwrap();
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 2);
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::TruncatedRecord { .. })
+    ));
+}
+
+#[test]
+fn truncation_inside_a_block_recovers_the_exact_prefix() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("partial-block.evt3");
+    let payloads = vec![payload(8, 1), payload(12, 2), payload(10, 3)];
+    write_blocks(&path, &payloads);
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    let last = recovered.blocks.last().unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(last.record_offset_bytes + 8)
+        .unwrap();
+
+    let truncated = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(truncated.blocks.len(), 2);
+    assert_eq!(truncated.blocks[0].payload, payloads[0]);
+    assert_eq!(truncated.blocks[1].payload, payloads[1]);
+    assert!(matches!(
+        truncated.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::TruncatedRecord { offset_bytes })
+            if offset_bytes == last.record_offset_bytes
+    ));
+}
+
+#[test]
+fn payload_corruption_is_rejected_by_the_block_checksum() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("corrupt.evt3");
+    let payloads = vec![payload(8, 1), payload(12, 2), payload(10, 3)];
+    write_blocks(&path, &payloads);
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    let last = recovered.blocks.last().unwrap();
+    let payload_offset = last.record_offset_bytes + (RECORD_HEADER_BYTES + BLOCK_BODY_BYTES) as u64;
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[payload_offset as usize] ^= 0xff;
+    fs::write(&path, &bytes).unwrap();
+
+    let corrupt = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(corrupt.blocks.len(), 2);
+    assert_eq!(corrupt.blocks[1].payload, payloads[1]);
+    assert!(matches!(
+        corrupt.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::BlockCrcMismatch {
+            offset_bytes,
+            sequence: 2,
+        }) if offset_bytes == last.record_offset_bytes
+    ));
+}
+
+fn rewrite_block_sequence(bytes: &mut [u8], record_offset_bytes: u64, sequence: u64) {
+    let record_start = record_offset_bytes as usize;
+    let body_bytes = u32::from_le_bytes(
+        bytes[record_start + 8..record_start + 12]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let body_start = record_start + RECORD_HEADER_BYTES;
+    bytes[body_start..body_start + 8].copy_from_slice(&sequence.to_le_bytes());
+    let mut crc = Crc32::new();
+    crc.update(&bytes[body_start..body_start + body_bytes]);
+    bytes[record_start + 12..record_start + 16].copy_from_slice(&crc.finish().to_le_bytes());
+}
+
+#[test]
+fn block_sequence_gaps_and_regressions_are_refused_with_the_typed_issue() {
+    let cases = [
+        ("gap", 1usize, 5u64, 1usize, 1u64, 5u64),
+        ("regression", 2usize, 0u64, 2usize, 2u64, 0u64),
+    ];
+    for (label, block_index, replacement, recovered_blocks, expected, actual) in cases {
+        let directory = TestDirectory::new();
+        let path = directory.path().join(format!("{label}.evt3"));
+        let payloads = vec![payload(8, 1), payload(12, 2), payload(10, 3)];
+        write_blocks(&path, &payloads);
+        let recorded = RecoveredRecording::read(&path).unwrap();
+        let target = &recorded.blocks[block_index];
+        let mut bytes = fs::read(&path).unwrap();
+        rewrite_block_sequence(&mut bytes, target.record_offset_bytes, replacement);
+        fs::write(&path, &bytes).unwrap();
+
+        let recovered = RecoveredRecording::read(&path).unwrap();
+        assert_eq!(recovered.blocks.len(), recovered_blocks, "{label}");
+        for (block, expected_payload) in recovered.blocks.iter().zip(&payloads) {
+            assert_eq!(&block.payload, expected_payload, "{label}");
+        }
+        match recovered.outcome {
+            RecoveryOutcome::Incomplete(RecoveryIssue::SequenceMismatch {
+                expected: reported_expected,
+                actual: reported_actual,
+            }) => {
+                assert_eq!(reported_expected, expected, "{label}");
+                assert_eq!(reported_actual, actual, "{label}");
+            }
+            other => panic!("{label}: unexpected recovery outcome: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn trailing_bytes_after_the_completion_marker_are_incomplete() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("trailing.evt3");
+    let payloads = vec![payload(8, 1)];
+    write_blocks(&path, &payloads);
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"x")
+        .unwrap();
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::TrailingData {
+            length_bytes: 1,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn completion_block_accounting_is_verified() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("completion-accounting.evt3");
+    let payloads = vec![payload(8, 1), payload(12, 2)];
+    write_blocks(&path, &payloads);
+    let mut bytes = fs::read(&path).unwrap();
+    let completion_offset = bytes.len() - COMPLETION_RECORD_BYTES;
+    let body_offset = completion_offset + RECORD_HEADER_BYTES;
+    bytes[body_offset..body_offset + 8].copy_from_slice(&7u64.to_le_bytes());
+    let mut crc = Crc32::new();
+    crc.update(&bytes[body_offset..body_offset + COMPLETION_BODY_BYTES]);
+    let crc_offset = completion_offset + 12;
+    bytes[crc_offset..crc_offset + 4].copy_from_slice(&crc.finish().to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 2);
+    match recovered.outcome {
+        RecoveryOutcome::Incomplete(RecoveryIssue::CompletionMismatch { detail }) => {
+            assert!(detail.contains("marker reports 7 blocks"));
+        }
+        other => panic!("unexpected recovery outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_header_version_is_rejected() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("version.evt3");
+    write_blocks(&path, &[payload(8, 1)]);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[8] = bytes[8].wrapping_add(1);
+    fs::write(&path, &bytes).unwrap();
+
+    match RecoveredRecording::read(&path) {
+        Err(RawEvt3Error::InvalidContainer(message)) => {
+            assert!(message.contains("version"))
+        }
+        other => panic!("unexpected recovery result: {other:?}"),
+    }
+}
+
+fn header_lengths(bytes: &[u8]) -> (usize, usize, usize) {
+    let name_length = u16::from_le_bytes([bytes[52], bytes[53]]) as usize;
+    let serial_length = u16::from_le_bytes([bytes[54], bytes[55]]) as usize;
+    let manifest_length = u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]) as usize;
+    (name_length, serial_length, manifest_length)
+}
+
+fn rewrite_header_checksum(bytes: &mut [u8]) {
+    let (name_length, serial_length, manifest_length) = header_lengths(bytes);
+    let header_end = FILE_HEADER_FIXED_BYTES + name_length + serial_length + manifest_length;
+    let mut crc = Crc32::new();
+    crc.update(&bytes[..60]);
+    crc.update(&bytes[FILE_HEADER_FIXED_BYTES..header_end]);
+    bytes[60..64].copy_from_slice(&crc.finish().to_le_bytes());
+}
+
+fn manifest_value_span(bytes: &[u8], key: &str) -> (usize, usize) {
+    let (name_length, serial_length, manifest_length) = header_lengths(bytes);
+    let manifest_start = FILE_HEADER_FIXED_BYTES + name_length + serial_length;
+    let manifest_end = manifest_start + manifest_length;
+    let mut cursor = manifest_start;
+    let count = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4;
+    for _ in 0..count {
+        let key_length = u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]) as usize;
+        let value_length = u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]) as usize;
+        cursor += 4;
+        let entry_key = std::str::from_utf8(&bytes[cursor..cursor + key_length]).unwrap();
+        cursor += key_length;
+        let value_offset = cursor;
+        cursor += value_length;
+        assert!(cursor <= manifest_end);
+        if entry_key == key {
+            return (value_offset, value_length);
+        }
+    }
+    panic!("manifest key {key:?} is absent");
+}
+
+fn rewrite_manifest_value(bytes: &mut [u8], key: &str, replacement: &str) {
+    let (value_offset, value_length) = manifest_value_span(bytes, key);
+    assert_eq!(
+        replacement.len(),
+        value_length,
+        "the replacement must keep the manifest byte length"
+    );
+    bytes[value_offset..value_offset + value_length].copy_from_slice(replacement.as_bytes());
+    rewrite_header_checksum(bytes);
+}
+
+fn rewrite_manifest_length(bytes: &mut [u8], manifest_length: usize) {
+    bytes[56..60].copy_from_slice(&(manifest_length as u32).to_le_bytes());
+    rewrite_header_checksum(bytes);
+}
+
+#[test]
+fn isolated_header_checksum_bit_flip_is_refused() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("header-checksum.evt3");
+    write_blocks(&path, &[payload(8, 1)]);
+    let intact = fs::read(&path).unwrap();
+    let mut corrupt = intact.clone();
+    corrupt[60] ^= 0x01;
+    fs::write(&path, &corrupt).unwrap();
+
+    let changed = intact
+        .iter()
+        .zip(&corrupt)
+        .filter(|(original, tampered)| original != tampered)
+        .count();
+    assert_eq!(changed, 1);
+
+    match RecoveredRecording::read(&path) {
+        Err(RawEvt3Error::InvalidContainer(message)) => {
+            assert!(message.contains("checksum"), "{message}")
+        }
+        other => panic!("unexpected recovery result: {other:?}"),
+    }
+}
+
+#[test]
+fn header_manifest_length_disagreement_is_refused() {
+    for (label, delta) in [("declared-longer", 4isize), ("declared-shorter", -4isize)] {
+        let directory = TestDirectory::new();
+        let path = directory.path().join(format!("{label}.evt3"));
+        write_blocks(&path, &[payload(8, 1)]);
+        let mut bytes = fs::read(&path).unwrap();
+        let (_, _, manifest_length) = header_lengths(&bytes);
+        let declared_length = (manifest_length as isize + delta) as usize;
+        rewrite_manifest_length(&mut bytes, declared_length);
+        fs::write(&path, &bytes).unwrap();
+
+        match RecoveredRecording::read(&path) {
+            Err(RawEvt3Error::InvalidContainer(message)) => {
+                assert!(message.contains("manifest"), "{label}: {message}");
+                assert!(!message.contains("checksum"), "{label}: {message}");
+            }
+            other => panic!("{label}: unexpected recovery result: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn manifest_values_disagreeing_with_the_header_are_refused() {
+    let cases = [
+        ("source-name", "source.name", "Forged Capture"),
+        ("sensor-width", "config.sensor.width_px", "0640"),
+        (
+            "session-id",
+            "provenance.session_id",
+            "22222222222222222222222222222222",
+        ),
+    ];
+    for (label, key, replacement) in cases {
+        let directory = TestDirectory::new();
+        let path = directory.path().join(format!("{label}.evt3"));
+        write_blocks(&path, &[payload(8, 1)]);
+        let mut bytes = fs::read(&path).unwrap();
+        rewrite_manifest_value(&mut bytes, key, replacement);
+        fs::write(&path, &bytes).unwrap();
+
+        match RecoveredRecording::read(&path) {
+            Err(RawEvt3Error::InvalidContainer(message)) => {
+                assert!(message.contains(key), "{label}: {message}");
+                assert!(
+                    message.contains("disagrees with the file header"),
+                    "{label}: {message}"
+                );
+            }
+            other => panic!("{label}: unexpected recovery result: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn manifest_entries_are_deterministic_and_required_provenance_is_present() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("manifest.evt3");
+    write_blocks(&path, &[payload(8, 1)]);
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    let entries: Vec<(String, String)> = recovered
+        .manifest
+        .entries()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    let mut sorted = entries.clone();
+    sorted.sort();
+    assert_eq!(entries, sorted);
+    for key in [
+        "source.kind",
+        "source.model",
+        "source.name",
+        "source.serial",
+        "config.encoding",
+        "config.sensor.width_px",
+        "config.sensor.height_px",
+        "provenance.container",
+        "provenance.writer",
+        "provenance.created_unix_ns",
+        "provenance.session_id",
+        "provenance.host_receipt_time",
+        "provenance.block_layout",
+        "provenance.completion",
+        "provenance.attachments",
+    ] {
+        assert!(recovered.manifest.get(key).is_some(), "missing {key}");
+    }
+    assert_eq!(recovered.manifest.get("config.encoding"), Some("evt3"));
+    assert_eq!(recovered.manifest.get("source.kind"), Some("camera"));
+    let empty = EvidenceManifest::default();
+    assert!(empty.is_empty());
+}
+
+fn attachment_payloads() -> Vec<RawEvt3Attachment> {
+    vec![
+        RawEvt3Attachment::new(
+            AttachmentKind::ConfigurationState,
+            "configuration-state.pcapmsg",
+            payload(96, 41),
+        ),
+        RawEvt3Attachment::new(
+            AttachmentKind::DeviceCapabilities,
+            "device-capabilities.pcapmsg",
+            payload(72, 42),
+        ),
+    ]
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+#[test]
+fn version_two_roundtrip_preserves_typed_attachments() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("attachments.evt3");
+    let attachments = attachment_payloads();
+    let writer = RawEvt3Writer::create(
+        &path,
+        spec().with_attachments(attachments.clone()),
+        pool(4, 128),
+    )
+    .unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    let finish = writer.finish();
+    let marker = complete_marker(&finish);
+    assert_eq!(marker.block_count, 1);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.header.version, CONTAINER_VERSION);
+    assert_eq!(recovered.header.version, 2);
+    assert_eq!(recovered.attachments, attachments);
+    assert_eq!(recovered.blocks.len(), 1);
+    assert_eq!(recovered.outcome, RecoveryOutcome::Complete(marker));
+    assert_eq!(recovered.file_bytes, finish.file_bytes_written);
+    assert_eq!(
+        recovered.manifest.get("provenance.container"),
+        Some(CONTAINER_NAME)
+    );
+    assert_eq!(
+        recovered.manifest.get("provenance.attachments"),
+        Some("attachment_record_kind_3,kind,name,payload,payload_crc32")
+    );
+    for attachment in &recovered.attachments {
+        let mut crc = Crc32::new();
+        crc.update(&attachment.payload);
+        assert_eq!(attachment.crc32, crc.finish());
+    }
+
+    let raw = fs::read(&path).unwrap();
+    assert!(
+        raw.windows(4)
+            .any(|window| window == ATTACHMENT_MAGIC.to_le_bytes().as_slice())
+    );
+}
+
+#[test]
+fn corrupted_attachment_data_is_refused_without_returning_content() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("corrupt-attachment.evt3");
+    let attachments = attachment_payloads();
+    let writer = RawEvt3Writer::create(
+        &path,
+        spec().with_attachments(attachments.clone()),
+        pool(4, 128),
+    )
+    .unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    assert!(matches!(
+        writer.finish().outcome,
+        RawEvt3Outcome::Complete(_)
+    ));
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    let first_block_offset = recovered.blocks[0].record_offset_bytes;
+    let body_bytes = 4 + attachments
+        .iter()
+        .map(|attachment| {
+            ATTACHMENT_ENTRY_HEADER_BYTES + attachment.name.len() + attachment.payload.len()
+        })
+        .sum::<usize>();
+    let record_bytes = RECORD_HEADER_BYTES + body_bytes + RECORD_TRAILER_BYTES;
+    let record_offset = first_block_offset - record_bytes as u64;
+    let original = fs::read(&path).unwrap();
+    let payload_offset = find_bytes(&original, &attachments[0].payload)
+        .expect("configuration-state payload is present in the container");
+
+    let mut corrupt = original.clone();
+    corrupt[payload_offset] ^= 0xff;
+    fs::write(&path, &corrupt).unwrap();
+    let refused = RecoveredRecording::read(&path).unwrap();
+    assert!(refused.attachments.is_empty());
+    assert!(refused.blocks.is_empty());
+    assert!(matches!(
+        refused.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::AttachmentRecordCrcMismatch {
+            offset_bytes,
+        }) if offset_bytes == record_offset
+    ));
+
+    let mut corrupt_with_record_crc = original;
+    corrupt_with_record_crc[payload_offset] ^= 0xff;
+    let body_start = record_offset as usize + RECORD_HEADER_BYTES;
+    let mut crc = Crc32::new();
+    crc.update(&corrupt_with_record_crc[body_start..body_start + body_bytes]);
+    let crc_offset = record_offset as usize + 12;
+    corrupt_with_record_crc[crc_offset..crc_offset + 4]
+        .copy_from_slice(&crc.finish().to_le_bytes());
+    fs::write(&path, &corrupt_with_record_crc).unwrap();
+    let refused = RecoveredRecording::read(&path).unwrap();
+    assert!(refused.attachments.is_empty());
+    assert!(matches!(
+        refused.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::AttachmentCrcMismatch {
+            offset_bytes,
+            index: 0,
+            ref name,
+        }) if offset_bytes == record_offset && name.as_str() == "configuration-state.pcapmsg"
+    ));
+}
+
+#[test]
+fn version_one_containers_remain_readable_with_the_legacy_layout() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("legacy.evt3");
+    let writer = RawEvt3Writer::create(
+        &path,
+        spec().with_container_version(ContainerVersion::V1),
+        pool(4, 64),
+    )
+    .unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    let finish = writer.finish();
+    let marker = complete_marker(&finish);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.header.version, 1);
+    assert!(recovered.attachments.is_empty());
+    assert_eq!(
+        recovered.manifest.get("provenance.container"),
+        Some(CONTAINER_NAME_LEGACY)
+    );
+    assert_eq!(recovered.manifest.get("provenance.attachments"), None);
+    assert_eq!(recovered.outcome, RecoveryOutcome::Complete(marker));
+    assert_eq!(recovered.file_bytes, finish.file_bytes_written);
+
+    let raw = fs::read(&path).unwrap();
+    assert_eq!(u16::from_le_bytes([raw[8], raw[9]]), 1);
+    assert_eq!(u16::from_le_bytes([raw[12], raw[13]]), 0);
+    assert!(
+        !raw.windows(4)
+            .any(|window| window == ATTACHMENT_MAGIC.to_le_bytes().as_slice())
+    );
+    let name_length = u16::from_le_bytes([raw[52], raw[53]]) as usize;
+    let serial_length = u16::from_le_bytes([raw[54], raw[55]]) as usize;
+    let manifest_length = u32::from_le_bytes([raw[56], raw[57], raw[58], raw[59]]) as usize;
+    assert_eq!(
+        recovered.blocks[0].record_offset_bytes as usize,
+        64 + name_length + serial_length + manifest_length
+    );
+}
+
+#[test]
+fn version_one_specs_refuse_attachments_before_file_creation() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("legacy-attachment.evt3");
+    let spec = spec()
+        .with_container_version(ContainerVersion::V1)
+        .with_attachments(attachment_payloads());
+    match RawEvt3Writer::create(&path, spec, pool(4, 64)) {
+        Err(RawEvt3Error::InvalidConfiguration(message)) => {
+            assert!(message.contains("version 1"), "{message}")
+        }
+        Err(other) => panic!("expected a version rejection, got {other}"),
+        Ok(_) => panic!("the writer accepted attachments in a version 1 container"),
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn invalid_attachments_are_rejected_before_file_creation() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("invalid-attachment.evt3");
+    let duplicate_kind = vec![
+        RawEvt3Attachment::new(
+            AttachmentKind::ConfigurationState,
+            "configuration-state.pcapmsg",
+            payload(32, 1),
+        ),
+        RawEvt3Attachment::new(
+            AttachmentKind::ConfigurationState,
+            "second-state.pcapmsg",
+            payload(32, 2),
+        ),
+    ];
+    let mut bad_crc = attachment_payloads();
+    bad_crc[0].crc32 ^= 0x1;
+    let bad_name = vec![RawEvt3Attachment::new(
+        AttachmentKind::ConfigurationState,
+        "Configuration State",
+        payload(32, 3),
+    )];
+    for (label, attachments) in [
+        ("duplicate-kind", duplicate_kind),
+        ("bad-crc", bad_crc),
+        ("bad-name", bad_name),
+    ] {
+        match RawEvt3Writer::create(&path, spec().with_attachments(attachments), pool(4, 64)) {
+            Err(RawEvt3Error::InvalidConfiguration(_)) => {}
+            Err(other) => panic!("{label}: unexpected error {other}"),
+            Ok(_) => panic!("{label}: the writer accepted an invalid attachment"),
+        }
+        assert!(!path.exists(), "{label}: the writer created a file");
+    }
+}
+
+#[test]
+fn raw_evt3_error_variants_keep_identity_messages_and_sources() {
+    let path = PathBuf::from("/evidence/trial.evt3");
+    let already_exists = RawEvt3Error::AlreadyExists(path.clone());
+    assert!(matches!(&already_exists, RawEvt3Error::AlreadyExists(reported) if reported == &path));
+    assert_eq!(
+        already_exists.to_string(),
+        "raw EVT3 container already exists and was not overwritten: /evidence/trial.evt3"
+    );
+    assert!(std::error::Error::source(&already_exists).is_none());
+
+    let invalid_configuration =
+        RawEvt3Error::InvalidConfiguration("pool slot count must be positive".to_owned());
+    assert!(matches!(
+        &invalid_configuration,
+        RawEvt3Error::InvalidConfiguration(_)
+    ));
+    assert_eq!(
+        invalid_configuration.to_string(),
+        "invalid raw EVT3 configuration: pool slot count must be positive"
+    );
+    assert!(std::error::Error::source(&invalid_configuration).is_none());
+
+    let invalid_container = RawEvt3Error::InvalidContainer("file header is truncated".to_owned());
+    assert!(matches!(
+        &invalid_container,
+        RawEvt3Error::InvalidContainer(_)
+    ));
+    assert_eq!(
+        invalid_container.to_string(),
+        "invalid raw EVT3 container: file header is truncated"
+    );
+    assert!(std::error::Error::source(&invalid_container).is_none());
+}
+
+#[test]
+fn raw_evt3_io_failures_convert_from_io_and_keep_the_original_source() {
+    let error: RawEvt3Error =
+        io::Error::new(io::ErrorKind::StorageFull, "injected storage exhaustion").into();
+    assert!(matches!(&error, RawEvt3Error::Io(_)));
+    assert_eq!(
+        error.to_string(),
+        "raw EVT3 container I/O failed: injected storage exhaustion"
+    );
+    let source = std::error::Error::source(&error).expect("I/O failures keep their cause");
+    let original = source
+        .downcast_ref::<io::Error>()
+        .expect("the source is the original I/O error");
+    assert_eq!(original.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(original.to_string(), "injected storage exhaustion");
+}
+
+#[test]
+fn recovery_issues_keep_their_variant_identity_and_messages() {
+    let cases = [
+        (
+            RecoveryIssue::MissingCompletion,
+            "completion marker is absent",
+        ),
+        (
+            RecoveryIssue::TruncatedRecord { offset_bytes: 96 },
+            "record at byte 96 is truncated",
+        ),
+        (
+            RecoveryIssue::UnexpectedRecordMagic { offset_bytes: 96 },
+            "record at byte 96 has an unknown magic",
+        ),
+        (
+            RecoveryIssue::UnsupportedRecordKind {
+                offset_bytes: 96,
+                kind: 9,
+            },
+            "record at byte 96 has unsupported kind 9",
+        ),
+        (
+            RecoveryIssue::InvalidRecordFlags {
+                offset_bytes: 96,
+                flags: 3,
+            },
+            "record at byte 96 has nonzero flags 0x3",
+        ),
+        (
+            RecoveryIssue::InvalidRecordLength {
+                offset_bytes: 96,
+                body_bytes: 7,
+            },
+            "record at byte 96 declares an invalid 7-byte body",
+        ),
+        (
+            RecoveryIssue::InvalidBlockField {
+                offset_bytes: 96,
+                detail: "reserved field is nonzero".to_owned(),
+            },
+            "block at byte 96 is invalid: reserved field is nonzero",
+        ),
+        (
+            RecoveryIssue::BlockCrcMismatch {
+                offset_bytes: 96,
+                sequence: 2,
+            },
+            "block 2 at byte 96 failed its body checksum",
+        ),
+        (
+            RecoveryIssue::BlockTrailerMismatch {
+                offset_bytes: 96,
+                sequence: 2,
+            },
+            "block 2 at byte 96 has a missing or corrupt trailer",
+        ),
+        (
+            RecoveryIssue::SequenceMismatch {
+                expected: 2,
+                actual: 3,
+            },
+            "block sequence 3 does not follow the expected 2",
+        ),
+        (
+            RecoveryIssue::NonMonotonicReceipt { sequence: 2 },
+            "block 2 has a host receipt monotonic timestamp below its predecessor",
+        ),
+        (
+            RecoveryIssue::CompletionCrcMismatch { offset_bytes: 96 },
+            "completion record at byte 96 failed its checksum",
+        ),
+        (
+            RecoveryIssue::CompletionTrailerMismatch { offset_bytes: 96 },
+            "completion record at byte 96 has a missing or corrupt trailer",
+        ),
+        (
+            RecoveryIssue::CompletionMismatch {
+                detail: "completion timestamp is zero".to_owned(),
+            },
+            "completion record is inconsistent: completion timestamp is zero",
+        ),
+        (
+            RecoveryIssue::MissingAttachmentTable { offset_bytes: 96 },
+            "attachment record is absent at byte 96 of a version 2 container",
+        ),
+        (
+            RecoveryIssue::DuplicateAttachmentTable { offset_bytes: 96 },
+            "attachment record at byte 96 is not the first record of a version 2 container",
+        ),
+        (
+            RecoveryIssue::AttachmentRecordCrcMismatch { offset_bytes: 96 },
+            "attachment record at byte 96 failed its checksum",
+        ),
+        (
+            RecoveryIssue::AttachmentRecordTrailerMismatch { offset_bytes: 96 },
+            "attachment record at byte 96 has a missing or corrupt trailer",
+        ),
+        (
+            RecoveryIssue::AttachmentField {
+                offset_bytes: 96,
+                detail: "attachment name is truncated".to_owned(),
+            },
+            "attachment record at byte 96 is invalid: attachment name is truncated",
+        ),
+        (
+            RecoveryIssue::AttachmentCrcMismatch {
+                offset_bytes: 96,
+                index: 1,
+                name: "device-capabilities.pcapmsg".to_owned(),
+            },
+            "attachment 1 (\"device-capabilities.pcapmsg\") at byte 96 failed its payload checksum",
+        ),
+        (
+            RecoveryIssue::TrailingData {
+                offset_bytes: 96,
+                length_bytes: 1,
+            },
+            "1 unexpected bytes follow the completion record at byte 96",
+        ),
+    ];
+    for (issue, expected) in cases {
+        assert_eq!(issue.to_string(), expected);
+        assert!(std::error::Error::source(&issue).is_none());
+    }
+
+    let attachment_issue = RecoveryIssue::AttachmentCrcMismatch {
+        offset_bytes: 4096,
+        index: 1,
+        name: "configuration-state.pcapmsg".to_owned(),
+    };
+    match attachment_issue {
+        RecoveryIssue::AttachmentCrcMismatch {
+            offset_bytes,
+            index,
+            name,
+        } => {
+            assert_eq!(offset_bytes, 4096);
+            assert_eq!(index, 1);
+            assert_eq!(name, "configuration-state.pcapmsg");
+        }
+        other => panic!("expected an attachment checksum issue, got {other:?}"),
+    }
+}
+
+#[test]
+fn incomplete_reasons_stay_distinct_and_reach_admission_callers_as_a_source() {
+    let cases = [
+        (
+            IncompleteReason::PoolExhausted { slots: 4 },
+            "raw block pool with 4 slots was exhausted",
+        ),
+        (
+            IncompleteReason::BlockTooLarge {
+                length_bytes: 130,
+                capacity_bytes: 128,
+            },
+            "raw block of 130 bytes exceeds the 128-byte slot capacity",
+        ),
+        (IncompleteReason::EmptyBlock, "raw block was empty"),
+        (
+            IncompleteReason::UnalignedBlock { length_bytes: 3 },
+            "raw block length 3 is not aligned to 16-bit EVT3 words",
+        ),
+        (
+            IncompleteReason::InvalidReceiptTimestamp,
+            "host receipt UNIX timestamp is zero or unknown",
+        ),
+        (
+            IncompleteReason::NonMonotonicReceipt {
+                previous_monotonic_ns: 9,
+                monotonic_ns: 8,
+            },
+            "host receipt monotonic timestamp regressed from 9 to 8",
+        ),
+        (
+            IncompleteReason::SequenceExhausted,
+            "host block sequence exhausted",
+        ),
+        (IncompleteReason::Cancelled, "raw recording was cancelled"),
+        (
+            IncompleteReason::SinkFailure {
+                operation: "write_block".to_owned(),
+                message: "injected transport failure".to_owned(),
+            },
+            "raw container write_block failed: injected transport failure",
+        ),
+        (
+            IncompleteReason::InvalidCompletionTimestamp,
+            "completion timestamp is unavailable",
+        ),
+        (
+            IncompleteReason::WriterPanicked,
+            "raw writer thread panicked",
+        ),
+    ];
+    for (reason, expected) in cases {
+        assert_eq!(reason.to_string(), expected);
+        assert!(std::error::Error::source(&reason).is_none());
+    }
+
+    let reason = IncompleteReason::PoolExhausted { slots: 4 };
+    let admission = AdmissionError::Incomplete(reason.clone());
+    assert!(matches!(&admission, AdmissionError::Incomplete(_)));
+    assert_eq!(
+        admission.to_string(),
+        "raw writer is incomplete: raw block pool with 4 slots was exhausted"
+    );
+    let source =
+        std::error::Error::source(&admission).expect("incomplete admission keeps its reason");
+    assert_eq!(source.downcast_ref::<IncompleteReason>(), Some(&reason));
+    assert_eq!(
+        std::error::Error::source(&admission)
+            .and_then(|source| source.downcast_ref::<IncompleteReason>())
+            .map(ToString::to_string),
+        Some("raw block pool with 4 slots was exhausted".to_owned())
+    );
+
+    let closed = AdmissionError::Closed;
+    assert!(matches!(&closed, AdmissionError::Closed));
+    assert_eq!(
+        closed.to_string(),
+        "raw writer is no longer accepting blocks"
+    );
+    assert!(std::error::Error::source(&closed).is_none());
+}
+
+#[test]
+fn version_two_requires_the_attachment_channel_before_blocks() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("missing-attachments.evt3");
+    let writer = RawEvt3Writer::create(&path, spec(), pool(4, 64)).unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    assert!(matches!(
+        writer.finish().outcome,
+        RawEvt3Outcome::Complete(_)
+    ));
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    let first_block_offset = recovered.blocks[0].record_offset_bytes;
+    let record_bytes = RECORD_HEADER_BYTES + 4 + RECORD_TRAILER_BYTES;
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.drain((first_block_offset - record_bytes as u64) as usize..first_block_offset as usize);
+    fs::write(&path, &bytes).unwrap();
+
+    let refused = RecoveredRecording::read(&path).unwrap();
+    assert!(refused.attachments.is_empty());
+    assert!(matches!(
+        refused.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::MissingAttachmentTable { .. })
+    ));
+}
+
+#[test]
+fn streaming_reader_yields_blocks_and_completion_like_full_recovery() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("streaming.evt3");
+    let payloads = vec![payload(64, 1), payload(96, 2), payload(32, 3)];
+    let receipt = write_blocks(&path, &payloads);
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    let mut stream = RawEvt3Stream::open(&path).unwrap();
+    let mut streamed = Vec::new();
+    loop {
+        match stream.next_item().unwrap() {
+            Some(RawEvt3StreamItem::Block(block)) => streamed.push(block.payload),
+            Some(RawEvt3StreamItem::Complete(marker)) => {
+                assert_eq!(marker, complete_marker(&receipt));
+                break;
+            }
+            None => panic!("stream ended before its completion record"),
+        }
+    }
+    let summary = stream.finish().unwrap();
+    assert_eq!(streamed, payloads);
+    assert_eq!(summary.block_count, payloads.len() as u64);
+    assert_eq!(
+        summary.payload_bytes,
+        payloads.iter().map(|payload| payload.len() as u64).sum()
+    );
+    assert_eq!(
+        recovered
+            .blocks
+            .iter()
+            .map(|block| block.payload.clone())
+            .collect::<Vec<_>>(),
+        payloads
+    );
+}
+
+#[test]
+fn incomplete_containers_are_refused_before_decoding() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("incomplete.evt3");
+    let writer = RawEvt3Writer::create(&path, spec(), pool(4, 64)).unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    writer.cancel();
+    let _ = writer.finish();
+
+    let error = RawEvt3Stream::open(&path).unwrap_err();
+    assert!(matches!(
+        error,
+        RawEvt3Error::Incomplete(RecoveryIssue::MissingCompletion)
+    ));
+}

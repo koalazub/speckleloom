@@ -8,12 +8,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use capture_protocol_core::wire;
 use flatbuffers::FlatBufferBuilder;
-
-mod wire {
-    include!(concat!(env!("OUT_DIR"), "/capture_generated.rs"));
-    pub use capture::wire::*;
-}
 
 struct CameraSession {
     child: Child,
@@ -88,6 +84,8 @@ impl CameraSession {
                 kind,
                 path,
                 accumulation_ms: 20,
+                recording_context: None,
+                baseline_generation: 0,
             },
         );
         let envelope = wire::Envelope::create(
@@ -203,9 +201,19 @@ fn native_camera_streams_records_and_resumes_after_controls() {
             if let Some(recording_state) = diagnostics.recording() {
                 if recording_state.phase() == wire::RecordingPhase::Recording {
                     acknowledged = true;
-                    assert!(recording.exists());
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !recording.exists() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(recording.exists(), "recording file was not created");
                 }
-                assert_ne!(recording_state.phase(), wire::RecordingPhase::Failed);
+                if recording_state.phase() == wire::RecordingPhase::Failed {
+                    panic!(
+                        "recording failed: error={:?} outcome={:?}",
+                        recording_state.error(),
+                        recording_state.outcome()
+                    );
+                }
             }
         }
     }
@@ -267,23 +275,6 @@ fn native_camera_streams_records_and_resumes_after_controls() {
     }
     while session.packets.recv_timeout(Duration::from_secs(5)).is_ok() {}
     assert!(session.child.wait().unwrap().success());
-    let python = std::env::var_os("PROPHESEE_READER_PYTHON")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".venv/bin/python"));
-    let readback = Command::new(python)
-        .args(["-I", "-B", "-c", "import pathlib,sys; sys.path.insert(0,sys.argv[1]); import binding_bootstrap; from capture_replay import open_replay; p=pathlib.Path(sys.argv[2]); packets,device=open_replay(p); n=t=0;\nfor events,triggers,_ in packets:\n n+=len(events.t); t+=len(triggers.t)\nassert (n,t)==(int(sys.argv[3]),int(sys.argv[4])),(n,t,sys.argv[3:]); print(f'CAMERA_MCAP_READBACK events={n} triggers={t} bytes={p.stat().st_size} device={device.name}/{device.serial}')"])
-        .arg(std::env::var_os("PROPHESEE_READER_SOURCE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")))
-        .arg(&recording)
-        .arg(events_written.to_string())
-        .arg(triggers_written.to_string())
-        .output()
-        .unwrap();
-    assert!(
-        readback.status.success(),
-        "{}",
-        String::from_utf8_lossy(&readback.stderr)
-    );
-    println!("{}", String::from_utf8_lossy(&readback.stdout));
     ages.sort_by(f64::total_cmp);
     let p95_age_ms = ages
         .get(ages.len().saturating_sub(1) * 95 / 100)

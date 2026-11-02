@@ -11,13 +11,7 @@ pub(super) struct ControlPipe<W> {
 
 impl<W: Write + AsRawFd> ControlPipe<W> {
     pub(super) fn new(input: W) -> io::Result<Self> {
-        let descriptor = input.as_raw_fd();
-        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
-        if flags == -1
-            || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
-        {
-            return Err(io::Error::last_os_error());
-        }
+        crate::unix_lifecycle::set_nonblocking(input.as_raw_fd())?;
         Ok(Self {
             input: Some(input),
             timeout: Duration::from_millis(250),
@@ -25,7 +19,7 @@ impl<W: Write + AsRawFd> ControlPipe<W> {
     }
 
     pub(super) fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        if packet.len() > crate::capture_protocol::MAX_ENVELOPE_BYTES {
+        if packet.len() > crate::capture_protocol::MAX_ENVELOPE_BYTES + std::mem::size_of::<u32>() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "control packet exceeds 4 MiB",
@@ -125,9 +119,14 @@ mod tests {
         let (input, mut reader) = UnixStream::pair().unwrap();
         let mut pipe = ControlPipe::new(input).unwrap();
         assert_eq!(
-            pipe.send(&vec![0; crate::capture_protocol::MAX_ENVELOPE_BYTES + 1])
-                .unwrap_err()
-                .kind(),
+            pipe.send(&vec![
+                0;
+                crate::capture_protocol::MAX_ENVELOPE_BYTES
+                    + std::mem::size_of::<u32>()
+                    + 1
+            ])
+            .unwrap_err()
+            .kind(),
             io::ErrorKind::InvalidInput
         );
         pipe.send(b"complete packet").unwrap();

@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use crate::{
     capture_protocol::{self, wire},
     replay_analysis_ui::{
-        ClipExportMode, ClipExportProgress, ClipExportReceipt, ClipInputIdentity,
-        PerPixelRefractoryFilter, PolarityFilter, ReplayAnalysisOutcome,
-        ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest,
-        ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayExportCancelRequest, ReplayFilterChain,
-        ReplayFilterCounts, ReplayFilterKind, ReplayFilterSpec, ReplayFilterStageCounts,
-        ReplaySessionGeneration, ReplayTimelineDescriptor, SensorGeometry, SensorTimeBounds,
+        ClipExportMode, ClipExportProgress, ClipExportReceipt, ClipInputIdentity, MAX_FILTER_COUNT,
+        MAX_NEIGHBOR_RADIUS, MAX_SENSOR_COORDINATE, PerPixelRefractoryFilter, PlaybackSelection,
+        PolarityFilter, ReplayAnalysisOutcome, ReplayAnalysisProgressEvent, ReplayAnalysisReady,
+        ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisSnapshot,
+        ReplayExportCancelRequest, ReplayFilterChain, ReplayFilterCounts, ReplayFilterKind,
+        ReplayFilterSpec, ReplayFilterStageCounts, ReplaySessionGeneration,
+        ReplayTimelineDescriptor, SensorGeometry, SensorTimeBounds, SensorTimeRange,
         SpatialROIFilter, SpatiotemporalNeighborFilter, TemporalRangeFilter,
     },
 };
@@ -60,12 +61,22 @@ fn encode_filter<'a>(
     };
     match filter {
         ReplayFilterSpec::TemporalRange(value) => {
+            validate_range(value.start_us, value.end_us_exclusive)?;
             let (high, low) = u128_halves(value.end_us_exclusive, "temporal range end")?;
             args.start_us = value.start_us;
             args.end_us_exclusive_hi = high;
             args.end_us_exclusive_lo = low;
         }
         ReplayFilterSpec::SpatialRoi(value) => {
+            if value.x_min >= value.x_max_exclusive
+                || value.y_min >= value.y_max_exclusive
+                || value.x_max_exclusive > MAX_SENSOR_COORDINATE
+                || value.y_max_exclusive > MAX_SENSOR_COORDINATE
+            {
+                return Err(
+                    "replay spatial ROI must have positive area inside coordinate bounds".into(),
+                );
+            }
             args.x_min = value.x_min;
             args.y_min = value.y_min;
             args.x_max_exclusive = value.x_max_exclusive;
@@ -76,9 +87,19 @@ fn encode_filter<'a>(
             args.include_off = value.include_off;
         }
         ReplayFilterSpec::PerPixelRefractory(value) => {
+            if value.refractory_us == 0 {
+                return Err("replay refractory duration must be positive".into());
+            }
             args.refractory_us = value.refractory_us;
         }
         ReplayFilterSpec::SpatiotemporalNeighbor(value) => {
+            if value.time_window_us == 0 || !(1..=MAX_NEIGHBOR_RADIUS).contains(&value.radius_px) {
+                return Err("replay neighbor window or radius is outside bounds".into());
+            }
+            let neighbor_limit = (2 * u32::from(value.radius_px) + 1).pow(2) - 1;
+            if value.min_neighbors == 0 || u32::from(value.min_neighbors) > neighbor_limit {
+                return Err("replay neighbor count is outside its radius bound".into());
+            }
             args.time_window_us = value.time_window_us;
             args.radius_px = value.radius_px;
             args.min_neighbors = value.min_neighbors;
@@ -182,6 +203,21 @@ fn decode_filter_chain(
 }
 
 pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, String> {
+    encode_request_payload(request).map_err(|error| {
+        format!(
+            "replay generation {}, request {}: {error}",
+            request.generation.0, request.request_id.0
+        )
+    })
+}
+
+fn validate_range(start_us: u64, end_us_exclusive: u128) -> Result<(), String> {
+    SensorTimeRange::new(start_us, end_us_exclusive)
+        .map(|_| ())
+        .map_err(|error| format!("invalid replay sensor-time range: {error}"))
+}
+
+fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, String> {
     if request.generation.0 == 0 || request.request_id.0 == 0 {
         return Err("replay generation and request ID must be nonzero".into());
     }
@@ -201,10 +237,15 @@ pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>,
     let mut clip_mode = wire::ClipExportMode::OriginalEvents;
     let mut output_path = None;
     let mut source_generation = 0;
+    let mut rate = crate::replay_analysis_ui::DEFAULT_PLAYBACK_RATE;
     match &request.operation {
         crate::replay_analysis_ui::ReplayOperation::SetPlayback { playing: value } => {
             operation = wire::ReplayOperationKind::SetPlayback;
             playing = *value;
+        }
+        crate::replay_analysis_ui::ReplayOperation::SetRate { rate: value } => {
+            operation = wire::ReplayOperationKind::SetRate;
+            rate = crate::replay_analysis_ui::validate_playback_rate(*value)?;
         }
         crate::replay_analysis_ui::ReplayOperation::Seek {
             sensor_time_us: value,
@@ -245,9 +286,14 @@ pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>,
             range_end_us_exclusive = *end_us_exclusive;
         }
         crate::replay_analysis_ui::ReplayOperation::SetRange { range } => {
+            validate_range(range.start_us, range.end_us_exclusive)?;
             operation = wire::ReplayOperationKind::SetRange;
             range_start_us = range.start_us;
             range_end_us_exclusive = range.end_us_exclusive;
+        }
+        crate::replay_analysis_ui::ReplayOperation::SetPlaybackLoop { enabled } => {
+            operation = wire::ReplayOperationKind::SetPlaybackLoop;
+            playing = *enabled;
         }
         crate::replay_analysis_ui::ReplayOperation::SetFilters {
             filters: value,
@@ -285,6 +331,7 @@ pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>,
             source_generation: source,
         } => {
             operation = wire::ReplayOperationKind::ExportClip;
+            validate_range(range.start_us, range.end_us_exclusive)?;
             range_start_us = range.start_us;
             range_end_us_exclusive = range.end_us_exclusive;
             filters = filter_specs.clone();
@@ -294,6 +341,12 @@ pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>,
             };
             output_path = Some(builder.create_string(path_text(path, "clip output path")?));
             source_generation = source.0;
+        }
+        crate::replay_analysis_ui::ReplayOperation::RelocateSource { path } => {
+            if *path != request.input_path {
+                return Err("relocated replay source path does not match the request path".into());
+            }
+            operation = wire::ReplayOperationKind::RelocateSource;
         }
     }
     let (range_end_us_exclusive_hi, range_end_us_exclusive_lo) =
@@ -320,18 +373,22 @@ pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>,
             clip_mode,
             output_path,
             source_generation,
+            rate,
         },
     );
     finish_packet(
         &mut builder,
         wire::Payload::ReplayAnalysisRequest,
-        request_offset,
+        request_offset.as_union_value(),
     )
 }
 
 pub(crate) fn encode_cancel(request: &ReplayExportCancelRequest) -> Result<Vec<u8>, String> {
     if request.generation.0 == 0 || request.export_request_id.0 == 0 {
-        return Err("replay cancel generation and request ID must be nonzero".into());
+        return Err(format!(
+            "replay generation {}, request {}: replay cancel generation and request ID must be nonzero",
+            request.generation.0, request.export_request_id.0
+        ));
     }
     let mut builder = flatbuffers::FlatBufferBuilder::new();
     let payload = wire::ReplayExportCancelRequest::create(
@@ -344,55 +401,17 @@ pub(crate) fn encode_cancel(request: &ReplayExportCancelRequest) -> Result<Vec<u
     finish_packet(
         &mut builder,
         wire::Payload::ReplayExportCancelRequest,
-        payload,
+        payload.as_union_value(),
     )
 }
 
-fn finish_packet<'a, T: flatbuffers::Follow<'a> + 'a>(
-    builder: &mut flatbuffers::FlatBufferBuilder<'a>,
+fn finish_packet(
+    builder: &mut flatbuffers::FlatBufferBuilder<'_>,
     payload_type: wire::Payload,
-    payload: flatbuffers::WIPOffset<T>,
+    payload: flatbuffers::WIPOffset<flatbuffers::UnionWIPOffset>,
 ) -> Result<Vec<u8>, String> {
-    let envelope = wire::Envelope::create(
-        builder,
-        &wire::EnvelopeArgs {
-            version: 1,
-            payload_type,
-            payload: Some(payload.as_union_value()),
-        },
-    );
-    builder.finish_size_prefixed(envelope, Some("PCAP"));
-    let bytes = builder.finished_data().to_vec();
-    if bytes.len() > capture_protocol::MAX_ENVELOPE_BYTES + 4 {
-        return Err("replay-analysis packet exceeds the 4 MiB protocol limit".into());
-    }
-    Ok(bytes)
-}
-
-fn decode_envelope(bytes: &[u8]) -> Result<wire::Envelope<'_>, String> {
-    if bytes.len() < 12 || bytes.len() > capture_protocol::MAX_ENVELOPE_BYTES + 4 {
-        return Err("replay-analysis packet length is outside protocol bounds".into());
-    }
-    let declared = u32::from_le_bytes(
-        bytes[..4]
-            .try_into()
-            .map_err(|_| "truncated packet length")?,
-    ) as usize;
-    if declared != bytes.len() - 4 {
-        return Err("replay-analysis packet length mismatch".into());
-    }
-    if !flatbuffers::buffer_has_identifier(bytes, "PCAP", true) {
-        return Err("invalid PCAP file identifier".into());
-    }
-    let envelope = wire::size_prefixed_root_as_envelope_with_opts(
-        &flatbuffers::VerifierOptions::default(),
-        bytes,
-    )
-    .map_err(|error| error.to_string())?;
-    if envelope.version() != 1 {
-        return Err("unsupported replay-analysis protocol version".into());
-    }
-    Ok(envelope)
+    capture_protocol::encode_packet_bounded(builder, payload_type, payload)
+        .map_err(|error| format!("replay-analysis packet rejected: {error}"))
 }
 
 fn decode_snapshot(
@@ -421,14 +440,18 @@ fn decode_snapshot(
     } else {
         None
     };
+    let playback = PlaybackSelection::from_endpoints(
+        timeline.has_in_point().then_some(timeline.in_point_us()),
+        out_point,
+    )
+    .map_err(|error| format!("mismatched replay in and out points: {error}"))?;
     let snapshot = ReplayAnalysisSnapshot {
         timeline: ReplayTimelineDescriptor {
             source_path: PathBuf::from(source_path),
             sensor_time_range,
             cursor_us: timeline.cursor_us(),
             playing: timeline.playing(),
-            in_point_us: timeline.has_in_point().then_some(timeline.in_point_us()),
-            out_point_us_exclusive: out_point,
+            playback,
             previous_step_target_us: timeline
                 .has_previous_step_target()
                 .then_some(timeline.previous_step_target_us()),
@@ -436,6 +459,15 @@ fn decode_snapshot(
                 .has_next_step_target()
                 .then_some(timeline.next_step_target_us()),
             geometry,
+            rate: timeline.rate(),
+            activity_on: timeline
+                .activity_on()
+                .map(|values| values.iter().collect())
+                .unwrap_or_default(),
+            activity_off: timeline
+                .activity_off()
+                .map(|values| values.iter().collect())
+                .unwrap_or_default(),
         },
         filters: decode_filter_chain(value.filters())?,
         filters_bypassed: value.filters_bypassed(),
@@ -453,6 +485,9 @@ fn decode_snapshot(
 fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<ReplayFilterCounts, String> {
     let mut stages = Vec::new();
     if let Some(values) = value.stages() {
+        if values.len() > MAX_FILTER_COUNT {
+            return Err("replay filter counts exceed five stages".into());
+        }
         for stage in values.iter() {
             let filter = match stage.kind() {
                 wire::ReplayFilterKind::TemporalRange => ReplayFilterKind::TemporalRange,
@@ -505,6 +540,12 @@ fn decode_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ClipExportReceip
         wire::ClipExportMode::FilteredDerived => ClipExportMode::FilteredDerived,
         _ => return Err("unknown clip export mode".into()),
     };
+    let end_sensor_time_us_exclusive = from_u128_halves(
+        value.end_sensor_time_us_exclusive_hi(),
+        value.end_sensor_time_us_exclusive_lo(),
+        "clip end",
+    )?;
+    validate_range(value.start_sensor_time_us(), end_sensor_time_us_exclusive)?;
     Ok(ClipExportReceipt {
         input_identity: ClipInputIdentity {
             path: PathBuf::from(input_path),
@@ -512,15 +553,11 @@ fn decode_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ClipExportReceip
             inode: identity.inode(),
             size_bytes: identity.size_bytes(),
             modified_ns: identity.modified_ns(),
-            capture_id: identity.capture_id().unwrap_or_default().to_owned(),
+            capture_id: identity.capture_id().map(str::to_owned),
         },
         output_path: PathBuf::from(output_path),
         start_sensor_time_us: value.start_sensor_time_us(),
-        end_sensor_time_us_exclusive: from_u128_halves(
-            value.end_sensor_time_us_exclusive_hi(),
-            value.end_sensor_time_us_exclusive_lo(),
-            "clip end",
-        )?,
+        end_sensor_time_us_exclusive,
         clip_type,
         events_written: value.events_written(),
         triggers_written: value.triggers_written(),
@@ -531,11 +568,19 @@ fn decode_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ClipExportReceip
     })
 }
 
-pub(crate) fn decode_ready(bytes: &[u8]) -> Result<ReplayAnalysisReady, String> {
-    let envelope = decode_envelope(bytes)?;
+pub(crate) fn decode_ready_envelope(
+    envelope: &wire::Envelope<'_>,
+) -> Result<ReplayAnalysisReady, String> {
     let value = envelope
         .payload_as_replay_analysis_ready()
         .ok_or_else(|| "expected ReplayAnalysisReady payload".to_owned())?;
+    decode_ready_payload(value)
+        .map_err(|error| format!("replay generation {}: {error}", value.generation()))
+}
+
+fn decode_ready_payload(
+    value: wire::ReplayAnalysisReady<'_>,
+) -> Result<ReplayAnalysisReady, String> {
     let generation = value.generation();
     if generation == 0 {
         return Err("replay-ready generation must be nonzero".into());
@@ -551,11 +596,24 @@ pub(crate) fn decode_ready(bytes: &[u8]) -> Result<ReplayAnalysisReady, String> 
     })
 }
 
-pub(crate) fn decode_progress(bytes: &[u8]) -> Result<ReplayAnalysisProgressEvent, String> {
-    let envelope = decode_envelope(bytes)?;
+pub(crate) fn decode_progress_envelope(
+    envelope: &wire::Envelope<'_>,
+) -> Result<ReplayAnalysisProgressEvent, String> {
     let value = envelope
         .payload_as_replay_analysis_progress_event()
         .ok_or_else(|| "expected ReplayAnalysisProgressEvent payload".to_owned())?;
+    decode_progress_payload(value).map_err(|error| {
+        format!(
+            "replay generation {}, request {}: {error}",
+            value.generation(),
+            value.request_id()
+        )
+    })
+}
+
+fn decode_progress_payload(
+    value: wire::ReplayAnalysisProgressEvent<'_>,
+) -> Result<ReplayAnalysisProgressEvent, String> {
     let progress = value
         .progress()
         .ok_or_else(|| "replay export progress is missing".to_owned())?;
@@ -581,11 +639,24 @@ pub(crate) fn decode_progress(bytes: &[u8]) -> Result<ReplayAnalysisProgressEven
     })
 }
 
-pub(crate) fn decode_result(bytes: &[u8]) -> Result<ReplayAnalysisResult, String> {
-    let envelope = decode_envelope(bytes)?;
+pub(crate) fn decode_result_envelope(
+    envelope: &wire::Envelope<'_>,
+) -> Result<ReplayAnalysisResult, String> {
     let value = envelope
         .payload_as_replay_analysis_result()
         .ok_or_else(|| "expected ReplayAnalysisResult payload".to_owned())?;
+    decode_result_payload(value).map_err(|error| {
+        format!(
+            "replay generation {}, request {}: {error}",
+            value.generation(),
+            value.request_id()
+        )
+    })
+}
+
+fn decode_result_payload(
+    value: wire::ReplayAnalysisResult<'_>,
+) -> Result<ReplayAnalysisResult, String> {
     if value.generation() == 0 || value.request_id() == 0 {
         return Err("replay result generation and request ID must be nonzero".into());
     }
@@ -624,4 +695,83 @@ pub(crate) fn decode_result(bytes: &[u8]) -> Result<ReplayAnalysisResult, String
         request_id: crate::replay_analysis_ui::ReplayRequestId(value.request_id()),
         outcome,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocate_source_encodes_the_new_path() {
+        let path = PathBuf::from("/recordings/renamed.mcap");
+        let request = ReplayAnalysisRequest {
+            generation: crate::replay_analysis_ui::ReplaySessionGeneration(3),
+            request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+            input_path: path.clone(),
+            operation: crate::replay_analysis_ui::ReplayOperation::RelocateSource {
+                path: path.clone(),
+            },
+        };
+        let bytes = encode_request(&request).unwrap();
+        let envelope = capture_protocol_core::decode_envelope(&bytes).unwrap();
+        let decoded = envelope
+            .payload_as_replay_analysis_request()
+            .expect("relocation request payload");
+        assert_eq!(
+            decoded.operation(),
+            wire::ReplayOperationKind::RelocateSource
+        );
+        assert_eq!(
+            decoded.input_path(),
+            Some(path.to_str().expect("path text"))
+        );
+    }
+
+    #[test]
+    fn mismatched_in_and_out_points_are_rejected_at_decode() {
+        let mut builder = flatbuffers::FlatBufferBuilder::new();
+        let source = builder.create_string("/recordings/source.mcap");
+        let timeline = wire::ReplayTimelineDescriptor::create(
+            &mut builder,
+            &wire::ReplayTimelineDescriptorArgs {
+                source_path: Some(source),
+                start_us: 0,
+                end_us_inclusive: 1_000,
+                cursor_us: 500,
+                playing: false,
+                has_in_point: true,
+                in_point_us: 800,
+                has_out_point: true,
+                out_point_us_exclusive_hi: 0,
+                out_point_us_exclusive_lo: 200,
+                width: 320,
+                height: 240,
+                rate: 1.0,
+                ..Default::default()
+            },
+        );
+        let snapshot = wire::ReplayAnalysisSnapshot::create(
+            &mut builder,
+            &wire::ReplayAnalysisSnapshotArgs {
+                timeline: Some(timeline),
+                ..Default::default()
+            },
+        );
+        let ready = wire::ReplayAnalysisReady::create(
+            &mut builder,
+            &wire::ReplayAnalysisReadyArgs {
+                generation: 1,
+                snapshot: Some(snapshot),
+            },
+        );
+        let bytes = capture_protocol::encode_packet_bounded(
+            &mut builder,
+            wire::Payload::ReplayAnalysisReady,
+            ready.as_union_value(),
+        )
+        .expect("ready packet");
+        let envelope = capture_protocol_core::decode_envelope(&bytes).expect("envelope");
+        let error = decode_ready_envelope(&envelope).expect_err("mismatched points");
+        assert!(error.contains("mismatched replay in and out points"));
+    }
 }

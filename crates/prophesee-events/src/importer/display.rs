@@ -6,8 +6,8 @@ use super::super::{DeviceGeometry, NativeEvent};
 use super::{DisplayCoverage, SENSOR_MICROSECONDS, SENSOR_TIMELINE};
 
 pub(super) const WINDOW_US: u64 = 50_000;
-const MAX_WIDTH: u32 = 320;
-const MAX_HEIGHT: u32 = 180;
+const MAX_WIDTH: u32 = 160;
+const MAX_HEIGHT: u32 = 90;
 
 struct SpatialCells {
     geometry: DeviceGeometry,
@@ -67,11 +67,26 @@ impl SpatialCells {
     }
 
     fn log(&self, rec: &RecordingStream, time_us: u64) -> Result<(), String> {
-        let total = self
+        let maximum = self
             .on
             .iter()
             .zip(&self.off)
-            .map(|(on, off)| u64::from(*on) + u64::from(*off))
+            .map(|(on, off)| on.saturating_add(*off))
+            .max()
+            .unwrap_or(0);
+        let denominator = (maximum as f32).ln_1p();
+        let activity = self
+            .on
+            .iter()
+            .zip(&self.off)
+            .map(|(on, off)| {
+                let total = on.saturating_add(*off) as f32;
+                if denominator <= 0.0 {
+                    0
+                } else {
+                    (total.ln_1p() / denominator * 255.0).round() as u8
+                }
+            })
             .collect::<Vec<_>>();
         let age = self
             .last_us
@@ -86,7 +101,7 @@ impl SpatialCells {
         for (path, image) in [
             (
                 "events/inspection/activity",
-                Image::from_elements(&total, resolution, ColorModel::L),
+                Image::from_elements(&activity, resolution, ColorModel::L),
             ),
             (
                 "events/inspection/age_ms",
@@ -114,18 +129,22 @@ pub(super) struct DescriptiveViews {
     first_us: Option<u64>,
     last_us: Option<u64>,
     start_us: Option<u64>,
+    next_image_us: Option<u64>,
+    image_interval_us: u64,
     on: u64,
     off: u64,
 }
 
 impl DescriptiveViews {
-    pub(super) fn new(coverage: DisplayCoverage) -> Self {
+    pub(super) fn new(coverage: DisplayCoverage, image_interval_us: u64) -> Self {
         Self {
             coverage,
             cells: None,
             first_us: None,
             last_us: None,
             start_us: None,
+            next_image_us: None,
+            image_interval_us,
             on: 0,
             off: 0,
         }
@@ -145,7 +164,7 @@ impl DescriptiveViews {
                 .map_err(|error| format!("Cannot configure inspection series: {error}"))?;
             }
         }
-        rec.log_static("recording/display", &TextLog::new("Descriptive display, not inferred mechanics. Counts include every decoded event in the selected coverage, independent of point sampling. Maps aggregate sensor pixels into bounded cells and preserve numeric counts. Age is milliseconds since the last observed event in each cell; unseen cells are unavailable. Sensor-aligned 50 ms bins publish rates only after their complete interval has been decoded. Initial and final partial bins have counts but no rate. Raw point trails span 50 ms. Source integrity remains provisional until the importer finishes."))
+        rec.log_static("recording/display", &TextLog::new("Descriptive display, not inferred mechanics. Counts include every decoded event in the selected coverage, independent of point sampling. Maps aggregate sensor pixels into bounded cells and preserve numeric counts. Age is milliseconds since the last observed event in each cell; unseen cells are unavailable. Sensor-aligned 50 ms bins publish exact counts and rates only after their complete interval has been decoded; initial and final partial bins have counts but no rate. Spatial inspection images accumulate cell counts and update at a bounded cadence across the selected interval, so long recordings keep a bounded number of image frames; the final image includes the last partial frame. Raw point trails span 50 ms. Source integrity remains provisional until the importer finishes. Eyes and interpretation remain the operator's."))
             .map_err(|error| format!("Cannot describe inspection display: {error}"))?;
         Ok(())
     }
@@ -161,29 +180,32 @@ impl DescriptiveViews {
         }
         let first = self.first_us.is_none();
         let start_us = event.t_us / WINDOW_US * WINDOW_US;
-        if let Some(previous_start) = self.start_us {
-            if start_us != previous_start {
-                let end_us = previous_start
-                    .checked_add(WINDOW_US)
-                    .ok_or_else(|| "Display window exceeds sensor-time bounds.".to_owned())?;
-                self.publish(rec, end_us - 1, true)?;
-                self.reset_counts();
-                if start_us > end_us {
-                    self.start_us = Some(end_us);
-                    self.publish(rec, end_us + WINDOW_US - 1, true)?;
-                }
+        if let Some(previous_start) = self.start_us
+            && start_us != previous_start
+        {
+            let end_us = previous_start
+                .checked_add(WINDOW_US)
+                .ok_or_else(|| "Display window exceeds sensor-time bounds.".to_owned())?;
+            let logged = self.publish(rec, end_us - 1, true)?;
+            self.reset_counts();
+            if logged && let Some(cells) = &mut self.cells {
+                cells.reset_counts();
+            }
+            if start_us > end_us {
+                self.start_us = Some(end_us);
+                self.publish(rec, end_us + WINDOW_US - 1, true)?;
             }
         }
         self.start_us = Some(start_us);
         self.first_us.get_or_insert(event.t_us);
         self.last_us = Some(event.t_us);
-        if self.cells.is_none() {
-            if let Some(geometry) = geometry {
-                let cells = SpatialCells::new(geometry)?;
-                rec.log_static("recording/spatial_cells", &TextLog::new(format!("Sensor {} × {} px. Map {} × {} cells; each cell spans up to {} × {} sensor pixels. Values are events per cell, not intensity or force. Recency includes observed events only; unknown cells are not zero.", geometry.width, geometry.height, cells.width, cells.height, cells.cell_size, cells.cell_size)))
-                    .map_err(|error| format!("Cannot describe spatial cells: {error}"))?;
-                self.cells = Some(cells);
-            }
+        if self.cells.is_none()
+            && let Some(geometry) = geometry
+        {
+            let cells = SpatialCells::new(geometry)?;
+            rec.log_static("recording/spatial_cells", &TextLog::new(format!("Sensor {} × {} px. Map {} × {} cells; each cell spans up to {} × {} sensor pixels. Values are events per cell, not intensity or force. Recency includes observed events only; unknown cells are not zero.", geometry.width, geometry.height, cells.width, cells.height, cells.cell_size, cells.cell_size)))
+                .map_err(|error| format!("Cannot describe spatial cells: {error}"))?;
+            self.cells = Some(cells);
         }
         if let Some(cells) = &mut self.cells {
             cells.receive(event)?;
@@ -202,12 +224,14 @@ impl DescriptiveViews {
     fn reset_counts(&mut self) {
         self.on = 0;
         self.off = 0;
-        if let Some(cells) = &mut self.cells {
-            cells.reset_counts();
-        }
     }
 
-    fn publish(&self, rec: &RecordingStream, time_us: u64, closed: bool) -> Result<(), String> {
+    fn publish(
+        &mut self,
+        rec: &RecordingStream,
+        time_us: u64,
+        closed: bool,
+    ) -> Result<bool, String> {
         let micros = i64::try_from(time_us)
             .map_err(|_| "Display time exceeds the integer timeline.".to_owned())?;
         micros
@@ -258,13 +282,22 @@ impl DescriptiveViews {
             rec.log(path, &values)
                 .map_err(|error| format!("Cannot log inspection window: {error}"))?;
         }
-        if let Some(cells) = &self.cells {
-            cells.log(rec, time_us)?;
+        let mut logged = false;
+        if let Some(cells) = &mut self.cells {
+            let due = self.image_interval_us == WINDOW_US
+                || self
+                    .next_image_us
+                    .is_none_or(|next| start_us >= next || !closed);
+            if due {
+                cells.log(rec, time_us)?;
+                self.next_image_us = start_us.checked_add(self.image_interval_us);
+                logged = true;
+            }
         }
-        Ok(())
+        Ok(logged)
     }
 
-    pub(super) fn finish(&self, rec: &RecordingStream) -> Result<(), String> {
+    pub(super) fn finish(&mut self, rec: &RecordingStream) -> Result<(), String> {
         if let Some(last_us) = self.last_us {
             self.publish(rec, last_us, false)?;
         } else {

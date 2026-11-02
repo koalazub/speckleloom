@@ -1,0 +1,20 @@
+[package]
+name = "native-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
+memmap2 = "=0.9.12"
+native-stream-types = { path = "../native-stream-types" }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[[example]]
+name = "replay_bench"
+path = "examples/replay_bench.rs"

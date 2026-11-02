@@ -7,37 +7,65 @@ license = "MIT"
 [workspace]
 members = [
     ".",
+    "crates/capture-protocol",
     "crates/native-stream-types",
     "crates/native-camera",
     "crates/native-preview",
     "crates/native-recording",
+    "crates/native-raw-evt3",
+    "crates/native-replay",
     "crates/prophesee-events",
+    "crates/event-filters",
 ]
 resolver = "3"
 
 [dependencies]
+capture-protocol = { path = "crates/capture-protocol" }
+event-filters = { path = "crates/event-filters" }
 flatbuffers = "=25.12.19"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "41d72f6c1d9038f48a6e97d0f6de02f72625aaf0", package = "gpui" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "41d72f6c1d9038f48a6e97d0f6de02f72625aaf0", package = "gpui_platform", features = ["font-kit", "runtime_shaders"] }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "278361180c07efbbe137a99321888c3c5a014aa4", package = "gpui" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "278361180c07efbbe137a99321888c3c5a014aa4", package = "gpui_platform", features = ["font-kit", "runtime_shaders"] }
 image = "=0.25.10"
 libc = "0.2"
+mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
+memmap2 = "=0.9.12"
 native-stream-types = { path = "crates/native-stream-types" }
 native-camera = { path = "crates/native-camera" }
 native-preview = { path = "crates/native-preview" }
+native-raw-evt3 = { path = "crates/native-raw-evt3" }
 native-recording = { path = "crates/native-recording" }
+native-replay = { path = "crates/native-replay" }
+pathfinder_simd = { version = "=0.5.7", features = ["pf-no-simd"] }
 prophesee-events = { path = "crates/prophesee-events" }
-sha2 = "=0.10.9"
-rerun = { version = "=0.36.2", default-features = false, features = ["sdk"] }
+sha2 = "=0.11.3"
+rerun = { version = "=0.43.2", default-features = false, features = ["sdk"] }
+unicode-segmentation = "=1.13.3"
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", rev = "41d72f6c1d9038f48a6e97d0f6de02f72625aaf0", package = "gpui", default-features = false, features = ["test-support"] }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "278361180c07efbbe137a99321888c3c5a014aa4", package = "gpui", default-features = false, features = ["test-support"] }
 tempfile = "=3.27.0"
-re_chunk = "=0.36.3"
-re_log_encoding = { version = "=0.36.3", default-features = false, features = ["decoder"] }
-re_log_types = "=0.36.3"
+re_chunk = "=0.43.2"
+re_log_encoding = { version = "=0.43.2", default-features = false, features = ["decoder"] }
+re_log_types = "=0.43.2"
 
 [features]
 hardware-tests = []
+test-support = []
+
+[[bin]]
+name = "test_child"
+path = "tests/support/test_child.rs"
+required-features = ["test-support"]
+
+[profile.dev]
+opt-level = 2
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
 
 [[test]]
 name = "native_camera_live"

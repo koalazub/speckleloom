@@ -3,24 +3,32 @@ use std::path::{Path, PathBuf};
 
 #[path = "runtime_paths.rs"]
 mod runtime_paths;
+pub use runtime_paths::rerun_app;
 use runtime_paths::{SOURCE_ROOT, resources_for};
-pub use runtime_paths::{python, rerun_app};
-
-pub fn resource(name: &str) -> PathBuf {
-    if let Some(resources) = std::env::current_exe()
-        .ok()
-        .and_then(|executable| resources_for(&executable))
-    {
-        // Never silently fall back to development scripts in a packaged app.
-        return resources.join(name);
-    }
-    PathBuf::from(SOURCE_ROOT).join("src").join(name)
-}
 
 pub fn native_worker_for(executable: &Path) -> Option<PathBuf> {
     executable
         .parent()
         .map(|directory| directory.join("capture_native"))
+}
+
+pub fn native_replay_worker_for(executable: &Path) -> Option<PathBuf> {
+    executable
+        .parent()
+        .map(|directory| directory.join("capture_replay"))
+}
+
+pub fn native_replay_worker() -> PathBuf {
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(sidecar) = native_replay_worker_for(&executable)
+        && sidecar.is_file()
+    {
+        return sidecar;
+    }
+    PathBuf::from(SOURCE_ROOT)
+        .join("target")
+        .join("debug")
+        .join("capture_replay")
 }
 
 pub fn native_events_cli_for(executable: &Path) -> Option<PathBuf> {
@@ -33,6 +41,7 @@ pub fn native_worker() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|executable| native_worker_for(&executable))
+        .filter(|sidecar| sidecar.is_file())
         .unwrap_or_else(|| {
             PathBuf::from(SOURCE_ROOT)
                 .join("target")
@@ -42,12 +51,11 @@ pub fn native_worker() -> PathBuf {
 }
 
 pub fn native_events_cli() -> PathBuf {
-    if let Some(executable) = std::env::current_exe().ok() {
-        if let Some(sidecar) = native_events_cli_for(&executable) {
-            if resources_for(&executable).is_some() || sidecar.is_file() {
-                return sidecar;
-            }
-        }
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(sidecar) = native_events_cli_for(&executable)
+        && (resources_for(&executable).is_some() || sidecar.is_file())
+    {
+        return sidecar;
     }
     PathBuf::from(SOURCE_ROOT)
         .join("target")
@@ -58,7 +66,7 @@ pub fn native_events_cli() -> PathBuf {
 pub fn program_for(source: Source) -> PathBuf {
     match source {
         Source::Camera => native_worker(),
-        Source::Synthetic | Source::Replay => python(),
+        Source::Replay | Source::Synthetic => native_replay_worker(),
     }
 }
 
@@ -74,6 +82,18 @@ mod tests {
             )),
             Some(PathBuf::from(
                 "/Applications/Moved Capture.app/Contents/Resources"
+            ))
+        );
+    }
+
+    #[test]
+    fn relocated_bundle_replay_worker_follows_application_executable() {
+        assert_eq!(
+            native_replay_worker_for(Path::new(
+                "/Applications/Moved Capture.app/Contents/MacOS/prophesee-gpui"
+            )),
+            Some(PathBuf::from(
+                "/Applications/Moved Capture.app/Contents/MacOS/capture_replay"
             ))
         );
     }

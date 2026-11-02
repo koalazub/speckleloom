@@ -2,29 +2,34 @@
   description = "Private macOS Prophesee event-camera GPUI application development environment";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.fenix = {
+    url = "github:nix-community/fenix";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      fenix,
+    }:
     let
       system = "aarch64-darwin";
-      pkgs = import nixpkgs { inherit system; };
+      pkgs = nixpkgs.legacyPackages.${system};
       appleSdk = pkgs.apple-sdk_27;
-      lib = pkgs.lib;
-      nextest = pkgs.stdenvNoCC.mkDerivation {
-        pname = "cargo-nextest";
-        version = "0.9.150";
-        src = pkgs.fetchurl {
-          url = "https://get.nexte.st/0.9.150/universal-apple-darwin.tar.gz";
-          hash = "sha256-gqdZtNIY04NZQkGWqyRMRw6PfH0UnIFPu+701nw8MBo=";
-        };
-        sourceRoot = ".";
-        dontStrip = true;
-        installPhase = ''
-          install -Dm555 cargo-nextest "$out/bin/cargo-nextest"
-        '';
+      rustToolchain = fenix.packages.${system}.latest.withComponents [
+        "rustc"
+        "cargo"
+        "rustfmt"
+        "clippy"
+      ];
+      rustPlatform = pkgs.makeRustPlatform {
+        rustc = rustToolchain;
+        cargo = rustToolchain;
       };
-      python = pkgs.python313;
-      pythonTag = "cp${lib.replaceStrings [ "." ] [ "" ] python.pythonVersion}";
+      lib = pkgs.lib;
+      binaryUuid = "50524341-5050-4341-5050-434150545552";
+      nextest = pkgs.cargo-nextest;
       source = lib.cleanSourceWith {
         src = lib.cleanSource self.outPath;
         filter =
@@ -36,116 +41,53 @@
             ]
             && builtins.elem (builtins.baseNameOf (toString path)) [
               ".beads"
-              ".venv"
-              ".ruff_cache"
-              ".mypy_cache"
-              ".pytest_cache"
+              ".direnv"
               ".build"
               ".swiftpm"
-              "__pycache__"
               "target"
               "dist"
             ]
           );
       };
-      uvLock = builtins.fromTOML (builtins.readFile (source + "/uv.lock"));
       cargoProject = (builtins.fromTOML (builtins.readFile (source + "/Cargo.toml"))).package;
-      pythonProject = (builtins.fromTOML (builtins.readFile (source + "/pyproject.toml"))).project;
-      pythonPackages = builtins.filter (package: package.name != pythonProject.name) uvLock.package;
-      lockedWheel =
-        package:
-        let
-          compatible =
-            wheel:
-            let
-              name = builtins.baseNameOf wheel.url;
-            in
-            lib.hasSuffix "-py3-none-any.whl" name
-            || lib.hasSuffix "-py2.py3-none-any.whl" name
-            || (
-              lib.hasInfix "macosx" name
-              && lib.hasInfix "arm64" name
-              && (
-                lib.hasInfix "-${pythonTag}-${pythonTag}-" name
-                || lib.hasInfix "-abi3-" name
-                || lib.hasInfix "-py3-none-macosx_" name
-              )
-            );
-          candidates = builtins.filter compatible (package.wheels or [ ]);
-          selected =
-            if package.source ? path then
-              let
-                matches = builtins.filter (
-                  wheel: (wheel.filename or null) == builtins.baseNameOf package.source.path
-                ) (package.wheels or [ ]);
-              in
-              if builtins.length matches == 1 then
-                builtins.head matches
-              else
-                throw "Expected one locked local wheel for ${package.name}"
-            else if candidates == [ ] then
-              throw "No locked CPython ${python.pythonVersion} ARM64 macOS wheel for ${package.name}"
-            else
-              builtins.head candidates;
-          filename =
-            if package.source ? path then
-              builtins.baseNameOf package.source.path
-            else
-              builtins.baseNameOf selected.url;
-          artifact =
-            if package.source ? path then
-              let
-                localArtifact = source + "/${package.source.path}";
-                expectedHash = builtins.convertHash {
-                  hash = selected.hash;
-                  hashAlgo = "sha256";
-                  toHashFormat = "base16";
-                };
-              in
-              if builtins.hashFile "sha256" localArtifact == expectedHash then
-                localArtifact
-              else
-                throw "Local wheel ${filename} does not match uv.lock"
-            else
-              pkgs.fetchurl {
-                name = filename;
-                url = selected.url;
-                hash = builtins.convertHash {
-                  hash = selected.hash;
-                  hashAlgo = "sha256";
-                  toHashFormat = "sri";
-                };
-              };
-        in
-        {
-          inherit filename artifact;
-          pin = "${package.name}==${package.version}";
-        };
-      pythonWheels = map lockedWheel pythonPackages;
-      wheelhouse = pkgs.runCommand "prophesee-capture-locked-wheelhouse" { } ''
-        mkdir -p "$out"
-        ${lib.concatMapStringsSep "\n" (
-          wheel: "cp -- ${lib.escapeShellArg (toString wheel.artifact)} \"$out/${wheel.filename}\""
-        ) pythonWheels}
-      '';
-      pythonEnvironment =
-        pkgs.runCommand "prophesee-capture-test-python"
+      rerunArchive = pkgs.fetchurl {
+        name = "rerun-cli-0.43.2-aarch64-apple-darwin";
+        url = "https://github.com/rerun-io/rerun/releases/download/0.43.2/rerun-cli-0.43.2-aarch64-apple-darwin";
+        hash = "sha256-JKKfpnwl5o3dnJwgxK2NhOCNEKZoYy6MnaNeFmFYjms=";
+      };
+      rerunApplication =
+        pkgs.runCommand "prophesee-rerun-viewer"
           {
-            nativeBuildInputs = [
-              python
-              pkgs.uv
-            ];
+            nativeBuildInputs = [ pkgs.coreutils ];
           }
           ''
-            export HOME="$TMPDIR/home"
-            export UV_CACHE_DIR="$TMPDIR/uv-cache"
-            mkdir -p "$HOME" "$UV_CACHE_DIR"
-            uv venv --python "${python}/bin/python3" "$out"
-            uv pip install --offline --no-index --find-links "${wheelhouse}" \
-              --python "$out/bin/python" \
-              ${lib.escapeShellArgs (map (wheel: wheel.pin) pythonWheels)}
+            mkdir -p "$out/Rerun.app/Contents/MacOS"
+            install -m755 ${rerunArchive} "$out/Rerun.app/Contents/MacOS/Rerun"
+            cat > "$out/Rerun.app/Contents/Info.plist" <<'PLIST'
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0">
+            <dict>
+              <key>CFBundleDisplayName</key>
+              <string>Rerun</string>
+              <key>CFBundleExecutable</key>
+              <string>Rerun</string>
+              <key>CFBundleIdentifier</key>
+              <string>io.rerun.viewer</string>
+              <key>CFBundleName</key>
+              <string>Rerun</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>0.43.2</string>
+              <key>CFBundleVersion</key>
+              <string>0.43.2</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>11.0</string>
+            </dict>
+            </plist>
+            PLIST
           '';
-      rerunApplication = "${pythonEnvironment}/${python.sitePackages}/rerun_sdk/rerun_cli/Rerun.app";
       rustSource = lib.cleanSourceWith {
         name = "prophesee-capture-rust-source";
         src = source;
@@ -158,65 +100,116 @@
           ]
           || builtins.any (suffix: lib.hasSuffix suffix (toString path)) [
             ".rs"
+            ".h"
             ".fbs"
             ".conf"
+            ".nu"
           ];
       };
+      cargoLockPackages = (builtins.fromTOML (builtins.readFile (rustSource + "/Cargo.lock"))).package;
+      cargoVendorPackages = builtins.filter (package: package ? source) cargoLockPackages;
+      gpuiPackage = lib.findFirst (
+        package: package.name == "gpui" && package ? source
+      ) null cargoLockPackages;
+      cargoVendor = rustPlatform.importCargoLock {
+        lockFile = rustSource + "/Cargo.lock";
+        allowBuiltinFetchGit = true;
+      };
+      cargoDeps = pkgs.linkFarm "cargo-vendor-dir" (
+        map (package: {
+          name = "${package.name}-${package.version}";
+          path = "${cargoVendor}/${package.name}-${package.version}";
+        }) cargoVendorPackages
+        ++ [
+          {
+            name = ".cargo";
+            path = "${cargoVendor}/.cargo";
+          }
+          {
+            name = "Cargo.lock";
+            path = "${cargoVendor}/Cargo.lock";
+          }
+          {
+            name = "gpui";
+            path = "${cargoVendor}/gpui-${gpuiPackage.version}";
+          }
+        ]
+      );
       rustApplication = {
         pname = cargoProject.name;
         inherit (cargoProject) version;
         src = source;
-        cargoLock = {
-          lockFile = rustSource + "/Cargo.lock";
-          allowBuiltinFetchGit = true;
-        };
+        inherit cargoDeps;
+        preBuild = ''
+          export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=${rustSource}=/source"
+        '';
         cargoBuildFlags = [ "--workspace" ];
-        buildInputs = [ appleSdk ];
-        nativeBuildInputs = with pkgs; [
-          flatbuffers
-          pkg-config
+        buildInputs = [
+          appleSdk
+          pkgs.zstd
         ];
-        FLATC = "${pkgs.flatbuffers}/bin/flatc";
+        nativeBuildInputs = [
+          pkgs.flatbuffers
+          pkgs.pkg-config
+        ];
       };
-      nativeBinaries = pkgs.rustPlatform.buildRustPackage (
+      appkitBridge = pkgs.stdenv.mkDerivation {
+        pname = "prophesee-appkit-bridge";
+        inherit (cargoProject) version;
+        src = source;
+        nativeBuildInputs = [
+          pkgs.just
+          pkgs.nushell
+        ];
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+          test -x /usr/bin/xcrun
+          just swift-appkit-build
+          runHook postBuild
+        '';
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          just swift-appkit-test
+          runHook postCheck
+        '';
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 tools/appkit-bridge/.build/release/libPropheseeAppKitBridge.dylib "$out/lib/libPropheseeAppKitBridge.dylib"
+          runHook postInstall
+        '';
+      };
+      nativeBinaries = rustPlatform.buildRustPackage (
         rustApplication
         // {
           src = rustSource;
-          PROPHESEE_SOURCE_ROOT = toString rustSource;
-          PROPHESEE_RERUN_APP = rerunApplication;
+          PROPHESEE_APPKIT_BRIDGE_LIBRARY = "${appkitBridge}/lib";
           doCheck = false;
+          postFixup = ''
+            for binary in "$out"/bin/*; do
+              "$out/bin/patch_lc_uuid" "$binary" ${binaryUuid}
+              /usr/bin/codesign --force --sign - --timestamp=none "$binary"
+            done
+          '';
         }
       );
-      applicationChecks = pkgs.rustPlatform.buildRustPackage (
+      applicationChecks = rustPlatform.buildRustPackage (
         rustApplication
         // {
           pname = "${cargoProject.name}-checks";
           buildType = "debug";
-          nativeCheckInputs = with pkgs; [
+          PROPHESEE_APPKIT_BRIDGE_LIBRARY = "${appkitBridge}/lib";
+          PROPHESEE_RERUN_CLI = "${rerunApplication}/Rerun.app/Contents/MacOS/Rerun";
+          PROPHESEE_RERUN_APP = "${rerunApplication}/Rerun.app";
+          nativeCheckInputs = [
             nextest
-            just
-            nushell
-            rustfmt
-            swift
-            swiftpm
-            uv
-            pythonEnvironment
+            pkgs.just
+            pkgs.nushell
+            rustToolchain
           ];
-          PROPHESEE_PYTHON = "${pythonEnvironment}/bin/python";
-          PROPHESEE_NEXTEST = "${nextest}/bin/cargo-nextest";
-          PROPHESEE_CARGO_FMT = "${pkgs.rustfmt}/bin/cargo-fmt";
-          PROPHESEE_CARGO_CLIPPY = "${pkgs.clippy}/bin/cargo-clippy";
-          UV_PYTHON = "${pythonEnvironment}/bin/python";
-          PROPHESEE_PYTHON_SETUP = "uv pip check --python ${pythonEnvironment}/bin/python";
-          preCheck = ''
-            ln -s "${pythonEnvironment}" .venv
-          '';
           checkPhase = ''
             runHook preCheck
-            export HOME="$TMPDIR/home"
-            export UV_CACHE_DIR="$TMPDIR/uv-cache"
-            export UV_OFFLINE=1
-            mkdir -p "$HOME" "$UV_CACHE_DIR"
             just test
             runHook postCheck
           '';
@@ -225,10 +218,9 @@
       delivery = import ./nix/application.nix {
         inherit
           pkgs
-          appleSdk
           source
-          pythonEnvironment
           rerunApplication
+          appkitBridge
           ;
         binaries = nativeBinaries;
         version = cargoProject.version;
@@ -236,39 +228,34 @@
     in
     {
       devShells.${system}.default = pkgs.mkShell {
-        FLATC = "${pkgs.flatbuffers}/bin/flatc";
-        PROPHESEE_NEXTEST = "${nextest}/bin/cargo-nextest";
-        PROPHESEE_CARGO_FMT = "${pkgs.rustfmt}/bin/cargo-fmt";
-        PROPHESEE_CARGO_CLIPPY = "${pkgs.clippy}/bin/cargo-clippy";
         buildInputs = [ appleSdk ];
-        packages = with pkgs; [
-          flatbuffers
-          rustc
-          cargo
+        PROPHESEE_RERUN_CLI = "${rerunApplication}/Rerun.app/Contents/MacOS/Rerun";
+        PROPHESEE_RERUN_APP = "${rerunApplication}/Rerun.app";
+        packages = [
+          pkgs.flatbuffers
+          rustToolchain
           nextest
-          rustfmt
-          clippy
-          swift
-          swiftpm
-          pkg-config
-          python
-          uv
-          git
-          just
-          nushell
-          nixfmt
+          pkgs.pkg-config
+          pkgs.git
+          pkgs.just
+          pkgs.nushell
+          pkgs.nixfmt
+          rerunApplication
         ];
       };
       packages.${system} = {
         default = delivery.application;
         prophesee-capture = delivery.application;
         binaries = nativeBinaries;
+        rust-toolchain = rustToolchain;
         application-control = delivery.applicationControl;
+        appkit-bridge = appkitBridge;
+        rerun-viewer = rerunApplication;
       };
       apps.${system} = {
         default = {
           type = "app";
-          program = "${delivery.application}/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-gpui";
+          program = delivery.applicationExecutable;
         };
         install = {
           type = "app";
@@ -280,6 +267,7 @@
         bundle = delivery.bundleCheck;
         installer = delivery.installerCheck;
         appkit = delivery.applicationControl;
+        appkit-bridge = appkitBridge;
       };
     };
 }

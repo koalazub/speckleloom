@@ -8,6 +8,8 @@ pub enum DiagnosticKind {
     CameraBusy,
     CameraPermissionDenied,
     CameraCommunicationFailure,
+    CameraDecodeFailure,
+    CameraConfigurationFailure,
     CameraUnsupported,
     CameraOpenFailure,
     RecordingFailure,
@@ -39,6 +41,8 @@ impl SessionDiagnostic {
             "camera_busy" => DiagnosticKind::CameraBusy,
             "camera_permission" => DiagnosticKind::CameraPermissionDenied,
             "camera_read" => DiagnosticKind::CameraCommunicationFailure,
+            "camera_decode" => DiagnosticKind::CameraDecodeFailure,
+            "camera_configuration" => DiagnosticKind::CameraConfigurationFailure,
             "camera_unsupported" => DiagnosticKind::CameraUnsupported,
             "camera_open" | "camera_reopen" | "camera_worker" => DiagnosticKind::CameraOpenFailure,
             value
@@ -79,6 +83,8 @@ impl SessionDiagnostic {
             DiagnosticKind::CameraBusy => "Camera is in use",
             DiagnosticKind::CameraPermissionDenied => "Camera access was denied",
             DiagnosticKind::CameraCommunicationFailure => "Camera communication failed",
+            DiagnosticKind::CameraDecodeFailure => "Camera decode failed",
+            DiagnosticKind::CameraConfigurationFailure => "Camera configuration failed",
             DiagnosticKind::CameraUnsupported => "Unsupported camera",
             DiagnosticKind::CameraOpenFailure => "Unable to open the camera",
             DiagnosticKind::RecordingFailure => "Recording failed",
@@ -99,6 +105,12 @@ impl SessionDiagnostic {
             DiagnosticKind::CameraCommunicationFailure => {
                 "The camera returned a USB or register-communication error."
             }
+            DiagnosticKind::CameraDecodeFailure => {
+                "The camera stream could not be decoded into event data."
+            }
+            DiagnosticKind::CameraConfigurationFailure => {
+                "The camera rejected or failed a sensor-configuration request."
+            }
             DiagnosticKind::CameraUnsupported => {
                 "The connected USB device is not a supported Prophesee camera."
             }
@@ -106,10 +118,10 @@ impl SessionDiagnostic {
             DiagnosticKind::RecordingFailure => {
                 "The recording could not be completed; the output may be incomplete."
             }
-            DiagnosticKind::PreviewFailure => "The preview worker reported an error.",
-            DiagnosticKind::VisualizationFailure => "The visualization worker reported an error.",
-            DiagnosticKind::ReplayFailure => "The replay worker reported an error.",
-            DiagnosticKind::WorkerFailure => "The capture worker stopped with an error.",
+            DiagnosticKind::PreviewFailure => "The preview reported an error.",
+            DiagnosticKind::VisualizationFailure => "Rerun reported an error.",
+            DiagnosticKind::ReplayFailure => "Replay reported an error.",
+            DiagnosticKind::WorkerFailure => "The capture session stopped with an error.",
         }
     }
 
@@ -124,6 +136,12 @@ impl SessionDiagnostic {
             }
             DiagnosticKind::CameraCommunicationFailure => {
                 "Check the USB connection and power, then retry. Copy the details if it persists."
+            }
+            DiagnosticKind::CameraDecodeFailure => {
+                "Restart capture and retry the camera connection. Copy the details if it persists."
+            }
+            DiagnosticKind::CameraConfigurationFailure => {
+                "Reconnect the camera, then apply the settings again."
             }
             DiagnosticKind::CameraUnsupported => {
                 "Connect a supported EVK4 or EVK3 HD camera, then retry."
@@ -171,6 +189,8 @@ impl SessionDiagnostic {
                 | DiagnosticKind::CameraBusy
                 | DiagnosticKind::CameraPermissionDenied
                 | DiagnosticKind::CameraCommunicationFailure
+                | DiagnosticKind::CameraDecodeFailure
+                | DiagnosticKind::CameraConfigurationFailure
                 | DiagnosticKind::CameraUnsupported
                 | DiagnosticKind::CameraOpenFailure
         )
@@ -344,6 +364,40 @@ mod tests {
         assert!(busy.can_retry_camera());
         assert!(permission.can_retry_camera());
         assert!(read.can_retry_camera());
+    }
+
+    #[test]
+    fn decode_and_configuration_failures_are_not_presented_as_usb_communication() {
+        let decode = SessionDiagnostic::from_worker(
+            "camera_decode",
+            "camera read failed: event packet length 3 is not aligned to 16-bit words",
+        );
+        assert_eq!(decode.kind, DiagnosticKind::CameraDecodeFailure);
+        assert_eq!(decode.title(), "Camera decode failed");
+        assert!(!decode.cause().contains("USB"));
+        assert!(!decode.cause().contains("register"));
+        assert!(decode.can_retry_camera());
+
+        let configuration = SessionDiagnostic::from_worker(
+            "camera_configuration",
+            "the camera configuration queue is full",
+        );
+        assert_eq!(
+            configuration.kind,
+            DiagnosticKind::CameraConfigurationFailure
+        );
+        assert_eq!(configuration.title(), "Camera configuration failed");
+        assert!(!configuration.cause().contains("USB"));
+        assert!(configuration.can_retry_camera());
+
+        let communication =
+            SessionDiagnostic::from_worker("camera_read", "USB read failed: transfer stalled");
+        assert_eq!(
+            communication.kind,
+            DiagnosticKind::CameraCommunicationFailure
+        );
+        assert!(communication.cause().contains("USB"));
+        assert_ne!(decode.title(), communication.title());
     }
 
     #[test]

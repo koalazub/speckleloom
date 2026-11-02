@@ -7,8 +7,9 @@ use std::{
 
 use re_protos::{
     common::v1alpha1::{TimeType, Timeline, TimelineTime},
-    sdk_comms::v1alpha1::{
-        GetViewerStateRequest, GetViewerStateResponse, SetTimeCursorRequest,
+    viewer_control::v1alpha1::{
+        GetStateRequest, GetStateResponse, PlayState, SetTimeCursorRequest, ViewerControlOp,
+        ViewerControlRequest, ViewerRecording,
         viewer_control_service_client::ViewerControlServiceClient,
     },
 };
@@ -16,6 +17,45 @@ use tonic::transport::{Channel, Endpoint, Uri};
 
 pub const SENSOR_TIMELINE: &str = "sensor_time";
 pub const SENSOR_MICROSECONDS: &str = "sensor_time_us";
+
+fn store_application_id(store_id: &str) -> Option<String> {
+    let (_, rest) = store_id.split_once(':')?;
+    let mut application_id = String::new();
+    let mut characters = rest.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            ':' => return Some(application_id),
+            '\\' => application_id.push(characters.next().unwrap_or('\\')),
+            _ => application_id.push(character),
+        }
+    }
+    None
+}
+
+pub fn source_recording<'a>(
+    state: &'a GetStateResponse,
+    application_id: &str,
+) -> Option<&'a ViewerRecording> {
+    state.recordings.iter().find(|recording| {
+        store_application_id(&recording.store_id).is_some_and(|id| id == application_id)
+    })
+}
+
+pub fn sensor_timeline_range(recording: &ViewerRecording) -> Option<(i64, i64)> {
+    recording
+        .timelines
+        .iter()
+        .find(|timeline| {
+            timeline
+                .timeline
+                .as_ref()
+                .is_some_and(|timeline| timeline.name == SENSOR_TIMELINE)
+        })
+        .filter(|timeline| timeline.time_type == TimeType::DurationNs as i32)
+        .and_then(|timeline| timeline.time_range.as_ref())
+        .filter(|range| range.end >= range.start)
+        .map(|range| (range.start, range.end))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaybackCursor {
@@ -139,18 +179,22 @@ impl ViewerConnection {
         })
     }
 
-    pub fn state(&mut self) -> Result<GetViewerStateResponse, ControlError> {
-        self.runtime
+    pub fn state(&mut self) -> Result<GetStateResponse, ControlError> {
+        let response = self
+            .runtime
             .block_on(async {
                 tokio::time::timeout(
                     Duration::from_secs(2),
-                    self.client.get_viewer_state(GetViewerStateRequest {}),
+                    self.client
+                        .viewer_control(ViewerControlRequest::from(GetStateRequest {})),
                 )
                 .await
             })
             .map_err(ControlError::Timeout)?
-            .map(|response| response.into_inner())
-            .map_err(ControlError::Rpc)
+            .map_err(ControlError::Rpc)?
+            .into_inner();
+        GetStateRequest::from_envelope(response)
+            .map_err(|error| ControlError::Rpc(tonic::Status::internal(error.to_string())))
     }
 
     pub fn seek_source_when_ready(
@@ -161,6 +205,36 @@ impl ViewerConnection {
         retry_loading(Duration::from_secs(10), || self.seek_source(source, cursor))
     }
 
+    pub fn seek_source_start_when_ready(
+        &mut self,
+        source: &Path,
+        requested_start_us: u64,
+    ) -> Result<(), ControlError> {
+        retry_loading(Duration::from_secs(10), || {
+            let application_id =
+                super::importer::source_application_id(source).map_err(ControlError::Source)?;
+            let state = self.state()?;
+            let recording =
+                source_recording(&state, &application_id).ok_or(ControlError::NotLoaded)?;
+            let (start_ns, _) = sensor_timeline_range(recording).ok_or(ControlError::NotLoaded)?;
+            let first_start_us = u64::try_from(start_ns)
+                .map(|time| time / 1_000)
+                .map_err(|_| ControlError::InvalidTime)?;
+            let start_us = if requested_start_us == 0 {
+                first_start_us
+            } else {
+                requested_start_us.max(first_start_us)
+            };
+            self.seek_source(
+                source,
+                PlaybackCursor {
+                    sensor_time_us: start_us,
+                    playing: false,
+                },
+            )
+        })
+    }
+
     pub fn seek_source(
         &mut self,
         source: &Path,
@@ -169,23 +243,17 @@ impl ViewerConnection {
         let application_id =
             super::importer::source_application_id(source).map_err(ControlError::Source)?;
         let state = self.state()?;
-        if state.active_store_id.is_none() {
-            return Err(ControlError::NotLoaded);
-        }
         let active = state
             .active_store_id
-            .as_ref()
-            .filter(|store| {
-                store
-                    .application_id
-                    .as_ref()
-                    .is_some_and(|id| id.id == application_id)
-            })
-            .ok_or(ControlError::WrongSource)?;
+            .as_deref()
+            .ok_or(ControlError::NotLoaded)?;
+        if !store_application_id(active).is_some_and(|id| id == application_id) {
+            return Err(ControlError::WrongSource);
+        }
         let recording = state
             .recordings
             .iter()
-            .find(|recording| recording.store_id.as_ref() == Some(active))
+            .find(|recording| recording.store_id == active)
             .ok_or(ControlError::NotLoaded)?;
         let sensor_time_ns = cursor
             .sensor_time_us
@@ -217,23 +285,26 @@ impl ViewerConnection {
             .block_on(async {
                 tokio::time::timeout(
                     Duration::from_secs(2),
-                    self.client.set_time_cursor(SetTimeCursorRequest {
-                        store_id: Some(active.clone()),
-                        timeline: Some(Timeline {
-                            name: SENSOR_TIMELINE.into(),
-                        }),
-                        time: Some(TimelineTime {
-                            time: sensor_time_ns,
-                        }),
-                        play: cursor.playing,
-                    }),
+                    self.client
+                        .viewer_control(ViewerControlRequest::from(SetTimeCursorRequest {
+                            store_id: Some(active.to_owned()),
+                            timeline: Some(Timeline {
+                                name: SENSOR_TIMELINE.into(),
+                            }),
+                            time: Some(TimelineTime {
+                                time: sensor_time_ns,
+                            }),
+                            play_state: Some(play_state(cursor.playing) as i32),
+                        })),
                 )
                 .await
             })
             .map_err(ControlError::Timeout)?
             .map_err(ControlError::Rpc)?
             .into_inner();
-        if response.store_id.as_ref() != Some(active)
+        let response = SetTimeCursorRequest::from_envelope(response)
+            .map_err(|error| ControlError::Rpc(tonic::Status::internal(error.to_string())))?;
+        if response.store_id != active
             || response
                 .timeline
                 .as_ref()
@@ -250,9 +321,80 @@ impl ViewerConnection {
     }
 }
 
+fn play_state(playing: bool) -> PlayState {
+    if playing {
+        PlayState::Playing
+    } else {
+        PlayState::Paused
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_acknowledges_source_only_with_sensor_time_data() {
+        use re_protos::common::v1alpha1::TimeRange;
+        use re_protos::viewer_control::v1alpha1::ViewerTimeline;
+
+        let recording = |application: &str, range: Option<(i64, i64)>| ViewerRecording {
+            store_id: format!("Recording:{application}:recording"),
+            timelines: range
+                .into_iter()
+                .map(|(start, end)| ViewerTimeline {
+                    timeline: Some(Timeline {
+                        name: SENSOR_TIMELINE.into(),
+                    }),
+                    time_type: TimeType::DurationNs as i32,
+                    time_range: Some(TimeRange { start, end }),
+                    current_time: None,
+                })
+                .collect(),
+            current_time: None,
+            location: String::new(),
+            play_state: PlayState::Paused as i32,
+        };
+        let state = |recordings| GetStateResponse {
+            recordings,
+            ..GetStateResponse::default()
+        };
+
+        let loading = state(vec![recording("source", None)]);
+        let loaded = state(vec![recording("source", Some((10, 20)))]);
+        let other = state(vec![recording("other", Some((10, 20)))]);
+
+        assert!(
+            source_recording(&loading, "source").is_some(),
+            "a loading source must still be identifiable"
+        );
+        assert_eq!(
+            source_recording(&loaded, "source").and_then(sensor_timeline_range),
+            Some((10, 20))
+        );
+        assert!(
+            source_recording(&loading, "source")
+                .and_then(sensor_timeline_range)
+                .is_none(),
+            "a store without sensor-time rows must not count as loaded data"
+        );
+        assert!(source_recording(&other, "source").is_none());
+    }
+
+    #[test]
+    fn viewer_store_ids_unescape_application_ids() {
+        let recording = ViewerRecording {
+            store_id: "Recording:source\\:variant:recording".into(),
+            ..ViewerRecording::default()
+        };
+        let state = GetStateResponse {
+            recordings: vec![recording],
+            ..GetStateResponse::default()
+        };
+        assert!(source_recording(&state, "source:variant").is_some());
+        assert!(source_recording(&state, "source").is_none());
+        assert!(source_recording(&state, "variant").is_none());
+    }
 
     #[test]
     fn viewer_control_endpoint_is_typed_local_and_explicit() {

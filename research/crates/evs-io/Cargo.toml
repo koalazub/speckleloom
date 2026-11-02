@@ -1,0 +1,17 @@
+[package]
+name = "evs-io"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+evs-schema = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+mcap = { version = "=0.26.0", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mcap = { version = "=0.26.0", features = ["zstd"], default-features = false }

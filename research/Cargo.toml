@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/evs-schema",
+    "crates/evs-dsp",
+    "crates/evs-io",
+    "crates/speckle-analysis",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+evs-schema = { path = "crates/evs-schema" }
+evs-dsp = { path = "crates/evs-dsp" }
+evs-io = { path = "crates/evs-io" }
+anyhow = "1.0.105"
+clap = "4.6.10"
+rerun = { version = "=0.43.2", default-features = false, features = ["sdk"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "=2.0.21"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "warn"
+
+[profile.release]
+lto = false
+strip = true

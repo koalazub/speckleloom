@@ -4,10 +4,20 @@ use std::sync::Arc;
 pub const MAX_RETAINED_TEXTURES: usize = 2;
 
 #[derive(Default)]
+enum TextureRetention {
+    #[default]
+    Empty,
+    Current(Arc<PreviewFrame>),
+    Retiring {
+        displayed: Option<Arc<PreviewFrame>>,
+        retiring: Arc<PreviewFrame>,
+        scheduled: bool,
+    },
+}
+
+#[derive(Default)]
 pub struct PreviewTextureKeeper {
-    displayed: Option<Arc<PreviewFrame>>,
-    retiring: Option<Arc<PreviewFrame>>,
-    retirement_scheduled: bool,
+    retention: TextureRetention,
 }
 
 impl PreviewTextureKeeper {
@@ -15,10 +25,9 @@ impl PreviewTextureKeeper {
         &self,
         requested: Option<&Arc<PreviewFrame>>,
     ) -> Option<Arc<PreviewFrame>> {
-        if self.retiring.is_some() {
-            self.displayed.clone()
-        } else {
-            requested.cloned()
+        match &self.retention {
+            TextureRetention::Retiring { displayed, .. } => displayed.clone(),
+            TextureRetention::Empty | TextureRetention::Current(_) => requested.cloned(),
         }
     }
 
@@ -26,49 +35,95 @@ impl PreviewTextureKeeper {
         &mut self,
         frame: Option<Arc<PreviewFrame>>,
     ) -> Option<Arc<PreviewFrame>> {
-        if self.retiring.is_some() {
-            return None;
+        let retention = std::mem::take(&mut self.retention);
+        match retention {
+            TextureRetention::Retiring {
+                displayed,
+                retiring,
+                scheduled,
+            } => {
+                self.retention = TextureRetention::Retiring {
+                    displayed,
+                    retiring,
+                    scheduled,
+                };
+                None
+            }
+            TextureRetention::Current(displayed) => {
+                if frame
+                    .as_ref()
+                    .is_some_and(|frame| Arc::ptr_eq(&displayed, frame))
+                {
+                    self.retention = TextureRetention::Current(displayed);
+                    return None;
+                }
+                self.retention = TextureRetention::Retiring {
+                    displayed: frame,
+                    retiring: Arc::clone(&displayed),
+                    scheduled: false,
+                };
+                Some(displayed)
+            }
+            TextureRetention::Empty => {
+                self.retention = frame.map_or(TextureRetention::Empty, TextureRetention::Current);
+                None
+            }
         }
-        let is_displayed = match (self.displayed.as_ref(), frame.as_ref()) {
-            (Some(displayed), Some(frame)) => Arc::ptr_eq(displayed, frame),
-            (None, None) => true,
-            _ => false,
-        };
-        if is_displayed {
-            return None;
-        }
-        let retired = std::mem::replace(&mut self.displayed, frame);
-        self.retiring = retired.clone();
-        self.retirement_scheduled = false;
-        debug_assert!(self.retained_texture_count() <= MAX_RETAINED_TEXTURES);
-        retired
     }
 
     pub fn schedule_retirement(&mut self) -> Option<Arc<PreviewFrame>> {
-        if self.retirement_scheduled {
+        let TextureRetention::Retiring {
+            retiring,
+            scheduled,
+            ..
+        } = &mut self.retention
+        else {
+            return None;
+        };
+        if *scheduled {
             return None;
         }
-        let frame = self.retiring.clone()?;
-        self.retirement_scheduled = true;
-        Some(frame)
+        *scheduled = true;
+        Some(Arc::clone(retiring))
     }
 
     pub fn complete_retirement(&mut self, frame: &Arc<PreviewFrame>, dropped: bool) {
-        if self
-            .retiring
-            .as_ref()
-            .is_some_and(|retiring| Arc::ptr_eq(retiring, frame))
-        {
-            self.retirement_scheduled = false;
-            if dropped {
-                self.retiring = None;
-            }
+        let retention = std::mem::take(&mut self.retention);
+        let TextureRetention::Retiring {
+            displayed,
+            retiring,
+            scheduled,
+        } = retention
+        else {
+            self.retention = retention;
+            return;
+        };
+        if !Arc::ptr_eq(&retiring, frame) {
+            self.retention = TextureRetention::Retiring {
+                displayed,
+                retiring,
+                scheduled,
+            };
+            return;
         }
+        self.retention = if dropped {
+            displayed.map_or(TextureRetention::Empty, TextureRetention::Current)
+        } else {
+            TextureRetention::Retiring {
+                displayed,
+                retiring,
+                scheduled: false,
+            }
+        };
         debug_assert!(self.retained_texture_count() <= MAX_RETAINED_TEXTURES);
     }
 
     pub fn retained_texture_count(&self) -> usize {
-        usize::from(self.displayed.is_some()) + usize::from(self.retiring.is_some())
+        match &self.retention {
+            TextureRetention::Empty => 0,
+            TextureRetention::Current(_) => 1,
+            TextureRetention::Retiring { displayed, .. } => 1 + usize::from(displayed.is_some()),
+        }
     }
 }
 
@@ -81,8 +136,6 @@ mod tests {
 
     fn frame(sequence: u64) -> Arc<PreviewFrame> {
         Arc::new(PreviewFrame {
-            width: 1,
-            height: 1,
             sequence,
             sensor_clock_us: sequence,
             pixels: vec![0],
@@ -159,5 +212,46 @@ mod tests {
         assert!(keeper.record_painted(Some(current.clone())).is_none());
         assert_eq!(keeper.retained_texture_count(), 1);
         assert!(keeper.schedule_retirement().is_none());
+    }
+
+    #[test]
+    fn an_unscheduled_retirement_keeps_the_frame_until_an_explicit_completion() {
+        let mut keeper = PreviewTextureKeeper::default();
+        let first = frame(1);
+        let second = frame(2);
+        keeper.record_painted(Some(first.clone()));
+        let retired = keeper.record_painted(Some(second.clone())).unwrap();
+
+        assert!(Arc::ptr_eq(&retired, &first));
+        assert_eq!(keeper.retained_texture_count(), MAX_RETAINED_TEXTURES);
+        keeper.complete_retirement(&retired, true);
+        assert_eq!(keeper.retained_texture_count(), 1);
+        assert!(Arc::ptr_eq(
+            &keeper.target_for_paint(Some(&second)).unwrap(),
+            &second
+        ));
+        assert!(keeper.schedule_retirement().is_none());
+    }
+
+    #[test]
+    fn a_different_frame_cannot_complete_the_scheduled_retirement() {
+        let mut keeper = PreviewTextureKeeper::default();
+        let first = frame(1);
+        let second = frame(2);
+        let unrelated = frame(3);
+        keeper.record_painted(Some(first.clone()));
+        keeper.record_painted(Some(second.clone()));
+
+        assert!(keeper.schedule_retirement().is_some());
+        keeper.complete_retirement(&unrelated, true);
+        assert_eq!(keeper.retained_texture_count(), MAX_RETAINED_TEXTURES);
+        assert!(
+            keeper
+                .target_for_paint(Some(&unrelated))
+                .is_some_and(|frame| { Arc::ptr_eq(&frame, &second) })
+        );
+        assert!(keeper.schedule_retirement().is_none());
+        keeper.complete_retirement(&first, true);
+        assert_eq!(keeper.retained_texture_count(), 1);
     }
 }

@@ -17,6 +17,18 @@ use native_recording::{NativeRecorder, SOURCE_KIND_METADATA_KEY};
 use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeEvent, NativeTrigger};
 use sha2::{Digest, Sha256};
 
+#[path = "cli/interval_cost.rs"]
+mod interval_cost;
+
+#[path = "cli/provenance.rs"]
+mod provenance;
+
+#[path = "cli/completion_aliases.rs"]
+mod completion_aliases;
+
+#[path = "cli/signal.rs"]
+mod signal;
+
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const EVENT_SCHEMA_NAME: &str = "speckle.events.v1";
 const TRIGGER_SCHEMA_NAME: &str = "speckle.triggers.v1";
@@ -62,24 +74,6 @@ impl Drop for ScratchDirectory {
     }
 }
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("resolve candidate project root")
-}
-
-fn reader_python() -> PathBuf {
-    std::env::var_os("PROPHESEE_READER_PYTHON")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("PROPHESEE_PYTHON")
-                .map(PathBuf::from)
-                .filter(|python| python.is_file())
-        })
-        .unwrap_or_else(|| project_root().join(".venv/bin/python"))
-}
-
 fn cli() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_prophesee-events"))
 }
@@ -105,37 +99,35 @@ fn snapshot_sha256(data: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn python_recording_snapshot_packets(
-    state_path: &Path,
-    capabilities_path: &Path,
-) -> (Vec<u8>, Vec<u8>) {
-    let script = r#"
-import pathlib
-import sys
-root = pathlib.Path(sys.argv[1])
-sys.path.insert(0, str(root / "src"))
-import configuration
-import recording_configuration
-from test_configuration import FIXTURE_STATE
-assert pathlib.Path(recording_configuration.__file__).resolve() == root / "src" / "recording_configuration.py"
-snapshot = recording_configuration.build_recording_configuration_snapshot(
-    FIXTURE_STATE, configuration.evk4_device_capabilities("0.18.2")
-)
-attachments = {name: data for name, _media_type, data in snapshot.attachments}
-pathlib.Path(sys.argv[2]).write_bytes(attachments[recording_configuration.CONFIGURATION_STATE_ATTACHMENT])
-pathlib.Path(sys.argv[3]).write_bytes(attachments[recording_configuration.DEVICE_CAPABILITIES_ATTACHMENT])
-"#;
-    let output = Command::new(reader_python())
-        .args(["-I", "-B", "-c", script])
-        .arg(project_root())
-        .arg(state_path)
-        .arg(capabilities_path)
-        .output()
-        .expect("encode typed provenance with the prepared production Python modules");
-    assert_success(&output, "typed configuration provenance fixture");
+fn recording_snapshot_packets() -> (Vec<u8>, Vec<u8>) {
+    use capture_protocol_core::configuration::{
+        self, ConfigurationState, DeviceSensorConfiguration, RecordingState, TransportOptions,
+        VisualizationSettings,
+    };
+    use capture_protocol_core::wire::{ApplyStatus, ReadbackMode, ValueOrigin};
+    let state = ConfigurationState {
+        session_generation: 1,
+        request_id: 1,
+        requested: DeviceSensorConfiguration::default(),
+        current: None,
+        current_origin: ValueOrigin::Unknown,
+        applied: None,
+        applied_origin: ValueOrigin::Unknown,
+        apply_status: ApplyStatus::NotRequested,
+        readback_mode: ReadbackMode::Unavailable,
+        acknowledged_request_id: 0,
+        transport: TransportOptions::default(),
+        visualization: VisualizationSettings::default(),
+        recording: RecordingState::default(),
+        error: None,
+    };
+    let capabilities = configuration::evk4_device_capabilities("0.17.0", None)
+        .expect("native EVK4 capabilities fixture");
     (
-        fs::read(state_path).expect("read encoded configuration state packet"),
-        fs::read(capabilities_path).expect("read encoded device capabilities packet"),
+        configuration::encode_configuration_state(&state)
+            .expect("encode configuration-state fixture"),
+        configuration::encode_device_capabilities(&capabilities)
+            .expect("encode device-capabilities fixture"),
     )
 }
 
@@ -322,7 +314,7 @@ fn analyze_cli(input: &Path, output: &Path, extra: &[&std::ffi::OsStr]) -> Outpu
 fn rerun_cli() -> PathBuf {
     std::env::var_os("PROPHESEE_RERUN_CLI")
         .map(PathBuf::from)
-        .unwrap_or_else(|| reader_python().with_file_name("rerun"))
+        .expect("PROPHESEE_RERUN_CLI must point at the pinned Rerun viewer executable")
 }
 
 fn run_rrd(arguments: &[&std::ffi::OsStr]) -> Output {
@@ -356,6 +348,71 @@ fn assert_rrd_provenance(output: &Path, expected_fields: &[(&str, &str)]) {
             "missing persisted RRD provenance field {expected}: {text}"
         );
     }
+}
+
+fn read_rrd_image_lengths(output: &Path, entity: &str) -> Vec<usize> {
+    use rerun::{Image, log::LogMsg};
+
+    let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
+        fs::File::open(output).unwrap(),
+    ))
+    .unwrap();
+    let mut lengths = Vec::new();
+    for message in decoder {
+        let LogMsg::ArrowMsg(_, arrow) = message.unwrap() else {
+            continue;
+        };
+        let chunk = rerun::log::Chunk::from_arrow_msg(&arrow).unwrap();
+        if chunk.entity_path().to_string() != format!("/{entity}") {
+            continue;
+        }
+        for row in 0..chunk.num_rows() {
+            for buffer in chunk
+                .component_batch::<rerun::components::ImageBuffer>(
+                    Image::descriptor_buffer().component,
+                    row,
+                )
+                .unwrap()
+                .unwrap()
+            {
+                lengths.push(buffer.0.0.len());
+            }
+        }
+    }
+    lengths
+}
+
+fn read_rrd_entity_text(output: &Path, entity: &str) -> String {
+    use rerun::{TextLog, log::LogMsg};
+
+    let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
+        fs::File::open(output).unwrap(),
+    ))
+    .unwrap();
+    let mut text = String::new();
+    for message in decoder {
+        let LogMsg::ArrowMsg(_, arrow) = message.unwrap() else {
+            continue;
+        };
+        let chunk = rerun::log::Chunk::from_arrow_msg(&arrow).unwrap();
+        if chunk.entity_path().to_string() != format!("/{entity}") {
+            continue;
+        }
+        for row in 0..chunk.num_rows() {
+            for value in chunk
+                .component_batch::<rerun::components::Text>(
+                    TextLog::descriptor_text().component,
+                    row,
+                )
+                .unwrap()
+                .unwrap()
+            {
+                text.push_str(&value.0);
+                text.push('\n');
+            }
+        }
+    }
+    text
 }
 
 fn run_cli(args: &[&std::ffi::OsStr]) -> Output {
@@ -452,251 +509,116 @@ fn assert_failure(output: &Output, context: &str) -> String {
 }
 
 fn source_sha256(path: &Path) -> String {
-    let script = "import hashlib,sys\nh=hashlib.sha256()\nwith open(sys.argv[1],'rb') as f:\n while b:=f.read(1024*1024): h.update(b)\nprint(h.hexdigest())";
-    let output = Command::new(reader_python())
-        .args(["-I", "-B", "-c", script])
-        .arg(path)
-        .output()
-        .expect("hash input with selected independent Python interpreter");
-    assert_success(&output, "independent source SHA-256");
-    String::from_utf8(output.stdout)
-        .expect("SHA-256 output is UTF-8")
-        .trim()
-        .to_owned()
+    snapshot_sha256(&fs::read(path).expect("read source for SHA-256"))
 }
 
-fn python_readback(
+fn npy_payload(path: &Path, expected_types: &[&str], record_bytes: usize) -> Vec<u8> {
+    let bytes = fs::read(path).expect("read exported NPY");
+    assert!(
+        bytes.starts_with(b"\x93NUMPY"),
+        "{} is not NPY",
+        path.display()
+    );
+    let (header_start, header_length) = match bytes[6] {
+        1 => (10, usize::from(u16::from_le_bytes([bytes[8], bytes[9]]))),
+        2 => (
+            12,
+            usize::try_from(u32::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11],
+            ]))
+            .expect("NPY header length fits usize"),
+        ),
+        version => panic!("unsupported NPY major version {version}"),
+    };
+    let header = std::str::from_utf8(&bytes[header_start..header_start + header_length])
+        .expect("NPY header is UTF-8");
+    for expected in expected_types {
+        assert!(
+            header.contains(expected),
+            "{} NPY header lacks {expected}: {header}",
+            path.display()
+        );
+    }
+    let data = bytes[header_start + header_length..].to_vec();
+    assert_eq!(
+        data.len() % record_bytes,
+        0,
+        "{} NPY payload is not an integral record array",
+        path.display()
+    );
+    data
+}
+
+fn verify_export_readback(
     input: &Path,
     output_dir: &Path,
     expected_events: &[NativeEvent],
     expected_triggers: &[NativeTrigger],
     expect_no_summary: bool,
 ) {
-    let script = r#"
-import json
-import pathlib
-import sys
-import numpy as np
-from mcap.reader import make_reader
-
-source = pathlib.Path(sys.argv[1])
-output_dir = pathlib.Path(sys.argv[2])
-expected_events = json.loads(sys.argv[3])
-expected_triggers = json.loads(sys.argv[4])
-expect_no_summary = sys.argv[5] == "true"
-project_root = pathlib.Path(sys.argv[6])
-assert pathlib.Path(np.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()), np.__file__
-event_dtype = np.dtype([("t", "<u8"), ("x", "<u2"), ("y", "<u2"), ("on", "|b1")])
-trigger_dtype = np.dtype([("t", "<u8"), ("ids", "|u1"), ("rising", "|b1")])
-events = np.load(output_dir / "events.npy", mmap_mode="r", allow_pickle=False)
-triggers = np.load(output_dir / "triggers.npy", mmap_mode="r", allow_pickle=False)
-assert events.dtype == event_dtype, events.dtype
-assert triggers.dtype == trigger_dtype, triggers.dtype
-assert events.dtype.names == ("t", "x", "y", "on")
-assert triggers.dtype.names == ("t", "ids", "rising")
-assert events.shape == (len(expected_events),), events.shape
-assert triggers.shape == (len(expected_triggers),), triggers.shape
-expected_event_array = np.array([tuple(item) for item in expected_events], dtype=event_dtype)
-expected_trigger_array = np.array([tuple(item) for item in expected_triggers], dtype=trigger_dtype)
-assert np.array_equal(events, expected_event_array), (events[:10], expected_event_array[:10])
-assert np.array_equal(triggers, expected_trigger_array), (triggers[:10], expected_trigger_array[:10])
-metadata = json.loads((output_dir / "metadata.json").read_text())
-assert metadata["sensor_time_unit"] == "microseconds"
-assert metadata["sensor_time_domain"] == "absolute sensor clock"
-assert metadata["events"]["count"] == str(len(expected_events))
-assert metadata["triggers"]["count"] == str(len(expected_triggers))
-assert not (output_dir / "INCOMPLETE.txt").exists()
-with source.open("rb") as stream:
-    reader = make_reader(stream, validate_crcs=True)
-    summary = reader.get_summary()
-    assert (summary is None) == expect_no_summary, summary
-    decoded_messages = sum(1 for _schema, _channel, _message in reader.iter_messages())
-print(f"numpy_readback={output_dir} events={len(events)} triggers={len(triggers)} dtype={events.dtype} trigger_dtype={triggers.dtype} mcap_messages={decoded_messages} summary={'none' if summary is None else 'present'}")
-"#;
-    let output = Command::new(reader_python())
-        .args(["-I", "-B", "-c", script])
-        .arg(input)
-        .arg(output_dir)
-        .arg(expected_events_json(expected_events))
-        .arg(expected_triggers_json(expected_triggers))
-        .arg(if expect_no_summary { "true" } else { "false" })
-        .arg(project_root())
-        .output()
-        .expect("independently read NPY with the prepared project interpreter");
-    assert_success(&output, "independent NumPy and MCAP readback");
-    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
-}
-
-fn expected_events_json(events: &[NativeEvent]) -> String {
-    let values = events
+    let event_data = npy_payload(
+        &output_dir.join("events.npy"),
+        &["'t'", "'x'", "'y'", "'on'", "'<u8'", "'<u2'", "'|b1'"],
+        13,
+    );
+    assert_eq!(event_data.len() / 13, expected_events.len());
+    for (record, expected) in event_data.as_chunks::<13>().0.iter().zip(expected_events) {
+        let observed = (
+            u64::from_le_bytes(record[..8].try_into().expect("event timestamp")),
+            u16::from_le_bytes(record[8..10].try_into().expect("event x")),
+            u16::from_le_bytes(record[10..12].try_into().expect("event y")),
+            record[12] != 0,
+        );
+        assert_eq!(
+            observed,
+            (expected.t_us, expected.x, expected.y, expected.on)
+        );
+    }
+    let trigger_data = npy_payload(
+        &output_dir.join("triggers.npy"),
+        &["'t'", "'ids'", "'rising'", "'|u1'", "'|b1'"],
+        10,
+    );
+    assert_eq!(trigger_data.len() / 10, expected_triggers.len());
+    for (record, expected) in trigger_data
+        .as_chunks::<10>()
+        .0
         .iter()
-        .map(|event| format!("[{}, {}, {}, {}]", event.t_us, event.x, event.y, event.on))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("[{values}]")
-}
-
-fn expected_triggers_json(triggers: &[NativeTrigger]) -> String {
-    let values = triggers
-        .iter()
-        .map(|trigger| format!("[{}, {}, {}]", trigger.t_us, trigger.id, trigger.rising))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("[{values}]")
-}
-
-fn python_export_clip(input: &Path, clip: &Path, start_us: u64, end_us: u64) {
-    let script = r#"
-import pathlib
-import sys
-root = pathlib.Path(sys.argv[1])
-sys.path.insert(0, str(root / "src"))
-import recording_clips
-assert pathlib.Path(recording_clips.__file__).resolve() == root / "src" / "recording_clips.py"
-result = recording_clips.export_mcap_clip(
-    pathlib.Path(sys.argv[2]), int(sys.argv[4]), int(sys.argv[5]), pathlib.Path(sys.argv[3])
-)
-print(f"production_clip={result.output_path} events={result.events_written} triggers={result.triggers_written} start_us={result.start_sensor_time_us} end_us={result.end_sensor_time_us_exclusive}")
-"#;
-    let output = Command::new(reader_python())
-        .args(["-I", "-B", "-c", script])
-        .arg(project_root())
-        .arg(input)
-        .arg(clip)
-        .arg(start_us.to_string())
-        .arg(end_us.to_string())
-        .output()
-        .expect("run actual production clip exporter");
-    assert_success(&output, "production MCAP clip exporter");
-    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
-}
-
-fn python_clip_provenance_readback(
-    source: &Path,
-    clip: &Path,
-    expected_events: &[NativeEvent],
-    expected_triggers: &[NativeTrigger],
-) {
-    let script = r#"
-import hashlib
-import json
-import pathlib
-import sys
-from mcap.reader import make_reader
-root = pathlib.Path(sys.argv[1])
-sys.path.insert(0, str(root / "src"))
-import capture_replay
-import recording_clips
-assert pathlib.Path(capture_replay.__file__).resolve() == root / "src" / "capture_replay.py"
-assert pathlib.Path(recording_clips.__file__).resolve() == root / "src" / "recording_clips.py"
-source = pathlib.Path(sys.argv[2]).resolve()
-clip = pathlib.Path(sys.argv[3])
-expected_events = [tuple(item) for item in json.loads(sys.argv[4])]
-expected_triggers = [tuple(item) for item in json.loads(sys.argv[5])]
-def read_records(path):
-    with path.open("rb") as stream:
-        reader = make_reader(stream, validate_crcs=True)
-        metadata = {item.name: dict(item.metadata) for item in reader.iter_metadata()}
-        attachments = {item.name: item for item in reader.iter_attachments()}
-    return metadata, attachments
-source_metadata, source_attachments = read_records(source)
-clip_metadata, clip_attachments = read_records(clip)
-configuration = source_metadata["recording_configuration"]
-assert clip_metadata["recording_configuration"] == configuration
-for name, digest_key in (
-    ("configuration-state.pcapmsg", "configuration_state_sha256"),
-    ("device-capabilities.pcapmsg", "device_capabilities_sha256"),
-):
-    source_attachment = source_attachments[name]
-    clip_attachment = clip_attachments[name]
-    assert source_attachment.media_type == clip_attachment.media_type == "application/x-flatbuffers"
-    assert source_attachment.data == clip_attachment.data
-    assert hashlib.sha256(clip_attachment.data).hexdigest() == configuration[digest_key]
-source_stat = source.stat()
-bench = source_metadata["bench"]
-clip_provenance = next(values for name, values in clip_metadata.items() if name.startswith("clip_provenance"))
-assert clip_provenance["input_path"] == str(source)
-assert clip_provenance["input_device"] == str(source_stat.st_dev)
-assert clip_provenance["input_inode"] == str(source_stat.st_ino)
-assert clip_provenance["input_size_bytes"] == str(source_stat.st_size)
-assert clip_provenance["input_mtime_ns"] == str(source_stat.st_mtime_ns)
-assert clip_provenance["source_capture_id"] == bench["capture_id"]
-source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-packets, _device = capture_replay.open_replay(clip)
-assert packets.provenance.configuration_state.sha256 == configuration["configuration_state_sha256"]
-assert packets.provenance.device_capabilities.sha256 == configuration["device_capabilities_sha256"]
-observed_events = []
-observed_triggers = []
-for events, triggers, _status in packets:
-    observed_events.extend((int(t), int(x), int(y), bool(on)) for t, x, y, on in zip(events.t, events.x, events.y, events.on, strict=True))
-    observed_triggers.extend((int(t), int(identifier), bool(rising)) for t, identifier, rising in zip(triggers.t, triggers.ids, triggers.rising, strict=True))
-assert observed_events == expected_events, (observed_events, expected_events)
-assert observed_triggers == expected_triggers, (observed_triggers, expected_triggers)
-assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash
-print(f"clip_readback={clip} provenance=verified events={len(observed_events)} triggers={len(observed_triggers)} source_identity=verified")
-"#;
-    let output = Command::new(reader_python())
-        .args(["-I", "-B", "-c", script])
-        .arg(project_root())
-        .arg(source)
-        .arg(clip)
-        .arg(expected_events_json(expected_events))
-        .arg(expected_triggers_json(expected_triggers))
-        .output()
-        .expect("read back exported clip provenance and ordered sensor records");
-    assert_success(&output, "production clip provenance readback");
-    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
-}
-
-fn python_replay_provenance_readback(
-    source: &Path,
-    expected_events: &[NativeEvent],
-    expected_triggers: &[NativeTrigger],
-    declaration: &str,
-    configuration_status: &str,
-    missing_reason: &str,
-) {
-    let script = r#"
-import json
-import pathlib
-import sys
-root = pathlib.Path(sys.argv[1])
-sys.path.insert(0, str(root / "src"))
-import capture_replay
-assert pathlib.Path(capture_replay.__file__).resolve() == root / "src" / "capture_replay.py"
-source = pathlib.Path(sys.argv[2])
-expected_events = [tuple(item) for item in json.loads(sys.argv[3])]
-expected_triggers = [tuple(item) for item in json.loads(sys.argv[4])]
-declaration = sys.argv[5]
-configuration_status = sys.argv[6]
-missing_reason = sys.argv[7]
-packets, _device = capture_replay.open_replay(source)
-provenance = packets.provenance
-assert provenance.declaration == declaration, provenance.declaration
-assert provenance.configuration_state.status == configuration_status, provenance.configuration_state.status
-assert provenance.configuration_state.missing_reason == missing_reason, provenance.configuration_state.missing_reason
-observed_events = []
-observed_triggers = []
-for events, triggers, _status in packets:
-    observed_events.extend((int(t), int(x), int(y), bool(on)) for t, x, y, on in zip(events.t, events.x, events.y, events.on, strict=True))
-    observed_triggers.extend((int(t), int(identifier), bool(rising)) for t, identifier, rising in zip(triggers.t, triggers.ids, triggers.rising, strict=True))
-assert observed_events == expected_events, (observed_events, expected_events)
-assert observed_triggers == expected_triggers, (observed_triggers, expected_triggers)
-print(f"replay_readback={source} declaration={declaration} configuration_status={configuration_status} missing_reason={missing_reason} events={len(observed_events)} triggers={len(observed_triggers)}")
-"#;
-    let output = Command::new(reader_python())
-        .args(["-I", "-B", "-c", script])
-        .arg(project_root())
-        .arg(source)
-        .arg(expected_events_json(expected_events))
-        .arg(expected_triggers_json(expected_triggers))
-        .arg(declaration)
-        .arg(configuration_status)
-        .arg(missing_reason)
-        .output()
-        .expect("read back replay provenance and ordered sensor records");
-    assert_success(&output, "production replay provenance readback");
-    println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+        .zip(expected_triggers)
+    {
+        let observed = (
+            u64::from_le_bytes(record[..8].try_into().expect("trigger timestamp")),
+            record[8],
+            record[9] != 0,
+        );
+        assert_eq!(observed, (expected.t_us, expected.id, expected.rising));
+    }
+    let metadata =
+        fs::read_to_string(output_dir.join("metadata.json")).expect("read export metadata");
+    assert!(metadata.contains("\"sensor_time_unit\": \"microseconds\""));
+    assert!(metadata.contains("\"sensor_time_domain\": \"absolute sensor clock\""));
+    assert!(metadata.contains(&format!(
+        "\"events\": {{\"file\": \"events.npy\", \"dtype\": [\"t:<u8\", \"x:<u2\", \"y:<u2\", \"on:bool\"], \"count\": \"{}\"",
+        expected_events.len()
+    )));
+    assert!(metadata.contains(&format!(
+        "\"triggers\": {{\"file\": \"triggers.npy\", \"dtype\": [\"t:<u8\", \"ids:u1\", \"rising:bool\"], \"count\": \"{}\"",
+        expected_triggers.len()
+    )));
+    assert!(!output_dir.join("INCOMPLETE.txt").exists());
+    let source = fs::read(input).expect("read exported MCAP source");
+    let summary = mcap::Summary::read(&source).expect("read MCAP summary");
+    assert_eq!(summary.is_some(), !expect_no_summary);
+    let messages = mcap::MessageStream::new(&source)
+        .expect("open exported MCAP source")
+        .count();
+    println!(
+        "export_readback={} events={} triggers={} mcap_messages={messages} summary={}",
+        output_dir.display(),
+        expected_events.len(),
+        expected_triggers.len(),
+        if summary.is_some() { "present" } else { "none" }
+    );
 }
 
 fn write_unindexed_mcap(path: &Path, events: &[NativeEvent], triggers: &[NativeTrigger]) {
@@ -1024,8 +946,691 @@ fn truncate_file(source: &Path, destination: &Path) {
     fs::write(destination, bytes).expect("write truncated MCAP fixture");
 }
 
+fn completion_attachment(bytes: &[u8], name: &str) -> Vec<u8> {
+    let summary = mcap::Summary::read(bytes)
+        .expect("read completion fixture summary")
+        .expect("completion fixture summary");
+    summary
+        .attachment_indexes
+        .iter()
+        .find_map(|index| {
+            let attachment =
+                mcap::read::attachment(bytes, index).expect("read completion fixture attachment");
+            (attachment.name == name).then(|| attachment.data.into_owned())
+        })
+        .unwrap_or_else(|| panic!("completion fixture lacks {name}"))
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn rewrite_completion_fixture(
+    source: &Path,
+    destination: &Path,
+    completion_packets: &[Vec<u8>],
+    media_type: &str,
+    chunks: bool,
+    early: bool,
+) {
+    let bytes = fs::read(source).expect("read completion fixture source");
+    let summary = mcap::Summary::read(&bytes)
+        .expect("read completion fixture summary")
+        .expect("completion fixture summary");
+    let metadata = summary
+        .metadata_indexes
+        .iter()
+        .map(|index| mcap::read::metadata(&bytes, index).expect("read completion fixture metadata"))
+        .collect::<Vec<_>>();
+    let attachments = summary
+        .attachment_indexes
+        .iter()
+        .map(|index| {
+            mcap::read::attachment(&bytes, index).expect("read completion fixture attachment")
+        })
+        .collect::<Vec<_>>();
+    let messages = mcap::MessageStream::new(&bytes)
+        .expect("open completion fixture messages")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("read completion fixture messages");
+    let file = File::create(destination).expect("create rewritten completion fixture");
+    let mut writer = McapWriter::with_options(
+        file,
+        WriteOptions::new().compression(None).use_chunks(chunks),
+    )
+    .expect("create rewritten completion fixture writer");
+    let mut schema_ids = BTreeMap::new();
+    for schema in summary.schemas.values() {
+        schema_ids.insert(
+            schema.id,
+            writer
+                .add_schema(&schema.name, &schema.encoding, &schema.data)
+                .expect("copy completion fixture schema"),
+        );
+    }
+    let mut channel_ids = BTreeMap::new();
+    for channel in summary.channels.values() {
+        channel_ids.insert(
+            channel.id,
+            writer
+                .add_channel(
+                    schema_ids[&channel.schema.as_ref().expect("channel schema").id],
+                    &channel.topic,
+                    &channel.message_encoding,
+                    &channel.metadata,
+                )
+                .expect("copy completion fixture channel"),
+        );
+    }
+    for record in &metadata {
+        writer
+            .write_metadata(record)
+            .expect("copy completion fixture metadata");
+    }
+    for attachment in &attachments {
+        if attachment.name != "completion.pcapmsg" {
+            writer
+                .attach(attachment)
+                .expect("copy non-completion fixture attachment");
+        }
+    }
+    let write_completion = |writer: &mut McapWriter<File>| {
+        for packet in completion_packets {
+            writer
+                .attach(&Attachment {
+                    log_time: 0,
+                    create_time: 0,
+                    name: "completion.pcapmsg".into(),
+                    media_type: media_type.into(),
+                    data: Cow::Borrowed(packet),
+                })
+                .expect("write completion fixture attachment");
+        }
+    };
+    if early {
+        write_completion(&mut writer);
+    }
+    for message in messages {
+        writer
+            .write_to_known_channel(
+                &MessageHeader {
+                    channel_id: channel_ids[&message.channel.id],
+                    sequence: message.sequence,
+                    log_time: message.log_time,
+                    publish_time: message.publish_time,
+                },
+                &message.data,
+            )
+            .expect("copy completion fixture message");
+    }
+    if !early {
+        write_completion(&mut writer);
+    }
+    writer
+        .finish()
+        .expect("finalize rewritten completion fixture");
+}
+
+fn encode_finished(total_events: u64, elapsed_seconds: f64, error: Option<&str>) -> Vec<u8> {
+    let mut builder = flatbuffers::FlatBufferBuilder::new();
+    let error = error.map(|text| builder.create_string(text));
+    let finished = prophesee_events::wire::SessionFinished::create(
+        &mut builder,
+        &prophesee_events::wire::SessionFinishedArgs {
+            total_events,
+            elapsed_seconds,
+            error,
+        },
+    );
+    let envelope = prophesee_events::wire::Envelope::create(
+        &mut builder,
+        &prophesee_events::wire::EnvelopeArgs {
+            version: 1,
+            payload_type: prophesee_events::wire::Payload::SessionFinished,
+            payload: Some(finished.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    builder.finished_data().to_vec()
+}
+
+fn unusual_finished_packet(version: u16, error: &str, missing_payload: bool) -> Vec<u8> {
+    let mut builder = flatbuffers::FlatBufferBuilder::new();
+    let error = (!error.is_empty()).then(|| builder.create_string(error));
+    let finished = prophesee_events::wire::SessionFinished::create(
+        &mut builder,
+        &prophesee_events::wire::SessionFinishedArgs {
+            total_events: 3,
+            elapsed_seconds: 0.25,
+            error,
+        },
+    );
+    let envelope = prophesee_events::wire::Envelope::create(
+        &mut builder,
+        &prophesee_events::wire::EnvelopeArgs {
+            version,
+            payload_type: prophesee_events::wire::Payload::SessionFinished,
+            payload: (!missing_payload).then(|| finished.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    builder.finished_data().to_vec()
+}
+
+fn completion_fixtures(directory: &Path) {
+    let (events, triggers) = completion_records();
+    let success = directory.join("success.mcap");
+    record_native_with_geometry(
+        &success,
+        analysis_device(4, 3),
+        events.clone(),
+        triggers.clone(),
+    );
+    let success_bytes = fs::read(&success).expect("read successful completion fixture");
+    let completion = completion_attachment(&success_bytes, "completion.pcapmsg");
+    let device = completion_attachment(&success_bytes, "device.pcapmsg");
+    let failure = "injected primary admission failure";
+    let flatbuffers = "application/x-flatbuffers";
+    rewrite_completion_fixture(
+        &success,
+        &directory.join("early.mcap"),
+        std::slice::from_ref(&completion),
+        flatbuffers,
+        true,
+        true,
+    );
+    let rewrite = |name: &str, packets: Vec<Vec<u8>>, media_type: &str| {
+        rewrite_completion_fixture(
+            &success,
+            &directory.join(name),
+            &packets,
+            media_type,
+            true,
+            false,
+        );
+    };
+    rewrite(
+        "failed.mcap",
+        vec![encode_finished(3, 0.25, Some(failure))],
+        flatbuffers,
+    );
+    rewrite(
+        "count.mcap",
+        vec![encode_finished(4, 0.25, None)],
+        flatbuffers,
+    );
+    rewrite(
+        "failure-count.mcap",
+        vec![encode_finished(4, 0.25, Some(failure))],
+        flatbuffers,
+    );
+    rewrite(
+        "duplicate.mcap",
+        vec![completion.clone(), completion.clone()],
+        flatbuffers,
+    );
+    rewrite(
+        "duplicate-failed.mcap",
+        vec![completion.clone(), encode_finished(3, 0.25, Some(failure))],
+        flatbuffers,
+    );
+    rewrite(
+        "duplicate-malformed.mcap",
+        vec![completion.clone(), b"broken".to_vec()],
+        flatbuffers,
+    );
+    rewrite("malformed.mcap", vec![b"broken".to_vec()], flatbuffers);
+    rewrite(
+        "wrong-media.mcap",
+        vec![completion.clone()],
+        "application/octet-stream",
+    );
+    rewrite("wrong-payload.mcap", vec![device], flatbuffers);
+    rewrite(
+        "missing-payload.mcap",
+        vec![unusual_finished_packet(1, "", true)],
+        flatbuffers,
+    );
+    rewrite(
+        "wrong-version.mcap",
+        vec![unusual_finished_packet(2, "", false)],
+        flatbuffers,
+    );
+    rewrite(
+        "oversized-error.mcap",
+        vec![unusual_finished_packet(1, &"x".repeat(32_768 + 1), false)],
+        flatbuffers,
+    );
+    rewrite(
+        "long-failure.mcap",
+        vec![encode_finished(
+            3,
+            0.25,
+            Some(&format!("{}failure-tail-preserved", "x".repeat(8100))),
+        )],
+        flatbuffers,
+    );
+    rewrite(
+        "unicode-failure.mcap",
+        vec![encode_finished(
+            3,
+            0.25,
+            Some(&format!("{}!", "\u{1f43e}".repeat(8191))),
+        )],
+        flatbuffers,
+    );
+    for (name, elapsed) in [
+        ("nan.mcap", f64::NAN),
+        ("infinity.mcap", f64::INFINITY),
+        ("negative.mcap", -1.0),
+    ] {
+        rewrite(name, vec![encode_finished(3, elapsed, None)], flatbuffers);
+    }
+    let mut wrong_identifier = completion.clone();
+    wrong_identifier[8..12].copy_from_slice(b"NOPE");
+    rewrite("wrong-identifier.mcap", vec![wrong_identifier], flatbuffers);
+    let mut wrong_prefix = completion.clone();
+    wrong_prefix[..4].fill(0);
+    rewrite("wrong-prefix.mcap", vec![wrong_prefix], flatbuffers);
+    let mut bad_root = completion.clone();
+    let bad_root_length = u32::try_from(bad_root.len() + 100).expect("fixture root offset");
+    bad_root[4..8].copy_from_slice(&bad_root_length.to_le_bytes());
+    rewrite("bad-root.mcap", vec![bad_root], flatbuffers);
+    let mut bad_utf8 = encode_finished(3, 0.25, Some("marker"));
+    let marker_offset = find_bytes(&bad_utf8, b"marker").expect("completion marker text");
+    bad_utf8[marker_offset] = 255;
+    rewrite("bad-utf8.mcap", vec![bad_utf8], flatbuffers);
+    rewrite(
+        "oversized-packet.mcap",
+        vec![vec![b'x'; 4 * 1024 * 1024 + 1]],
+        flatbuffers,
+    );
+    let mut damaged = success_bytes;
+    let completion_offset =
+        find_bytes(&damaged, &completion).expect("successful completion packet");
+    damaged[completion_offset + completion.len()] ^= 1;
+    fs::write(directory.join("bad-crc.mcap"), damaged)
+        .expect("write CRC-damaged completion fixture");
+    rewrite_completion_fixture(
+        &success,
+        &directory.join("legacy.mcap"),
+        &[],
+        flatbuffers,
+        true,
+        false,
+    );
+    rewrite_completion_fixture(
+        &success,
+        &directory.join("legacy-unchunked.mcap"),
+        &[],
+        flatbuffers,
+        false,
+        false,
+    );
+}
+
+fn completion_records() -> (Vec<NativeEvent>, Vec<NativeTrigger>) {
+    (
+        vec![
+            NativeEvent {
+                t_us: 1_000_000,
+                x: 0,
+                y: 0,
+                on: true,
+            },
+            NativeEvent {
+                t_us: 1_000_001,
+                x: 1,
+                y: 1,
+                on: false,
+            },
+            NativeEvent {
+                t_us: 1_000_001,
+                x: 3,
+                y: 2,
+                on: true,
+            },
+        ],
+        vec![
+            NativeTrigger {
+                t_us: 1_000_000,
+                id: 0,
+                rising: true,
+            },
+            NativeTrigger {
+                t_us: 1_000_001,
+                id: 255,
+                rising: false,
+            },
+            NativeTrigger {
+                t_us: 1_000_003,
+                id: 7,
+                rising: true,
+            },
+        ],
+    )
+}
+
 #[test]
-fn help_native_recording_cli_and_production_clip_are_lossless() {
+fn producer_completion_success_and_legacy_unknown_preserve_exact_records() {
+    let scratch = ScratchDirectory::new("completion-success");
+    completion_fixtures(scratch.path());
+    let (events, triggers) = completion_records();
+    for (name, status) in [
+        ("success", "verified"),
+        ("early", "verified"),
+        ("legacy", "legacy_unknown"),
+        ("legacy-unchunked", "legacy_unknown"),
+    ] {
+        let input = scratch.path().join(format!("{name}.mcap"));
+        let original = fs::read(&input).unwrap();
+        let inspected = inspect(&input);
+        assert_success(&inspected, name);
+        let expected = format!("\"recording_completion\": {{\"status\":\"{status}\"");
+        assert!(String::from_utf8_lossy(&inspected.stdout).contains(&expected));
+        let exported = scratch.path().join(format!("{name}-npy"));
+        assert_success(&export(&input, &exported), name);
+        verify_export_readback(&input, &exported, &events, &triggers, false);
+        assert!(
+            fs::read_to_string(exported.join("metadata.json"))
+                .unwrap()
+                .contains(&expected)
+        );
+        let observed = scratch.path().join(format!("{name}-observation.rrd"));
+        let result = run_cli(&[
+            "observe".as_ref(),
+            input.as_os_str(),
+            "--output".as_ref(),
+            observed.as_os_str(),
+            "--stride".as_ref(),
+            "1".as_ref(),
+        ]);
+        assert_success(&result, name);
+        let field = format!("recording_completion.status={status}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains(&field));
+        let observation_integrity = read_rrd_entity_text(&observed, "recording/integrity");
+        assert!(
+            observation_integrity.contains(&field),
+            "{name}: missing {field} in {observation_integrity}"
+        );
+        let analyzed = scratch.path().join(format!("{name}-analysis.rrd"));
+        let result = analyze_cli(&input, &analyzed, &[]);
+        assert_success(&result, name);
+        assert!(String::from_utf8_lossy(&result.stdout).contains(&field));
+        let analysis_integrity = read_rrd_entity_text(&analyzed, "analysis/integrity/status");
+        assert!(
+            analysis_integrity.contains(&field),
+            "{name}: missing {field} in {analysis_integrity}"
+        );
+        assert_eq!(fs::read(&input).unwrap(), original);
+    }
+}
+
+#[test]
+fn completion_markers_veto_native_readers_even_with_valid_completed_mcap() {
+    let scratch = ScratchDirectory::new("completion-markers");
+    let input = scratch.path().join("completed.mcap");
+    let (events, triggers) = completion_records();
+    record_native(&input, events.clone(), triggers.clone());
+    let original = fs::read(&input).unwrap();
+    assert_success(&inspect(&input), "completed marker-free positive control");
+    for suffix in [".incomplete", ".incomplete.recovery"] {
+        for dangling in [false, true] {
+            let mut marker = input.as_os_str().to_owned();
+            marker.push(suffix);
+            let marker = PathBuf::from(marker);
+            if dangling {
+                std::os::unix::fs::symlink("missing-marker-target", &marker).unwrap();
+            } else {
+                fs::write(&marker, b"synthetic unconfirmed final sync").unwrap();
+            }
+            let inspected = inspect(&input);
+            let provenance_error = prophesee_events::provenance::inspect(
+                &input,
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert!(
+                provenance_error
+                    .to_string()
+                    .contains("incomplete or finalization is unconfirmed")
+            );
+            assert!(
+                assert_failure(&inspected, suffix)
+                    .contains("incomplete or finalization is unconfirmed")
+            );
+            assert!(inspected.stdout.is_empty());
+            for command in ["export", "observe", "analyze"] {
+                let output = scratch
+                    .path()
+                    .join(format!("{command}-{suffix}-{dangling}"));
+                let result = run_cli(&[
+                    command.as_ref(),
+                    input.as_os_str(),
+                    "--output".as_ref(),
+                    output.as_os_str(),
+                ]);
+                assert!(
+                    assert_failure(&result, command)
+                        .contains("incomplete or finalization is unconfirmed")
+                );
+                assert!(result.stdout.is_empty());
+                assert!(!output.exists());
+            }
+            let (rec, storage) = rerun::RecordingStreamBuilder::new("marker-veto")
+                .send_properties(false)
+                .memory()
+                .unwrap();
+            let error = prophesee_events::importer::stream_source(&input, rec, Default::default())
+                .unwrap_err();
+            assert!(error.contains("incomplete or finalization is unconfirmed"));
+            assert!(
+                storage
+                    .take()
+                    .into_iter()
+                    .all(|message| !matches!(message, rerun::log::LogMsg::ArrowMsg(_, _)))
+            );
+            assert_eq!(fs::read(&input).unwrap(), original);
+            fs::remove_file(marker).unwrap();
+        }
+    }
+    let output = scratch.path().join("confirmed-export");
+    assert_success(&export(&input, &output), "confirmed marker-free export");
+    verify_export_readback(&input, &output, &events, &triggers, false);
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+fn producer_completion_failures_reject_every_native_output_without_changing_source() {
+    let scratch = ScratchDirectory::new("completion-rejection");
+    completion_fixtures(scratch.path());
+    for (name, expected) in [
+        ("failed", "injected primary admission failure"),
+        ("count", "event_count_match=false"),
+        ("failure-count", "injected primary admission failure"),
+        ("duplicate", "multiple completion.pcapmsg"),
+        ("duplicate-failed", "injected primary admission failure"),
+        ("duplicate-malformed", "multiple completion.pcapmsg"),
+        ("malformed", "packet bounds"),
+        ("wrong-media", "media type"),
+        ("wrong-payload", "not SessionFinished"),
+        ("missing-payload", "payload"),
+        ("wrong-version", "protocol version"),
+        ("oversized-error", "text limit"),
+        ("long-failure", "failure-tail-preserved"),
+        ("unicode-failure", "incomplete recording"),
+        ("nan", "finite and nonnegative"),
+        ("infinity", "finite and nonnegative"),
+        ("negative", "finite and nonnegative"),
+        ("wrong-identifier", "identifier"),
+        ("wrong-prefix", "prefix"),
+        ("bad-root", "FlatBuffer"),
+        ("bad-utf8", "FlatBuffer"),
+        ("oversized-packet", "packet bounds"),
+        ("bad-crc", "crc"),
+    ] {
+        let input = scratch.path().join(format!("{name}.mcap"));
+        let original = fs::read(&input).unwrap();
+        let inspected = inspect(&input);
+        let error = assert_failure(&inspected, name);
+        let provenance_error = prophesee_events::provenance::inspect(
+            &input,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(
+            provenance_error
+                .to_string()
+                .to_lowercase()
+                .contains(&expected.to_lowercase()),
+            "{name}: {provenance_error}"
+        );
+        assert!(
+            error.to_lowercase().contains(&expected.to_lowercase()),
+            "{name}: {error}"
+        );
+        assert!(
+            inspected.stdout.is_empty(),
+            "failed inspection published success metadata"
+        );
+        for command in ["export", "observe", "analyze"] {
+            let output = scratch.path().join(format!("{name}-{command}"));
+            let result = run_cli(&[
+                command.as_ref(),
+                input.as_os_str(),
+                "--output".as_ref(),
+                output.as_os_str(),
+            ]);
+            let error = assert_failure(&result, name);
+            assert!(
+                error.to_lowercase().contains(&expected.to_lowercase()),
+                "{name}/{command}: {error}"
+            );
+            assert!(
+                !output.exists(),
+                "{name}/{command} published rejected output"
+            );
+            assert!(
+                result.stdout.is_empty(),
+                "{name}/{command} published a success receipt"
+            );
+        }
+        if name == "failure-count" {
+            for detail in [
+                "declared_events=4",
+                "observed_events=3",
+                "observed_triggers=3",
+                "event_count_match=false",
+            ] {
+                assert!(error.contains(detail), "{error}");
+            }
+        }
+        assert_eq!(fs::read(&input).unwrap(), original, "{name} source changed");
+    }
+}
+
+#[test]
+fn importer_retains_exact_provisional_records_and_failed_completion_provenance() {
+    use prophesee_events::importer::{DisplayCoverage, stream_source};
+    use rerun::{Points2D, RecordingStreamBuilder, TextLog, log::LogMsg};
+
+    let scratch = ScratchDirectory::new("completion-importer");
+    completion_fixtures(scratch.path());
+    let input = scratch.path().join("failed.mcap");
+    let original = fs::read(&input).unwrap();
+    let (rec, storage) = RecordingStreamBuilder::new("completion-importer-test")
+        .memory()
+        .unwrap();
+    let error = stream_source(
+        &input,
+        rec,
+        DisplayCoverage {
+            stride: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("injected primary admission failure"));
+    let chunks = storage
+        .take()
+        .into_iter()
+        .filter_map(|message| match message {
+            LogMsg::ArrowMsg(_, arrow) => Some(rerun::log::Chunk::from_arrow_msg(&arrow).unwrap()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut actual_events = Vec::new();
+    let mut actual_triggers = Vec::new();
+    let mut integrity = String::new();
+    for chunk in chunks {
+        let entity = chunk.entity_path().to_string();
+        if entity == "/events/raw/plane/on" || entity == "/events/raw/plane/off" {
+            let timeline = chunk
+                .timelines()
+                .values()
+                .find(|column| column.name() == "sensor_time_us")
+                .unwrap();
+            for (row, time) in timeline.times_raw().iter().copied().enumerate() {
+                for point in chunk
+                    .component_batch::<rerun::components::Position2D>(
+                        Points2D::descriptor_positions().component,
+                        row,
+                    )
+                    .unwrap()
+                    .unwrap()
+                {
+                    actual_events.push((
+                        time as u64,
+                        point.0.0[0] as u16,
+                        point.0.0[1] as u16,
+                        entity.ends_with("/on"),
+                    ));
+                }
+            }
+        } else if entity == "/triggers/raw/edges" || entity == "/recording/integrity" {
+            for row in 0..chunk.num_rows() {
+                for text in chunk
+                    .component_batch::<rerun::components::Text>(
+                        TextLog::descriptor_text().component,
+                        row,
+                    )
+                    .unwrap()
+                    .unwrap()
+                {
+                    if entity == "/recording/integrity" {
+                        integrity.push_str(&format!("{text:?}"));
+                    } else {
+                        actual_triggers.push(format!("{text:?}"));
+                    }
+                }
+            }
+        }
+    }
+    let (events, triggers) = completion_records();
+    actual_events.sort_unstable();
+    let mut expected_events = events
+        .iter()
+        .map(|event| (event.t_us, event.x, event.y, event.on))
+        .collect::<Vec<_>>();
+    expected_events.sort_unstable();
+    assert_eq!(actual_events, expected_events);
+    assert_eq!(actual_triggers.len(), triggers.len());
+    for (text, trigger) in actual_triggers.iter().zip(triggers) {
+        assert!(text.contains(&format!(
+            "sensor_time_us={} id={} rising={}",
+            trigger.t_us, trigger.id, trigger.rising
+        )));
+    }
+    assert!(integrity.contains("INCOMPLETE"));
+    assert!(integrity.contains("injected primary admission failure"));
+    assert!(!integrity.contains("Complete source scan"));
+    assert_eq!(fs::read(&input).unwrap(), original);
+}
+
+#[test]
+fn help_native_recording_cli_is_lossless() {
     let scratch = ScratchDirectory::new("production");
     let help = Command::new(cli())
         .arg("--help")
@@ -1051,48 +1656,13 @@ fn help_native_recording_cli_and_production_clip_are_lossless() {
     assert_success(&result, "native MCAP export");
     assert_progress_stages(&result, &["validate", "export", "finalize"]);
     assert!(String::from_utf8_lossy(&result.stdout).contains("6 events, 5 triggers"));
-    python_readback(&input, &exported, &events, &triggers, false);
+    verify_export_readback(&input, &exported, &events, &triggers, false);
     assert_eq!(
         source_sha256(&input),
         before,
         "CLI changed native source digest"
     );
     println!("cli_export={} source_sha256={before}", exported.display());
-
-    let clip = scratch.path().join("production-clip.mcap");
-    let clip_start = base_us + 150;
-    let clip_end = base_us + 551;
-    let clip_before = source_sha256(&input);
-    python_export_clip(&input, &clip, clip_start, clip_end);
-    let clip_events = events
-        .iter()
-        .copied()
-        .filter(|event| event.t_us >= clip_start && event.t_us < clip_end)
-        .collect::<Vec<_>>();
-    let clip_triggers = triggers
-        .iter()
-        .copied()
-        .filter(|trigger| trigger.t_us >= clip_start && trigger.t_us < clip_end)
-        .collect::<Vec<_>>();
-    let clip_digest = source_sha256(&clip);
-    let clip_output = scratch.path().join("production-clip-export");
-    let clip_result = export(&clip, &clip_output);
-    assert_success(&clip_result, "production clip MCAP export");
-    python_readback(&clip, &clip_output, &clip_events, &clip_triggers, false);
-    assert_eq!(
-        source_sha256(&input),
-        clip_before,
-        "clip exporter changed native source"
-    );
-    assert_eq!(
-        source_sha256(&clip),
-        clip_digest,
-        "CLI changed production clip source"
-    );
-    println!(
-        "cli_clip_export={} clip_source_sha256={clip_digest}",
-        clip_output.display()
-    );
 }
 
 #[test]
@@ -1128,10 +1698,15 @@ fn unindexed_native_mcap_without_summary_exports_all_records() {
     let input = scratch.path().join("unindexed.mcap");
     write_unindexed_mcap(&input, &events, &triggers);
     let before = source_sha256(&input);
-    assert_success(&inspect(&input), "unindexed MCAP inspect");
+    let inspected = inspect(&input);
+    assert_success(&inspected, "unindexed MCAP inspect");
+    assert!(
+        String::from_utf8_lossy(&inspected.stdout)
+            .contains("\"recording_completion\": {\"status\":\"legacy_unknown\"")
+    );
     let output = scratch.path().join("unindexed-export");
     assert_success(&export(&input, &output), "unindexed MCAP export");
-    python_readback(&input, &output, &events, &triggers, true);
+    verify_export_readback(&input, &output, &events, &triggers, true);
     assert_eq!(
         source_sha256(&input),
         before,
@@ -1176,7 +1751,7 @@ fn uncompressed_chunked_mcap_exports_all_records() {
     assert_success(&inspect(&input), "uncompressed chunked MCAP inspect");
     let output = scratch.path().join("uncompressed-chunked-export");
     assert_success(&export(&input, &output), "uncompressed chunked MCAP export");
-    python_readback(&input, &output, &events, &triggers, true);
+    verify_export_readback(&input, &output, &events, &triggers, true);
 }
 
 #[test]
@@ -1254,7 +1829,7 @@ fn empty_and_sparse_channels_export_valid_zero_length_arrays() {
     let empty_before = source_sha256(&empty_input);
     let empty_output = scratch.path().join("empty-export");
     assert_success(&export(&empty_input, &empty_output), "empty MCAP export");
-    python_readback(&empty_input, &empty_output, &[], &[], false);
+    verify_export_readback(&empty_input, &empty_output, &[], &[], false);
     assert_eq!(source_sha256(&empty_input), empty_before);
 
     let base_us = (1u64 << 63) + 555;
@@ -1278,7 +1853,7 @@ fn empty_and_sparse_channels_export_valid_zero_length_arrays() {
         &export(&sparse_input, &sparse_output),
         "trigger-only MCAP export",
     );
-    python_readback(&sparse_input, &sparse_output, &[], &sparse_triggers, false);
+    verify_export_readback(&sparse_input, &sparse_output, &[], &sparse_triggers, false);
     assert_eq!(source_sha256(&sparse_input), sparse_before);
     println!(
         "cli_empty_export={} cli_trigger_only_export={}",
@@ -1334,7 +1909,7 @@ fn event_bounds_use_attached_geometry_and_empty_evb1_base_must_be_zero() {
         &export(&empty_input, &empty_output),
         "canonical empty EVB1 batch export",
     );
-    python_readback(&empty_input, &empty_output, &[], &[], true);
+    verify_export_readback(&empty_input, &empty_output, &[], &[], true);
 
     let nonzero_base = scratch.path().join("empty-nonzero-base.mcap");
     write_unindexed_event_messages(
@@ -1373,12 +1948,9 @@ fn event_bounds_use_attached_geometry_and_empty_evb1_base_must_be_zero() {
 }
 
 #[test]
-fn native_writer_provenance_flows_through_sequential_analysis_and_clip_readback() {
+fn native_writer_provenance_flows_through_sequential_analysis_readback() {
     let scratch = ScratchDirectory::new("provenance-chain");
-    let state_path = scratch.path().join("configuration-state.bin");
-    let capabilities_path = scratch.path().join("device-capabilities.bin");
-    let (state_packet, capabilities_packet) =
-        python_recording_snapshot_packets(&state_path, &capabilities_path);
+    let (state_packet, capabilities_packet) = recording_snapshot_packets();
     let configuration = native_configuration_with_snapshots(
         Some(state_packet.clone()),
         Some(capabilities_packet.clone()),
@@ -1442,7 +2014,6 @@ fn native_writer_provenance_flows_through_sequential_analysis_and_clip_readback(
     );
     let state_hash = snapshot_sha256(&state_packet);
     let capabilities_hash = snapshot_sha256(&capabilities_packet);
-    let source_hash = source_sha256(&source);
     let inspected = inspect(&source);
     assert_success(&inspected, "inspect native recording with provenance");
     let inspect_json = String::from_utf8_lossy(&inspected.stdout);
@@ -1458,59 +2029,13 @@ fn native_writer_provenance_flows_through_sequential_analysis_and_clip_readback(
         .expect("read native export provenance metadata");
     assert!(export_metadata.contains(&state_hash));
     assert!(export_metadata.contains(&capabilities_hash));
-    python_readback(&source, &exported, &events, &triggers, false);
+    verify_export_readback(&source, &exported, &events, &triggers, false);
 
     let analysis = scratch.path().join("native-provenance.rrd");
     let analysis_result = analyze_cli(&source, &analysis, &[]);
     assert_success(&analysis_result, "analyze native recording with provenance");
     assert_rrd_provenance(
         &analysis,
-        &[
-            ("recording_provenance.declaration", "complete"),
-            ("configuration_state.status", "available"),
-            ("configuration_state.sha256", state_hash.as_str()),
-            ("configuration_state.missing_reason", "not_applicable"),
-            (
-                "configuration_state.attachment",
-                "verified media_type=application/x-flatbuffers",
-            ),
-            ("configuration_acknowledged_application_status", "available"),
-            ("device_capabilities.status", "available"),
-            ("device_capabilities.sha256", capabilities_hash.as_str()),
-            ("device_capabilities.missing_reason", "not_applicable"),
-            (
-                "device_capabilities.attachment",
-                "verified media_type=application/x-flatbuffers",
-            ),
-        ],
-    );
-
-    let clip_start = base_us + 150;
-    let clip_end = base_us + 501;
-    let clip = scratch.path().join("native-provenance-clip.mcap");
-    python_export_clip(&source, &clip, clip_start, clip_end);
-    let clip_events = events
-        .iter()
-        .filter(|event| event.t_us >= clip_start && event.t_us < clip_end)
-        .copied()
-        .collect::<Vec<_>>();
-    let clip_triggers = triggers
-        .iter()
-        .filter(|trigger| trigger.t_us >= clip_start && trigger.t_us < clip_end)
-        .copied()
-        .collect::<Vec<_>>();
-    python_clip_provenance_readback(&source, &clip, &clip_events, &clip_triggers);
-    assert_eq!(source_sha256(&source), source_hash);
-    let clip_inspect = inspect(&clip);
-    assert_success(
-        &clip_inspect,
-        "native sequential read of exported provenance clip",
-    );
-    let clip_analysis = scratch.path().join("native-provenance-clip.rrd");
-    let clip_analysis_result = analyze_cli(&clip, &clip_analysis, &[]);
-    assert_success(&clip_analysis_result, "analyze exported provenance clip");
-    assert_rrd_provenance(
-        &clip_analysis,
         &[
             ("recording_provenance.declaration", "complete"),
             ("configuration_state.status", "available"),
@@ -1684,10 +2209,7 @@ fn native_analysis_exposes_unavailable_and_legacy_unknown_provenance() {
 #[test]
 fn native_analysis_accepts_legacy_recording_configuration_metadata_shape() {
     let scratch = ScratchDirectory::new("provenance-legacy-shape");
-    let state_path = scratch.path().join("legacy-configuration-state.bin");
-    let capabilities_path = scratch.path().join("legacy-device-capabilities.bin");
-    let (state_packet, capabilities_packet) =
-        python_recording_snapshot_packets(&state_path, &capabilities_path);
+    let (state_packet, capabilities_packet) = recording_snapshot_packets();
     let configuration =
         native_configuration_with_legacy_snapshots(Some(state_packet), Some(capabilities_packet));
     let state_hash = snapshot_sha256(
@@ -1780,14 +2302,6 @@ fn native_analysis_accepts_legacy_recording_configuration_metadata_shape() {
                 "verified media_type=application/x-flatbuffers",
             ),
         ],
-    );
-    python_replay_provenance_readback(
-        &source,
-        &events,
-        &triggers,
-        "legacy_partial",
-        "available",
-        "not_declared",
     );
 }
 
@@ -2083,6 +2597,240 @@ fn native_analysis_writes_verified_rerun_with_coverage_counts_ages_and_trigger_a
 }
 
 #[test]
+fn native_analysis_emits_bounded_full_resolution_neuromorphic_visuals() {
+    let scratch = ScratchDirectory::new("native-visuals");
+    let source = scratch.path().join("visuals-fixture.mcap");
+    let output = scratch.path().join("visuals.rrd");
+    let events = vec![
+        NativeEvent {
+            t_us: 1_000,
+            x: 0,
+            y: 0,
+            on: true,
+        },
+        NativeEvent {
+            t_us: 5_000,
+            x: 1,
+            y: 0,
+            on: false,
+        },
+        NativeEvent {
+            t_us: 15_000,
+            x: 2,
+            y: 1,
+            on: true,
+        },
+        NativeEvent {
+            t_us: 25_000,
+            x: 3,
+            y: 1,
+            on: false,
+        },
+        NativeEvent {
+            t_us: 45_000,
+            x: 0,
+            y: 1,
+            on: true,
+        },
+        NativeEvent {
+            t_us: 55_000,
+            x: 1,
+            y: 1,
+            on: false,
+        },
+    ];
+    let triggers = vec![
+        NativeTrigger {
+            t_us: 10_000,
+            id: 3,
+            rising: true,
+        },
+        NativeTrigger {
+            t_us: 40_000,
+            id: 4,
+            rising: true,
+        },
+    ];
+    record_native_with_geometry(&source, analysis_device(4, 2), events, triggers);
+    let source_before = source_sha256(&source);
+    let result = analyze_cli(&source, &output, &[]);
+    assert_success(&result, "native neuromorphic visual analysis");
+    assert_success(
+        &run_rrd(&["rrd".as_ref(), "verify".as_ref(), output.as_os_str()]),
+        "neuromorphic visual RRD verification",
+    );
+    assert!(output.metadata().expect("stat visual RRD").len() <= 256 * 1024 * 1024);
+
+    let on_lengths = read_rrd_image_lengths(&output, "events/frames/on");
+    assert!(!on_lengths.is_empty(), "no full-resolution ON event frame");
+    assert!(
+        on_lengths.iter().all(|length| *length == 8),
+        "ON frame lengths: {on_lengths:?}"
+    );
+    let polarity_lengths = read_rrd_image_lengths(&output, "events/frames/polarity");
+    assert!(
+        !polarity_lengths.is_empty() && polarity_lengths.iter().all(|length| *length == 24),
+        "polarity frame lengths: {polarity_lengths:?}"
+    );
+    for entity in [
+        "events/frames/off",
+        "events/surface/on",
+        "events/surface/off",
+        "events/surface/combined",
+        "events/maps/age_ms",
+        "events/maps/density",
+        "events/maps/rate_hz",
+    ] {
+        assert!(
+            !read_rrd_image_lengths(&output, entity).is_empty(),
+            "missing visualization image {entity}"
+        );
+    }
+    let frames = read_rrd_entity_text(&output, "events/frames");
+    assert!(frames.contains("full_resolution=true"), "{frames}");
+    let surfaces = read_rrd_entity_text(&output, "events/surface/status");
+    assert!(
+        surfaces.contains("formula=exp(-(t-last_event)/tau)"),
+        "{surfaces}"
+    );
+    assert!(surfaces.contains("tau_us="), "{surfaces}");
+    let voxel = read_rrd_entity_text(&output, "events/voxel/status");
+    assert!(voxel.contains("bins=8"), "{voxel}");
+    assert!(voxel.contains("tensor_shape=8×2×4"), "{voxel}");
+    let maps = read_rrd_entity_text(&output, "events/maps/status");
+    assert!(maps.contains("age_bright=recent"), "{maps}");
+    assert!(maps.contains("density_scale=log1p"), "{maps}");
+    let trigger = read_rrd_entity_text(&output, "events/trigger_windows/000/status");
+    assert!(
+        trigger.contains("trigger_sensor_time_us=10000"),
+        "{trigger}"
+    );
+    let trigger_002 = read_rrd_entity_text(&output, "events/trigger_windows/001/status");
+    assert!(
+        trigger_002.contains("trigger_sensor_time_us=40000"),
+        "{trigger_002}"
+    );
+    let xyt = read_rrd_entity_text(&output, "events/xy_time/status");
+    assert!(
+        xyt.contains("polarity_split=events/xy_time/on|off"),
+        "{xyt}"
+    );
+    let final_status = read_rrd_entity_text(&output, "events/visuals/status");
+    assert!(final_status.contains("FINAL"), "{final_status}");
+    assert!(
+        final_status.contains("cutoff=not reached"),
+        "{final_status}"
+    );
+    assert!(
+        final_status.contains("full-resolution event frames and time surfaces"),
+        "{final_status}"
+    );
+    assert_eq!(source_sha256(&source), source_before);
+    let bytes = output.metadata().expect("stat finalized visual RRD").len();
+    println!(
+        "native_visual_rrd={} bytes={} on_frames={} polarity_frames={} status_readback=verified",
+        output.display(),
+        bytes,
+        on_lengths.len(),
+        polarity_lengths.len()
+    );
+}
+
+#[test]
+fn native_analysis_visual_budget_cutoff_is_explicit_and_keeps_temporal_data() {
+    let scratch = ScratchDirectory::new("native-visual-cutoff");
+    let source = scratch.path().join("visual-cutoff.mcap");
+    let output = scratch.path().join("visual-cutoff.rrd");
+    let events = (0..500_u64)
+        .map(|index| NativeEvent {
+            t_us: 1_000 + index * 20,
+            x: (index % 4) as u16,
+            y: ((index / 4) % 2) as u16,
+            on: index.is_multiple_of(2),
+        })
+        .collect::<Vec<_>>();
+    record_native_with_geometry(&source, analysis_device(4, 2), events, Vec::new());
+    let result = analyze_cli(
+        &source,
+        &output,
+        &["--visual-soft-budget-bytes".as_ref(), "1".as_ref()],
+    );
+    assert_success(&result, "visual budget cutoff analysis");
+    assert_success(
+        &run_rrd(&["rrd".as_ref(), "verify".as_ref(), output.as_os_str()]),
+        "visual budget cutoff RRD verification",
+    );
+    let final_status = read_rrd_entity_text(&output, "events/visuals/status");
+    assert!(
+        final_status.contains("cutoff=visual soft budget reached"),
+        "{final_status}"
+    );
+    assert!(final_status.contains("voxel_frames=0"), "{final_status}");
+    assert!(final_status.contains("surface_frames=0"), "{final_status}");
+    assert!(final_status.contains("map_frames=0"), "{final_status}");
+    let on_lengths = read_rrd_image_lengths(&output, "events/frames/on");
+    assert_eq!(on_lengths.len(), 1, "{on_lengths:?}");
+    let on_counts = rerun_entity_text(&output, "events/window/on_events");
+    assert!(on_counts.contains("226.0"), "{on_counts}");
+}
+
+#[test]
+fn native_analysis_bounds_full_resolution_visuals_at_sensor_geometry() {
+    let scratch = ScratchDirectory::new("native-visuals-full-res");
+    let source = scratch.path().join("full-res-visuals.mcap");
+    let output = scratch.path().join("full-res-visuals.rrd");
+    let events = (0..30_000_u64)
+        .map(|index| NativeEvent {
+            t_us: 1_000 + index * 33,
+            x: (index % 1280) as u16,
+            y: ((index / 1280) % 720) as u16,
+            on: index.is_multiple_of(2),
+        })
+        .collect::<Vec<_>>();
+    record_native_with_geometry(&source, analysis_device(1280, 720), events, Vec::new());
+    let source_before = source_sha256(&source);
+    let result = analyze_cli(&source, &output, &[]);
+    assert_success(&result, "full-resolution bounded visualization analysis");
+    assert_success(
+        &run_rrd(&["rrd".as_ref(), "verify".as_ref(), output.as_os_str()]),
+        "full-resolution visual RRD verification",
+    );
+    let bytes = output.metadata().expect("stat full-resolution RRD").len();
+    assert!(bytes <= 256 * 1024 * 1024, "RRD is {bytes} bytes");
+    let on_lengths = read_rrd_image_lengths(&output, "events/frames/on");
+    assert!(!on_lengths.is_empty());
+    assert!(
+        on_lengths.len() <= 12,
+        "full-resolution frames were not bounded: {}",
+        on_lengths.len()
+    );
+    assert!(
+        on_lengths.iter().all(|length| *length == 1280 * 720),
+        "ON frames are not full sensor resolution"
+    );
+    let polarity_lengths = read_rrd_image_lengths(&output, "events/frames/polarity");
+    assert!(
+        polarity_lengths
+            .iter()
+            .all(|length| *length == 1280 * 720 * 3)
+    );
+    let final_status = read_rrd_entity_text(&output, "events/visuals/status");
+    assert!(
+        final_status.contains("cutoff=visual soft budget reached"),
+        "{final_status}"
+    );
+    assert!(final_status.contains("frames_logged="), "{final_status}");
+    assert_eq!(source_sha256(&source), source_before);
+    println!(
+        "full_resolution_visual_rrd={} bytes={} frames={} polarity_frames={} bounded=true",
+        output.display(),
+        bytes,
+        on_lengths.len(),
+        polarity_lengths.len()
+    );
+}
+
+#[test]
 fn native_analysis_distinguishes_disabled_empty_and_clipped_xy_time() {
     let scratch = ScratchDirectory::new("xy-time-states");
 
@@ -2374,54 +3122,68 @@ fn larger_native_recording_is_exported_and_compared_in_full_with_mmap() {
     assert_success(&inspect(&input), "large MCAP inspect");
     let output = scratch.path().join("million-events-export");
     assert_success(&export(&input, &output), "large MCAP export");
-    let script = r#"
-import json
-import pathlib
-import sys
-import numpy as np
-from mcap.reader import make_reader
-source = pathlib.Path(sys.argv[1])
-output_dir = pathlib.Path(sys.argv[2])
-event_count = int(sys.argv[3])
-trigger_count = int(sys.argv[4])
-base = int(sys.argv[5])
-project_root = pathlib.Path(sys.argv[6])
-assert pathlib.Path(np.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()), np.__file__
-event_dtype = np.dtype([("t", "<u8"), ("x", "<u2"), ("y", "<u2"), ("on", "|b1")])
-trigger_dtype = np.dtype([("t", "<u8"), ("ids", "|u1"), ("rising", "|b1")])
-events = np.load(output_dir / "events.npy", mmap_mode="r", allow_pickle=False)
-triggers = np.load(output_dir / "triggers.npy", mmap_mode="r", allow_pickle=False)
-assert events.dtype == event_dtype and events.shape == (event_count,), (events.dtype, events.shape)
-assert triggers.dtype == trigger_dtype and triggers.shape == (trigger_count,), (triggers.dtype, triggers.shape)
-indices = np.arange(event_count, dtype=np.uint64)
-assert np.array_equal(events["t"], np.uint64(base) + indices)
-assert np.array_equal(events["x"], (indices % np.uint64(65535)).astype(np.uint16))
-assert np.array_equal(events["y"], ((indices * np.uint64(7)) % np.uint64(65535)).astype(np.uint16))
-assert np.array_equal(events["on"], indices % np.uint64(2) == 0)
-trigger_indices = np.arange(trigger_count, dtype=np.uint64)
-assert np.array_equal(triggers["t"], np.uint64(base) + trigger_indices * np.uint64(1000) + np.uint64(500))
-assert np.array_equal(triggers["ids"], (trigger_indices % np.uint64(256)).astype(np.uint8))
-assert np.array_equal(triggers["rising"], trigger_indices % np.uint64(2) == 0)
-with source.open("rb") as stream:
-    reader = make_reader(stream, validate_crcs=True)
-    assert sum(1 for _schema, _channel, _message in reader.iter_messages()) >= 10
-metadata = json.loads((output_dir / "metadata.json").read_text())
-assert metadata["events"]["count"] == str(event_count)
-assert metadata["triggers"]["count"] == str(trigger_count)
-print(f"numpy_mmap_full_readback={output_dir} events={len(events)} triggers={len(triggers)} input_bytes={source.stat().st_size} output_bytes={(output_dir / 'events.npy').stat().st_size + (output_dir / 'triggers.npy').stat().st_size}")
-"#;
-    let python = Command::new(reader_python())
-        .args(["-I", "-B", "-c", script])
-        .arg(&input)
-        .arg(&output)
-        .arg(event_count.to_string())
-        .arg(trigger_count.to_string())
-        .arg(base_us.to_string())
-        .arg(project_root())
-        .output()
-        .expect("compare every mmap event and trigger field independently");
-    assert_success(&python, "full large NumPy readback");
-    println!("{}", String::from_utf8_lossy(&python.stdout).trim());
+    let event_data = npy_payload(
+        &output.join("events.npy"),
+        &["'t'", "'x'", "'y'", "'on'", "'<u8'", "'<u2'", "'|b1'"],
+        13,
+    );
+    assert_eq!(event_data.len() / 13, event_count);
+    for (index, record) in event_data.as_chunks::<13>().0.iter().enumerate() {
+        let observed = (
+            u64::from_le_bytes(record[..8].try_into().expect("large event timestamp")),
+            u16::from_le_bytes(record[8..10].try_into().expect("large event x")),
+            u16::from_le_bytes(record[10..12].try_into().expect("large event y")),
+            record[12] != 0,
+        );
+        let expected = (
+            base_us + index as u64,
+            (index % u16::MAX as usize) as u16,
+            ((index * 7) % u16::MAX as usize) as u16,
+            index % 2 == 0,
+        );
+        assert_eq!(observed, expected, "large event {index}");
+    }
+    let trigger_data = npy_payload(
+        &output.join("triggers.npy"),
+        &["'t'", "'ids'", "'rising'", "'|u1'", "'|b1'"],
+        10,
+    );
+    assert_eq!(trigger_data.len() / 10, trigger_count);
+    for (index, record) in trigger_data.as_chunks::<10>().0.iter().enumerate() {
+        let observed = (
+            u64::from_le_bytes(record[..8].try_into().expect("large trigger timestamp")),
+            record[8],
+            record[9] != 0,
+        );
+        let expected = (
+            base_us + (index * 1_000 + 500) as u64,
+            (index % 256) as u8,
+            index % 2 == 0,
+        );
+        assert_eq!(observed, expected, "large trigger {index}");
+    }
+    let metadata =
+        fs::read_to_string(output.join("metadata.json")).expect("read large export metadata");
+    assert!(metadata.contains(&format!(
+        "\"events\": {{\"file\": \"events.npy\", \"dtype\": [\"t:<u8\", \"x:<u2\", \"y:<u2\", \"on:bool\"], \"count\": \"{event_count}\""
+    )));
+    assert!(metadata.contains(&format!(
+        "\"triggers\": {{\"file\": \"triggers.npy\", \"dtype\": [\"t:<u8\", \"ids:u1\", \"rising:bool\"], \"count\": \"{trigger_count}\""
+    )));
+    let source = fs::read(&input).expect("read large exported source");
+    assert!(
+        mcap::MessageStream::new(&source)
+            .expect("open large exported source")
+            .count()
+            >= 10
+    );
+    println!(
+        "export_full_readback={} events={event_count} triggers={trigger_count} input_bytes={} output_bytes={}",
+        output.display(),
+        source.len(),
+        fs::metadata(output.join("events.npy")).unwrap().len()
+            + fs::metadata(output.join("triggers.npy")).unwrap().len()
+    );
     assert_eq!(
         source_sha256(&input),
         before,

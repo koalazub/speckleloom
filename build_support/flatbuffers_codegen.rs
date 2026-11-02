@@ -38,14 +38,7 @@ fn read_contract(root: &Path) -> Contract {
             "duplicate FlatBuffers contract key {key}"
         );
     }
-    let expected = [
-        "version",
-        "schema",
-        "include_dirs",
-        "python_output",
-        "rust_flags",
-        "python_flags",
-    ];
+    let expected = ["version", "schema", "include_dirs", "rust_flags"];
     assert_eq!(
         values.len(),
         expected.len(),
@@ -68,21 +61,9 @@ fn read_contract(root: &Path) -> Contract {
         .split_whitespace()
         .map(|value| relative_path(value, "include_dirs"))
         .collect::<Vec<_>>();
-    let _python_output = relative_path(
-        &values
-            .remove("python_output")
-            .expect("validated Python output"),
-        "python_output",
-    );
     let rust_flags = values
         .remove("rust_flags")
         .expect("validated Rust flags")
-        .split_whitespace()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let python_flags = values
-        .remove("python_flags")
-        .expect("validated Python flags")
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
@@ -92,10 +73,6 @@ fn read_contract(root: &Path) -> Contract {
         "FlatBuffers include directories are empty"
     );
     assert!(!rust_flags.is_empty(), "FlatBuffers Rust flags are empty");
-    assert!(
-        !python_flags.is_empty(),
-        "FlatBuffers Python flags are empty"
-    );
     Contract {
         version,
         schema,
@@ -104,45 +81,23 @@ fn read_contract(root: &Path) -> Contract {
     }
 }
 
-fn resolve_compiler(version: &str) -> (PathBuf, String) {
-    let configured = env::var_os("FLATC").expect("FLATC must come from the locked Nix flake");
-    let configured = PathBuf::from(configured);
-    assert!(
-        configured.is_absolute(),
-        "FLATC must be an absolute Nix store path"
-    );
-    let compiler = fs::canonicalize(&configured).expect("resolve locked FLATC executable");
+fn resolve_compiler(version: &str) -> PathBuf {
+    let compiler = env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|directory| directory.join("flatc"))
+        .find(|candidate| candidate.is_file())
+        .expect("flatc must be available on PATH");
+    let compiler = fs::canonicalize(&compiler).expect("resolve flatc executable");
     assert!(
         compiler.is_file(),
-        "FLATC is not a file: {}",
-        compiler.display()
-    );
-    assert_eq!(
-        compiler.file_name().and_then(|name| name.to_str()),
-        Some("flatc")
-    );
-    let store = Path::new("/nix/store");
-    assert!(
-        compiler.starts_with(store),
-        "FLATC must resolve inside /nix/store"
-    );
-    let package = compiler
-        .parent()
-        .and_then(Path::parent)
-        .expect("resolve FlatBuffers Nix package path");
-    assert_eq!(package.parent(), Some(store));
-    assert!(
-        package
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.ends_with(&format!("-flatbuffers-{version}"))),
-        "FLATC package identity does not match flatbuffers {version}: {}",
+        "flatc is not a file: {}",
         compiler.display()
     );
     let output = Command::new(&compiler)
         .arg("--version")
         .output()
-        .expect("run locked flatc --version");
+        .expect("run flatc --version");
     assert!(
         output.status.success(),
         "flatc --version failed: {}",
@@ -150,12 +105,8 @@ fn resolve_compiler(version: &str) -> (PathBuf, String) {
     );
     let actual = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let expected = format!("flatc version {version}");
-    assert_eq!(actual, expected, "locked flatc version mismatch");
-    println!(
-        "cargo:warning=FlatBuffers compiler identity: {} ({actual})",
-        compiler.display()
-    );
-    (compiler, actual)
+    assert_eq!(actual, expected, "flatc version mismatch");
+    compiler
 }
 
 fn collect_schema_files(directory: &Path, files: &mut Vec<PathBuf>) {
@@ -188,12 +139,30 @@ fn clear_rust_outputs(directory: &Path) {
     }
 }
 
+fn verify_runtime_pin(root: &Path, compiler_version: &str) {
+    let manifest = fs::read_to_string(root.join("Cargo.toml"))
+        .expect("read root Cargo manifest for flatbuffers pin");
+    let line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("flatbuffers ="))
+        .expect("root Cargo manifest must pin the flatbuffers runtime");
+    let runtime_version = line
+        .split('"')
+        .nth(1)
+        .expect("flatbuffers runtime pin must be quoted")
+        .trim_start_matches('=');
+    assert_eq!(
+        runtime_version, compiler_version,
+        "flatbuffers runtime and flatc versions must match"
+    );
+}
+
 pub fn generate_rust(root: &Path, output: &Path) {
     let contract = read_contract(root);
-    let (compiler, _) = resolve_compiler(&contract.version);
+    verify_runtime_pin(root, &contract.version);
+    let compiler = resolve_compiler(&contract.version);
     let contract_path = root.join("tools/flatbuffers-codegen.conf");
     let support_path = root.join("build_support/flatbuffers_codegen.rs");
-    println!("cargo:rerun-if-env-changed=FLATC");
     println!("cargo:rerun-if-changed={}", contract_path.display());
     println!("cargo:rerun-if-changed={}", support_path.display());
     println!("cargo:rerun-if-changed={}", root.join("protocol").display());

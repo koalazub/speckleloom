@@ -1,23 +1,33 @@
-use native_preview::LatestSlot;
+use crate::{DisplayCadence, SessionWake};
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeEvent};
+use prophesee_events::signals::{SignalAccumulator, SignalConfig};
+use prophesee_events::signals_view::{log_signal_frame, log_signal_static};
 use rerun::{
     Color, Image, Points2D, Points3D, RecordingStream, RecordingStreamBuilder, Scalars, TextLog,
     blueprint::{
-        Blueprint, Horizontal, Spatial2DView, Spatial3DView, Tabs, TextLogView, TimeSeriesView,
-        Vertical,
+        Blueprint, BlueprintPanel, Horizontal, SelectionPanel, Spatial2DView, Spatial3DView, Tabs,
+        TextLogView, TimePanel, TimeSeriesView, Vertical,
+        components::{PanelState, PlayState},
     },
-    log::ChunkBatcherConfig,
-    sink::{FileSink, GrpcSink},
+    external::re_log_encoding::{
+        CrateVersion, Decodable, Encoder, EncodingOptions, MessageHeader, MessageKind,
+        StreamFooter, StreamHeader,
+    },
+    log::{ChunkBatcherConfig, LogMsg},
+    sink::{GrpcSink, LogSink, SinkFlushError},
 };
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::fs::PermissionsExt,
+    io::{Read, Seek, SeekFrom, Write},
+    mem::size_of,
+    os::unix::{fs::MetadataExt, process::CommandExt},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
+    process::{Command, ExitCode},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -25,7 +35,8 @@ use std::{
 
 const TIMELINE: &str = "sensor_time_rel_us";
 const MAX_POINTS_PER_POLARITY: usize = 4096;
-const MAX_SENSOR_PIXELS: usize = 1_000_000;
+const MAX_SENSOR_PIXELS: usize = 2_073_600;
+const MAX_PROJECTION_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const DISPLAY_WINDOW_US: u64 = 10_000;
 const XYT_WINDOW_US: u64 = 400_000;
 const RERUN_PIPELINE_BYTES: u64 = 16 * 1024 * 1024;
@@ -33,7 +44,6 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const RRD_STOP_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 const SESSION_STOP_THRESHOLD: Duration = Duration::from_secs(600);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
-static NEXT_VIEWER_LAUNCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -50,60 +60,209 @@ pub struct Snapshot {
     pub skipped_batches: u64,
     pub queue_bytes: usize,
     pub error: Option<String>,
-    pub file_path: Option<PathBuf>,
     pub file_finalized: bool,
 }
 
-type Status = Arc<(Mutex<Snapshot>, Condvar)>;
+struct SessionStatus {
+    snapshot: Mutex<Snapshot>,
+    changed: Condvar,
+    wake: SessionWake,
+    finished: AtomicBool,
+}
+
+type Status = Arc<SessionStatus>;
+
+struct RerunWork {
+    batch: Arc<NativeBatch>,
+    skipped_batches: u64,
+}
+
+struct RerunInputState {
+    pending: Option<Arc<NativeBatch>>,
+    skipped_batches: u64,
+    target_fps: u16,
+    closed: bool,
+}
+
+struct RerunInput {
+    state: Mutex<RerunInputState>,
+    changed: Condvar,
+    closed: Condvar,
+}
+
+impl RerunInput {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RerunInputState {
+                pending: None,
+                skipped_batches: 0,
+                target_fps: 120,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+            closed: Condvar::new(),
+        }
+    }
+
+    fn publish(&self, batch: Arc<NativeBatch>) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.closed {
+            return;
+        }
+        if state.pending.replace(batch).is_some() {
+            state.skipped_batches = state.skipped_batches.saturating_add(1);
+        }
+        self.changed.notify_one();
+    }
+
+    fn take_at(&self, deadline: Instant, target_fps: u16, timeout: Duration) -> Option<RerunWork> {
+        let end = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if state.target_fps != target_fps {
+                return None;
+            }
+            let now = Instant::now();
+            if state.pending.is_some() && (now >= deadline || state.closed) {
+                return Some(RerunWork {
+                    batch: state.pending.take().expect("pending Rerun batch"),
+                    skipped_batches: state.skipped_batches,
+                });
+            }
+            if state.closed || now >= end {
+                return None;
+            }
+            let wake_at = if state.pending.is_some() {
+                deadline.min(end)
+            } else {
+                end
+            };
+            state = self
+                .changed
+                .wait_timeout(state, wake_at.saturating_duration_since(now))
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+    }
+
+    fn snapshot(&self) -> (usize, u64, bool, u16) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (
+            state
+                .pending
+                .as_ref()
+                .map_or(0, |batch| batch.retained_bytes()),
+            state.skipped_batches,
+            state.closed,
+            state.target_fps,
+        )
+    }
+
+    fn set_target_fps(&self, target_fps: u16) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .target_fps = target_fps;
+        self.changed.notify_one();
+    }
+
+    fn close(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closed = true;
+        self.changed.notify_all();
+        self.closed.notify_all();
+    }
+
+    fn wait_closed(&self, timeout: Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        self.closed
+            .wait_timeout_while(state, timeout, |state| !state.closed)
+            .unwrap_or_else(|error| error.into_inner())
+            .0
+            .closed
+    }
+}
 
 pub struct NativeRerun {
-    input: Arc<LatestSlot<Arc<NativeBatch>>>,
+    input: Arc<RerunInput>,
     status: Status,
     worker: Option<JoinHandle<()>>,
 }
 
 impl NativeRerun {
+    #[cfg(test)]
     pub fn start(
         path: Option<PathBuf>,
         live: bool,
         width: u32,
         height: u32,
     ) -> Result<Self, String> {
+        Self::start_with_wake(
+            path,
+            live,
+            width,
+            height,
+            SignalConfig::DEFAULT,
+            Arc::new(|| {}),
+        )
+    }
+
+    pub fn start_with_wake(
+        path: Option<PathBuf>,
+        live: bool,
+        width: u32,
+        height: u32,
+        signal: SignalConfig,
+        wake: SessionWake,
+    ) -> Result<Self, String> {
         if path.is_none() && !live {
             return Err("native Rerun session requires a viewer or RRD sink".into());
         }
         validate_geometry(width, height)?;
+        let signal = signal.validate()?;
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let status = Arc::new((
-            Mutex::new(Snapshot {
+        let status = Arc::new(SessionStatus {
+            snapshot: Mutex::new(Snapshot {
                 generation,
                 phase: Phase::Connecting,
                 sampled_events: 0,
                 skipped_batches: 0,
                 queue_bytes: 0,
                 error: None,
-                file_path: path.clone(),
                 file_finalized: false,
             }),
-            Condvar::new(),
-        ));
-        let input = Arc::new(LatestSlot::new());
+            changed: Condvar::new(),
+            wake,
+            finished: AtomicBool::new(false),
+        });
+        let input = Arc::new(RerunInput::new());
         let worker_input = input.clone();
         let worker_status = status.clone();
         let worker = thread::Builder::new()
             .name(format!("native-rerun-{generation}"))
             .spawn(move || {
-                if let Err(error) = run_session(
-                    worker_input.clone(),
-                    worker_status.clone(),
-                    path,
-                    live,
-                    width,
-                    height,
-                ) {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    run_session(
+                        worker_input.clone(),
+                        worker_status.clone(),
+                        path,
+                        live,
+                        width,
+                        height,
+                        signal,
+                    )
+                }));
+                if let Err(error) =
+                    result.unwrap_or_else(|_| Err("native Rerun worker panicked".into()))
+                {
                     worker_input.close();
                     fail(&worker_status, error);
                 }
+                worker_status.finished.store(true, Ordering::Release);
+                worker_status.changed.notify_all();
+                (worker_status.wake)();
             })
             .map_err(|error| format!("cannot start native Rerun worker: {error}"))?;
         Ok(Self {
@@ -124,40 +283,32 @@ impl NativeRerun {
             );
             return;
         }
-        if let Ok(replaced) = self.input.publish(batch) {
-            let mut snapshot = self
-                .status
-                .0
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            snapshot.skipped_batches = snapshot
-                .skipped_batches
-                .saturating_add(u64::from(replaced.is_some()));
-            snapshot.queue_bytes = self.input.counters().pending_bytes;
-            self.status.1.notify_all();
-        }
+        self.input.publish(batch);
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let mut snapshot = self
             .status
-            .0
+            .snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        snapshot.queue_bytes = self.input.counters().pending_bytes;
+        let (pending_bytes, skipped_batches, _, _) = self.input.snapshot();
+        snapshot.queue_bytes = pending_bytes;
+        snapshot.skipped_batches = skipped_batches;
         snapshot
     }
 
+    #[cfg(test)]
     pub fn wait_for_samples(&self, count: u64, timeout: Duration) -> bool {
         let snapshot = self
             .status
-            .0
+            .snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let (snapshot, _) = self
             .status
-            .1
+            .changed
             .wait_timeout_while(snapshot, timeout, |snapshot| {
                 snapshot.sampled_events < count && snapshot.phase != Phase::Failed
             })
@@ -169,25 +320,31 @@ impl NativeRerun {
         self.input.close();
         let mut snapshot = self
             .status
-            .0
+            .snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if snapshot.phase != Phase::Failed {
             snapshot.phase = Phase::Disabled;
         }
-        self.status.1.notify_all();
+        self.status.changed.notify_all();
+        drop(snapshot);
+        (self.status.wake)();
     }
 
     pub fn is_finished(&self) -> bool {
-        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+        self.status.finished.load(Ordering::Acquire)
+    }
+
+    pub fn set_target_fps(&self, target_fps: u16) {
+        self.input.set_target_fps(target_fps);
     }
 
     pub fn shutdown(mut self) -> Snapshot {
         self.request_shutdown();
-        if let Some(worker) = self.worker.take() {
-            if worker.join().is_err() {
-                fail(&self.status, "native Rerun worker panicked".into());
-            }
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            fail(&self.status, "native Rerun worker panicked".into());
         }
         self.snapshot()
     }
@@ -203,155 +360,161 @@ impl Drop for NativeRerun {
 }
 
 fn fail(status: &Status, error: String) {
-    let mut snapshot = status.0.lock().unwrap_or_else(|error| error.into_inner());
+    let mut snapshot = status
+        .snapshot
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     snapshot.phase = Phase::Failed;
     snapshot.error = Some(error.chars().take(512).collect());
-    status.1.notify_all();
+    status.changed.notify_all();
+    drop(snapshot);
+    (status.wake)();
 }
 
-struct ViewerProcess {
-    group: i32,
+fn unblock_viewer_interrupt() -> std::io::Result<()> {
+    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    unsafe {
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGINT);
+    }
+    let result =
+        unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(result))
+    }
+}
+
+pub fn exec_viewer() -> ExitCode {
+    let mut arguments = std::env::args_os().skip(2);
+    let Some(executable) = arguments.next() else {
+        eprintln!("owned viewer execution requires an executable path");
+        return ExitCode::FAILURE;
+    };
+    if let Err(error) = unblock_viewer_interrupt() {
+        eprintln!("cannot restore the viewer interrupt mask: {error}");
+        return ExitCode::FAILURE;
+    }
+    let error = Command::new(executable).args(arguments).exec();
+    eprintln!("cannot execute the owned viewer: {error}");
+    ExitCode::FAILURE
+}
+
+type ViewerProcess = crate::native_cleanup_owner::ViewerLease;
+
+struct CloseRerunInput(Arc<RerunInput>);
+
+impl Drop for CloseRerunInput {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+struct ViewerOwner {
     port: u16,
-    launcher: PathBuf,
-    stopped: bool,
+    failure: Arc<Mutex<Option<String>>>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
 }
 
-impl ViewerProcess {
-    fn start() -> Result<Self, String> {
-        let application = crate::backend_paths::rerun_app();
-        let directory = application.join("Contents/MacOS");
-        let executable = ["Rerun", "rerun"]
-            .into_iter()
-            .map(|name| directory.join(name))
-            .find(|path| path.is_file())
-            .ok_or_else(|| {
-                format!(
-                    "packaged Rerun executable is missing from {}",
-                    directory.display()
-                )
-            })?;
-        let quoted = format!("'{}'", executable.to_string_lossy().replace('\'', "'\\''"));
-        let body = format!("#!/bin/sh\nexec </dev/null >/dev/null 2>&1\nexec {quoted} \"$@\"\n");
-        let mut reserved = None;
-        for _ in 0..32 {
-            let serial = NEXT_VIEWER_LAUNCH.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("prophesee-rerun-{}-{serial}", std::process::id()));
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let initialized = file
-                        .write_all(body.as_bytes())
-                        .and_then(|()| file.sync_all())
-                        .and_then(|()| {
-                            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-                        });
-                    if let Err(error) = initialized {
-                        let _ = fs::remove_file(&path);
-                        return Err(format!("cannot initialise Rerun launcher: {error}"));
-                    }
-                    reserved = Some(path);
+impl ViewerOwner {
+    fn start(input: Arc<RerunInput>, status: Status) -> Result<Self, String> {
+        Self::from_process(ViewerProcess::start()?, input, status, FLUSH_TIMEOUT)
+    }
+
+    fn from_process(
+        mut viewer: ViewerProcess,
+        input: Arc<RerunInput>,
+        status: Status,
+        grace: Duration,
+    ) -> Result<Self, String> {
+        let port = viewer.port;
+        let failure = Arc::new(Mutex::new(None));
+        let worker_failure = Arc::clone(&failure);
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::Builder::new().name("native-rerun-viewer-owner".into()).spawn(move || {
+            loop {
+                let presence = viewer.presence();
+                let reported = match presence {
+                    crate::native_cleanup_owner::ViewerPresence::Running => None,
+                    crate::native_cleanup_owner::ViewerPresence::Exited => Some(
+                        "Rerun viewer exited. Camera acquisition and MCAP recording remain independent."
+                            .to_owned(),
+                    ),
+                    crate::native_cleanup_owner::ViewerPresence::Unknown(error) => Some(format!(
+                        "Cannot confirm whether the Rerun viewer is running: {error}. Camera acquisition and MCAP recording remain independent."
+                    )),
+                };
+                if let Some(error) = reported {
+                    *worker_failure
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()) = Some(error.clone());
+                    input.close();
+                    fail(&status, error);
                     break;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(format!("cannot reserve Rerun launcher: {error}")),
-            }
-        }
-        let launcher =
-            reserved.ok_or_else(|| "cannot allocate a unique Rerun launcher".to_string())?;
-        let result = rerun::spawn(&rerun::SpawnOptions {
-            executable_path: Some(launcher.to_string_lossy().into_owned()),
-            new: true,
-            wait_for_bind: false,
-            detach_process: false,
-            hide_welcome_screen: true,
-            ..Default::default()
-        });
-        match result {
-            Ok(spawned) => match spawned.child_pid.and_then(|pid| i32::try_from(pid).ok()) {
-                Some(group) => Ok(Self {
-                    group,
-                    port: spawned.port,
-                    launcher,
-                    stopped: false,
-                }),
-                None => {
-                    let _ = fs::remove_file(&launcher);
-                    Err("Rerun did not return an owned viewer process".into())
+                if *worker_stop.0.lock().unwrap_or_else(|error| error.into_inner()) {
+                    break;
                 }
-            },
-            Err(error) => {
-                let _ = fs::remove_file(&launcher);
-                Err(format!("cannot start packaged Rerun viewer: {error}"))
+                if input.wait_closed(Duration::from_millis(100)) {
+                    let stopping = worker_stop.0.lock().unwrap_or_else(|error| error.into_inner());
+                    drop(worker_stop.1.wait_timeout_while(stopping, grace, |stopping| !*stopping).unwrap_or_else(|error| error.into_inner()));
+                    break;
+                }
             }
-        }
+            if let Err(error) = viewer.stop() {
+                fail(&status, error);
+            }
+        }).map_err(|error| format!("cannot start owned viewer cleanup: {error}"))?;
+        Ok(Self {
+            port,
+            failure,
+            stop,
+            worker: Some(worker),
+        })
     }
 
-    fn group_exists(&self) -> bool {
-        let result = unsafe { libc::kill(-self.group, 0) };
-        result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
-    fn exited(&self) -> bool {
-        let mut status = 0;
-        unsafe {
-            libc::waitpid(self.group, &mut status, libc::WNOHANG);
+    fn stop(&mut self) {
+        *self
+            .stop
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
+        self.stop.1.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
-        !self.group_exists()
-    }
-
-    fn stop(&mut self) -> Result<(), String> {
-        if self.stopped {
-            return Ok(());
-        }
-        self.stopped = true;
-        unsafe {
-            libc::kill(-self.group, libc::SIGINT);
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !self.exited() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(25));
-        }
-        if self.group_exists() {
-            unsafe {
-                libc::kill(-self.group, libc::SIGKILL);
-            }
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while !self.exited() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(25));
-            }
-        }
-        let exited = self.exited();
-        fs::remove_file(&self.launcher)
-            .map_err(|error| format!("cannot remove Rerun launcher: {error}"))?;
-        if !exited {
-            return Err("owned Rerun viewer did not exit within the cleanup deadline".into());
-        }
-        Ok(())
     }
 }
 
-impl Drop for ViewerProcess {
+impl Drop for ViewerOwner {
     fn drop(&mut self) {
-        let _ = self.stop();
+        self.stop();
     }
 }
 
 fn run_session(
-    input: Arc<LatestSlot<Arc<NativeBatch>>>,
+    input: Arc<RerunInput>,
     status: Status,
     path: Option<PathBuf>,
     live: bool,
     width: u32,
     height: u32,
+    signal: SignalConfig,
 ) -> Result<(), String> {
     let reservation = path.as_deref().map(reserve_rrd).transpose()?;
-    let file_sink = path
-        .as_deref()
-        .map(FileSink::new)
-        .transpose()
-        .map_err(|error| format!("cannot open native RRD sink: {error}"))?;
+    let file_sink = path.as_deref().map(NativeRrdSink::open).transpose()?;
     let mut viewer = if live {
-        Some(ViewerProcess::start()?)
+        Some(ViewerOwner::start(Arc::clone(&input), Arc::clone(&status))?)
     } else {
         None
     };
@@ -365,57 +528,75 @@ fn run_session(
         })
         .transpose()?;
     let builder = RecordingStreamBuilder::new("prophesee_capture")
-        .with_blueprint(make_blueprint())
+        .with_blueprint(make_blueprint(live, signal))
         .batcher_config(ChunkBatcherConfig {
             flush_num_bytes: 1024 * 1024,
             max_bytes_in_flight: RERUN_PIPELINE_BYTES,
             ..ChunkBatcherConfig::DEFAULT
         });
-    let rec = match (file_sink, grpc_sink) {
-        (Some(file), Some(grpc)) => builder.set_sinks((file, grpc)),
-        (Some(file), None) => builder.set_sinks((file,)),
-        (None, Some(grpc)) => builder.set_sinks((grpc,)),
-        (None, None) => return Err("native Rerun has no output sink".into()),
+    let mut sinks: Vec<Box<dyn LogSink>> = Vec::new();
+    if let Some(file) = &file_sink {
+        sinks.push(Box::new(file.clone()));
     }
-    .map_err(|error| format!("cannot create native Rerun stream: {error}"))?;
-    rec.log_static("analysis/provenance", &TextLog::new("Live native camera projection. MCAP remains the full event/trigger record. Views are sampled, replace-latest batches may be skipped, and viewer acknowledgement is unavailable. Contact metadata is not inferred."))
-        .map_err(|error| format!("cannot log Rerun provenance: {error}"))?;
-    let mut projection = Projection::new(width, height)?;
+    if let Some(grpc) = grpc_sink {
+        sinks.push(Box::new(grpc));
+    }
+    if sinks.is_empty() {
+        return Err("native Rerun has no output sink".into());
+    }
+    let rec = builder
+        .set_sinks(sinks)
+        .map_err(|error| format!("cannot create native Rerun stream: {error}"))?;
+    let _close_input = CloseRerunInput(Arc::clone(&input));
+    let mut projection = Projection::new(width, height, signal)?;
+    log_signal_static(&rec, projection.signals.config())?;
+    rec.log_static(
+        "analysis/provenance",
+        &TextLog::new(format!(
+            "Live native camera projection at {}x{} from a {}x{} sensor. MCAP remains the full event/trigger record. Views are sampled, replace-latest batches may be skipped, and viewer acknowledgement is unavailable. Contact metadata is not inferred.",
+            projection.display_width,
+            projection.display_height,
+            projection.width,
+            projection.height
+        )),
+    )
+    .map_err(|error| format!("cannot log Rerun provenance: {error}"))?;
     let started = Instant::now();
-    let mut viewer_closed = false;
+    let mut cadence = DisplayCadence::new(120, started);
     loop {
         if started.elapsed() >= SESSION_STOP_THRESHOLD {
             break;
         }
-        if let Some(path) = path.as_deref() {
-            if fs::metadata(path)
+        if let Some(path) = path.as_deref()
+            && fs::metadata(path)
                 .map_err(|error| format!("cannot inspect native RRD: {error}"))?
                 .len()
                 >= RRD_STOP_THRESHOLD_BYTES
-            {
-                break;
-            }
-        }
-        if viewer.as_ref().is_some_and(ViewerProcess::exited) {
-            viewer_closed = true;
+        {
             break;
         }
-        let Some(batch) = input.wait_take_timeout(Duration::from_millis(250)) else {
-            if input.counters().closed {
+        if viewer.as_ref().and_then(ViewerOwner::failure).is_some() {
+            break;
+        }
+        let target_fps = input.snapshot().3;
+        cadence.set_target_fps(target_fps, Instant::now());
+        let Some(work) = input.take_at(cadence.deadline(), target_fps, Duration::from_millis(250))
+        else {
+            if input.snapshot().2 {
                 break;
             }
             continue;
         };
-        let skipped = status
-            .0
+        let sampled = log_batch(&rec, &work.batch, &mut projection, work.skipped_batches)?;
+        cadence.published(Instant::now());
+        let mut snapshot = status
+            .snapshot
             .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .skipped_batches;
-        let sampled = log_batch(&rec, &batch, &mut projection, skipped)?;
-        let mut snapshot = status.0.lock().unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(|error| error.into_inner());
         snapshot.sampled_events = snapshot.sampled_events.saturating_add(sampled as u64);
-        snapshot.queue_bytes = input.counters().pending_bytes;
-        status.1.notify_all();
+        snapshot.queue_bytes = input.snapshot().0;
+        snapshot.skipped_batches = work.skipped_batches;
+        status.changed.notify_all();
     }
     input.close();
     if projection.origin_us.is_none() {
@@ -428,35 +609,36 @@ fn run_session(
     rec.flush_with_timeout(FLUSH_TIMEOUT)
         .map_err(|error| format!("native Rerun flush failed: {error}"))?;
     drop(rec);
-    if let (Some(path), Some(marker)) = (path.as_deref(), reservation.as_deref()) {
-        finalize_rrd(path, marker)?;
+    if let (Some(path), Some(marker), Some(sink)) =
+        (path.as_deref(), reservation.as_deref(), file_sink)
+    {
+        finalize_rrd(path, marker, sink.finish())?;
         status
-            .0
+            .snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .file_finalized = true;
     }
     if let Some(viewer) = viewer.as_mut() {
-        viewer.stop()?;
+        viewer.stop();
     }
-    if viewer_closed {
-        return Err(
-            "Rerun viewer exited. Camera acquisition and MCAP recording remain independent.".into(),
-        );
+    if let Some(error) = viewer.as_ref().and_then(ViewerOwner::failure) {
+        return Err(error);
     }
-    let mut snapshot = status.0.lock().unwrap_or_else(|error| error.into_inner());
+    let mut snapshot = status
+        .snapshot
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if snapshot.phase != Phase::Failed {
         snapshot.phase = Phase::Disabled;
     }
     snapshot.queue_bytes = 0;
-    status.1.notify_all();
+    status.changed.notify_all();
     Ok(())
 }
 
 fn validate_geometry(width: u32, height: u32) -> Result<(), String> {
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .unwrap_or(usize::MAX);
+    let pixels = (width as usize).saturating_mul(height as usize);
     if width == 0 || height == 0 || pixels > MAX_SENSOR_PIXELS {
         return Err(format!(
             "sensor geometry {width}x{height} exceeds bounded visualization limits"
@@ -470,8 +652,17 @@ struct Projection {
     height: usize,
     display_width: usize,
     display_height: usize,
-    last_on: Vec<Option<u64>>,
-    last_off: Vec<Option<u64>>,
+    last_on: Vec<u64>,
+    last_off: Vec<u64>,
+    seen_on: Vec<u8>,
+    seen_off: Vec<u8>,
+    counts: Vec<[u32; 2]>,
+    ages: Vec<[f32; 2]>,
+    activity: Vec<u8>,
+    age_image: Vec<u8>,
+    signals: SignalAccumulator,
+    signal_last_log_us: Option<u64>,
+    signal_started: bool,
     history: VecDeque<NativeEvent>,
     origin_us: Option<u64>,
     coverage_start_us: Option<u64>,
@@ -481,21 +672,51 @@ struct Projection {
 }
 
 impl Projection {
-    fn new(width: u32, height: u32) -> Result<Self, String> {
+    fn new(width: u32, height: u32, signal: SignalConfig) -> Result<Self, String> {
         validate_geometry(width, height)?;
-        let scale = (native_preview::MAX_PREVIEW_EDGE as f64 / width as f64)
-            .min(native_preview::MAX_PREVIEW_EDGE as f64 / height as f64)
-            .min(1.0);
-        let display_width = ((width as f64 * scale) as usize).max(1);
-        let display_height = ((height as f64 * scale) as usize).max(1);
-        let pixels = width as usize * height as usize;
+        let signals = SignalAccumulator::new(width, height, signal)?;
+        let width = width as usize;
+        let height = height as usize;
+        let pixels = width
+            .checked_mul(height)
+            .ok_or_else(|| "native Rerun sensor pixels overflow".to_owned())?;
+        let display_width = width;
+        let display_height = height;
+        let display_pixels = pixels;
+        let estimated =
+            Self::estimated_allocation(pixels, display_pixels, signals.config().retained_bytes());
+        if estimated > MAX_PROJECTION_MEMORY_BYTES {
+            return Err(format!(
+                "native Rerun projection would retain {estimated} bytes, exceeding the {MAX_PROJECTION_MEMORY_BYTES} byte limit"
+            ));
+        }
+        let last_on = filled_vec(pixels, 0_u64)?;
+        let last_off = filled_vec(pixels, 0_u64)?;
+        let seen_on = filled_vec(pixels, 0_u8)?;
+        let seen_off = filled_vec(pixels, 0_u8)?;
+        let counts = filled_vec(display_pixels, [0_u32; 2])?;
+        let ages = filled_vec(display_pixels, [0.0_f32; 2])?;
+        let activity_bytes = display_pixels
+            .checked_mul(3)
+            .ok_or_else(|| "native Rerun activity image size overflow".to_owned())?;
+        let activity = filled_vec(activity_bytes, 0_u8)?;
+        let age_image = filled_vec(activity_bytes, 0_u8)?;
         Ok(Self {
-            width: width as usize,
-            height: height as usize,
+            width,
+            height,
             display_width,
             display_height,
-            last_on: vec![None; pixels],
-            last_off: vec![None; pixels],
+            last_on,
+            last_off,
+            seen_on,
+            seen_off,
+            counts,
+            ages,
+            activity,
+            age_image,
+            signals,
+            signal_last_log_us: None,
+            signal_started: false,
             history: VecDeque::new(),
             origin_us: None,
             coverage_start_us: None,
@@ -505,24 +726,190 @@ impl Projection {
         })
     }
 
-    fn display_index(&self, x: usize, y: usize) -> usize {
-        (y * self.display_height / self.height) * self.display_width
-            + x * self.display_width / self.width
+    fn estimated_allocation(
+        sensor_pixels: usize,
+        display_pixels: usize,
+        signal_retained_bytes: usize,
+    ) -> usize {
+        size_of::<Self>()
+            .saturating_add(sensor_pixels.saturating_mul(2 * size_of::<u64>()))
+            .saturating_add(sensor_pixels.saturating_mul(2))
+            .saturating_add(display_pixels.saturating_mul(2 * size_of::<[u32; 2]>()))
+            .saturating_add(display_pixels.saturating_mul(2 * size_of::<[f32; 2]>()))
+            .saturating_add(display_pixels.saturating_mul(6))
+            .saturating_add(MAX_NATIVE_BATCH_EVENTS.saturating_mul(size_of::<NativeEvent>()))
+            .saturating_add(signal_retained_bytes)
+    }
+
+    #[cfg(test)]
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.last_on.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.last_off.capacity().saturating_mul(size_of::<u64>()))
+            .saturating_add(self.seen_on.capacity())
+            .saturating_add(self.seen_off.capacity())
+            .saturating_add(self.counts.capacity().saturating_mul(size_of::<[u32; 2]>()))
+            .saturating_add(self.ages.capacity().saturating_mul(size_of::<[f32; 2]>()))
+            .saturating_add(self.activity.capacity())
+            .saturating_add(self.age_image.capacity())
+            .saturating_add(self.signals.config().retained_bytes())
+            .saturating_add(
+                self.history
+                    .capacity()
+                    .saturating_mul(size_of::<NativeEvent>()),
+            )
     }
 }
 
-fn make_blueprint() -> Blueprint {
-    let overview = Vertical::new([
-        Horizontal::new([
-            Spatial2DView::new("ON / OFF activity")
-                .with_origin("events/activity")
+fn display_index(
+    x: usize,
+    y: usize,
+    width: usize,
+    height: usize,
+    display_width: usize,
+    display_height: usize,
+) -> usize {
+    (y * display_height / height) * display_width + x * display_width / width
+}
+
+fn filled_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, String> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(length)
+        .map_err(|error| format!("cannot reserve native Rerun projection buffer: {error}"))?;
+    values.resize(length, value);
+    Ok(values)
+}
+
+fn play_state(live: bool) -> PlayState {
+    if live {
+        PlayState::Following
+    } else {
+        PlayState::Paused
+    }
+}
+
+fn make_blueprint(live: bool, signal_config: SignalConfig) -> Blueprint {
+    let overview = Horizontal::new([
+        Spatial2DView::new("ON / OFF event activity (last 10 ms)")
+            .with_origin("events/activity")
+            .with_contents(["/events/activity"])
+            .into(),
+        Vertical::new([
+            TimeSeriesView::new("Event rate (Hz)")
+                .with_origin("events/temporal/rates")
+                .with_contents(["events/temporal/rates/**"])
                 .into(),
-            Spatial2DView::new("Last-event age")
-                .with_origin("events/age")
+            TimeSeriesView::new("Trigger edges")
+                .with_origin("triggers/edges")
+                .with_contents(["triggers/edges/**"])
+                .into(),
+        ])
+        .with_row_shares([1.0, 1.0])
+        .into(),
+    ])
+    .with_column_shares([2.4, 1.0])
+    .with_name("Overview");
+    let signal = Vertical::new([
+        Horizontal::new([
+            Spatial2DView::new(format!(
+                "Polarity balance · {} · {} cells",
+                signal_config.window_text(),
+                signal_config.grid_text()
+            ))
+            .with_origin("signals/field")
+            .with_contents(["signals/field/**"])
+            .into(),
+            Spatial2DView::new("ON−OFF dipole compass · sensor pixels")
+                .with_origin("signals/dipole")
+                .with_contents(["signals/dipole/**"])
+                .into(),
+        ])
+        .with_column_shares([2.0, 1.0])
+        .with_name("Polarity field and dipole")
+        .into(),
+        Horizontal::new([
+            TimeSeriesView::new("Dipole magnitude and angle (px, deg)")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/dipole_magnitude_px",
+                    "signals/temporal/dipole_angle_deg",
+                ])
+                .into(),
+            TimeSeriesView::new("Polarity balance (−1 OFF to +1 ON)")
+                .with_origin("signals/temporal")
+                .with_contents(["signals/temporal/balance"])
+                .into(),
+            TimeSeriesView::new("Event-cloud centroid, axis and anisotropy")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/centroid_x_px",
+                    "signals/temporal/centroid_y_px",
+                    "signals/temporal/axis_deg",
+                    "signals/temporal/anisotropy",
+                ])
+                .into(),
+        ])
+        .with_column_shares([1.0, 0.8, 1.2])
+        .with_name("Dipole, balance and shape")
+        .into(),
+        Horizontal::new([
+            TimeSeriesView::new("Coverage: complete windows and observed bins")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/coverage_complete",
+                    "signals/temporal/observed_bins",
+                ])
+                .into(),
+            TimeSeriesView::new("Polarity-gradient mean (balance per cell)")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/gradient_mean_magnitude",
+                    "signals/temporal/gradient_mean_angle_deg",
+                ])
+                .into(),
+        ])
+        .with_column_shares([1.0, 1.0])
+        .with_name("Coverage and gradient mean")
+        .into(),
+        TextLogView::new("Signal definitions, coverage and limits")
+            .with_origin("signals")
+            .with_contents(["signals/info", "signals/status"])
+            .into(),
+    ])
+    .with_name("Signal");
+    let polarity = Horizontal::new([
+        Spatial2DView::new("ON events")
+            .with_origin("events/activity_on")
+            .with_contents(["/events/activity_on"])
+            .into(),
+        Spatial2DView::new("OFF events")
+            .with_origin("events/activity_off")
+            .with_contents(["/events/activity_off"])
+            .into(),
+    ])
+    .with_name("Polarity");
+    let age = Vertical::new([
+        Spatial2DView::new("Last event age (last 10 ms)")
+            .with_origin("events/age")
+            .with_contents(["/events/age"])
+            .into(),
+        Horizontal::new([
+            Spatial2DView::new("ON event age (ms)")
+                .with_origin("events/age_on_ms")
+                .with_contents(["/events/age_on_ms"])
+                .into(),
+            Spatial2DView::new("OFF event age (ms)")
+                .with_origin("events/age_off_ms")
+                .with_contents(["/events/age_off_ms"])
                 .into(),
         ])
         .into(),
-        TimeSeriesView::new("Sensor-time rates; incomplete windows are unavailable")
+    ])
+    .with_row_shares([1.3, 1.0])
+    .with_name("Age");
+    let timing = Vertical::new([
+        TimeSeriesView::new("Event rate (Hz)")
             .with_origin("events/temporal/rates")
             .with_contents(["events/temporal/rates/**"])
             .into(),
@@ -530,54 +917,50 @@ fn make_blueprint() -> Blueprint {
             .with_origin("triggers/edges")
             .with_contents(["triggers/edges/**"])
             .into(),
+        Spatial3DView::new("Events around rising trigger (relative ms)")
+            .with_origin("events/xy_time")
+            .with_contents(["/events/xy_time"])
+            .into(),
     ])
-    .with_name("Overview");
+    .with_row_shares([1.0, 1.0, 2.0])
+    .with_name("Timing");
+    let diagnostics = Vertical::new([
+        TextLogView::new("Session provenance")
+            .with_origin("analysis/provenance")
+            .with_contents(["/analysis/provenance"])
+            .into(),
+        TextLogView::new("Window coverage")
+            .with_origin("events/window/status")
+            .with_contents(["/events/window/status"])
+            .into(),
+        TextLogView::new("Trigger markers")
+            .with_origin("triggers/markers")
+            .with_contents(["/triggers/markers"])
+            .into(),
+        TextLogView::new("Trigger alignment status")
+            .with_origin("events/xy_time/status")
+            .with_contents(["/events/xy_time/status"])
+            .into(),
+    ])
+    .with_name("Diagnostics");
     Blueprint::new(Tabs::new([
         overview.into(),
-        Horizontal::new([
-            Spatial2DView::new("ON activity")
-                .with_origin("events/activity_on")
-                .into(),
-            Spatial2DView::new("OFF activity")
-                .with_origin("events/activity_off")
-                .into(),
-        ])
-        .with_name("Polarity")
-        .into(),
-        Horizontal::new([
-            Spatial2DView::new("ON age (ms)")
-                .with_origin("events/age_on_ms")
-                .into(),
-            Spatial2DView::new("OFF age (ms)")
-                .with_origin("events/age_off_ms")
-                .into(),
-        ])
-        .with_name("Age")
-        .into(),
-        Vertical::new([
-            TimeSeriesView::new("Window counts")
-                .with_origin("events/window")
-                .with_contents(["events/window/*_events"])
-                .into(),
-            TextLogView::new("Window coverage")
-                .with_origin("events/window/status")
-                .into(),
-        ])
-        .with_name("Temporal")
-        .into(),
-        Vertical::new([
-            Spatial3DView::new("Trigger-aligned XY-time (relative ms)")
-                .with_origin("events/xy_time")
-                .into(),
-            TextLogView::new("XY-time status")
-                .with_origin("events/xy_time/status")
-                .into(),
-        ])
-        .with_name("XY-time")
-        .into(),
+        signal.into(),
+        polarity.into(),
+        age.into(),
+        timing.into(),
+        diagnostics.into(),
     ]))
     .with_auto_layout(false)
     .with_auto_views(false)
+    .with_blueprint_panel(BlueprintPanel::new().with_state(PanelState::Expanded))
+    .with_selection_panel(SelectionPanel::new().with_state(PanelState::Expanded))
+    .with_time_panel(
+        TimePanel::new()
+            .with_state(PanelState::Expanded)
+            .with_timeline(TIMELINE)
+            .with_play_state(play_state(live)),
+    )
 }
 
 fn sampled_points(batch: &NativeBatch) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
@@ -593,6 +976,100 @@ fn sampled_points(batch: &NativeBatch) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
             .collect()
     };
     (sample(true), sample(false))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn log_age_layer(
+    rec: &RecordingStream,
+    now: u64,
+    on: bool,
+    last: &[u64],
+    seen: &[u8],
+    width: usize,
+    height: usize,
+    display_width: usize,
+    display_height: usize,
+    ages: &mut [[f32; 2]],
+) -> Result<(), String> {
+    let seen_count = seen.iter().filter(|value| **value != 0).count();
+    let stride = seen_count.div_ceil(MAX_POINTS_PER_POLARITY).max(1);
+    let sample_capacity = seen_count.div_ceil(stride).min(MAX_POINTS_PER_POLARITY);
+    let mut positions = Vec::with_capacity(sample_capacity);
+    let mut labels = Vec::with_capacity(sample_capacity);
+    let mut colors = Vec::with_capacity(sample_capacity);
+    let mut seen_index = 0_usize;
+    for (index, time) in last.iter().enumerate() {
+        if seen[index] == 0 {
+            continue;
+        }
+        let age = now.saturating_sub(*time);
+        let pixel = display_index(
+            index % width,
+            index / width,
+            width,
+            height,
+            display_width,
+            display_height,
+        );
+        let brightness = (1.0 - age as f32 / DISPLAY_WINDOW_US as f32).clamp(0.0, 1.0);
+        ages[pixel][usize::from(!on)] = ages[pixel][usize::from(!on)].max(brightness);
+        if seen_index.is_multiple_of(stride) && positions.len() < MAX_POINTS_PER_POLARITY {
+            positions.push([(index % width) as f32, (index / width) as f32]);
+            labels.push(format!(
+                "{} age {:.3} ms",
+                if on { "ON" } else { "OFF" },
+                age as f64 / 1000.0
+            ));
+            colors.push(if age <= DISPLAY_WINDOW_US {
+                if on {
+                    Color::from_rgb(255, 165, 0)
+                } else {
+                    Color::from_rgb(0, 210, 255)
+                }
+            } else {
+                Color::from_rgb(105, 105, 105)
+            });
+        }
+        seen_index += 1;
+    }
+    rec.log(
+        if on {
+            "events/age_on_ms"
+        } else {
+            "events/age_off_ms"
+        },
+        &Points2D::new(positions)
+            .with_colors(colors)
+            .with_labels(labels),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn log_signal(
+    rec: &RecordingStream,
+    state: &mut Projection,
+    now_us: u64,
+    relative_us: i64,
+) -> Result<(), String> {
+    let due = state
+        .signal_last_log_us
+        .is_none_or(|last| now_us.saturating_sub(last) >= state.signals.config().window_us);
+    if !due {
+        return Ok(());
+    }
+    state.signal_last_log_us = Some(now_us);
+    let frame = state.signals.frame_at(now_us)?;
+    if !frame.complete && !state.signal_started {
+        return Ok(());
+    }
+    let width = u32::try_from(state.width)
+        .map_err(|_| "native Rerun signal width exceeds uint32".to_string())?;
+    let height = u32::try_from(state.height)
+        .map_err(|_| "native Rerun signal height exceeds uint32".to_string())?;
+    if log_signal_frame(rec, &frame, relative_us, width, height)? {
+        state.signal_started = true;
+    }
+    Ok(())
 }
 
 fn log_batch(
@@ -649,18 +1126,20 @@ fn log_batch(
             return Err("event coordinate exceeds sensor geometry".into());
         }
         let index = y * state.width + x;
+        state.signals.observe(*event)?;
         if event.on {
-            state.last_on[index] = Some(event.t_us);
+            state.last_on[index] = event.t_us;
+            state.seen_on[index] = 1;
         } else {
-            state.last_off[index] = Some(event.t_us);
+            state.last_off[index] = event.t_us;
+            state.seen_off[index] = 1;
         }
         state.history.push_back(*event);
-        if state.history.len() > MAX_NATIVE_BATCH_EVENTS {
-            if let Some(old) = state.history.pop_front() {
-                if now.saturating_sub(old.t_us) < DISPLAY_WINDOW_US {
-                    state.coverage_start_us = Some(now);
-                }
-            }
+        if state.history.len() > MAX_NATIVE_BATCH_EVENTS
+            && let Some(old) = state.history.pop_front()
+            && now.saturating_sub(old.t_us) < DISPLAY_WINDOW_US
+        {
+            state.coverage_start_us = Some(now);
         }
     }
     while state
@@ -694,15 +1173,29 @@ fn log_batch(
         )
         .map_err(|error| error.to_string())?;
     }
-    rec.set_time_sequence(TIMELINE, relative(now)?);
-    let display_pixels = state.display_width * state.display_height;
-    let mut counts = vec![[0_u32; 2]; display_pixels];
+    let relative_now = relative(now)?;
+    rec.set_time_sequence(TIMELINE, relative_now);
+    log_signal(rec, state, now, relative_now)?;
+    let width = state.width;
+    let height = state.height;
+    let display_width = state.display_width;
+    let display_height = state.display_height;
+    state.counts.fill([0, 0]);
+    state.ages.fill([0.0, 0.0]);
     let mut on_count = 0_u64;
     let mut off_count = 0_u64;
     for event in &state.history {
         if now.saturating_sub(event.t_us) < DISPLAY_WINDOW_US {
-            let index = state.display_index(event.x as usize, event.y as usize);
-            counts[index][usize::from(!event.on)] += 1;
+            let index = display_index(
+                event.x as usize,
+                event.y as usize,
+                width,
+                height,
+                display_width,
+                display_height,
+            );
+            state.counts[index][usize::from(!event.on)] =
+                state.counts[index][usize::from(!event.on)].saturating_add(1);
             if event.on {
                 on_count += 1;
             } else {
@@ -710,65 +1203,30 @@ fn log_batch(
             }
         }
     }
-    let mut ages = vec![[0_f32; 2]; display_pixels];
-    for (on, last) in [(true, &state.last_on), (false, &state.last_off)] {
-        let seen = last
-            .iter()
-            .enumerate()
-            .filter_map(|(index, time)| time.map(|time| (index, time)))
-            .collect::<Vec<_>>();
-        let stride = seen.len().div_ceil(MAX_POINTS_PER_POLARITY).max(1);
-        let sampled = seen
-            .iter()
-            .step_by(stride)
-            .take(MAX_POINTS_PER_POLARITY)
-            .collect::<Vec<_>>();
-        let positions = sampled
-            .iter()
-            .map(|(index, _)| [(*index % state.width) as f32, (*index / state.width) as f32])
-            .collect::<Vec<_>>();
-        let labels = sampled
-            .iter()
-            .map(|(_, time)| {
-                format!(
-                    "{} age {:.3} ms",
-                    if on { "ON" } else { "OFF" },
-                    now.saturating_sub(*time) as f64 / 1000.0
-                )
-            })
-            .collect::<Vec<_>>();
-        let colors = sampled
-            .iter()
-            .map(|(_, time)| {
-                if now.saturating_sub(*time) <= DISPLAY_WINDOW_US {
-                    if on {
-                        Color::from_rgb(255, 165, 0)
-                    } else {
-                        Color::from_rgb(0, 210, 255)
-                    }
-                } else {
-                    Color::from_rgb(105, 105, 105)
-                }
-            })
-            .collect::<Vec<_>>();
-        rec.log(
-            if on {
-                "events/age_on_ms"
-            } else {
-                "events/age_off_ms"
-            },
-            &Points2D::new(positions)
-                .with_colors(colors)
-                .with_labels(labels),
-        )
-        .map_err(|error| error.to_string())?;
-        for (index, time) in seen {
-            let pixel = state.display_index(index % state.width, index / state.width);
-            let brightness =
-                (1.0 - now.saturating_sub(time) as f32 / DISPLAY_WINDOW_US as f32).clamp(0.0, 1.0);
-            ages[pixel][usize::from(!on)] = ages[pixel][usize::from(!on)].max(brightness);
-        }
-    }
+    log_age_layer(
+        rec,
+        now,
+        true,
+        &state.last_on,
+        &state.seen_on,
+        width,
+        height,
+        display_width,
+        display_height,
+        &mut state.ages,
+    )?;
+    log_age_layer(
+        rec,
+        now,
+        false,
+        &state.last_off,
+        &state.seen_off,
+        width,
+        height,
+        display_width,
+        display_height,
+        &mut state.ages,
+    )?;
     let rgb = |on: f32, off: f32| {
         [
             (on * 255.0).round() as u8,
@@ -776,26 +1234,34 @@ fn log_batch(
             (off * 255.0).round() as u8,
         ]
     };
-    let activity = counts
-        .iter()
-        .flat_map(|counts| {
-            rgb(
-                (counts[0] as f32).ln_1p() / 255.0_f32.ln_1p(),
-                (counts[1] as f32).ln_1p() / 255.0_f32.ln_1p(),
-            )
-        })
-        .collect::<Vec<_>>();
-    let age = ages
-        .iter()
-        .flat_map(|ages| rgb(ages[0], ages[1]))
-        .collect::<Vec<_>>();
-    for (path, pixels) in [("events/activity", activity), ("events/age", age)] {
+    for (pixel, counts) in state
+        .activity
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(state.counts.iter())
+    {
+        pixel.copy_from_slice(&rgb(
+            (counts[0] as f32).ln_1p() / 255.0_f32.ln_1p(),
+            (counts[1] as f32).ln_1p() / 255.0_f32.ln_1p(),
+        ));
+    }
+    for (pixel, ages) in state
+        .age_image
+        .as_chunks_mut::<3>()
+        .0
+        .iter_mut()
+        .zip(state.ages.iter())
+    {
+        pixel.copy_from_slice(&rgb(ages[0], ages[1]));
+    }
+    for (path, pixels) in [
+        ("events/activity", state.activity.as_slice()),
+        ("events/age", state.age_image.as_slice()),
+    ] {
         rec.log(
             path,
-            &Image::from_rgb24(
-                pixels,
-                [state.display_width as u32, state.display_height as u32],
-            ),
+            &Image::from_rgb24(pixels, [display_width as u32, display_height as u32]),
         )
         .map_err(|error| error.to_string())?;
     }
@@ -940,19 +1406,812 @@ fn reserve_rrd(path: &Path) -> Result<PathBuf, String> {
     Ok(marker)
 }
 
-fn finalize_rrd(path: &Path, marker: &Path) -> Result<(), String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    if file.metadata().map_err(|error| error.to_string())?.len() == 0 {
-        return Err("native RRD is empty".into());
+const MAX_RRD_FOOTER_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RRD_VALIDATION_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Clone)]
+struct NativeRrdSink(Arc<Mutex<NativeRrdWriter>>);
+
+struct NativeRrdWriter {
+    state: RrdWriterState,
+}
+
+enum RrdWriterState {
+    Writing(Encoder<File>),
+    Finished,
+    Failed(String),
+}
+
+impl RrdWriterState {
+    fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Failed(error) => Some(error),
+            Self::Writing(_) | Self::Finished => None,
+        }
     }
-    file.sync_all().map_err(|error| error.to_string())?;
-    fs::remove_file(marker).map_err(|error| error.to_string())?;
-    if let Some(parent) = path.parent() {
-        File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| error.to_string())?;
+}
+
+impl NativeRrdSink {
+    fn open(path: &Path) -> Result<Self, String> {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|error| format!("cannot open reserved native RRD: {error}"))?;
+        let encoder = Encoder::new_eager(
+            CrateVersion::LOCAL,
+            EncodingOptions::PROTOBUF_COMPRESSED,
+            file,
+        )
+        .map_err(|error| format!("cannot initialize native RRD encoder: {error}"))?;
+        Ok(Self(Arc::new(Mutex::new(NativeRrdWriter {
+            state: RrdWriterState::Writing(encoder),
+        }))))
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| "native RRD writer lock poisoned".to_string())?;
+        if let Some(error) = state.state.failure() {
+            return Err(error.to_owned());
+        }
+        if matches!(&state.state, RrdWriterState::Finished) {
+            return Ok(());
+        }
+        let RrdWriterState::Writing(mut encoder) =
+            std::mem::replace(&mut state.state, RrdWriterState::Finished)
+        else {
+            unreachable!("native RRD writer state checked above");
+        };
+        let result = encoder
+            .finish()
+            .and_then(|()| encoder.flush_blocking())
+            .map_err(|error| format!("native RRD finish failed: {error}"));
+        let close = encoder
+            .into_inner()
+            .map(drop)
+            .map_err(|error| format!("cannot close native RRD encoder: {error}"));
+        let result = result.and(close);
+        if let Err(error) = &result {
+            state.state = RrdWriterState::Failed(error.clone());
+        }
+        result
+    }
+}
+
+impl NativeRrdWriter {
+    fn reject(&mut self, error: String) {
+        if let RrdWriterState::Failed(_) = self.state {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.state, RrdWriterState::Failed(error));
+        if let RrdWriterState::Writing(encoder) = previous {
+            let _ = encoder.into_inner();
+        }
+    }
+}
+
+impl LogSink for NativeRrdSink {
+    fn send(&self, message: LogMsg) {
+        let Ok(mut state) = self.0.lock() else {
+            return;
+        };
+        if state.state.failure().is_some() {
+            return;
+        }
+        let result = match &mut state.state {
+            RrdWriterState::Writing(encoder) => encoder
+                .append(&message)
+                .map(|_| ())
+                .map_err(|error| format!("native RRD append failed: {error}")),
+            RrdWriterState::Finished => Err("native RRD received data after finish".into()),
+            RrdWriterState::Failed(error) => {
+                let error = error.clone();
+                Err(error)
+            }
+        };
+        if let Err(error) = result {
+            state.reject(error);
+        }
+    }
+
+    fn flush_blocking(&self, _timeout: Duration) -> Result<(), SinkFlushError> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| SinkFlushError::failed("native RRD writer lock poisoned"))?;
+        if let Some(error) = state.state.failure() {
+            return Err(SinkFlushError::failed(error.to_owned()));
+        }
+        if let RrdWriterState::Writing(encoder) = &mut state.state
+            && let Err(error) = encoder.flush_blocking()
+        {
+            let error = format!("native RRD flush failed: {error}");
+            state.reject(error.clone());
+            return Err(SinkFlushError::failed(error));
+        }
+        Ok(())
+    }
+
+    fn defers_finalization_to_shutdown(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for NativeRrdWriter {
+    fn drop(&mut self) {
+        if let RrdWriterState::Writing(encoder) =
+            std::mem::replace(&mut self.state, RrdWriterState::Finished)
+        {
+            let _ = encoder.into_inner();
+        }
+    }
+}
+
+fn validate_rrd_footer(file: &mut File) -> Result<(), String> {
+    let validate = |file: &mut File| -> Result<(), Box<dyn std::error::Error>> {
+        let bytes = file.metadata()?.len();
+        let minimum = StreamHeader::ENCODED_SIZE_BYTES
+            + MessageHeader::ENCODED_SIZE_BYTES
+            + StreamFooter::ENCODED_SIZE_BYTES;
+        if bytes < minimum as u64 || bytes > MAX_RRD_VALIDATION_BYTES {
+            return Err("RRD length is outside the bounded validation range".into());
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut header = [0; StreamHeader::ENCODED_SIZE_BYTES];
+        file.read_exact(&mut header)?;
+        let header = StreamHeader::from_rrd_bytes(&header)?;
+        if header.version != CrateVersion::LOCAL.to_bytes()
+            || header.options != EncodingOptions::PROTOBUF_COMPRESSED
+        {
+            return Err("RRD header does not match the native encoder".into());
+        }
+        let footer_offset = bytes - StreamFooter::ENCODED_SIZE_BYTES as u64;
+        file.seek(SeekFrom::Start(footer_offset))?;
+        let mut footer = [0; StreamFooter::ENCODED_SIZE_BYTES];
+        file.read_exact(&mut footer)?;
+        if footer[footer.len() - 4..] != 1_u32.to_le_bytes() {
+            return Err("RRD must contain exactly one footer entry".into());
+        }
+        let footer = StreamFooter::from_rrd_bytes(&footer)?;
+        let entry = &footer.entries[0];
+        let span = entry.rrd_footer_byte_span_from_start_excluding_header;
+        if span.len > MAX_RRD_FOOTER_BYTES
+            || span.start
+                < (StreamHeader::ENCODED_SIZE_BYTES + MessageHeader::ENCODED_SIZE_BYTES) as u64
+            || span.start.checked_add(span.len) != Some(footer_offset)
+        {
+            return Err("RRD footer span is invalid or exceeds the validation budget".into());
+        }
+        file.seek(SeekFrom::Start(
+            span.start - MessageHeader::ENCODED_SIZE_BYTES as u64,
+        ))?;
+        let mut end = [0; MessageHeader::ENCODED_SIZE_BYTES];
+        file.read_exact(&mut end)?;
+        let end = MessageHeader::from_rrd_bytes(&end)?;
+        if end.kind != MessageKind::End || end.len != span.len {
+            return Err("RRD end frame does not match the footer span".into());
+        }
+        let mut payload = vec![0; usize::try_from(span.len)?];
+        file.read_exact(&mut payload)?;
+        if StreamFooter::compute_crc(&payload) != entry.crc_excluding_header {
+            return Err("RRD footer CRC mismatch".into());
+        }
+        Ok(())
+    };
+    validate(file).map_err(|error| format!("native RRD validation failed: {error}"))
+}
+
+fn sync_rrd_directory(path: &Path) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)?.sync_all()
+}
+
+fn finalize_rrd(path: &Path, marker: &Path, finish: Result<(), String>) -> Result<(), String> {
+    finalize_rrd_with_sync(path, marker, finish, sync_rrd_directory)
+}
+
+fn finalize_rrd_with_sync(
+    path: &Path,
+    marker: &Path,
+    finish: Result<(), String>,
+    mut sync_directory: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut recovery = marker.as_os_str().to_os_string();
+    recovery.push(".recovery");
+    let recovery = PathBuf::from(recovery);
+    let mut recovery_owned = false;
+    let result = (|| {
+        finish?;
+        let mut file = File::open(path)
+            .map_err(|error| format!("cannot open finished native RRD: {error}"))?;
+        validate_rrd_footer(&mut file)?;
+        file.sync_all()
+            .map_err(|error| format!("cannot sync finished native RRD: {error}"))?;
+        match fs::hard_link(marker, &recovery) {
+            Ok(()) => recovery_owned = true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let original = fs::symlink_metadata(marker).map_err(|error| error.to_string())?;
+                let retained =
+                    fs::symlink_metadata(&recovery).map_err(|error| error.to_string())?;
+                if !original.is_file()
+                    || !retained.is_file()
+                    || original.dev() != retained.dev()
+                    || original.ino() != retained.ino()
+                {
+                    return Err("native RRD recovery marker collision".into());
+                }
+                recovery_owned = true;
+            }
+            Err(error) => return Err(format!("cannot retain native RRD recovery marker: {error}")),
+        }
+        sync_directory(path)
+            .map_err(|error| format!("cannot sync native RRD directory: {error}"))?;
+        fs::remove_file(marker)
+            .map_err(|error| format!("cannot remove native RRD incomplete marker: {error}"))?;
+        sync_directory(path)
+            .map_err(|error| format!("cannot sync native RRD marker removal: {error}"))?;
+        fs::remove_file(&recovery)
+            .map_err(|error| format!("cannot remove native RRD recovery marker: {error}"))?;
+        Ok(())
+    })();
+    if let Err(mut error) = result {
+        let retained_marker = if recovery_owned {
+            if !marker.exists()
+                && let Err(restore_error) = fs::hard_link(&recovery, marker)
+            {
+                error.push_str(&format!(
+                    "; cannot restore incomplete marker: {restore_error}"
+                ));
+            }
+            error.push_str(&format!(
+                "; incomplete recovery marker {}",
+                recovery.display()
+            ));
+            &recovery
+        } else {
+            marker
+        };
+        let retained = OpenOptions::new()
+            .append(true)
+            .open(retained_marker)
+            .and_then(|mut file| {
+                writeln!(file, "Native RRD finalization failed: {error}")?;
+                file.sync_all()
+            })
+            .and_then(|()| sync_rrd_directory(retained_marker));
+        return match retained {
+            Ok(()) => Err(error),
+            Err(retain_error) => Err(format!(
+                "{error}; cannot persist incomplete marker {}: {retain_error}",
+                retained_marker.display()
+            )),
+        };
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod blueprint_layout {
+    use super::*;
+    use rerun::external::re_sdk_types::{
+        blueprint::{
+            archetypes::{
+                ContainerBlueprint, PanelBlueprint, TimePanelBlueprint, ViewBlueprint,
+                ViewportBlueprint,
+            },
+            components::{
+                ActiveTab, ContainerKind, IncludedContent, PanelState, PlayState, QueryExpression,
+                RootContainer, TimelineName, ViewClass, ViewOrigin,
+            },
+        },
+        components::Name,
+    };
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct LayoutReadback {
+        containers: BTreeMap<String, ContainerReadback>,
+        views: BTreeMap<String, ViewReadback>,
+        active_tabs: BTreeMap<String, Vec<String>>,
+        panels: BTreeMap<String, PanelState>,
+        timeline: Option<String>,
+        play_state: Option<PlayState>,
+        root: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct ContainerReadback {
+        kind: Option<ContainerKind>,
+        name: Option<String>,
+        contents: Vec<String>,
+    }
+
+    #[derive(Default)]
+    struct ViewReadback {
+        class: Option<String>,
+        name: Option<String>,
+        origin: Option<String>,
+        contents: Vec<String>,
+    }
+
+    fn read_layout(path: &Path) -> LayoutReadback {
+        let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
+            File::open(path).unwrap(),
+        ))
+        .unwrap();
+        read_messages(decoder.map(|message| message.unwrap()).collect())
+    }
+
+    fn read_messages(messages: Vec<LogMsg>) -> LayoutReadback {
+        macro_rules! wrapped_text {
+            ($chunk:expr, $descriptor:expr, $component:ty) => {
+                $chunk
+                    .iter_component::<$component>($descriptor.component)
+                    .flat_map(|row| {
+                        row.iter()
+                            .map(|value| value.0.to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            };
+        }
+        let mut layout = LayoutReadback::default();
+        for message in messages {
+            let LogMsg::ArrowMsg(store, arrow) = message else {
+                continue;
+            };
+            if store.kind() != re_log_types::StoreKind::Blueprint {
+                continue;
+            }
+            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+            let entity = chunk.entity_path().to_string();
+            if entity.starts_with("/container/") {
+                let kind = chunk
+                    .iter_component::<ContainerKind>(
+                        ContainerBlueprint::descriptor_container_kind().component,
+                    )
+                    .next()
+                    .and_then(|row| row.first().copied());
+                let names =
+                    wrapped_text!(chunk, ContainerBlueprint::descriptor_display_name(), Name);
+                let contents = wrapped_text!(
+                    chunk,
+                    ContainerBlueprint::descriptor_contents(),
+                    IncludedContent
+                );
+                let active = wrapped_text!(
+                    chunk,
+                    ContainerBlueprint::descriptor_active_tab(),
+                    ActiveTab
+                );
+                let record = layout.containers.entry(entity.clone()).or_default();
+                if kind.is_some() {
+                    record.kind = kind;
+                }
+                if let Some(name) = names.first() {
+                    record.name = Some(name.clone());
+                }
+                if !contents.is_empty() {
+                    record.contents = contents;
+                }
+                if !active.is_empty() {
+                    layout.active_tabs.insert(entity, active);
+                }
+            } else if entity.starts_with("/view/") {
+                let view_contents = entity.strip_suffix("/ViewContents");
+                let base = view_contents.unwrap_or(&entity).to_owned();
+                let record = layout.views.entry(base.clone()).or_default();
+                if view_contents.is_some() {
+                    record.contents = wrapped_text!(
+                        chunk,
+                        rerun::external::re_sdk_types::blueprint::archetypes::ViewContents::descriptor_query(),
+                        QueryExpression
+                    );
+                } else {
+                    let class = wrapped_text!(
+                        chunk,
+                        ViewBlueprint::descriptor_class_identifier(),
+                        ViewClass
+                    );
+                    let names =
+                        wrapped_text!(chunk, ViewBlueprint::descriptor_display_name(), Name);
+                    let origins =
+                        wrapped_text!(chunk, ViewBlueprint::descriptor_space_origin(), ViewOrigin);
+                    if let Some(class) = class.first() {
+                        record.class = Some(class.clone());
+                    }
+                    if let Some(name) = names.first() {
+                        record.name = Some(name.clone());
+                    }
+                    if let Some(origin) = origins.first() {
+                        record.origin = Some(origin.clone());
+                    }
+                }
+            } else if entity == "/viewport" {
+                let roots = wrapped_text!(
+                    chunk,
+                    ViewportBlueprint::descriptor_root_container(),
+                    RootContainer
+                );
+                if let Some(root) = roots.first() {
+                    layout.root = Some(format!("/container/{root}"));
+                }
+            } else if matches!(
+                entity.as_str(),
+                "/blueprint_panel" | "/selection_panel" | "/time_panel"
+            ) {
+                let states = chunk
+                    .iter_component::<PanelState>(PanelBlueprint::descriptor_state().component)
+                    .chain(chunk.iter_component::<PanelState>(
+                        TimePanelBlueprint::descriptor_state().component,
+                    ))
+                    .next()
+                    .and_then(|row| row.first().copied());
+                if let Some(state) = states {
+                    layout.panels.insert(entity.clone(), state);
+                }
+                if entity == "/time_panel" {
+                    layout.timeline = wrapped_text!(
+                        chunk,
+                        TimePanelBlueprint::descriptor_timeline(),
+                        TimelineName
+                    )
+                    .first()
+                    .cloned();
+                    layout.play_state = chunk
+                        .iter_component::<PlayState>(
+                            TimePanelBlueprint::descriptor_play_state().component,
+                        )
+                        .next()
+                        .and_then(|row| row.first().copied());
+                }
+            }
+        }
+        layout
+    }
+
+    fn blueprint_messages(live: bool) -> Vec<LogMsg> {
+        let (recording, storage) = RecordingStreamBuilder::new("native_blueprint_test")
+            .memory()
+            .unwrap();
+        make_blueprint(live, SignalConfig::DEFAULT)
+            .send(&recording, rerun::blueprint::BlueprintActivation::default())
+            .unwrap();
+        storage.take()
+    }
+
+    fn tab_names(layout: &LayoutReadback) -> Vec<String> {
+        child_names(
+            layout,
+            layout.root.as_deref().expect("viewport root container"),
+        )
+    }
+
+    fn container<'a>(layout: &'a LayoutReadback, path: &str) -> &'a ContainerReadback {
+        layout
+            .containers
+            .get(path)
+            .unwrap_or_else(|| panic!("missing blueprint container {path}"))
+    }
+
+    fn view<'a>(layout: &'a LayoutReadback, path: &str) -> &'a ViewReadback {
+        layout
+            .views
+            .get(path)
+            .unwrap_or_else(|| panic!("missing blueprint view {path}"))
+    }
+
+    fn child_name(layout: &LayoutReadback, path: &str) -> String {
+        layout
+            .views
+            .get(path)
+            .and_then(|record| record.name.clone())
+            .or_else(|| {
+                layout
+                    .containers
+                    .get(path)
+                    .and_then(|record| record.name.clone())
+            })
+            .unwrap_or_else(|| panic!("blueprint child {path} has no display name"))
+    }
+
+    fn child_names(layout: &LayoutReadback, path: &str) -> Vec<String> {
+        container(layout, path)
+            .contents
+            .iter()
+            .map(|child| child_name(layout, child))
+            .collect()
+    }
+
+    fn collect_views(layout: &LayoutReadback, path: &str, views: &mut Vec<String>) {
+        if layout.views.contains_key(path) {
+            views.push(path.to_owned());
+        } else if let Some(record) = layout.containers.get(path) {
+            for child in &record.contents {
+                collect_views(layout, child, views);
+            }
+        }
+    }
+
+    #[test]
+    fn native_blueprint_opens_paused_on_overview_events_and_bounds_each_tab() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native-blueprint-layout.rrd");
+        let session = NativeRerun::start(Some(path.clone()), false, 8, 8).unwrap();
+        let snapshot = session.shutdown();
+        assert!(snapshot.file_finalized);
+        assert_eq!(snapshot.phase, Phase::Disabled);
+        let layout = read_layout(&path);
+        let root_path = layout.root.clone().expect("viewport root container");
+        let root = container(&layout, &root_path);
+        assert_eq!(root.kind, Some(ContainerKind::Tabs));
+        assert!(root.name.is_none());
+        assert!(
+            layout.active_tabs.is_empty(),
+            "no stored active tab override is needed because the first tab is the default"
+        );
+        assert_eq!(root.contents.len(), 6);
+        assert_eq!(
+            child_names(&layout, &root_path),
+            [
+                "Overview",
+                "Signal",
+                "Polarity",
+                "Age",
+                "Timing",
+                "Diagnostics"
+            ]
+        );
+        assert_eq!(child_name(&layout, &root.contents[0]), "Overview");
+
+        let overview = container(&layout, &root.contents[0]);
+        assert_eq!(overview.kind, Some(ContainerKind::Horizontal));
+        assert_eq!(overview.contents.len(), 2);
+        let event_frame = view(&layout, &overview.contents[0]);
+        assert_eq!(event_frame.class.as_deref(), Some("2D"));
+        assert_eq!(
+            event_frame.name.as_deref(),
+            Some("ON / OFF event activity (last 10 ms)")
+        );
+        assert_eq!(event_frame.origin.as_deref(), Some("/events/activity"));
+        assert_eq!(event_frame.contents.as_slice(), ["/events/activity"]);
+        let orientation = container(&layout, &overview.contents[1]);
+        assert_eq!(orientation.kind, Some(ContainerKind::Vertical));
+        assert_eq!(
+            child_names(&layout, &overview.contents[1]),
+            ["Event rate (Hz)", "Trigger edges"]
+        );
+        let rates = view(&layout, &orientation.contents[0]);
+        assert_eq!(rates.class.as_deref(), Some("TimeSeries"));
+        assert_eq!(rates.origin.as_deref(), Some("/events/temporal/rates"));
+        let triggers = view(&layout, &orientation.contents[1]);
+        assert_eq!(triggers.class.as_deref(), Some("TimeSeries"));
+        assert_eq!(triggers.origin.as_deref(), Some("/triggers/edges"));
+
+        let signal = container(&layout, &root.contents[1]);
+        assert_eq!(signal.kind, Some(ContainerKind::Vertical));
+        assert_eq!(
+            child_names(&layout, &root.contents[1]),
+            [
+                "Polarity field and dipole",
+                "Dipole, balance and shape",
+                "Coverage and gradient mean",
+                "Signal definitions, coverage and limits"
+            ]
+        );
+
+        let polarity = container(&layout, &root.contents[2]);
+        assert_eq!(polarity.kind, Some(ContainerKind::Horizontal));
+        assert_eq!(
+            child_names(&layout, &root.contents[2]),
+            ["ON events", "OFF events"]
+        );
+        for (path, origin) in polarity
+            .contents
+            .iter()
+            .zip(["/events/activity_on", "/events/activity_off"])
+        {
+            let record = view(&layout, path);
+            assert_eq!(record.class.as_deref(), Some("2D"));
+            assert_eq!(record.origin.as_deref(), Some(origin));
+        }
+
+        let age = container(&layout, &root.contents[3]);
+        assert_eq!(age.kind, Some(ContainerKind::Vertical));
+        assert_eq!(age.contents.len(), 2);
+        let age_image = view(&layout, &age.contents[0]);
+        assert_eq!(age_image.class.as_deref(), Some("2D"));
+        assert_eq!(
+            age_image.name.as_deref(),
+            Some("Last event age (last 10 ms)")
+        );
+        assert_eq!(age_image.origin.as_deref(), Some("/events/age"));
+        assert_eq!(
+            child_names(&layout, &age.contents[1]),
+            ["ON event age (ms)", "OFF event age (ms)"]
+        );
+
+        let timing = container(&layout, &root.contents[4]);
+        assert_eq!(timing.kind, Some(ContainerKind::Vertical));
+        assert_eq!(
+            child_names(&layout, &root.contents[4]),
+            [
+                "Event rate (Hz)",
+                "Trigger edges",
+                "Events around rising trigger (relative ms)"
+            ]
+        );
+        let aligned = view(&layout, &timing.contents[2]);
+        assert_eq!(aligned.class.as_deref(), Some("3D"));
+        assert_eq!(aligned.origin.as_deref(), Some("/events/xy_time"));
+        assert_eq!(
+            view(&layout, &timing.contents[0]).class.as_deref(),
+            Some("TimeSeries")
+        );
+        assert_eq!(
+            view(&layout, &timing.contents[1]).origin.as_deref(),
+            Some("/triggers/edges")
+        );
+
+        let diagnostics = container(&layout, &root.contents[5]);
+        assert_eq!(diagnostics.kind, Some(ContainerKind::Vertical));
+        assert_eq!(
+            child_names(&layout, &root.contents[5]),
+            [
+                "Session provenance",
+                "Window coverage",
+                "Trigger markers",
+                "Trigger alignment status"
+            ]
+        );
+        for path in &diagnostics.contents {
+            assert_eq!(view(&layout, path).class.as_deref(), Some("TextLog"));
+        }
+
+        for (tab, path) in [
+            "Overview",
+            "Signal",
+            "Polarity",
+            "Age",
+            "Timing",
+            "Diagnostics",
+        ]
+        .into_iter()
+        .zip(&root.contents)
+        {
+            let mut views = Vec::new();
+            collect_views(&layout, path, &mut views);
+            assert!(!views.is_empty(), "{tab} has no views");
+            let limit = if tab == "Signal" { 8 } else { 4 };
+            assert!(views.len() <= limit, "{tab} has {} views", views.len());
+            for view_path in views {
+                let class = view(&layout, &view_path)
+                    .class
+                    .as_deref()
+                    .unwrap_or_default();
+                if tab == "Diagnostics" {
+                    assert_eq!(class, "TextLog");
+                } else if tab == "Signal" {
+                    assert!(
+                        matches!(class, "2D" | "TimeSeries" | "TextLog"),
+                        "unexpected Signal view class {class}"
+                    );
+                } else {
+                    assert_ne!(class, "TextLog");
+                }
+                assert!(!(class == "3D") || tab == "Timing");
+            }
+        }
+
+        for record in layout.views.values() {
+            assert!(
+                record
+                    .name
+                    .as_deref()
+                    .is_some_and(|name| !name.trim().is_empty()),
+                "every view needs a plain display name"
+            );
+            assert!(
+                record
+                    .origin
+                    .as_deref()
+                    .is_some_and(|origin| !origin.trim().is_empty()),
+                "every view needs an entity origin"
+            );
+            assert!(!record.contents.is_empty());
+        }
+
+        assert_eq!(
+            layout.panels.get("/blueprint_panel"),
+            Some(&PanelState::Expanded)
+        );
+        assert_eq!(
+            layout.panels.get("/selection_panel"),
+            Some(&PanelState::Expanded)
+        );
+        assert_eq!(
+            layout.panels.get("/time_panel"),
+            Some(&PanelState::Expanded)
+        );
+        assert_eq!(layout.timeline.as_deref(), Some(TIMELINE));
+        assert_eq!(
+            layout.play_state,
+            Some(PlayState::Paused),
+            "an opened recording must pause at the first available frame instead of following the range end"
+        );
+    }
+
+    #[test]
+    fn file_and_live_blueprints_share_tabs_and_select_their_play_state() {
+        assert_eq!(play_state(false), PlayState::Paused);
+        assert_eq!(play_state(true), PlayState::Following);
+        let file = read_messages(blueprint_messages(false));
+        let live = read_messages(blueprint_messages(true));
+        assert_eq!(file.play_state, Some(PlayState::Paused));
+        assert_eq!(live.play_state, Some(PlayState::Following));
+        assert_eq!(
+            tab_names(&file),
+            [
+                "Overview",
+                "Signal",
+                "Polarity",
+                "Age",
+                "Timing",
+                "Diagnostics"
+            ]
+        );
+        assert_eq!(tab_names(&file), tab_names(&live));
+    }
+
+    #[test]
+    fn native_overview_activity_image_contains_lit_event_pixels() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("native-overview-pixels.rrd");
+        let session = NativeRerun::start(Some(path.clone()), false, 8, 8).unwrap();
+        session.submit(super::tests::fixture_batch());
+        assert!(session.wait_for_samples(3, Duration::from_secs(10)));
+        let snapshot = session.shutdown();
+        assert!(snapshot.file_finalized);
+        let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
+            File::open(&path).unwrap(),
+        ))
+        .unwrap();
+        let mut activity_pixels = 0;
+        let mut age_pixels = 0;
+        for message in decoder {
+            let LogMsg::ArrowMsg(_, arrow) = message.unwrap() else {
+                continue;
+            };
+            let chunk = re_chunk::Chunk::from_arrow_msg(&arrow).unwrap();
+            let entity = chunk.entity_path().to_string();
+            let lit = |buffer: &rerun::components::ImageBuffer| {
+                buffer.0.iter().filter(|value| **value != 0).count()
+            };
+            let mut lit_pixels = 0;
+            for row in chunk.iter_component::<rerun::components::ImageBuffer>(
+                Image::descriptor_buffer().component,
+            ) {
+                for buffer in row.iter() {
+                    lit_pixels = lit_pixels.max(lit(buffer));
+                }
+            }
+            if entity == "/events/activity" {
+                activity_pixels = activity_pixels.max(lit_pixels);
+            } else if entity == "/events/age" {
+                age_pixels = age_pixels.max(lit_pixels);
+            }
+        }
+        assert!(
+            activity_pixels > 0,
+            "the default event frame must contain lit event pixels"
+        );
+        assert!(age_pixels > 0, "the age frame must contain lit pixels");
+    }
 }
 
 #[cfg(test)]

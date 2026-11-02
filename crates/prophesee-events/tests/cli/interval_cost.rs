@@ -1,0 +1,369 @@
+use super::*;
+use prophesee_events::importer::{
+    DisplayCoverage, MAX_DISPLAYED_EVENTS_PER_POLARITY, OVERVIEW_STRIDE, capacity_safe_overview,
+    stream_source,
+};
+use rerun::{Points2D, RecordingStreamBuilder, TextLog, log::LogMsg};
+
+use mcap::records::Metadata;
+
+const ORIGIN_US: u64 = 1_000_000;
+const SPACING_US: u64 = 100;
+const BATCH_EVENTS: u64 = 100_000;
+
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn event(index: u64) -> NativeEvent {
+    NativeEvent {
+        t_us: ORIGIN_US + index * SPACING_US,
+        x: (index % 640) as u16,
+        y: (index / 640 % 480) as u16,
+        on: !index.is_multiple_of(3),
+    }
+}
+
+fn fixture(path: &Path, count: u64, indexed: bool) {
+    let mut writer = McapWriter::with_options(
+        File::create(path).unwrap(),
+        WriteOptions::new()
+            .compression(Some(mcap::Compression::Zstd))
+            .use_chunks(true)
+            .emit_message_indexes(indexed)
+            .emit_chunk_indexes(indexed)
+            .emit_summary_records(indexed)
+            .emit_summary_offsets(indexed)
+            .calculate_data_section_crc(true),
+    )
+    .unwrap();
+    let events = writer
+        .add_schema(EVENT_SCHEMA_NAME, "speckle-bin-v1", EVENT_SCHEMA_DATA)
+        .unwrap();
+    let events = writer
+        .add_channel(events, "/events", "speckle-bin-v1", &BTreeMap::new())
+        .unwrap();
+    let triggers = writer
+        .add_schema(TRIGGER_SCHEMA_NAME, "speckle-bin-v1", TRIGGER_SCHEMA_DATA)
+        .unwrap();
+    let triggers = writer
+        .add_channel(triggers, "/triggers", "speckle-bin-v1", &BTreeMap::new())
+        .unwrap();
+    writer
+        .attach(&Attachment {
+            log_time: 1,
+            create_time: 1,
+            name: "device.pcapmsg".into(),
+            media_type: "application/x-flatbuffers".into(),
+            data: Cow::Owned(device_attachment_bytes(640, 480)),
+        })
+        .unwrap();
+    for start in (0..count).step_by(BATCH_EVENTS as usize) {
+        let end = (start + BATCH_EVENTS).min(count);
+        writer
+            .write_to_known_channel(
+                &MessageHeader {
+                    channel_id: events,
+                    sequence: (start / BATCH_EVENTS) as u32,
+                    log_time: start,
+                    publish_time: start,
+                },
+                &encode_event_batch(&(start..end).map(event).collect::<Vec<_>>()),
+            )
+            .unwrap();
+    }
+    let edges = [0, count / 2, count - 1001]
+        .into_iter()
+        .enumerate()
+        .map(|(id, offset)| NativeTrigger {
+            t_us: event(offset + 1).t_us,
+            id: id as u8 + 1,
+            rising: id % 2 == 0,
+        })
+        .collect::<Vec<_>>();
+    writer
+        .write_to_known_channel(
+            &MessageHeader {
+                channel_id: triggers,
+                sequence: 0,
+                log_time: 1,
+                publish_time: 1,
+            },
+            &encode_trigger_batch(&edges),
+        )
+        .unwrap();
+    writer.finish().unwrap();
+}
+
+fn fingerprints(path: &Path) -> (String, String, usize, usize) {
+    let decoder =
+        re_log_encoding::Decoder::<LogMsg>::decode_eager(BufReader::new(File::open(path).unwrap()))
+            .unwrap();
+    let mut events = Vec::new();
+    let mut triggers = Vec::new();
+    for message in decoder {
+        let LogMsg::ArrowMsg(_, arrow) = message.unwrap() else {
+            continue;
+        };
+        let chunk = rerun::log::Chunk::from_arrow_msg(&arrow).unwrap();
+        let path = chunk.entity_path().to_string();
+        if path != "/events/raw/plane/on"
+            && path != "/events/raw/plane/off"
+            && path != "/triggers/raw/edges"
+        {
+            continue;
+        }
+        let timeline = chunk
+            .timelines()
+            .values()
+            .find(|timeline| timeline.name() == "sensor_time_us")
+            .unwrap();
+        for (row, timestamp) in timeline.times_raw().iter().copied().enumerate() {
+            if path == "/triggers/raw/edges" {
+                for text in chunk
+                    .component_batch::<rerun::components::Text>(
+                        TextLog::descriptor_text().component,
+                        row,
+                    )
+                    .unwrap()
+                    .unwrap()
+                {
+                    triggers.push((timestamp, text.0.to_string()));
+                }
+            } else {
+                for point in chunk
+                    .component_batch::<rerun::components::Position2D>(
+                        Points2D::descriptor_positions().component,
+                        row,
+                    )
+                    .unwrap()
+                    .unwrap()
+                {
+                    events.push((
+                        timestamp as u64,
+                        point.0.0[0] as u16,
+                        point.0.0[1] as u16,
+                        path.ends_with("/on"),
+                    ));
+                }
+            }
+        }
+    }
+    events.sort_unstable();
+    triggers.sort_unstable();
+    let mut event_hash = Sha256::new();
+    for (time, x, y, on) in &events {
+        event_hash.update(time.to_le_bytes());
+        event_hash.update(x.to_le_bytes());
+        event_hash.update(y.to_le_bytes());
+        event_hash.update([u8::from(*on)]);
+    }
+    let mut trigger_hash = Sha256::new();
+    for (time, text) in &triggers {
+        trigger_hash.update(time.to_le_bytes());
+        trigger_hash.update(text.as_bytes());
+    }
+    (
+        hex_digest(event_hash.finalize()),
+        hex_digest(trigger_hash.finalize()),
+        events.len(),
+        triggers.len(),
+    )
+}
+
+fn observe(input: &Path, output: &Path, coverage: DisplayCoverage) -> Result<(), String> {
+    let rec = RecordingStreamBuilder::new("interval-cache-integrity")
+        .save(output)
+        .unwrap();
+    stream_source(input, rec, coverage).map(|_| ())
+}
+
+#[test]
+fn cached_intervals_match_full_rows_and_preserve_source_and_stride() {
+    let scratch = ScratchDirectory::new("interval-cache-exact");
+    for indexed in [false, true] {
+        let input = scratch.path().join(format!("{indexed}.mcap"));
+        fixture(&input, 300_005, indexed);
+        let original = fs::read(&input).unwrap();
+        let mut fingerprints_by_interval = Vec::new();
+        for repeat in 0..2 {
+            for (ordinal, start) in [0, 150_000, 299_004].into_iter().enumerate() {
+                let output = scratch
+                    .path()
+                    .join(format!("{indexed}-{repeat}-{ordinal}.rrd"));
+                observe(
+                    &input,
+                    &output,
+                    DisplayCoverage {
+                        start_us: event(start).t_us,
+                        end_us_exclusive: u128::from(event(start + 1001).t_us),
+                        stride: 7,
+                    },
+                )
+                .unwrap();
+                let actual = fingerprints(&output);
+                let mut expected_events = Vec::new();
+                for index in start..start + 1001 {
+                    let event = event(index);
+                    let previous_off = index.div_ceil(3);
+                    let polarity_ordinal = if event.on {
+                        index - previous_off
+                    } else {
+                        previous_off
+                    };
+                    if polarity_ordinal % 7 != 0 {
+                        continue;
+                    }
+                    expected_events.push((event.t_us, event.x, event.y, event.on));
+                }
+                expected_events.sort_unstable();
+                let count = expected_events.len();
+                let mut expected = Sha256::new();
+                for (time, x, y, on) in &expected_events {
+                    expected.update(time.to_le_bytes());
+                    expected.update(x.to_le_bytes());
+                    expected.update(y.to_le_bytes());
+                    expected.update([u8::from(*on)]);
+                }
+                assert_eq!(actual.0, hex_digest(expected.finalize()));
+                assert_eq!(actual.2, count);
+                if repeat == 0 {
+                    fingerprints_by_interval.push(actual);
+                } else {
+                    assert_eq!(actual, fingerprints_by_interval[ordinal]);
+                }
+                assert!(
+                    read_rrd_entity_text(&output, "recording/integrity")
+                        .contains("Complete source scan")
+                );
+            }
+        }
+        assert_eq!(fs::read(&input).unwrap(), original);
+    }
+}
+
+#[test]
+fn excluded_batches_still_validate_interior_events_and_schemas() {
+    let scratch = ScratchDirectory::new("interval-excluded-validation");
+    let events = [event(0), event(1), event(2)];
+    for (label, schema, payload, expected_error) in [
+        (
+            "polarity",
+            EVENT_SCHEMA_DATA,
+            {
+                let mut payload = encode_event_batch(&events);
+                payload[16 + 10 + 8] = 2;
+                payload
+            },
+            "polarity",
+        ),
+        (
+            "regression",
+            EVENT_SCHEMA_DATA,
+            {
+                let mut payload = encode_event_batch(&events);
+                payload[26..30].copy_from_slice(&1000_u32.to_le_bytes());
+                payload
+            },
+            "regress",
+        ),
+        (
+            "schema",
+            b"invalid sensor schema".as_slice(),
+            encode_event_batch(&events),
+            "schema",
+        ),
+    ] {
+        let input = scratch.path().join(format!("{label}.mcap"));
+        write_unindexed_event_messages(&input, schema, &[payload]);
+        let error = observe(
+            &input,
+            &scratch.path().join(format!("{label}.rrd")),
+            DisplayCoverage {
+                start_us: 9_000_000,
+                end_us_exclusive: 9_000_100,
+                stride: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains(expected_error), "{error}");
+    }
+}
+
+#[test]
+fn cached_source_rechecks_markers_and_rejects_crc_damage_with_restored_mtime() {
+    let scratch = ScratchDirectory::new("interval-cache-veto");
+    let input = scratch.path().join("source.mcap");
+    fixture(&input, 200_005, true);
+    let coverage = DisplayCoverage {
+        start_us: event(0).t_us,
+        end_us_exclusive: u128::from(event(5).t_us),
+        stride: 1,
+    };
+    observe(&input, &scratch.path().join("valid.rrd"), coverage).unwrap();
+    for suffix in [".incomplete", ".incomplete.recovery"] {
+        let marker = PathBuf::from(format!("{}{suffix}", input.display()));
+        fs::write(&marker, b"unconfirmed synthetic fixture").unwrap();
+        let error = observe(
+            &input,
+            &scratch.path().join(format!("{suffix}.rrd")),
+            coverage,
+        )
+        .unwrap_err();
+        assert!(error.contains("incomplete"), "{error}");
+        fs::remove_file(marker).unwrap();
+    }
+    let modified = input.metadata().unwrap().modified().unwrap();
+    let damaged = scratch.path().join("damaged.mcap");
+    corrupt_record_checksum(&input, &damaged, op::FOOTER);
+    fs::write(&input, fs::read(&damaged).unwrap()).unwrap();
+    File::options()
+        .write(true)
+        .open(&input)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(modified))
+        .unwrap();
+    assert_eq!(input.metadata().unwrap().modified().unwrap(), modified);
+    let output = scratch.path().join("damaged.rrd");
+    let error = observe(&input, &output, coverage).unwrap_err();
+    assert!(error.to_lowercase().contains("crc"), "{error}");
+    assert!(!read_rrd_entity_text(&output, "recording/integrity").contains("Complete source scan"));
+}
+
+#[test]
+fn cursor_positioned_overview_derives_capacity_safe_stride() {
+    let scratch = ScratchDirectory::new("cursor-overview-capacity");
+    let input = scratch.path().join("declared-total.mcap");
+    let events_total = MAX_DISPLAYED_EVENTS_PER_POLARITY * OVERVIEW_STRIDE + 1;
+    let mut writer =
+        McapWriter::with_options(File::create(&input).unwrap(), WriteOptions::new()).unwrap();
+    writer
+        .write_metadata(&Metadata {
+            name: "run_stats".into(),
+            metadata: BTreeMap::from([("events_total".into(), events_total.to_string())]),
+        })
+        .unwrap();
+    writer.finish().unwrap();
+
+    let coverage = DisplayCoverage {
+        start_us: 14_239_330,
+        end_us_exclusive: u128::from(u64::MAX) + 1,
+        stride: OVERVIEW_STRIDE,
+    };
+    let safe = capacity_safe_overview(&input, coverage);
+    assert_eq!(safe.start_us, coverage.start_us);
+    assert_eq!(safe.end_us_exclusive, coverage.end_us_exclusive);
+    assert_eq!(safe.stride, OVERVIEW_STRIDE + 1);
+    assert!(events_total.div_ceil(safe.stride) <= MAX_DISPLAYED_EVENTS_PER_POLARITY);
+
+    let selected = DisplayCoverage {
+        start_us: 1_000_000,
+        end_us_exclusive: 1_001_000,
+        stride: 1,
+    };
+    assert_eq!(capacity_safe_overview(&input, selected), selected);
+}

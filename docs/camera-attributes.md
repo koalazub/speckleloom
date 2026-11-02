@@ -72,7 +72,7 @@ The native EVK4 capability profile publishes the `u8` representation separately 
 
 ## Outside the camera-attribute matrix
 
-Display configuration has no camera `AttributeId`: `target_fps=30`, `accumulation_ms=50`, `sampling_policy=ReplaceLatest`, `display_mode=Manual`, and `display_preset=Balanced` are host preview policy only. They do not write sensor registers; display-only requests preserve the acknowledged sensor shadow. [N5]
+Display configuration has no camera `AttributeId`: `target_fps=120` by host display capability (up to 240 for external displays), `accumulation_ms=50`, `sampling_policy=ReplaceLatest`, `display_mode=Manual`, and `display_preset=Balanced` are host preview policy only. They do not write sensor registers; display-only requests preserve the acknowledged sensor shadow. [N5]
 
 The native crate has no user setters/readback for AFK, STC/Trail, activity filtering, rectangular ROI, Trigger Out or sensor-polarity filtering. Some AFK/STC/Trail register writes are fixed at startup and therefore are not configurable controls. Event polarity in `NativeEvent` and replay polarity filtering are software behavior, not sensor programming. Capability flags `NoiseFilter` and `AntiFlicker` are `NotImplemented`; `AutoExposure` is `NotDeviceFeature`. SDK support for a feature on some sensor does not add a setter to the pinned native crate. [N2, N3, N5, P2, P3, P4]
 

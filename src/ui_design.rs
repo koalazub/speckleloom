@@ -2,85 +2,105 @@
 use crate::capture_protocol::Source;
 use crate::process_supervisor::{Phase, Snapshot};
 use crate::session_diagnostics::{DiagnosticKind, SessionDiagnostic};
-use gpui::WindowAppearance;
+use gpui::{Div, ParentElement, SharedString, Styled, WindowAppearance, div, px};
 
 pub const DEFAULT_WIDTH: f32 = 1100.0;
 pub const DEFAULT_HEIGHT: f32 = 800.0;
 pub const MIN_WIDTH: f32 = 640.0;
 pub const MIN_HEIGHT: f32 = 480.0;
-pub const FONT_SIZE: f32 = 14.0;
+pub const FONT_SIZE: f32 = 13.0;
 
+pub const TITLE_TEXT_REM: f32 = 1.0625;
+pub const SECTION_TEXT_REM: f32 = 0.9375;
+pub const BODY_TEXT_REM: f32 = 0.8125;
+pub const CAPTION_TEXT_REM: f32 = 0.6875;
+pub const TITLE_LINE_HEIGHT_REM: f32 = 1.375;
+pub const SECTION_LINE_HEIGHT_REM: f32 = 1.25;
+pub const BODY_LINE_HEIGHT_REM: f32 = 1.125;
+pub const CAPTION_LINE_HEIGHT_REM: f32 = 1.0;
+pub const CONTROL_MIN_HEIGHT: f32 = 28.0;
+pub const PRIMARY_CONTROL_MIN_HEIGHT: f32 = 32.0;
+pub const QUIET_CONTROL_MIN_HEIGHT: f32 = 28.0;
+
+pub const SYSTEM_FONT_FAMILY: &str = ".SystemUIFont";
 pub const METRIC_FONT_SIZE: f32 = 13.0;
-pub const METRIC_FONT_FAMILY: &str = "Menlo";
-pub const SETUP_SIDEBAR_WIDTH: f32 = 260.0;
-pub const MIN_PREVIEW_COLUMN_WIDTH: f32 = 440.0;
-pub const VIEWPORT_INSET: f32 = 12.0;
-pub const MAIN_COLUMN_GAP: f32 = 16.0;
+pub const METRIC_FONT_FAMILY: &str = "SF Mono";
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const VIEWPORT_INSET: f32 = SPACE_MD;
+pub const RAIL_MIN_WIDTH: f32 = 140.0;
+#[cfg(test)]
+pub const CENTER_MIN_WIDTH: f32 = 220.0;
+pub const RAIL_DEFAULT_WIDTH: f32 = 280.0;
+pub const COLUMN_GUTTER_WIDTH: f32 = 10.0;
+pub const COLLAPSED_RAIL_WIDTH: f32 = 30.0;
+pub const RAIL_DIVIDER_WIDTH: f32 = 1.0;
+pub const ICON_BUTTON_MIN_SIZE: f32 = 24.0;
+pub const PREVIEW_FLEX_WEIGHT: f32 = 5.0;
+pub const MIN_PREVIEW_HEIGHT: f32 = 240.0;
+pub const PREVIEW_PANE_BORDER: f32 = 2.0;
+pub const RAIL_CONTROL_GAP: f32 = SPACE_SM;
+pub const RAIL_SECTION_GAP: f32 = SPACE_MD;
+pub const TIMELINE_TRACK_HEIGHT: f32 = 36.0;
+pub const REPLAY_PLAY_CONTROL_WIDTH: f32 = 150.0;
+pub const REPLAY_STEP_BACK_WIDTH: f32 = 104.0;
+pub const REPLAY_STEP_FORWARD_WIDTH: f32 = 122.0;
+pub const REPLAY_SPEED_MENU_WIDTH: f32 = 64.0;
+pub const REPLAY_TIME_UNIT_MENU_WIDTH: f32 = 84.0;
+pub const REPLAY_TIME_UNIT_CLOCK_WIDTH: f32 = 68.0;
+pub const REPLAY_TIME_UNIT_WIDTH: f32 = 44.0;
+pub const REPLAY_RATE_WIDTH: f32 = 48.0;
+pub const FILTER_CHAIN_MAX_HEIGHT: f32 = 200.0;
+pub const SETTINGS_PREFERRED_WIDTH_RATIO: f32 = 0.45;
+pub const SETTINGS_PREFERRED_HEIGHT_RATIO: f32 = 0.8;
+pub const SETTINGS_MIN_WIDTH: f32 = 420.0;
+pub const SETTINGS_MIN_HEIGHT: f32 = 360.0;
+pub const SETTINGS_MAX_WIDTH: f32 = 720.0;
+pub const SETTINGS_MAX_HEIGHT: f32 = 820.0;
+pub const MIN_SPLIT_VIEWPORT_WIDTH: f32 = 740.0;
+pub const MIN_SHELL_VIEWPORT_WIDTH: f32 = MIN_SPLIT_VIEWPORT_WIDTH;
+pub const MIN_SHELL_VIEWPORT_HEIGHT: f32 = MIN_PREVIEW_HEIGHT + 220.0;
 
-pub const MIN_SINGLE_ROW_TOOLBAR_WIDTH: f32 = 960.0;
-pub const COMPACT_TOOLBAR_HEIGHT: f32 = 166.0;
-pub const SINGLE_ROW_TOOLBAR_HEIGHT: f32 = 108.0;
-pub const PREVIEW_CARD_CHROME_HEIGHT: f32 = 170.0;
-pub const COMPACT_PREVIEW_CARD_CHROME_HEIGHT: f32 = 137.0;
-pub const MIN_PREVIEW_HEIGHT: f32 = 96.0;
-pub const MIN_TELEMETRY_SUMMARY_HEIGHT: f32 = 47.0;
-pub const MIN_SESSION_STATUS_HEIGHT: f32 = 21.0;
-pub const SESSION_STATUS_GAP: f32 = 12.0;
-pub const MAX_PREVIEW_HEIGHT: f32 = 420.0;
-pub const MIN_SPLIT_VIEWPORT_WIDTH: f32 =
-    SETUP_SIDEBAR_WIDTH + MIN_PREVIEW_COLUMN_WIDTH + MAIN_COLUMN_GAP + 2.0 * VIEWPORT_INSET;
-pub const MIN_SPLIT_VIEWPORT_HEIGHT: f32 = COMPACT_TOOLBAR_HEIGHT
-    + PREVIEW_CARD_CHROME_HEIGHT
-    + MIN_PREVIEW_HEIGHT
-    + MIN_TELEMETRY_SUMMARY_HEIGHT
-    + MIN_SESSION_STATUS_HEIGHT
-    + SESSION_STATUS_GAP
-    + 2.0 * VIEWPORT_INSET;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CaptureLayout {
-    pub side_panel: bool,
-    pub preview_height: f32,
-    pub compact_preview: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellLayout {
+    pub rails: bool,
 }
 
-pub fn capture_layout(viewport_width: f32, viewport_height: f32) -> CaptureLayout {
-    let side_panel =
-        viewport_width >= MIN_SPLIT_VIEWPORT_WIDTH && viewport_height >= MIN_SPLIT_VIEWPORT_HEIGHT;
-    let compact_preview = viewport_height < MIN_SPLIT_VIEWPORT_HEIGHT;
-    let toolbar_height = if viewport_width >= MIN_SINGLE_ROW_TOOLBAR_WIDTH {
-        SINGLE_ROW_TOOLBAR_HEIGHT
-    } else {
-        COMPACT_TOOLBAR_HEIGHT
-    };
-    let preview_chrome = if compact_preview {
-        COMPACT_PREVIEW_CARD_CHROME_HEIGHT
-    } else {
-        PREVIEW_CARD_CHROME_HEIGHT
-    };
-    let content_width = (viewport_width - 2.0 * VIEWPORT_INSET).max(0.0);
-    let preview_column_width = if side_panel {
-        (content_width - SETUP_SIDEBAR_WIDTH - MAIN_COLUMN_GAP).max(0.0)
-    } else {
-        content_width
-    };
-    let available_preview_height = (viewport_height
-        - toolbar_height
-        - preview_chrome
-        - MIN_TELEMETRY_SUMMARY_HEIGHT
-        - MIN_SESSION_STATUS_HEIGHT
-        - SESSION_STATUS_GAP
-        - 2.0 * VIEWPORT_INSET)
-        .max(MIN_PREVIEW_HEIGHT);
-    let preview_height = (viewport_height * 0.42)
-        .min(available_preview_height)
-        .min(preview_column_width * 0.75)
-        .clamp(MIN_PREVIEW_HEIGHT, MAX_PREVIEW_HEIGHT);
-    CaptureLayout {
-        side_panel,
-        preview_height,
-        compact_preview,
+pub fn shell_layout(viewport_width: f32, viewport_height: f32) -> ShellLayout {
+    ShellLayout {
+        rails: viewport_width >= MIN_SHELL_VIEWPORT_WIDTH
+            && viewport_height > MIN_SHELL_VIEWPORT_HEIGHT,
     }
+}
+
+pub fn single_line(text: impl Into<SharedString>) -> Div {
+    div()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .child(text.into())
+}
+
+pub fn text_stack() -> Div {
+    div().w_full().min_w(px(0.)).flex().flex_col().gap_1()
+}
+
+pub fn action_row() -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonTone {
+    Primary,
+    Secondary,
+    Danger,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +115,7 @@ pub struct Palette {
     pub accent: u32,
     pub on_accent: u32,
     pub danger: u32,
+    pub on_danger: u32,
     pub warning: u32,
     pub success: u32,
     pub disabled: u32,
@@ -115,6 +136,7 @@ impl Palette {
                 accent: 0x9bc3ff,
                 on_accent: 0x10233e,
                 danger: 0xffb5b5,
+                on_danger: 0x2b0b0e,
                 warning: 0xfcd34d,
                 success: 0x86efac,
                 disabled: 0x2b3038,
@@ -131,11 +153,45 @@ impl Palette {
                 accent: 0x1755ac,
                 on_accent: 0xffffff,
                 danger: 0xa72732,
+                on_danger: 0xffffff,
                 warning: 0x92400e,
                 success: 0x166534,
                 disabled: 0xe5e8ed,
                 disabled_text: 0x596476,
             },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameraHardwareState {
+    Unknown,
+    Searching,
+    Detected,
+    Unsupported,
+    NotFound,
+    Failed,
+}
+
+impl CameraHardwareState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "○ Camera hardware not checked",
+            Self::Searching => "◌ Checking for camera…",
+            Self::Detected => "● Camera detected",
+            Self::Unsupported => "○ Unsupported camera",
+            Self::NotFound => "○ No camera detected",
+            Self::Failed => "! Camera check failed",
+        }
+    }
+
+    pub fn color(self, palette: Palette) -> u32 {
+        match self {
+            Self::Unknown | Self::NotFound => palette.secondary,
+            Self::Searching => palette.accent,
+            Self::Detected => palette.success,
+            Self::Unsupported => palette.warning,
+            Self::Failed => palette.danger,
         }
     }
 }
@@ -174,21 +230,21 @@ impl CameraConnectionState {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Disconnected => "○ Camera disconnected",
-            Self::Connecting => "◌ Connecting camera…",
-            Self::Connected => "● Camera connected",
-            Self::Disconnecting => "◌ Disconnecting camera…",
-            Self::Failed => "! Camera connection failed",
+            Self::Disconnected => "○ Preview stopped",
+            Self::Connecting => "◌ Opening camera…",
+            Self::Connected => "● Camera preview running",
+            Self::Disconnecting => "◌ Stopping camera…",
+            Self::Failed => "! Camera preview failed",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Disconnected => "Connect the camera over USB, then choose Connect camera.",
-            Self::Connecting => "Opening the camera. Connection is not confirmed yet.",
-            Self::Connected => "The camera is open. Select to view camera controls.",
-            Self::Disconnecting => "Finishing the session and releasing the camera.",
-            Self::Failed => "Review connection details, check USB access, then retry.",
+            Self::Disconnected => "Start the preview to see live events.",
+            Self::Connecting => "Opening the camera. Wait for the preview to start.",
+            Self::Connected => "Preview frames update as events arrive.",
+            Self::Disconnecting => "Releasing the camera. This takes a moment.",
+            Self::Failed => "Check the details, then try the camera again.",
         }
     }
 
@@ -202,25 +258,249 @@ impl CameraConnectionState {
     }
 }
 
+pub const OPEN_RECORDING_LABEL: &str = "Open Recording…";
+pub const REPLAY_FROM_START_LABEL: &str = "↺ Replay from Start";
+pub const LOOP_REPLAY_LABEL: &str = "↻ Loop";
+pub const STOP_REPLAY_LABEL: &str = "Stop Replay";
+pub const STOPPING_REPLAY_LABEL: &str = "Stopping Replay…";
+pub const OPEN_RECORDING_STOPPING_REASON: &str = "Wait for the replay to stop.";
+pub const OPEN_RECORDING_RECORDING_REASON: &str =
+    "Stop Recording before opening another recording.";
+pub const LOOP_REPLAY_FAILED_REASON: &str = "Loop is unavailable after a replay failure.";
+pub const SESSION_CLOSING_REASON: &str = "The session is closing.";
+pub const STOPPING_PREVIEW_REASON: &str = "Wait for the preview to stop.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionAvailability {
+    Hidden,
+    Enabled,
+    Disabled(&'static str),
+}
+
+impl ActionAvailability {
+    pub fn is_visible(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+
+    pub fn blocked_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Disabled(reason) => Some(reason),
+            Self::Hidden | Self::Enabled => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayStage {
+    Idle,
+    Loading,
+    Running,
+    Stopping,
+    Failed,
+    Completed,
+}
+
+impl ReplayStage {
+    pub fn from_phase(phase: &Phase) -> Self {
+        match phase {
+            Phase::Idle => Self::Idle,
+            Phase::Starting => Self::Loading,
+            Phase::Running => Self::Running,
+            Phase::Stopping => Self::Stopping,
+            Phase::Error => Self::Failed,
+            Phase::Completed => Self::Completed,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Loading | Self::Running | Self::Stopping)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrimaryAction {
+    StartCamera,
+    StartSynthetic,
+    StopPreview,
+    StoppingPreview,
+    OpenRecording,
+    ReplayRecording,
+    StopReplay,
+    StoppingReplay,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellActions {
+    pub primary_action: PrimaryAction,
+    pub primary_label: &'static str,
+    pub primary: ActionAvailability,
+    pub replay_stage: Option<ReplayStage>,
+    pub open_recording: ActionAvailability,
+    pub replay_restart: ActionAvailability,
+    pub replay_loop: ActionAvailability,
+    pub replay_loop_checked: bool,
+    pub focus: ActionAvailability,
+}
+
+impl ShellActions {
+    pub fn new(
+        selected_source: Source,
+        phase: &Phase,
+        has_image: bool,
+        closing: bool,
+        replay_loaded: bool,
+        replay_looping: bool,
+    ) -> Self {
+        Self::new_with_recording(
+            selected_source,
+            phase,
+            has_image,
+            closing,
+            replay_loaded,
+            replay_looping,
+            false,
+        )
+    }
+
+    pub fn new_with_recording(
+        selected_source: Source,
+        phase: &Phase,
+        has_image: bool,
+        closing: bool,
+        replay_loaded: bool,
+        replay_looping: bool,
+        recording_active: bool,
+    ) -> Self {
+        let focus = if has_image && !closing {
+            ActionAvailability::Enabled
+        } else {
+            ActionAvailability::Hidden
+        };
+        if selected_source == Source::Replay {
+            let stage = ReplayStage::from_phase(phase);
+            let (primary_action, primary_label) = match stage {
+                ReplayStage::Loading | ReplayStage::Running => {
+                    (PrimaryAction::StopReplay, STOP_REPLAY_LABEL)
+                }
+                ReplayStage::Stopping => (PrimaryAction::StoppingReplay, STOPPING_REPLAY_LABEL),
+                ReplayStage::Idle | ReplayStage::Completed if replay_loaded => {
+                    (PrimaryAction::ReplayRecording, REPLAY_FROM_START_LABEL)
+                }
+                ReplayStage::Idle | ReplayStage::Completed | ReplayStage::Failed => {
+                    (PrimaryAction::OpenRecording, OPEN_RECORDING_LABEL)
+                }
+            };
+            let open_recording = if !closing
+                && (stage.is_active() || primary_action == PrimaryAction::ReplayRecording)
+            {
+                ActionAvailability::Enabled
+            } else {
+                ActionAvailability::Hidden
+            };
+            let replay_restart = if !closing
+                && replay_loaded
+                && !stage.is_active()
+                && primary_action != PrimaryAction::ReplayRecording
+            {
+                ActionAvailability::Enabled
+            } else {
+                ActionAvailability::Hidden
+            };
+            let replay_loop = if !replay_loaded {
+                ActionAvailability::Hidden
+            } else if closing {
+                ActionAvailability::Disabled(SESSION_CLOSING_REASON)
+            } else if stage == ReplayStage::Failed {
+                ActionAvailability::Disabled(LOOP_REPLAY_FAILED_REASON)
+            } else if stage == ReplayStage::Stopping {
+                ActionAvailability::Disabled(OPEN_RECORDING_STOPPING_REASON)
+            } else {
+                ActionAvailability::Enabled
+            };
+            let primary = if closing {
+                ActionAvailability::Disabled(SESSION_CLOSING_REASON)
+            } else if primary_action == PrimaryAction::StoppingReplay {
+                ActionAvailability::Disabled(OPEN_RECORDING_STOPPING_REASON)
+            } else {
+                ActionAvailability::Enabled
+            };
+            Self {
+                primary_action,
+                primary_label,
+                primary,
+                replay_stage: Some(stage),
+                open_recording,
+                replay_restart,
+                replay_loop,
+                replay_loop_checked: replay_loaded && replay_looping,
+                focus,
+            }
+        } else {
+            let (primary_action, primary_label) = match phase {
+                Phase::Starting | Phase::Running => (PrimaryAction::StopPreview, "Stop Preview"),
+                Phase::Stopping => (PrimaryAction::StoppingPreview, "Stopping Preview…"),
+                _ if selected_source == Source::Camera => {
+                    (PrimaryAction::StartCamera, "Start Camera Preview")
+                }
+                _ => (PrimaryAction::StartSynthetic, "Start Synthetic Preview"),
+            };
+            let open_recording = if closing {
+                ActionAvailability::Hidden
+            } else if recording_active {
+                ActionAvailability::Disabled(OPEN_RECORDING_RECORDING_REASON)
+            } else {
+                ActionAvailability::Enabled
+            };
+            let primary = if closing {
+                ActionAvailability::Disabled(SESSION_CLOSING_REASON)
+            } else if primary_action == PrimaryAction::StoppingPreview {
+                ActionAvailability::Disabled(STOPPING_PREVIEW_REASON)
+            } else {
+                ActionAvailability::Enabled
+            };
+            Self {
+                primary_action,
+                primary_label,
+                primary,
+                replay_stage: None,
+                open_recording,
+                replay_restart: ActionAvailability::Hidden,
+                replay_loop: ActionAvailability::Hidden,
+                replay_loop_checked: false,
+                focus,
+            }
+        }
+    }
+}
+
 pub fn primary_action_label(source: Source, active: bool, stopping: bool) -> &'static str {
-    if stopping {
-        if source == Source::Replay {
-            "Stopping replay…"
-        } else {
-            "Flushing…"
-        }
+    let phase = if stopping {
+        Phase::Stopping
     } else if active {
-        if source == Source::Replay {
-            "Stop replay"
-        } else {
-            "Stop preview"
-        }
-    } else if source == Source::Replay {
-        "Open recording for replay…"
-    } else if source == Source::Camera {
-        "Connect camera"
+        Phase::Running
     } else {
-        "Start synthetic preview"
+        Phase::Idle
+    };
+    ShellActions::new(source, &phase, false, false, false, false).primary_label
+}
+
+pub fn source_description(source: Source) -> &'static str {
+    match source {
+        Source::Camera => "Preview a connected event camera. Recording stays separate.",
+        Source::Synthetic => "Preview generated test events without a camera.",
+        Source::Replay => "Open an MCAP or raw EVT3 recording.",
+    }
+}
+
+pub fn source_prompt(source: Source) -> &'static str {
+    match source {
+        Source::Camera => "Start the camera preview to see live events.",
+        Source::Synthetic => "Start the synthetic preview to see test events.",
+        Source::Replay => "Open a recording.",
     }
 }
 
@@ -238,15 +518,6 @@ pub fn phase_label(source: Source, phase: &Phase) -> &'static str {
         (false, Phase::Completed) => "Preview stopped",
         (false, Phase::Error) => "Preview failed",
     }
-}
-
-pub fn primary_action_enabled(
-    camera_selected: bool,
-    device_available: bool,
-    active: bool,
-    stopping: bool,
-) -> bool {
-    !stopping && (active || !camera_selected || device_available)
 }
 
 pub fn is_wide(width: f32) -> bool {
@@ -296,7 +567,7 @@ mod tests {
         snapshot.phase = Phase::Error;
         snapshot.session_errors.push(SessionDiagnostic::from_worker(
             "camera_unavailable",
-            "EVK4: device not found",
+            "event camera: device not found",
         ));
         assert_eq!(
             CameraConnectionState::from_snapshot(&snapshot),
@@ -315,6 +586,44 @@ mod tests {
         assert_eq!(
             CameraConnectionState::from_snapshot(&snapshot),
             CameraConnectionState::Disconnected
+        );
+    }
+
+    #[test]
+    fn camera_hardware_state_stays_separate_from_preview_state() {
+        let palette = Palette::for_appearance(WindowAppearance::Dark);
+        for hardware in [
+            CameraHardwareState::Unknown,
+            CameraHardwareState::Searching,
+            CameraHardwareState::Detected,
+            CameraHardwareState::Unsupported,
+            CameraHardwareState::NotFound,
+            CameraHardwareState::Failed,
+        ] {
+            assert!(!hardware.label().is_empty());
+            assert_ne!(
+                hardware.label(),
+                CameraConnectionState::Disconnected.label()
+            );
+        }
+        assert_eq!(
+            CameraHardwareState::Detected.color(palette),
+            palette.success
+        );
+        assert_eq!(
+            CameraHardwareState::Unsupported.color(palette),
+            palette.warning
+        );
+        assert_eq!(CameraHardwareState::Failed.color(palette), palette.danger);
+        assert!(
+            !CameraConnectionState::Disconnected
+                .label()
+                .contains("disconnected")
+        );
+        assert!(
+            !CameraConnectionState::Disconnected
+                .description()
+                .contains("USB")
         );
     }
 
@@ -348,6 +657,7 @@ mod tests {
                 }
             }
             assert!(contrast(p.on_accent, p.accent) >= 4.5);
+            assert!(contrast(p.on_danger, p.danger) >= 4.5);
             assert!(contrast(p.disabled_text, p.disabled) >= 4.5);
         }
     }
@@ -365,64 +675,239 @@ mod tests {
     }
 
     #[test]
-    fn preview_height_stays_bounded_by_available_width_and_height() {
-        let minimum = capture_layout(MIN_WIDTH, MIN_HEIGHT);
-        let laptop = capture_layout(DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        let tall = capture_layout(DEFAULT_WIDTH, 1200.0);
-        assert!((MIN_PREVIEW_HEIGHT..=MAX_PREVIEW_HEIGHT).contains(&minimum.preview_height));
-        assert!(minimum.compact_preview);
-        assert!(!laptop.compact_preview);
-        assert!((laptop.preview_height - 336.0).abs() < 0.01);
-        assert_eq!(tall.preview_height, MAX_PREVIEW_HEIGHT);
-        assert!(capture_layout(DEFAULT_WIDTH, 360.0).preview_height < laptop.preview_height);
-        let wide_short = capture_layout(1280.0, MIN_HEIGHT);
-        assert!(!wide_short.side_panel);
-        assert!(wide_short.compact_preview);
-        assert!(wide_short.preview_height >= MIN_PREVIEW_HEIGHT);
-    }
-
-    #[test]
     fn primary_action_tracks_source_and_capture_phase() {
         assert_eq!(
             primary_action_label(Source::Camera, false, false),
-            "Connect camera"
+            "Start Camera Preview"
         );
         assert_eq!(
             primary_action_label(Source::Synthetic, false, false),
-            "Start synthetic preview"
+            "Start Synthetic Preview"
         );
         assert_eq!(
             primary_action_label(Source::Synthetic, true, false),
-            "Stop preview"
+            "Stop Preview"
         );
         assert_eq!(
             primary_action_label(Source::Camera, false, true),
-            "Flushing…"
+            "Stopping Preview…"
         );
         assert_eq!(
             primary_action_label(Source::Replay, true, false),
-            "Stop replay"
+            "Stop Replay"
         );
         assert_eq!(
             primary_action_label(Source::Replay, false, true),
-            "Stopping replay…"
+            "Stopping Replay…"
         );
         assert_eq!(
             primary_action_label(Source::Replay, false, false),
-            "Open recording for replay…"
+            OPEN_RECORDING_LABEL
         );
-        assert!(!primary_action_enabled(true, false, false, false));
-        assert!(primary_action_enabled(false, false, false, false));
-        assert!(primary_action_enabled(true, false, true, false));
-        assert!(!primary_action_enabled(false, true, true, true));
     }
 
     #[test]
-    fn split_layout_requires_both_width_and_height_content_to_fit() {
-        assert!(!capture_layout(MIN_WIDTH, DEFAULT_HEIGHT).side_panel);
-        assert!(!capture_layout(DEFAULT_WIDTH, MIN_SPLIT_VIEWPORT_HEIGHT - 1.0).side_panel);
-        assert!(capture_layout(MIN_SPLIT_VIEWPORT_WIDTH, MIN_SPLIT_VIEWPORT_HEIGHT).side_panel);
-        assert!(capture_layout(DEFAULT_WIDTH, DEFAULT_HEIGHT).side_panel);
+    fn replay_without_a_recording_offers_open_from_idle_failed_and_completed() {
+        for phase in [Phase::Idle, Phase::Error, Phase::Completed] {
+            let actions = ShellActions::new(Source::Replay, &phase, false, false, false, false);
+            assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
+            assert_eq!(actions.primary_label, OPEN_RECORDING_LABEL);
+            assert!(actions.primary.is_enabled());
+            assert!(!actions.open_recording.is_visible());
+            assert!(!actions.replay_restart.is_visible());
+            assert!(!actions.replay_loop.is_visible());
+            assert!(!actions.focus.is_visible());
+        }
+    }
+
+    #[test]
+    fn completed_replay_keeps_the_recording_and_offers_replay_from_start() {
+        let actions =
+            ShellActions::new(Source::Replay, &Phase::Completed, false, false, true, false);
+        assert_eq!(actions.primary_action, PrimaryAction::ReplayRecording);
+        assert_eq!(actions.primary_label, REPLAY_FROM_START_LABEL);
+        assert!(actions.primary.is_enabled());
+        assert!(actions.open_recording.is_visible());
+        assert!(actions.open_recording.is_enabled());
+        assert!(!actions.replay_restart.is_visible());
+        assert!(actions.replay_loop.is_visible());
+        assert!(actions.replay_loop.is_enabled());
+        assert!(!actions.replay_loop_checked);
+        assert!(!actions.focus.is_visible());
+    }
+
+    #[test]
+    fn failed_replay_opens_another_recording_and_disables_loop() {
+        let actions = ShellActions::new(Source::Replay, &Phase::Error, false, false, true, false);
+        assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
+        assert_eq!(actions.primary_label, OPEN_RECORDING_LABEL);
+        assert!(actions.primary.is_enabled());
+        assert!(!actions.open_recording.is_visible());
+        assert!(actions.replay_restart.is_visible());
+        assert!(actions.replay_restart.is_enabled());
+        assert!(actions.replay_loop.is_visible());
+        assert!(!actions.replay_loop.is_enabled());
+        assert_eq!(
+            actions.replay_loop.blocked_reason(),
+            Some(LOOP_REPLAY_FAILED_REASON)
+        );
+    }
+
+    #[test]
+    fn replay_running_keeps_stop_primary_and_loops_until_the_worker_ends() {
+        for phase in [Phase::Starting, Phase::Running] {
+            let actions = ShellActions::new(Source::Replay, &phase, true, false, true, true);
+            assert_eq!(actions.replay_stage, Some(ReplayStage::from_phase(&phase)));
+            assert_eq!(actions.primary_action, PrimaryAction::StopReplay);
+            assert_eq!(actions.primary_label, STOP_REPLAY_LABEL);
+            assert!(actions.primary.is_enabled());
+            assert!(actions.open_recording.is_visible());
+            assert!(actions.open_recording.is_enabled());
+            assert_eq!(actions.open_recording.blocked_reason(), None);
+            assert!(!actions.replay_restart.is_visible());
+            assert!(actions.replay_loop.is_visible());
+            assert!(actions.replay_loop.is_enabled());
+            assert!(actions.replay_loop_checked);
+            assert!(actions.focus.is_visible());
+        }
+    }
+
+    #[test]
+    fn replay_stopping_disables_every_secondary_action_until_the_worker_exits() {
+        let actions = ShellActions::new(Source::Replay, &Phase::Stopping, true, false, true, false);
+        assert_eq!(actions.primary_action, PrimaryAction::StoppingReplay);
+        assert_eq!(actions.primary_label, STOPPING_REPLAY_LABEL);
+        assert!(!actions.primary.is_enabled());
+        assert!(actions.open_recording.is_visible());
+        assert!(actions.open_recording.is_enabled());
+        assert_eq!(actions.open_recording.blocked_reason(), None);
+        assert!(!actions.replay_restart.is_visible());
+        assert!(actions.replay_loop.is_visible());
+        assert!(!actions.replay_loop.is_enabled());
+        assert_eq!(
+            actions.replay_loop.blocked_reason(),
+            Some(OPEN_RECORDING_STOPPING_REASON)
+        );
+    }
+
+    #[test]
+    fn focus_view_requires_an_image_and_no_pending_close() {
+        for phase in [
+            Phase::Idle,
+            Phase::Starting,
+            Phase::Running,
+            Phase::Stopping,
+            Phase::Error,
+            Phase::Completed,
+        ] {
+            assert!(
+                ShellActions::new(Source::Replay, &phase, true, false, false, false)
+                    .focus
+                    .is_visible(),
+                "replay focus availability for {phase:?}"
+            );
+            for source in [Source::Camera, Source::Synthetic] {
+                assert!(
+                    ShellActions::new(source, &phase, true, false, false, false)
+                        .focus
+                        .is_visible(),
+                    "capture focus availability for {source:?} {phase:?}"
+                );
+            }
+            for source in [Source::Replay, Source::Camera, Source::Synthetic] {
+                assert!(
+                    !ShellActions::new(source, &phase, false, false, false, false)
+                        .focus
+                        .is_visible(),
+                    "focus without an image for {source:?} {phase:?}"
+                );
+                assert!(
+                    !ShellActions::new(source, &phase, true, true, false, false)
+                        .focus
+                        .is_visible(),
+                    "focus while closing for {source:?} {phase:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closing_disables_the_primary_but_keeps_loop_visible_and_disabled() {
+        let actions = ShellActions::new(Source::Replay, &Phase::Running, true, true, true, false);
+        assert!(!actions.primary.is_enabled());
+        assert_eq!(
+            actions.primary.blocked_reason(),
+            Some(SESSION_CLOSING_REASON)
+        );
+        assert!(!actions.open_recording.is_visible());
+        assert!(!actions.replay_restart.is_visible());
+        assert!(actions.replay_loop.is_visible());
+        assert!(!actions.replay_loop.is_enabled());
+        assert_eq!(
+            actions.replay_loop.blocked_reason(),
+            Some(SESSION_CLOSING_REASON)
+        );
+        assert!(!actions.focus.is_visible());
+        let completed =
+            ShellActions::new(Source::Replay, &Phase::Completed, false, true, true, true);
+        assert_eq!(completed.primary_action, PrimaryAction::ReplayRecording);
+        assert!(!completed.primary.is_enabled());
+        assert!(!completed.open_recording.is_visible());
+        assert!(completed.replay_loop.is_visible());
+        assert!(!completed.replay_loop.is_enabled());
+        let camera = ShellActions::new(Source::Camera, &Phase::Idle, false, true, false, false);
+        assert!(!camera.primary.is_enabled());
+        assert_eq!(camera.primary_label, "Start Camera Preview");
+        assert!(!camera.open_recording.is_visible());
+        assert!(!camera.focus.is_visible());
+    }
+
+    #[test]
+    fn open_recording_is_available_from_every_source_without_an_active_session() {
+        for source in [Source::Camera, Source::Synthetic] {
+            for phase in [Phase::Idle, Phase::Completed, Phase::Error] {
+                let actions = ShellActions::new(source, &phase, false, false, false, false);
+                assert!(actions.open_recording.is_visible(), "{source:?} {phase:?}");
+                assert!(actions.open_recording.is_enabled(), "{source:?} {phase:?}");
+                assert_eq!(actions.replay_stage, None);
+                assert!(!actions.replay_restart.is_visible());
+                assert!(!actions.replay_loop.is_visible());
+                assert!(!actions.focus.is_visible());
+            }
+            for phase in [Phase::Starting, Phase::Running, Phase::Stopping] {
+                let actions = ShellActions::new(source, &phase, true, false, false, false);
+                assert!(actions.open_recording.is_visible(), "{source:?} {phase:?}");
+                assert!(actions.open_recording.is_enabled(), "{source:?} {phase:?}");
+            }
+            let recording = ShellActions::new_with_recording(
+                source,
+                &Phase::Running,
+                true,
+                false,
+                false,
+                false,
+                true,
+            );
+            assert!(recording.open_recording.is_visible());
+            assert!(!recording.open_recording.is_enabled());
+            assert_eq!(
+                recording.open_recording.blocked_reason(),
+                Some(OPEN_RECORDING_RECORDING_REASON)
+            );
+        }
+        for phase in [Phase::Idle, Phase::Completed, Phase::Error] {
+            let actions = ShellActions::new(Source::Replay, &phase, false, false, false, false);
+            assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
+            assert!(actions.primary.is_enabled());
+        }
+    }
+
+    #[test]
+    fn shell_layout_stacks_below_the_supported_rail_width() {
+        assert!(!shell_layout(640.0, 480.0).rails);
+        assert!(!shell_layout(739.0, 900.0).rails);
+        assert!(shell_layout(740.0, 900.0).rails);
+        assert!(shell_layout(1200.0, 600.0).rails);
     }
 
     #[test]

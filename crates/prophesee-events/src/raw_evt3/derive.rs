@@ -1,0 +1,1536 @@
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use flatbuffers::FlatBufferBuilder;
+use mcap::{
+    Attachment, Compression, WriteOptions, Writer as McapWriter,
+    records::{MessageHeader, Metadata},
+};
+use native_raw_evt3::{
+    AttachmentKind, CONTAINER_NAME, CompletionMarker, ContainerHeader, ContainerVersion,
+    EMPTY_MANIFEST_VALUE, EvidenceManifest, RawEvt3Attachment, RawEvt3Stream, RawEvt3StreamItem,
+    RawEvt3StreamSummary, SourceKind,
+};
+use native_stream_types::{
+    MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger,
+    recording_context::{CONTEXT_METADATA_NAME, ContextValue, RecordingContext},
+};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+use crate::wire;
+
+use super::{
+    checkpoint::{CheckpointBinding, CheckpointIndex},
+    decode::{DEFAULT_CHECKPOINT_INTERVAL_BLOCKS, Evt3Decoder, SensorClockSeed},
+    rates::{DerivedRates, RATE_PAYLOAD_MAX_BYTES},
+    sidecar::{CheckpointSidecarError, checkpoint_sidecar_path, write_checkpoint_sidecar},
+    source::hash_file,
+};
+
+use native_stream_types::mcap_contract::{
+    EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, FRAME_CHANNEL, MESSAGE_ENCODING,
+    RATE_CHANNEL, TRIGGER_CHANNEL,
+};
+
+const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
+const TRIGGER_SCHEMA_NAME: &str = TRIGGER_CHANNEL.schema_name;
+const RATE_SCHEMA_NAME: &str = RATE_CHANNEL.schema_name;
+const FRAME_SCHEMA_NAME: &str = FRAME_CHANNEL.schema_name;
+const EVENT_SCHEMA_DATA: &[u8] = EVENT_CHANNEL.schema;
+const TRIGGER_SCHEMA_DATA: &[u8] = TRIGGER_CHANNEL.schema;
+const RATE_SCHEMA_DATA: &[u8] = RATE_CHANNEL.schema;
+const FRAME_SCHEMA_DATA: &[u8] = FRAME_CHANNEL.schema;
+const CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
+pub const DERIVATION_VERSION: &str = "raw-evt3-to-mcap-v1";
+const DECODER_IDENTITY: &str = "neuromorphic-drivers-0.17.0-evt3";
+const INCOMPLETE_SUFFIX: &str = ".incomplete";
+const BENCH_PREFIX: &str = "bench.";
+const CONFIGURATION_PREFIX: &str = "recording_configuration.";
+const CONTEXT_PREFIX: &str = "recording_context.";
+const RAW_MANIFEST_CHUNK_FIELDS: usize = 32;
+const MAX_COMPLETION_PACKET_BYTES: usize = 64 * 1024;
+const CONFIGURATION_STATE_ATTACHMENT_NAME: &str = "configuration-state.pcapmsg";
+const DEVICE_CAPABILITIES_ATTACHMENT_NAME: &str = "device-capabilities.pcapmsg";
+const ATTACHMENT_MEDIA_TYPE: &str = "application/x-flatbuffers";
+const CONFIGURATION_ACKNOWLEDGED_STATUS: &str = "configuration_acknowledged_application_status";
+const ATTACHMENTS_REPRODUCED: &str = "reproduced_from_raw_evt3_evidence_v2";
+const ATTACHMENTS_PARTIAL: &str = "partial_from_raw_evt3_evidence_v2";
+const ATTACHMENTS_ABSENT: &str = "absent_from_raw_evt3_evidence_v2";
+const ATTACHMENTS_LEGACY: &str = "unavailable_in_raw_evt3_evidence_v1";
+const DECLARATIONS_RECONCILED: &str = "reconciled_from_container_attachments";
+const DECLARATIONS_STRIPPED: &str = "stripped_legacy_v1";
+
+#[derive(Debug, thiserror::Error)]
+pub enum DerivationError {
+    #[error("raw EVT3 checkpoint interval must be positive")]
+    ZeroCheckpointInterval,
+    #[error("raw EVT3 container and derived output cannot be the same path")]
+    SamePath,
+    #[error("derived MCAP destination already exists: {path}")]
+    OutputExists { path: PathBuf },
+    #[error("derived MCAP incomplete marker already exists: {path}")]
+    OutputMarkerExists { path: PathBuf },
+    #[error(transparent)]
+    Source(#[from] super::source::RawEvt3ReadError),
+    #[error(transparent)]
+    Raw(#[from] native_raw_evt3::RawEvt3Error),
+    #[error(transparent)]
+    Decode(#[from] super::decode::Evt3DecodeError),
+    #[error(transparent)]
+    CheckpointSidecar(#[from] CheckpointSidecarError),
+    #[error("derived checkpoint sidecar already exists: {path}")]
+    CheckpointSidecarExists { path: PathBuf },
+    #[error("derived checkpoint sidecar path would replace the raw EVT3 container: {path}")]
+    CheckpointSidecarIsContainer { path: PathBuf },
+    #[error(transparent)]
+    Publication(#[from] OutputReservationError),
+    #[error("raw EVT3 replay-source containers cannot be derived as native capture MCAP")]
+    ReplaySource,
+    #[error(
+        "raw EVT3 {kind} attachment is named {actual:?}; the established MCAP attachment name is {expected:?}"
+    )]
+    AttachmentNameMismatch {
+        kind: &'static str,
+        actual: String,
+        expected: &'static str,
+    },
+    #[error(
+        "raw EVT3 container block sequence {found} does not follow the expected {expected}; strict derivation requires a contiguous recovered recording"
+    )]
+    SequenceDiscontinuity { expected: u64, found: u64 },
+    #[error("raw EVT3 block summary disagrees with decoded records")]
+    BlockSummaryMismatch,
+    #[error("raw EVT3 sensor width exceeds uint16")]
+    SensorWidthOverflow,
+    #[error("raw EVT3 sensor height exceeds uint16")]
+    SensorHeightOverflow,
+    #[error("{message}")]
+    Detail { message: String },
+}
+
+impl DerivationError {
+    fn detail(message: impl Into<String>) -> Self {
+        Self::Detail {
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for DerivationError {
+    fn from(message: String) -> Self {
+        Self::detail(message)
+    }
+}
+
+impl From<&str> for DerivationError {
+    fn from(message: &str) -> Self {
+        Self::detail(message.to_owned())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OutputReservationError {
+    #[error("derived MCAP destination already exists: {path}")]
+    DestinationExists { path: PathBuf },
+    #[error("cannot create derived-output incomplete marker {path}: {source}")]
+    MarkerCreate {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot write incomplete marker: {source}")]
+    MarkerWrite {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot sync incomplete marker: {source}")]
+    MarkerSync {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot create derived MCAP output {path}: {source}")]
+    OutputCreate {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot remove derived-output incomplete marker {path}: {source}")]
+    MarkerRemove {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot sync derived-output directory: {source}")]
+    DirectorySync {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot prepare derived-output incomplete marker {path}: {message}{cleanup}")]
+    MarkerPreparation {
+        path: PathBuf,
+        message: String,
+        cleanup: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivationOptions {
+    pub checkpoint_interval_blocks: u32,
+}
+
+impl Default for DerivationOptions {
+    fn default() -> Self {
+        Self {
+            checkpoint_interval_blocks: DEFAULT_CHECKPOINT_INTERVAL_BLOCKS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawDerivationReport {
+    pub output: PathBuf,
+    pub container_name: String,
+    pub container_version: u16,
+    pub container_sha256: String,
+    pub container_bytes: u64,
+    pub session_id: String,
+    pub source_kind: String,
+    pub source_model: String,
+    pub source_name: String,
+    pub source_serial: String,
+    pub created_unix_ns: u64,
+    pub completed_unix_ns: u64,
+    pub capture_elapsed_seconds: f64,
+    pub block_count: u64,
+    pub evt3_payload_bytes: u64,
+    pub completion_payload_crc32: u32,
+    pub manifest_entry_count: usize,
+    pub attachment_count: usize,
+    pub reproduced_attachments: Vec<String>,
+    pub unavailable_attachments: Vec<String>,
+    pub event_count: u64,
+    pub trigger_count: u64,
+    pub first_event_us: Option<u64>,
+    pub last_event_us: Option<u64>,
+    pub first_trigger_us: Option<u64>,
+    pub last_trigger_us: Option<u64>,
+    pub first_receipt_unix_ns: Option<u64>,
+    pub last_receipt_unix_ns: Option<u64>,
+    pub checkpoint_index: CheckpointIndex,
+    pub checkpoint_sidecar: PathBuf,
+    pub checkpoint_sidecar_bytes: u64,
+    pub resynchronisations: u64,
+    pub suppressed_events: u64,
+    pub suppressed_triggers: u64,
+    pub sensor_clock_seed_source: &'static str,
+    pub sensor_clock_seed_us: Option<u64>,
+    pub output_bytes: u64,
+}
+
+struct DerivedProvenance {
+    bench: BTreeMap<String, String>,
+    configuration: BTreeMap<String, String>,
+    context: Option<BTreeMap<String, String>>,
+    raw_manifest: BTreeMap<String, String>,
+    device_attachment: Vec<u8>,
+    attachments: Vec<DerivedAttachment>,
+    unavailable_attachments: Vec<String>,
+    attachment_evidence: &'static str,
+    provenance_declarations: &'static str,
+    manifest_entry_count: usize,
+}
+
+struct DerivedAttachment {
+    name: &'static str,
+    data: Vec<u8>,
+}
+
+struct DeclaredAttachment {
+    attachment: Option<DerivedAttachment>,
+    evidence: Option<crate::ProvenanceAttachment>,
+    declarations: Vec<(&'static str, String)>,
+}
+
+struct ChannelIds {
+    events: u16,
+    triggers: u16,
+    rates: u16,
+}
+
+pub fn derive_raw_evt3_container(
+    container: &Path,
+    output: &Path,
+    options: &DerivationOptions,
+) -> Result<RawDerivationReport, DerivationError> {
+    if options.checkpoint_interval_blocks == 0 {
+        return Err(DerivationError::ZeroCheckpointInterval);
+    }
+    if container == output {
+        return Err(DerivationError::SamePath);
+    }
+    if output.exists() {
+        return Err(DerivationError::OutputExists {
+            path: output.to_path_buf(),
+        });
+    }
+    let marker = marker_path(output);
+    if fs::symlink_metadata(&marker).is_ok() {
+        return Err(DerivationError::OutputMarkerExists { path: marker });
+    }
+    let sidecar = checkpoint_sidecar_path(output);
+    if sidecar == container {
+        return Err(DerivationError::CheckpointSidecarIsContainer { path: sidecar });
+    }
+    if fs::symlink_metadata(&sidecar).is_ok() {
+        return Err(DerivationError::CheckpointSidecarExists { path: sidecar });
+    }
+    let stream = RawEvt3Stream::open(container)?;
+    let provenance = build_provenance(stream.header(), stream.manifest(), stream.attachments())?;
+    let source_sha256 = hash_file(container)?;
+    let header = stream.header().clone();
+    let (mut guard, file) = OutputReservation::reserve(output)?;
+    let (mut report, committed_file) =
+        write_derivation(&header, stream, source_sha256, &provenance, options, file)?;
+    committed_file
+        .sync_all()
+        .map_err(|error| format!("cannot sync derived MCAP output: {error}"))?;
+    drop(committed_file);
+    write_checkpoint_sidecar(&sidecar, &report.checkpoint_index)?;
+    if let Err(error) = guard.commit() {
+        let cleanup = remove_sidecar(&sidecar);
+        if !cleanup.is_empty() {
+            return Err(DerivationError::detail(format!("{error}{cleanup}")));
+        }
+        return Err(error.into());
+    }
+    report.output = output.to_path_buf();
+    report.checkpoint_sidecar = sidecar.clone();
+    report.checkpoint_sidecar_bytes = fs::metadata(&sidecar)
+        .map_err(|error| format!("cannot inspect derived checkpoint sidecar: {error}"))?
+        .len();
+    let output_bytes = fs::metadata(output)
+        .map_err(|error| format!("cannot inspect derived MCAP output: {error}"))?
+        .len();
+    Ok(RawDerivationReport {
+        output_bytes,
+        ..report
+    })
+}
+
+fn remove_sidecar(path: &Path) -> String {
+    match fs::remove_file(path) {
+        Ok(()) => String::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => format!(
+            "; cannot remove checkpoint sidecar {}: {error}",
+            path.display()
+        ),
+    }
+}
+
+struct DerivedBlockWriter<'a> {
+    writer: &'a mut McapWriter<File>,
+    channels: &'a ChannelIds,
+    scratch: &'a mut Vec<u8>,
+    rate_payload: &'a mut Vec<u8>,
+    rates: &'a mut DerivedRates,
+    sequence: &'a mut u32,
+}
+
+impl DerivedBlockWriter<'_> {
+    fn write_block(
+        &mut self,
+        events: &[NativeEvent],
+        triggers: &[NativeTrigger],
+        log_time: u64,
+    ) -> Result<(), DerivationError> {
+        let writer = &mut *self.writer;
+        let channels = self.channels;
+        let scratch = &mut *self.scratch;
+        let rate_payload = &mut *self.rate_payload;
+        let rates = &mut *self.rates;
+        let sequence = &mut *self.sequence;
+        write_events(writer, channels.events, events, scratch, sequence, log_time)?;
+        write_triggers(
+            writer,
+            channels.triggers,
+            triggers,
+            scratch,
+            sequence,
+            log_time,
+        )?;
+        rates.add(events, triggers, rate_payload, |payload| {
+            write_message(writer, channels.rates, payload, sequence, log_time)
+        })?;
+        Ok(())
+    }
+}
+
+fn write_derivation(
+    header: &ContainerHeader,
+    mut stream: RawEvt3Stream,
+    source_sha256: [u8; 32],
+    provenance: &DerivedProvenance,
+    options: &DerivationOptions,
+    file: File,
+) -> Result<(RawDerivationReport, File), DerivationError> {
+    let width = u16::try_from(header.geometry.width_px)
+        .map_err(|_| DerivationError::SensorWidthOverflow)?;
+    let height = u16::try_from(header.geometry.height_px)
+        .map_err(|_| DerivationError::SensorHeightOverflow)?;
+    let mut writer = McapWriter::with_options(file, writer_options())
+        .map_err(|error| format!("cannot initialize derived MCAP writer: {error}"))?;
+    let channels = write_initial_records(&mut writer, provenance, header.created_unix_ns)?;
+    let manifest_sensor_clock = stream.manifest().sensor_clock_start()?;
+    let mut decoder = Evt3Decoder::with_sensor_clock(
+        width,
+        height,
+        options.checkpoint_interval_blocks,
+        manifest_sensor_clock,
+    )?;
+    let mut time_basis = match manifest_sensor_clock {
+        Some(start) => TimeBasis::Seeded(SensorClockSeed::Manifest(start)),
+        None => TimeBasis::AwaitingFirstBlock,
+    };
+    let mut events = Vec::new();
+    let mut triggers = Vec::new();
+    let mut scratch =
+        Vec::with_capacity(EVENT_HEADER_BYTES + MAX_NATIVE_BATCH_EVENTS * EVENT_RECORD_BYTES);
+    let mut rate_payload = Vec::with_capacity(RATE_PAYLOAD_MAX_BYTES);
+    let mut rates = DerivedRates::default();
+    let mut sequence = 0_u32;
+    let mut last_log_time = header.created_unix_ns;
+    let mut expected_sequence = 0_u64;
+    let stream_summary = {
+        let mut block_writer = DerivedBlockWriter {
+            writer: &mut writer,
+            channels: &channels,
+            scratch: &mut scratch,
+            rate_payload: &mut rate_payload,
+            rates: &mut rates,
+            sequence: &mut sequence,
+        };
+        loop {
+            let item = stream.next_item()?;
+            match item {
+                Some(RawEvt3StreamItem::Block(block)) => {
+                    let block: super::source::RawBlock = block.into();
+                    if block.sequence != expected_sequence {
+                        return Err(DerivationError::SequenceDiscontinuity {
+                            expected: expected_sequence,
+                            found: block.sequence,
+                        });
+                    }
+                    if matches!(time_basis, TimeBasis::AwaitingFirstBlock) {
+                        time_basis = TimeBasis::Seeded(
+                            decoder
+                                .seed_from_first_block(&block.payload)?
+                                .map(SensorClockSeed::FirstBlock)
+                                .unwrap_or(SensorClockSeed::None),
+                        );
+                    }
+                    expected_sequence = expected_sequence
+                        .checked_add(1)
+                        .ok_or_else(|| "raw EVT3 block sequence exceeds uint64".to_string())?;
+                    let summary = decoder.decode_block(&block, &mut events, &mut triggers)?;
+                    if summary.events != events.len() || summary.triggers != triggers.len() {
+                        return Err(DerivationError::BlockSummaryMismatch);
+                    }
+                    last_log_time = block.receipt_unix_ns;
+                    block_writer.write_block(&events, &triggers, last_log_time)?;
+                }
+                Some(RawEvt3StreamItem::Complete(_)) => break stream.finish()?,
+                None => {
+                    return Err(DerivationError::detail(
+                        "raw EVT3 stream ended without a completion record",
+                    ));
+                }
+            }
+        }
+    };
+    decoder.capture_final_checkpoint()?;
+    let completion = stream_summary.completion;
+    let capture_elapsed_seconds = completion_elapsed_seconds(header, &completion)?;
+    rates.finish(&mut rate_payload, |payload| {
+        write_message(
+            &mut writer,
+            channels.rates,
+            payload,
+            &mut sequence,
+            last_log_time,
+        )
+    })?;
+    let event_count = decoder.events_total();
+    let trigger_count = decoder.triggers_total();
+    let mut run_stats = BTreeMap::new();
+    run_stats.insert("events_total".into(), event_count.to_string());
+    run_stats.insert("triggers_total".into(), trigger_count.to_string());
+    run_stats.insert("sensor_width".into(), header.geometry.width_px.to_string());
+    run_stats.insert(
+        "sensor_height".into(),
+        header.geometry.height_px.to_string(),
+    );
+    rates.append_metadata(&mut run_stats);
+    writer
+        .write_metadata(&Metadata {
+            name: "run_stats".into(),
+            metadata: run_stats,
+        })
+        .map_err(|error| format!("cannot write derived run statistics: {error}"))?;
+    writer
+        .write_metadata(&Metadata {
+            name: "raw_derivation".into(),
+            metadata: derivation_metadata(
+                &stream_summary,
+                source_sha256,
+                provenance,
+                &decoder,
+                &rates,
+                options,
+                capture_elapsed_seconds,
+            ),
+        })
+        .map_err(|error| format!("cannot write raw derivation metadata: {error}"))?;
+    let completion_log_time = completion.completed_unix_ns.max(last_log_time);
+    writer
+        .attach(&Attachment {
+            log_time: completion_log_time,
+            create_time: completion_log_time,
+            name: "completion.pcapmsg".into(),
+            media_type: "application/x-flatbuffers".into(),
+            data: Cow::Owned(encode_session_finished(
+                event_count,
+                capture_elapsed_seconds,
+            )?),
+        })
+        .map_err(|error| format!("cannot write derived completion attachment: {error}"))?;
+    writer
+        .finish()
+        .map_err(|error| format!("cannot finalize derived MCAP summary: {error}"))?;
+    let mut file = writer.into_inner();
+    file.flush()
+        .map_err(|error| format!("cannot flush derived MCAP output: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("cannot sync derived MCAP output: {error}"))?;
+    let report = RawDerivationReport {
+        output: PathBuf::new(),
+        sensor_clock_seed_source: match time_basis {
+            TimeBasis::Seeded(seed) => seed.source(),
+            TimeBasis::AwaitingFirstBlock => SensorClockSeed::None.source(),
+        },
+        sensor_clock_seed_us: match time_basis {
+            TimeBasis::Seeded(seed) => seed
+                .value()
+                .map(native_raw_evt3::SensorClockStartMicros::get),
+            TimeBasis::AwaitingFirstBlock => None,
+        },
+        container_name: ContainerVersion::from_code(header.version).map_or_else(
+            || CONTAINER_NAME.to_owned(),
+            |version| version.container_name().to_owned(),
+        ),
+        container_version: header.version,
+        container_sha256: hex_bytes(&source_sha256),
+        container_bytes: stream_summary.file_bytes,
+        session_id: hex_bytes(&header.session_id),
+        source_kind: header.source.kind.as_str().to_owned(),
+        source_model: header.source.model.as_str().to_owned(),
+        source_name: header.source.name.clone(),
+        source_serial: header.source.serial.clone(),
+        created_unix_ns: header.created_unix_ns,
+        completed_unix_ns: completion.completed_unix_ns,
+        capture_elapsed_seconds,
+        block_count: stream_summary.block_count,
+        evt3_payload_bytes: stream_summary.payload_bytes,
+        completion_payload_crc32: completion.payload_crc32,
+        manifest_entry_count: stream_summary.manifest.len(),
+        attachment_count: stream_summary.attachments.len(),
+        reproduced_attachments: provenance
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.to_owned())
+            .collect(),
+        unavailable_attachments: provenance.unavailable_attachments.clone(),
+        event_count,
+        trigger_count,
+        first_event_us: decoder.first_event_us(),
+        last_event_us: decoder.last_event_us(),
+        first_trigger_us: decoder.first_trigger_us(),
+        last_trigger_us: decoder.last_trigger_us(),
+        first_receipt_unix_ns: stream_summary.first_receipt_unix_ns,
+        last_receipt_unix_ns: stream_summary.last_receipt_unix_ns,
+        checkpoint_index: bound_checkpoint_index(&stream_summary, source_sha256, &decoder),
+        checkpoint_sidecar: PathBuf::new(),
+        checkpoint_sidecar_bytes: 0,
+        resynchronisations: decoder.resynchronisations(),
+        suppressed_events: decoder.suppressed_events(),
+        suppressed_triggers: decoder.suppressed_triggers(),
+        output_bytes: 0,
+    };
+    Ok((report, file))
+}
+
+fn bound_checkpoint_index(
+    summary: &RawEvt3StreamSummary,
+    source_sha256: [u8; 32],
+    decoder: &Evt3Decoder,
+) -> CheckpointIndex {
+    let mut index = decoder.checkpoint_index().clone();
+    index.set_binding(CheckpointBinding {
+        container_bytes: summary.file_bytes,
+        container_sha256: source_sha256,
+        session_id: summary.header.session_id,
+    });
+    index
+}
+
+fn complete_context_fields(
+    mut fields: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let text_fields = [
+        "skin_sample",
+        "calibration_reference",
+        "reference_channel",
+        "rig_identity",
+        "profile_identity",
+        "profile_sha256",
+    ];
+    let quantity_fields = ["drift_rate", "contact_force", "contact_timing"];
+    for field in text_fields {
+        if !fields.contains_key(&format!("{field}.value"))
+            && fields
+                .get(&format!("{field}.state"))
+                .is_some_and(|state| matches!(state.as_str(), "unknown" | "not_applicable"))
+        {
+            fields.insert(format!("{field}.value"), String::new());
+        }
+    }
+    for field in quantity_fields {
+        let absent = fields
+            .get(&format!("{field}.state"))
+            .is_some_and(|state| matches!(state.as_str(), "unknown" | "not_applicable"));
+        if absent {
+            fields.entry(format!("{field}.value")).or_default();
+            fields
+                .entry(format!("{field}.unit"))
+                .or_insert_with(|| "unspecified".into());
+        }
+    }
+    fields
+}
+
+fn build_provenance(
+    header: &ContainerHeader,
+    manifest: &EvidenceManifest,
+    raw_attachments: &[RawEvt3Attachment],
+) -> Result<DerivedProvenance, DerivationError> {
+    let mut bench = BTreeMap::new();
+    let mut configuration = BTreeMap::new();
+    let mut context_fields = BTreeMap::new();
+    let mut raw_manifest = BTreeMap::new();
+    for (key, value) in manifest.entries() {
+        let value = decode_manifest_value(value);
+        if let Some(key) = key.strip_prefix(BENCH_PREFIX) {
+            bench.insert(key.to_owned(), value.clone());
+        } else if let Some(key) = key.strip_prefix(CONFIGURATION_PREFIX) {
+            configuration.insert(key.to_owned(), value.clone());
+        } else if let Some(key) = key.strip_prefix(CONTEXT_PREFIX) {
+            context_fields.insert(key.to_owned(), value.clone());
+        }
+        raw_manifest.insert(key.to_owned(), value);
+    }
+    if bench.len() > 32 {
+        return Err("raw EVT3 bench metadata exceeds 32 fields".into());
+    }
+    if configuration.len() > 32 {
+        return Err("raw EVT3 recording configuration exceeds 32 fields".into());
+    }
+    let width = header.geometry.width_px.to_string();
+    let height = header.geometry.height_px.to_string();
+    for (key, expected) in [("sensor_width", width), ("sensor_height", height)] {
+        if let Some(value) = bench.get(key) {
+            let parsed = value
+                .parse::<u32>()
+                .map_err(|error| format!("raw EVT3 bench {key} is invalid: {error}"))?;
+            let expected = expected.parse::<u32>().expect("geometry text");
+            if parsed != expected {
+                return Err(format!(
+                    "raw EVT3 bench {key} {parsed} disagrees with container geometry {expected}"
+                )
+                .into());
+            }
+        } else {
+            bench.insert(key.to_owned(), expected);
+        }
+    }
+    for (key, expected) in [
+        ("schema_version", "1"),
+        ("sensor_time_unit", "microseconds"),
+        ("sensor_time_domain", "sensor_clock"),
+        ("source_kind", header.source.kind.as_str()),
+    ] {
+        if let Some(value) = bench.get(key) {
+            if value != expected {
+                return Err(format!("raw EVT3 bench {key} {value:?} is not {expected:?}").into());
+            }
+        } else {
+            bench.insert(key.to_owned(), expected.to_owned());
+        }
+    }
+    let session_id = hex_bytes(&header.session_id);
+    bench
+        .entry("capture_id".into())
+        .or_insert_with(|| format!("raw-{session_id}"));
+    bench
+        .entry("started_at_utc".into())
+        .or_insert(format_started_at_utc(header.created_unix_ns)?);
+    let context_fields = complete_context_fields(context_fields);
+    let context = if context_fields.is_empty() {
+        None
+    } else {
+        let context = RecordingContext::from_metadata(&context_fields)?;
+        context.validate()?;
+        mirror_context(&mut bench, &context);
+        Some(context_fields)
+    };
+    bench
+        .entry("biases".into())
+        .or_insert_with(|| "unknown".into());
+    bench
+        .entry("contrast_threshold_setting".into())
+        .or_insert_with(|| "unknown".into());
+    let acknowledged_declaration = configuration
+        .get(CONFIGURATION_ACKNOWLEDGED_STATUS)
+        .filter(|value| matches!(value.as_str(), "available" | "unavailable"))
+        .cloned();
+    let declares_attachments = ContainerVersion::from_code(header.version)
+        .is_some_and(ContainerVersion::supports_attachments);
+    let mut attachments = Vec::new();
+    let mut unavailable_attachments = vec![
+        CONFIGURATION_STATE_ATTACHMENT_NAME.to_owned(),
+        DEVICE_CAPABILITIES_ATTACHMENT_NAME.to_owned(),
+    ];
+    let mut configuration_evidence = None;
+    let mut capabilities_evidence = None;
+    let mut attachment_evidence = ATTACHMENTS_LEGACY;
+    let mut provenance_declarations = DECLARATIONS_STRIPPED;
+    if declares_attachments {
+        unavailable_attachments.clear();
+        let configuration_state = declared_attachment(
+            raw_attachments,
+            AttachmentKind::ConfigurationState,
+            CONFIGURATION_STATE_ATTACHMENT_NAME,
+            "configuration_state_status",
+            "configuration_state_sha256",
+            "configuration_state_missing_reason",
+        )?;
+        let device_capabilities = declared_attachment(
+            raw_attachments,
+            AttachmentKind::DeviceCapabilities,
+            DEVICE_CAPABILITIES_ATTACHMENT_NAME,
+            "device_capabilities_status",
+            "device_capabilities_sha256",
+            "device_capabilities_missing_reason",
+        )?;
+        let configuration_state_available = configuration_state.evidence.is_some();
+        let acknowledged = if configuration_state_available {
+            acknowledged_declaration.unwrap_or_else(|| "unavailable".to_owned())
+        } else {
+            "unavailable".to_owned()
+        };
+        for key in crate::RECORDING_PROVENANCE_KEYS
+            .iter()
+            .chain(crate::LEGACY_RECORDING_PROVENANCE_KEYS.iter())
+        {
+            configuration.remove(*key);
+        }
+        for (key, value) in configuration_state
+            .declarations
+            .iter()
+            .chain(device_capabilities.declarations.iter())
+        {
+            configuration.insert((*key).to_owned(), value.clone());
+        }
+        configuration.insert(CONFIGURATION_ACKNOWLEDGED_STATUS.to_owned(), acknowledged);
+        if configuration.len() > 32 {
+            return Err("raw EVT3 recording configuration exceeds 32 fields".into());
+        }
+        for attachment in [
+            configuration_state.attachment,
+            device_capabilities.attachment,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            attachments.push(attachment);
+        }
+        if configuration_state.evidence.is_none() {
+            unavailable_attachments.push(CONFIGURATION_STATE_ATTACHMENT_NAME.to_owned());
+        }
+        if device_capabilities.evidence.is_none() {
+            unavailable_attachments.push(DEVICE_CAPABILITIES_ATTACHMENT_NAME.to_owned());
+        }
+        configuration_evidence = configuration_state.evidence;
+        capabilities_evidence = device_capabilities.evidence;
+        attachment_evidence = match (
+            configuration_evidence.is_some(),
+            capabilities_evidence.is_some(),
+        ) {
+            (true, true) => ATTACHMENTS_REPRODUCED,
+            (false, false) => ATTACHMENTS_ABSENT,
+            _ => ATTACHMENTS_PARTIAL,
+        };
+        provenance_declarations = DECLARATIONS_RECONCILED;
+    } else {
+        for key in crate::RECORDING_PROVENANCE_KEYS
+            .iter()
+            .chain(crate::LEGACY_RECORDING_PROVENANCE_KEYS.iter())
+        {
+            configuration.remove(*key);
+        }
+    }
+    crate::validate_recording_provenance(
+        Some(&configuration),
+        configuration_evidence.as_ref(),
+        capabilities_evidence.as_ref(),
+    )?;
+    let device_attachment = encode_device_attachment(header)?;
+    Ok(DerivedProvenance {
+        bench,
+        configuration,
+        context,
+        raw_manifest,
+        device_attachment,
+        attachments,
+        unavailable_attachments,
+        attachment_evidence,
+        provenance_declarations,
+        manifest_entry_count: manifest.len(),
+    })
+}
+
+fn declared_attachment(
+    attachments: &[RawEvt3Attachment],
+    kind: AttachmentKind,
+    mcap_name: &'static str,
+    status_key: &'static str,
+    sha256_key: &'static str,
+    missing_reason_key: &'static str,
+) -> Result<DeclaredAttachment, DerivationError> {
+    let Some(attachment) = attachments
+        .iter()
+        .find(|attachment| attachment.kind == kind)
+    else {
+        return Ok(DeclaredAttachment {
+            attachment: None,
+            evidence: None,
+            declarations: vec![
+                (status_key, "unavailable".to_owned()),
+                (sha256_key, "unavailable".to_owned()),
+                (
+                    missing_reason_key,
+                    "not_available_at_recording_start".to_owned(),
+                ),
+            ],
+        });
+    };
+    if attachment.name != mcap_name {
+        return Err(DerivationError::AttachmentNameMismatch {
+            kind: kind.as_str(),
+            actual: attachment.name.clone(),
+            expected: mcap_name,
+        });
+    }
+    let evidence =
+        crate::provenance_attachment(mcap_name, ATTACHMENT_MEDIA_TYPE, &attachment.payload)?;
+    Ok(DeclaredAttachment {
+        attachment: Some(DerivedAttachment {
+            name: mcap_name,
+            data: attachment.payload.clone(),
+        }),
+        evidence: Some(evidence.clone()),
+        declarations: vec![
+            (status_key, "available".to_owned()),
+            (sha256_key, evidence.sha256),
+            (missing_reason_key, "not_applicable".to_owned()),
+        ],
+    })
+}
+
+fn mirror_context(bench: &mut BTreeMap<String, String>, context: &RecordingContext) {
+    bench.entry("research_trial".into()).or_insert_with(|| {
+        if context.intent.as_str() == "research_declared" {
+            "True".into()
+        } else {
+            "False".into()
+        }
+    });
+    bench
+        .entry("calibration".into())
+        .or_insert_with(|| context.calibration_status.as_str().to_owned());
+    bench
+        .entry("skin_sample".into())
+        .or_insert_with(|| match &context.skin_sample {
+            ContextValue::Known(value) => value.clone(),
+            value => value.state_name().to_owned(),
+        });
+    bench
+        .entry("loading_mode".into())
+        .or_insert_with(|| context.loading_mode.as_str().to_owned());
+    bench
+        .entry("drift_rate_setting".into())
+        .or_insert_with(|| declared_quantity_setting(&context.drift_rate));
+    bench
+        .entry("contact_force_setting".into())
+        .or_insert_with(|| declared_quantity_setting(&context.contact_force));
+    bench
+        .entry("contact_timing_setting".into())
+        .or_insert_with(|| declared_quantity_setting(&context.contact_timing));
+}
+
+fn decode_manifest_value(value: &str) -> String {
+    if value == EMPTY_MANIFEST_VALUE {
+        String::new()
+    } else {
+        value.to_owned()
+    }
+}
+
+enum TimeBasis {
+    Seeded(SensorClockSeed),
+    AwaitingFirstBlock,
+}
+
+fn declared_quantity_setting(
+    quantity: &ContextValue<native_stream_types::recording_context::ContextQuantity>,
+) -> String {
+    let ContextValue::Known(quantity) = quantity else {
+        return quantity.state_name().into();
+    };
+    let value = format!("{:?}", quantity.value);
+    let value = match value.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let exponent: i32 = exponent.parse().expect("formatted finite float exponent");
+            format!("{mantissa}e{exponent:+03}")
+        }
+        None => value,
+    };
+    format!("{value} {}", quantity.unit.as_str())
+}
+
+fn format_started_at_utc(unix_ns: u64) -> Result<String, String> {
+    let timestamp = i128::from(unix_ns);
+    OffsetDateTime::from_unix_timestamp_nanos(timestamp)
+        .map_err(|error| format!("raw EVT3 creation time is not a valid UNIX timestamp: {error}"))?
+        .format(&Rfc3339)
+        .map_err(|error| format!("cannot format raw EVT3 creation time: {error}"))
+}
+
+fn completion_elapsed_seconds(
+    header: &ContainerHeader,
+    completion: &CompletionMarker,
+) -> Result<f64, String> {
+    let elapsed_ns = completion
+        .completed_unix_ns
+        .checked_sub(header.created_unix_ns)
+        .ok_or_else(|| {
+            "raw EVT3 completion timestamp precedes the container creation time".to_string()
+        })?;
+    Ok(elapsed_ns as f64 / 1_000_000_000.0)
+}
+
+fn writer_options() -> WriteOptions {
+    WriteOptions::new()
+        .profile("")
+        .library("Prophesee Capture")
+        .compression(Some(Compression::Zstd))
+        .chunk_size(Some(CHUNK_SIZE_BYTES))
+        .disable_seeking(false)
+        .compression_level(1)
+        .compression_threads(0)
+        .use_chunks(true)
+        .emit_summary_records(true)
+        .emit_summary_offsets(true)
+        .emit_statistics(true)
+        .emit_message_indexes(true)
+        .emit_chunk_indexes(true)
+        .emit_attachment_indexes(true)
+        .emit_metadata_indexes(true)
+        .repeat_channels(true)
+        .repeat_schemas(true)
+        .calculate_chunk_crcs(true)
+        .calculate_data_section_crc(true)
+        .calculate_summary_section_crc(true)
+        .calculate_attachment_crcs(true)
+}
+
+fn write_initial_records(
+    writer: &mut McapWriter<File>,
+    provenance: &DerivedProvenance,
+    log_time: u64,
+) -> Result<ChannelIds, String> {
+    let schemas = [
+        ("/events", EVENT_SCHEMA_NAME, EVENT_SCHEMA_DATA),
+        ("/triggers", TRIGGER_SCHEMA_NAME, TRIGGER_SCHEMA_DATA),
+        ("/dsp/rates", RATE_SCHEMA_NAME, RATE_SCHEMA_DATA),
+        ("/dsp/frames", FRAME_SCHEMA_NAME, FRAME_SCHEMA_DATA),
+    ];
+    let mut events = None;
+    let mut triggers = None;
+    let mut rates = None;
+    for (topic, schema_name, schema_data) in schemas {
+        let schema_id = writer
+            .add_schema(schema_name, MESSAGE_ENCODING, schema_data)
+            .map_err(|error| error.to_string())?;
+        let channel_id = writer
+            .add_channel(schema_id, topic, MESSAGE_ENCODING, &BTreeMap::new())
+            .map_err(|error| error.to_string())?;
+        match topic {
+            "/events" => events = Some(channel_id),
+            "/triggers" => triggers = Some(channel_id),
+            "/dsp/rates" => rates = Some(channel_id),
+            _ => {}
+        }
+    }
+    writer
+        .write_metadata(&Metadata {
+            name: "bench".into(),
+            metadata: provenance.bench.clone(),
+        })
+        .map_err(|error| error.to_string())?;
+    if let Some(context) = &provenance.context {
+        writer
+            .write_metadata(&Metadata {
+                name: CONTEXT_METADATA_NAME.into(),
+                metadata: context.clone(),
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    writer
+        .write_metadata(&Metadata {
+            name: "recording_configuration".into(),
+            metadata: provenance.configuration.clone(),
+        })
+        .map_err(|error| error.to_string())?;
+    for (index, chunk) in raw_manifest_chunks(&provenance.raw_manifest).enumerate() {
+        writer
+            .write_metadata(&Metadata {
+                name: format!("raw_manifest_{index}"),
+                metadata: chunk,
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    writer
+        .attach(&Attachment {
+            log_time,
+            create_time: log_time,
+            name: "device.pcapmsg".into(),
+            media_type: "application/x-flatbuffers".into(),
+            data: Cow::Borrowed(provenance.device_attachment.as_slice()),
+        })
+        .map_err(|error| error.to_string())?;
+    for attachment in &provenance.attachments {
+        writer
+            .attach(&Attachment {
+                log_time,
+                create_time: log_time,
+                name: attachment.name.into(),
+                media_type: ATTACHMENT_MEDIA_TYPE.into(),
+                data: Cow::Borrowed(attachment.data.as_slice()),
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(ChannelIds {
+        events: events.ok_or_else(|| "derived /events channel was not registered".to_string())?,
+        triggers: triggers
+            .ok_or_else(|| "derived /triggers channel was not registered".to_string())?,
+        rates: rates.ok_or_else(|| "derived /dsp/rates channel was not registered".to_string())?,
+    })
+}
+
+fn raw_manifest_chunks(
+    entries: &BTreeMap<String, String>,
+) -> impl Iterator<Item = BTreeMap<String, String>> + '_ {
+    entries
+        .iter()
+        .fold(
+            Vec::new(),
+            |mut chunks: Vec<BTreeMap<String, String>>, (key, value)| {
+                if chunks
+                    .last()
+                    .is_none_or(|chunk| chunk.len() == RAW_MANIFEST_CHUNK_FIELDS)
+                {
+                    chunks.push(BTreeMap::new());
+                }
+                chunks
+                    .last_mut()
+                    .expect("chunk was just created")
+                    .insert(key.clone(), value.clone());
+                chunks
+            },
+        )
+        .into_iter()
+}
+
+fn write_events(
+    writer: &mut McapWriter<File>,
+    channel_id: u16,
+    events: &[NativeEvent],
+    scratch: &mut Vec<u8>,
+    sequence: &mut u32,
+    log_time: u64,
+) -> Result<(), String> {
+    let mut start = 0;
+    while start < events.len() {
+        let base_timestamp = events[start].t_us;
+        let end = event_fragment_end(events, start);
+        let count = u32::try_from(end - start)
+            .map_err(|error| format!("derived event fragment count is invalid: {error}"))?;
+        scratch.clear();
+        scratch.extend_from_slice(b"EVB1");
+        scratch.extend_from_slice(&count.to_le_bytes());
+        scratch.extend_from_slice(&base_timestamp.to_le_bytes());
+        for event in &events[start..end] {
+            let delta = event
+                .t_us
+                .checked_sub(base_timestamp)
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| "derived event delta exceeds EVB1 uint32".to_string())?;
+            scratch.extend_from_slice(&delta.to_le_bytes());
+            scratch.extend_from_slice(&event.x.to_le_bytes());
+            scratch.extend_from_slice(&event.y.to_le_bytes());
+            scratch.push(u8::from(event.on));
+            scratch.push(0);
+        }
+        write_message(writer, channel_id, scratch, sequence, log_time)?;
+        start = end;
+    }
+    Ok(())
+}
+
+fn write_triggers(
+    writer: &mut McapWriter<File>,
+    channel_id: u16,
+    triggers: &[NativeTrigger],
+    scratch: &mut Vec<u8>,
+    sequence: &mut u32,
+    log_time: u64,
+) -> Result<(), String> {
+    let mut start = 0;
+    while start < triggers.len() {
+        let end = start
+            .saturating_add(MAX_NATIVE_BATCH_EVENTS)
+            .min(triggers.len());
+        let count = u32::try_from(end - start)
+            .map_err(|error| format!("derived trigger fragment count is invalid: {error}"))?;
+        scratch.clear();
+        scratch.extend_from_slice(b"TRG1");
+        scratch.extend_from_slice(&count.to_le_bytes());
+        for trigger in &triggers[start..end] {
+            scratch.extend_from_slice(&trigger.t_us.to_le_bytes());
+            scratch.push(trigger.id);
+            scratch.push(u8::from(trigger.rising));
+        }
+        write_message(writer, channel_id, scratch, sequence, log_time)?;
+        start = end;
+    }
+    Ok(())
+}
+
+fn event_fragment_end(events: &[NativeEvent], start: usize) -> usize {
+    let base_timestamp = events[start].t_us;
+    let max_end = start
+        .saturating_add(MAX_NATIVE_BATCH_EVENTS)
+        .min(events.len());
+    let mut end = start + 1;
+    while end < max_end && events[end].t_us.saturating_sub(base_timestamp) <= u64::from(u32::MAX) {
+        end += 1;
+    }
+    end
+}
+
+fn write_message(
+    writer: &mut McapWriter<File>,
+    channel_id: u16,
+    data: &[u8],
+    sequence: &mut u32,
+    log_time: u64,
+) -> Result<(), String> {
+    let next_sequence = sequence
+        .checked_add(1)
+        .ok_or_else(|| "derived MCAP message sequence exceeds uint32".to_string())?;
+    writer
+        .write_to_known_channel(
+            &MessageHeader {
+                channel_id,
+                sequence: *sequence,
+                log_time,
+                publish_time: log_time,
+            },
+            data,
+        )
+        .map_err(|error| error.to_string())?;
+    *sequence = next_sequence;
+    Ok(())
+}
+
+fn derivation_metadata(
+    summary: &RawEvt3StreamSummary,
+    source_sha256: [u8; 32],
+    provenance: &DerivedProvenance,
+    decoder: &Evt3Decoder,
+    rates: &DerivedRates,
+    options: &DerivationOptions,
+    capture_elapsed_seconds: f64,
+) -> BTreeMap<String, String> {
+    let header = &summary.header;
+    let mut metadata = BTreeMap::new();
+    metadata.insert("derivation_version".into(), DERIVATION_VERSION.into());
+    metadata.insert("decoder".into(), DECODER_IDENTITY.into());
+    metadata.insert(
+        "primary_artifact".into(),
+        format!("raw_evt3_evidence_v{}", header.version),
+    );
+    metadata.insert("derived_output".into(), "event_trigger_mcap".into());
+    metadata.insert(
+        "container_name".into(),
+        ContainerVersion::from_code(header.version).map_or_else(
+            || CONTAINER_NAME.to_owned(),
+            |version| version.container_name().to_owned(),
+        ),
+    );
+    metadata.insert("container_version".into(), header.version.to_string());
+    metadata.insert("container_bytes".into(), summary.file_bytes.to_string());
+    metadata.insert("container_sha256".into(), hex_bytes(&source_sha256));
+    metadata.insert("session_id".into(), hex_bytes(&header.session_id));
+    metadata.insert("source_kind".into(), header.source.kind.as_str().to_owned());
+    metadata.insert(
+        "source_model".into(),
+        header.source.model.as_str().to_owned(),
+    );
+    metadata.insert("source_name".into(), header.source.name.clone());
+    metadata.insert("source_serial".into(), header.source.serial.clone());
+    metadata.insert("created_unix_ns".into(), header.created_unix_ns.to_string());
+    metadata.insert(
+        "completed_unix_ns".into(),
+        summary.completion.completed_unix_ns.to_string(),
+    );
+    metadata.insert(
+        "capture_elapsed_seconds".into(),
+        capture_elapsed_seconds.to_string(),
+    );
+    metadata.insert(
+        "capture_elapsed_source".into(),
+        "host_wall_clock_creation_to_completion".into(),
+    );
+    metadata.insert("block_count".into(), summary.block_count.to_string());
+    metadata.insert(
+        "evt3_payload_bytes".into(),
+        summary.payload_bytes.to_string(),
+    );
+    metadata.insert(
+        "completion_payload_crc32".into(),
+        format!("{:08x}", summary.completion.payload_crc32),
+    );
+    metadata.insert(
+        "manifest_entry_count".into(),
+        provenance.manifest_entry_count.to_string(),
+    );
+    metadata.insert(
+        "attachment_count".into(),
+        summary.attachments.len().to_string(),
+    );
+    metadata.insert(
+        "provenance_attachments".into(),
+        provenance.attachment_evidence.into(),
+    );
+    metadata.insert(
+        "reproduced_attachments".into(),
+        provenance
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name)
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    metadata.insert(
+        "unavailable_attachments".into(),
+        provenance.unavailable_attachments.join(","),
+    );
+    metadata.insert(
+        "provenance_declarations".into(),
+        provenance.provenance_declarations.into(),
+    );
+    metadata.insert(
+        "device_attachment".into(),
+        "reconstructed_from_container_header".into(),
+    );
+    metadata.insert(
+        "checkpoint_count".into(),
+        decoder.checkpoint_index().len().to_string(),
+    );
+    metadata.insert(
+        "checkpoint_interval_blocks".into(),
+        options.checkpoint_interval_blocks.to_string(),
+    );
+    metadata.insert(
+        "checkpoint_sidecar".into(),
+        "container_bound_pcapckp1".into(),
+    );
+    metadata.insert(
+        "resynchronisation_count".into(),
+        decoder.resynchronisations().to_string(),
+    );
+    metadata.insert(
+        "suppressed_events".into(),
+        decoder.suppressed_events().to_string(),
+    );
+    metadata.insert(
+        "suppressed_triggers".into(),
+        decoder.suppressed_triggers().to_string(),
+    );
+    metadata.insert(
+        "time_basis_carried".into(),
+        decoder.time_basis_carried().to_string(),
+    );
+    metadata.insert(
+        "derived_rate_error".into(),
+        rates.error().unwrap_or("").into(),
+    );
+    metadata
+}
+
+fn encode_device_attachment(header: &ContainerHeader) -> Result<Vec<u8>, DerivationError> {
+    let source = match header.source.kind {
+        SourceKind::Camera => wire::Source::Camera,
+        SourceKind::Synthetic => wire::Source::Synthetic,
+        SourceKind::Replay => {
+            return Err(DerivationError::ReplaySource);
+        }
+    };
+    let mut builder = FlatBufferBuilder::new();
+    let name = builder.create_string(&header.source.name);
+    let serial = builder.create_string(&header.source.serial);
+    let device = wire::Device::create(
+        &mut builder,
+        &wire::DeviceArgs {
+            name: Some(name),
+            serial: Some(serial),
+            width: header.geometry.width_px,
+            height: header.geometry.height_px,
+            error: None,
+        },
+    );
+    let ready = wire::SessionReady::create(
+        &mut builder,
+        &wire::SessionReadyArgs {
+            source,
+            device: Some(device),
+            sensor_clock_us: 0,
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 1,
+            payload_type: wire::Payload::SessionReady,
+            payload: Some(ready.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    Ok(builder.finished_data().to_vec())
+}
+
+fn encode_session_finished(total_events: u64, elapsed_seconds: f64) -> Result<Vec<u8>, String> {
+    if !elapsed_seconds.is_finite() || elapsed_seconds < 0.0 {
+        return Err("derived completion elapsed seconds must be finite and nonnegative".into());
+    }
+    let mut builder = FlatBufferBuilder::new();
+    let finished = wire::SessionFinished::create(
+        &mut builder,
+        &wire::SessionFinishedArgs {
+            total_events,
+            elapsed_seconds,
+            error: None,
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 1,
+            payload_type: wire::Payload::SessionFinished,
+            payload: Some(finished.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    let packet = builder.finished_data().to_vec();
+    if packet.len() > MAX_COMPLETION_PACKET_BYTES {
+        return Err("derived completion attachment exceeds its packet bound".into());
+    }
+    Ok(packet)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut output, "{byte:02x}").expect("writing into a String cannot fail");
+    }
+    output
+}
+
+struct OutputReservation {
+    path: PathBuf,
+    marker: PathBuf,
+    committed: bool,
+}
+
+impl OutputReservation {
+    fn reserve(path: &Path) -> Result<(Self, File), OutputReservationError> {
+        if path.exists() {
+            return Err(OutputReservationError::DestinationExists {
+                path: path.to_path_buf(),
+            });
+        }
+        let marker = marker_path(path);
+        let mut marker_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+            .map_err(|source| OutputReservationError::MarkerCreate {
+                path: marker.clone(),
+                source,
+            })?;
+        let marker_result: Result<(), OutputReservationError> = (|| {
+            marker_file
+                .write_all(b"This derived MCAP is incomplete. Do not consume it.\n")
+                .map_err(|source| OutputReservationError::MarkerWrite { source })?;
+            marker_file
+                .sync_all()
+                .map_err(|source| OutputReservationError::MarkerSync { source })?;
+            sync_parent(&marker)
+        })();
+        if let Err(error) = marker_result {
+            let cleanup = cleanup_marker(&marker);
+            return Err(OutputReservationError::MarkerPreparation {
+                path: marker.clone(),
+                message: error.to_string(),
+                cleanup,
+            });
+        }
+        drop(marker_file);
+        let file = match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(file) => file,
+            Err(source) => {
+                let cleanup = cleanup_marker(&marker);
+                let error = OutputReservationError::OutputCreate {
+                    path: path.to_path_buf(),
+                    source,
+                };
+                return Err(OutputReservationError::MarkerPreparation {
+                    path: marker.clone(),
+                    message: error.to_string(),
+                    cleanup,
+                });
+            }
+        };
+        Ok((
+            Self {
+                path: path.to_path_buf(),
+                marker,
+                committed: false,
+            },
+            file,
+        ))
+    }
+
+    fn commit(&mut self) -> Result<(), OutputReservationError> {
+        fs::remove_file(&self.marker).map_err(|source| OutputReservationError::MarkerRemove {
+            path: self.marker.clone(),
+            source,
+        })?;
+        sync_parent(&self.marker)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for OutputReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = cleanup_files(&self.path, &self.marker);
+        }
+    }
+}
+
+fn marker_path(path: &Path) -> PathBuf {
+    let mut marker: OsString = path.as_os_str().to_owned();
+    marker.push(INCOMPLETE_SUFFIX);
+    PathBuf::from(marker)
+}
+
+pub fn incomplete_marker_path(path: &Path) -> PathBuf {
+    marker_path(path)
+}
+
+pub fn derived_output_is_published(path: &Path) -> bool {
+    path.is_file() && !incomplete_marker_path(path).exists()
+}
+
+pub fn derivation_cache_fingerprint(options: &DerivationOptions) -> String {
+    format!(
+        "{DERIVATION_VERSION}-{DECODER_IDENTITY}-checkpoint-{}",
+        options.checkpoint_interval_blocks
+    )
+}
+
+fn cleanup_marker(marker: &Path) -> String {
+    match fs::remove_file(marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return String::new(),
+        Err(error) => {
+            return format!(
+                "; cleanup failed: cannot remove {}: {error}",
+                marker.display()
+            );
+        }
+    }
+    match sync_parent(marker) {
+        Ok(()) => String::new(),
+        Err(error) => format!("; cleanup failed: {error}"),
+    }
+}
+
+fn cleanup_files(path: &Path, marker: &Path) -> String {
+    let mut errors = Vec::new();
+    for target in [path, marker] {
+        match fs::remove_file(target) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => errors.push(format!("cannot remove {}: {error}", target.display())),
+        }
+    }
+    if let Err(error) = sync_parent(path) {
+        errors.push(error.to_string());
+    }
+    if errors.is_empty() {
+        String::new()
+    } else {
+        format!("; cleanup failed: {}", errors.join("; "))
+    }
+}
+
+fn sync_parent(path: &Path) -> Result<(), OutputReservationError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| OutputReservationError::DirectorySync { source })
+}

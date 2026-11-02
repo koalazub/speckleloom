@@ -1,0 +1,11 @@
+[package]
+name = "evs-dsp"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+evs-schema = { workspace = true }
+thiserror = { workspace = true }

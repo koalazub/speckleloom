@@ -17,20 +17,93 @@ use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger};
 use sha2::{Digest, Sha256};
 
 pub mod analysis;
+pub mod calibration;
 pub mod importer;
+mod kymograph;
+mod observation_scan;
+pub mod provenance;
+pub mod raw_evt3;
+pub mod replay_index;
 mod rrd_output;
+pub mod signals;
+pub mod signals_view;
 pub mod viewer_control;
-pub mod wire;
+mod visuals;
+pub use capture_protocol_core::wire;
+
+use observation_scan::{BatchCache, BatchKind, BatchSummary, ScanVisitor, payload_may_intersect};
+
+pub mod child_progress {
+    pub const PREFIX: &str = "PCAP_EVENT_PROGRESS";
+    pub const ENVIRONMENT: &str = "PROPHESEE_EVENTS_PROGRESS";
+    pub const SOURCE_VIEWER_PREFIX: &str = "PCAP_EVENT_SOURCE_VIEWER\t";
+    pub const VIEWER_READY_PREFIX: &str = "PCAP_EVENT_VIEWER_READY\t";
+    pub const LIVE_DATA_LINE: &str = "PCAP_EVENT_LIVE_DATA";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ProgressStage {
+        Validate,
+        Export,
+        Analyze,
+        Spatial,
+        Finalize,
+    }
+
+    impl ProgressStage {
+        pub const ALL: [Self; 5] = [
+            Self::Validate,
+            Self::Export,
+            Self::Analyze,
+            Self::Spatial,
+            Self::Finalize,
+        ];
+
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Validate => "validate",
+                Self::Export => "export",
+                Self::Analyze => "analyze",
+                Self::Spatial => "spatial",
+                Self::Finalize => "finalize",
+            }
+        }
+
+        pub fn parse(token: &str) -> Option<Self> {
+            Self::ALL.into_iter().find(|stage| stage.as_str() == token)
+        }
+    }
+
+    pub fn progress_line(stage: ProgressStage, completed_bytes: u64, total_bytes: u64) -> String {
+        format!(
+            "{PREFIX}\t{}\t{completed_bytes}\t{total_bytes}",
+            stage.as_str()
+        )
+    }
+
+    pub fn parse_progress_line(line: &str) -> Option<(ProgressStage, u64, u64)> {
+        let mut fields = line.split('\t');
+        if fields.next()? != PREFIX {
+            return None;
+        }
+        let stage = ProgressStage::parse(fields.next()?)?;
+        let completed_bytes = fields.next()?.parse().ok()?;
+        let total_bytes = fields.next()?.parse().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        Some((stage, completed_bytes, total_bytes))
+    }
+}
 
 const MAX_MCAP_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MCAP_READ_REQUEST_BYTES: usize = MAX_MCAP_RECORD_BYTES + 64;
 const PROGRESS_INTERVAL_BYTES: u64 = 1024 * 1024;
-const PROGRESS_PREFIX: &str = "PCAP_EVENT_PROGRESS";
 const MAX_DEFINITION_BYTES: usize = 256 * 1024;
 const MAX_RECORDING_CONFIGURATION_FIELDS: usize = 32;
 const MAX_RECORDING_CONFIGURATION_TEXT_BYTES: usize = 4096;
 const MAX_RECORDING_CONFIGURATION_BYTES: usize = 256 * 1024;
 const MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_COMPLETION_ERROR_BYTES: usize = 32 * 1024;
 const RECORDING_PROVENANCE_KEYS: [&str; 7] = [
     "configuration_state_status",
     "configuration_state_sha256",
@@ -59,10 +132,12 @@ const LEGACY_RECORDING_PROVENANCE_BASE_KEYS: [&str; 5] = [
 const MAX_CHANNELS: usize = u16::MAX as usize;
 const MAX_SCHEMAS: usize = u16::MAX as usize;
 const MAX_ZSTD_WINDOW_BYTES: u64 = 1 << 27;
-const EVENT_SCHEMA_NAME: &str = "speckle.events.v1";
-const TRIGGER_SCHEMA_NAME: &str = "speckle.triggers.v1";
-const EVENT_SCHEMA_DATA: &[u8] = b"EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64";
-const TRIGGER_SCHEMA_DATA: &[u8] = b"TRG1:t_us:u64,id:u8,rising:u8";
+use native_stream_types::mcap_contract::{EVENT_CHANNEL, MESSAGE_ENCODING, TRIGGER_CHANNEL};
+
+const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
+const TRIGGER_SCHEMA_NAME: &str = TRIGGER_CHANNEL.schema_name;
+const EVENT_SCHEMA_DATA: &[u8] = EVENT_CHANNEL.schema;
+const TRIGGER_SCHEMA_DATA: &[u8] = TRIGGER_CHANNEL.schema;
 const INCOMPLETE_MARKER: &str = "INCOMPLETE.txt";
 const EVENT_DTYPE: &str = "[('t', '<u8'), ('x', '<u2'), ('y', '<u2'), ('on', '|b1')]";
 const TRIGGER_DTYPE: &str = "[('t', '<u8'), ('ids', '|u1'), ('rising', '|b1')]";
@@ -390,6 +465,128 @@ fn recording_provenance_json(provenance: &RecordingProvenance) -> String {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompletionAttachment {
+    total_events: u64,
+    elapsed_seconds_bits: u64,
+    error: String,
+    sha256: String,
+    crc: ChecksumStatus,
+}
+
+impl CompletionAttachment {
+    fn decode(media_type: &str, data: &[u8], crc: u32) -> Result<Self, String> {
+        if media_type != "application/x-flatbuffers" {
+            return Err("MCAP completion.pcapmsg attachment has an unsupported media type".into());
+        }
+        let envelope = attachment_envelope(data, "completion.pcapmsg")?;
+        if envelope.payload_type() != wire::Payload::SessionFinished {
+            return Err("MCAP completion.pcapmsg payload is not SessionFinished".into());
+        }
+        let finished = envelope.payload_as_session_finished().ok_or_else(|| {
+            "MCAP completion.pcapmsg SessionFinished payload is missing".to_owned()
+        })?;
+        let error = finished.error().unwrap_or("");
+        if error.len() > MAX_COMPLETION_ERROR_BYTES {
+            return Err("MCAP completion.pcapmsg error exceeds the 32 KiB text limit".into());
+        }
+        let elapsed = finished.elapsed_seconds();
+        if !elapsed.is_finite() || elapsed < 0.0 {
+            return Err(format!(
+                "MCAP completion.pcapmsg elapsed_seconds must be finite and nonnegative; declared_events={}; acquisition_error={error:?}",
+                finished.total_events()
+            ));
+        }
+        Ok(Self {
+            total_events: finished.total_events(),
+            elapsed_seconds_bits: elapsed.to_bits(),
+            error: error.to_owned(),
+            sha256: hex_digest(&Sha256::digest(data).into()),
+            crc: if crc == 0 {
+                ChecksumStatus::Absent
+            } else {
+                ChecksumStatus::Verified
+            },
+        })
+    }
+
+    fn description(&self) -> String {
+        format!(
+            "declared_events={}; elapsed_seconds={}; acquisition_error={:?}; sha256={}; attachment_crc={}",
+            self.total_events,
+            f64::from_bits(self.elapsed_seconds_bits),
+            self.error,
+            self.sha256,
+            self.crc.label()
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum RecordingCompletion {
+    #[default]
+    LegacyUnknown,
+    Verified(CompletionAttachment),
+}
+
+impl RecordingCompletion {
+    fn status(&self) -> &'static str {
+        match self {
+            Self::LegacyUnknown => "legacy_unknown",
+            Self::Verified(_) => "verified",
+        }
+    }
+
+    fn validate(
+        attachment: Option<CompletionAttachment>,
+        events: u64,
+        triggers: u64,
+    ) -> Result<Self, String> {
+        let Some(attachment) = attachment else {
+            return Ok(Self::LegacyUnknown);
+        };
+        if !attachment.error.is_empty() || attachment.total_events != events {
+            return Err(format!(
+                "MCAP completion.pcapmsg reports an incomplete recording: {}; observed_events={events}; observed_triggers={triggers}; event_count_match={}",
+                attachment.description(),
+                attachment.total_events == events
+            ));
+        }
+        Ok(Self::Verified(attachment))
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::LegacyUnknown => "recording_completion.status=legacy_unknown; completion.pcapmsg is missing; acquisition completion and declared event count are unknown".into(),
+            Self::Verified(attachment) => format!(
+                "recording_completion.status=verified; {}; event count matches decoded records; completion does not declare a trigger count",
+                attachment.description()
+            ),
+        }
+    }
+
+    fn json(&self) -> String {
+        match self {
+            Self::LegacyUnknown => concat!(
+                "{\"status\":\"legacy_unknown\",\"missing_reason\":\"missing_completion_attachment\",",
+                "\"declared_events\":null,\"elapsed_seconds\":null,\"error\":null,\"sha256\":null,\"attachment_crc\":null,",
+                "\"trigger_count_status\":\"not_declared_by_completion\"}"
+            ).into(),
+            Self::Verified(attachment) => format!(
+                concat!(
+                    "{{\"status\":\"verified\",\"missing_reason\":null,\"declared_events\":\"{}\",",
+                    "\"elapsed_seconds\":{},\"error\":null,\"sha256\":\"{}\",\"attachment_crc\":\"{}\",",
+                    "\"trigger_count_status\":\"not_declared_by_completion\"}}"
+                ),
+                attachment.total_events,
+                f64::from_bits(attachment.elapsed_seconds_bits),
+                attachment.sha256,
+                attachment.crc.label()
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RecordingStats {
     events: TimeStats,
@@ -401,6 +598,8 @@ struct RecordingStats {
     data_section_crc: Option<ChecksumStatus>,
     summary_section_crc: Option<ChecksumStatus>,
     recording_provenance: RecordingProvenance,
+    recording_completion: RecordingCompletion,
+    stored_provenance: provenance::StoredProvenance,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -459,10 +658,16 @@ struct ChannelInfo {
     metadata: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McapPhase {
+    AwaitingHeader,
+    Data,
+    DataEnd,
+    Footer,
+}
+
 struct McapState {
-    header_seen: bool,
-    data_end_seen: bool,
-    footer_seen: bool,
+    phase: McapPhase,
     record_count: u64,
     definition_bytes: usize,
     schemas: HashMap<u16, SchemaInfo>,
@@ -476,18 +681,18 @@ struct McapState {
     recording_configuration_metadata: Option<BTreeMap<String, String>>,
     configuration_state_attachment: Option<ProvenanceAttachment>,
     device_capabilities_attachment: Option<ProvenanceAttachment>,
+    completion_attachment: Option<CompletionAttachment>,
     sensor_message_seen: bool,
     last_event_us: Option<u64>,
     last_trigger_us: Option<u64>,
     stats: RecordingStats,
+    stored_provenance: provenance::StoredProvenance,
 }
 
 impl McapState {
     fn new() -> Self {
         Self {
-            header_seen: false,
-            data_end_seen: false,
-            footer_seen: false,
+            phase: McapPhase::AwaitingHeader,
             record_count: 0,
             definition_bytes: 0,
             schemas: HashMap::new(),
@@ -501,32 +706,44 @@ impl McapState {
             recording_configuration_metadata: None,
             configuration_state_attachment: None,
             device_capabilities_attachment: None,
+            completion_attachment: None,
             sensor_message_seen: false,
             last_event_us: None,
             last_trigger_us: None,
             stats: RecordingStats::default(),
+            stored_provenance: provenance::StoredProvenance::default(),
         }
     }
 
-    fn accept<F>(&mut self, opcode: u8, data: &[u8], on_record: &mut F) -> Result<(), String>
+    fn accept<V>(
+        &mut self,
+        opcode: u8,
+        data: &[u8],
+        visitor: &mut V,
+        cache: Option<&mut BatchCache>,
+    ) -> Result<(), String>
     where
-        F: FnMut(SensorRecord, ScanContext) -> Result<(), String>,
+        V: ScanVisitor,
     {
         self.record_count = self
             .record_count
             .checked_add(1)
             .ok_or_else(|| "MCAP record count exceeds uint64".to_string())?;
-        let record = parse_record(opcode, data)
-            .map_err(|error| format!("invalid MCAP record 0x{opcode:02x}: {error}"))?;
+        let record =
+            match provenance::bounded_metadata(opcode, data).map_err(|error| error.to_string())? {
+                Some(metadata) => Record::Metadata(metadata),
+                None => parse_record(opcode, data)
+                    .map_err(|error| format!("invalid MCAP record 0x{opcode:02x}: {error}"))?,
+            };
         match record {
             Record::Header(_) => {
-                if self.header_seen || self.record_count != 1 {
+                if self.phase != McapPhase::AwaitingHeader || self.record_count != 1 {
                     return Err("MCAP header is duplicated or is not the first record".into());
                 }
-                self.header_seen = true;
+                self.phase = McapPhase::Data;
             }
             Record::Schema { header, data } => {
-                if !self.header_seen || self.footer_seen || header.id == 0 {
+                if !matches!(self.phase, McapPhase::Data | McapPhase::DataEnd) || header.id == 0 {
                     return Err("MCAP schema has an invalid position or zero ID".into());
                 }
                 let info = SchemaInfo {
@@ -537,7 +754,7 @@ impl McapState {
                 self.register_schema(header.id, info)?;
             }
             Record::Channel(channel) => {
-                if !self.header_seen || self.footer_seen || channel.id == 0 {
+                if !matches!(self.phase, McapPhase::Data | McapPhase::DataEnd) || channel.id == 0 {
                     return Err("MCAP channel has an invalid position or zero ID".into());
                 }
                 let info = ChannelInfo {
@@ -549,14 +766,14 @@ impl McapState {
                 self.register_channel(channel.id, info)?;
             }
             Record::Message { header, data } => {
-                if !self.header_seen || self.data_end_seen || self.footer_seen {
+                if self.phase != McapPhase::Data {
                     return Err("MCAP message occurs outside the data section".into());
                 }
                 self.sensor_message_seen = true;
-                self.accept_message(header.channel_id, &data, on_record)?;
+                self.accept_message(header.channel_id, &data, visitor, cache)?;
             }
             Record::DataEnd(end) => {
-                if !self.header_seen || self.data_end_seen || self.footer_seen {
+                if self.phase != McapPhase::Data {
                     return Err("MCAP data-end record has an invalid position".into());
                 }
                 self.data_section_crc = Some(if end.data_section_crc == 0 {
@@ -564,10 +781,10 @@ impl McapState {
                 } else {
                     ChecksumStatus::Verified
                 });
-                self.data_end_seen = true;
+                self.phase = McapPhase::DataEnd;
             }
             Record::Footer(footer) => {
-                if !self.data_end_seen || self.footer_seen {
+                if self.phase != McapPhase::DataEnd {
                     return Err("MCAP footer has an invalid position".into());
                 }
                 self.summary_section_crc = Some(if footer.summary_crc == 0 {
@@ -575,13 +792,24 @@ impl McapState {
                 } else {
                     ChecksumStatus::Verified
                 });
-                self.footer_seen = true;
+                self.phase = McapPhase::Footer;
             }
             Record::Attachment { header, data, crc } => {
-                if !self.header_seen || self.footer_seen {
+                if self.phase != McapPhase::Data {
                     return Err("MCAP attachment has an invalid position".into());
                 }
-                if header.name == "configuration-state.pcapmsg" {
+                if header.name == "completion.pcapmsg" {
+                    let decoded = CompletionAttachment::decode(&header.media_type, &data, crc);
+                    if let Some(previous) = &self.completion_attachment {
+                        let incoming = decoded
+                            .map_or_else(|error| error, |attachment| attachment.description());
+                        return Err(format!(
+                            "MCAP contains multiple completion.pcapmsg attachments; first: {}; duplicate: {incoming}",
+                            previous.description()
+                        ));
+                    }
+                    self.completion_attachment = Some(decoded?);
+                } else if header.name == "configuration-state.pcapmsg" {
                     if self.configuration_state_attachment.is_some() {
                         return Err(
                             "MCAP contains multiple configuration-state.pcapmsg attachments".into(),
@@ -592,6 +820,9 @@ impl McapState {
                         &header.media_type,
                         &data,
                     )?);
+                    if visitor.retain_configuration_packets() {
+                        self.stored_provenance.configuration_state_packet = Some(data.to_vec());
+                    }
                 } else if header.name == "device-capabilities.pcapmsg" {
                     if self.device_capabilities_attachment.is_some() {
                         return Err(
@@ -603,6 +834,9 @@ impl McapState {
                         &header.media_type,
                         &data,
                     )?);
+                    if visitor.retain_configuration_packets() {
+                        self.stored_provenance.device_capabilities_packet = Some(data.to_vec());
+                    }
                 } else if header.name == "device.pcapmsg" {
                     if self.device_geometry.is_some() || self.device_attachment_crc.is_some() {
                         return Err("MCAP contains multiple device.pcapmsg attachments".into());
@@ -624,10 +858,15 @@ impl McapState {
                 }
             }
             Record::Metadata(metadata) => {
-                if !self.header_seen {
+                if self.phase == McapPhase::AwaitingHeader {
                     return Err("MCAP record precedes the file header".into());
                 }
                 if metadata.name == "recording_configuration" {
+                    if self.phase != McapPhase::Data {
+                        return Err(
+                            "MCAP recording_configuration occurs outside the data section".into(),
+                        );
+                    }
                     if self.recording_configuration_metadata.is_some() {
                         return Err(
                             "MCAP contains multiple recording_configuration metadata records"
@@ -660,6 +899,29 @@ impl McapState {
                         }
                     }
                     self.recording_configuration_metadata = Some(fields);
+                } else if metadata.name
+                    == native_stream_types::recording_context::CONTEXT_METADATA_NAME
+                {
+                    if self.stored_provenance.context_metadata.is_some() {
+                        return Err(
+                            "MCAP contains multiple recording_context metadata records".into()
+                        );
+                    }
+                    if self.phase != McapPhase::Data {
+                        return Err("MCAP recording_context occurs outside the data section".into());
+                    }
+                    native_stream_types::recording_context::RecordingContext::from_metadata(
+                        &metadata.metadata,
+                    )?;
+                    self.stored_provenance.context_metadata = Some(metadata.metadata);
+                } else if metadata.name == "bench" {
+                    if self.phase != McapPhase::Data {
+                        return Err("MCAP bench metadata occurs outside the data section".into());
+                    }
+                    if self.stored_provenance.bench_metadata.is_some() {
+                        return Err("MCAP contains multiple bench metadata records".into());
+                    }
+                    self.stored_provenance.bench_metadata = Some(metadata.metadata);
                 }
             }
             Record::Unknown { opcode, .. } if opcode < 0x80 => {
@@ -675,7 +937,7 @@ impl McapState {
             | Record::MetadataIndex(_)
             | Record::SummaryOffset(_)
             | Record::Unknown { .. } => {
-                if !self.header_seen {
+                if self.phase == McapPhase::AwaitingHeader {
                     return Err("MCAP record precedes the file header".into());
                 }
             }
@@ -746,14 +1008,15 @@ impl McapState {
         Ok(())
     }
 
-    fn accept_message<F>(
+    fn accept_message<V>(
         &mut self,
         channel_id: u16,
         data: &[u8],
-        on_record: &mut F,
+        visitor: &mut V,
+        cache: Option<&mut BatchCache>,
     ) -> Result<(), String>
     where
-        F: FnMut(SensorRecord, ScanContext) -> Result<(), String>,
+        V: ScanVisitor,
     {
         let channel =
             self.channels.get(&channel_id).cloned().ok_or_else(|| {
@@ -770,24 +1033,14 @@ impl McapState {
             event_channel_declared: self.event_channel.is_some(),
             trigger_channel_declared: self.trigger_channel.is_some(),
         };
-        let mut forward_record = |record| on_record(record, context);
-        if self.event_channel == Some(channel_id) {
+        let kind = if self.event_channel == Some(channel_id) {
             validate_schema(
                 &channel,
                 &self.schemas,
                 EVENT_SCHEMA_NAME,
                 EVENT_SCHEMA_DATA,
             )?;
-            decode_events(
-                data,
-                self.device_geometry.ok_or_else(|| {
-                    "MCAP /events data requires a preceding device.pcapmsg geometry attachment"
-                        .to_string()
-                })?,
-                &mut self.last_event_us,
-                &mut self.stats.events,
-                &mut forward_record,
-            )
+            BatchKind::Events
         } else if self.trigger_channel == Some(channel_id) {
             validate_schema(
                 &channel,
@@ -795,19 +1048,68 @@ impl McapState {
                 TRIGGER_SCHEMA_NAME,
                 TRIGGER_SCHEMA_DATA,
             )?;
-            decode_triggers(
-                data,
-                &mut self.last_trigger_us,
-                &mut self.stats.triggers,
-                &mut forward_record,
-            )
+            BatchKind::Triggers
         } else {
-            Ok(())
+            return Ok(());
+        };
+        let geometry = match kind {
+            BatchKind::Events => Some(self.device_geometry.ok_or_else(|| {
+                "MCAP /events data requires a preceding device.pcapmsg geometry attachment"
+                    .to_owned()
+            })?),
+            BatchKind::Triggers => None,
+        };
+        let (stats, last_us) = match kind {
+            BatchKind::Events => (&mut self.stats.events, &mut self.last_event_us),
+            BatchKind::Triggers => (&mut self.stats.triggers, &mut self.last_trigger_us),
+        };
+        let Some(interval) = visitor.interval() else {
+            return decode_sensor_batch(kind, geometry, data, last_us, stats, &mut |record| {
+                visitor.check_cancelled()?;
+                visitor.record(record, context)
+            });
+        };
+        let mut cache = cache;
+        if let Some(summary) = cache
+            .as_mut()
+            .and_then(|cache| cache.skipped_batch(data.len(), context, kind, interval))
+        {
+            summary.apply(stats, last_us)?;
+            return visitor.skipped(&summary);
         }
+        let forward = payload_may_intersect(kind, data, interval);
+        let mut summary = BatchSummary::new(kind);
+        let mut decoded_last = *last_us;
+        decode_sensor_batch(
+            kind,
+            geometry,
+            data,
+            &mut decoded_last,
+            &mut summary.times,
+            &mut |record| {
+                visitor.check_cancelled()?;
+                if let SensorRecord::Event(event) = record {
+                    summary.polarity_counts[usize::from(event.on)] += 1;
+                }
+                if forward {
+                    visitor.record(record, context)
+                } else {
+                    Ok(())
+                }
+            },
+        )?;
+        summary.apply(stats, last_us)?;
+        if !forward {
+            visitor.skipped(&summary)?;
+        }
+        if let Some(cache) = cache {
+            cache.decoded(data.len(), context, summary);
+        }
+        Ok(())
     }
 
     fn finish(self) -> Result<RecordingStats, String> {
-        if !self.header_seen || !self.data_end_seen || !self.footer_seen {
+        if self.phase != McapPhase::Footer {
             return Err("MCAP is missing its header, data-end record, or footer".into());
         }
         for (topic, id, schema_name, schema_data) in [
@@ -836,6 +1138,11 @@ impl McapState {
             "MCAP is missing the required device.pcapmsg sensor geometry attachment".to_string()
         })?;
         let mut stats = self.stats;
+        stats.recording_completion = RecordingCompletion::validate(
+            self.completion_attachment,
+            stats.events.count,
+            stats.triggers.count,
+        )?;
         stats.geometry = Some(geometry);
         stats.device_attachment_crc = self.device_attachment_crc;
         stats.data_section_crc = self.data_section_crc;
@@ -845,6 +1152,8 @@ impl McapState {
             self.configuration_state_attachment.as_ref(),
             self.device_capabilities_attachment.as_ref(),
         )?;
+        stats.stored_provenance = self.stored_provenance;
+        stats.stored_provenance.configuration_metadata = self.recording_configuration_metadata;
         Ok(stats)
     }
 }
@@ -865,11 +1174,14 @@ fn attachment_envelope<'a>(data: &'a [u8], name: &str) -> Result<wire::Envelope<
     if !flatbuffers::buffer_has_identifier(data, "PCAP", true) {
         return Err(format!("MCAP {name} file identifier is not PCAP"));
     }
-    let envelope = wire::size_prefixed_root_as_envelope_with_opts(
-        &flatbuffers::VerifierOptions::default(),
-        data,
-    )
-    .map_err(|error| format!("invalid MCAP {name} FlatBuffer: {error}"))?;
+    let options = flatbuffers::VerifierOptions {
+        max_depth: 32,
+        max_tables: 16_384,
+        max_apparent_size: 4 * MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES,
+        ..Default::default()
+    };
+    let envelope = wire::size_prefixed_root_as_envelope_with_opts(&options, data)
+        .map_err(|error| format!("invalid MCAP {name} FlatBuffer: {error}"))?;
     if envelope.version() != 1 {
         return Err(format!(
             "unsupported MCAP {name} protocol version {}",
@@ -921,9 +1233,9 @@ fn validate_schema(
     expected_name: &str,
     expected_data: &[u8],
 ) -> Result<(), String> {
-    if channel.message_encoding != "speckle-bin-v1" {
+    if channel.message_encoding != MESSAGE_ENCODING {
         return Err(format!(
-            "MCAP channel {} must use speckle-bin-v1 message encoding",
+            "MCAP channel {} must use {MESSAGE_ENCODING} message encoding",
             channel.topic
         ));
     }
@@ -931,15 +1243,38 @@ fn validate_schema(
         .get(&channel.schema_id)
         .ok_or_else(|| format!("MCAP channel {} has no schema definition", channel.topic))?;
     if schema.name != expected_name
-        || schema.encoding != "speckle-bin-v1"
+        || schema.encoding != MESSAGE_ENCODING
         || schema.data != expected_data
     {
         return Err(format!(
-            "MCAP channel {} schema does not match {expected_name} speckle-bin-v1",
+            "MCAP channel {} schema does not match {expected_name} {MESSAGE_ENCODING}",
             channel.topic
         ));
     }
     Ok(())
+}
+
+fn decode_sensor_batch<F>(
+    kind: BatchKind,
+    geometry: Option<DeviceGeometry>,
+    data: &[u8],
+    last_us: &mut Option<u64>,
+    stats: &mut TimeStats,
+    on_record: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(SensorRecord) -> Result<(), String>,
+{
+    match kind {
+        BatchKind::Events => decode_events(
+            data,
+            geometry.expect("validated event geometry"),
+            last_us,
+            stats,
+            on_record,
+        ),
+        BatchKind::Triggers => decode_triggers(data, last_us, stats, on_record),
+    }
 }
 
 fn decode_events<F>(
@@ -984,7 +1319,6 @@ where
                 .try_into()
                 .expect("four-byte event delta"),
         );
-        check_interrupted()?;
         let timestamp_us = base_us.checked_add(u64::from(delta_us)).ok_or_else(|| {
             "EVB1 absolute sensor timestamp exceeds uint64 microseconds".to_string()
         })?;
@@ -1057,7 +1391,6 @@ where
     }
     let mut offset = 8;
     for _ in 0..count {
-        check_interrupted()?;
         let timestamp_us = u64::from_le_bytes(
             data[offset..offset + 8]
                 .try_into()
@@ -1112,6 +1445,26 @@ fn scan_mcap_with_context<F>(
 where
     F: FnMut(SensorRecord, ScanContext) -> Result<(), String>,
 {
+    struct SequentialVisitor<'a, F>(&'a mut F);
+
+    impl<F> ScanVisitor for SequentialVisitor<'_, F>
+    where
+        F: FnMut(SensorRecord, ScanContext) -> Result<(), String>,
+    {
+        fn record(&mut self, record: SensorRecord, context: ScanContext) -> Result<(), String> {
+            self.0(record, context)
+        }
+    }
+
+    scan_mcap_visiting(file, &mut SequentialVisitor(on_record), stage, None)
+}
+
+fn scan_mcap_visiting<V: ScanVisitor>(
+    file: &mut File,
+    visitor: &mut V,
+    stage: &str,
+    mut cache: Option<&mut BatchCache>,
+) -> Result<ScanResult, String> {
     let total_bytes = file
         .metadata()
         .map_err(|error| format!("cannot inspect MCAP input size: {error}"))?
@@ -1132,7 +1485,7 @@ where
     let mut last_progress_bytes = 0_u64;
     report_progress(stage, consumed_bytes, total_bytes);
     loop {
-        check_interrupted()?;
+        visitor.checkpoint()?;
         let Some(event) = reader.next_event() else {
             break;
         };
@@ -1148,7 +1501,7 @@ where
                     match file.read(input) {
                         Ok(read) => break read,
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {
-                            check_interrupted()?;
+                            visitor.check_cancelled()?;
                         }
                         Err(error) => return Err(format!("cannot read MCAP input: {error}")),
                     }
@@ -1166,7 +1519,7 @@ where
                 }
             }
             LinearReadEvent::Record { opcode, data } => {
-                state.accept(opcode, data, on_record)?;
+                state.accept(opcode, data, visitor, cache.as_deref_mut())?;
             }
         }
     }
@@ -1175,16 +1528,26 @@ where
         event_channel_declared: state.event_channel.is_some(),
         trigger_channel_declared: state.trigger_channel.is_some(),
     };
-    Ok(ScanResult {
+    let result = ScanResult {
         stats: state.finish()?,
         source_sha256: source_hasher.finalize().into(),
         context,
-    })
+    };
+    if let Some(cache) = cache {
+        cache.confirm_source_fingerprint(result.source_sha256)?;
+    }
+    Ok(result)
 }
 
 fn report_progress(stage: &str, completed_bytes: u64, total_bytes: u64) {
-    if env::var_os("PROPHESEE_EVENTS_PROGRESS").is_some() {
-        eprintln!("{PROGRESS_PREFIX}\t{stage}\t{completed_bytes}\t{total_bytes}");
+    if env::var_os(child_progress::ENVIRONMENT).is_some() {
+        let Some(stage) = child_progress::ProgressStage::parse(stage) else {
+            return;
+        };
+        eprintln!(
+            "{}",
+            child_progress::progress_line(stage, completed_bytes, total_bytes)
+        );
         let _ = io::stderr().flush();
     }
 }
@@ -1197,6 +1560,10 @@ struct FileIdentity {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    changed_seconds: i64,
+    #[cfg(unix)]
+    changed_nanoseconds: i64,
 }
 
 fn file_identity(metadata: &Metadata) -> FileIdentity {
@@ -1208,6 +1575,8 @@ fn file_identity(metadata: &Metadata) -> FileIdentity {
             modified: metadata.modified().ok(),
             device: metadata.dev(),
             inode: metadata.ino(),
+            changed_seconds: metadata.ctime(),
+            changed_nanoseconds: metadata.ctime_nsec(),
         }
     }
     #[cfg(not(unix))]
@@ -1219,7 +1588,120 @@ fn file_identity(metadata: &Metadata) -> FileIdentity {
     }
 }
 
+#[cfg(test)]
+mod child_progress_tests {
+    use super::child_progress::{ProgressStage, parse_progress_line, progress_line};
+
+    #[test]
+    fn child_progress_stage_vocabulary_round_trips_through_the_wire_line() {
+        for stage in ProgressStage::ALL {
+            let line = progress_line(stage, 42, 100);
+            assert_eq!(
+                line,
+                format!("PCAP_EVENT_PROGRESS\t{}\t42\t100", stage.as_str())
+            );
+            assert_eq!(parse_progress_line(&line), Some((stage, 42, 100)));
+            assert_eq!(ProgressStage::parse(stage.as_str()), Some(stage));
+        }
+    }
+
+    #[test]
+    fn child_progress_rejects_unknown_truncated_and_overlong_lines() {
+        assert_eq!(
+            parse_progress_line("PCAP_EVENT_PROGRESS\tunknown\t1\t2"),
+            None
+        );
+        assert_eq!(parse_progress_line("PCAP_EVENT_PROGRESS\tanalyze\t1"), None);
+        assert_eq!(
+            parse_progress_line("PCAP_EVENT_PROGRESS\tanalyze\t1\t2\t3"),
+            None
+        );
+        assert_eq!(
+            parse_progress_line("PCAP_EVENT_PROGRESS\tanalyze\tx\t2"),
+            None
+        );
+        assert_eq!(
+            parse_progress_line("PCAP_EVENT_PROGRESS\tANALYZE\t1\t2"),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod completion_alias_tests;
+
+#[cfg(test)]
+mod completion_marker_tests {
+    use super::*;
+
+    #[test]
+    fn completion_marker_appearing_after_open_vetoes_final_identity_check() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("identity-fixture.mcap");
+        fs::write(&path, b"unchanged synthetic identity fixture").unwrap();
+        let file = File::open(&path).unwrap();
+        let identity = file_identity(&file.metadata().unwrap());
+        verify_input_unchanged(&path, &file, &identity).unwrap();
+        for suffix in [".incomplete", ".incomplete.recovery"] {
+            let mut marker = path.as_os_str().to_owned();
+            marker.push(suffix);
+            let marker = PathBuf::from(marker);
+            fs::write(&marker, b"unconfirmed").unwrap();
+            assert!(
+                verify_input_unchanged(&path, &file, &identity)
+                    .unwrap_err()
+                    .contains("incomplete")
+            );
+            assert_eq!(file_identity(&file.metadata().unwrap()), identity);
+            fs::remove_file(marker).unwrap();
+            verify_input_unchanged(&path, &file, &identity).unwrap();
+        }
+    }
+}
+
+fn verify_path_completion_markers(path: &Path) -> Result<(), String> {
+    for suffix in [".incomplete", ".incomplete.recovery"] {
+        let mut marker = path.as_os_str().to_owned();
+        marker.push(suffix);
+        let marker = PathBuf::from(marker);
+        match fs::symlink_metadata(&marker) {
+            Ok(_) => {
+                return Err(format!(
+                    "MCAP recording is incomplete or finalization is unconfirmed: {}",
+                    marker.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect MCAP completion marker {}: {error}",
+                    marker.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_recording_completion_markers(path: &Path) -> Result<(), String> {
+    verify_path_completion_markers(path)?;
+    let resolved = path
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve MCAP input path {}: {error}", path.display()))?;
+    if resolved != path {
+        verify_path_completion_markers(&resolved)?;
+    }
+    if !fs::metadata(&resolved)
+        .map_err(|error| format!("cannot inspect MCAP input {}: {error}", resolved.display()))?
+        .is_file()
+    {
+        return Err("MCAP input must be a regular file".into());
+    }
+    Ok(())
+}
+
 fn verify_input_unchanged(path: &Path, file: &File, expected: &FileIdentity) -> Result<(), String> {
+    verify_recording_completion_markers(path)?;
     let open_identity = file
         .metadata()
         .map_err(|error| format!("cannot inspect MCAP input: {error}"))?;
@@ -1422,6 +1904,7 @@ fn metadata_json(stats: &RecordingStats, source_sha256: &[u8; 32]) -> String {
             "  \"source_format\": \"MCAP speckle-bin-v1\",\n",
             "  \"source_sha256\": \"{}\",\n",
             "  \"recording_provenance\": {},\n",
+            "  \"recording_completion\": {},\n",
             "  \"sensor_time_unit\": \"microseconds\",\n",
             "  \"sensor_time_domain\": \"absolute sensor clock\",\n",
             "  \"sensor_geometry\": {{\"width\": {}, \"height\": {}}},\n",
@@ -1444,6 +1927,7 @@ fn metadata_json(stats: &RecordingStats, source_sha256: &[u8; 32]) -> String {
         ),
         hex_digest(source_sha256),
         recording_provenance_json(&stats.recording_provenance),
+        stats.recording_completion.json(),
         geometry.width,
         geometry.height,
         stats.events.count,
@@ -1479,6 +1963,7 @@ fn hex_digest(digest: &[u8; 32]) -> String {
 }
 
 fn inspect(input: &Path) -> Result<(), String> {
+    verify_recording_completion_markers(input)?;
     let mut file = File::open(input)
         .map_err(|error| format!("cannot open MCAP input {}: {error}", input.display()))?;
     let metadata = file
@@ -1495,6 +1980,7 @@ fn inspect(input: &Path) -> Result<(), String> {
 }
 
 fn export(input: &Path, destination: &Path) -> Result<(), String> {
+    verify_recording_completion_markers(input)?;
     let _interrupt = InterruptGuard::install()?;
     let mut output = OutputDirectory::reserve(destination)?;
     let mut file = File::open(input)
@@ -1546,12 +2032,14 @@ fn export(input: &Path, destination: &Path) -> Result<(), String> {
     drop(metadata_file);
     check_interrupted()?;
     report_progress("finalize", 0, 0);
+    verify_input_unchanged(input, &file, &identity)?;
     output.commit()?;
     println!(
-        "Export complete: {} ({} events, {} triggers; sensor timestamps in microseconds)",
+        "Export complete: {} ({} events, {} triggers; sensor timestamps in microseconds). {}",
         destination.display(),
         first_pass.stats.events.count,
-        first_pass.stats.triggers.count
+        first_pass.stats.triggers.count,
+        first_pass.stats.recording_completion.description()
     );
     Ok(())
 }
@@ -1559,16 +2047,144 @@ fn export(input: &Path, destination: &Path) -> Result<(), String> {
 fn usage() -> &'static str {
     concat!(
         "Usage:\n  prophesee-events inspect INPUT.mcap\n",
+        "  prophesee-events replay-index INPUT.mcap --output NEW_FILE.idx\n",
+        "  prophesee-events derive-raw INPUT.evt3 --output NEW_FILE.mcap [--checkpoint-blocks N]\n",
+        "  prophesee-events raw-seek INPUT.evt3 --checkpoint SIDECAR.pcapckp --from-block N [--resynchronise | --verify-full]\n",
         "  prophesee-events view INPUT.mcap --viewer-app Rerun.app [--start-us N --end-us N --stride N] [--headless]\n",
         "  prophesee-events viewer-state INPUT.mcap --endpoint http://127.0.0.1:PORT [--seek-us N --play true|false]\n",
         "  prophesee-events observe INPUT.mcap --output NEW_FILE.rrd [--start-us N --end-us N --stride N]\n",
         "  prophesee-events export INPUT.mcap --output NEW_DIRECTORY\n",
-        "  prophesee-events analyze INPUT.mcap --output NEW_FILE.rrd [--window-us N] [--xy-slab-us N] [--spatial-soft-budget-bytes N] [--no-xy-time]\n",
-        "  prophesee-events analyze INPUT.mcap --viewer-app Rerun.app [--window-us N] [--xy-slab-us N] [--spatial-soft-budget-bytes N] [--no-xy-time]\n\n",
+        "  prophesee-events analyze INPUT.mcap --output NEW_FILE.rrd [--window-us N] [--xy-slab-us N] [--signal-window-us N] [--signal-bin-us N] [--signal-grid COLUMNSxROWS] [--spatial-soft-budget-bytes N] [--visual-soft-budget-bytes N] [--no-xy-time]\n",
+        "  prophesee-events analyze INPUT.mcap --viewer-app Rerun.app [--window-us N] [--xy-slab-us N] [--signal-window-us N] [--signal-bin-us N] [--signal-grid COLUMNSxROWS] [--spatial-soft-budget-bytes N] [--visual-soft-budget-bytes N] [--no-xy-time]\n\n",
         "view opens the original MCAP in an independent Rerun Viewer. The Viewer owns incremental import; Capture need not run. No intermediate recording is written. Overview retains one in 256 events per polarity across the source; stride 1 requests exact bounded interval inspection. Both spatial views share sensor_time in seconds and sensor_time_us as exact integers. viewer-state inspects the real control server and can seek the same source.\n",
         "observe writes the same production importer observation writer to a derived RRD for headless readback: exact event rows on the shared sensor_time and sensor_time_us timelines, a bounded selected interval or a whole-recording stride sample. Coverage, stride, capacity, empty trigger state and integrity are logged explicitly; exceeding capacity fails visibly instead of keeping a prefix. The original MCAP is never modified. view remains the app-selected viewer-owned route.\n",
         "export writes lossless events.npy and triggers.npy. analyze is a separate derived operation, not the file-opening route. Offline observe/analyze RRDs use private staging and are published without overwriting only after flush, close and sync. NPY exports remain marker-gated; reject them while INCOMPLETE.txt exists.\n",
+        "analyze publishes a derived Signal layer using an explicit typed configuration. Defaults are 100000 µs window, 10000 µs bins and a 32x18 cell grid; --signal-window-us, --signal-bin-us and --signal-grid COLUMNSxROWS select other values within the bounded limits. The Rerun Signal tab and signals/info state the active window, bin and grid. observe remains the raw importer pass without the derived Signal layer.\n",
+        "derive-raw is the strict offline path from a completed raw EVT3 evidence container to the derived event MCAP. It refuses incomplete or truncated containers, existing output paths and replay-source evidence, and it reproduces typed configuration-state and device-capabilities attachments byte-for-byte when the container carries them. --checkpoint-blocks selects the decoder checkpoint interval. Derivation also publishes NEW_FILE.mcap.pcapckp atomically without overwriting an existing sidecar; the sidecar is bound to the raw container SHA-256, byte length and session. The raw container is never modified.\n",
+        "raw-seek resumes decoding at the newest PCAPCKP1 checkpoint at or before --from-block, using the checkpoint's exact EVT3 adapter state. It refuses a sidecar bound to another raw container, corrupt checkpoint records and incomplete raw evidence. --verify-full also decodes the same block range sequentially and fails unless the tail digest matches exactly. --resynchronise is the explicit recovery mode for a missed or partially written block: it reports the gap, suppresses the unlocked prefix until the decoder relocks, and records the suppressed event and trigger counts. The two verification modes are exclusive.\n",
+        "All readers reject failed, malformed, duplicate or count-mismatched completion.pcapmsg attachments. Files without completion.pcapmsg are accepted as legacy_unknown: decoded records remain available, but acquisition completion is unknown.\n",
     )
+}
+
+fn print_raw_derivation_report(report: &raw_evt3::RawDerivationReport) {
+    println!("Raw EVT3 derivation complete: {}", report.output.display());
+    println!(
+        "  container: {} version={} bytes={} sha256={}",
+        report.container_name,
+        report.container_version,
+        report.container_bytes,
+        report.container_sha256
+    );
+    println!(
+        "  session: {} created_unix_ns={} completed_unix_ns={} capture_elapsed_seconds={:.6}",
+        report.session_id,
+        report.created_unix_ns,
+        report.completed_unix_ns,
+        report.capture_elapsed_seconds
+    );
+    println!(
+        "  source: kind={} model={} name={:?} serial={:?}",
+        report.source_kind, report.source_model, report.source_name, report.source_serial
+    );
+    println!(
+        "  evidence: blocks={} evt3_payload_bytes={} completion_payload_crc32={:08x} manifest_entries={}",
+        report.block_count,
+        report.evt3_payload_bytes,
+        report.completion_payload_crc32,
+        report.manifest_entry_count
+    );
+    println!(
+        "  decoded: events={} triggers={} first_event_us={:?} last_event_us={:?} first_trigger_us={:?} last_trigger_us={:?}",
+        report.event_count,
+        report.trigger_count,
+        report.first_event_us,
+        report.last_event_us,
+        report.first_trigger_us,
+        report.last_trigger_us
+    );
+    println!(
+        "  receipts: first_unix_ns={:?} last_unix_ns={:?}",
+        report.first_receipt_unix_ns, report.last_receipt_unix_ns
+    );
+    println!(
+        "  checkpoints: count={} interval_blocks={} resynchronisations={} suppressed_events={} suppressed_triggers={}",
+        report.checkpoint_index.len(),
+        report.checkpoint_index.interval_blocks(),
+        report.resynchronisations,
+        report.suppressed_events,
+        report.suppressed_triggers
+    );
+    println!(
+        "  checkpoint_sidecar: {} bytes={}",
+        report.checkpoint_sidecar.display(),
+        report.checkpoint_sidecar_bytes
+    );
+    println!(
+        "  attachments: present={} reproduced={:?} unavailable={:?}",
+        report.attachment_count, report.reproduced_attachments, report.unavailable_attachments
+    );
+    println!("  output_bytes={}", report.output_bytes);
+}
+
+fn print_raw_seek_report(
+    input: &Path,
+    checkpoint_path: &Path,
+    index: &raw_evt3::CheckpointIndex,
+    report: &raw_evt3::TailSeekReport,
+    verified: bool,
+) {
+    println!("Raw EVT3 seek complete: {}", input.display());
+    println!("  sidecar: {}", checkpoint_path.display());
+    println!(
+        "  checkpoint: block={} offset={} sensor_time_us={} overflows={} locked={} resynchronising={}",
+        report.checkpoint_next_block_sequence,
+        report.checkpoint_next_block_offset,
+        report.checkpoint_sensor_time_us,
+        report.checkpoint_overflows,
+        report.checkpoint_locked,
+        report.checkpoint_resynchronising
+    );
+    println!(
+        "  sidecar_index: entries={} interval_blocks={} container_bytes={}",
+        index.len(),
+        index.interval_blocks(),
+        index.binding().map_or(0, |binding| binding.container_bytes)
+    );
+    println!(
+        "  tail: blocks={} events={} triggers={} first_block={:?} last_block={:?}",
+        report.decoded_blocks,
+        report.event_count,
+        report.trigger_count,
+        report.first_block_sequence,
+        report.last_block_sequence
+    );
+    println!(
+        "  events: first_us={:?} last_us={:?}",
+        report.first_event_us, report.last_event_us
+    );
+    println!(
+        "  triggers: first_us={:?} last_us={:?}",
+        report.first_trigger_us, report.last_trigger_us
+    );
+    println!(
+        "  recovery: resynchronisations={} suppressed_events={} suppressed_triggers={} discontinuities={:?}",
+        report.resynchronisations,
+        report.suppressed_events,
+        report.suppressed_triggers,
+        report
+            .discontinuities
+            .iter()
+            .map(|discontinuity| (
+                discontinuity.expected_sequence,
+                discontinuity.found_sequence
+            ))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "  sensor_clock_us={} digest_sha256={}",
+        report.sensor_clock_us, report.digest_sha256
+    );
+    println!("  verification: sequential_tail_exact={verified}");
 }
 
 pub fn run_cli() -> Result<(), String> {
@@ -1636,6 +2252,166 @@ pub fn run_cli() -> Result<(), String> {
             println!("{:?}", viewer.state().map_err(|error| error.to_string())?);
             Ok(())
         }
+        Some("replay-index") => {
+            let Some(option) = args.next() else {
+                return Err(usage().into());
+            };
+            if option != "--output" {
+                return Err("replay-index requires --output NEW_FILE".into());
+            }
+            let Some(output) = args.next().map(PathBuf::from) else {
+                return Err("replay-index requires --output NEW_FILE".into());
+            };
+            if args.next().is_some() {
+                return Err(usage().into());
+            }
+            let report = replay_index::build_replay_index(&input, &output)
+                .map_err(|error| error.to_string())?;
+            println!(
+                "Replay index complete: {} chunks, {} sensor entries, {} events, {} triggers, {}..{} us, crc_verified={}, workers={}, total_ms={:.3}",
+                report.chunk_count,
+                report.entry_count,
+                report.event_count,
+                report.trigger_count,
+                report.sensor_start_us,
+                report.sensor_end_us,
+                report.crc_verified,
+                report.workers,
+                report.total.as_secs_f64() * 1_000.0
+            );
+            Ok(())
+        }
+        Some("derive-raw") => {
+            let mut output = None;
+            let mut checkpoint_blocks = None;
+            while let Some(option) = args.next() {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{} requires a value", option.to_string_lossy()))?;
+                match option.to_str() {
+                    Some("--output") if output.is_none() => output = Some(PathBuf::from(value)),
+                    Some("--checkpoint-blocks") if checkpoint_blocks.is_none() => {
+                        let text = value.to_str().ok_or_else(|| {
+                            "--checkpoint-blocks requires a positive integer".to_string()
+                        })?;
+                        let parsed = text.parse::<u32>().map_err(|error| {
+                            format!("invalid --checkpoint-blocks value {text:?}: {error}")
+                        })?;
+                        if parsed == 0 {
+                            return Err("--checkpoint-blocks must be positive".into());
+                        }
+                        checkpoint_blocks = Some(parsed);
+                    }
+                    Some("--output") | Some("--checkpoint-blocks") => {
+                        return Err(format!(
+                            "{} may be given only once",
+                            option.to_string_lossy()
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Unknown derive-raw option: {}",
+                            option.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            let output =
+                output.ok_or_else(|| "derive-raw requires --output NEW_FILE.mcap".to_string())?;
+            let options = raw_evt3::DerivationOptions {
+                checkpoint_interval_blocks: checkpoint_blocks
+                    .unwrap_or(raw_evt3::DEFAULT_CHECKPOINT_INTERVAL_BLOCKS),
+            };
+            let report = raw_evt3::derive_raw_evt3_container(&input, &output, &options)
+                .map_err(|error| error.to_string())?;
+            print_raw_derivation_report(&report);
+            Ok(())
+        }
+        Some("raw-seek") => {
+            let mut checkpoint = None;
+            let mut from_block = None;
+            let mut resynchronise = false;
+            let mut verify_full = false;
+            while let Some(option) = args.next() {
+                match option.to_str() {
+                    Some("--resynchronise") if !resynchronise => {
+                        resynchronise = true;
+                        continue;
+                    }
+                    Some("--resynchronise") => {
+                        return Err("--resynchronise may be given only once".into());
+                    }
+                    Some("--verify-full") if !verify_full => {
+                        verify_full = true;
+                        continue;
+                    }
+                    Some("--verify-full") => {
+                        return Err("--verify-full may be given only once".into());
+                    }
+                    _ => {}
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("{} requires a value", option.to_string_lossy()))?;
+                match option.to_str() {
+                    Some("--checkpoint") if checkpoint.is_none() => {
+                        checkpoint = Some(PathBuf::from(value));
+                    }
+                    Some("--from-block") if from_block.is_none() => {
+                        let text = value.to_str().ok_or_else(|| {
+                            "--from-block requires a nonnegative integer".to_string()
+                        })?;
+                        from_block = Some(text.parse::<u64>().map_err(|error| {
+                            format!("invalid --from-block value {text:?}: {error}")
+                        })?);
+                    }
+                    Some("--checkpoint") | Some("--from-block") => {
+                        return Err(format!(
+                            "{} may be given only once",
+                            option.to_string_lossy()
+                        ));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "Unknown raw-seek option: {}",
+                            option.to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            if resynchronise && verify_full {
+                return Err(
+                    "--resynchronise and --verify-full are mutually exclusive; resynchronisation suppresses an unlocked prefix"
+                        .into(),
+                );
+            }
+            let checkpoint_path = checkpoint
+                .ok_or_else(|| "raw-seek requires --checkpoint SIDECAR.pcapckp".to_string())?;
+            let from_block =
+                from_block.ok_or_else(|| "raw-seek requires --from-block N".to_string())?;
+            let recording =
+                raw_evt3::RawEvt3Recording::read(&input).map_err(|error| error.to_string())?;
+            let index = raw_evt3::read_checkpoint_sidecar(&checkpoint_path)
+                .map_err(|error| error.to_string())?;
+            let report =
+                raw_evt3::seek_raw_evt3_tail(&recording, &index, from_block, resynchronise, |_| {})
+                    .map_err(|error| error.to_string())?;
+            if verify_full {
+                let sequential = raw_evt3::sequential_tail_digest(
+                    &recording,
+                    report.checkpoint_next_block_sequence,
+                )
+                .map_err(|error| error.to_string())?;
+                if sequential != report.digest_sha256 {
+                    return Err(format!(
+                        "checkpoint tail digest {} disagrees with the sequential tail digest {}",
+                        report.digest_sha256, sequential
+                    ));
+                }
+            }
+            print_raw_seek_report(&input, &checkpoint_path, &index, &report, verify_full);
+            Ok(())
+        }
         Some("inspect") => {
             if args.next().is_some() {
                 return Err(usage().into());
@@ -1694,13 +2470,15 @@ pub fn run_cli() -> Result<(), String> {
             }
             let application =
                 viewer.ok_or_else(|| "view requires --viewer-app Rerun.app".to_owned())?;
+            let coverage = importer::capacity_safe_overview(&input, coverage);
             let executable = std::env::current_exe()
                 .map_err(|error| format!("Cannot locate packaged importer: {error}"))?;
             let importer = executable.with_file_name("rerun-importer-prophesee");
             let port = importer::open_viewer(&input, &application, &importer, coverage, headless)?;
-            println!("PCAP_EVENT_SOURCE_VIEWER\t{port}");
+            println!("{}{port}", child_progress::SOURCE_VIEWER_PREFIX);
             println!(
-                "Rerun opens the original MCAP independently. No event data passes through Capture; loading and integrity remain viewer-owned."
+                "Rerun acknowledged sensor-time rows for the original MCAP at display start {} µs and stride {}. No event data passes through Capture; loading and integrity remain viewer-owned.",
+                coverage.start_us, coverage.stride
             );
             Ok(())
         }
@@ -1746,14 +2524,15 @@ pub fn run_cli() -> Result<(), String> {
             let _interrupt = InterruptGuard::install()?;
             let summary = importer::run_to_rrd(&input, &output, coverage)?;
             println!(
-                "Observation complete: {} displayed of {} events, {} displayed of {} triggers; stride {}, interval [{}, {}) sensor microseconds. The original MCAP is unchanged.",
+                "Observation complete: {} displayed of {} events, {} displayed of {} triggers; stride {}, interval [{}, {}) sensor microseconds. The original MCAP is unchanged. recording_completion.status={}",
                 summary.events_displayed,
                 summary.events_seen,
                 summary.triggers_displayed,
                 summary.triggers_seen,
                 coverage.stride,
                 coverage.start_us,
-                coverage.end_us_exclusive
+                coverage.end_us_exclusive,
+                summary.recording_completion_status
             );
             Ok(())
         }
@@ -1786,6 +2565,43 @@ pub fn run_cli() -> Result<(), String> {
                             .parse::<u64>()
                             .map_err(|error| format!("invalid --window-us value: {error}"))?;
                     }
+                    Some("--signal-window-us") => {
+                        let value = args
+                            .next()
+                            .and_then(|value| value.to_str().map(str::to_owned))
+                            .ok_or_else(|| {
+                                "--signal-window-us requires an unsigned integer".to_string()
+                            })?;
+                        config.signal.window_us = value.parse::<u64>().map_err(|error| {
+                            format!("invalid --signal-window-us value: {error}")
+                        })?;
+                    }
+                    Some("--signal-bin-us") => {
+                        let value = args
+                            .next()
+                            .and_then(|value| value.to_str().map(str::to_owned))
+                            .ok_or_else(|| {
+                                "--signal-bin-us requires an unsigned integer".to_string()
+                            })?;
+                        config.signal.bin_us = value
+                            .parse::<u64>()
+                            .map_err(|error| format!("invalid --signal-bin-us value: {error}"))?;
+                    }
+                    Some("--signal-grid") => {
+                        let value = args
+                            .next()
+                            .and_then(|value| value.to_str().map(str::to_owned))
+                            .ok_or_else(|| "--signal-grid requires COLUMNSxROWS".to_string())?;
+                        let (columns, rows) = value
+                            .split_once('x')
+                            .ok_or_else(|| "--signal-grid requires COLUMNSxROWS".to_string())?;
+                        config.signal.columns = columns.parse::<usize>().map_err(|error| {
+                            format!("invalid --signal-grid COLUMNS value: {error}")
+                        })?;
+                        config.signal.rows = rows.parse::<usize>().map_err(|error| {
+                            format!("invalid --signal-grid ROWS value: {error}")
+                        })?;
+                    }
                     Some("--xy-slab-us") => {
                         let value = args
                             .next()
@@ -1808,6 +2624,19 @@ pub fn run_cli() -> Result<(), String> {
                         config.spatial_soft_budget_bytes =
                             value.parse::<u64>().map_err(|error| {
                                 format!("invalid --spatial-soft-budget-bytes value: {error}")
+                            })?;
+                    }
+                    Some("--visual-soft-budget-bytes") => {
+                        let value = args
+                            .next()
+                            .and_then(|value| value.to_str().map(str::to_owned))
+                            .ok_or_else(|| {
+                                "--visual-soft-budget-bytes requires an unsigned integer"
+                                    .to_string()
+                            })?;
+                        config.visual_soft_budget_bytes =
+                            value.parse::<u64>().map_err(|error| {
+                                format!("invalid --visual-soft-budget-bytes value: {error}")
                             })?;
                     }
                     Some("--no-xy-time") => config.xy_time_enabled = false,
@@ -1875,6 +2704,7 @@ mod attachment_tests {
         );
         for name in [
             "device.pcapmsg",
+            "completion.pcapmsg",
             "configuration-state.pcapmsg",
             "device-capabilities.pcapmsg",
         ] {

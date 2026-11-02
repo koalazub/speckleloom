@@ -8,21 +8,29 @@ use std::{
 };
 
 use rerun::{
-    Color, Points2D, Points3D, RecordingStream, RecordingStreamBuilder, Scalars, TextLog,
+    Color, LineStrips3D, Points2D, Points3D, RecordingStream, RecordingStreamBuilder, Scalars,
+    TextLog,
     blueprint::{
-        Blueprint, Horizontal, Spatial2DView, Spatial3DView, Tabs, TextLogView, TimeSeriesView,
-        Vertical,
+        Blueprint, ContainerLike, Horizontal, Spatial2DView, Spatial3DView, Tabs, TensorView,
+        TextLogView, TimeSeriesView, Vertical,
     },
     log::ChunkBatcherConfig,
     sink::GrpcSink,
 };
 
 use super::rrd_output::RrdOutput;
+use super::signals::{SignalAccumulator, SignalConfig};
+use super::signals_view::{log_signal_frame, log_signal_static};
+use super::visuals::{
+    DEFAULT_VISUAL_SOFT_BUDGET_BYTES, EventVisualizer, VisualClock, VisualPlan,
+    retained_budget_bytes as visual_retained_budget_bytes,
+};
 use super::{
     DeviceGeometry, NativeEvent, RecordingStats, ScanContext, ScanResult, SensorRecord,
     file_identity, report_progress, scan_mcap_with_context, scan_mcap_with_progress,
     verify_input_unchanged,
 };
+use crate::kymograph::{KymographAccumulator, STATUS_ENTITY, X_ENTITY, Y_ENTITY};
 
 const DEFAULT_WINDOW_US: u64 = 10_000;
 const DEFAULT_XY_SLAB_US: u64 = 400_000;
@@ -53,6 +61,8 @@ pub struct AnalysisConfig {
     pub xy_time_enabled: bool,
     pub xy_slab_us: u64,
     pub spatial_soft_budget_bytes: u64,
+    pub visual_soft_budget_bytes: u64,
+    pub signal: SignalConfig,
 }
 
 impl Default for AnalysisConfig {
@@ -62,12 +72,15 @@ impl Default for AnalysisConfig {
             xy_time_enabled: true,
             xy_slab_us: DEFAULT_XY_SLAB_US,
             spatial_soft_budget_bytes: DEFAULT_SPATIAL_SOFT_BUDGET_BYTES,
+            visual_soft_budget_bytes: DEFAULT_VISUAL_SOFT_BUDGET_BYTES,
+            signal: SignalConfig::DEFAULT,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnalysisSummary {
+    pub recording_completion_status: &'static str,
     pub output: Option<PathBuf>,
     pub source_sha256: String,
     pub origin_sensor_us: Option<u64>,
@@ -85,6 +98,15 @@ pub struct AnalysisSummary {
     pub spatial_points_per_polarity_view: usize,
     pub spatial_points_logged: u64,
     pub spatial_cutoff: Option<String>,
+    pub visual_frames_logged: u64,
+    pub visual_empty_intervals_skipped: u64,
+    pub visual_surface_frames_logged: u64,
+    pub visual_map_frames_logged: u64,
+    pub visual_voxel_frames_logged: u64,
+    pub visual_trigger_windows_logged: u64,
+    pub visual_trigger_windows_skipped: u64,
+    pub visual_estimated_bytes: u64,
+    pub visual_cutoff: Option<String>,
     pub xy_status: String,
     pub xy_raw_events: Option<u64>,
     pub xy_sampled_events: Option<usize>,
@@ -120,11 +142,10 @@ impl SpatialPlan {
             _ => 0,
         };
         let max_intervals = MAX_SPATIAL_FRAMES.saturating_sub(1).max(1);
-        let duration_cadence_us =
-            duration_us / max_intervals + u64::from(duration_us % max_intervals != 0);
+        let duration_cadence_us = duration_us.div_ceil(max_intervals);
         let cadence_us = MIN_SPATIAL_CADENCE_US.max(duration_cadence_us).max(1);
         let frames_planned_max = if origin_us.is_some() && final_sensor_us.is_some() {
-            duration_us / cadence_us + 1 + u64::from(duration_us % cadence_us != 0)
+            duration_us.div_ceil(cadence_us) + 1
         } else {
             0
         };
@@ -228,7 +249,7 @@ fn sample_cell_indices(
     indices
 }
 
-fn make_blueprint() -> Blueprint {
+fn make_blueprint(signal_config: SignalConfig, include_kymograph: bool) -> Blueprint {
     let overview = Vertical::new([
         Horizontal::new([
             Spatial2DView::new("ON / OFF activity counts")
@@ -310,18 +331,226 @@ fn make_blueprint() -> Blueprint {
     ])
     .with_name("Temporal");
 
-    let xyt = Vertical::new([
-        Spatial3DView::new("Trigger-aligned XY-time sample; z is relative milliseconds")
-            .with_origin("events/xy_time")
+    let signal = Vertical::new([
+        Horizontal::new([
+            Spatial2DView::new(format!(
+                "Polarity balance · {} · {} cells · ON magenta / OFF cyan",
+                signal_config.window_text(),
+                signal_config.grid_text()
+            ))
+            .with_origin("signals/field")
+            .with_contents(["signals/field/**"])
             .into(),
+            Spatial2DView::new("ON−OFF dipole · sensor pixel compass · +x right · +y down")
+                .with_origin("signals/dipole")
+                .with_contents(["signals/dipole/**"])
+                .into(),
+        ])
+        .with_name("Polarity field and dipole")
+        .into(),
+        Horizontal::new([
+            TimeSeriesView::new("Dipole magnitude and angle (px, deg)")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/dipole_magnitude_px",
+                    "signals/temporal/dipole_angle_deg",
+                ])
+                .into(),
+            TimeSeriesView::new("Polarity balance (−1 OFF to +1 ON)")
+                .with_origin("signals/temporal")
+                .with_contents(["signals/temporal/balance"])
+                .into(),
+            TimeSeriesView::new("Event-cloud centroid, axis and anisotropy")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/centroid_x_px",
+                    "signals/temporal/centroid_y_px",
+                    "signals/temporal/axis_deg",
+                    "signals/temporal/anisotropy",
+                ])
+                .into(),
+        ])
+        .with_column_shares([1.0, 0.8, 1.2])
+        .with_name("Dipole, balance and shape")
+        .into(),
+        Horizontal::new([
+            TimeSeriesView::new("Coverage: complete windows and observed bins")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/coverage_complete",
+                    "signals/temporal/observed_bins",
+                ])
+                .into(),
+            TimeSeriesView::new("Polarity-gradient mean (balance per cell)")
+                .with_origin("signals/temporal")
+                .with_contents([
+                    "signals/temporal/gradient_mean_magnitude",
+                    "signals/temporal/gradient_mean_angle_deg",
+                ])
+                .into(),
+        ])
+        .with_column_shares([1.0, 1.0])
+        .with_name("Coverage and gradient mean")
+        .into(),
+        TextLogView::new("Signal definitions, coverage and limits")
+            .with_origin("signals")
+            .with_contents(["signals/info", "signals/status"])
+            .into(),
+    ])
+    .with_name("Signal");
+
+    let xyt = Vertical::new([
+        Spatial3DView::new(
+            "Trigger-aligned XY-time sample; z is relative milliseconds; ON/OFF split and trigger plane",
+        )
+        .with_origin("events/xy_time")
+        .into(),
         TextLogView::new("XY-time state, trigger anchor and sampling coverage")
             .with_origin("events/xy_time/status")
             .into(),
     ])
     .with_name("XY-time");
 
-    let details = Tabs::new([polarity.into(), age.into(), temporal.into(), xyt.into()])
-        .with_name("Polarity / Age / Temporal / XY-time");
+    let frames = Vertical::new([
+        Horizontal::new([
+            Spatial2DView::new("Full-resolution ON event frame · log1p intensity")
+                .with_origin("events/frames/on")
+                .into(),
+            Spatial2DView::new("Full-resolution OFF event frame · log1p intensity")
+                .with_origin("events/frames/off")
+                .into(),
+        ])
+        .with_name("Polarity-separated accumulation")
+        .into(),
+        Spatial2DView::new("Full-resolution polarity frame · ON orange · OFF cyan")
+            .with_origin("events/frames/polarity")
+            .into(),
+        TextLogView::new("Accumulation interval, counts and sampling limits")
+            .with_origin("events/frames")
+            .into(),
+    ])
+    .with_name("Event frames");
+
+    let surface = Vertical::new([
+        Horizontal::new([
+            Spatial2DView::new("Exponential time surface · ON")
+                .with_origin("events/surface/on")
+                .into(),
+            Spatial2DView::new("Exponential time surface · OFF")
+                .with_origin("events/surface/off")
+                .into(),
+        ])
+        .with_name("SAE / exponential decay")
+        .into(),
+        Spatial2DView::new("Combined time surface · ON orange · OFF cyan")
+            .with_origin("events/surface/combined")
+            .into(),
+        TextLogView::new("Surface decay constant and sampling limits")
+            .with_origin("events/surface/status")
+            .into(),
+    ])
+    .with_name("Time surface");
+
+    let voxel = Vertical::new([
+        Horizontal::new([
+            Spatial3DView::new("Spatiotemporal voxel volume · z is time-bin index")
+                .with_origin("events/voxel/map")
+                .into(),
+            TensorView::new("Voxel tensor · bins × height × width")
+                .with_origin("events/voxel/tensor")
+                .into(),
+        ])
+        .with_name("Volume and tensor")
+        .into(),
+        TextLogView::new("Voxel bins, grid, stride, tensor shape and limits")
+            .with_origin("events/voxel/status")
+            .into(),
+    ])
+    .with_name("Voxel volume");
+
+    let maps = Vertical::new([
+        Horizontal::new([
+            Spatial2DView::new("Event age · bright recent · black unseen")
+                .with_origin("events/maps/age_ms")
+                .into(),
+            Spatial2DView::new("Event density · log-scaled counts")
+                .with_origin("events/maps/density")
+                .into(),
+            Spatial2DView::new("Event rate · Hz")
+                .with_origin("events/maps/rate_hz")
+                .into(),
+        ])
+        .with_name("Age, density and rate")
+        .into(),
+        TextLogView::new("Map scales, clipping and sampling limits")
+            .with_origin("events/maps/status")
+            .into(),
+    ])
+    .with_name("Age / density / rate");
+
+    let kymograph = Vertical::new([
+        Horizontal::new([
+            Spatial2DView::new("x–t event density · columns x · rows time")
+                .with_origin(X_ENTITY)
+                .into(),
+            Spatial2DView::new("y–t event density · columns y · rows time")
+                .with_origin(Y_ENTITY)
+                .into(),
+        ])
+        .with_name("x–t and y–t")
+        .into(),
+        TextLogView::new("Kymograph binning, coverage and limits")
+            .with_origin(STATUS_ENTITY)
+            .into(),
+    ])
+    .with_name("Kymograph");
+
+    let triggers = Vertical::new([
+        Spatial3DView::new("Trigger-aligned XY-time windows · montage separated along Y")
+            .with_origin("events/trigger_windows")
+            .with_contents(["events/trigger_windows/**"])
+            .into(),
+        TextLogView::new("Trigger window completeness, clipping and montage offset")
+            .with_origin("events/trigger_windows")
+            .with_contents(["events/trigger_windows/**"])
+            .into(),
+    ])
+    .with_name("Trigger windows");
+
+    let limits: ContainerLike = Vertical::new([
+        TextLogView::new("Visual entity layout, formulas and sampling limits")
+            .with_origin("events/visuals/info")
+            .into(),
+        TextLogView::new("Visual sampling, budgets, omissions and final status")
+            .with_origin("events/visuals/status")
+            .into(),
+        TextLogView::new("Spatial sampling and cutoff status")
+            .with_origin("analysis/spatial/status")
+            .into(),
+    ])
+    .with_name("Limits")
+    .into();
+
+    let mut detail_tabs: Vec<ContainerLike> =
+        vec![signal.into(), polarity.into(), age.into(), temporal.into()];
+    if include_kymograph {
+        detail_tabs.push(kymograph.into());
+    }
+    detail_tabs.extend([
+        xyt.into(),
+        frames.into(),
+        surface.into(),
+        voxel.into(),
+        maps.into(),
+        triggers.into(),
+        limits,
+    ]);
+    let details_name = if include_kymograph {
+        "Signal / Polarity / Age / Temporal / Kymograph / XY-time / Frames / Surface / Voxel / Maps / Triggers / Limits"
+    } else {
+        "Signal / Polarity / Age / Temporal / XY-time / Frames / Surface / Voxel / Maps / Triggers / Limits"
+    };
+    let details = Tabs::new(detail_tabs).with_name(details_name);
 
     Blueprint::new(Tabs::new([overview.into(), details.into()]).with_name("Event analysis"))
         .with_auto_layout(false)
@@ -383,26 +612,88 @@ fn sample_priority(event: NativeEvent, ordinal: u64) -> u64 {
     value ^ (value >> 31)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnalysisMode {
+    File,
+    LivePreview,
+}
+
+impl AnalysisMode {
+    fn is_live(self) -> bool {
+        matches!(self, Self::LivePreview)
+    }
+
+    fn preview_only(self) -> bool {
+        matches!(self, Self::LivePreview)
+    }
+
+    fn temporal_output_enabled(self) -> bool {
+        matches!(self, Self::File)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveDataState {
+    Awaiting,
+    Flushed,
+}
+
+impl LiveDataState {
+    fn is_flushed(self) -> bool {
+        matches!(self, Self::Flushed)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignalPublication {
+    AwaitingCompleteWindow,
+    Started,
+}
+
+impl SignalPublication {
+    fn started(self) -> bool {
+        matches!(self, Self::Started)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChannelExpectation {
+    Absent,
+    Expected,
+}
+
+impl ChannelExpectation {
+    fn from_present(present: bool) -> Self {
+        if present {
+            Self::Expected
+        } else {
+            Self::Absent
+        }
+    }
+
+    fn expected(self) -> bool {
+        matches!(self, Self::Expected)
+    }
+}
+
 struct AnalysisEngine {
     rec: Option<RecordingStream>,
     reservation: Option<RrdOutput>,
+    visuals: Option<EventVisualizer>,
+    kymograph: Option<KymographAccumulator>,
     primary_mcap: PathBuf,
     config: AnalysisConfig,
     spatial_plan: SpatialPlan,
     geometry: DeviceGeometry,
     pixels: usize,
-    live_mode: bool,
-    preview_only: bool,
-    event_channel_expected: bool,
-    trigger_channel_expected: bool,
+    mode: AnalysisMode,
+    event_channel: ChannelExpectation,
+    trigger_channel: ChannelExpectation,
     event_first_us: Option<u64>,
     trigger_first_us: Option<u64>,
-    first_live_data_flushed: bool,
-    temporal_output_enabled: bool,
+    live_data: LiveDataState,
     origin_us: Option<u64>,
     final_sensor_us: Option<u64>,
-    event_stream_present: bool,
-    trigger_stream_present: bool,
     event_watermark: Option<u64>,
     trigger_watermark: Option<u64>,
     pending: BTreeMap<u64, Vec<SensorRecord>>,
@@ -419,6 +710,11 @@ struct AnalysisEngine {
     seen_off_cells: CellIndexSet,
     window_on_count: u64,
     window_off_count: u64,
+    signals: SignalAccumulator,
+    signal_last_log_us: Option<u64>,
+    signal_frames_logged: u64,
+    signal_frames_incomplete: u64,
+    signal_publication: SignalPublication,
     last_event: Vec<CellAge>,
     next_spatial_us: Option<u64>,
     last_spatial_us: Option<u64>,
@@ -489,42 +785,62 @@ impl AnalysisEngine {
             .into_iter()
             .chain(stats.triggers.last_us)
             .max();
+        let kymograph = match (origin_us, final_sensor_us) {
+            (Some(origin), Some(final_us)) => Some(KymographAccumulator::new(
+                origin,
+                final_us,
+                geometry.width,
+                geometry.height,
+            )?),
+            _ => None,
+        };
         let spatial_plan =
             SpatialPlan::new(origin_us, final_sensor_us, config.spatial_soft_budget_bytes)?;
-        let reservation = RrdOutput::create(output, MAX_RRD_BYTES)?;
+        let visual_duration_us = match (origin_us, final_sensor_us) {
+            (Some(origin), Some(end)) => end.checked_sub(origin).ok_or_else(|| {
+                "final sensor timestamp precedes the exact recording origin".to_string()
+            })?,
+            _ => 0,
+        };
+        let visual_plan = VisualPlan::new(
+            geometry,
+            visual_duration_us,
+            config.visual_soft_budget_bytes,
+        )?;
+        let reservation =
+            RrdOutput::create(output, MAX_RRD_BYTES).map_err(|error| error.to_string())?;
         let batcher = ChunkBatcherConfig {
             flush_num_bytes: 1024 * 1024,
             max_bytes_in_flight: RERUN_PIPELINE_BYTES,
             ..ChunkBatcherConfig::DEFAULT
         };
         let rec = RecordingStreamBuilder::new("prophesee_event_analysis")
-            .with_blueprint(make_blueprint())
+            .with_blueprint(make_blueprint(config.signal, true))
             .batcher_config(batcher)
             .save(reservation.path())
             .map_err(|error| format!("cannot create Rerun FileSink: {error}"))?;
         let next_boundary_us = origin_us
             .map(|origin| boundary_at_or_after(origin, config.window_us))
             .transpose()?;
+        let signal = config.signal;
         let mut engine = Self {
             rec: Some(rec),
             reservation: Some(reservation),
+            visuals: None,
+            kymograph,
             primary_mcap: input.to_path_buf(),
             config,
             spatial_plan,
             geometry,
             pixels,
-            live_mode: false,
-            preview_only: false,
-            event_channel_expected: stats.events.count > 0,
-            trigger_channel_expected: stats.triggers.count > 0,
+            mode: AnalysisMode::File,
+            event_channel: ChannelExpectation::from_present(stats.events.count > 0),
+            trigger_channel: ChannelExpectation::from_present(stats.triggers.count > 0),
             event_first_us: stats.events.first_us,
             trigger_first_us: stats.triggers.first_us,
-            first_live_data_flushed: false,
-            temporal_output_enabled: true,
+            live_data: LiveDataState::Flushed,
             origin_us,
             final_sensor_us,
-            event_stream_present: stats.events.count > 0,
-            trigger_stream_present: stats.triggers.count > 0,
             event_watermark: None,
             trigger_watermark: None,
             pending: BTreeMap::new(),
@@ -541,6 +857,11 @@ impl AnalysisEngine {
             seen_off_cells: CellIndexSet::new(pixels),
             window_on_count: 0,
             window_off_count: 0,
+            signals: SignalAccumulator::new(geometry.width, geometry.height, signal)?,
+            signal_last_log_us: None,
+            signal_frames_logged: 0,
+            signal_frames_incomplete: 0,
+            signal_publication: SignalPublication::AwaitingCompleteWindow,
             last_event: vec![CellAge::default(); pixels],
             next_spatial_us: origin_us,
             last_spatial_us: None,
@@ -575,17 +896,22 @@ impl AnalysisEngine {
         };
         let relative = origin_us.map_or(Ok(0), |origin| relative_time(origin, origin))?;
         let rec = engine.rec.as_ref().expect("Rerun stream initialized");
+        log_signal_static(rec, engine.config.signal)?;
         status_text(
             rec,
             "analysis/provenance",
             relative,
             format!(
-                "Native Rust MCAP analysis · primary MCAP {} is read-only and remains the complete source · source SHA-256 {source_sha256} · exact uint64 sensor origin {} µs · geometry {}×{} · viewer timeline {TIMELINE} uses relative microseconds · exact temporal window {} µs · derived spatial views sampled every {} µs, at most {} planned frames and {} points per polarity/view/frame · deterministic priority sampling · temporal windows coalesced into spatial cadence · spatial output soft watermark {} bytes ({}-byte point estimate) · hard RRD cap {} bytes",
+                "Native Rust MCAP analysis · primary MCAP {} is read-only · source SHA-256 {source_sha256} · exact uint64 sensor origin {} µs · geometry {}×{} · viewer timeline {TIMELINE} uses relative microseconds · exact temporal window {} µs · derived signal layer {} window in {} bins of {} on a {} grid · derived spatial views sampled every {} µs, at most {} planned frames and {} points per polarity/view/frame · deterministic priority sampling · temporal windows coalesced into spatial cadence · spatial output soft watermark {} bytes ({}-byte point estimate) · hard RRD cap {} bytes",
                 input.display(),
                 origin_us.map_or_else(|| "unavailable".to_owned(), |value| value.to_string()),
                 geometry.width,
                 geometry.height,
                 engine.config.window_us,
+                engine.config.signal.window_text(),
+                engine.config.signal.bins_per_window(),
+                engine.config.signal.bin_text(),
+                engine.config.signal.grid_text(),
                 engine.spatial_plan.cadence_us,
                 engine.spatial_plan.frames_planned_max,
                 engine.spatial_plan.points_per_polarity_view,
@@ -646,6 +972,17 @@ impl AnalysisEngine {
                 provenance.declaration
             ),
         )?;
+        let visualizer = EventVisualizer::new(
+            geometry,
+            visual_plan,
+            VisualClock::RelativeSequence(TIMELINE),
+            origin_us,
+        )?;
+        visualizer.log_static_info(
+            engine.rec.as_ref().expect("Rerun stream initialized"),
+            &input.display().to_string(),
+        )?;
+        engine.visuals = Some(visualizer);
         engine.first_sdk_log_ms = Some(engine.first_log_started.elapsed().as_millis());
         Ok(engine)
     }
@@ -674,26 +1011,25 @@ impl AnalysisEngine {
             ));
         }
         let spatial_plan = SpatialPlan::new(None, None, config.spatial_soft_budget_bytes)?;
+        let signal = config.signal;
         let mut engine = Self {
             rec: Some(rec),
             reservation: None,
+            visuals: None,
+            kymograph: None,
             primary_mcap: input.to_path_buf(),
             config,
             spatial_plan,
             geometry,
             pixels,
-            live_mode: true,
-            preview_only: true,
-            event_channel_expected: context.event_channel_declared,
-            trigger_channel_expected: context.trigger_channel_declared,
+            mode: AnalysisMode::LivePreview,
+            event_channel: ChannelExpectation::from_present(context.event_channel_declared),
+            trigger_channel: ChannelExpectation::from_present(context.trigger_channel_declared),
             event_first_us: None,
             trigger_first_us: None,
-            first_live_data_flushed: false,
-            temporal_output_enabled: false,
+            live_data: LiveDataState::Awaiting,
             origin_us: None,
             final_sensor_us: None,
-            event_stream_present: context.event_channel_declared,
-            trigger_stream_present: context.trigger_channel_declared,
             event_watermark: None,
             trigger_watermark: None,
             pending: BTreeMap::new(),
@@ -710,6 +1046,11 @@ impl AnalysisEngine {
             seen_off_cells: CellIndexSet::new(pixels),
             window_on_count: 0,
             window_off_count: 0,
+            signals: SignalAccumulator::new(geometry.width, geometry.height, signal)?,
+            signal_last_log_us: None,
+            signal_frames_logged: 0,
+            signal_frames_incomplete: 0,
+            signal_publication: SignalPublication::AwaitingCompleteWindow,
             last_event: vec![CellAge::default(); pixels],
             next_spatial_us: None,
             last_spatial_us: None,
@@ -743,13 +1084,18 @@ impl AnalysisEngine {
             flush_started: Instant::now(),
         };
         let rec = engine.rec.as_ref().expect("Rerun stream initialized");
+        log_signal_static(rec, engine.config.signal)?;
         status_text(
             rec,
             "analysis/provenance",
             0,
             format!(
-                "Native Rust MCAP analysis streaming to the live Rerun receiver · no RRD archive is written · primary MCAP {} remains read-only · MCAP validation continues through EOF · source SHA-256 provisional until EOF and source recheck · origin and final sensor time provisional · final rising-trigger XY anchor pending · spatial cadence provisional at {} µs with at most {} sampled frames",
+                "Native Rust MCAP analysis streaming to the live Rerun receiver · no RRD archive is written · primary MCAP {} remains read-only · MCAP validation continues through EOF · source SHA-256 provisional until EOF and source recheck · origin and final sensor time provisional · final rising-trigger XY anchor pending · derived signal layer {} window in {} bins of {} on a {} grid · spatial cadence provisional at {} µs with at most {} sampled frames",
                 input.display(),
+                engine.config.signal.window_text(),
+                engine.config.signal.bins_per_window(),
+                engine.config.signal.bin_text(),
+                engine.config.signal.grid_text(),
                 engine.spatial_plan.cadence_us,
                 engine.spatial_plan.frames_planned_max
             ),
@@ -788,10 +1134,30 @@ impl AnalysisEngine {
             self.final_sensor_us,
             self.config.spatial_soft_budget_bytes,
         )?;
-        self.event_channel_expected = stats.events.count > 0;
-        self.trigger_channel_expected = stats.triggers.count > 0;
-        self.event_stream_present = self.event_channel_expected;
-        self.trigger_stream_present = self.trigger_channel_expected;
+        let visual_duration_us = match (self.origin_us, self.final_sensor_us) {
+            (Some(origin), Some(end)) => end.checked_sub(origin).ok_or_else(|| {
+                "final sensor timestamp precedes the exact recording origin".to_string()
+            })?,
+            _ => 0,
+        };
+        let visual_plan = VisualPlan::new(
+            self.geometry,
+            visual_duration_us,
+            self.config.visual_soft_budget_bytes,
+        )?;
+        let visualizer = EventVisualizer::new(
+            self.geometry,
+            visual_plan,
+            VisualClock::RelativeSequence(TIMELINE),
+            self.origin_us,
+        )?;
+        visualizer.log_static_info(
+            self.rec.as_ref().expect("Rerun stream is open"),
+            &self.primary_mcap.display().to_string(),
+        )?;
+        self.visuals = Some(visualizer);
+        self.event_channel = ChannelExpectation::from_present(stats.events.count > 0);
+        self.trigger_channel = ChannelExpectation::from_present(stats.triggers.count > 0);
         self.event_first_us = stats.events.first_us;
         self.trigger_first_us = stats.triggers.first_us;
         self.next_boundary_us = self
@@ -806,10 +1172,8 @@ impl AnalysisEngine {
             self.xy_start_us = Some(anchor_us.saturating_sub(half).max(origin));
             self.xy_end_us = Some(anchor_us.saturating_add(half));
         }
-        self.live_mode = false;
-        self.preview_only = false;
-        self.temporal_output_enabled = true;
-        self.first_live_data_flushed = true;
+        self.mode = AnalysisMode::File;
+        self.live_data = LiveDataState::Flushed;
         status_text(
             self.rec.as_ref().expect("Rerun stream is open"),
             "analysis/integrity/status",
@@ -822,7 +1186,10 @@ impl AnalysisEngine {
     }
 
     fn watermark(&self) -> Option<u64> {
-        match (self.event_stream_present, self.trigger_stream_present) {
+        match (
+            self.event_channel.expected(),
+            self.trigger_channel.expected(),
+        ) {
             (true, _) => self.event_watermark,
             (false, true) => self.trigger_watermark,
             (false, false) => None,
@@ -830,8 +1197,8 @@ impl AnalysisEngine {
     }
 
     fn receive(&mut self, record: SensorRecord) -> Result<(), String> {
-        if self.live_mode {
-            if !self.first_live_data_flushed {
+        if self.mode.is_live() {
+            if !self.live_data.is_flushed() {
                 let message = match &record {
                     SensorRecord::Event(event) => format!(
                         "PROVISIONAL: first validated MCAP event received by the live Rerun stream · exact sensor_time_us={} · x={} · y={} · polarity={}",
@@ -875,7 +1242,7 @@ impl AnalysisEngine {
                             "Rerun receiver did not acknowledge first validated MCAP sensor data within 15 seconds: {error}"
                         )
                     })?;
-                self.first_live_data_flushed = true;
+                self.live_data = LiveDataState::Flushed;
             }
             match &record {
                 SensorRecord::Event(event) => {
@@ -893,9 +1260,10 @@ impl AnalysisEngine {
                     );
                 }
             }
-            let event_origin_known = !self.event_channel_expected || self.event_first_us.is_some();
+            let event_origin_known =
+                !self.event_channel.expected() || self.event_first_us.is_some();
             let trigger_origin_known =
-                !self.trigger_channel_expected || self.trigger_first_us.is_some();
+                !self.trigger_channel.expected() || self.trigger_first_us.is_some();
             if self.origin_us.is_none() && event_origin_known && trigger_origin_known {
                 self.origin_us = self
                     .event_first_us
@@ -909,18 +1277,18 @@ impl AnalysisEngine {
                 }
             }
         }
-        if self.preview_only {
-            if let SensorRecord::Trigger(trigger) = &record {
-                if trigger.rising {
-                    self.xy_anchor = Some((trigger.t_us, true));
-                }
+        if self.mode.preview_only() {
+            if let SensorRecord::Trigger(trigger) = &record
+                && trigger.rising
+            {
+                self.xy_anchor = Some((trigger.t_us, true));
             }
             return Ok(());
         }
         if let SensorRecord::Trigger(trigger) = record {
             self.trigger_watermark = Some(trigger.t_us);
             self.process_record(record)?;
-            if !self.event_stream_present {
+            if !self.event_channel.expected() {
                 self.advance_through(trigger.t_us)?;
             }
             return Ok(());
@@ -966,10 +1334,7 @@ impl AnalysisEngine {
     }
 
     fn drain_before(&mut self, watermark_us: u64) -> Result<(), String> {
-        loop {
-            let Some((&timestamp, _)) = self.pending.first_key_value() else {
-                break;
-            };
+        while let Some((&timestamp, _)) = self.pending.first_key_value() {
             if timestamp >= watermark_us {
                 break;
             }
@@ -1027,6 +1392,10 @@ impl AnalysisEngine {
                 if trigger.rising {
                     self.xy_anchor = Some((trigger.t_us, true));
                 }
+                if let Some(visuals) = self.visuals.as_mut() {
+                    let rec = self.rec.as_ref().expect("Rerun stream is open").clone();
+                    visuals.receive_trigger(&rec, trigger.t_us, trigger.id, trigger.rising)?;
+                }
                 Ok(())
             }
         }
@@ -1037,6 +1406,14 @@ impl AnalysisEngine {
             return Err(format!(
                 "sensor-time window exceeded the bounded {MAX_WINDOW_EVENTS}-event retention limit"
             ));
+        }
+        self.signals.observe(event)?;
+        if let Some(kymograph) = &mut self.kymograph {
+            kymograph.push(event)?;
+        }
+        if let Some(visuals) = self.visuals.as_mut() {
+            let rec = self.rec.as_ref().expect("Rerun stream is open").clone();
+            visuals.receive_event(&rec, event)?;
         }
         let index = usize::from(event.y)
             .checked_mul(self.geometry.width as usize)
@@ -1076,7 +1453,7 @@ impl AnalysisEngine {
                 .ok_or_else(|| "partial OFF count exceeds uint64".to_string())?;
         }
         self.window_events.push_back(event);
-        if !self.live_mode
+        if !self.mode.is_live()
             && self.config.xy_time_enabled
             && self.xy_start_us.is_some_and(|start| event.t_us >= start)
             && self.xy_end_us.is_some_and(|end| event.t_us <= end)
@@ -1213,6 +1590,7 @@ impl AnalysisEngine {
         }
         let origin = self.origin_us.unwrap_or(boundary_us);
         let relative_us = relative_time(origin, boundary_us)?;
+        self.log_signal(boundary_us, relative_us)?;
         let on_count = self.window_on_count;
         let off_count = self.window_off_count;
         let total_count = on_count
@@ -1220,7 +1598,7 @@ impl AnalysisEngine {
             .ok_or_else(|| "window total exceeds uint64".to_string())?;
         let coverage_us = boundary_us.saturating_sub(origin);
         let complete = coverage_us >= self.config.window_us;
-        if !self.temporal_output_enabled {
+        if !self.mode.temporal_output_enabled() {
             self.log_spatial_if_due(boundary_us, relative_us, skipped_empty_windows)?;
             self.trailing_partial_on = 0;
             self.trailing_partial_off = 0;
@@ -1354,6 +1732,35 @@ impl AnalysisEngine {
         self.flush_if_needed()
     }
 
+    fn log_signal(&mut self, boundary_us: u64, relative_us: i64) -> Result<(), String> {
+        let due = self
+            .signal_last_log_us
+            .is_none_or(|last| boundary_us.saturating_sub(last) >= self.config.signal.window_us);
+        if !due {
+            return Ok(());
+        }
+        self.signal_last_log_us = Some(boundary_us);
+        let frame = self.signals.frame_at(boundary_us)?;
+        if !frame.complete && !self.signal_publication.started() {
+            return Ok(());
+        }
+        let rec = self.rec.as_ref().expect("Rerun stream is open");
+        let logged = log_signal_frame(
+            rec,
+            &frame,
+            relative_us,
+            self.geometry.width,
+            self.geometry.height,
+        )?;
+        if logged {
+            self.signal_publication = SignalPublication::Started;
+            self.signal_frames_logged = self.signal_frames_logged.saturating_add(1);
+        } else {
+            self.signal_frames_incomplete = self.signal_frames_incomplete.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn log_spatial_if_due(
         &mut self,
         boundary_us: u64,
@@ -1388,7 +1795,10 @@ impl AnalysisEngine {
         self.last_spatial_us = Some(boundary_us);
         let next_offset = cadence_us.checked_mul(scheduled_frames);
         self.next_spatial_us = next_offset.and_then(|offset| next_spatial_us.checked_add(offset));
-        if self.spatial_frames_logged % SPATIAL_WATERMARK_CHECK_FRAMES == 0 {
+        if self
+            .spatial_frames_logged
+            .is_multiple_of(SPATIAL_WATERMARK_CHECK_FRAMES)
+        {
             self.rec
                 .as_ref()
                 .expect("Rerun stream is open")
@@ -1400,7 +1810,7 @@ impl AnalysisEngine {
             else {
                 return Ok(());
             };
-            let observed_bytes = observed_bytes?;
+            let observed_bytes = observed_bytes.map_err(|error| error.to_string())?;
             self.spatial_last_observed_rrd_bytes = observed_bytes;
             if observed_bytes >= self.config.spatial_soft_budget_bytes {
                 let omitted_cadence_frames = self
@@ -1715,7 +2125,7 @@ impl AnalysisEngine {
         if self.last_boundary_us == Some(end_us) {
             return Ok(());
         }
-        if !self.temporal_output_enabled {
+        if !self.mode.temporal_output_enabled() {
             self.partial_windows = self.partial_windows.saturating_add(1);
             return Ok(());
         }
@@ -1796,16 +2206,24 @@ impl AnalysisEngine {
         samples.sort_by_key(|event| event.t_us);
         let mut points = Vec::with_capacity(samples.len());
         let mut colors = Vec::with_capacity(samples.len());
+        let mut on_points = Vec::new();
+        let mut off_points = Vec::new();
         for event in &samples {
             let event_relative = relative_time(origin, event.t_us)?;
             let delta_us = event_relative
                 .checked_sub(anchor_relative)
                 .ok_or_else(|| "relative XY-time value exceeds signed viewer range".to_string())?;
-            points.push((
+            let point = (
                 f32::from(event.x),
                 f32::from(event.y),
                 delta_us as f32 / 1000.0,
-            ));
+            );
+            points.push(point);
+            if event.on {
+                on_points.push(point);
+            } else {
+                off_points.push(point);
+            }
             colors.push(if event.on {
                 Color::from_rgb(255, 165, 0)
             } else {
@@ -1824,6 +2242,51 @@ impl AnalysisEngine {
             )
             .map_err(|error| format!("cannot log XY-time points: {error}"))?;
         }
+        for (path, positions) in [
+            ("events/xy_time/on", on_points),
+            ("events/xy_time/off", off_points),
+        ] {
+            if positions.is_empty() {
+                rec.log(path, &Points3D::clear_fields())
+                    .map_err(|error| format!("cannot clear XY-time points {path}: {error}"))?;
+            } else {
+                rec.log(
+                    path,
+                    &Points3D::new(positions)
+                        .with_colors([if path.ends_with("/on") {
+                            Color::from_rgb(255, 165, 0)
+                        } else {
+                            Color::from_rgb(0, 210, 255)
+                        }])
+                        .with_radii([0.9_f32]),
+                )
+                .map_err(|error| format!("cannot log XY-time polarity points {path}: {error}"))?;
+            }
+        }
+        if rising_trigger {
+            let width = self.geometry.width as f32;
+            let height = self.geometry.height as f32;
+            let plane = vec![
+                [-0.5, -0.5, 0.0],
+                [width + 0.5, -0.5, 0.0],
+                [width + 0.5, height + 0.5, 0.0],
+                [-0.5, height + 0.5, 0.0],
+                [-0.5, -0.5, 0.0],
+            ];
+            rec.log(
+                "events/xy_time/trigger_plane",
+                &LineStrips3D::new([plane])
+                    .with_colors([Color::from_rgb(255, 235, 120)])
+                    .with_radii([0.6_f32]),
+            )
+            .map_err(|error| format!("cannot log XY-time trigger plane: {error}"))?;
+        } else {
+            rec.log(
+                "events/xy_time/trigger_plane",
+                &LineStrips3D::clear_fields(),
+            )
+            .map_err(|error| format!("cannot clear XY-time trigger plane: {error}"))?;
+        }
         let sampled = samples.len();
         let clipped = self.xy_raw_events > sampled as u64;
         let state = if self.xy_raw_events == 0 {
@@ -1839,7 +2302,7 @@ impl AnalysisEngine {
             "latest sensor timestamp fallback"
         };
         let anchor_text = format!(
-            "{anchor_kind} · exact anchor_sensor_time_us={anchor_us} · relative_ms={:.3} · slab_start_us={} · slab_end_us={} · raw_events={} · sampled_events={} · clipped={clipped}",
+            "{anchor_kind} · exact anchor_sensor_time_us={anchor_us} · relative_ms={:.3} · slab_start_us={} · slab_end_us={} · raw_events={} · sampled_events={} · clipped={clipped} · polarity_split=events/xy_time/on|off · trigger_plane={rising_trigger}",
             anchor_relative as f64 / 1000.0,
             self.xy_start_us.unwrap_or(anchor_us),
             self.xy_end_us.unwrap_or(anchor_us),
@@ -1896,7 +2359,6 @@ impl AnalysisEngine {
     }
 
     fn mark_incomplete(&self, cause: &str) {
-        let detail = cause.chars().take(512).collect::<String>();
         let Some(rec) = self.rec.as_ref() else {
             return;
         };
@@ -1904,7 +2366,7 @@ impl AnalysisEngine {
             rec,
             "analysis/integrity/status",
             0,
-            format!("INCOMPLETE: {detail}; validated completion was not reached"),
+            format!("INCOMPLETE: {cause}; validated completion was not reached"),
         );
         let _ = rec.flush_with_timeout(Duration::from_secs(15));
     }
@@ -1919,7 +2381,9 @@ impl AnalysisEngine {
             .flush_with_timeout(Duration::from_secs(15))
             .map_err(|error| format!("Rerun stream did not flush within 15 seconds: {error}"))?;
         if let Some(reservation) = self.reservation.as_ref() {
-            reservation.check_budget()?;
+            reservation
+                .check_budget()
+                .map_err(|error| error.to_string())?;
         }
         if self.warm_log_ms.is_none() {
             self.warm_log_ms = Some(self.flush_started.elapsed().as_millis());
@@ -1940,20 +2404,26 @@ impl AnalysisEngine {
         super::check_interrupted()?;
         self.drain_final()?;
         let end = self.final_sensor_us;
-        if let Some(end_us) = end {
-            if self.last_spatial_us != Some(end_us)
-                && self.spatial_cutoff_reason.is_none()
-                && self.spatial_frames_logged < self.spatial_plan.frames_planned_max
-            {
-                self.evict_window(end_us);
-                self.log_spatial(
-                    end_us,
-                    relative_time(self.origin_us.unwrap_or(end_us), end_us)?,
-                )?;
-                self.spatial_frames_logged += 1;
-                self.last_spatial_us = Some(end_us);
-            }
+        if let Some(end_us) = end
+            && self.last_spatial_us != Some(end_us)
+            && self.spatial_cutoff_reason.is_none()
+            && self.spatial_frames_logged < self.spatial_plan.frames_planned_max
+        {
+            self.evict_window(end_us);
+            self.log_spatial(
+                end_us,
+                relative_time(self.origin_us.unwrap_or(end_us), end_us)?,
+            )?;
+            self.spatial_frames_logged += 1;
+            self.last_spatial_us = Some(end_us);
         }
+        let visual_summary = match self.visuals.as_mut() {
+            Some(visuals) => {
+                let rec = self.rec.as_ref().expect("Rerun stream is open").clone();
+                Some(visuals.finish(&rec, end, None)?)
+            }
+            None => None,
+        };
         let xy_status = self.finish_xy(end)?;
         let origin = self.origin_us;
         let summary_relative = match (origin, end) {
@@ -1962,12 +2432,22 @@ impl AnalysisEngine {
         };
         let origin_text =
             origin.map_or_else(|| "unavailable".to_owned(), |value| value.to_string());
+        let retained_bytes = retained_budget_bytes(self.pixels, self.config.signal).saturating_add(
+            self.kymograph
+                .as_ref()
+                .map_or(0, |value| value.retained_bytes() as u64),
+        );
         self.spatial_temporal_windows_coalesced = self
             .logged_windows
             .saturating_add(self.skipped_empty_windows)
             .saturating_sub(self.spatial_frames_logged);
         let spatial_cutoff = self.spatial_cutoff_reason.clone();
-        let output_policy = if self.live_mode {
+        let visual_summary = visual_summary.unwrap_or_default();
+        let visual_cutoff = visual_summary.cutoff.clone();
+        let visual_cutoff_text = visual_cutoff
+            .as_deref()
+            .unwrap_or("not reached; every visual frame within the configured bounds was logged");
+        let output_policy = if self.mode.is_live() {
             format!("live_sdk_queue_budget_bytes={RERUN_PIPELINE_BYTES}; no RRD archive is written")
         } else {
             format!(
@@ -1975,12 +2455,12 @@ impl AnalysisEngine {
                 self.config.spatial_soft_budget_bytes, self.spatial_last_observed_rrd_bytes
             )
         };
-        let omitted_frames_label = if self.live_mode {
+        let omitted_frames_label = if self.mode.is_live() {
             "frames_omitted_by_live_stream"
         } else {
             "frames_omitted_by_soft_watermark"
         };
-        let cutoff_text = if self.live_mode {
+        let cutoff_text = if self.mode.is_live() {
             "not applicable; live receiver stream is bounded by the SDK queue"
         } else {
             spatial_cutoff
@@ -1992,7 +2472,7 @@ impl AnalysisEngine {
             "analysis/spatial/status",
             summary_relative,
             format!(
-                "final spatial policy · primary MCAP {} remains the unchanged complete source · cadence_us={} · planned_frames_max={} · frames_logged={} · {omitted_frames_label}={} · temporal_windows_coalesced={} · max_points_per_polarity_view_frame={} · spatial_point_records_logged={} · point_fanout_estimate={} · estimated_point_bytes={} · {output_policy} · cutoff={cutoff_text} · spatial points are deterministic samples, not complete event data",
+                "final spatial policy · primary MCAP {} remains unchanged · cadence_us={} · planned_frames_max={} · frames_logged={} · {omitted_frames_label}={} · temporal_windows_coalesced={} · max_points_per_polarity_view_frame={} · spatial_point_records_logged={} · point_fanout_estimate={} · estimated_point_bytes={} · {output_policy} · cutoff={cutoff_text} · spatial points are deterministic samples, not complete event data",
                 self.primary_mcap.display(),
                 self.spatial_plan.cadence_us,
                 self.spatial_plan.frames_planned_max,
@@ -2054,10 +2534,36 @@ impl AnalysisEngine {
         }
         status_text(
             self.rec.as_ref().expect("Rerun stream is open"),
+            "events/visuals/status",
+            summary_relative,
+            format!(
+                "visual policy · frames_logged={} empty_intervals_skipped={} surface_frames={} combined_surface_frames={} map_frames={} voxel_frames={} trigger_windows={} trigger_windows_skipped={} trigger_points={} trigger_history_truncated={} estimated_bytes={} soft_budget_bytes={} cadence_us={} planned_frames_max={} cutoff={visual_cutoff_text} · full-resolution event frames and time surfaces, bounded maps and voxel volume; derived samples are not the full event record",
+                visual_summary.frames_logged,
+                visual_summary.empty_intervals_skipped,
+                visual_summary.surface_frames_logged,
+                visual_summary.combined_surface_frames_logged,
+                visual_summary.map_frames_logged,
+                visual_summary.voxel_frames_logged,
+                visual_summary.trigger_windows_logged,
+                visual_summary.trigger_windows_skipped,
+                visual_summary.trigger_points_logged,
+                visual_summary.trigger_history_truncated,
+                visual_summary.estimated_bytes,
+                self.config.visual_soft_budget_bytes,
+                self.visuals
+                    .as_ref()
+                    .map_or(0, |visuals| visuals.plan().cadence_us),
+                self.visuals
+                    .as_ref()
+                    .map_or(0, |visuals| visuals.plan().frames_planned_max)
+            ),
+        )?;
+        status_text(
+            self.rec.as_ref().expect("Rerun stream is open"),
             "analysis/provenance",
             summary_relative,
             format!(
-                "Native analysis finalized · source SHA-256 {} · exact uint64 sensor origin {} µs · final sensor time {} µs · event records {} · trigger records {} · window {} µs · XY-time status {} · retained-memory budget {} bytes · output policy: {}",
+                "Native analysis finalized · source SHA-256 {} · exact uint64 sensor origin {} µs · final sensor time {} µs · event records {} · trigger records {} · window {} µs · XY-time status {} · visual frames {} surfaces {} maps {} voxel {} trigger_windows {} visual_estimated_bytes {} visual_cutoff {} · retained-memory budget {} bytes · output policy: {}",
                 super::hex_digest(&first_pass.source_sha256),
                 origin_text,
                 end.map_or_else(|| "unavailable".to_owned(), |value| value.to_string()),
@@ -2065,7 +2571,14 @@ impl AnalysisEngine {
                 first_pass.stats.triggers.count,
                 self.config.window_us,
                 xy_status,
-                retained_budget_bytes(self.pixels),
+                visual_summary.frames_logged,
+                visual_summary.surface_frames_logged,
+                visual_summary.map_frames_logged,
+                visual_summary.voxel_frames_logged,
+                visual_summary.trigger_windows_logged,
+                visual_summary.estimated_bytes,
+                visual_cutoff_text,
+                retained_bytes,
                 output_policy
             ),
         )?;
@@ -2074,8 +2587,9 @@ impl AnalysisEngine {
             "analysis/integrity/status",
             summary_relative,
             format!(
-                "VALIDATED: both complete MCAP traversals passed incremental record/checksum validation; final source identity is unchanged; SHA-256 {}",
-                super::hex_digest(&first_pass.source_sha256)
+                "VALIDATED: both complete MCAP traversals passed incremental record/checksum validation; final source identity is unchanged; SHA-256 {}. {}",
+                super::hex_digest(&first_pass.source_sha256),
+                first_pass.stats.recording_completion.description()
             ),
         )?;
         self.rec
@@ -2083,6 +2597,40 @@ impl AnalysisEngine {
             .expect("Rerun stream is open")
             .flush_with_timeout(Duration::from_secs(15))
             .map_err(|error| format!("Rerun stream did not flush before finalization: {error}"))?;
+        let visual_observed_bytes = self
+            .reservation
+            .as_ref()
+            .map(RrdOutput::check_budget)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        if let Some(observed_bytes) = visual_observed_bytes {
+            status_text(
+                self.rec.as_ref().expect("Rerun stream is open"),
+                "events/visuals/status",
+                summary_relative,
+                format!(
+                    "observed finalized output bytes={observed_bytes} visual_estimated_bytes={} hard_rrd_cap_bytes={MAX_RRD_BYTES} soft_budget_bytes={}",
+                    visual_summary.estimated_bytes, self.config.visual_soft_budget_bytes
+                ),
+            )?;
+            self.rec
+                .as_ref()
+                .expect("Rerun stream is open")
+                .flush_with_timeout(Duration::from_secs(15))
+                .map_err(|error| format!("Rerun stream did not flush visual status: {error}"))?;
+        }
+        if let Some(kymograph) = &self.kymograph {
+            kymograph.log(
+                self.rec.as_ref().expect("Rerun stream is open"),
+                TIMELINE,
+                summary_relative,
+            )?;
+            self.rec
+                .as_ref()
+                .expect("Rerun stream is open")
+                .flush_with_timeout(Duration::from_secs(15))
+                .map_err(|error| format!("Rerun stream did not flush kymograph: {error}"))?;
+        }
         super::check_interrupted()?;
         let warm_log_ms = self
             .warm_log_ms
@@ -2093,8 +2641,13 @@ impl AnalysisEngine {
             .reservation
             .as_ref()
             .map(|reservation| reservation.destination().to_path_buf());
-        let output_bytes = self.reservation.as_mut().map_or(Ok(0), RrdOutput::commit)?;
+        let output_bytes = self
+            .reservation
+            .as_mut()
+            .map_or(Ok(0), RrdOutput::commit)
+            .map_err(|error| error.to_string())?;
         Ok(AnalysisSummary {
+            recording_completion_status: first_pass.stats.recording_completion.status(),
             output,
             source_sha256: super::hex_digest(&first_pass.source_sha256),
             origin_sensor_us: origin,
@@ -2112,19 +2665,28 @@ impl AnalysisEngine {
             spatial_points_per_polarity_view: self.spatial_plan.points_per_polarity_view,
             spatial_points_logged: self.spatial_points_logged,
             spatial_cutoff,
+            visual_frames_logged: visual_summary.frames_logged,
+            visual_empty_intervals_skipped: visual_summary.empty_intervals_skipped,
+            visual_surface_frames_logged: visual_summary.surface_frames_logged,
+            visual_map_frames_logged: visual_summary.map_frames_logged,
+            visual_voxel_frames_logged: visual_summary.voxel_frames_logged,
+            visual_trigger_windows_logged: visual_summary.trigger_windows_logged,
+            visual_trigger_windows_skipped: visual_summary.trigger_windows_skipped,
+            visual_estimated_bytes: visual_summary.estimated_bytes,
+            visual_cutoff,
             xy_status,
             xy_raw_events: self.config.xy_time_enabled.then_some(self.xy_raw_events),
             xy_sampled_events: self.config.xy_time_enabled.then_some(self.xy_sample.len()),
             output_bytes,
-            retained_budget_bytes: retained_budget_bytes(self.pixels),
+            retained_budget_bytes: retained_bytes,
             first_sdk_log_ms: self.first_sdk_log_ms,
             warm_log_ms,
         })
     }
 }
 
-fn retained_budget_bytes(pixels: usize) -> u64 {
-    pixels
+fn retained_budget_bytes(pixels: usize, signal: SignalConfig) -> u64 {
+    (pixels
         .saturating_mul(size_of::<u32>() * 10 + size_of::<CellAge>())
         .saturating_add(MAX_WINDOW_EVENTS.saturating_mul(size_of::<NativeEvent>()))
         .saturating_add(MAX_PENDING_ANALYSIS_BYTES)
@@ -2132,7 +2694,9 @@ fn retained_budget_bytes(pixels: usize) -> u64 {
             MAX_XY_POINTS.saturating_mul(size_of::<NativeEvent>() + size_of::<(u64, u64)>()),
         )
         .saturating_add(RERUN_PIPELINE_BYTES as usize)
-        .saturating_add(SPATIAL_SCRATCH_BYTES as usize) as u64
+        .saturating_add(SPATIAL_SCRATCH_BYTES as usize)
+        .saturating_add(signal.retained_bytes()) as u64)
+        .saturating_add(visual_retained_budget_bytes(pixels))
 }
 
 struct LiveRecordingStream {
@@ -2178,6 +2742,7 @@ impl Drop for OwnedViewer {
 fn live_recording_stream(
     viewer_executable: &Path,
     spawn_options: &rerun::SpawnOptions,
+    signal: SignalConfig,
 ) -> Result<LiveRecordingStream, String> {
     if !viewer_executable.is_file() {
         return Err(format!(
@@ -2208,7 +2773,7 @@ fn live_recording_stream(
         .map(GrpcSink::new)
         .map_err(|error| format!("invalid Rerun gRPC receiver URL: {error}"))?;
     let rec = RecordingStreamBuilder::new("prophesee_event_analysis")
-        .with_blueprint(make_blueprint())
+        .with_blueprint(make_blueprint(signal, false))
         .batcher_config(batcher)
         .set_sinks((grpc_sink,))
         .map_err(|error| format!("cannot create live Rerun stream: {error}"))?;
@@ -2220,6 +2785,10 @@ fn live_recording_stream(
 }
 
 fn validate_config(config: &AnalysisConfig) -> Result<(), String> {
+    config
+        .signal
+        .validate()
+        .map_err(|error| format!("invalid signal configuration: {error}"))?;
     let maximum_soft_budget = MAX_RRD_BYTES - RRD_FINALIZATION_RESERVE_BYTES - RERUN_PIPELINE_BYTES;
     if config.spatial_soft_budget_bytes == 0
         || config.spatial_soft_budget_bytes > maximum_soft_budget
@@ -2234,6 +2803,17 @@ fn validate_config(config: &AnalysisConfig) -> Result<(), String> {
     if config.window_us > 60_000_000 || config.xy_slab_us > 60_000_000 {
         return Err("analysis window and XY-time slab must not exceed 60 seconds".into());
     }
+    let maximum_visual_budget = MAX_RRD_BYTES
+        .saturating_sub(RRD_FINALIZATION_RESERVE_BYTES)
+        .saturating_sub(RERUN_PIPELINE_BYTES)
+        .saturating_sub(config.spatial_soft_budget_bytes);
+    if config.visual_soft_budget_bytes == 0
+        || config.visual_soft_budget_bytes > maximum_visual_budget
+    {
+        return Err(format!(
+            "visual soft budget must be between 1 and {maximum_visual_budget} bytes after the spatial budget and RRD finalization headroom"
+        ));
+    }
     Ok(())
 }
 
@@ -2243,11 +2823,13 @@ pub fn run_live(
     config: AnalysisConfig,
 ) -> Result<AnalysisSummary, String> {
     let viewer_executable = viewer_app.join("Contents/MacOS/Rerun");
-    let mut spawn_options = rerun::SpawnOptions::default();
-    spawn_options.executable_path = Some(viewer_executable.to_string_lossy().into_owned());
-    spawn_options.new = true;
-    spawn_options.wait_for_bind = false;
-    spawn_options.hide_welcome_screen = true;
+    let mut spawn_options = rerun::SpawnOptions {
+        executable_path: Some(viewer_executable.to_string_lossy().into_owned()),
+        new: true,
+        wait_for_bind: false,
+        hide_welcome_screen: true,
+        ..Default::default()
+    };
     spawn_options.extra_args.push("--detach-process".into());
     run_live_with_options(
         input,
@@ -2255,7 +2837,7 @@ pub fn run_live(
         config,
         &spawn_options,
         &mut |_record| {
-            println!("PCAP_EVENT_LIVE_DATA");
+            println!("{}", crate::child_progress::LIVE_DATA_LINE);
             std::io::stdout()
                 .flush()
                 .map_err(|error| format!("cannot report live Rerun data receipt: {error}"))
@@ -2275,6 +2857,7 @@ where
 {
     let started = Instant::now();
     validate_config(&config)?;
+    super::verify_recording_completion_markers(input)?;
     let mut file = File::open(input)
         .map_err(|error| format!("cannot open MCAP input {}: {error}", input.display()))?;
     let metadata = file
@@ -2284,8 +2867,12 @@ where
         return Err("MCAP input must be a regular file".into());
     }
     let identity = file_identity(&metadata);
-    let mut recording = live_recording_stream(viewer_executable, spawn_options)?;
-    println!("PCAP_EVENT_VIEWER_READY\t{}", recording.port);
+    let mut recording = live_recording_stream(viewer_executable, spawn_options, config.signal)?;
+    println!(
+        "{}{}",
+        crate::child_progress::VIEWER_READY_PREFIX,
+        recording.port
+    );
     std::io::stdout()
         .flush()
         .map_err(|error| format!("cannot report packaged Rerun viewer readiness: {error}"))?;
@@ -2306,9 +2893,9 @@ where
                 )?);
             }
             let engine = engine.as_mut().expect("live engine initialized");
-            let had_live_data = engine.first_live_data_flushed;
+            let had_live_data = engine.live_data.is_flushed();
             engine.receive(record)?;
-            if !had_live_data && engine.first_live_data_flushed {
+            if !had_live_data && engine.live_data.is_flushed() {
                 on_first_data(&record)?;
             }
             Ok(())
@@ -2364,10 +2951,8 @@ where
         .into_iter()
         .chain(first_pass.stats.triggers.last_us)
         .max();
-    engine.event_channel_expected = first_pass.stats.events.count > 0;
-    engine.trigger_channel_expected = first_pass.stats.triggers.count > 0;
-    engine.event_stream_present = engine.event_channel_expected;
-    engine.trigger_stream_present = engine.trigger_channel_expected;
+    engine.event_channel = ChannelExpectation::from_present(first_pass.stats.events.count > 0);
+    engine.trigger_channel = ChannelExpectation::from_present(first_pass.stats.triggers.count > 0);
     engine.event_first_us = first_pass.stats.events.first_us;
     engine.trigger_first_us = first_pass.stats.triggers.first_us;
     engine.next_boundary_us = engine
@@ -2439,7 +3024,7 @@ where
         recording.viewer.keep_open();
     }
     println!(
-        "Native Rerun live analysis finalized: {} events, {} triggers, origin={} µs, windows={} ({} partial, {} skipped empty), spatial_frames={}/{}, XY-time={}, live receiver; no RRD archive written, SHA-256={}",
+        "Native Rerun live analysis finalized: {} events, {} triggers, origin={} µs, windows={} ({} partial, {} skipped empty), spatial_frames={}/{}, visual_frames={} visual_surfaces={} visual_voxel={} visual_maps={} visual_trigger_windows={} visual_cutoff={}, XY-time={}, live receiver; no RRD archive written, SHA-256={} recording_completion.status={}",
         summary.event_count,
         summary.trigger_count,
         summary
@@ -2450,8 +3035,15 @@ where
         summary.skipped_empty_windows,
         summary.spatial_frames_logged,
         summary.spatial_frames_planned_max,
+        summary.visual_frames_logged,
+        summary.visual_surface_frames_logged,
+        summary.visual_voxel_frames_logged,
+        summary.visual_map_frames_logged,
+        summary.visual_trigger_windows_logged,
+        summary.visual_cutoff.as_deref().unwrap_or("not_reached"),
         summary.xy_status,
-        summary.source_sha256
+        summary.source_sha256,
+        summary.recording_completion_status
     );
     eprintln!(
         "analysis_stage_ms first_sdk_log={} warm_flush={} retained_budget_bytes={} total_ms={}",
@@ -2468,6 +3060,7 @@ where
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{AnalysisConfig, SensorRecord, run_live_with_options};
     use native_recording::NativeRecorder;
@@ -2477,11 +3070,30 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::{
         fs,
-        path::{Path, PathBuf},
+        path::PathBuf,
         sync::mpsc::{self, TryRecvError},
         thread,
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
+
+    struct ViewerSpawnGuard {
+        _file: fs::File,
+    }
+
+    impl ViewerSpawnGuard {
+        fn acquire() -> Self {
+            let path = std::env::temp_dir().join("prophesee-rerun-test-viewer.lock");
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)
+                .expect("open cross-process viewer lock");
+            file.lock().expect("lock cross-process viewer");
+            Self { _file: file }
+        }
+    }
 
     struct ScratchDirectory(PathBuf);
 
@@ -2506,30 +3118,15 @@ mod tests {
         }
     }
 
-    fn runtime_python() -> PathBuf {
-        std::env::var_os("PROPHESEE_READER_PYTHON")
-            .or_else(|| std::env::var_os("PROPHESEE_PYTHON"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.venv/bin/python")
-            })
-    }
-
     fn rerun_app() -> PathBuf {
         std::env::var_os("PROPHESEE_RERUN_APP")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let runtime = runtime_python();
-                runtime
-                    .parent()
-                    .and_then(Path::parent)
-                    .expect("declared Python runtime prefix")
-                    .join("lib/python3.13/site-packages/rerun_sdk/rerun_cli/Rerun.app")
-            })
+            .expect("PROPHESEE_RERUN_APP must point at the pinned Rerun application")
     }
 
     #[test]
     fn live_analysis_flushes_real_first_event_to_receiver_before_eof() {
+        let _viewer_guard = ViewerSpawnGuard::acquire();
         let scratch = ScratchDirectory::new();
         let source = scratch.0.join("barrier-held.mcap");
         let mut recorder = NativeRecorder::start(
@@ -2606,12 +3203,14 @@ mod tests {
             "missing pinned viewer at {}",
             viewer_executable.display()
         );
-        let mut spawn_options = rerun::SpawnOptions::default();
-        spawn_options.executable_path = Some(viewer_executable.to_string_lossy().into_owned());
-        spawn_options.new = true;
-        spawn_options.wait_for_bind = true;
-        spawn_options.detach_process = false;
-        spawn_options.headless = true;
+        let mut spawn_options = rerun::SpawnOptions {
+            executable_path: Some(viewer_executable.to_string_lossy().into_owned()),
+            new: true,
+            wait_for_bind: true,
+            detach_process: false,
+            headless: true,
+            ..Default::default()
+        };
         spawn_options.extra_args.push("--test-receive".into());
 
         let (received_tx, received_rx) = mpsc::channel();
@@ -2708,6 +3307,7 @@ mod tests {
 
     #[test]
     fn live_analysis_bounds_preview_when_registered_trigger_channel_is_empty() {
+        let _viewer_guard = ViewerSpawnGuard::acquire();
         let scratch = ScratchDirectory::new();
         let source = scratch.0.join("dense-empty-trigger.mcap");
         let base_us = 1_000_000_u64;
@@ -2757,12 +3357,14 @@ mod tests {
             "missing pinned viewer at {}",
             viewer_executable.display()
         );
-        let mut spawn_options = rerun::SpawnOptions::default();
-        spawn_options.executable_path = Some(viewer_executable.to_string_lossy().into_owned());
-        spawn_options.new = true;
-        spawn_options.wait_for_bind = true;
-        spawn_options.detach_process = false;
-        spawn_options.headless = true;
+        let mut spawn_options = rerun::SpawnOptions {
+            executable_path: Some(viewer_executable.to_string_lossy().into_owned()),
+            new: true,
+            wait_for_bind: true,
+            detach_process: false,
+            headless: true,
+            ..Default::default()
+        };
         spawn_options.extra_args.push("--test-receive".into());
         let analysis_config = AnalysisConfig {
             window_us: 10_000,
@@ -2811,6 +3413,7 @@ mod tests {
 pub fn run(input: &Path, output: &Path, config: AnalysisConfig) -> Result<AnalysisSummary, String> {
     let started = Instant::now();
     validate_config(&config)?;
+    super::verify_recording_completion_markers(input)?;
     if input == output {
         return Err("Rerun output must not replace the source MCAP".into());
     }
@@ -2888,9 +3491,10 @@ pub fn run(input: &Path, output: &Path, config: AnalysisConfig) -> Result<Analys
     verify_input_unchanged(input, &file, &identity)?;
     report_progress("finalize", 0, 0);
     let output_string = output.display().to_string();
+    let signal = engine.config.signal;
     let summary = engine.finish(first_pass)?;
     println!(
-        "Native Rerun analysis finalized: {} events, {} triggers, origin={} µs, windows={} ({} partial, {} skipped empty), spatial_frames={}/{}, spatial_omitted={}, spatial_cadence_us={}, spatial_points={} ({} per polarity/view/frame), soft_cutoff={}, XY-time={} raw={} sampled={}, output={} bytes={} SHA-256={}",
+        "Native Rerun analysis finalized: {} events, {} triggers, origin={} µs, windows={} ({} partial, {} skipped empty), signal_window_us={} signal_bin_us={} signal_grid={}x{}, spatial_frames={}/{}, spatial_omitted={}, spatial_cadence_us={}, spatial_points={} ({} per polarity/view/frame), soft_cutoff={}, XY-time={} raw={} sampled={}, visual_frames={} visual_surfaces={} visual_voxel={} visual_maps={} visual_trigger_windows={} visual_cutoff={}, output={} bytes={} SHA-256={} recording_completion.status={}",
         summary.event_count,
         summary.trigger_count,
         summary
@@ -2899,6 +3503,10 @@ pub fn run(input: &Path, output: &Path, config: AnalysisConfig) -> Result<Analys
         summary.logged_windows,
         summary.partial_windows,
         summary.skipped_empty_windows,
+        signal.window_us,
+        signal.bin_us,
+        signal.columns,
+        signal.rows,
         summary.spatial_frames_logged,
         summary.spatial_frames_planned_max,
         summary.spatial_frames_omitted,
@@ -2913,9 +3521,16 @@ pub fn run(input: &Path, output: &Path, config: AnalysisConfig) -> Result<Analys
         summary
             .xy_sampled_events
             .map_or_else(|| "omitted".to_owned(), |value| value.to_string()),
+        summary.visual_frames_logged,
+        summary.visual_surface_frames_logged,
+        summary.visual_voxel_frames_logged,
+        summary.visual_map_frames_logged,
+        summary.visual_trigger_windows_logged,
+        summary.visual_cutoff.as_deref().unwrap_or("not_reached"),
         output_string,
         summary.output_bytes,
-        summary.source_sha256
+        summary.source_sha256,
+        summary.recording_completion_status
     );
     eprintln!(
         "analysis_stage_ms first_sdk_log={} warm_flush={} retained_budget_bytes={} total_ms={}",

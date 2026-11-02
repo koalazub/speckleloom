@@ -3,10 +3,14 @@ name = "native-recording"
 version = "0.1.0"
 edition = "2024"
 publish = false
-build = "build.rs"
 
 [dependencies]
+capture-protocol = { path = "../capture-protocol" }
+thiserror = "=2.0.21"
 flatbuffers = "=25.12.19"
-mcap = { version = "=0.25.0", default-features = false, features = ["zstd"] }
+mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 native-stream-types = { path = "../native-stream-types" }
 time = { version = "=0.3.55", default-features = false, features = ["formatting"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"

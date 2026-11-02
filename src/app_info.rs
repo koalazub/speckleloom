@@ -5,6 +5,19 @@ use gpui::{
 
 const APPLICATION_NAME: &str = "Prophesee Capture";
 
+const OPEN_SOURCE_CREDITS: [(&str, &str); 5] = [
+    (
+        "Neuromorphic Drivers",
+        "International Centre for Neuromorphic Systems · MIT",
+    ),
+    ("GPUI", "Zed Industries · Apache-2.0"),
+    ("Rerun", "Rerun · MIT OR Apache-2.0"),
+    ("MCAP", "Foxglove · MIT"),
+    ("FlatBuffers", "Google · Apache-2.0"),
+];
+
+const NEUROMORPHIC_DRIVERS_REPOSITORY: &str = "github.com/neuromorphicsystems/neuromorphic-rs";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplicationInfo {
     pub name: &'static str,
@@ -42,7 +55,7 @@ pub struct AboutWindow {
 }
 
 impl AboutWindow {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         window.set_rem_size(px(16.));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -61,7 +74,7 @@ impl AboutWindow {
 }
 
 impl Render for AboutWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = crate::ui_design::Palette::for_appearance(window.appearance());
         let info = ApplicationInfo::current();
         div()
@@ -118,6 +131,47 @@ impl Render for AboutWindow {
                     .child(metadata_row("Platform", info.platform_label(), palette))
                     .child(metadata_row("License", info.license, palette)),
             )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.secondary))
+                            .child("Open source"),
+                    )
+                    .children(OPEN_SOURCE_CREDITS.iter().map(|(project, credit)| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().child(*project))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette.secondary))
+                                    .child(*credit),
+                            )
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(palette.secondary))
+                            .child(NEUROMORPHIC_DRIVERS_REPOSITORY),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(palette.secondary))
+                            .child("Third-party notices are bundled with the application."),
+                    ),
+            )
     }
 }
 
@@ -137,11 +191,12 @@ fn metadata_row(
 }
 
 pub fn open_about(cx: &mut App) -> Result<gpui::WindowHandle<AboutWindow>, String> {
-    cx.open_window(
+    crate::gpui_task::open_window_now(
+        cx,
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
                 None,
-                size(px(440.), px(320.)),
+                size(px(480.), px(520.)),
                 cx,
             ))),
             titlebar: Some(gpui::TitlebarOptions {
@@ -173,5 +228,23 @@ mod tests {
         let info = ApplicationInfo::current();
         assert!(info.platform_label().contains(info.architecture));
         assert!(info.platform_label().starts_with("macOS · ") || info.platform != "macos");
+    }
+
+    #[test]
+    fn open_source_credits_attribute_neuromorphic_drivers_and_frameworks() {
+        assert_eq!(OPEN_SOURCE_CREDITS[0].0, "Neuromorphic Drivers");
+        assert!(OPEN_SOURCE_CREDITS[0].1.contains("Neuromorphic Systems"));
+        assert!(OPEN_SOURCE_CREDITS[0].1.contains("MIT"));
+        assert!(
+            NEUROMORPHIC_DRIVERS_REPOSITORY
+                .contains("github.com/neuromorphicsystems/neuromorphic-rs")
+        );
+        for framework in ["GPUI", "Rerun", "MCAP", "FlatBuffers"] {
+            assert!(
+                OPEN_SOURCE_CREDITS
+                    .iter()
+                    .any(|(project, credit)| *project == framework && !credit.is_empty())
+            );
+        }
     }
 }

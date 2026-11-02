@@ -1,0 +1,1250 @@
+use capture_protocol_core::{
+    AcquisitionReport, CommandKind, CommonMessage, DeviceDescriptor, DiagnosticsReport,
+    DisplayAdjustmentReport, FramePacket, HotPixelBaselineReport, HotPixelCandidateReport,
+    HotPixelProfileState, PreviewReport, ProtocolError, RecordingReport, Source,
+    VisualizationReport, configuration, decode_hot_pixel_baseline_report, decode_size_prefixed,
+    encode_command, encode_device_list, encode_diagnostics, encode_frame_packet,
+    encode_hot_pixel_baseline_command, encode_hot_pixel_baseline_report, encode_session_error,
+    encode_session_finished, encode_session_ready, read_message, read_packet, recording_context,
+    wire,
+};
+use flatbuffers::FlatBufferBuilder;
+use native_stream_types::{
+    EVK4_HOT_PIXEL_PROFILE, HotPixelDetectionProfile, HotPixelProfile, PixelMaskEncoding,
+    PixelMaskProfile,
+};
+use std::time::Duration;
+
+fn device(name: &str, serial: &str) -> DeviceDescriptor {
+    DeviceDescriptor {
+        name: name.to_owned(),
+        serial: serial.to_owned(),
+        width: 1_280,
+        height: 720,
+        error: None,
+    }
+}
+
+fn frame_packet(sequence: u64, width: u32, height: u32, pixels: &[u8]) -> FramePacket<'_> {
+    FramePacket {
+        sequence,
+        width,
+        height,
+        sensor_width: 1_280,
+        sensor_height: 720,
+        sensor_clock_us: 77,
+        pixels,
+    }
+}
+
+fn diagnostics_report() -> DiagnosticsReport {
+    DiagnosticsReport {
+        acquisition: AcquisitionReport {
+            sensor_clock_us: 1_000,
+            total_events: 42,
+            positive_events: 30,
+            negative_events: 12,
+            total_rate_hz: 1_000.5,
+            positive_rate_hz: 700.25,
+            negative_rate_hz: 300.25,
+            backlog: 7,
+            dropped_packets: 3,
+            dropped_packets_available: true,
+            delivery_latency_ms: 1.5,
+            driver_status_available: true,
+        },
+        recording: RecordingReport {
+            phase: wire::RecordingPhase::Recording,
+            path: Some("/tmp/run.mcap".to_owned()),
+            bytes_written: 1_048_576,
+            events_written: 42,
+            triggers_written: 2,
+            queue_bytes: 4_096,
+            finalized: false,
+            error: None,
+            outcome: wire::RecordingOutcome::Unknown,
+            raw_evidence: capture_protocol_core::RawEvidenceReport {
+                phase: wire::RawEvidencePhase::Recording,
+                path: Some("/tmp/run.evt3".to_owned()),
+                bytes_written: 2_097_152,
+                blocks_written: 12,
+                blocks_admitted: 12,
+                finalized: false,
+                error: None,
+            },
+            derived_mcap: capture_protocol_core::DerivedMcapReport {
+                phase: wire::DerivedMcapPhase::Live,
+                path: Some("/tmp/run.mcap".to_owned()),
+                events_written: 42,
+                triggers_written: 2,
+                bytes_written: 1_048_576,
+                queue_bytes: 4_096,
+                queue_high_water_bytes: 8_192,
+                live_failures: 0,
+                admission_failures: 0,
+                recovery_attempts: 0,
+                derivation_elapsed_ms: 0,
+                finalized: false,
+                error: None,
+            },
+        },
+        preview: PreviewReport {
+            sequence: 9,
+            fps: 59.5,
+            accumulation_ms: 50,
+            paused: false,
+            skipped_batches: 3,
+            processing_ms: 8.25,
+            display_adjustment: Some(DisplayAdjustmentReport {
+                applied_accumulation_ms: 50,
+                mode: wire::DisplayMode::Automatic,
+                preset: wire::DisplayPreset::Balanced,
+                reason: wire::DisplayAdjustmentReason::TargetEventCount,
+                provenance: wire::DisplayAdjustmentProvenance::ApplicationPolicy,
+                observed_batches: Some(24),
+                median_events_per_us: Some(0.75),
+            }),
+        },
+        visualization: VisualizationReport {
+            phase: wire::VisualizationPhase::Connected,
+            sampled_events: 400,
+            skipped_batches: 1,
+            queue_bytes: 2_048,
+            error: None,
+        },
+        session_generation: 77,
+        diagnostic_sequence: 19,
+    }
+}
+
+#[test]
+fn common_envelopes_round_trip_with_typed_fields() {
+    let camera = device("Prophesee EVK4", "camera-serial");
+    let ready = encode_session_ready(Source::Camera, Some(&camera), 123);
+    assert_eq!(
+        decode_size_prefixed(&ready, &mut 0).unwrap(),
+        CommonMessage::Ready {
+            source: Source::Camera,
+            device: Some(camera.clone()),
+            sensor_clock_us: 123,
+        }
+    );
+
+    let list = encode_device_list(&[
+        camera.clone(),
+        DeviceDescriptor {
+            error: Some("open failed".to_owned()),
+            ..device("Prophesee EVK4", "offline-serial")
+        },
+    ]);
+    let CommonMessage::Devices(devices) = decode_size_prefixed(&list, &mut 0).unwrap() else {
+        panic!("device list expected");
+    };
+    assert_eq!(
+        devices,
+        vec![
+            capture_protocol_core::DeviceStatus::Connected(capture_protocol_core::DeviceIdentity {
+                model: "Prophesee EVK4".to_owned(),
+                serial: "camera-serial".to_owned(),
+            }),
+            capture_protocol_core::DeviceStatus::Disconnected(
+                capture_protocol_core::DeviceIdentity {
+                    model: "Prophesee EVK4".to_owned(),
+                    serial: "offline-serial".to_owned(),
+                }
+            ),
+        ]
+    );
+
+    let error = encode_session_error("acquisition", "camera failed");
+    assert_eq!(
+        decode_size_prefixed(&error, &mut 0).unwrap(),
+        CommonMessage::Error {
+            category: "acquisition".to_owned(),
+            message: "camera failed".to_owned(),
+        }
+    );
+
+    let finished = encode_session_finished(42, 1.25, Some("stopped"));
+    assert_eq!(
+        decode_size_prefixed(&finished, &mut 0).unwrap(),
+        CommonMessage::Finished {
+            total_events: 42,
+            elapsed_seconds: 1.25,
+            error: Some("stopped".to_owned()),
+        }
+    );
+
+    let command = encode_command(CommandKind::StartRecording, "/tmp/run.mcap", 50);
+    let CommonMessage::Command(command) = decode_size_prefixed(&command, &mut 0).unwrap() else {
+        panic!("command expected");
+    };
+    assert_eq!(command.kind, wire::CommandKind::StartRecording);
+    assert_eq!(command.path, "/tmp/run.mcap");
+    assert_eq!(command.accumulation_ms, 50);
+    assert!(command.recording_context.is_none());
+
+    let context = recording_context::RecordingContext::default();
+    let with_context = recording_context::encode_start_recording("/tmp/run.mcap", 50, &context)
+        .expect("context packet");
+    let CommonMessage::Command(command) = decode_size_prefixed(&with_context, &mut 0).unwrap()
+    else {
+        panic!("command expected");
+    };
+    assert_eq!(command.recording_context, Some(context));
+}
+
+#[test]
+fn command_kinds_and_labels_cover_every_wire_kind() {
+    for (kind, wire_kind, label) in [
+        (
+            CommandKind::StartRecording,
+            wire::CommandKind::StartRecording,
+            "Start recording",
+        ),
+        (
+            CommandKind::StopRecording,
+            wire::CommandKind::StopRecording,
+            "Stop recording",
+        ),
+        (
+            CommandKind::PausePreview,
+            wire::CommandKind::PausePreview,
+            "Pause preview",
+        ),
+        (
+            CommandKind::ResumePreview,
+            wire::CommandKind::ResumePreview,
+            "Resume preview",
+        ),
+        (
+            CommandKind::Shutdown,
+            wire::CommandKind::Shutdown,
+            "Shutdown",
+        ),
+        (
+            CommandKind::EnableRerun,
+            wire::CommandKind::EnableRerun,
+            "Open in Rerun",
+        ),
+        (
+            CommandKind::DisableRerun,
+            wire::CommandKind::DisableRerun,
+            "Disconnect Rerun",
+        ),
+    ] {
+        assert_eq!(kind.wire_kind(), wire_kind);
+        assert_eq!(CommandKind::from_wire(wire_kind), Some(kind));
+        assert_eq!(kind.label(), label);
+        let packet = encode_command(kind, "", 0);
+        let CommonMessage::Command(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+            panic!("command expected");
+        };
+        assert_eq!(decoded.semantic_kind(), Some(kind));
+    }
+    assert_eq!(CommandKind::from_wire(wire::CommandKind(250)), None);
+}
+
+#[test]
+fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
+    let report = diagnostics_report();
+    let packet = encode_diagnostics(&report);
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+        panic!("diagnostics expected");
+    };
+    assert_eq!(decoded.acquisition.sensor_clock_us, Some(1_000));
+    assert_eq!(decoded.acquisition.total_events, Some(42));
+    assert!(decoded.acquisition.driver_status_available);
+    assert_eq!(decoded.acquisition.backlog, Some(7));
+    assert_eq!(decoded.acquisition.dropped_packets, Some(3));
+    assert!(decoded.acquisition.dropped_packets_available);
+    assert_eq!(decoded.acquisition.delivery_latency_ms, Some(1.5));
+    assert_eq!(
+        decoded.recording.phase,
+        Some(wire::RecordingPhase::Recording)
+    );
+    assert_eq!(decoded.recording.path.as_deref(), Some("/tmp/run.mcap"));
+    assert_eq!(decoded.recording.queue_bytes, Some(4_096));
+    assert!(!decoded.recording.finalized);
+    assert_eq!(
+        decoded.recording.raw_evidence.phase,
+        Some(wire::RawEvidencePhase::Recording)
+    );
+    assert_eq!(
+        decoded.recording.raw_evidence.path.as_deref(),
+        Some("/tmp/run.evt3")
+    );
+    assert_eq!(
+        decoded.recording.raw_evidence.bytes_written,
+        Some(2_097_152)
+    );
+    assert_eq!(decoded.recording.raw_evidence.blocks_written, Some(12));
+    assert_eq!(decoded.recording.raw_evidence.blocks_admitted, Some(12));
+    assert!(!decoded.recording.raw_evidence.finalized);
+    assert_eq!(
+        decoded.recording.derived_mcap.phase,
+        Some(wire::DerivedMcapPhase::Live)
+    );
+    assert_eq!(
+        decoded.recording.derived_mcap.path.as_deref(),
+        Some("/tmp/run.mcap")
+    );
+    assert_eq!(decoded.recording.derived_mcap.events_written, Some(42));
+    assert_eq!(decoded.recording.derived_mcap.triggers_written, Some(2));
+    assert_eq!(
+        decoded.recording.derived_mcap.queue_high_water_bytes,
+        Some(8_192)
+    );
+    assert_eq!(decoded.recording.derived_mcap.live_failures, Some(0));
+    assert_eq!(decoded.recording.derived_mcap.admission_failures, Some(0));
+    assert_eq!(decoded.recording.derived_mcap.recovery_attempts, 0);
+    assert!(!decoded.recording.derived_mcap.finalized);
+    assert_eq!(decoded.preview.sequence, Some(9));
+    assert_eq!(decoded.preview.fps, Some(59.5));
+    let adjustment = decoded
+        .preview
+        .display_adjustment
+        .expect("display adjustment");
+    assert_eq!(adjustment.applied_accumulation_ms, 50);
+    assert_eq!(adjustment.mode, wire::DisplayMode::Automatic);
+    assert_eq!(
+        adjustment.reason,
+        wire::DisplayAdjustmentReason::TargetEventCount
+    );
+    assert_eq!(adjustment.observed_batches, Some(24));
+    assert_eq!(adjustment.median_events_per_us, Some(0.75));
+    assert_eq!(
+        decoded.visualization.phase,
+        Some(wire::VisualizationPhase::Connected)
+    );
+    assert_eq!(decoded.visualization.sampled_events, Some(400));
+    assert_eq!(decoded.session_generation, 77);
+    assert_eq!(decoded.diagnostic_sequence, 19);
+    assert_eq!(decoded.recording.outcome, wire::RecordingOutcome::Unknown);
+
+    let mut unavailable = diagnostics_report();
+    unavailable.acquisition.driver_status_available = false;
+    unavailable.acquisition.dropped_packets_available = false;
+    unavailable.preview.display_adjustment = None;
+    let packet = encode_diagnostics(&unavailable);
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+        panic!("diagnostics expected");
+    };
+    assert!(!decoded.acquisition.driver_status_available);
+    assert_eq!(decoded.acquisition.backlog, None);
+    assert_eq!(decoded.acquisition.delivery_latency_ms, None);
+    assert_eq!(decoded.acquisition.dropped_packets, None);
+    assert_eq!(decoded.preview.display_adjustment, None);
+}
+
+#[test]
+fn diagnostics_without_session_tags_remain_decodable_as_untagged() {
+    let mut builder = FlatBufferBuilder::new();
+    let recording = wire::RecordingDiagnostics::create(
+        &mut builder,
+        &wire::RecordingDiagnosticsArgs {
+            phase: wire::RecordingPhase::Failed,
+            path: None,
+            finalized: false,
+            ..Default::default()
+        },
+    );
+    let diagnostics = wire::Diagnostics::create(
+        &mut builder,
+        &wire::DiagnosticsArgs {
+            recording: Some(recording),
+            ..Default::default()
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 1,
+            payload_type: wire::Payload::Diagnostics,
+            payload: Some(diagnostics.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    let packet = builder.finished_data().to_vec();
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+        panic!("diagnostics expected");
+    };
+    assert_eq!(decoded.session_generation, 0);
+    assert_eq!(decoded.diagnostic_sequence, 0);
+    assert_eq!(decoded.recording.outcome, wire::RecordingOutcome::Unknown);
+    assert!(!decoded.recording.retry_allowed());
+}
+
+#[test]
+fn configuration_state_round_trips_through_the_shared_envelope() {
+    let state = configuration_state();
+    let packet = configuration::encode_configuration_state(&state).expect("configuration packet");
+    assert_eq!(
+        decode_size_prefixed(&packet, &mut 0).unwrap(),
+        CommonMessage::ConfigurationState(state.clone())
+    );
+    assert_eq!(
+        configuration::decode_configuration_state(&packet, None, None, None).unwrap(),
+        state
+    );
+    let reencoded =
+        configuration::encode_configuration_state(&state).expect("configuration packet");
+    assert_eq!(packet, reencoded, "configuration encoding is not stable");
+}
+
+#[test]
+fn exact_camera_ready_packet_bytes_are_stable() {
+    let packet = encode_session_ready(
+        Source::Camera,
+        Some(&device("Prophesee EVK4", "fixture-serial")),
+        0,
+    );
+    assert_eq!(hex(&packet), CAMERA_READY_HEX);
+    let replay = encode_session_ready(
+        Source::Replay,
+        Some(&device("Prophesee EVK4", "fixture-serial")),
+        0,
+    );
+    assert_eq!(hex(&replay), REPLAY_READY_HEX);
+}
+
+#[test]
+fn exact_command_and_error_packet_bytes_are_stable() {
+    let packet = encode_command(CommandKind::Shutdown, "", 0);
+    assert_eq!(hex(&packet), SHUTDOWN_COMMAND_HEX);
+    let packet = encode_session_error("acquisition", "camera failed");
+    assert_eq!(hex(&packet), SESSION_ERROR_HEX);
+    let packet = encode_session_finished(42, 1.25, None);
+    assert_eq!(hex(&packet), SESSION_FINISHED_HEX);
+}
+
+fn hot_pixel_report() -> HotPixelBaselineReport {
+    let profile = EVK4_HOT_PIXEL_PROFILE;
+    let mut pixel_mask = vec![0_u64; profile.mask.word_count];
+    profile
+        .mask
+        .place_pixel(&mut pixel_mask, 0, 17, 23)
+        .unwrap();
+    HotPixelBaselineReport {
+        status: wire::HotPixelBaselineStatus::Completed,
+        generation: 12,
+        sensor_width: profile.mask.sensor_width,
+        sensor_height: profile.mask.sensor_height,
+        start_sensor_time_us: 1_000,
+        end_sensor_time_us: 1_001_000,
+        window_duration_us: 1_000_000,
+        sampled_event_count: 3,
+        median_rate_hz: 1.0,
+        threshold_rate_hz: 100.0,
+        candidate_count: 1,
+        overflow_count: 0,
+        candidates: vec![HotPixelCandidateReport {
+            x: 17,
+            y: 23,
+            event_count: 3,
+            rate_hz: 3.0,
+        }],
+        profile: HotPixelProfileState::Active(profile),
+        pixel_mask,
+    }
+}
+
+fn alternate_profile() -> HotPixelProfile {
+    HotPixelProfile {
+        mask: PixelMaskProfile {
+            sensor_width: 320,
+            sensor_height: 240,
+            maximum_entries: 32,
+            code_bits: 17,
+            word_count: 9,
+            word_bits: 64,
+            encoding: PixelMaskEncoding::RowMajorCode { index_offset: 1 },
+        },
+        detection: HotPixelDetectionProfile {
+            median_multiplier: 25,
+            minimum_events: 3,
+            candidate_limit: 5,
+            baseline_window: Duration::from_secs(2),
+        },
+    }
+}
+
+fn alternate_hot_pixel_report() -> HotPixelBaselineReport {
+    let profile = alternate_profile();
+    let mut pixel_mask = vec![0_u64; profile.mask.word_count];
+    profile
+        .mask
+        .place_pixel(&mut pixel_mask, 0, 300, 200)
+        .unwrap();
+    profile
+        .mask
+        .place_pixel(&mut pixel_mask, 1, 10, 20)
+        .unwrap();
+    HotPixelBaselineReport {
+        status: wire::HotPixelBaselineStatus::Completed,
+        generation: 9,
+        sensor_width: 320,
+        sensor_height: 240,
+        start_sensor_time_us: 5_000,
+        end_sensor_time_us: 2_005_000,
+        window_duration_us: 2_000_000,
+        sampled_event_count: 1_000,
+        median_rate_hz: 2.0,
+        threshold_rate_hz: 50.0,
+        candidate_count: 2,
+        overflow_count: 0,
+        candidates: vec![
+            HotPixelCandidateReport {
+                x: 300,
+                y: 200,
+                event_count: 100,
+                rate_hz: 50.0,
+            },
+            HotPixelCandidateReport {
+                x: 10,
+                y: 20,
+                event_count: 20,
+                rate_hz: 10.0,
+            },
+        ],
+        profile: HotPixelProfileState::Active(profile),
+        pixel_mask,
+    }
+}
+
+fn encode_legacy_report(report: &HotPixelBaselineReport, word_count: usize) -> Vec<u8> {
+    let mut builder = FlatBufferBuilder::new();
+    let candidates = report
+        .candidates
+        .iter()
+        .map(|candidate| {
+            wire::HotPixelCandidate::create(
+                &mut builder,
+                &wire::HotPixelCandidateArgs {
+                    x: candidate.x,
+                    y: candidate.y,
+                    event_count: candidate.event_count,
+                    rate_hz: candidate.rate_hz,
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let candidates = builder.create_vector(&candidates);
+    let pixel_mask = builder.create_vector(&vec![0_u64; word_count]);
+    let report = wire::HotPixelBaselineReport::create(
+        &mut builder,
+        &wire::HotPixelBaselineReportArgs {
+            status: report.status,
+            generation: report.generation,
+            sensor_width: report.sensor_width,
+            sensor_height: report.sensor_height,
+            start_sensor_time_us: report.start_sensor_time_us,
+            end_sensor_time_us: report.end_sensor_time_us,
+            window_duration_us: report.window_duration_us,
+            sampled_event_count: report.sampled_event_count,
+            median_rate_hz: report.median_rate_hz,
+            threshold_rate_hz: report.threshold_rate_hz,
+            candidate_count: report.candidate_count,
+            overflow_count: report.overflow_count,
+            candidates: Some(candidates),
+            pixel_mask: Some(pixel_mask),
+            mask_profile: None,
+            detection_profile: None,
+        },
+    );
+    capture_protocol_core::encode_packet(
+        &mut builder,
+        wire::Payload::HotPixelBaselineReport,
+        report.as_union_value(),
+    )
+}
+
+#[test]
+fn hot_pixel_baseline_commands_carry_their_generation() {
+    for (kind, generation) in [
+        (CommandKind::StartHotPixelBaseline, 21),
+        (CommandKind::StopHotPixelBaseline, 22),
+    ] {
+        let packet = encode_hot_pixel_baseline_command(kind, generation).unwrap();
+        let CommonMessage::Command(command) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+            panic!("command expected");
+        };
+        assert_eq!(command.baseline_generation, generation);
+        assert_eq!(command.semantic_kind(), Some(kind));
+    }
+    assert_eq!(
+        encode_hot_pixel_baseline_command(CommandKind::StartHotPixelBaseline, 0),
+        Err(ProtocolError::InvalidHotPixelCommand)
+    );
+    assert_eq!(
+        encode_hot_pixel_baseline_command(CommandKind::Shutdown, 3),
+        Err(ProtocolError::InvalidHotPixelCommand)
+    );
+    let CommonMessage::Command(command) =
+        decode_size_prefixed(&encode_command(CommandKind::Shutdown, "", 0), &mut 0).unwrap()
+    else {
+        panic!("command expected");
+    };
+    assert_eq!(command.baseline_generation, 0);
+}
+
+#[test]
+fn hot_pixel_baseline_report_round_trips_evk4_profile_and_mask() {
+    let report = hot_pixel_report();
+    let packet = encode_hot_pixel_baseline_report(&report).unwrap();
+    let decoded = decode_hot_pixel_baseline_report(&packet).unwrap();
+    assert_eq!(decoded, report);
+    assert_eq!(
+        decoded.profile.mask_profile(),
+        Some(EVK4_HOT_PIXEL_PROFILE.mask)
+    );
+    assert_eq!(
+        decoded.pixel_mask.len(),
+        EVK4_HOT_PIXEL_PROFILE.mask.word_count
+    );
+    assert_eq!(
+        decode_size_prefixed(&packet, &mut 0),
+        Err(ProtocolError::UnsupportedPayload(
+            wire::Payload::HotPixelBaselineReport
+        ))
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&encode_command(CommandKind::Shutdown, "", 0)),
+        Err(ProtocolError::UnsupportedPayload(wire::Payload::Command))
+    );
+}
+
+#[test]
+fn hot_pixel_baseline_report_round_trips_alternate_profile_and_mask() {
+    let profile = alternate_profile();
+    let report = alternate_hot_pixel_report();
+    let packet = encode_hot_pixel_baseline_report(&report).unwrap();
+    let decoded = decode_hot_pixel_baseline_report(&packet).unwrap();
+    assert_eq!(decoded, report);
+    assert_eq!(decoded.profile.active(), Some(profile));
+    assert_eq!(decoded.pixel_mask.len(), profile.mask.word_count);
+    for (ordinal, candidate) in report.candidates.iter().enumerate() {
+        let code = profile
+            .mask
+            .read_entry(&decoded.pixel_mask, ordinal)
+            .unwrap();
+        assert_eq!(
+            profile.mask.pixel_from_code(code),
+            Some((candidate.x, candidate.y))
+        );
+    }
+}
+
+#[test]
+fn hot_pixel_baseline_report_round_trips_an_explicit_unsupported_mask() {
+    let mut report = hot_pixel_report();
+    report.profile = HotPixelProfileState::Unsupported {
+        mask: PixelMaskProfile {
+            sensor_width: 1280,
+            sensor_height: 720,
+            maximum_entries: 0,
+            code_bits: 0,
+            word_count: 0,
+            word_bits: 0,
+            encoding: PixelMaskEncoding::Unsupported,
+        },
+        detection: EVK4_HOT_PIXEL_PROFILE.detection,
+    };
+    report.candidates.clear();
+    report.candidate_count = 0;
+    report.overflow_count = 0;
+    report.pixel_mask.clear();
+    let packet = encode_hot_pixel_baseline_report(&report).unwrap();
+    assert_eq!(decode_hot_pixel_baseline_report(&packet).unwrap(), report);
+}
+
+#[test]
+fn hot_pixel_baseline_report_decoder_reads_missing_profiles_as_legacy() {
+    for word_count in [21, 20, 3] {
+        let source = hot_pixel_report();
+        let packet = encode_legacy_report(&source, word_count);
+        let decoded = decode_hot_pixel_baseline_report(&packet).unwrap();
+        assert_eq!(decoded.profile, HotPixelProfileState::Legacy);
+        assert!(decoded.profile.mask_profile().is_none());
+        assert_eq!(decoded.pixel_mask, vec![0; word_count]);
+        assert_eq!(decoded.candidates, source.candidates);
+        assert_eq!(decoded.candidate_count, source.candidate_count);
+    }
+}
+
+#[test]
+fn hot_pixel_baseline_report_rejects_inconsistent_or_unbounded_payloads() {
+    let mut report = hot_pixel_report();
+    report.candidate_count = 2;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = hot_pixel_report();
+    report.candidates[0].x = 1280;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = hot_pixel_report();
+    report.window_duration_us = 0;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = hot_pixel_report();
+    report.threshold_rate_hz = 99.0;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = alternate_hot_pixel_report();
+    report.candidates = (0..=alternate_profile().detection.candidate_limit)
+        .map(|index| HotPixelCandidateReport {
+            x: index as u16,
+            y: 0,
+            event_count: 1,
+            rate_hz: 1.0,
+        })
+        .collect();
+    report.candidate_count = report.candidates.len() as u32;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = alternate_hot_pixel_report();
+    report.pixel_mask.pop();
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = alternate_hot_pixel_report();
+    report.pixel_mask[0] |= 130_000;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = alternate_hot_pixel_report();
+    report.sensor_width = 640;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = alternate_hot_pixel_report();
+    report.sampled_event_count = alternate_profile().detection.minimum_events - 1;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+    let mut report = hot_pixel_report();
+    report.profile = HotPixelProfileState::Legacy;
+    assert_eq!(
+        encode_hot_pixel_baseline_report(&report),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+}
+
+fn wire_profile_tables<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    mask: Option<(
+        PixelMaskProfile,
+        wire::PixelMaskSupport,
+        wire::PixelMaskEncodingKind,
+        u32,
+    )>,
+    detection: Option<HotPixelDetectionProfile>,
+) -> (
+    Option<flatbuffers::WIPOffset<wire::PixelMaskProfile<'a>>>,
+    Option<flatbuffers::WIPOffset<wire::HotPixelDetectionProfile<'a>>>,
+) {
+    let mask = mask.map(|(profile, support, encoding, index_offset)| {
+        wire::PixelMaskProfile::create(
+            builder,
+            &wire::PixelMaskProfileArgs {
+                support,
+                width: profile.sensor_width,
+                height: profile.sensor_height,
+                maximum_entries: profile.maximum_entries as u32,
+                code_bits: profile.code_bits,
+                word_count: profile.word_count as u32,
+                word_bits: profile.word_bits,
+                encoding,
+                index_offset,
+            },
+        )
+    });
+    let detection = detection.map(|profile| {
+        wire::HotPixelDetectionProfile::create(
+            builder,
+            &wire::HotPixelDetectionProfileArgs {
+                median_multiplier: profile.median_multiplier,
+                minimum_events: profile.minimum_events,
+                candidate_limit: profile.candidate_limit as u32,
+                baseline_window_us: profile.baseline_window.as_micros() as u64,
+            },
+        )
+    });
+    (mask, detection)
+}
+
+fn profile_report(profile: HotPixelProfileState, mask_len: usize) -> HotPixelBaselineReport {
+    let mut report = hot_pixel_report();
+    report.profile = profile;
+    report.candidates.clear();
+    report.candidate_count = 0;
+    report.overflow_count = 0;
+    report.pixel_mask = vec![0; mask_len];
+    report
+}
+
+fn encode_report_with_profiles(
+    report: &HotPixelBaselineReport,
+    mask: Option<(
+        PixelMaskProfile,
+        wire::PixelMaskSupport,
+        wire::PixelMaskEncodingKind,
+        u32,
+    )>,
+    detection: Option<HotPixelDetectionProfile>,
+    mask_len: usize,
+) -> Vec<u8> {
+    let mut builder = FlatBufferBuilder::new();
+    let (mask_profile, detection_profile) = wire_profile_tables(&mut builder, mask, detection);
+    let candidates =
+        builder.create_vector::<flatbuffers::WIPOffset<wire::HotPixelCandidate<'_>>>(&[]);
+    let pixel_mask = builder.create_vector(&vec![0_u64; mask_len]);
+    let value = wire::HotPixelBaselineReport::create(
+        &mut builder,
+        &wire::HotPixelBaselineReportArgs {
+            status: wire::HotPixelBaselineStatus::Completed,
+            generation: report.generation,
+            sensor_width: report.sensor_width,
+            sensor_height: report.sensor_height,
+            start_sensor_time_us: report.start_sensor_time_us,
+            end_sensor_time_us: report.end_sensor_time_us,
+            window_duration_us: report.window_duration_us,
+            sampled_event_count: report.sampled_event_count,
+            median_rate_hz: report.median_rate_hz,
+            threshold_rate_hz: report.threshold_rate_hz,
+            candidate_count: 0,
+            overflow_count: 0,
+            candidates: Some(candidates),
+            pixel_mask: Some(pixel_mask),
+            mask_profile,
+            detection_profile,
+        },
+    );
+    capture_protocol_core::encode_packet(
+        &mut builder,
+        wire::Payload::HotPixelBaselineReport,
+        value.as_union_value(),
+    )
+}
+
+#[test]
+fn hot_pixel_baseline_report_decoder_rejects_inconsistent_profiles() {
+    let evk4 = EVK4_HOT_PIXEL_PROFILE;
+    let report = profile_report(HotPixelProfileState::Active(evk4), evk4.mask.word_count);
+    let missing_detection = encode_report_with_profiles(
+        &report,
+        Some((
+            evk4.mask,
+            wire::PixelMaskSupport::Supported,
+            wire::PixelMaskEncodingKind::RowMajorCode,
+            1,
+        )),
+        None,
+        evk4.mask.word_count,
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&missing_detection),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+
+    let support_mismatch = encode_report_with_profiles(
+        &report,
+        Some((
+            evk4.mask,
+            wire::PixelMaskSupport::Unsupported,
+            wire::PixelMaskEncodingKind::RowMajorCode,
+            1,
+        )),
+        Some(evk4.detection),
+        evk4.mask.word_count,
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&support_mismatch),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+
+    let offset_mismatch = encode_report_with_profiles(
+        &report,
+        Some((
+            evk4.mask,
+            wire::PixelMaskSupport::Supported,
+            wire::PixelMaskEncodingKind::PackedCoordinateList,
+            1,
+        )),
+        Some(evk4.detection),
+        evk4.mask.word_count,
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&offset_mismatch),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+
+    let mask_length_mismatch = encode_report_with_profiles(
+        &report,
+        Some((
+            evk4.mask,
+            wire::PixelMaskSupport::Supported,
+            wire::PixelMaskEncodingKind::RowMajorCode,
+            1,
+        )),
+        Some(evk4.detection),
+        evk4.mask.word_count - 1,
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&mask_length_mismatch),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+
+    let narrow_codes = PixelMaskProfile {
+        code_bits: 65,
+        ..evk4.mask
+    };
+    let invalid_code_width = encode_report_with_profiles(
+        &report,
+        Some((
+            narrow_codes,
+            wire::PixelMaskSupport::Supported,
+            wire::PixelMaskEncodingKind::RowMajorCode,
+            1,
+        )),
+        Some(evk4.detection),
+        evk4.mask.word_count,
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&invalid_code_width),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+
+    let overfull = PixelMaskProfile {
+        maximum_entries: 1_000,
+        ..evk4.mask
+    };
+    let invalid_capacity = encode_report_with_profiles(
+        &report,
+        Some((
+            overfull,
+            wire::PixelMaskSupport::Supported,
+            wire::PixelMaskEncodingKind::RowMajorCode,
+            1,
+        )),
+        Some(evk4.detection),
+        evk4.mask.word_count,
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&invalid_capacity),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+
+    let mut builder = FlatBufferBuilder::new();
+    let candidate = wire::HotPixelCandidate::create(
+        &mut builder,
+        &wire::HotPixelCandidateArgs {
+            x: 17,
+            y: 23,
+            event_count: 3,
+            rate_hz: 3.0,
+        },
+    );
+    let candidates = builder.create_vector(&[candidate]);
+    let pixel_mask = builder.create_vector(&[0_u64; 21]);
+    let report = wire::HotPixelBaselineReport::create(
+        &mut builder,
+        &wire::HotPixelBaselineReportArgs {
+            status: wire::HotPixelBaselineStatus::Completed,
+            generation: 12,
+            sensor_width: 1280,
+            sensor_height: 720,
+            start_sensor_time_us: 1_000,
+            end_sensor_time_us: 1_001_000,
+            window_duration_us: 1_000_000,
+            sampled_event_count: 3,
+            median_rate_hz: 1.0,
+            threshold_rate_hz: 100.0,
+            candidate_count: 2,
+            overflow_count: 0,
+            candidates: Some(candidates),
+            pixel_mask: Some(pixel_mask),
+            mask_profile: None,
+            detection_profile: None,
+        },
+    );
+    let packet = capture_protocol_core::encode_packet(
+        &mut builder,
+        wire::Payload::HotPixelBaselineReport,
+        report.as_union_value(),
+    );
+    assert_eq!(
+        decode_hot_pixel_baseline_report(&packet),
+        Err(ProtocolError::InvalidHotPixelReport)
+    );
+}
+
+#[test]
+fn rejects_wrong_identifier_version_length_and_oversize() {
+    let fixture = encode_command(CommandKind::Shutdown, "", 0);
+    let mut wrong_identifier = fixture.clone();
+    wrong_identifier[8..12].copy_from_slice(b"NOPE");
+    assert!(matches!(
+        decode_size_prefixed(&wrong_identifier, &mut 0),
+        Err(ProtocolError::InvalidFlatbuffer(_))
+    ));
+
+    let mut wrong_length = fixture.clone();
+    wrong_length[0] = wrong_length[0].wrapping_add(1);
+    assert_eq!(
+        decode_size_prefixed(&wrong_length, &mut 0),
+        Err(ProtocolError::LengthMismatch)
+    );
+
+    for length in 0..12 {
+        let mut bytes = vec![0; length];
+        if length >= 4 {
+            bytes[..4].copy_from_slice(&((length - 4) as u32).to_le_bytes());
+        }
+        assert_eq!(
+            decode_size_prefixed(&bytes, &mut 0),
+            Err(ProtocolError::InvalidLength)
+        );
+    }
+
+    let oversized = vec![0; capture_protocol_core::MAX_ENVELOPE_BYTES + 5];
+    assert_eq!(
+        decode_size_prefixed(&oversized, &mut 0),
+        Err(ProtocolError::TooLarge)
+    );
+
+    let mut builder = FlatBufferBuilder::new();
+    let category = builder.create_string("acquisition");
+    let error = wire::SessionError::create(
+        &mut builder,
+        &wire::SessionErrorArgs {
+            category: Some(category),
+            message: None,
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 2,
+            payload_type: wire::Payload::SessionError,
+            payload: Some(error.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    assert_eq!(
+        decode_size_prefixed(builder.finished_data(), &mut 0),
+        Err(ProtocolError::UnsupportedVersion(2))
+    );
+}
+
+fn raw_frame_packet(
+    sequence: u64,
+    width: u32,
+    height: u32,
+    sensor_width: u32,
+    sensor_height: u32,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let mut builder = FlatBufferBuilder::new();
+    let pixels = builder.create_vector(pixels);
+    let value = wire::Frame::create(
+        &mut builder,
+        &wire::FrameArgs {
+            sequence,
+            width,
+            height,
+            sensor_width,
+            sensor_height,
+            sensor_clock_us: 77,
+            pixels: Some(pixels),
+        },
+    );
+    capture_protocol_core::encode_packet(&mut builder, wire::Payload::Frame, value.as_union_value())
+}
+
+#[test]
+fn frame_pixel_bounds_and_monotonic_sequence_are_enforced() {
+    let valid = [1_u8, 2];
+    let mut sequence = 0;
+    let packet = encode_frame_packet(&frame_packet(1, 2, 1, &valid)).unwrap();
+    let CommonMessage::Frame(decoded) = decode_size_prefixed(&packet, &mut sequence).unwrap()
+    else {
+        panic!("frame expected");
+    };
+    assert_eq!((decoded.sequence, decoded.width, decoded.height), (1, 2, 1));
+    assert_eq!(decoded.pixels, vec![1, 2]);
+
+    assert_eq!(
+        decode_size_prefixed(&packet, &mut sequence),
+        Err(ProtocolError::InvalidSequence {
+            previous: 1,
+            received: 1
+        })
+    );
+    assert_eq!(
+        decode_size_prefixed(&raw_frame_packet(2, 1, 1, 1_280, 720, &[3]), &mut sequence),
+        Err(ProtocolError::InvalidFramePixels)
+    );
+    assert_eq!(
+        decode_size_prefixed(&raw_frame_packet(2, 2, 2, 1_280, 720, &[1]), &mut sequence),
+        Err(ProtocolError::InvalidFrameDimensions)
+    );
+    assert_eq!(
+        encode_frame_packet(&frame_packet(2, 0, 1, &[])),
+        Err(ProtocolError::InvalidFrameDimensions)
+    );
+    let oversized_pixels = vec![1_u8; 1_281];
+    assert_eq!(
+        encode_frame_packet(&frame_packet(2, 1_281, 1, &oversized_pixels)),
+        Err(ProtocolError::InvalidFrameDimensions)
+    );
+    let drawn = [1_u8, 2];
+    let mut narrow_sensor = frame_packet(1, 2, 1, &drawn);
+    narrow_sensor.sensor_width = 1;
+    assert_eq!(
+        encode_frame_packet(&narrow_sensor),
+        Err(ProtocolError::InvalidFrameDimensions)
+    );
+    let mut sequence = 0;
+    let packet = encode_frame_packet(&frame_packet(3, 1, 1, &[0])).unwrap();
+    assert!(decode_size_prefixed(&packet, &mut sequence).is_ok());
+}
+
+#[test]
+fn stream_reader_preserves_size_prefix_and_rejects_truncation() {
+    let mut encoded = encode_command(CommandKind::PausePreview, "", 0);
+    encoded.extend(encode_command(CommandKind::ResumePreview, "", 0));
+    let mut reader = std::io::Cursor::new(encoded);
+    for expected in [
+        wire::CommandKind::PausePreview,
+        wire::CommandKind::ResumePreview,
+    ] {
+        let message = read_message(&mut reader, &mut 0).unwrap().unwrap().unwrap();
+        let CommonMessage::Command(command) = message else {
+            panic!("command expected");
+        };
+        assert_eq!(command.kind, expected);
+    }
+    assert!(read_message(&mut reader, &mut 0).unwrap().is_none());
+
+    let mut sequence = 0;
+    let mut prefix = std::io::Cursor::new(vec![1, 2]);
+    assert!(matches!(
+        read_message(&mut prefix, &mut sequence).unwrap(),
+        Some(Err(ProtocolError::TruncatedPrefix))
+    ));
+    let mut encoded = encode_command(CommandKind::Shutdown, "", 0);
+    encoded.pop();
+    let mut truncated = std::io::Cursor::new(encoded);
+    assert!(matches!(
+        read_message(&mut truncated, &mut sequence).unwrap(),
+        Some(Err(ProtocolError::LengthMismatch))
+    ));
+}
+
+#[test]
+fn control_packet_reader_matches_envelope_bounds() {
+    let packet = encode_command(CommandKind::Shutdown, "", 0);
+    let mut reader = std::io::Cursor::new(packet.clone());
+    assert_eq!(read_packet(&mut reader).unwrap(), Some(packet));
+    assert_eq!(read_packet(&mut reader).unwrap(), None);
+
+    let mut short = std::io::Cursor::new(vec![1, 2]);
+    assert!(read_packet(&mut short).is_err());
+
+    let mut oversized_prefix = std::io::Cursor::new(
+        (capture_protocol_core::MAX_ENVELOPE_BYTES as u32 + 1)
+            .to_le_bytes()
+            .to_vec(),
+    );
+    assert!(read_packet(&mut oversized_prefix).is_err());
+}
+
+#[test]
+fn extension_hook_receives_unhandled_payloads_once() {
+    let packet = encode_command(CommandKind::Shutdown, "", 0);
+    let mut calls = 0;
+    let result = capture_protocol_core::decode_size_prefixed_ext(
+        &packet,
+        &mut 0,
+        |payload_type, _envelope| {
+            calls += 1;
+            Err::<CommonMessage, ProtocolError>(ProtocolError::UnsupportedPayload(payload_type))
+        },
+    );
+    assert!(result.is_ok());
+    assert_eq!(calls, 0);
+
+    let mut builder = FlatBufferBuilder::new();
+    let payload =
+        wire::ReplayAnalysisReady::create(&mut builder, &wire::ReplayAnalysisReadyArgs::default());
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 1,
+            payload_type: wire::Payload::ReplayAnalysisReady,
+            payload: Some(payload.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    let result = capture_protocol_core::decode_size_prefixed_ext(
+        builder.finished_data(),
+        &mut 0,
+        |payload_type, _envelope| {
+            calls += 1;
+            Err::<CommonMessage, ProtocolError>(ProtocolError::UnsupportedPayload(payload_type))
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(calls, 1);
+}
+
+fn configuration_state() -> configuration::ConfigurationState {
+    configuration::ConfigurationState {
+        session_generation: 42,
+        request_id: 1,
+        requested: configuration::DeviceSensorConfiguration::default(),
+        current: None,
+        current_origin: wire::ValueOrigin::Unknown,
+        applied: None,
+        applied_origin: wire::ValueOrigin::Unknown,
+        apply_status: wire::ApplyStatus::NotRequested,
+        readback_mode: wire::ReadbackMode::Unavailable,
+        acknowledged_request_id: 0,
+        transport: configuration::TransportOptions::default(),
+        visualization: configuration::VisualizationSettings::default(),
+        recording: configuration::RecordingState {
+            session_generation: 42,
+            ..Default::default()
+        },
+        error: None,
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut value = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        value.push_str(&format!("{byte:02x}"));
+    }
+    value
+}
+
+const CAMERA_READY_HEX: &str = "78000000140000005043415000000a000c000000070008000a000000000000020c000000080008000000040008000000100000000c001400040008000c0010000c000000240000000c00000000050000d00200000e000000666978747572652d73657269616c00000e00000050726f7068657365652045564b340000";
+const REPLAY_READY_HEX: &str = "7c000000140000005043415000000a000c000000070008000a000000000000020c00000008000c00070008000800000000000002100000000c001400040008000c0010000c000000240000000c00000000050000d00200000e000000666978747572652d73657269616c00000e00000050726f7068657365652045564b340000";
+const SHUTDOWN_COMMAND_HEX: &str = "30000000140000005043415000000a000e000000070008000a000000000000070c00000000000600080007000600000000000004";
+const SESSION_ERROR_HEX: &str = "58000000140000005043415000000a000c000000070008000a000000000000050c00000008000c0004000800080000001c000000040000000d00000063616d657261206661696c65640000000b0000006163717569736974696f6e00";
+const SESSION_FINISHED_HEX: &str = "3c000000140000005043415000000a000c000000070008000a000000000000060c0000000800140004000c00080000002a00000000000000000000000000f43f";

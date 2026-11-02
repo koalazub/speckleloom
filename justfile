@@ -1,13 +1,6 @@
 set shell := ["nu", "-c"]
 set export
 
-python_setup := env("PROPHESEE_PYTHON_SETUP", "uv sync --locked")
-python := env("PROPHESEE_PYTHON", "uv run --locked python")
-runtime_export := env("PROPHESEE_RUNTIME_EXPORT", env("TMPDIR", ".") + "/prophesee-capture-requirements.txt")
-nextest := env("PROPHESEE_NEXTEST", "cargo-nextest")
-cargo_fmt := env("PROPHESEE_CARGO_FMT", "cargo-fmt")
-cargo_clippy := env("PROPHESEE_CARGO_CLIPPY", "cargo-clippy")
-
 default:
     just --list
 
@@ -17,46 +10,81 @@ changes target=".":
 analysis-state:
     ps --long | where name =~ '(?i)prophesee|rerun' | select pid ppid name cpu mem
 
-build:
+build: clean-if-needed swift-appkit-build
     cargo build --workspace --locked
 
-swift-build:
-    env -u SDKROOT -u DEVELOPER_DIR -u SWIFT_EXEC -u SWIFT_DRIVER_SWIFT_FRONTEND_EXEC -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift build --package-path tools/application-control --configuration release --disable-sandbox
+clean:
+    nu tools/artifacts.nu clean
 
-swift-test:
-    env -u SDKROOT -u DEVELOPER_DIR -u SWIFT_EXEC -u SWIFT_DRIVER_SWIFT_FRONTEND_EXEC -u MACOSX_DEPLOYMENT_TARGET /usr/bin/swift test --package-path tools/application-control --disable-sandbox
+clean-if-needed:
+    nu tools/artifacts.nu clean-if-needed
+
+artifacts:
+    nu tools/artifacts.nu status
+
+swift-application-control-build:
+    nu --no-config-file tools/system-exec.nu -- /usr/bin/xcrun swift build --package-path tools/application-control --configuration release --disable-sandbox
+
+swift-application-control-test:
+    nu --no-config-file tools/system-exec.nu -- /usr/bin/xcrun swift test --package-path tools/application-control --disable-sandbox
+
+swift-appkit-build:
+    nu --no-config-file tools/system-exec.nu -- /usr/bin/xcrun swift build --package-path tools/appkit-bridge --configuration release --disable-sandbox
+
+swift-appkit-test:
+    nu --no-config-file tools/system-exec.nu -- /usr/bin/xcrun swift test --package-path tools/appkit-bridge --disable-sandbox
+
+swift-build: swift-application-control-build swift-appkit-build
+
+swift-test: swift-application-control-test swift-appkit-test
 
 rust-lock:
     cargo update --offline --package prophesee-gpui --package prophesee-events
 
+rust-lock-refresh:
+    cargo update --package prophesee-gpui --package prophesee-events --package gpui --package gpui_platform
+
 rerun-control-test:
     just rust-test 'test(viewer_control) | test(importer) | test(rerun_link)'
 
-rust-clippy:
-    {{ cargo_clippy }} clippy --workspace --all-targets --locked
+rust-clippy: clean-if-needed
+    cargo clippy --workspace --all-targets --locked -- -D elided_lifetimes_in_paths
+
+rust-clippy-package package:
+    cargo clippy -p {{ package }} --all-targets --locked -- -D elided_lifetimes_in_paths -D dead_code -D unused -A unused_extern_crates
+
+rust-test-package package:
+    cargo nextest run -p {{ package }} --locked --no-fail-fast
+
+rust-test-target package target:
+    cargo nextest run -p {{ package }} --locked --no-fail-fast --test {{ target }}
+
+rust-test-bin package bin:
+    cargo nextest run -p {{ package }} --locked --no-fail-fast --bin {{ bin }}
 
 toolchain-versions:
     rustc --version
     cargo --version
-    {{ nextest }} nextest --version
-    {{ cargo_fmt }} fmt --version
-    {{ cargo_clippy }} clippy --version
+    cargo nextest --version
+    cargo fmt --version
+    cargo clippy --version
+    nu --no-config-file tools/system-exec.nu -- /usr/bin/xcrun swift --version
 
 run:
-    nix run .#default
+    nix run 'path:{{justfile_directory()}}#default'
 
-check-fast: nix-parse nix-format-check rust-format-check python-check
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check
 
-check: check-fast test package
-    nix build --no-link .#checks.aarch64-darwin.bundle .#checks.aarch64-darwin.installer
-    nix build --no-link --rebuild --option keep-failed true .#binaries .#prophesee-capture
+check: check-fast rust-clippy research-clippy test research-test package
+    nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.bundle' 'path:{{justfile_directory()}}#checks.aarch64-darwin.installer'
+    nix build --no-link --rebuild --option keep-failed true 'path:{{justfile_directory()}}#binaries' 'path:{{justfile_directory()}}#prophesee-capture'
 
 nu-check target:
-    nu-check --debug $env.target
+    nu-check --debug ($env.target | path expand)
 
 nix-parse:
-    nix-instantiate --parse flake.nix
-    nix-instantiate --parse nix/application.nix
+    nix-instantiate --parse flake.nix | ignore
+    nix-instantiate --parse nix/application.nix | ignore
 
 nix-format:
     nixfmt flake.nix nix/application.nix
@@ -74,13 +102,28 @@ nix-log derivation:
     nix log $env.derivation
 
 package:
-    nix build .#prophesee-capture
+    nix build 'path:{{justfile_directory()}}#prophesee-capture'
+
+package-check:
+    nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.bundle' 'path:{{justfile_directory()}}#checks.aarch64-darwin.installer'
 
 analyze input output:
-    nix shell .#binaries --command prophesee-events analyze $env.input --output $env.output
+    nix shell 'path:{{justfile_directory()}}#binaries' --command prophesee-events analyze $env.input --output $env.output
+
+analyze-local input output:
+    cargo run -p prophesee-events --locked --bin prophesee-events -- analyze $env.input --output $env.output
+
+analyze-local-window input output window_us:
+    cargo run -p prophesee-events --locked --bin prophesee-events -- analyze $env.input --output $env.output --window-us $env.window_us
+
+rerun-open input:
+    ^$env.PROPHESEE_RERUN_CLI $env.input
+
+derive-raw input output:
+    cargo run -p prophesee-events --locked --bin prophesee-events -- derive-raw $env.input --output $env.output
 
 rerun-view input mode="window" executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
-    let manifest = (open 'result/Applications/Prophesee Capture.app/Contents/Resources/build.json'); let flags = (if $env.mode == "headless" { [--headless] } else { [] }); ^$env.executable view $env.input --viewer-app $manifest.rerunViewer ...$flags
+    let app = 'result/Applications/Prophesee Capture.app'; let manifest = (open ($app | path join 'Contents/Resources/build.json')); let viewer = ($app | path join $manifest.rerunViewer); let flags = (if $env.mode == "headless" { [--headless] } else { [] }); ^$env.executable view $env.input --viewer-app $viewer ...$flags
 
 rerun-observe input output start_us end_us stride="1" executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
     ^$env.executable observe $env.input --output $env.output --start-us $env.start_us --end-us $env.end_us --stride $env.stride
@@ -91,100 +134,79 @@ rerun-viewer-state input endpoint executable="result/Applications/Prophesee Capt
 rerun-viewer-seek input endpoint micros playing="false" executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
     ^$env.executable viewer-state $env.input --endpoint $env.endpoint --seek-us $env.micros --play $env.playing
 
-verify-application app="result/Applications/Prophesee Capture.app":
-    {{ python }} -B verify_nix_application.py --app '{{ app }}' --headless
-
 install:
-    nix run .#install
+    nix run 'path:{{justfile_directory()}}#install'
 
-python-test: python-environment python-check flatbuffers-check flatbuffers-reproducible
-    just python-unit-tests 'test_*.py'
-    just python-package-tests
+test: build swift-test rust-format-check rust-test
 
-test: build swift-test python-test rust-format-check rust-test
-
-python-check: python-lint python-format
-
-flatbuffers-generate:
-    {{ python }} -B tools/flatbuffers_codegen.py generate
-
-flatbuffers-check:
-    {{ python }} -B tools/flatbuffers_codegen.py check
-
-flatbuffers-reproducible:
-    {{ python }} -B tools/flatbuffers_codegen.py reproducible
-
-python-environment:
-    {{ python_setup }}
-    uv export --locked --format requirements.txt --no-hashes --no-annotate --no-header --no-dev --no-emit-project --output-file '{{ runtime_export }}'
-    cmp requirements-capture.txt '{{ runtime_export }}'
-
-python-fix target=".":
-    {{ python }} -m ruff check --fix --config pyproject.toml '{{ target }}'
-    {{ python }} -m ruff format --config pyproject.toml '{{ target }}'
-    {{ python }} -m ruff check --config pyproject.toml '{{ target }}'
-    {{ python }} -m ruff format --check --config pyproject.toml '{{ target }}'
-
-python-lint:
-    {{ python }} -m ruff check --config pyproject.toml --output-format concise .
-
-python-format:
-    {{ python }} -m ruff format --check --config pyproject.toml --output-format concise .
-
-python-unit-tests pattern="test_*.py":
-    {{ python }} -B -m unittest discover -s src -p '{{ pattern }}' -v
-
-python-package-tests pattern="test_*.py":
-    {{ python }} -I -B -m unittest discover -s . -p '{{ pattern }}' -v
-
-events-cli-build: python-environment
+events-cli-build:
     cargo build -p prophesee-events --locked
 
 events-cli-test: events-cli-build
-    {{ nextest }} nextest run -p prophesee-events --locked --no-fail-fast
+    cargo nextest run -p prophesee-events --locked --no-fail-fast
+
+research-build:
+    cargo build --manifest-path research/Cargo.toml --release --locked
+
+research-test:
+    cargo nextest run --manifest-path research/Cargo.toml --locked --no-fail-fast
+
+research-fmt:
+    cargo fmt --manifest-path research/Cargo.toml --all
+
+research-fmt-check:
+    cargo fmt --manifest-path research/Cargo.toml --all -- --check
+
+research-clippy:
+    cargo clippy --manifest-path research/Cargo.toml --all-targets --locked -- -D dead_code -D unused
+
+[positional-arguments]
+research-workbench-rrd RRD *TARGETS: research-build
+    #!/usr/bin/env -S nu --no-config-file
+    def main [rrd: string, ...targets: string] {
+        let rrd_path = ($rrd | path expand)
+        let out = ($rrd_path | path dirname | path join "speckle-workbench-preview.html")
+        ^nu --no-config-file research/tools/workbench.nu build --rrd $rrd_path --out $out ...$targets
+    }
 
 native-event-job-test: events-cli-build
-    {{ nextest }} nextest run -p prophesee-gpui --locked --no-fail-fast -E 'test(native_event_job)'
+    cargo nextest run -p prophesee-gpui --locked --no-fail-fast -E 'test(native_event_job)'
 
 rust-replay-test:
-    {{ nextest }} nextest run --workspace --all-targets --locked -E 'test(replay) | test(drop)'
+    cargo nextest run --workspace --all-targets --locked -E 'test(replay) | test(drop)'
 
 rust-format:
-    {{ cargo_fmt }} fmt --all
+    cargo fmt --all
+
+rust-format-package package:
+    cargo fmt --package {{ package }}
 
 rust-format-check:
-    {{ cargo_fmt }} fmt --all -- --check
+    cargo fmt --all -- --check
 
-rust-test filter="all()":
-    {{ nextest }} nextest run --workspace --all-targets --locked --no-fail-fast -E '{{ filter }}'
+rust-test filter="all()": build
+    with-env { RUST_MIN_STACK: "16777216" } { cargo nextest run --workspace --all-targets --locked --features prophesee-gpui/test-support --no-fail-fast -E '{{ filter }}' }
+
+preview-benchmark:
+    cargo test -p native-preview --release --locked production_preview_reports_ingress_rate_and_frame_render_cost -- --nocapture
+
+replay-benchmark events="10000000" seeks="200":
+    let fixture = ($env.TMPDIR | path join "native-replay-bench.mcap"); cargo run -p native-replay --example replay_bench --release --locked -- --fixture-events {{events}} --fixture-path $fixture --seek-samples {{seeks}}
+
+replay-benchmark-input input seeks="200":
+    cargo run -p native-replay --example replay_bench --release --locked -- --input {{input}} --seek-samples {{seeks}}
+
+replay-benchmark-wait input seeks="3":
+    cargo run -p native-replay --example replay_bench --release --locked -- --input {{input}} --seek-samples {{seeks}} --wait-index
+
+replay-protocol-benchmark events="1000000" seeks="64" window_ms="2000" fps="120":
+    with-env { REPLAY_BENCH_EVENTS: "{{events}}", REPLAY_BENCH_SEEKS: "{{seeks}}", REPLAY_BENCH_WINDOW_MS: "{{window_ms}}", REPLAY_BENCH_FPS: "{{fps}}" } { cargo test --release --locked --test capture_replay_bench -- --ignored --nocapture --test-threads=1 }
 
 camera-test:
     cargo test --locked --features hardware-tests --test native_camera_live -- --nocapture
 
-ui-test app="result/Applications/Prophesee Capture.app" scenario="all": python-environment python-check
-    /usr/bin/caffeinate -d -i -t 600 {{ python }} -B verify_ui_interaction.py --app '{{ app }}' --scenario '{{ scenario }}'
+camera-discover:
+    cargo nextest run -p prophesee-gpui --locked --run-ignored only -E 'test(live_catalog_discovers_the_connected_camera)' --no-fail-fast --no-capture
 
-jev-visual-judge manifest output timeout="30":
-    {{ python }} -I -B tools/jev_visual_judge.py --manifest '{{ manifest }}' --output '{{ output }}' --timeout-seconds '{{ timeout }}'
-
-native-ui-build sdk:
-    /usr/bin/xcrun swiftc -parse-as-library -O -swift-version 6 -strict-concurrency=complete -D NATIVE_DESKTOP_SESSION -sdk '{{ sdk }}' verify_ui.swift tools/desktop_session.swift -o target/verify-ui-helper
-    /usr/bin/xcrun swiftc -parse-as-library -O -swift-version 6 -strict-concurrency=complete -sdk '{{ sdk }}' tools/jev_image_client.swift -o target/jev-image-client
-
-native-ui-preflight:
-    target/verify-ui-helper --preflight
-
-native-ui-await-unlock:
-    target/verify-ui-helper --await-unlock
-
-native-ui-session:
-    target/verify-ui-helper
-
-native-ui-file-session directory:
-    target/verify-ui-helper --serve-files '{{ directory }}'
-
-native-ui-request directory request:
-    target/verify-ui-helper --request '{{ directory }}' '{{ request }}'
-
-jev-image image questions output:
-    target/jev-image-client --image '{{ image }}' --questions '{{ questions }}' --output '{{ output }}'
+camera-calibrate:
+    cargo nextest run -p prophesee-gpui --locked --run-ignored only -E 'test(live_calibration_only_reaches_completed_with_real_camera)' --no-fail-fast --no-capture
