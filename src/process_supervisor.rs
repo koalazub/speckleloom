@@ -89,7 +89,7 @@ pub struct PreviewFrame {
 
 impl PreviewFrame {
     fn make_image(pixels: &[u8], width: u32, height: u32) -> Option<Arc<gpui::RenderImage>> {
-        const PALETTE: [[u8; 4]; 3] = [[0, 0, 0, 255], [0, 184, 255, 255], [255, 205, 0, 255]];
+        const PALETTE: [[u8; 4]; 3] = [[0, 0, 0, 255], [255, 205, 0, 255], [0, 184, 255, 255]];
         let mut bgra = vec![0; pixels.len() * 4];
         for (pixel, target) in pixels.iter().zip(bgra.as_chunks_mut::<4>().0.iter_mut()) {
             let color = PALETTE
@@ -5804,14 +5804,14 @@ mod tests {
         let image = PreviewFrame::make_image(&[0, 1, 0, 2, 0, 0], 3, 2).expect("valid test image");
         let bytes = image.as_bytes(0).unwrap();
         assert_eq!(bytes.len(), 24);
-        assert_eq!(&bytes[4..8], &[0, 184, 255, 255]);
-        assert_eq!(&bytes[12..16], &[255, 205, 0, 255]);
+        assert_eq!(&bytes[4..8], &[255, 205, 0, 255]);
+        assert_eq!(&bytes[12..16], &[0, 184, 255, 255]);
         assert_eq!(
             bytes
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|p| p[0..3] == [0, 184, 255])
+                .filter(|p| p[0..3] == [255, 205, 0])
                 .count(),
             1
         );
@@ -5820,7 +5820,7 @@ mod tests {
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .filter(|p| p[0..3] == [255, 205, 0])
+                .filter(|p| p[0..3] == [0, 184, 255])
                 .count(),
             1
         );
@@ -6347,7 +6347,7 @@ mod tests {
         let image = PreviewFrame::make_image(&[0, 1, 2], 3, 1).expect("valid test image");
         assert_eq!(
             image.as_bytes(0).unwrap(),
-            &[0, 0, 0, 255, 0, 184, 255, 255, 255, 205, 0, 255]
+            &[0, 0, 0, 255, 255, 205, 0, 255, 0, 184, 255, 255]
         );
         let invalid = PreviewFrame::make_image(&[3], 1, 1).expect("valid test image");
         assert_eq!(invalid.as_bytes(0).unwrap(), &[0, 0, 0, 255]);

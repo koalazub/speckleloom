@@ -1610,6 +1610,9 @@ impl Worker {
                     protocol::SensorTimeRange::new(start_us, end_us_exclusive)
                         .map_err(|error| format!("invalid replay range: {error}"))?,
                 );
+                if self.cursor_us < start_us || self.cursor_us >= end_us_exclusive {
+                    return self.apply_seek(request_id, start_us, start_us);
+                }
                 self.send_applied(request_id, false)
             }
             ReplayOperation::SetFilters {

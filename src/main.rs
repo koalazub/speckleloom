@@ -2199,6 +2199,12 @@ impl CaptureWindow {
             cx.notify();
             return;
         };
+        let (in_point, out_point) = self.replay_analysis.read(cx).playback_draft();
+        if let Ok(selection) =
+            replay_selection::PlaybackSelection::from_endpoints(in_point, out_point)
+        {
+            self.replay_selection.set_playback_selection(selection);
+        }
         self.begin_validated(Source::Replay, Some(request), cx);
     }
 

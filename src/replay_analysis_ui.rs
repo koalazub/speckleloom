@@ -219,6 +219,63 @@ impl SensorTimeRange {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeDragMode {
+    New,
+    MoveIn,
+    MoveOut,
+    Move,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RangeDrag {
+    mode: RangeDragMode,
+    anchor_us: u64,
+    current_us: u64,
+    original: Option<SensorTimeRange>,
+}
+
+impl RangeDrag {
+    fn range(self, bounds: SensorTimeBounds) -> Option<SensorTimeRange> {
+        let last = u128::from(bounds.end_us_inclusive);
+        let (start, end_inclusive) = match self.mode {
+            RangeDragMode::New => (
+                u128::from(self.anchor_us.min(self.current_us)),
+                u128::from(self.anchor_us.max(self.current_us)),
+            ),
+            RangeDragMode::MoveIn => {
+                let original = self.original?;
+                (
+                    u128::from(self.current_us).min(original.end_us_exclusive - 1),
+                    original.end_us_exclusive - 1,
+                )
+            }
+            RangeDragMode::MoveOut => {
+                let original = self.original?;
+                (
+                    u128::from(original.start_us),
+                    u128::from(self.current_us)
+                        .max(u128::from(original.start_us))
+                        .min(last),
+                )
+            }
+            RangeDragMode::Move => {
+                let original = self.original?;
+                let span = original.end_us_exclusive - u128::from(original.start_us);
+                let delta = i128::from(self.current_us) - i128::from(self.anchor_us);
+                let maximum_start = last + 1 - span;
+                let start =
+                    (i128::from(original.start_us) + delta).clamp(0, maximum_start as i128) as u128;
+                (start, start + span - 1)
+            }
+        };
+        if end_inclusive < start || (self.mode == RangeDragMode::New && end_inclusive == start) {
+            return None;
+        }
+        SensorTimeRange::new(start as u64, (end_inclusive + 1).min(last + 1)).ok()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlaybackSelection {
     #[default]
@@ -3185,7 +3242,7 @@ impl ReplayAnalysisController {
         {
             self.draft_filters = Some(filters);
         }
-        self.last_message = Some("Replay change applied.".into());
+        self.last_message = None;
         true
     }
 
@@ -3222,7 +3279,7 @@ impl ReplayAnalysisController {
         if is_export {
             self.export_progress = Some(ClipExportProgress::default());
         }
-        self.last_message = Some("Applying replay change…".into());
+        self.last_message = None;
         Ok(request_id)
     }
 
@@ -3721,6 +3778,7 @@ pub struct ReplayAnalysisPanel {
     cursor_animation_frame_scheduled: bool,
     request_deadline: Option<RequestDeadline>,
     playback_shortcuts: PlaybackShortcuts,
+    range_drag: Option<RangeDrag>,
     message: Option<String>,
 }
 
@@ -3780,6 +3838,7 @@ impl ReplayAnalysisPanel {
             cursor_animation_frame_scheduled: false,
             request_deadline: None,
             playback_shortcuts: PlaybackShortcuts::default(),
+            range_drag: None,
             message: None,
         }
     }
@@ -5038,6 +5097,86 @@ impl ReplayAnalysisPanel {
         true
     }
 
+    fn timeline_bounds(&self) -> Option<SensorTimeBounds> {
+        self.controller
+            .snapshot()
+            .map(|snapshot| snapshot.timeline.sensor_time_range)
+    }
+
+    fn committed_range(&self) -> Option<SensorTimeRange> {
+        self.controller
+            .snapshot()
+            .and_then(|snapshot| snapshot.timeline.selection().ok().flatten())
+    }
+
+    fn range_position_at_x(&self, x: f32) -> Option<(u64, SensorTimeBounds, f32)> {
+        let bounds = self.timeline_bounds()?;
+        let fraction = self.track_geometry.get().fraction(x).ok()?;
+        let sensor_time_us = bounds.sensor_time_at_fraction(fraction).ok()?;
+        Some((sensor_time_us, bounds, fraction))
+    }
+
+    fn begin_range_drag(&mut self, x: f32, cx: &mut Context<'_, Self>) {
+        let Some((sensor_time_us, bounds, fraction)) = self.range_position_at_x(x) else {
+            return;
+        };
+        let original = self.committed_range();
+        let mode = match original {
+            Some(range) => {
+                let in_fraction = bounds.fraction_at(u128::from(range.start_us)) as f32;
+                let out_fraction = bounds.fraction_at(range.end_us_exclusive) as f32;
+                if (fraction - in_fraction).abs() <= 0.015 {
+                    RangeDragMode::MoveIn
+                } else if (fraction - out_fraction).abs() <= 0.015 {
+                    RangeDragMode::MoveOut
+                } else if fraction > in_fraction && fraction < out_fraction {
+                    RangeDragMode::Move
+                } else {
+                    RangeDragMode::New
+                }
+            }
+            None => RangeDragMode::New,
+        };
+        self.range_drag = Some(RangeDrag {
+            mode,
+            anchor_us: sensor_time_us,
+            current_us: sensor_time_us,
+            original,
+        });
+        cx.notify();
+    }
+
+    fn update_range_drag(&mut self, x: f32, cx: &mut Context<'_, Self>) {
+        if self.range_drag.is_none() {
+            return;
+        }
+        let Some((sensor_time_us, _, _)) = self.range_position_at_x(x) else {
+            return;
+        };
+        if let Some(drag) = self.range_drag.as_mut() {
+            drag.current_us = sensor_time_us;
+            cx.notify();
+        }
+    }
+
+    fn finish_range_drag(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(drag) = self.range_drag.take() else {
+            return;
+        };
+        let Some(bounds) = self.timeline_bounds() else {
+            return;
+        };
+        let result = match drag.range(bounds) {
+            Some(range) => self.controller.request_set_range(range).map(|_| ()),
+            None => self.controller.request_seek(drag.current_us).map(|_| ()),
+        };
+        match result {
+            Ok(()) => self.dispatch_with_supervisor(cx),
+            Err(error) => self.message = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     fn scrub_at_x(
         &mut self,
         x: f32,
@@ -5719,7 +5858,11 @@ impl ReplayAnalysisPanel {
             let bounds = timeline.sensor_time_range;
             let cursor_us = cursor_us.unwrap_or(timeline.cursor_us);
             let cursor_ratio = bounds.fraction_at(u128::from(cursor_us));
-            let selection = timeline.selection().ok().flatten().map(|range| {
+            let range = self
+                .range_drag
+                .and_then(|drag| drag.range(bounds))
+                .or_else(|| timeline.selection().ok().flatten());
+            let selection = range.map(|range| {
                 (
                     bounds.fraction_at(u128::from(range.start_us)) as f32,
                     bounds.fraction_at(range.end_us_exclusive) as f32,
@@ -5804,34 +5947,110 @@ impl ReplayAnalysisPanel {
             }
             bars
         });
-        let track = div()
-            .id("replay-timeline-track")
-            .accessibility_id("replay-timeline-track")
-            .debug_selector(|| "replay-timeline-track".to_owned())
+        let scrubber = div()
+            .id("replay-timeline-scrubber")
+            .accessibility_id("replay-timeline-scrubber")
+            .debug_selector(|| "replay-timeline-scrubber".to_owned())
             .track_focus(&self.focus_handle)
             .tab_index(0)
             .tab_stop(can_request && timeline_available)
             .role(Role::Slider)
-            .aria_label("Replay timeline")
+            .aria_label("Replay scrubber")
             .aria_value(cursor_label)
             .aria_description(format!(
-                "Bars show ON and OFF activity. The vertical line marks the position. {} Drag or scroll to seek. Escape restores the starting position.",
+                "Drag or scroll to seek. {}",
                 self.playback_shortcuts.describe()
             ))
-            .when_some(timeline, |track, timeline| {
+            .when_some(timeline, |bar, timeline| {
                 let bounds = timeline.sensor_time_range;
                 let relative_cursor = bounds.elapsed_us(cursor_us.unwrap_or(timeline.cursor_us));
-                track
-                    .aria_numeric_value(relative_cursor as f64)
+                bar.aria_numeric_value(relative_cursor as f64)
                     .aria_min_numeric_value(0.0)
                     .aria_max_numeric_value(bounds.span_us() as f64)
             })
             .focus_visible(|style| style.border_color(rgb(palette.accent)))
             .relative()
             .w_full()
-            .h(px(ui_design::TIMELINE_TRACK_HEIGHT))
+            .h(px(12.0))
             .flex_shrink_0()
             .cursor_pointer()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(5.0))
+                    .h(px(2.0))
+                    .bg(rgb(palette.border)),
+            )
+            .when_some(cursor_marker, |bar, x| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .left(relative(x))
+                        .ml(px(-2.0))
+                        .top_0()
+                        .w(px(4.0))
+                        .h_full()
+                        .rounded_sm()
+                        .bg(rgb(palette.text)),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if this.controller.begin_scrub().is_ok() {
+                        this.scroll_seek.clear();
+                        let result = this.scrub_at_x(event.position.x.into(), cx);
+                        this.message = result.err().map(|error| error.to_string());
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.pressed_button == Some(MouseButton::Left)
+                    && this.controller.scrub_in_progress()
+                {
+                    if let Err(error) = this.scrub_at_x(event.position.x.into(), cx) {
+                        this.message = Some(error.to_string());
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_scrub(event.position.x.into(), window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.finish_scrub(event.position.x.into(), window, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                if this.scrub_by_scroll(event, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event, _, cx| this.timeline_key(event, cx)));
+
+        let track = div()
+            .id("replay-timeline-track")
+            .accessibility_id("replay-timeline-track")
+            .debug_selector(|| "replay-timeline-track".to_owned())
+            .role(Role::Group)
+            .aria_label("Playback range")
+            .aria_description(
+                "ON orange above, OFF cyan below. Drag to select a playback range; drag an edge to adjust it or the middle to move it.",
+            )
+            .relative()
+            .w_full()
+            .h(px(ui_design::TIMELINE_TRACK_HEIGHT))
+            .flex_shrink_0()
+            .cursor_crosshair()
             .overflow_hidden()
             .child(
                 canvas(
@@ -5872,60 +6091,51 @@ impl ReplayAnalysisPanel {
             )
             .children(activity_bars)
             .when_some(selection_marker, |track, (start, end)| {
-                track.child(
-                    div()
-                        .absolute()
-                        .left(relative(start))
-                        .top(px(34.0))
-                        .w(relative((end - start).max(0.0)))
-                        .h(px(2.0))
-                        .bg(rgb(palette.accent)),
-                )
-            })
-            .when_some(cursor_marker, |track, x| {
-                track.child(
-                    div()
-                        .absolute()
-                        .left(relative(x))
-                        .ml(px(-1.0))
-                        .top_0()
-                        .w(px(2.0))
-                        .h_full()
-                        .bg(rgb(palette.text)),
-                )
+                track
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(start))
+                            .top_0()
+                            .w(relative((end - start).max(0.0)))
+                            .h_full()
+                            .bg(rgb(palette.accent).opacity(0.16)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(start))
+                            .ml(px(-1.0))
+                            .top_0()
+                            .w(px(3.0))
+                            .h_full()
+                            .bg(rgb(palette.accent)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(relative(end))
+                            .ml(px(-1.0))
+                            .top_0()
+                            .w(px(3.0))
+                            .h_full()
+                            .bg(rgb(palette.accent)),
+                    )
             })
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                if this.controller.begin_scrub().is_ok() {
-                    this.scroll_seek.clear();
-                    let result = this.scrub_at_x(event.position.x.into(), cx);
-                    this.message = result.err().map(|error| error.to_string());
-                    cx.notify();
-                }
+                this.begin_range_drag(event.position.x.into(), cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left)
-                    && this.controller.scrub_in_progress()
-                {
-                    if let Err(error) = this.scrub_at_x(event.position.x.into(), cx) {
-                        this.message = Some(error.to_string());
-                    }
-                    cx.notify();
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.update_range_drag(event.position.x.into(), cx);
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                this.finish_scrub(event.position.x.into(), window, cx);
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.finish_range_drag(cx);
             }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, event: &MouseUpEvent, window, cx| {
-                this.finish_scrub(event.position.x.into(), window, cx);
-            }))
-            .on_scroll(cx.listener(
-                |this, event: &ScrollEvent, _, cx| {
-                    if this.scrub_by_scroll(event, cx) {
-                        cx.stop_propagation();
-                    }
-                },
-            ))
-            .on_key_down(cx.listener(|this, event, _, cx| this.timeline_key(event, cx)));
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                this.finish_range_drag(cx);
+            }));
 
         let current = snapshot.as_ref();
         let gate = self.gate_text();
@@ -7471,7 +7681,15 @@ impl ReplayAnalysisPanel {
             .flex()
             .flex_col()
             .gap_1()
-            .child(track);
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(scrubber)
+                    .child(track),
+            );
         ReplayPanelSections {
             time_display,
             transport: transport.into_any_element(),
@@ -8206,6 +8424,59 @@ mod tests {
         assert_eq!(range.last_sensor_time_us(), u64::MAX);
         assert!(SensorTimeRange::new(20, 20).is_err());
         assert!(SensorTimeRange::new(20, SENSOR_TIME_END_EXCLUSIVE_MAX + 1).is_err());
+    }
+
+    #[test]
+    fn range_drag_selects_moves_and_resizes_inside_the_bounds() {
+        let bounds = SensorTimeBounds::new(100, 1_000).unwrap();
+        let select = RangeDrag {
+            mode: RangeDragMode::New,
+            anchor_us: 800,
+            current_us: 200,
+            original: None,
+        };
+        assert_eq!(
+            select.range(bounds),
+            Some(SensorTimeRange::new(200, 801).unwrap())
+        );
+        let original = SensorTimeRange::new(200, 601).unwrap();
+        let moved = RangeDrag {
+            mode: RangeDragMode::Move,
+            anchor_us: 400,
+            current_us: 500,
+            original: Some(original),
+        };
+        assert_eq!(
+            moved.range(bounds),
+            Some(SensorTimeRange::new(300, 701).unwrap())
+        );
+        let resized_in = RangeDrag {
+            mode: RangeDragMode::MoveIn,
+            anchor_us: 0,
+            current_us: 900,
+            original: Some(original),
+        };
+        assert_eq!(
+            resized_in.range(bounds),
+            Some(SensorTimeRange::new(600, 601).unwrap())
+        );
+        let resized_out = RangeDrag {
+            mode: RangeDragMode::MoveOut,
+            anchor_us: 0,
+            current_us: 100,
+            original: Some(original),
+        };
+        assert_eq!(
+            resized_out.range(bounds),
+            Some(SensorTimeRange::new(200, 201).unwrap())
+        );
+        let click = RangeDrag {
+            mode: RangeDragMode::New,
+            anchor_us: 300,
+            current_us: 300,
+            original: None,
+        };
+        assert_eq!(click.range(bounds), None);
     }
 
     #[test]
@@ -9731,13 +10002,14 @@ mod tests {
                 window_cx.update(|window, app| window.draw(app).clear(app));
                 window_cx.run_until_parked();
                 let track = window_cx.debug_bounds("replay-timeline-track").unwrap();
+                let scrubber = window_cx.debug_bounds("replay-timeline-scrubber").unwrap();
                 let target = gpui::point(
-                    track.origin.x + track.size.width * fraction,
-                    track.center().y,
+                    scrubber.origin.x + scrubber.size.width * fraction,
+                    scrubber.center().y,
                 );
-                window_cx.simulate_mouse_move(track.center(), None, gpui::Modifiers::default());
+                window_cx.simulate_mouse_move(scrubber.center(), None, gpui::Modifiers::default());
                 window_cx.simulate_mouse_down(
-                    track.center(),
+                    scrubber.center(),
                     MouseButton::Left,
                     gpui::Modifiers::default(),
                 );
@@ -11651,7 +11923,7 @@ mod tests {
         });
         window_cx.update(|window, app| window.draw(app).clear(app));
         window_cx.run_until_parked();
-        let track = window_cx.debug_bounds("replay-timeline-track").unwrap();
+        let track = window_cx.debug_bounds("replay-timeline-scrubber").unwrap();
         window_cx.simulate_mouse_move(track.center(), None, gpui::Modifiers::default());
         window_cx.simulate_event(ScrollEvent {
             position: track.center(),
