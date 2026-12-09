@@ -9,8 +9,8 @@ use crate::ui_design::{
 };
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, ScrollHandle, SharedString, Stateful, Subscription, Window, WindowBounds,
-    WindowHandle, WindowOptions, div, prelude::*, px, rems, rgb, size,
+    IntoElement, Render, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rems, rgb, size,
 };
 use native_stream_types::recording_context::{
     CalibrationStatus, ContextQuantity, ContextUnit, ContextValue, LoadingMode, RecordingContext,
@@ -3073,31 +3073,29 @@ fn admitted_sections(
     vec![file, declaration, configuration, validation]
 }
 
-pub fn open_editor(
+pub fn open_editor_task(
     supervisor: Supervisor,
     cx: &mut App,
-) -> Result<WindowHandle<RecordingContextWindow>, String> {
+) -> Task<gpui::Result<WindowHandle<RecordingContextWindow>>> {
     crate::context_text_input::init(cx);
-    crate::gpui_task::open_window_now(
+    crate::gpui_task::open_window_task(
         cx,
         window_options("Recording context", cx),
         move |window, cx| cx.new(|cx| RecordingContextWindow::new(supervisor, window, cx)),
     )
-    .map_err(|error| error.to_string())
 }
 
-pub fn open_inspector(
+pub fn open_inspector_task(
     provenance: RecordingProvenance,
     cx: &mut App,
-) -> Result<WindowHandle<RecordingContextWindow>, String> {
-    crate::gpui_task::open_window_now(
+) -> Task<gpui::Result<WindowHandle<RecordingContextWindow>>> {
+    crate::gpui_task::open_window_task(
         cx,
         window_options("Recording provenance", cx),
         move |window, cx| {
             cx.new(|cx| RecordingContextWindow::from_inspection(provenance, window, cx))
         },
     )
-    .map_err(|error| error.to_string())
 }
 
 fn window_options(title: &'static str, cx: &App) -> WindowOptions {

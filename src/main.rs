@@ -87,8 +87,45 @@ pub(crate) fn install_test_child(path: &Path) {
     std::fs::set_permissions(path, permissions).expect("make test child executable");
 }
 
-type CameraControlsWindow = WindowHandle<device_controls_ui::DeviceControlsWindow>;
-type CameraControlsHandle = std::rc::Rc<std::cell::RefCell<Option<CameraControlsWindow>>>;
+#[derive(Clone, Copy)]
+enum StartupWindowState {
+    Opening,
+    Open(WindowHandle<CaptureWindow>),
+    Quitting,
+}
+
+impl StartupWindowState {
+    fn open_handle(self) -> Option<WindowHandle<CaptureWindow>> {
+        match self {
+            Self::Open(handle) => Some(handle),
+            Self::Opening | Self::Quitting => None,
+        }
+    }
+
+    fn finish_opening(&mut self, handle: WindowHandle<CaptureWindow>) -> bool {
+        match self {
+            Self::Opening => {
+                *self = Self::Open(handle);
+                true
+            }
+            Self::Open(_) | Self::Quitting => false,
+        }
+    }
+
+    fn request_quit(&mut self) -> Option<WindowHandle<CaptureWindow>> {
+        match *self {
+            Self::Open(handle) => Some(handle),
+            Self::Opening | Self::Quitting => {
+                *self = Self::Quitting;
+                None
+            }
+        }
+    }
+
+    fn is_quitting(self) -> bool {
+        matches!(self, Self::Quitting)
+    }
+}
 
 type LayoutRecord = (&'static str, Bounds<Pixels>);
 type LayoutRecords = Vec<LayoutRecord>;
@@ -111,10 +148,10 @@ struct CaptureWindow {
     preferences: std::sync::Arc<std::sync::Mutex<settings::Settings>>,
     settings_load_warning: Option<String>,
     settings_recovery_path: Option<PathBuf>,
-    settings_handle: Option<WindowHandle<SettingsShell>>,
+    settings_handle: gpui_task::WindowSlot<SettingsShell>,
     settings_subscription: Option<Subscription>,
-    camera_controls_handle: CameraControlsHandle,
-    recording_context_handle: Option<WindowHandle<recording_context_ui::RecordingContextWindow>>,
+    camera_controls_handle: gpui_task::WindowSlot<device_controls_ui::DeviceControlsWindow>,
+    recording_context_handle: gpui_task::WindowSlot<recording_context_ui::RecordingContextWindow>,
     provenance: ProvenanceWindowState,
     supervisor: Supervisor,
     _snapshot_subscription: SnapshotSubscription,
@@ -810,24 +847,6 @@ impl SettingsShell {
     }
 }
 
-fn open_camera_controls(
-    supervisor: Supervisor,
-    camera_controls_handle: &CameraControlsHandle,
-    cx: &mut App,
-) {
-    let existing = *camera_controls_handle.borrow();
-    if let Some(handle) = existing
-        && handle.read(cx).is_ok()
-    {
-        let _ = handle.update(cx, |_, window, _| window.activate_window());
-        return;
-    }
-    match device_controls_ui::open_window(supervisor, cx) {
-        Ok(handle) => *camera_controls_handle.borrow_mut() = Some(handle),
-        Err(error) => eprintln!("Could not open camera controls: {error}"),
-    }
-}
-
 impl Render for SettingsShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         if self._bounds_subscription.is_none() && runtime_probe::enabled() {
@@ -953,32 +972,64 @@ impl CaptureWindow {
                 .background_executor()
                 .spawn(async move { recording_provenance::load(&path, &token) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.provenance.generation != generation
-                    || this.close_state.borrow().blocks_actions()
-                {
-                    return;
-                }
-                this.provenance.finish_inspection();
-                match result {
-                    Ok(provenance) => match recording_context_ui::open_inspector(provenance, cx) {
+            let open_task = this
+                .update(cx, |this, cx| {
+                    if this.provenance.generation != generation
+                        || this.close_state.borrow().blocks_actions()
+                    {
+                        return None;
+                    }
+                    match result {
+                        Ok(provenance) => {
+                            Some(recording_context_ui::open_inspector_task(provenance, cx))
+                        }
+                        Err(_) => {
+                            this.provenance.finish_inspection();
+                            this.status =
+                                "Couldn't read that recording. Choose another MCAP file.".into();
+                            cx.notify();
+                            None
+                        }
+                    }
+                })
+                .ok()
+                .flatten();
+            let Some(open_task) = open_task else {
+                return;
+            };
+            let weak = this.clone();
+            cx.spawn(async move |cx| {
+                let opened = open_task.await;
+                let handled = weak.update(cx, |this, cx| {
+                    if this.provenance.generation != generation
+                        || this.close_state.borrow().blocks_actions()
+                    {
+                        if let Ok(handle) = &opened {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        return;
+                    }
+                    this.provenance.finish_inspection();
+                    match &opened {
                         Ok(handle) => {
-                            if let Some(previous) = this.provenance.open(handle) {
+                            if let Some(previous) = this.provenance.open(*handle) {
                                 let _ = previous.update(cx, |_, window, _| window.remove_window());
                             }
                             this.status = "Recording details loaded.".into();
                         }
                         Err(_) => {
-                            this.status = "Couldn't open the recording details. Try again.".into()
+                            this.status = "Couldn't open the recording details. Try again.".into();
                         }
-                    },
-                    Err(_) => {
-                        this.status =
-                            "Couldn't read that recording. Choose another MCAP file.".into()
                     }
+                    cx.notify();
+                });
+                if handled.is_err()
+                    && let Ok(handle) = opened
+                {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
-                cx.notify();
-            });
+            })
+            .detach();
         });
         self.provenance.begin_inspection(task, cancellation);
         cx.notify();
@@ -994,16 +1045,57 @@ impl CaptureWindow {
         if self.reject_during_close(cx) {
             return;
         }
-        if let Some(handle) = self.recording_context_handle
-            && handle.read(cx).is_ok()
-        {
+        if let Some(handle) = self.recording_context_handle.live_handle(cx) {
             let _ = handle.update(cx, |_, window, _| window.activate_window());
             return;
         }
-        match recording_context_ui::open_editor(self.supervisor.clone(), cx) {
-            Ok(handle) => self.recording_context_handle = Some(handle),
-            Err(_) => self.status = "Couldn't open recording context. Try again.".into(),
-        }
+        let Some(ticket) = self.recording_context_handle.begin_opening() else {
+            return;
+        };
+        let supervisor = self.supervisor.clone();
+        cx.spawn(async move |this, cx| {
+            let open_task = this
+                .update(cx, |this, cx| {
+                    (!this.close_state.borrow().blocks_actions()
+                        && this.recording_context_handle.is_ticket_active(ticket))
+                    .then(|| recording_context_ui::open_editor_task(supervisor, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(open_task) = open_task else {
+                let _ = this.update(cx, |this, _| {
+                    let _ = this.recording_context_handle.fail_opening(ticket);
+                });
+                return;
+            };
+            let result = open_task.await;
+            let handled = this.update(cx, |this, cx| {
+                match &result {
+                    Ok(handle) => {
+                        if this.close_state.borrow().blocks_actions()
+                            || !this
+                                .recording_context_handle
+                                .finish_opening(ticket, *handle)
+                        {
+                            let _ = this.recording_context_handle.fail_opening(ticket);
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                    }
+                    Err(_) => {
+                        if this.recording_context_handle.fail_opening(ticket) {
+                            this.status = "Couldn't open recording context. Try again.".into();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            if handled.is_err()
+                && let Ok(handle) = result
+            {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1254,16 +1346,10 @@ impl CaptureWindow {
         ));
     }
 
-    fn show_settings(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(handle) = self.settings_handle
-            && handle.read(cx).is_ok()
-        {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-            if runtime_probe::enabled() {
-                runtime_probe::notify();
-            }
-            return;
-        }
+    fn build_settings_window_task(
+        &self,
+        cx: &mut App,
+    ) -> Task<gpui::Result<WindowHandle<SettingsShell>>> {
         let shared = self.preferences.clone();
         let recovery = self
             .settings_recovery_path
@@ -1274,7 +1360,7 @@ impl CaptureWindow {
             settings_window_size(display.visible_width as f32, display.visible_height as f32);
         let settings_bounds =
             Bounds::centered(None, size(px(settings_width), px(settings_height)), cx);
-        if let Ok(handle) = gpui_task::open_window_now(
+        gpui_task::open_window_task(
             cx,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(settings_bounds)),
@@ -1296,20 +1382,108 @@ impl CaptureWindow {
                     _bounds_subscription: None,
                 })
             },
-        ) {
-            if let Ok(shell) = handle.read(cx) {
-                let settings = shell.settings.clone();
-                self.observe_settings(&settings, cx);
-            }
-            self.settings_handle = Some(handle);
-            if runtime_probe::enabled() {
-                runtime_probe::notify();
-            }
+        )
+    }
+
+    fn attach_settings_observer(
+        &mut self,
+        handle: WindowHandle<SettingsShell>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Ok(shell) = handle.read(cx) {
+            let settings = shell.settings.clone();
+            self.observe_settings(&settings, cx);
+        }
+        if runtime_probe::enabled() {
+            runtime_probe::notify();
         }
     }
 
-    fn show_camera_controls(&mut self, cx: &mut App) {
-        open_camera_controls(self.supervisor.clone(), &self.camera_controls_handle, cx);
+    fn show_settings(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(handle) = self.settings_handle.live_handle(cx) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if runtime_probe::enabled() {
+                runtime_probe::notify();
+            }
+            return;
+        }
+        let Some(ticket) = self.settings_handle.begin_opening() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let open_task = this
+                .update(cx, |this, cx| {
+                    this.settings_handle
+                        .is_ticket_active(ticket)
+                        .then(|| this.build_settings_window_task(cx))
+                })
+                .ok()
+                .flatten();
+            let Some(open_task) = open_task else {
+                return;
+            };
+            let result = open_task.await;
+            let handled = this.update(cx, |this, cx| match &result {
+                Ok(handle) => {
+                    if this.settings_handle.finish_opening(ticket, *handle) {
+                        this.attach_settings_observer(*handle, cx);
+                    } else {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+                Err(_) => {
+                    let _ = this.settings_handle.fail_opening(ticket);
+                }
+            });
+            if handled.is_err()
+                && let Ok(handle) = result
+            {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        })
+        .detach();
+    }
+
+    fn show_camera_controls(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(handle) = self.camera_controls_handle.live_handle(cx) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let Some(ticket) = self.camera_controls_handle.begin_opening() else {
+            return;
+        };
+        let supervisor = self.supervisor.clone();
+        cx.spawn(async move |this, cx| {
+            let open_task = this
+                .update(cx, |this, cx| {
+                    this.camera_controls_handle
+                        .is_ticket_active(ticket)
+                        .then(|| device_controls_ui::open_window_task(supervisor, cx))
+                })
+                .ok()
+                .flatten();
+            let Some(open_task) = open_task else {
+                return;
+            };
+            let result = open_task.await;
+            let handled = this.update(cx, |this, cx| match &result {
+                Ok(handle) => {
+                    if !this.camera_controls_handle.finish_opening(ticket, *handle) {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    }
+                }
+                Err(error) => {
+                    let _ = this.camera_controls_handle.fail_opening(ticket);
+                    eprintln!("Could not open camera controls: {error}");
+                }
+            });
+            if handled.is_err()
+                && let Ok(handle) = result
+            {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        })
+        .detach();
     }
 
     fn playback_shortcuts(&self) -> playback_shortcuts::PlaybackShortcuts {
@@ -5097,9 +5271,7 @@ impl Render for CaptureWindow {
             .on_action(cx.listener(|_, _: &app_menu::HideOthers, _, cx| cx.hide_other_apps()))
             .on_action(cx.listener(|_, _: &app_menu::ShowAll, _, cx| cx.unhide_other_apps()))
             .on_action(cx.listener(|_, _: &app_menu::About, _, cx| {
-                if let Err(error) = app_info::open_about(cx) {
-                    eprintln!("Could not open About window: {error}");
-                }
+                app_info::open_about(cx);
             }))
             .when_some(self.layout_observations.clone(), |root, observations| {
                 root.child(layout_marker("capture-root", observations))
@@ -5811,20 +5983,19 @@ fn main() {
     let initial_window_size = settings_value.window_size;
     let initial_theme = settings_value.theme;
     let settings = std::sync::Arc::new(std::sync::Mutex::new(settings_value));
-    let global_capture =
-        std::rc::Rc::new(std::cell::RefCell::new(None::<WindowHandle<CaptureWindow>>));
+    let global_capture = std::rc::Rc::new(std::cell::RefCell::new(StartupWindowState::Opening));
     let action_capture = global_capture.clone();
     gpui_platform::application().run(move |cx| {
         cx.set_menus(app_menu::menus(&app_menu::MenuState::default()));
         let capture = action_capture.clone();
         cx.on_action(move |_: &app_menu::OpenSettings, cx| {
-            if let Some(handle) = *capture.borrow() {
+            if let Some(handle) = capture.borrow().open_handle() {
                 let _ = handle.update(cx, |this, _, cx| this.show_settings(cx));
             }
         });
         let capture = action_capture.clone();
         cx.on_action(move |_: &app_menu::QuitApp, cx| {
-            if let Some(handle) = *capture.borrow() {
+            if let Some(handle) = capture.borrow_mut().request_quit() {
                 let _ = handle.update(cx, |this, window, cx| {
                     this.close_when_stopped(window, cx, ShutdownIntent::QuitApplication)
                 });
@@ -5834,28 +6005,31 @@ fn main() {
         });
         let capture = action_capture.clone();
         cx.on_action(move |_: &app_menu::CloseWindow, cx| {
-            if let Some(handle) = *capture.borrow() {
+            if let Some(handle) = capture.borrow().open_handle() {
                 let _ = handle.update(cx, |this, window, cx| {
-                    let controls = *this.camera_controls_handle.borrow();
                     if let Some(settings) = this
                         .settings_handle
+                        .active_handle()
                         .filter(|h| cx.active_window() == Some((*h).into()))
                     {
-                        this.settings_handle = None;
+                        let _ = this.settings_handle.close();
                         let _ = settings.update(cx, |_, window, _| window.remove_window());
                         if runtime_probe::enabled() {
                             runtime_probe::notify();
                         }
-                    } else if let Some(controls) =
-                        controls.filter(|h| cx.active_window() == Some((*h).into()))
+                    } else if let Some(controls) = this
+                        .camera_controls_handle
+                        .active_handle()
+                        .filter(|h| cx.active_window() == Some((*h).into()))
                     {
-                        this.camera_controls_handle.borrow_mut().take();
+                        let _ = this.camera_controls_handle.close();
                         let _ = controls.update(cx, |_, window, _| window.remove_window());
                     } else if let Some(context) = this
                         .recording_context_handle
+                        .active_handle()
                         .filter(|h| cx.active_window() == Some((*h).into()))
                     {
-                        this.recording_context_handle = None;
+                        let _ = this.recording_context_handle.close();
                         let _ = context.update(cx, |_, window, _| window.remove_window());
                     } else if let Some(provenance) = this
                         .provenance
@@ -5871,9 +6045,7 @@ fn main() {
             }
         });
         cx.on_action(move |_: &app_menu::About, cx| {
-            if let Err(error) = app_info::open_about(cx) {
-                eprintln!("Could not open About window: {error}");
-            }
+            app_info::open_about(cx);
         });
         cx.on_action(|_: &app_menu::HideApp, cx| cx.hide());
         cx.on_action(|_: &app_menu::HideOthers, cx| cx.hide_other_apps());
@@ -5882,7 +6054,7 @@ fn main() {
             ($action:ty, $body:expr) => {{
                 let capture = action_capture.clone();
                 cx.on_action(move |_: &$action, cx| {
-                    if let Some(handle) = *capture.borrow() {
+                    if let Some(handle) = capture.borrow().open_handle() {
                         let _ = handle.update(cx, $body);
                     }
                 });
@@ -6008,8 +6180,6 @@ fn main() {
             }
         });
         cx.bind_keys(app_menu::key_bindings());
-        let camera_controls_handle: CameraControlsHandle =
-            std::rc::Rc::new(std::cell::RefCell::new(None));
         cx.set_window_appearance(initial_theme.appearance());
         cx.activate(true);
         let display = display_capabilities::main_display();
@@ -6020,7 +6190,7 @@ fn main() {
         } else {
             (ui_design::DEFAULT_WIDTH, ui_design::DEFAULT_HEIGHT)
         };
-        let main_handle = gpui_task::open_window_now(
+        let open_main = gpui_task::open_window_task(
             cx,
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -6183,10 +6353,10 @@ fn main() {
                         settings_load_warning,
                         settings_recovery_path,
                         preferences: settings.clone(),
-                        settings_handle: None,
+                        settings_handle: gpui_task::WindowSlot::default(),
                         settings_subscription: None,
-                        camera_controls_handle,
-                        recording_context_handle: None,
+                        camera_controls_handle: gpui_task::WindowSlot::default(),
+                        recording_context_handle: gpui_task::WindowSlot::default(),
                         provenance: ProvenanceWindowState::default(),
                         supervisor,
                         _snapshot_subscription: snapshot_subscription,
@@ -6231,25 +6401,40 @@ fn main() {
                     }
                 })
             },
-        )
-        .expect("failed to open GPUI window");
-        *global_capture.borrow_mut() = Some(main_handle);
-        main_handle
-            .update(cx, |view, _, cx| {
-                if let Err(error) = native_usb::install(cx.to_async(), cx.entity()) {
-                    eprintln!("USB camera detection is unavailable: {error}");
+        );
+        let startup_capture = global_capture.clone();
+        cx.spawn(async move |cx| {
+            let main_handle = match open_main.await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    if startup_capture.borrow().is_quitting() {
+                        return;
+                    }
+                    panic!("failed to open GPUI window: {error:#}");
                 }
-                view.start_camera_discovery(cx);
-                native_termination::install(
-                    view.supervisor.clone(),
-                    view.replay_analysis.read(cx).native_jobs(),
-                    view.close_state.clone(),
-                    cx.background_executor().clone(),
-                )
-                .expect("failed to install native termination cleanup");
-            })
-            .expect("failed to attach native termination cleanup");
-        let _ = main_handle.update(cx, |_, window, cx| runtime_probe::start(window, cx));
+            };
+            if !startup_capture.borrow_mut().finish_opening(main_handle) {
+                let _ = main_handle.update(cx, |_, window, _| window.remove_window());
+                return;
+            }
+            main_handle
+                .update(cx, |view, _, cx| {
+                    if let Err(error) = native_usb::install(cx.to_async(), cx.entity()) {
+                        eprintln!("USB camera detection is unavailable: {error}");
+                    }
+                    view.start_camera_discovery(cx);
+                    native_termination::install(
+                        view.supervisor.clone(),
+                        view.replay_analysis.read(cx).native_jobs(),
+                        view.close_state.clone(),
+                        cx.background_executor().clone(),
+                    )
+                    .expect("failed to install native termination cleanup");
+                })
+                .expect("failed to attach native termination cleanup");
+            let _ = main_handle.update(cx, |_, window, cx| runtime_probe::start(window, cx));
+        })
+        .detach();
     });
 }
 
@@ -6367,12 +6552,10 @@ mod replay_drop_tests {
                                 preferences,
                                 settings_load_warning: None,
                                 settings_recovery_path: None,
-                                settings_handle: None,
+                                settings_handle: crate::gpui_task::WindowSlot::default(),
                                 settings_subscription: None,
-                                camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(
-                                    None,
-                                )),
-                                recording_context_handle: None,
+                                camera_controls_handle: crate::gpui_task::WindowSlot::default(),
+                                recording_context_handle: crate::gpui_task::WindowSlot::default(),
                                 provenance: super::ProvenanceWindowState::default(),
                                 supervisor: supervisor.clone(),
                                 _snapshot_subscription: subscription,
@@ -6741,10 +6924,10 @@ mod replay_drop_tests {
                 preferences,
                 settings_load_warning: None,
                 settings_recovery_path: None,
-                settings_handle: None,
+                settings_handle: crate::gpui_task::WindowSlot::default(),
                 settings_subscription: None,
-                camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
-                recording_context_handle: None,
+                camera_controls_handle: crate::gpui_task::WindowSlot::default(),
+                recording_context_handle: crate::gpui_task::WindowSlot::default(),
                 provenance: super::ProvenanceWindowState::default(),
                 supervisor: window_supervisor.clone(),
                 _snapshot_subscription: subscription,
@@ -6833,10 +7016,10 @@ mod replay_drop_tests {
                 preferences,
                 settings_load_warning: None,
                 settings_recovery_path: None,
-                settings_handle: None,
+                settings_handle: crate::gpui_task::WindowSlot::default(),
                 settings_subscription: None,
-                camera_controls_handle: std::rc::Rc::new(std::cell::RefCell::new(None)),
-                recording_context_handle: None,
+                camera_controls_handle: crate::gpui_task::WindowSlot::default(),
+                recording_context_handle: crate::gpui_task::WindowSlot::default(),
                 provenance: super::ProvenanceWindowState::default(),
                 supervisor: window_supervisor.clone(),
                 _snapshot_subscription: subscription,
@@ -7509,10 +7692,10 @@ mod preview_key_tests {
                 preferences,
                 settings_load_warning: None,
                 settings_recovery_path: None,
-                settings_handle: None,
+                settings_handle: crate::gpui_task::WindowSlot::default(),
                 settings_subscription: None,
-                camera_controls_handle: Rc::new(RefCell::new(None)),
-                recording_context_handle: None,
+                camera_controls_handle: crate::gpui_task::WindowSlot::default(),
+                recording_context_handle: crate::gpui_task::WindowSlot::default(),
                 provenance: ProvenanceWindowState::default(),
                 supervisor,
                 _snapshot_subscription: subscription,

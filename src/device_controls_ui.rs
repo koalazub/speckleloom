@@ -6570,16 +6570,6 @@ pub fn open_window_task(
     )
 }
 
-pub fn open_window(
-    supervisor: Supervisor,
-    cx: &mut gpui::App,
-) -> Result<gpui::WindowHandle<DeviceControlsWindow>, String> {
-    let task = open_window_task(supervisor, cx);
-    cx.foreground_executor()
-        .block_on(task)
-        .map_err(|error| error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

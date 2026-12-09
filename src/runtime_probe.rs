@@ -309,6 +309,43 @@ fn synthetic_release_command(source: Source, paused: bool) -> Result<UiCommand, 
     })
 }
 
+async fn ensure_settings_window(
+    this: &gpui::WeakEntity<CaptureWindow>,
+    cx: &mut gpui::AsyncWindowContext,
+) -> Result<gpui::WindowHandle<crate::SettingsShell>, String> {
+    let existing_or_task = this
+        .update(cx, |view, cx| {
+            if let Some(handle) = view.settings_handle.live_handle(cx) {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                if enabled() {
+                    notify();
+                }
+                return Ok(handle);
+            }
+            let _ = view.settings_handle.close();
+            Err(view.build_settings_window_task(cx))
+        })
+        .map_err(|e| e.to_string())?;
+    match existing_or_task {
+        Ok(handle) => Ok(handle),
+        Err(open_task) => {
+            let handle = open_task.await.map_err(|e| e.to_string())?;
+            this.update(cx, |view, cx| {
+                if let Some(existing) = view.settings_handle.live_handle(cx) {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return existing;
+                }
+                if let Some(previous) = view.settings_handle.replace_open(handle) {
+                    let _ = previous.update(cx, |_, window, _| window.remove_window());
+                }
+                view.attach_settings_observer(handle, cx);
+                handle
+            })
+            .map_err(|e| e.to_string())
+        }
+    }
+}
+
 pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
     let Some(directory) = std::env::var_os("PROPHESEE_UI_TEST_DIR").map(PathBuf::from) else {
         return;
@@ -351,67 +388,74 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     error.clear();
                     let action = request.action.as_str();
                     let argument = request.argument;
-                    let result = this.update(cx, |view, cx| -> Result<(), String> {
-                        match action {
-                            "status" => {},
-                            "resize_main" | "resize_settings" => {
-                                let (width, height) = argument.split_once('x').ok_or("Expected WIDTHxHEIGHT")?;
-                                let width = width.parse::<f32>().map_err(|e| e.to_string())?;
-                                let height = height.parse::<f32>().map_err(|e| e.to_string())?;
-                                let (minimum_width, minimum_height) = if action == "resize_main" { (640.0, 480.0) } else { (420.0, 400.0) };
-                                if !(width >= minimum_width && width <= 1600.0 && height >= minimum_height && height <= 1200.0) {
-                                    return Err("Test resize is outside bounded window dimensions".into());
+                    let outcome: Result<(), String> = match action {
+                        "open_settings" => ensure_settings_window(&this, cx).await.map(|_| ()),
+                        "settings_accumulation" | "settings_fit" | "settings_output" | "settings_window_size" => {
+                            match ensure_settings_window(&this, cx).await {
+                                Ok(handle) => {
+                                    let applied = handle.update(cx, |settings, _, cx| {
+                                        match action {
+                                            "settings_accumulation" => argument.parse::<u32>().map_err(|e| e.to_string()).and_then(|v| settings.apply(Some(v), None, None, None, cx)),
+                                            "settings_fit" => argument.parse::<bool>().map_err(|e| e.to_string()).and_then(|v| settings.apply(None, Some(v), None, None, cx)),
+                                            "settings_window_size" => crate::settings::WindowSize::parse(&argument).ok_or_else(|| format!("Unknown window size: {argument}")).and_then(|v| settings.apply(None, None, None, Some(v), cx)),
+                                            _ => settings.apply(None, None, Some(PathBuf::from(&argument)), None, cx),
+                                        }
+                                    }).map_err(|e| e.to_string()).and_then(|inner| inner);
+                                    let _ = this.update(cx, |_, cx| cx.notify());
+                                    applied
                                 }
-                                let dimensions = gpui::size(gpui::px(width), gpui::px(height));
-                                if action == "resize_main" {
-                                    main_window.update(cx, |_, window, _| window.resize(dimensions)).map_err(|e| e.to_string())?;
-                                } else {
-                                    view.settings_handle.ok_or("Settings is not open")?
-                                        .update(cx, |_, window, _| window.resize(dimensions)).map_err(|e| e.to_string())?;
-                                }
-                            },
-                            "open_settings" => view.show_settings(cx),
-                            "close_settings" => {
-                                if let Some(handle) = view.settings_handle.take() {
-                                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                                }
-                            },
-
-                            "start_synthetic" => view.start_demo(cx),
-                            "release_synthetic" => {
-                                let command = synthetic_release_command(view.source, view.preview_is_paused())?;
-                                let accumulation_ms = view.preferences.lock()
-                                    .map_err(|_| "Preferences are unavailable".to_owned())?
-                                    .accumulation_ms;
-                                view.supervisor.command(command, String::new(), accumulation_ms)?;
-                            },
-                            "start_camera" => view.start_camera(cx),
-                            "start_recording" => view.start_recording(cx),
-                            "stop_recording" => view.stop_recording(cx),
-                            "stop_save" => view.stop(cx),
-                            "pause_preview" if !view.preview_is_paused() => view.toggle_preview(cx),
-                            "resume_preview" if view.preview_is_paused() => view.toggle_preview(cx),
-                            "pause_preview" | "resume_preview" => {},
-                            "replay" => view.begin(crate::capture_protocol::Source::Replay, Some(PathBuf::from(&argument)), cx),
-                            "settings_accumulation" | "settings_fit" | "settings_output" | "settings_window_size" => {
-                                view.show_settings(cx);
-                                let handle = view.settings_handle.ok_or("Settings did not open")?;
-                                handle.update(cx, |settings, _, cx| {
-                                    match action {
-                                        "settings_accumulation" => argument.parse::<u32>().map_err(|e| e.to_string()).and_then(|v| settings.apply(Some(v), None, None, None, cx)),
-                                        "settings_fit" => argument.parse::<bool>().map_err(|e| e.to_string()).and_then(|v| settings.apply(None, Some(v), None, None, cx)),
-                                        "settings_window_size" => crate::settings::WindowSize::parse(&argument).ok_or_else(|| format!("Unknown window size: {argument}")).and_then(|v| settings.apply(None, None, None, Some(v), cx)),
-                                        _ => settings.apply(None, None, Some(PathBuf::from(&argument)), None, cx),
-                                    }
-                                }).map_err(|e| e.to_string())??;
-                            },
-                            "quit" => quit = true,
-                            _ => return Err(format!("Unsupported software-test action: {action}")),
+                                Err(err) => Err(err),
+                            }
                         }
-                        cx.notify();
-                        Ok(())
-                    });
-                    error = match result { Ok(Ok(())) => String::new(), Ok(Err(e)) => e, Err(e) => e.to_string() };
+                        _ => this.update(cx, |view, cx| -> Result<(), String> {
+                            match action {
+                                "status" => {},
+                                "resize_main" | "resize_settings" => {
+                                    let (width, height) = argument.split_once('x').ok_or("Expected WIDTHxHEIGHT")?;
+                                    let width = width.parse::<f32>().map_err(|e| e.to_string())?;
+                                    let height = height.parse::<f32>().map_err(|e| e.to_string())?;
+                                    let (minimum_width, minimum_height) = if action == "resize_main" { (640.0, 480.0) } else { (420.0, 400.0) };
+                                    if !(width >= minimum_width && width <= 1600.0 && height >= minimum_height && height <= 1200.0) {
+                                        return Err("Test resize is outside bounded window dimensions".into());
+                                    }
+                                    let dimensions = gpui::size(gpui::px(width), gpui::px(height));
+                                    if action == "resize_main" {
+                                        main_window.update(cx, |_, window, _| window.resize(dimensions)).map_err(|e| e.to_string())?;
+                                    } else {
+                                        view.settings_handle.live_handle(cx).ok_or("Settings is not open")?
+                                            .update(cx, |_, window, _| window.resize(dimensions)).map_err(|e| e.to_string())?;
+                                    }
+                                },
+                                "close_settings" => {
+                                    if let Some(handle) = view.settings_handle.close() {
+                                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                                    }
+                                },
+
+                                "start_synthetic" => view.start_demo(cx),
+                                "release_synthetic" => {
+                                    let command = synthetic_release_command(view.source, view.preview_is_paused())?;
+                                    let accumulation_ms = view.preferences.lock()
+                                        .map_err(|_| "Preferences are unavailable".to_owned())?
+                                        .accumulation_ms;
+                                    view.supervisor.command(command, String::new(), accumulation_ms)?;
+                                },
+                                "start_camera" => view.start_camera(cx),
+                                "start_recording" => view.start_recording(cx),
+                                "stop_recording" => view.stop_recording(cx),
+                                "stop_save" => view.stop(cx),
+                                "pause_preview" if !view.preview_is_paused() => view.toggle_preview(cx),
+                                "resume_preview" if view.preview_is_paused() => view.toggle_preview(cx),
+                                "pause_preview" | "resume_preview" => {},
+                                "replay" => view.begin(crate::capture_protocol::Source::Replay, Some(PathBuf::from(&argument)), cx),
+                                "quit" => quit = true,
+                                _ => return Err(format!("Unsupported software-test action: {action}")),
+                            }
+                            cx.notify();
+                            Ok(())
+                        }).map_err(|e| e.to_string()).and_then(|inner| inner),
+                    };
+                    error = match outcome { Ok(()) => String::new(), Err(e) => e };
             }
             let Ok((viewport, window_bounds)) = main_window.update(cx, |_, window, _| (window.viewport_size(), window.bounds())) else { break; };
             let evidence = this.update(cx, |view, cx| {
@@ -422,7 +466,7 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
                 let (paint_sequence, positive, negative) = view.paint_evidence.get();
-                let settings_open = view.settings_handle.is_some_and(|h| h.read(cx).is_ok());
+                let settings_open = view.settings_handle.is_open(cx);
                 let mut evidence = format!("id={last_id}\npid={}\nphase={:?}\nsource={}\ntotal={}\nbytes={}\nframe={}\npaint_sequence={}\npositive={}\nnegative={}\npaused={}\nsettings_open={}\naccumulation={}\nfit={}\noutput={}\nrecording={}\nerror={}\nselected_source={}\nphase_label={}\nprimary_label={}\nviewport_width={}\nviewport_height={}\n",
                     std::process::id(), s.phase, view.source.label(), s.total_events, s.output_bytes,
                     s.frame.as_ref().map(|f| f.sequence).unwrap_or(0), paint_sequence, positive, negative,

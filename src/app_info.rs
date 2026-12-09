@@ -190,8 +190,8 @@ fn metadata_row(
         .child(div().font_weight(FontWeight::MEDIUM).child(value.into()))
 }
 
-pub fn open_about(cx: &mut App) -> Result<gpui::WindowHandle<AboutWindow>, String> {
-    crate::gpui_task::open_window_now(
+pub fn open_about_task(cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHandle<AboutWindow>>> {
+    crate::gpui_task::open_window_task(
         cx,
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
@@ -207,7 +207,16 @@ pub fn open_about(cx: &mut App) -> Result<gpui::WindowHandle<AboutWindow>, Strin
         },
         |window, cx| cx.new(|cx| AboutWindow::new(window, cx)),
     )
-    .map_err(|error| format!("Could not open About window: {error}"))
+}
+
+pub fn open_about(cx: &mut App) {
+    let open_task = open_about_task(cx);
+    cx.spawn(async move |_| {
+        if let Err(error) = open_task.await {
+            eprintln!("Could not open About window: {error}");
+        }
+    })
+    .detach();
 }
 
 #[cfg(test)]
