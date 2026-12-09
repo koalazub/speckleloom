@@ -96,7 +96,6 @@ pub(crate) fn render_g2_svg(input: &SvgBundleInput<'_>) -> String {
     let ph = 278.0f64;
     let py0 = 78.0f64;
 
-    // Shared y-max across both panels for honest visual comparison.
     let mut y_max = 3.0f64;
     for res in [Some(input.quiet_g2), input.burst_g2].into_iter().flatten() {
         for b in &res.bins {
@@ -143,7 +142,6 @@ pub(crate) fn render_g2_svg(input: &SvgBundleInput<'_>) -> String {
             py0 + ph - 14.0 - frac * (ph - 28.0)
         };
 
-        // Horizontal gridlines & y ticks.
         let n_ticks = 5usize;
         for ti in 0..=n_ticks {
             let val = y_max * (ti as f64) / (n_ticks as f64);
@@ -161,7 +159,6 @@ pub(crate) fn render_g2_svg(input: &SvgBundleInput<'_>) -> String {
             );
         }
 
-        // Reference line g^(2) = 1.0 (independent Poisson).
         let y1 = y_map(1.0);
         let _ = writeln!(
             s,
@@ -169,7 +166,6 @@ pub(crate) fn render_g2_svg(input: &SvgBundleInput<'_>) -> String {
             px0 + pw
         );
 
-        // X gridlines & labels (log radius).
         for &rt in &[1.0, 2.0, 3.0, 6.0, 12.0, 24.0] {
             let x = x_map(rt);
             let _ = writeln!(
@@ -190,7 +186,6 @@ pub(crate) fn render_g2_svg(input: &SvgBundleInput<'_>) -> String {
             py0 + ph + 34.0
         );
 
-        // Vertical r_half marker if detected.
         if let Some(rh) = res.half_excess_radius_px {
             let xr = x_map(rh);
             let _ = writeln!(
@@ -206,7 +201,6 @@ pub(crate) fn render_g2_svg(input: &SvgBundleInput<'_>) -> String {
             );
         }
 
-        // Draw g2_total (navy faint), g2_opp_pol (coral dashed), g2_same_pol (teal bold).
         draw_polyline(
             &mut s,
             res.bins
@@ -242,7 +236,6 @@ pub(crate) fn render_g2_svg(input: &SvgBundleInput<'_>) -> String {
         );
     }
 
-    // Shared legend at bottom.
     let ly = 406.0;
     let _ = writeln!(
         s,
@@ -293,11 +286,10 @@ pub(crate) fn render_sweep_svg(input: &SvgBundleInput<'_>) -> String {
 
     let x_map_panel = |px0: f64, w_px: usize| -> f64 {
         let l = (w_px.max(1) as f64).log2();
-        let frac = (l / 12.0).clamp(0.0, 1.0); // 2^0=1 .. 2^12=4096
+        let frac = (l / 12.0).clamp(0.0, 1.0);
         px0 + 18.0 + frac * (pw - 32.0)
     };
 
-    // Panel A: Quiet FAR (/s) on log10(FAR + 0.1) scale.
     let px_a = 68.0f64;
     let _ = writeln!(
         s,
@@ -407,7 +399,6 @@ pub(crate) fn render_sweep_svg(input: &SvgBundleInput<'_>) -> String {
         Some("circle"),
     );
 
-    // Panel B: Unbinned Median Onset Latency (ms) on log scale.
     let px_b = 508.0f64;
     let _ = writeln!(
         s,
@@ -548,7 +539,6 @@ pub(crate) fn render_sweep_svg(input: &SvgBundleInput<'_>) -> String {
         }
     }
 
-    // Legend.
     let ly = 406.0;
     let _ = writeln!(
         s,
@@ -599,7 +589,6 @@ pub(crate) fn render_circuit_dispersion_svg(input: &SvgBundleInput<'_>) -> Strin
     let ph = 272.0f64;
     let py0 = 80.0f64;
 
-    // Panel A: Grouped bar chart (Quiet vs Burst) for ON frac, P(same_pol), Shinomoto Lv.
     let px_a = 68.0f64;
     let _ = writeln!(
         s,
@@ -699,7 +688,6 @@ pub(crate) fn render_circuit_dispersion_svg(input: &SvgBundleInput<'_>) -> Strin
         );
     }
 
-    // Panel B: Multi-scale Fano factor F(w, T=10ms) (log scale).
     let px_b = 508.0f64;
     let _ = writeln!(
         s,
@@ -1282,7 +1270,6 @@ pub fn write_analysis_rrd_into(
             ((bi as u64 * bin_us + bin_us / 2).saturating_mul(1_000)).min(i64::MAX as u64) as i64;
         rec.set_time("sensor_s", TimeCell::from_duration_nanos(rel_ns));
 
-        // 10 ms bins -> multiply by 100 / 1e6 = 1e-4 to convert counts to Mev/s.
         let _ = rec.log(
             rrd_entity(prefix, "rates/total_mevs"),
             &Scalars::new([f64::from(tot_cnt[bi]) * 1e-4]),

@@ -18,7 +18,9 @@ use flatbuffers::FlatBufferBuilder;
 use mcap::records::{MessageHeader, Metadata};
 use mcap::{Attachment, Compression, WriteOptions, Writer as McapWriter};
 use native_stream_types::mcap_contract::{
-    CHANNELS, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, MESSAGE_ENCODING,
+    ChannelSpec, EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, FRAME_CHANNEL,
+    MESSAGE_ENCODING, PIEZO_CHANNEL, PIEZO_HEADER_BYTES, PIEZO_RECORD_BYTES, RATE_CHANNEL,
+    TRIGGER_CHANNEL,
 };
 use native_stream_types::recording_context::{
     CONTEXT_METADATA_NAME, CONTEXT_METADATA_PREFIX, ContextQuantity, ContextValue,
@@ -26,6 +28,7 @@ use native_stream_types::recording_context::{
 };
 use native_stream_types::{
     MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeEvent, NativeTrigger,
+    PiezoBatch, encode_piezo_batch,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -122,12 +125,18 @@ pub struct NativeRecordingStats {
     pub retained_limit_bytes: usize,
     pub events_written: u64,
     pub triggers_written: u64,
+    pub piezo_samples_written: u64,
     pub bytes_written: u64,
     pub error: Option<String>,
 }
 
+enum WriterItem {
+    Camera(Arc<NativeBatch>),
+    Piezo(Arc<PiezoBatch>),
+}
+
 struct SharedState {
-    pending: VecDeque<Arc<NativeBatch>>,
+    pending: VecDeque<WriterItem>,
     phase: NativeRecordingPhase,
     queue_bytes: usize,
     queue_batches: usize,
@@ -140,6 +149,7 @@ struct SharedState {
     index_budget: WriterIndexBudget,
     events_written: u64,
     triggers_written: u64,
+    piezo_samples_written: u64,
     events_on_written: u64,
     events_off_written: u64,
     rising_triggers_written: u64,
@@ -184,7 +194,46 @@ impl SharedState {
         self.queue_batches += 1;
         self.queue_high_water_bytes = self.queue_high_water_bytes.max(self.queue_bytes);
         self.queue_high_water_batches = self.queue_high_water_batches.max(self.queue_batches);
-        self.pending.push_back(batch);
+        self.pending.push_back(WriterItem::Camera(batch));
+        Ok(())
+    }
+
+    fn admit_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.phase != NativeRecordingPhase::Recording {
+            return Err(format!(
+                "recording is not accepting batches: {:?}",
+                self.phase
+            ));
+        }
+        if batch.samples.is_empty() {
+            return Ok(());
+        }
+        let batch_bytes = piezo_retained_bytes(&batch);
+        let index_budget = self.index_budget.with_piezo(&batch);
+        let index_increase = index_budget
+            .reserve_bytes()
+            .saturating_sub(self.index_budget.reserve_bytes());
+        if batch_bytes.saturating_add(index_increase)
+            > self.queue_capacity_bytes.saturating_sub(self.queue_bytes)
+        {
+            let error = format!(
+                "native MCAP recording overflow: piezo batch needs {batch_bytes} bytes and {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
+                self.queue_bytes, self.queue_capacity_bytes,
+            );
+            self.error = Some(error.clone());
+            self.phase = NativeRecordingPhase::Failed;
+            return Err(error);
+        }
+        self.queue_bytes += batch_bytes;
+        self.queue_capacity_bytes -= index_increase;
+        self.index_budget = index_budget;
+        self.queue_batches += 1;
+        self.queue_high_water_bytes = self.queue_high_water_bytes.max(self.queue_bytes);
+        self.queue_high_water_batches = self.queue_high_water_batches.max(self.queue_batches);
+        self.pending.push_back(WriterItem::Piezo(batch));
         Ok(())
     }
 
@@ -213,6 +262,7 @@ impl SharedState {
             retained_limit_bytes: MAX_NATIVE_RECORDING_BYTES,
             events_written: self.events_written,
             triggers_written: self.triggers_written,
+            piezo_samples_written: self.piezo_samples_written,
             bytes_written: self.bytes_written,
             error: self.error.clone(),
         }
@@ -276,6 +326,16 @@ impl WriterIndexBudget {
             .saturating_add(trigger_messages.saturating_mul(8 + MCAP_MESSAGE_HEADER_BYTES))
             .saturating_add(rate_rows.saturating_mul(rates::ROW_BYTES))
             .saturating_add(rate_messages.saturating_mul(8 + MCAP_MESSAGE_HEADER_BYTES));
+        self
+    }
+
+    fn with_piezo(mut self, batch: &PiezoBatch) -> Self {
+        self.message_count = self.message_count.saturating_add(1);
+        self.serialized_message_bytes = self
+            .serialized_message_bytes
+            .saturating_add(PIEZO_HEADER_BYTES)
+            .saturating_add(batch.samples.len().saturating_mul(PIEZO_RECORD_BYTES))
+            .saturating_add(MCAP_MESSAGE_HEADER_BYTES + 8);
         self
     }
 
@@ -417,7 +477,7 @@ impl NativeRecorder {
             return Err("recording configuration leaves no room for a native batch".into());
         }
         let pending = VecDeque::with_capacity(queue_capacity_bytes / MIN_ADMITTED_BATCH_BYTES);
-        let queue_storage_bytes = pending.capacity() * size_of::<Arc<NativeBatch>>();
+        let queue_storage_bytes = pending.capacity() * size_of::<Arc<WriterItem>>();
         let queue_capacity_bytes = queue_capacity_bytes
             .checked_sub(queue_storage_bytes)
             .filter(|capacity| *capacity >= MIN_ADMITTED_BATCH_BYTES)
@@ -460,6 +520,7 @@ impl NativeRecorder {
                 index_budget,
                 events_written: 0,
                 triggers_written: 0,
+                piezo_samples_written: 0,
                 events_on_written: 0,
                 events_off_written: 0,
                 rising_triggers_written: 0,
@@ -516,6 +577,15 @@ impl NativeRecorder {
 
     pub fn submit(&mut self, batch: Arc<NativeBatch>) -> Result<(), String> {
         let result = lock_shared(&self.shared).admit_batch(batch);
+        self.shared.changed.notify_one();
+        if result.is_err() {
+            (self.shared.status_changed)();
+        }
+        result
+    }
+
+    pub fn submit_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), String> {
+        let result = lock_shared(&self.shared).admit_piezo(batch);
         self.shared.changed.notify_one();
         if result.is_err() {
             (self.shared.status_changed)();
@@ -604,10 +674,82 @@ enum RecordingSource {
     Synthetic,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RecordingTopic {
+    Events,
+    Triggers,
+    Rates,
+    Frames,
+    Piezo,
+}
+
+impl RecordingTopic {
+    pub const ALL: [Self; 5] = [
+        Self::Events,
+        Self::Triggers,
+        Self::Rates,
+        Self::Frames,
+        Self::Piezo,
+    ];
+
+    pub fn topic(&self) -> &'static str {
+        self.spec().topic
+    }
+
+    pub fn schema_name(&self) -> &'static str {
+        self.spec().schema_name
+    }
+
+    pub fn schema(&self) -> &'static [u8] {
+        self.spec().schema
+    }
+
+    pub fn from_topic(topic: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|candidate| candidate.topic() == topic)
+    }
+
+    fn spec(&self) -> ChannelSpec {
+        match self {
+            Self::Events => EVENT_CHANNEL,
+            Self::Triggers => TRIGGER_CHANNEL,
+            Self::Rates => RATE_CHANNEL,
+            Self::Frames => FRAME_CHANNEL,
+            Self::Piezo => PIEZO_CHANNEL,
+        }
+    }
+}
+
+#[derive(Default)]
 struct ChannelIds {
-    events: u16,
-    triggers: u16,
-    rates: u16,
+    ids: BTreeMap<RecordingTopic, u16>,
+}
+
+impl ChannelIds {
+    fn register(&mut self, topic: RecordingTopic, channel_id: u16) {
+        self.ids.insert(topic, channel_id);
+    }
+
+    fn ensure_registered(&self) -> Result<(), String> {
+        for topic in RecordingTopic::ALL {
+            if !self.ids.contains_key(&topic) {
+                return Err(format!(
+                    "native {} channel was not registered",
+                    topic.topic()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn id(&self, topic: RecordingTopic) -> Result<u16, String> {
+        self.ids
+            .get(&topic)
+            .copied()
+            .ok_or_else(|| format!("native {} channel was not registered", topic.topic()))
+    }
 }
 
 struct WriterTask {
@@ -708,45 +850,85 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
     let mut sequence = 0u32;
     let mut last_event_timestamp = None;
     let mut last_trigger_timestamp = None;
+    let mut last_piezo_device_us = None;
+    let mut last_piezo_host_mono_ns = None;
     let mut worker_data_error = None;
     let mut last_progress = Instant::now();
-    while let Some(batch) = next_batch(&shared) {
-        let retained_bytes = batch_retained_bytes(&batch);
-        let validation = validate_batch(
-            &batch,
-            &device,
-            last_event_timestamp,
-            last_trigger_timestamp,
-        );
-        if let Err(error) = validation {
-            drop(batch);
-            release_batch(&shared, retained_bytes);
+    while let Some(item) = next_item(&shared) {
+        let mut validation_error = None;
+        let mut result = Ok(());
+        let retained_bytes = match item {
+            WriterItem::Camera(batch) => {
+                let retained = batch_retained_bytes(&batch);
+                match validate_batch(
+                    &batch,
+                    &device,
+                    last_event_timestamp,
+                    last_trigger_timestamp,
+                ) {
+                    Err(error) => validation_error = Some(error),
+                    Ok(()) => {
+                        result = write_batch(
+                            &mut writer,
+                            &channels,
+                            &batch,
+                            &mut scratch,
+                            &mut sequence,
+                            &shared,
+                        )
+                        .and_then(|()| {
+                            rates.add(&batch.events, &batch.triggers, &mut scratch, |payload| {
+                                write_message(
+                                    &mut writer,
+                                    channels.id(RecordingTopic::Rates)?,
+                                    payload,
+                                    &mut sequence,
+                                )
+                            })
+                        });
+                        if result.is_ok() {
+                            if let Some(event) = batch.events.last() {
+                                last_event_timestamp = Some(event.t_us);
+                            }
+                            if let Some(trigger) = batch.triggers.last() {
+                                last_trigger_timestamp = Some(trigger.t_us);
+                            }
+                        }
+                    }
+                }
+                retained
+            }
+            WriterItem::Piezo(batch) => {
+                let retained = piezo_retained_bytes(&batch);
+                match validate_piezo_batch(&batch, last_piezo_device_us, last_piezo_host_mono_ns) {
+                    Err(error) => validation_error = Some(error),
+                    Ok(()) => {
+                        result = channels.id(RecordingTopic::Piezo).and_then(|channel_id| {
+                            write_piezo(
+                                &mut writer,
+                                channel_id,
+                                &batch,
+                                &mut scratch,
+                                &mut sequence,
+                                &shared,
+                            )
+                        });
+                        if result.is_ok()
+                            && let Some(sample) = batch.samples.last()
+                        {
+                            last_piezo_device_us = Some(sample.device_us);
+                            last_piezo_host_mono_ns = Some(sample.host_mono_ns);
+                        }
+                    }
+                }
+                retained
+            }
+        };
+        release_batch(&shared, retained_bytes);
+        if let Some(error) = validation_error {
             worker_data_error = Some(error);
             break;
         }
-        let result = write_batch(
-            &mut writer,
-            &channels,
-            &batch,
-            &mut scratch,
-            &mut sequence,
-            &shared,
-        )
-        .and_then(|()| {
-            rates.add(&batch.events, &batch.triggers, &mut scratch, |payload| {
-                write_message(&mut writer, channels.rates, payload, &mut sequence)
-            })
-        });
-        if result.is_ok() {
-            if let Some(event) = batch.events.last() {
-                last_event_timestamp = Some(event.t_us);
-            }
-            if let Some(trigger) = batch.triggers.last() {
-                last_trigger_timestamp = Some(trigger.t_us);
-            }
-        }
-        drop(batch);
-        release_batch(&shared, retained_bytes);
         if let Err(error) = result {
             let message = set_failure(
                 &shared,
@@ -793,7 +975,12 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
     let output_error = lock_shared(&shared).error.clone();
     if let Err(error) = rates
         .finish(&mut scratch, |payload| {
-            write_message(&mut writer, channels.rates, payload, &mut sequence)
+            write_message(
+                &mut writer,
+                channels.id(RecordingTopic::Rates)?,
+                payload,
+                &mut sequence,
+            )
         })
         .and_then(|()| {
             write_final_records(
@@ -860,6 +1047,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
         NativeRecordingReceipt {
             events_written: state.events_written,
             triggers_written: state.triggers_written,
+            piezo_samples_written: state.piezo_samples_written,
             bytes_written,
         }
     };
@@ -941,22 +1129,15 @@ fn write_initial_records(
     started_at_ns: u64,
     started_at_utc: &str,
 ) -> Result<ChannelIds, String> {
-    let mut events = None;
-    let mut triggers = None;
-    let mut rates = None;
-    for channel in CHANNELS {
+    let mut channels = ChannelIds::default();
+    for topic in RecordingTopic::ALL {
         let schema_id = writer
-            .add_schema(channel.schema_name, MESSAGE_ENCODING, channel.schema)
+            .add_schema(topic.schema_name(), MESSAGE_ENCODING, topic.schema())
             .map_err(|error| error.to_string())?;
         let channel_id = writer
-            .add_channel(schema_id, channel.topic, MESSAGE_ENCODING, &BTreeMap::new())
+            .add_channel(schema_id, topic.topic(), MESSAGE_ENCODING, &BTreeMap::new())
             .map_err(|error| error.to_string())?;
-        match channel.topic {
-            "/events" => events = Some(channel_id),
-            "/triggers" => triggers = Some(channel_id),
-            "/dsp/rates" => rates = Some(channel_id),
-            _ => {}
-        }
+        channels.register(topic, channel_id);
     }
     let context = configuration.recording_context()?;
     let bench = bench_metadata(device, source, started_at_ns, started_at_utc, &context);
@@ -1004,12 +1185,8 @@ fn write_initial_records(
             })
             .map_err(|error| error.to_string())?;
     }
-    Ok(ChannelIds {
-        events: events.ok_or_else(|| "native /events channel was not registered".to_string())?,
-        triggers: triggers
-            .ok_or_else(|| "native /triggers channel was not registered".to_string())?,
-        rates: rates.ok_or_else(|| "native /dsp/rates channel was not registered".to_string())?,
-    })
+    channels.ensure_registered()?;
+    Ok(channels)
 }
 
 fn validate_batch(
@@ -1051,7 +1228,7 @@ fn write_batch(
 ) -> Result<(), String> {
     write_events(
         writer,
-        channels.events,
+        channels.id(RecordingTopic::Events)?,
         &batch.events,
         scratch,
         sequence,
@@ -1059,7 +1236,7 @@ fn write_batch(
     )?;
     write_triggers(
         writer,
-        channels.triggers,
+        channels.id(RecordingTopic::Triggers)?,
         &batch.triggers,
         scratch,
         sequence,
@@ -1127,18 +1304,14 @@ fn write_triggers(
     sequence: &mut u32,
     shared: &Arc<SharedRecording>,
 ) -> Result<(), String> {
-    let mut start = 0;
-    while start < triggers.len() {
-        let end = start
-            .saturating_add(MAX_NATIVE_BATCH_EVENTS)
-            .min(triggers.len());
-        let count = u32::try_from(end - start)
+    for fragment in triggers.chunks(MAX_NATIVE_BATCH_EVENTS) {
+        let count = u32::try_from(fragment.len())
             .map_err(|error| format!("trigger fragment count is invalid: {error}"))?;
         scratch.clear();
         scratch.extend_from_slice(b"TRG1");
         scratch.extend_from_slice(&count.to_le_bytes());
         let mut rising_count = 0u64;
-        for trigger in &triggers[start..end] {
+        for trigger in fragment {
             scratch.extend_from_slice(&trigger.t_us.to_le_bytes());
             scratch.push(trigger.id);
             scratch.push(u8::from(trigger.rising));
@@ -1154,7 +1327,6 @@ fn write_triggers(
             .rising_triggers_written
             .checked_add(rising_count)
             .ok_or_else(|| "written rising trigger count exceeds uint64".to_string())?;
-        start = end;
     }
     Ok(())
 }
@@ -1548,11 +1720,11 @@ fn release_batch(shared: &Arc<SharedRecording>, retained_bytes: usize) {
     state.queue_batches = state.queue_batches.saturating_sub(1);
 }
 
-fn next_batch(shared: &Arc<SharedRecording>) -> Option<Arc<NativeBatch>> {
+fn next_item(shared: &Arc<SharedRecording>) -> Option<WriterItem> {
     let mut state = lock_shared(shared);
     loop {
-        if let Some(batch) = state.pending.pop_front() {
-            return Some(batch);
+        if let Some(item) = state.pending.pop_front() {
+            return Some(item);
         }
         if state.phase != NativeRecordingPhase::Recording || state.error.is_some() {
             return None;
@@ -1566,12 +1738,65 @@ fn next_batch(shared: &Arc<SharedRecording>) -> Option<Arc<NativeBatch>> {
 
 fn discard_queued_batches(shared: &Arc<SharedRecording>) {
     let mut state = lock_shared(shared);
-    while let Some(batch) = state.pending.pop_front() {
-        state.queue_bytes = state
-            .queue_bytes
-            .saturating_sub(batch_retained_bytes(&batch));
+    while let Some(item) = state.pending.pop_front() {
+        state.queue_bytes = state.queue_bytes.saturating_sub(item_retained_bytes(&item));
         state.queue_batches = state.queue_batches.saturating_sub(1);
     }
+}
+
+fn item_retained_bytes(item: &WriterItem) -> usize {
+    match item {
+        WriterItem::Camera(batch) => batch_retained_bytes(batch),
+        WriterItem::Piezo(batch) => piezo_retained_bytes(batch),
+    }
+}
+
+fn piezo_retained_bytes(batch: &PiezoBatch) -> usize {
+    batch
+        .retained_bytes()
+        .saturating_add(2 * size_of::<usize>())
+}
+
+fn validate_piezo_batch(
+    batch: &PiezoBatch,
+    previous_device_us: Option<u64>,
+    previous_host_mono_ns: Option<u64>,
+) -> Result<(), String> {
+    let mut last_device_us = previous_device_us;
+    let mut last_host_mono_ns = previous_host_mono_ns;
+    for sample in &batch.samples {
+        if last_device_us.is_some_and(|previous| sample.device_us < previous) {
+            return Err("piezo device timestamps regress within or across batches".into());
+        }
+        if last_host_mono_ns.is_some_and(|previous| sample.host_mono_ns < previous) {
+            return Err("piezo host timestamps regress within or across batches".into());
+        }
+        last_device_us = Some(sample.device_us);
+        last_host_mono_ns = Some(sample.host_mono_ns);
+    }
+    Ok(())
+}
+
+fn write_piezo(
+    writer: &mut McapWriter<File>,
+    channel_id: u16,
+    batch: &PiezoBatch,
+    scratch: &mut Vec<u8>,
+    sequence: &mut u32,
+    shared: &Arc<SharedRecording>,
+) -> Result<(), String> {
+    let payload = encode_piezo_batch(batch)?;
+    scratch.clear();
+    scratch.extend_from_slice(&payload);
+    write_message(writer, channel_id, scratch, sequence)?;
+    let count = u64::try_from(batch.samples.len())
+        .map_err(|error| format!("piezo sample count is invalid: {error}"))?;
+    let mut state = lock_shared(shared);
+    state.piezo_samples_written = state
+        .piezo_samples_written
+        .checked_add(count)
+        .ok_or_else(|| "written piezo sample count exceeds uint64".to_string())?;
+    Ok(())
 }
 
 fn set_failure(shared: &Arc<SharedRecording>, error: String) -> String {
@@ -1720,8 +1945,8 @@ mod tests {
         for message in mcap::MessageStream::new(&data).unwrap() {
             let message = message.expect("MCAP chunk CRC and message validation");
             let payload = message.data.as_ref();
-            match message.channel.topic.as_str() {
-                "/events" => {
+            match RecordingTopic::from_topic(&message.channel.topic) {
+                Some(RecordingTopic::Events) => {
                     assert_eq!(&payload[..4], b"EVB1");
                     let count = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
                     let base = u64::from_le_bytes(payload[8..16].try_into().unwrap());
@@ -1739,7 +1964,7 @@ mod tests {
                         event_count += 1;
                     }
                 }
-                "/triggers" => {
+                Some(RecordingTopic::Triggers) => {
                     assert_eq!(&payload[..4], b"TRG1");
                     let count = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
                     assert_eq!(payload.len(), 8 + count * 10);
@@ -1753,17 +1978,46 @@ mod tests {
                         trigger_count += 1;
                     }
                 }
-                "/dsp/rates" => {
+                Some(RecordingTopic::Rates) => {
                     assert_eq!(&payload[..4], b"RTE1");
                     let count = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
                     assert!((1..=rates::MAX_ROWS).contains(&count));
                     assert_eq!(payload.len(), 8 + count * rates::ROW_BYTES);
                 }
-                other => panic!("unexpected native recording channel {other}"),
+                Some(other) => {
+                    panic!("unexpected native recording channel {}", other.topic())
+                }
+                None => panic!(
+                    "unexpected native recording channel {}",
+                    message.channel.topic
+                ),
             }
         }
         assert_eq!(event_count, expected_events);
         assert_eq!(trigger_count, expected_triggers.len());
+    }
+
+    #[test]
+    fn recording_topic_registry_matches_the_mcap_contract_in_order() {
+        use native_stream_types::mcap_contract::CHANNELS;
+        assert_eq!(RecordingTopic::ALL.len(), CHANNELS.len());
+        for (topic, spec) in RecordingTopic::ALL.iter().zip(CHANNELS.iter()) {
+            assert_eq!(topic.topic(), spec.topic);
+            assert_eq!(topic.schema_name(), spec.schema_name);
+            assert_eq!(topic.schema(), spec.schema);
+            assert_eq!(RecordingTopic::from_topic(spec.topic), Some(*topic));
+        }
+        assert_eq!(
+            RecordingTopic::from_topic(RecordingTopic::Piezo.topic()),
+            Some(RecordingTopic::Piezo)
+        );
+        assert_eq!(RecordingTopic::from_topic("/piezo/unknown"), None);
+        assert_eq!(RecordingTopic::from_topic(""), None);
+        let distinct_topics: std::collections::BTreeSet<_> = RecordingTopic::ALL
+            .iter()
+            .map(|topic| topic.topic())
+            .collect();
+        assert_eq!(distinct_topics.len(), RecordingTopic::ALL.len());
     }
 
     #[test]
@@ -2143,7 +2397,10 @@ mod tests {
         let summary = mcap::Summary::read(&data).unwrap().unwrap();
         let rate_messages = mcap::MessageStream::new(&data)
             .unwrap()
-            .filter(|message| message.as_ref().unwrap().channel.topic == "/dsp/rates")
+            .filter(|message| {
+                RecordingTopic::from_topic(&message.as_ref().unwrap().channel.topic)
+                    == Some(RecordingTopic::Rates)
+            })
             .count();
         assert!(rate_messages > 0);
         assert_eq!(

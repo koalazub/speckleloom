@@ -184,11 +184,15 @@ pub struct DerivationOptions {
     pub checkpoint_interval_blocks: u32,
 }
 
+impl DerivationOptions {
+    pub const DEFAULT: Self = Self {
+        checkpoint_interval_blocks: DEFAULT_CHECKPOINT_INTERVAL_BLOCKS,
+    };
+}
+
 impl Default for DerivationOptions {
     fn default() -> Self {
-        Self {
-            checkpoint_interval_blocks: DEFAULT_CHECKPOINT_INTERVAL_BLOCKS,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -1121,23 +1125,18 @@ fn write_triggers(
     sequence: &mut u32,
     log_time: u64,
 ) -> Result<(), String> {
-    let mut start = 0;
-    while start < triggers.len() {
-        let end = start
-            .saturating_add(MAX_NATIVE_BATCH_EVENTS)
-            .min(triggers.len());
-        let count = u32::try_from(end - start)
+    for fragment in triggers.chunks(MAX_NATIVE_BATCH_EVENTS) {
+        let count = u32::try_from(fragment.len())
             .map_err(|error| format!("derived trigger fragment count is invalid: {error}"))?;
         scratch.clear();
         scratch.extend_from_slice(b"TRG1");
         scratch.extend_from_slice(&count.to_le_bytes());
-        for trigger in &triggers[start..end] {
+        for trigger in fragment {
             scratch.extend_from_slice(&trigger.t_us.to_le_bytes());
             scratch.push(trigger.id);
             scratch.push(u8::from(trigger.rising));
         }
         write_message(writer, channel_id, scratch, sequence, log_time)?;
-        start = end;
     }
     Ok(())
 }

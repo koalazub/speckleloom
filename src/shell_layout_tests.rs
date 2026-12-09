@@ -15,7 +15,8 @@ fn frame(sequence: u64) -> Arc<PreviewFrame> {
     Arc::new(PreviewFrame {
         sequence,
         sensor_clock_us: sequence * 10,
-        pixels: vec![0; 12],
+        positive_count: 0,
+        negative_count: 0,
         image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
             image::RgbaImage::new(4, 3),
         )])),
@@ -146,6 +147,7 @@ fn mount(
             frozen_frame: None,
             show_event_view: true,
             preview_focus_mode: false,
+            centre_view: super::CentreView::Events,
             show_telemetry_details: false,
             show_session_details: false,
             show_error_details: false,
@@ -157,6 +159,8 @@ fn mount(
             camera_usb_event_pending: false,
             calibrated_recording_deadline: None,
             calibrated_recording_deadline_generation: None,
+            idle_sleep_guard: None,
+            idle_sleep_task: None,
             layout_observations: None,
             layout_state: LayoutState::default(),
             pending_recording_path: None,
@@ -172,6 +176,8 @@ fn mount(
             preview_errors: Default::default(),
             preview_view: Default::default(),
             preview_focus_handle: view_cx.focus_handle(),
+            piezo_focus_handle: view_cx.focus_handle(),
+            piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
             _subscriptions: Vec::new(),
         }
     })
@@ -228,6 +234,7 @@ async fn recording_replaces_the_camera_chips_and_stacks_its_status_above_actions
         },
         session_generation: 1,
         diagnostic_sequence: 1,
+        piezo: Default::default(),
     };
     let snapshot = Snapshot {
         phase: Phase::Running,
@@ -266,15 +273,98 @@ async fn recording_replaces_the_camera_chips_and_stacks_its_status_above_actions
     assert!(window_cx.debug_bounds("recording-elapsed").is_some());
     assert!(window_cx.debug_bounds("camera-hardware").is_none());
     assert!(window_cx.debug_bounds("camera-connection").is_none());
-    let status = window_cx
-        .debug_bounds("recording-status")
-        .expect("recording status");
-    let calibrate = window_cx
+    assert!(window_cx.debug_bounds("recording-status").is_none());
+    window_cx
         .debug_bounds("calibrate-toggle")
         .expect("calibrate action");
+}
+
+#[gpui::test]
+async fn shell_stays_inside_the_minimum_window_size(cx: &mut TestAppContext) {
+    let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(
+        handle,
+        gpui::size(px(ui_design::MIN_WIDTH), px(ui_design::MIN_HEIGHT)),
+    );
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    for selector in [
+        "capture-toolbar",
+        "preview-card",
+        "shell-center",
+        "shell-left-rail",
+        "shell-right-rail",
+        "centre-view-events",
+        "centre-view-split",
+        "centre-view-piezo",
+        "piezo-metrics",
+    ] {
+        let bounds = window_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("rendered shell region {selector} at minimum size"));
+        let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+        assert!(
+            f32::from(bounds.origin.x) >= 0.0 && right <= ui_design::MIN_WIDTH,
+            "shell region {selector} escapes the minimum window width: {bounds:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn split_view_stacks_event_and_piezo_panes_without_overlap(cx: &mut TestAppContext) {
+    let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let split = window_cx
+        .debug_bounds("centre-view-split")
+        .expect("split view toggle");
+    window_cx.simulate_click(split.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let outer = window_cx
+        .debug_bounds("preview-panes")
+        .expect("preview panes outer");
+    let event_pane = window_cx.debug_bounds("event-image").expect("event pane");
+    let piezo_pane = window_cx
+        .debug_bounds("piezo-contact-view")
+        .expect("piezo pane in split view");
+    let event_bottom = f32::from(event_pane.origin.y) + f32::from(event_pane.size.height);
+    let piezo_top = f32::from(piezo_pane.origin.y);
     assert!(
-        status.bottom() <= calibrate.top(),
-        "recording status must not share a row with the calibrate action"
+        piezo_top >= event_bottom - 1.0 && piezo_top <= event_bottom + 10.0,
+        "piezo pane must start after the event pane ends (pane gap only): event bottom {event_bottom}, piezo top {piezo_top}"
+    );
+    let outer_height = f32::from(outer.size.height);
+    let piezo_height = f32::from(piezo_pane.size.height);
+    assert!(
+        piezo_height > 0.0 && piezo_height < outer_height,
+        "split piezo pane height {piezo_height} must be within outer height {outer_height}"
+    );
+
+    let contact = window_cx
+        .debug_bounds("centre-view-piezo")
+        .expect("contact view toggle");
+    window_cx.simulate_click(contact.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(
+        window_cx.debug_bounds("event-image").is_none(),
+        "event pane unmounts in full contact view so it cannot be clipped by the graph"
+    );
+    let piezo_full = window_cx
+        .debug_bounds("piezo-contact-view")
+        .expect("piezo pane in contact view");
+    let outer_full = window_cx
+        .debug_bounds("preview-panes")
+        .expect("preview panes outer");
+    assert!(
+        f32::from(piezo_full.size.height) >= f32::from(outer_full.size.height) - 6.0,
+        "contact view piezo pane fills the preview area"
     );
 }
 
@@ -476,4 +566,146 @@ async fn mounted_usb_events_refresh_detection_and_clear_the_prompt_on_detach(
     assert_eq!(detached.0, CameraDiscoveryState::NotFound);
     assert!(detached.1.is_none());
     assert_eq!(supervisor.snapshot().phase, Phase::Running);
+}
+
+#[gpui::test]
+async fn mounted_left_rail_drag_continues_outside_the_handle(cx: &mut TestAppContext) {
+    let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle_window = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle_window, gpui::size(px(1800.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let handle = window_cx
+        .debug_bounds("left-rail-resize")
+        .expect("left resize handle");
+    window_cx.simulate_mouse_move(handle.center(), None, gpui::Modifiers::default());
+    window_cx.simulate_mouse_down(
+        handle.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_move(
+        gpui::point(px(1500.), handle.center().y),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_move(
+        gpui::point(px(1700.), handle.center().y),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_up(
+        gpui::point(px(1700.), handle.center().y),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let (left_width, right_width) = capture.read_with(window_cx, |view, _| {
+        (
+            view.layout_state.width(RailSide::Left),
+            view.layout_state.width(RailSide::Right),
+        )
+    });
+    assert!(
+        left_width >= 0.9 * 1800.0,
+        "left rail stopped at {left_width} in an 1800px window"
+    );
+    assert_eq!(right_width, ui_design::RAIL_DEFAULT_WIDTH);
+    let moved_handle = window_cx
+        .debug_bounds("left-rail-resize")
+        .expect("left resize handle after drag");
+    assert!(
+        f32::from(moved_handle.origin.x) >= 1600.0,
+        "left handle rendered at {} after drag",
+        f32::from(moved_handle.origin.x)
+    );
+    assert!(!capture.read_with(window_cx, |view, _| view.layout_state.drag.is_some()));
+}
+
+#[gpui::test]
+async fn mounted_right_rail_drag_continues_outside_the_handle(cx: &mut TestAppContext) {
+    let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle_window = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle_window, gpui::size(px(1800.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let handle = window_cx
+        .debug_bounds("right-rail-resize")
+        .expect("right resize handle");
+    window_cx.simulate_mouse_move(handle.center(), None, gpui::Modifiers::default());
+    window_cx.simulate_mouse_down(
+        handle.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_move(
+        gpui::point(px(300.), handle.center().y),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_move(
+        gpui::point(px(120.), handle.center().y),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_up(
+        gpui::point(px(120.), handle.center().y),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let (left_width, right_width) = capture.read_with(window_cx, |view, _| {
+        (
+            view.layout_state.width(RailSide::Left),
+            view.layout_state.width(RailSide::Right),
+        )
+    });
+    assert!(
+        right_width >= 0.9 * 1800.0,
+        "right rail stopped at {right_width} in an 1800px window"
+    );
+    assert_eq!(left_width, ui_design::RAIL_DEFAULT_WIDTH);
+    let moved_handle = window_cx
+        .debug_bounds("right-rail-resize")
+        .expect("right resize handle after drag");
+    assert!(
+        f32::from(moved_handle.origin.x) < f32::from(handle.origin.x) - 1000.0,
+        "right handle rendered at {} after drag from {}",
+        f32::from(moved_handle.origin.x),
+        f32::from(handle.origin.x)
+    );
+    assert!(!capture.read_with(window_cx, |view, _| view.layout_state.drag.is_some()));
+}
+
+#[gpui::test]
+fn telemetry_rail_section_follows_developer_mode(cx: &mut TestAppContext) {
+    let (view, window_cx) = mount(cx, Source::Replay, Supervisor::new(), no_discovery());
+    window_cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("telemetry-section").is_none());
+    assert!(
+        window_cx.debug_bounds("session-details-toggle").is_some(),
+        "diagnostics details stay available without developer mode"
+    );
+    view.update(window_cx, |view, cx| {
+        let mut preferences = view
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(changed) = preferences.changed(crate::settings::SettingsChanges {
+            developer_mode: Some(true),
+            ..Default::default()
+        }) {
+            *preferences = changed;
+        }
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("telemetry-section").is_some());
 }

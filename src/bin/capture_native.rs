@@ -7,7 +7,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, SyncSender},
+        mpsc::{self, Receiver, SyncSender},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -23,6 +23,7 @@ use native_camera::{
     NativeRawBlockReceipt, NativeRawBlockSink, NativeRawSinkTelemetry, NativeSensorConfiguration,
     NativeTransportBudget, NativeTransportTelemetry, open_camera, open_camera_with_configuration,
 };
+use native_piezo::PiezoReader;
 use native_preview::{LatestSlot, NativePreview, RetainedBytes};
 use native_raw_evt3::{
     AdmissionError, AttachmentKind, HostReceipt, IncompleteReason, ManifestEntry,
@@ -34,7 +35,7 @@ use native_recording::{
 };
 use native_stream_types::{
     HotPixelDetectionProfile, HotPixelProfile, MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES,
-    NativeBatch, NativeDeviceInfo, NativePreviewFrame, NativeRecordingConfiguration,
+    NativeBatch, NativeDeviceInfo, NativePreviewFrame, NativeRecordingConfiguration, PiezoBatch,
     PixelMaskEncoding, PixelMaskProfile, PixelMaskSupport,
 };
 use prophesee_events::raw_evt3::{
@@ -297,8 +298,9 @@ enum RawTrialState {
     Incomplete,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DerivedMcapPhase {
+    #[default]
     Idle,
     Starting,
     Live,
@@ -307,7 +309,9 @@ enum DerivedMcapPhase {
     DerivingFromRaw,
     Complete,
     Unavailable,
-    Failed { outcome: wire::RecordingOutcome },
+    Failed {
+        outcome: wire::RecordingOutcome,
+    },
 }
 
 impl DerivedMcapPhase {
@@ -338,7 +342,7 @@ impl DerivedMcapPhase {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct DerivedMcapStats {
     phase: DerivedMcapPhase,
     path: Option<String>,
@@ -352,31 +356,14 @@ struct DerivedMcapStats {
     recovery_attempts: u32,
     derivation_elapsed_ms: u64,
     error: Option<String>,
-}
-
-impl Default for DerivedMcapStats {
-    fn default() -> Self {
-        Self {
-            phase: DerivedMcapPhase::Idle,
-            path: None,
-            events_written: 0,
-            triggers_written: 0,
-            bytes_written: 0,
-            queue_bytes: 0,
-            high_water_bytes: 0,
-            live_failures: 0,
-            admission_failures: 0,
-            recovery_attempts: 0,
-            derivation_elapsed_ms: 0,
-            error: None,
-        }
-    }
+    piezo_samples_written: u64,
 }
 
 impl DerivedMcapStats {
     fn live_progress(&mut self, snapshot: &NativeRecordingStats) {
         self.events_written = snapshot.events_written;
         self.triggers_written = snapshot.triggers_written;
+        self.piezo_samples_written = snapshot.piezo_samples_written;
         self.bytes_written = snapshot.bytes_written;
         self.queue_bytes = snapshot.queue_bytes;
         self.high_water_bytes = self.high_water_bytes.max(snapshot.queue_high_water_bytes);
@@ -510,25 +497,13 @@ impl RecordingLifecycle {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 struct RecordingStats {
     lifecycle: RecordingLifecycle,
     path: Option<String>,
     error: Option<String>,
     raw: RawRecordingStats,
     derived: DerivedMcapStats,
-}
-
-impl Default for RecordingStats {
-    fn default() -> Self {
-        Self {
-            lifecycle: RecordingLifecycle::Idle,
-            path: None,
-            error: None,
-            raw: RawRecordingStats::default(),
-            derived: DerivedMcapStats::default(),
-        }
-    }
 }
 
 impl RecordingStats {
@@ -555,9 +530,18 @@ struct StreamStats {
     preview: PreviewStats,
     recording: RecordingStats,
     visualization: VisualizationStats,
+    piezo: PiezoStats,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
+struct PiezoStats {
+    phase: wire::PiezoPhase,
+    port: Option<String>,
+    message: Option<String>,
+    samples_received: u64,
+}
+
+#[derive(Clone, Default, PartialEq)]
 struct VisualizationStats {
     generation: u64,
     phase: wire::VisualizationPhase,
@@ -565,19 +549,6 @@ struct VisualizationStats {
     skipped_batches: u64,
     queue_bytes: usize,
     error: Option<String>,
-}
-
-impl Default for VisualizationStats {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            phase: wire::VisualizationPhase::Disabled,
-            sampled_events: 0,
-            skipped_batches: 0,
-            queue_bytes: 0,
-            error: None,
-        }
-    }
 }
 
 enum OutputItem {
@@ -796,6 +767,7 @@ struct OutputState {
     recording_failure: FailurePublication,
     diagnostics: DiagnosticsCoalescer,
     frame: Option<Vec<u8>>,
+    piezo: Option<Vec<u8>>,
     terminal: Option<Vec<u8>>,
     output_error: Option<String>,
     drain_deadline: Option<Instant>,
@@ -919,6 +891,7 @@ impl OutputBus {
             return Err("worker output is closed".into());
         }
         state.frame = None;
+        state.piezo = None;
         state.diagnostics.clear();
         state.terminal = Some(packet);
         state.lifecycle = QueueLifecycle::Closed;
@@ -985,6 +958,19 @@ impl OutputBus {
         replaced
     }
 
+    fn publish_piezo(&self, packet: Vec<u8>) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.lifecycle == QueueLifecycle::Closed {
+            return false;
+        }
+        let replaced = state.piezo.replace(packet).is_some();
+        self.changed.notify_one();
+        replaced
+    }
+
     fn close(&self) {
         let mut state = self
             .state
@@ -1015,6 +1001,9 @@ impl OutputBus {
                 return Some(OutputItem::Packet(packet));
             }
             if let Some(packet) = state.frame.take() {
+                return Some(OutputItem::Packet(packet));
+            }
+            if let Some(packet) = state.piezo.take() {
                 return Some(OutputItem::Packet(packet));
             }
             let now = Instant::now();
@@ -1086,6 +1075,7 @@ impl RetainedBytes for PreviewInput {
 enum RecorderInput {
     Start(PathBuf, NativeRecordingConfiguration),
     Batch(Arc<NativeBatch>),
+    Piezo(Arc<PiezoBatch>),
     Stop,
     Abort(String),
     Shutdown,
@@ -1193,7 +1183,7 @@ impl RecorderQueue {
     fn push_control(&self, input: RecorderInput) -> Result<(), String> {
         let input = match input {
             RecorderInput::Abort(error) => RecorderInput::Abort(bounded_recording_error(error)),
-            RecorderInput::Batch(_) => {
+            RecorderInput::Batch(_) | RecorderInput::Piezo(_) => {
                 return Err("recording batches require byte-accounted admission".into());
             }
             other => other,
@@ -1285,6 +1275,39 @@ impl RecorderQueue {
         }
         state.queued_bytes = state.queued_bytes.saturating_add(bytes);
         state.items.push_back(RecorderInput::Batch(batch));
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    fn push_piezo(&self, batch: Arc<PiezoBatch>) -> Result<(), String> {
+        let bytes = batch
+            .retained_bytes()
+            .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.lifecycle == QueueLifecycle::Closed {
+            return Err("recording queue is closed".into());
+        }
+        if let Some(error) = state.admission_failure.message() {
+            return Err(error.to_owned());
+        }
+        if bytes > RECORDING_PENDING_BYTES_LIMIT
+            || state.queued_bytes.saturating_add(bytes) > RECORDING_PENDING_BYTES_LIMIT
+        {
+            let error = format!(
+                "lossless recording pending data exceeded its {}-byte budget",
+                RECORDING_PENDING_BYTES_LIMIT
+            );
+            state.admission_failure = AdmissionFailure::Pending(error.clone());
+            state.items.push_back(RecorderInput::Abort(error.clone()));
+            state.pending_control_operations = state.pending_control_operations.saturating_add(1);
+            self.changed.notify_one();
+            return Err(error);
+        }
+        state.queued_bytes = state.queued_bytes.saturating_add(bytes);
+        state.items.push_back(RecorderInput::Piezo(batch));
         self.changed.notify_one();
         Ok(())
     }
@@ -2041,6 +2064,7 @@ fn recording_report(
             derivation_elapsed_ms: derived.derivation_elapsed_ms,
             finalized: derived.is_complete(),
             error: derived.error.clone(),
+            piezo_samples_written: derived.piezo_samples_written,
         },
     }
 }
@@ -2100,6 +2124,12 @@ fn diagnostics_packet(
             skipped_batches: stats.visualization.skipped_batches,
             queue_bytes: stats.visualization.queue_bytes.min(u64::MAX as usize) as u64,
             error: stats.visualization.error.clone(),
+        },
+        piezo: capture_protocol_core::PiezoReport {
+            phase: stats.piezo.phase,
+            port: stats.piezo.port.clone(),
+            message: stats.piezo.message.clone(),
+            samples_received: stats.piezo.samples_received,
         },
     })
 }
@@ -3484,6 +3514,46 @@ fn recorder_worker(
                 }
                 queue.complete_batch_operation(bytes);
             }
+            RecorderItem::Input(RecorderInput::Piezo(batch)) => {
+                let bytes = batch
+                    .retained_bytes()
+                    .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
+                if derived_suspended {
+                    drop(batch);
+                } else if let Some(active) = recorder.as_mut() {
+                    if let Err(error) = active.submit_piezo(batch) {
+                        let raw_active = matches!(
+                            recording_raw_state(&stats),
+                            RawTrialState::Active | RawTrialState::Complete
+                        );
+                        if raw_active {
+                            derived_suspended = true;
+                            update_recording_stats(&stats, &bus, |recording| {
+                                recording.derived.live_unavailable(error);
+                                recording.project_lifecycle();
+                            });
+                        } else {
+                            let (message, report) = queue.latch_failure(error);
+                            update_recording_stats(&stats, &bus, |recording| {
+                                recording.error = Some(message.clone());
+                            });
+                            if report {
+                                let _ = bus.publish_recording_failure("recording_submit", &message);
+                            }
+                            finish_recording(
+                                &mut recorder,
+                                &stats,
+                                &queue,
+                                &bus,
+                                Some(message.clone()),
+                            );
+                        }
+                    }
+                } else {
+                    drop(batch);
+                }
+                queue.complete_batch_operation(bytes);
+            }
             RecorderItem::Input(RecorderInput::Stop) => {
                 if recorder.is_none() {
                     let raw_state = recording_raw_state(&stats);
@@ -4617,6 +4687,64 @@ fn route_native_batch(
     }
 }
 
+fn drain_piezo(
+    reader: &PiezoReader,
+    receiver: &Receiver<PiezoBatch>,
+    recorder_queue: &RecorderQueue,
+    recording_requested: &mut bool,
+    rerun: Option<&native_rerun::NativeRerun>,
+    stats: &Arc<Mutex<StreamStats>>,
+    bus: &OutputBus,
+) {
+    let mut latest: Option<Arc<PiezoBatch>> = None;
+    let mut received: u64 = 0;
+    while let Ok(batch) = receiver.try_recv() {
+        received = received.saturating_add(batch.samples.len() as u64);
+        let batch = Arc::new(batch);
+        if *recording_requested && recorder_queue.push_piezo(Arc::clone(&batch)).is_err() {
+            *recording_requested = false;
+            if let Some(error) = recorder_queue.take_unreported_failure() {
+                let _ = bus.publish_recording_failure("recording_overflow", &error);
+            }
+        }
+        if let Some(session) = rerun {
+            session.submit_piezo(Arc::clone(&batch));
+        }
+        latest = Some(batch);
+    }
+    if let Some(batch) = latest
+        && let Ok(packet) = capture_protocol_core::encode_piezo_batch(&batch)
+    {
+        bus.publish_piezo(packet);
+    }
+    let mut state = stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.piezo.samples_received = state.piezo.samples_received.saturating_add(received);
+    match reader.phase() {
+        native_piezo::PiezoPhase::Absent => {
+            state.piezo.phase = wire::PiezoPhase::Absent;
+            state.piezo.port = None;
+            state.piezo.message = None;
+        }
+        native_piezo::PiezoPhase::Connecting { port } => {
+            state.piezo.phase = wire::PiezoPhase::Connecting;
+            state.piezo.port = Some(port);
+            state.piezo.message = None;
+        }
+        native_piezo::PiezoPhase::Streaming { port } => {
+            state.piezo.phase = wire::PiezoPhase::Streaming;
+            state.piezo.port = Some(port);
+            state.piezo.message = None;
+        }
+        native_piezo::PiezoPhase::Failed { port, message } => {
+            state.piezo.phase = wire::PiezoPhase::Failed;
+            state.piezo.port = Some(port);
+            state.piezo.message = Some(message);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum CameraReadProgress {
     Continue,
@@ -4898,6 +5026,7 @@ fn run_camera(
     let mut terminal_error_category = None;
     let mut shutdown_requested = false;
     let mut last_diagnostic_clock_us = 0;
+    let (mut piezo_reader, piezo_receiver) = PiezoReader::start();
     let mut rerun_lifecycle = NativeRerunLifecycle::with_signal_config(true, LIVE_SIGNAL_CONFIG);
     rerun_lifecycle.target_fps = preview_fps;
     rerun_lifecycle.wake = Arc::clone(&wake);
@@ -5540,6 +5669,15 @@ fn run_camera(
                 }
             }
             reap_native_rerun(&mut rerun_lifecycle, dimensions, &stats, &bus);
+            drain_piezo(
+                &piezo_reader,
+                &piezo_receiver,
+                &recorder_queue,
+                &mut recording_requested,
+                rerun_lifecycle.session.as_ref(),
+                &stats,
+                &bus,
+            );
             let read = {
                 let active = camera.as_mut().expect("active camera");
                 match active.configuration_call_deadline() {
@@ -5634,6 +5772,25 @@ fn run_camera(
         (stopping, worker)
     });
     drop(command_reader);
+    drain_piezo(
+        &piezo_reader,
+        &piezo_receiver,
+        &recorder_queue,
+        &mut recording_requested,
+        None,
+        &stats,
+        &bus,
+    );
+    piezo_reader.shutdown();
+    drain_piezo(
+        &piezo_reader,
+        &piezo_receiver,
+        &recorder_queue,
+        &mut recording_requested,
+        None,
+        &stats,
+        &bus,
+    );
     let raw_join_failure = match raw_finalize.take() {
         Some(handle) => {
             if handle.join().is_err() {

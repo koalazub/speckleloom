@@ -178,12 +178,12 @@ pub fn pack_events(events: &[EventCd]) -> Result<Vec<u8>, BatchError> {
         });
     }
     let t_start = events.first().map(|e| e.t_sensor_us).unwrap_or(0);
-    if events
-        .windows(2)
-        .any(|pair| pair[0].t_sensor_us > pair[1].t_sensor_us)
-    {
-        return Err(BatchError::NonMonotonicEvents);
-    }
+    ensure_ordered_batch(
+        &[],
+        events,
+        |e| e.t_sensor_us,
+        BatchError::NonMonotonicEvents,
+    )?;
     if let Some(last) = events.last() {
         let span = last.t_sensor_us - t_start;
         if span > u64::from(u32::MAX) {
@@ -205,39 +205,10 @@ pub fn pack_events(events: &[EventCd]) -> Result<Vec<u8>, BatchError> {
     Ok(b)
 }
 
-pub fn unpack_events(mut data: &[u8]) -> Result<Vec<EventCd>, BatchError> {
-    if data.len() < EVENTS_HEADER {
-        return Err(BatchError::Truncated {
-            need: EVENTS_HEADER,
-            got: data.len(),
-        });
-    }
-    let Some(head) = data.first_chunk::<EVENTS_HEADER>() else {
-        return Err(BatchError::Truncated {
-            need: EVENTS_HEADER,
-            got: data.len(),
-        });
-    };
-    let head = *head;
-    data = &data[EVENTS_HEADER..];
-    if &head[0..4] != b"EVB1" {
-        return Err(BatchError::BadMagic);
-    }
-    let n = le_u32(&head[4..8])? as usize;
-    let t_start = le_u64(&head[8..16])?;
-    if data.len() < n * EVENTS_RECORD {
-        return Err(BatchError::CountMismatch {
-            declared: n,
-            fits: data.len() / EVENTS_RECORD,
-        });
-    }
-    let expected_len = n * EVENTS_RECORD;
-    if data.len() != expected_len {
-        return Err(BatchError::TrailingData {
-            expected: expected_len,
-            got: data.len(),
-        });
-    }
+pub fn unpack_events(data: &[u8]) -> Result<Vec<EventCd>, BatchError> {
+    let (body, n) = declared_records::<EVENTS_HEADER, EVENTS_RECORD>(data, b"EVB1")?;
+    let t_start = le_u64(&data[8..16])?;
+    let data = body;
     let mut out = Vec::with_capacity(n);
     for r in data.as_chunks::<EVENTS_RECORD>().0.iter().take(n) {
         if r[8] > 1 {
@@ -273,12 +244,12 @@ pub fn pack_triggers(triggers: &[TriggerEvent]) -> Result<Vec<u8>, BatchError> {
             max: u32::MAX as usize,
         });
     }
-    if triggers
-        .windows(2)
-        .any(|pair| pair[0].t_sensor_us > pair[1].t_sensor_us)
-    {
-        return Err(BatchError::NonMonotonicTriggers);
-    }
+    ensure_ordered_batch(
+        &[],
+        triggers,
+        |t| t.t_sensor_us,
+        BatchError::NonMonotonicTriggers,
+    )?;
     let mut b = Vec::with_capacity(TRIGGERS_HEADER + triggers.len() * TRIGGERS_RECORD);
     b.extend_from_slice(b"TRG1");
     b.extend_from_slice(&(triggers.len() as u32).to_le_bytes());
@@ -290,31 +261,8 @@ pub fn pack_triggers(triggers: &[TriggerEvent]) -> Result<Vec<u8>, BatchError> {
     Ok(b)
 }
 
-pub fn unpack_triggers(mut data: &[u8]) -> Result<Vec<TriggerEvent>, BatchError> {
-    if data.len() < TRIGGERS_HEADER {
-        return Err(BatchError::Truncated {
-            need: TRIGGERS_HEADER,
-            got: data.len(),
-        });
-    }
-    if &data[0..4] != b"TRG1" {
-        return Err(BatchError::BadMagic);
-    }
-    let n = le_u32(&data[4..8])? as usize;
-    data = &data[TRIGGERS_HEADER..];
-    if data.len() < n * TRIGGERS_RECORD {
-        return Err(BatchError::CountMismatch {
-            declared: n,
-            fits: data.len() / TRIGGERS_RECORD,
-        });
-    }
-    let expected_len = n * TRIGGERS_RECORD;
-    if data.len() != expected_len {
-        return Err(BatchError::TrailingData {
-            expected: expected_len,
-            got: data.len(),
-        });
-    }
+pub fn unpack_triggers(data: &[u8]) -> Result<Vec<TriggerEvent>, BatchError> {
+    let (data, n) = declared_records::<TRIGGERS_HEADER, TRIGGERS_RECORD>(data, b"TRG1")?;
     let mut out = Vec::with_capacity(n);
     for r in data.as_chunks::<TRIGGERS_RECORD>().0.iter().take(n) {
         if r[9] > 1 {
@@ -336,8 +284,6 @@ pub fn unpack_triggers(mut data: &[u8]) -> Result<Vec<TriggerEvent>, BatchError>
     Ok(out)
 }
 
-// ============= Rate samples (derived, stored for the research record) =============
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RateRecord {
     pub window_center_sensor_us: u64,
@@ -354,12 +300,12 @@ pub fn pack_rates(samples: &[RateRecord]) -> Result<Vec<u8>, BatchError> {
             max: u32::MAX as usize,
         });
     }
-    if samples
-        .windows(2)
-        .any(|pair| pair[0].window_center_sensor_us > pair[1].window_center_sensor_us)
-    {
-        return Err(BatchError::NonMonotonicRates);
-    }
+    ensure_ordered_batch(
+        &[],
+        samples,
+        |s| s.window_center_sensor_us,
+        BatchError::NonMonotonicRates,
+    )?;
     if samples.iter().any(|sample| {
         !sample.total_hz.is_finite()
             || !sample.on_hz.is_finite()
@@ -381,31 +327,8 @@ pub fn pack_rates(samples: &[RateRecord]) -> Result<Vec<u8>, BatchError> {
     Ok(b)
 }
 
-pub fn unpack_rates(mut data: &[u8]) -> Result<Vec<RateRecord>, BatchError> {
-    if data.len() < RATES_HEADER {
-        return Err(BatchError::Truncated {
-            need: RATES_HEADER,
-            got: data.len(),
-        });
-    }
-    if &data[0..4] != b"RTE1" {
-        return Err(BatchError::BadMagic);
-    }
-    let n = le_u32(&data[4..8])? as usize;
-    data = &data[RATES_HEADER..];
-    if data.len() < n * RATES_RECORD {
-        return Err(BatchError::CountMismatch {
-            declared: n,
-            fits: data.len() / RATES_RECORD,
-        });
-    }
-    let expected_len = n * RATES_RECORD;
-    if data.len() != expected_len {
-        return Err(BatchError::TrailingData {
-            expected: expected_len,
-            got: data.len(),
-        });
-    }
+pub fn unpack_rates(data: &[u8]) -> Result<Vec<RateRecord>, BatchError> {
+    let (data, n) = declared_records::<RATES_HEADER, RATES_RECORD>(data, b"RTE1")?;
     let mut out = Vec::with_capacity(n);
     for r in data.as_chunks::<RATES_RECORD>().0.iter().take(n) {
         let record = RateRecord {
@@ -441,19 +364,7 @@ pub struct SnapshotFrame {
 }
 
 pub fn pack_snapshot(frame: &SnapshotFrame) -> Result<Vec<u8>, BatchError> {
-    if frame.width == 0 || frame.height == 0 {
-        return Err(BatchError::InvalidDimensions {
-            width: frame.width,
-            height: frame.height,
-        });
-    }
-    let expected = (frame.width as usize)
-        .checked_mul(frame.height as usize)
-        .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or(BatchError::InvalidDimensions {
-            width: frame.width,
-            height: frame.height,
-        })?;
+    let expected = snapshot_rgb_len(frame.width, frame.height)?;
     if frame.rgb8_row_major.len() != expected {
         return Err(BatchError::CountMismatch {
             declared: expected,
@@ -481,13 +392,7 @@ pub fn unpack_snapshot(data: &[u8]) -> Result<SnapshotFrame, BatchError> {
     }
     let width = le_u16(&data[12..14])?;
     let height = le_u16(&data[14..16])?;
-    if width == 0 || height == 0 {
-        return Err(BatchError::InvalidDimensions { width, height });
-    }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or(BatchError::InvalidDimensions { width, height })?;
+    let expected = snapshot_rgb_len(width, height)?;
     let rgb = data[SNAPSHOT_HEADER..].to_vec();
     if rgb.len() != expected {
         return Err(BatchError::CountMismatch {
@@ -568,53 +473,30 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
     ) -> Result<TrialWriter<W>, TrialIoError> {
         let mut writer =
             mcap::Writer::new(sink).map_err(|e| TrialIoError::Mcap(format!("open: {e}")))?;
-        let schema_events = writer
-            .add_schema(
-                EVENTS_SCHEMA_NAME,
-                SCHEMA_ENCODING,
-                EVENTS_SCHEMA_JSON.as_bytes(),
-            )
-            .map_err(mcap_err)?;
-        let events_ch = writer
-            .add_channel(schema_events, EVENTS_TOPIC, MSG_ENCODING, &BTreeMap::new())
-            .map_err(mcap_err)?;
-        let schema_trig = writer
-            .add_schema(
-                TRIGGERS_SCHEMA_NAME,
-                SCHEMA_ENCODING,
-                TRIGGERS_SCHEMA_JSON.as_bytes(),
-            )
-            .map_err(mcap_err)?;
-        let trig_ch = writer
-            .add_channel(schema_trig, TRIGGERS_TOPIC, MSG_ENCODING, &BTreeMap::new())
-            .map_err(mcap_err)?;
-
-        let schema_rates = writer
-            .add_schema(
-                RATES_SCHEMA_NAME,
-                SCHEMA_ENCODING,
-                RATES_SCHEMA_JSON.as_bytes(),
-            )
-            .map_err(mcap_err)?;
-        let rates_ch = writer
-            .add_channel(schema_rates, RATES_TOPIC, MSG_ENCODING, &BTreeMap::new())
-            .map_err(mcap_err)?;
-
-        let schema_snapshots = writer
-            .add_schema(
-                SNAPSHOTS_SCHEMA_NAME,
-                SCHEMA_ENCODING,
-                SNAPSHOTS_SCHEMA_JSON.as_bytes(),
-            )
-            .map_err(mcap_err)?;
-        let snapshot_ch = writer
-            .add_channel(
-                schema_snapshots,
-                SNAPSHOTS_TOPIC,
-                MSG_ENCODING,
-                &BTreeMap::new(),
-            )
-            .map_err(mcap_err)?;
+        let events_ch = add_schema_channel(
+            &mut writer,
+            EVENTS_SCHEMA_NAME,
+            EVENTS_TOPIC,
+            EVENTS_SCHEMA_JSON,
+        )?;
+        let trig_ch = add_schema_channel(
+            &mut writer,
+            TRIGGERS_SCHEMA_NAME,
+            TRIGGERS_TOPIC,
+            TRIGGERS_SCHEMA_JSON,
+        )?;
+        let rates_ch = add_schema_channel(
+            &mut writer,
+            RATES_SCHEMA_NAME,
+            RATES_TOPIC,
+            RATES_SCHEMA_JSON,
+        )?;
+        let snapshot_ch = add_schema_channel(
+            &mut writer,
+            SNAPSHOTS_SCHEMA_NAME,
+            SNAPSHOTS_TOPIC,
+            SNAPSHOTS_SCHEMA_JSON,
+        )?;
 
         let mut md: BTreeMap<String, String> = BTreeMap::new();
         md.insert("json".to_string(), serde_json::to_string(meta)?);
@@ -694,6 +576,20 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
 
 const SCHEMA_ENCODING: &str = "jsonschema";
 
+fn add_schema_channel<W: Write + Seek>(
+    writer: &mut mcap::Writer<W>,
+    schema_name: &str,
+    topic: &str,
+    schema_json: &str,
+) -> Result<u16, TrialIoError> {
+    let schema = writer
+        .add_schema(schema_name, SCHEMA_ENCODING, schema_json.as_bytes())
+        .map_err(mcap_err)?;
+    writer
+        .add_channel(schema, topic, MSG_ENCODING, &BTreeMap::new())
+        .map_err(mcap_err)
+}
+
 fn write_named_metadata<W: Write + Seek>(
     writer: &mut mcap::Writer<W>,
     name: &str,
@@ -740,9 +636,6 @@ pub fn read_trial(path: &Path) -> Result<Trial, TrialIoError> {
     }
 }
 
-/// Read a camera-bench MCAP that predates the finalized `trial` metadata
-/// record. It carries `research_trial`, `sensor_width`/`sensor_height` and
-/// `run_stats` instead, plus the same `/events` and `/triggers` channels.
 fn read_camera_trial_bytes(data: &[u8], trial_id: &str) -> Result<Trial, TrialIoError> {
     let summary = read_summary(data)?;
     let metadata = metadata_map(data, &summary, "research_trial")?.unwrap_or_default();
@@ -900,16 +793,58 @@ fn ensure_ordered_batch<T>(
     batch: &[T],
     timestamp: impl Fn(&T) -> u64,
     error: BatchError,
-) -> Result<(), TrialIoError> {
+) -> Result<(), BatchError> {
     let mut last = existing.last().map(&timestamp);
     for item in batch {
         let current = timestamp(item);
         if last.is_some_and(|previous| current < previous) {
-            return Err(error.into());
+            return Err(error);
         }
         last = Some(current);
     }
     Ok(())
+}
+
+fn declared_records<'a, const HEADER: usize, const RECORD: usize>(
+    data: &'a [u8],
+    magic: &[u8; 4],
+) -> Result<(&'a [u8], usize), BatchError> {
+    if data.len() < HEADER {
+        return Err(BatchError::Truncated {
+            need: HEADER,
+            got: data.len(),
+        });
+    }
+    if &data[0..4] != magic {
+        return Err(BatchError::BadMagic);
+    }
+    let n = le_u32(&data[4..8])? as usize;
+    let body = &data[HEADER..];
+    if body.len() < n * RECORD {
+        return Err(BatchError::CountMismatch {
+            declared: n,
+            fits: body.len() / RECORD,
+        });
+    }
+    let expected_len = n * RECORD;
+    if body.len() != expected_len {
+        return Err(BatchError::TrailingData {
+            expected: expected_len,
+            got: body.len(),
+        });
+    }
+    Ok((body, n))
+}
+
+fn snapshot_rgb_len(width: u16, height: u16) -> Result<usize, BatchError> {
+    let invalid = || BatchError::InvalidDimensions { width, height };
+    if width == 0 || height == 0 {
+        return Err(invalid());
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(invalid)
 }
 
 fn validate_channels(summary: &mcap::Summary) -> Result<(), TrialIoError> {

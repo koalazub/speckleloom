@@ -1,6 +1,6 @@
 use super::*;
 use ::core::prelude::v1::test;
-use gpui::{AppContext, Entity, IntoElement, Render, TestAppContext};
+use gpui::{AppContext, Entity, IntoElement, Render, TestAppContext, px};
 
 struct Host {
     settings: Entity<SettingsWindow>,
@@ -93,34 +93,29 @@ fn settings_choices_activate_from_the_keyboard_in_order(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn window_size_choices_persist_without_touching_other_preferences(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("preferences.conf");
-    let shared = Arc::new(Mutex::new(Settings::default()));
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 1400.0, 16.0);
+    let shared = mounted.shared.clone();
+    let path = mounted.path.clone();
     let initial = shared.lock().unwrap().clone();
-    let window_shared = shared.clone();
-    let window_path = path.clone();
-    let (_, window_cx) = cx.add_window_view(move |window, cx| {
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        let settings = cx
-            .new(|cx| SettingsWindow::new_with_path(window_shared, None, window_path, window, cx));
-        Host { settings, focus }
-    });
-    let handle = window_cx.windows()[0];
-    window_cx.simulate_window_resize(handle, gpui::size(px(520.), px(1400.)));
-    window_cx.update(|window, app| window.draw(app).clear(app));
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
     for (selector, expected) in [
         ("window-size-compact", WindowSize::Compact),
         ("window-size-medium", WindowSize::Medium),
         ("window-size-match-display", WindowSize::MatchDisplay),
     ] {
+        let menu = window_cx
+            .debug_bounds("window-size-menu")
+            .expect("rendered window size pop-up button");
+        window_cx.simulate_click(menu.center(), gpui::Modifiers::default());
+        window_cx.run_until_parked();
+        window_cx.update(|window, app| window.draw(app).clear(app));
         let bounds = window_cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("rendered window size control {selector}"));
         window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
         window_cx.run_until_parked();
         window_cx.update(|window, app| window.draw(app).clear(app));
+        window_cx.run_until_parked();
         let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
         assert_eq!(shared.lock().unwrap().window_size, expected);
         assert_eq!(loaded.window_size, expected);
@@ -222,9 +217,10 @@ fn every_settings_control_is_a_distinct_tab_stop(cx: &mut TestAppContext) {
     let mounted = mount_settings(cx, Settings::default(), 640.0, 480.0, 16.0);
     let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
     let tab_stop_count = DEFAULT_SOURCE_CHOICES.len()
-        + WINDOW_SIZE_CHOICES.len()
+        + 1
         + THEME_CHOICES.len()
-        + ACCUMULATION_CHOICES.len()
+        + 1
+        + CENTRE_VIEW_CHOICES.len()
         + PLAYBACK_ACTIONS.len()
         + 4;
     let mut seen = Vec::new();
@@ -253,7 +249,7 @@ fn settings_actions_activate_from_enter_in_visual_order(cx: &mut TestAppContext)
         .output_dir
         .display()
         .to_string();
-    for _ in 0..(DEFAULT_SOURCE_CHOICES.len() + WINDOW_SIZE_CHOICES.len() + 2) {
+    for _ in 0..(DEFAULT_SOURCE_CHOICES.len() + 1 + 2) {
         press_and_release_keys(&mut window_cx, "tab");
     }
     press_and_release_keys(&mut window_cx, "enter");
@@ -266,11 +262,7 @@ fn settings_actions_activate_from_enter_in_visual_order(cx: &mut TestAppContext)
 fn settings_checkbox_activates_from_enter(cx: &mut TestAppContext) {
     let mounted = mount_settings(cx, Settings::default(), 640.0, 1200.0, 16.0);
     let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
-    let tab_stop_count = DEFAULT_SOURCE_CHOICES.len()
-        + WINDOW_SIZE_CHOICES.len()
-        + THEME_CHOICES.len()
-        + ACCUMULATION_CHOICES.len()
-        + 3;
+    let tab_stop_count = DEFAULT_SOURCE_CHOICES.len() + 1 + THEME_CHOICES.len() + 1 + 3;
     for _ in 0..tab_stop_count {
         press_and_release_keys(&mut window_cx, "tab");
     }
@@ -327,6 +319,91 @@ fn theme_choices_persist_and_update_the_mounted_appearance(cx: &mut TestAppConte
     assert_eq!(mounted.shared.lock().unwrap().theme, ThemeMode::Light);
     let loaded = Settings::load_outcome_from(&mounted.path).unwrap().unwrap();
     assert_eq!(loaded.theme, ThemeMode::Light);
+}
+
+#[gpui::test]
+fn accumulation_pop_up_persists_the_selected_preset(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 2200.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let menu = window_cx
+        .debug_bounds("accumulation-menu")
+        .expect("rendered accumulation pop-up button");
+    window_cx.simulate_click(menu.center(), gpui::Modifiers::default());
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let item = window_cx
+        .debug_bounds("accum-100")
+        .expect("rendered accumulation pop-up item");
+    window_cx.simulate_click(item.center(), gpui::Modifiers::default());
+    window_cx.run_until_parked();
+    assert_eq!(mounted.shared.lock().unwrap().accumulation_ms, 100);
+    let loaded = Settings::load_outcome_from(&mounted.path).unwrap().unwrap();
+    assert_eq!(loaded.accumulation_ms, 100);
+}
+
+#[gpui::test]
+fn default_centre_view_choices_persist(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 640.0, 1200.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    for (selector, expected) in [
+        ("default-centre-view-piezo", CentreView::Piezo),
+        ("default-centre-view-split", CentreView::Split),
+        ("default-centre-view-events", CentreView::Events),
+    ] {
+        let bounds = window_cx
+            .debug_bounds(selector)
+            .expect("rendered default centre view control");
+        window_cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        window_cx.run_until_parked();
+        assert_eq!(mounted.shared.lock().unwrap().default_centre_view, expected);
+        let loaded = Settings::load_outcome_from(&mounted.path).unwrap().unwrap();
+        assert_eq!(loaded.default_centre_view, expected);
+    }
+}
+
+#[gpui::test]
+fn settings_controls_stay_inside_the_minimum_window_width(cx: &mut TestAppContext) {
+    let mounted = mount_settings(cx, Settings::default(), 420.0, 2200.0, 16.0);
+    let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
+    let mut selectors = vec![
+        "settings-group-startup".to_owned(),
+        "settings-group-recordings".to_owned(),
+        "settings-group-preview".to_owned(),
+        "settings-group-playback".to_owned(),
+        "settings-group-developer".to_owned(),
+        "settings-shortcuts-grid".to_owned(),
+        "settings-default-source-group".to_owned(),
+        "settings-theme-group".to_owned(),
+        "settings-centre-view-group".to_owned(),
+        "window-size-menu".to_owned(),
+        "accumulation-menu".to_owned(),
+        "fit-toggle".to_owned(),
+        "developer-mode-toggle".to_owned(),
+        "settings-folder".to_owned(),
+        "settings-copy-destination".to_owned(),
+        "settings-reset-shortcuts".to_owned(),
+    ];
+    selectors.extend(
+        PLAYBACK_ACTIONS
+            .iter()
+            .map(|action| format!("settings-shortcut-row-{}", action.config_key())),
+    );
+    selectors.extend(
+        PLAYBACK_ACTIONS
+            .iter()
+            .map(|action| format!("settings-shortcut-{}", action.config_key())),
+    );
+    for selector in selectors {
+        let selector: &'static str = Box::leak(selector.into_boxed_str());
+        let bounds = window_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("rendered settings control {selector} at minimum width"));
+        let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+        assert!(
+            f32::from(bounds.origin.x) >= 0.0 && right <= 420.0,
+            "settings control {selector} escapes the minimum window width: {bounds:?}"
+        );
+    }
 }
 
 #[gpui::test]

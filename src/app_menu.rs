@@ -13,9 +13,6 @@ actions!(
         InspectRecordingProvenance,
         OpenRerun,
         OpenOutputFolder,
-        StartCamera,
-        StartSynthetic,
-        StopAndSave,
         CloseWindow,
         CopyDiagnostics,
         ToggleEventView,
@@ -40,14 +37,16 @@ actions!(
     ]
 );
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PreviewVisibility {
+    #[default]
     Visible,
     Hidden,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PreviewToggle {
+    #[default]
     Unavailable,
     Pause,
     Resume,
@@ -66,35 +65,26 @@ impl PreviewToggle {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WindowMode {
+    #[default]
     Windowed,
     FullScreen,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RerunAvailability {
     Available,
+    #[default]
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MenuViewState {
     pub rerun: RerunAvailability,
     pub preview_visibility: PreviewVisibility,
     pub preview_toggle: PreviewToggle,
     pub window_mode: WindowMode,
-}
-
-impl Default for MenuViewState {
-    fn default() -> Self {
-        Self {
-            rerun: RerunAvailability::Unavailable,
-            preview_visibility: PreviewVisibility::Visible,
-            preview_toggle: PreviewToggle::Unavailable,
-            window_mode: WindowMode::Windowed,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,7 +216,6 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Bring All to Front", BringAllToFront),
         ]),
-        Menu::new("Help").items([MenuItem::action("Copy Diagnostics", CopyDiagnostics)]),
     ]
 }
 
@@ -358,23 +347,6 @@ mod tests {
         pane.extend(&editor);
         workspace.extend(&pane);
         vec![workspace]
-    }
-
-    #[test]
-    fn menu_bar_matches_standard_macos_order() {
-        let menus = menus(&MenuState::default());
-        let names: Vec<_> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-        assert_eq!(
-            names,
-            [
-                "Prophesee Capture",
-                "File",
-                "Edit",
-                "View",
-                "Window",
-                "Help"
-            ]
-        );
     }
 
     #[test]
@@ -569,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn window_and_help_menus_expose_expected_actions() {
+    fn window_menu_exposes_expected_actions_and_copy_diagnostics_appears_once() {
         let menus = menus(&MenuState::default());
         let window = menu(&menus, "Window");
         assert_eq!(
@@ -580,8 +552,12 @@ mod tests {
                 "app_menu::BringAllToFront"
             ]
         );
-        let help = menu(&menus, "Help");
-        assert_eq!(action_names(help), ["app_menu::CopyDiagnostics"]);
+        let copy_diagnostics_count = menus
+            .iter()
+            .flat_map(|menu| action_names(menu))
+            .filter(|name| *name == CopyDiagnostics.name())
+            .count();
+        assert_eq!(copy_diagnostics_count, 1);
     }
 
     #[test]

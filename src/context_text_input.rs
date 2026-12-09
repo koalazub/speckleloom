@@ -1,9 +1,9 @@
-use crate::ui_design::{FONT_SIZE, PRIMARY_CONTROL_MIN_HEIGHT, Palette};
+use crate::ui_design::{FONT_SIZE_REM, PRIMARY_CONTROL_MIN_HEIGHT_REM, Palette};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
     Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
-    Window, actions, div, fill, point, prelude::*, px, relative, rgb, size,
+    Window, actions, div, fill, point, prelude::*, px, relative, rems, rgb, size,
 };
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
@@ -795,10 +795,10 @@ impl Render for ContextTextInput {
             }))
             .w_full()
             .min_w_0()
-            .min_h(px(PRIMARY_CONTROL_MIN_HEIGHT))
+            .min_h(rems(PRIMARY_CONTROL_MIN_HEIGHT_REM))
             .px_2()
             .py_0()
-            .border_2()
+            .border(rems(0.125))
             .rounded_md()
             .border_color(rgb(if self.error.is_some() {
                 palette.danger
@@ -812,7 +812,7 @@ impl Render for ContextTextInput {
                 palette.inset
             }))
             .text_color(rgb(palette.text))
-            .text_size(px(FONT_SIZE))
+            .text_size(rems(FONT_SIZE_REM))
             .line_height(px(26.))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::left))

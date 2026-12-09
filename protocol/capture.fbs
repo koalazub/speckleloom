@@ -6,6 +6,7 @@ enum RecordingOutcome:ubyte { Unknown, Completed, FailedIncomplete, AbortedIncom
 enum RawEvidencePhase:ubyte { Idle, Recording, Finalizing, Complete, Failed }
 enum DerivedMcapPhase:ubyte { Idle, Live, LiveUnavailable, DerivingFromRaw, Complete, Unavailable }
 enum VisualizationPhase:ubyte { Disabled, Connecting, Connected, Failed }
+enum PiezoPhase:ubyte { Absent, Connecting, Streaming, Failed }
 enum CommandKind:ubyte { StartRecording, StopRecording, PausePreview, ResumePreview, Shutdown, EnableRerun, DisableRerun, StartHotPixelBaseline, StopHotPixelBaseline }
 enum DeviceModel:ubyte { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
 enum ClockValue:ubyte { Internal, InternalWithOutputEnabled, External }
@@ -293,6 +294,7 @@ table DerivedMcapDiagnostics {
   derivation_elapsed_ms:ulong;
   finalized:bool;
   error:string;
+  piezo_samples_written:ulong;
 }
 
 table RecordingDiagnostics {
@@ -337,6 +339,13 @@ table VisualizationDiagnostics {
   error:string;
 }
 
+table PiezoReport {
+  phase:PiezoPhase = Absent;
+  port:string;
+  message:string;
+  samples_received:ulong;
+}
+
 table Diagnostics {
   acquisition:AcquisitionDiagnostics;
   recording:RecordingDiagnostics;
@@ -344,6 +353,17 @@ table Diagnostics {
   visualization:VisualizationDiagnostics;
   session_generation:ulong;
   diagnostic_sequence:ulong;
+  piezo:PiezoReport;
+}
+
+struct PiezoSample {
+  device_us:ulong;
+  raw:ushort;
+  host_mono_ns:ulong;
+}
+
+table PiezoBatch {
+  samples:[PiezoSample];
 }
 
 table Frame {
@@ -397,7 +417,7 @@ table Command {
 }
 
 enum ReplayFilterKind:ubyte { Unknown, TemporalRange, SpatialRoi, Polarity, PerPixelRefractory, SpatiotemporalNeighbor }
-enum ReplayOperationKind:ubyte { Unknown, SetPlayback, Seek, StepBackward, StepForward, SetInPoint, SetOutPoint, SetRange, SetFilters, SetBypass, ResetFilters, ExportClip, SetRate, RelocateSource, SetPlaybackLoop }
+enum ReplayOperationKind:ubyte { Unknown, SetPlayback, Seek, StepBackward, StepForward, SetInPoint, SetOutPoint, SetRange, SetFilters, SetBypass, ResetFilters, ExportClip, SetRate, RelocateSource, SetPlaybackLoop, SelectRange }
 enum ClipExportMode:ubyte { OriginalEvents, FilteredDerived }
 enum ReplayAnalysisOutcomeKind:ubyte { Unknown, Applied, Rejected, Exported, ExportFailed, ExportCancelled }
 
@@ -452,6 +472,7 @@ table ReplayTimelineDescriptor {
   rate:double = 1.0;
   activity_on:[uint];
   activity_off:[uint];
+  playback_loop:bool = false;
 }
 
 table ReplayAnalysisSnapshot {
@@ -590,7 +611,7 @@ table HotPixelBaselineReport {
   detection_profile:HotPixelDetectionProfile;
 }
 
-union Payload { DeviceList, SessionReady, Diagnostics, Frame, SessionError, SessionFinished, Command, DeviceCapabilities, ConfigurationState, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisProgressEvent, ReplayExportCancelRequest, CameraReconnectRequest, HotPixelBaselineReport }
+union Payload { DeviceList, SessionReady, Diagnostics, Frame, SessionError, SessionFinished, Command, DeviceCapabilities, ConfigurationState, ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisProgressEvent, ReplayExportCancelRequest, CameraReconnectRequest, HotPixelBaselineReport, PiezoBatch }
 
 table Envelope {
   version:ushort = 1;

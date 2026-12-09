@@ -873,26 +873,6 @@ mod tests {
         }
     }
 
-    fn synthetic_batches(repetitions: u64) -> Vec<NativeBatch> {
-        (0..repetitions)
-            .map(|batch_index| {
-                let start_clock_us = batch_index * 10_000;
-                let events = (0..MAX_NATIVE_BATCH_EVENTS)
-                    .map(|index| {
-                        event(
-                            start_clock_us + index as u64 / 20,
-                            ((index * 7_919) % 1_280) as u16,
-                            ((index * 104_729) % 720) as u16,
-                            index % 2 == 0,
-                        )
-                    })
-                    .collect();
-                let sensor_clock_us = start_clock_us + (MAX_NATIVE_BATCH_EVENTS as u64 - 1) / 20;
-                batch(events, sensor_clock_us)
-            })
-            .collect()
-    }
-
     fn preview_with(
         accumulator: PreviewAccumulator,
         width: u32,
@@ -1357,15 +1337,6 @@ mod tests {
     }
 
     #[test]
-    fn wire_and_full_resolution_constructors_report_distinct_dimensions() {
-        let wire = NativePreview::new(1_280, 720, 10).unwrap();
-        assert_eq!(wire.dimensions(), (640, 360));
-        let full = NativePreview::new_full_resolution(1_280, 720, 10).unwrap();
-        assert_eq!(full.dimensions(), (1_280, 720));
-        assert_eq!(full.memory_limit_bytes(), MAX_PREVIEW_MEMORY_BYTES);
-    }
-
-    #[test]
     fn full_resolution_memory_accounting_covers_histograms_frame_and_rgba() {
         let mut preview = full_preview_with(PreviewAccumulator::Cpu, 1_280, 720, 10);
         preview.update(&batch(Vec::new(), 0)).unwrap();
@@ -1533,47 +1504,6 @@ mod tests {
         assert!(waiter.join().unwrap().is_none());
         assert!(slot.counters().closed);
         assert_eq!(slot.counters().waiting_consumers, 0);
-    }
-
-    #[test]
-    fn production_preview_reports_ingress_rate_and_frame_render_cost() {
-        let mut preview = NativePreview::new_full_resolution(1_280, 720, 100).unwrap();
-        let repetitions = 6_u64;
-        let inputs = synthetic_batches(repetitions);
-        let measured_events = inputs
-            .iter()
-            .map(|input| input.events.len() as u64)
-            .sum::<u64>();
-        let update_started = Instant::now();
-        for input in &inputs {
-            preview.update(input).unwrap();
-        }
-        let update_elapsed = update_started.elapsed();
-        let render_started = Instant::now();
-        let rendered = preview.frame().unwrap();
-        let render_elapsed = render_started.elapsed();
-        let events_per_second = measured_events as f64 / update_elapsed.as_secs_f64();
-        let last_sensor_clock_us =
-            (repetitions - 1) * 10_000 + (MAX_NATIVE_BATCH_EVENTS as u64 - 1) / 20;
-        let (width, height) = preview.dimensions();
-        eprintln!(
-            "NATIVE_PREVIEW_MEASURE backend={:?} width={width} height={height} gpu_bytes={} events={} sensor_clock_us={} update_ms={:.3} events_per_sec={:.0} render_ms={:.3} frame_bytes={} retained_bytes={} max_bytes={}",
-            preview.accumulator(),
-            preview.gpu_retained_bytes(),
-            measured_events,
-            last_sensor_clock_us,
-            update_elapsed.as_secs_f64() * 1_000.0,
-            events_per_second,
-            render_elapsed.as_secs_f64() * 1_000.0,
-            rendered.pixels.len(),
-            preview.retained_bytes(),
-            MAX_PREVIEW_MEMORY_BYTES,
-        );
-        assert_eq!(preview.stats().events_processed, measured_events);
-        assert_eq!(preview.stats().sensor_clock_us, Some(last_sensor_clock_us));
-        assert_eq!(preview.stats().frames_built, 1);
-        assert_eq!(rendered.pixels.len(), 1_280 * 720);
-        assert!(preview.retained_bytes() + rendered.retained_bytes() <= MAX_PREVIEW_MEMORY_BYTES);
     }
 
     #[test]

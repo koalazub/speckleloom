@@ -12,14 +12,78 @@ pub struct RateSample {
 }
 
 #[derive(Debug)]
+enum WindowClock {
+    Unstarted,
+    Running {
+        window_start_us: u64,
+        last_t_us: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbsorbOutcome {
+    Started,
+    Running,
+}
+
+impl WindowClock {
+    fn absorb(&mut self, t_sensor_us: u64, period_us: u64) -> Result<AbsorbOutcome, DspError> {
+        match self {
+            Self::Unstarted => {
+                *self = Self::Running {
+                    window_start_us: t_sensor_us - t_sensor_us % period_us,
+                    last_t_us: t_sensor_us,
+                };
+                Ok(AbsorbOutcome::Started)
+            }
+            Self::Running { last_t_us, .. } => {
+                if t_sensor_us < *last_t_us {
+                    return Err(DspError::BackwardsTimestamp {
+                        last_us: *last_t_us,
+                        next_us: t_sensor_us,
+                    });
+                }
+                *last_t_us = t_sensor_us;
+                Ok(AbsorbOutcome::Running)
+            }
+        }
+    }
+
+    fn window_start_us(&self) -> u64 {
+        match self {
+            Self::Unstarted => 0,
+            Self::Running {
+                window_start_us, ..
+            } => *window_start_us,
+        }
+    }
+
+    fn resync(&mut self, t_sensor_us: u64, period_us: u64) {
+        if let Self::Running {
+            window_start_us, ..
+        } = self
+        {
+            *window_start_us = t_sensor_us - t_sensor_us % period_us;
+        }
+    }
+
+    fn advance(&mut self, period_us: u64) {
+        if let Self::Running {
+            window_start_us, ..
+        } = self
+        {
+            *window_start_us = window_start_us.saturating_add(period_us);
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct RateMeter {
     window_us: u64,
-    window_start_sensor_us: u64,
+    clock: WindowClock,
     on_count: u64,
     off_count: u64,
     trig_rising_count: u64,
-    started: bool,
-    last_t_us: Option<u64>,
     pending_samples: Vec<RateSample>,
 }
 
@@ -36,12 +100,10 @@ impl RateMeter {
     pub fn new(window_us: u64) -> Self {
         Self {
             window_us: window_us.max(1),
-            window_start_sensor_us: 0,
+            clock: WindowClock::Unstarted,
             on_count: 0,
             off_count: 0,
             trig_rising_count: 0,
-            started: false,
-            last_t_us: None,
             pending_samples: vec![],
         }
     }
@@ -70,35 +132,22 @@ impl RateMeter {
     }
 
     fn absorb(&mut self, t_sensor_us: u64) -> Result<(), DspError> {
-        if let Some(last) = self.last_t_us
-            && t_sensor_us < last
-        {
-            return Err(DspError::BackwardsTimestamp {
-                last_us: last,
-                next_us: t_sensor_us,
-            });
-        }
-        self.last_t_us = Some(t_sensor_us);
-        match self.started {
-            false => {
-                self.started = true;
-                self.window_start_sensor_us = t_sensor_us - t_sensor_us % self.window_us;
-            }
-            true => self.close_windows_before(t_sensor_us),
+        if self.clock.absorb(t_sensor_us, self.window_us)? == AbsorbOutcome::Running {
+            self.close_windows_before(t_sensor_us);
         }
         Ok(())
     }
 
     fn close_windows_before(&mut self, t_sensor_us: u64) {
         let mut windows_filled = 0u32;
-        while self.window_start_sensor_us.saturating_add(self.window_us) <= t_sensor_us {
+        while self.clock.window_start_us().saturating_add(self.window_us) <= t_sensor_us {
             windows_filled += 1;
             if windows_filled > MAX_CATCHUP_WINDOWS {
                 self.pending_samples.clear();
                 self.on_count = 0;
                 self.off_count = 0;
                 self.trig_rising_count = 0;
-                self.window_start_sensor_us = t_sensor_us - t_sensor_us % self.window_us;
+                self.clock.resync(t_sensor_us, self.window_us);
                 return;
             }
             let sample = self.take_sample();
@@ -109,7 +158,7 @@ impl RateMeter {
     fn take_sample(&mut self) -> RateSample {
         let window_s = self.window_us as f64 / 1e6;
         let s = RateSample {
-            window_center_sensor_us: self.window_start_sensor_us + self.window_us / 2,
+            window_center_sensor_us: self.clock.window_start_us() + self.window_us / 2,
             total_hz: (self.on_count + self.off_count) as f64 / window_s,
             on_hz: self.on_count as f64 / window_s,
             off_hz: self.off_count as f64 / window_s,
@@ -118,7 +167,7 @@ impl RateMeter {
         self.on_count = 0;
         self.off_count = 0;
         self.trig_rising_count = 0;
-        self.window_start_sensor_us = self.window_start_sensor_us.saturating_add(self.window_us);
+        self.clock.advance(self.window_us);
         s
     }
 }
@@ -137,13 +186,11 @@ pub struct ActivityFrame {
 pub struct ActivityMapper {
     geometry: SensorGeometry,
     frame_us: u64,
-    frame_start_sensor_us: u64,
+    clock: WindowClock,
     on_plane: Vec<u8>,
     off_plane: Vec<u8>,
     on_count: u64,
     off_count: u64,
-    started: bool,
-    last_t_us: Option<u64>,
     pending_frames: Vec<ActivityFrame>,
 }
 
@@ -153,13 +200,11 @@ impl ActivityMapper {
         Self {
             geometry,
             frame_us: frame_us.max(1),
-            frame_start_sensor_us: 0,
+            clock: WindowClock::Unstarted,
             on_plane: vec![0; n],
             off_plane: vec![0; n],
             on_count: 0,
             off_count: 0,
-            started: false,
-            last_t_us: None,
             pending_frames: vec![],
         }
     }
@@ -186,30 +231,17 @@ impl ActivityMapper {
     }
 
     fn absorb(&mut self, t_sensor_us: u64) -> Result<(), DspError> {
-        if let Some(last) = self.last_t_us
-            && t_sensor_us < last
-        {
-            return Err(DspError::BackwardsTimestamp {
-                last_us: last,
-                next_us: t_sensor_us,
-            });
-        }
-        self.last_t_us = Some(t_sensor_us);
-        match self.started {
-            false => {
-                self.started = true;
-                self.frame_start_sensor_us = t_sensor_us - t_sensor_us % self.frame_us;
-            }
-            true => self.close_frames_before(t_sensor_us),
+        if self.clock.absorb(t_sensor_us, self.frame_us)? == AbsorbOutcome::Running {
+            self.close_frames_before(t_sensor_us);
         }
         Ok(())
     }
 
     fn close_frames_before(&mut self, t_sensor_us: u64) {
-        if self.frame_start_sensor_us.saturating_add(self.frame_us) > t_sensor_us {
+        if self.clock.window_start_us().saturating_add(self.frame_us) > t_sensor_us {
             return;
         }
-        let gap_us = t_sensor_us.saturating_sub(self.frame_start_sensor_us);
+        let gap_us = t_sensor_us.saturating_sub(self.clock.window_start_us());
         let frames_filled = gap_us / self.frame_us;
         let frame_bytes = self.geometry.pixel_count().saturating_mul(3);
         let max_frames = (MAX_CATCHUP_FRAME_BYTES / frame_bytes.max(1)) as u64;
@@ -219,7 +251,7 @@ impl ActivityMapper {
             self.off_plane.fill(0);
             self.on_count = 0;
             self.off_count = 0;
-            self.frame_start_sensor_us = t_sensor_us - t_sensor_us % self.frame_us;
+            self.clock.resync(t_sensor_us, self.frame_us);
             return;
         }
         for _ in 0..frames_filled {
@@ -239,7 +271,7 @@ impl ActivityMapper {
             rgb8_row_major[i * 3 + 2] = b;
         }
         let f = ActivityFrame {
-            frame_center_sensor_us: self.frame_start_sensor_us + self.frame_us / 2,
+            frame_center_sensor_us: self.clock.window_start_us() + self.frame_us / 2,
             width: self.geometry.width,
             height: self.geometry.height,
             rgb8_row_major,
@@ -250,7 +282,7 @@ impl ActivityMapper {
         self.off_plane.fill(0);
         self.on_count = 0;
         self.off_count = 0;
-        self.frame_start_sensor_us = self.frame_start_sensor_us.saturating_add(self.frame_us);
+        self.clock.advance(self.frame_us);
         f
     }
 }
@@ -259,11 +291,6 @@ fn bump(v: &mut u8) {
     *v = v.saturating_add(1);
 }
 
-// ============= Space-time event reconstruction =============
-
-/// One event projected into the space-time volume: pixel coordinates keep
-/// their sensor units, time becomes the third axis in milliseconds relative
-/// to the window anchor.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpaceTimePoint {
     pub x_px: f32,
@@ -272,11 +299,6 @@ pub struct SpaceTimePoint {
     pub polarity: bool,
 }
 
-/// Rolling space-time window over the live event stream.
-///
-/// Holds the most recent `capacity` events that fall within `window_us` of
-/// the newest timestamp. Older samples expire as the stream advances, so
-/// draining yields a sliding 3D reconstruction without unbounded growth.
 #[derive(Debug)]
 pub struct SpaceTimeWindow {
     window_us: u64,
@@ -375,6 +397,25 @@ mod tests {
         m.push_event(&ev(100, 0, 0, true)).unwrap();
         assert!(m.push_event(&ev(99, 0, 0, false)).is_err());
         assert!(m.advance_to(100).is_ok());
+    }
+
+    #[test]
+    fn window_clock_starts_aligns_and_rejects_backwards_time() {
+        let mut clock = WindowClock::Unstarted;
+        assert_eq!(clock.absorb(1_500, 1_000).unwrap(), AbsorbOutcome::Started);
+        assert_eq!(clock.window_start_us(), 1_000);
+        assert_eq!(clock.absorb(1_500, 1_000).unwrap(), AbsorbOutcome::Running);
+        assert!(matches!(
+            clock.absorb(1_499, 1_000),
+            Err(DspError::BackwardsTimestamp {
+                last_us: 1_500,
+                next_us: 1_499
+            })
+        ));
+        clock.advance(1_000);
+        assert_eq!(clock.window_start_us(), 2_000);
+        clock.resync(5_750, 1_000);
+        assert_eq!(clock.window_start_us(), 5_000);
     }
 
     #[test]

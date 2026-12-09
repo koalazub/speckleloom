@@ -29,6 +29,7 @@ pub enum ProtocolError {
     InvalidDisplayAdjustment,
     InvalidHotPixelCommand,
     InvalidHotPixelReport,
+    InvalidPiezoBatch,
     Extension {
         payload_type: wire::Payload,
         message: String,
@@ -193,7 +194,7 @@ where
             let diagnostics = envelope
                 .payload_as_diagnostics()
                 .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Diagnostics(crate::decode_diagnostics(diagnostics)?)
+            crate::CommonMessage::Diagnostics(Box::new(crate::decode_diagnostics(diagnostics)?))
         }
         wire::Payload::Frame => {
             let frame = envelope
@@ -227,15 +228,21 @@ where
             crate::configuration::decode_device_capabilities(bytes)
                 .map_err(|error| ProtocolError::Configuration(format!("{error:?}")))?,
         ),
-        wire::Payload::ConfigurationState => crate::CommonMessage::ConfigurationState(
+        wire::Payload::ConfigurationState => crate::CommonMessage::ConfigurationState(Box::new(
             crate::configuration::decode_configuration_state(bytes, None, None, None)
                 .map_err(|error| ProtocolError::Configuration(format!("{error:?}")))?,
-        ),
+        )),
         wire::Payload::Command => {
             let command = envelope
                 .payload_as_command()
                 .ok_or(ProtocolError::UnknownUnion)?;
             crate::CommonMessage::Command(crate::decode_command(command)?)
+        }
+        wire::Payload::PiezoBatch => {
+            let batch = envelope
+                .payload_as_piezo_batch()
+                .ok_or(ProtocolError::UnknownUnion)?;
+            crate::CommonMessage::Piezo(Box::new(crate::decode_piezo_batch(batch)?))
         }
         _ => return extension(payload_type, envelope),
     };

@@ -42,6 +42,15 @@ pub struct DerivedMcapDiagnostics {
     pub derivation_elapsed_ms: Option<u64>,
     pub finalized: bool,
     pub error: Option<String>,
+    pub piezo_samples_written: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PiezoDiagnostics {
+    pub phase: Option<wire::PiezoPhase>,
+    pub port: Option<String>,
+    pub message: Option<String>,
+    pub samples_received: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -96,6 +105,7 @@ pub struct Diagnostics {
     pub recording: RecordingDiagnostics,
     pub preview: PreviewDiagnostics,
     pub visualization: VisualizationDiagnostics,
+    pub piezo: PiezoDiagnostics,
     pub session_generation: u64,
     pub diagnostic_sequence: u64,
 }
@@ -187,6 +197,7 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
                 derivation_elapsed_ms: derived_mcap.map(|value| value.derivation_elapsed_ms()),
                 finalized: derived_mcap.is_some_and(|value| value.finalized()),
                 error: derived_mcap.and_then(|value| value.error().map(str::to_owned)),
+                piezo_samples_written: derived_mcap.map(|value| value.piezo_samples_written()),
             },
         },
         preview: PreviewDiagnostics {
@@ -207,6 +218,15 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
             skipped_batches: visualization.map(|value| value.skipped_batches()),
             queue_bytes: visualization.map(|value| value.queue_bytes()),
             error: visualization.and_then(|value| value.error().map(str::to_owned)),
+        },
+        piezo: {
+            let piezo = item.piezo();
+            PiezoDiagnostics {
+                phase: piezo.map(|value| value.phase()),
+                port: piezo.and_then(|value| value.port().map(str::to_owned)),
+                message: piezo.and_then(|value| value.message().map(str::to_owned)),
+                samples_received: piezo.map(|value| value.samples_received()),
+            }
         },
         session_generation: item.session_generation(),
         diagnostic_sequence: item.diagnostic_sequence(),

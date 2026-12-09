@@ -135,18 +135,6 @@ impl LayoutState {
         self.slot(side).width
     }
 
-    pub fn other_width(&self, side: RailSide) -> f32 {
-        let slot = match side {
-            RailSide::Left => &self.right,
-            RailSide::Right => &self.left,
-        };
-        if slot.collapsed {
-            ui_design::COLLAPSED_RAIL_WIDTH
-        } else {
-            slot.width
-        }
-    }
-
     pub fn is_collapsed(&self, side: RailSide) -> bool {
         self.slot(side).collapsed
     }
@@ -178,10 +166,8 @@ impl LayoutState {
         let Some(drag) = self.drag else {
             return false;
         };
-        let other_width = self.other_width(drag.side);
         let gutters = u16::from(!self.left.collapsed) + u16::from(!self.right.collapsed);
         let available = viewport_width
-            - other_width
             - f32::from(gutters) * ui_design::COLUMN_GUTTER_WIDTH
             - 2.0 * ui_design::VIEWPORT_INSET;
         if available < ui_design::RAIL_MIN_WIDTH {
@@ -216,20 +202,55 @@ mod tests {
     }
 
     #[test]
-    fn rail_widths_fill_the_available_width() {
+    fn rail_widths_can_fill_the_viewport_independently() {
         let mut layout = LayoutState::default();
         layout.left.width = 300.0;
         layout.right.width = 260.0;
-        let maximum = viewport()
-            - layout.right.width
-            - 2.0 * ui_design::COLUMN_GUTTER_WIDTH
-            - 2.0 * ui_design::VIEWPORT_INSET;
+        let maximum =
+            viewport() - 2.0 * ui_design::COLUMN_GUTTER_WIDTH - 2.0 * ui_design::VIEWPORT_INSET;
         layout.begin_drag(RailSide::Left, 100.0);
         layout.resize(viewport(), 10_000.0);
         assert_eq!(layout.left.width, maximum);
         layout.begin_drag(RailSide::Left, 100.0);
         layout.resize(viewport(), -10_000.0);
         assert_eq!(layout.left.width, ui_design::RAIL_MIN_WIDTH);
+    }
+
+    #[test]
+    fn either_rail_reaches_ninety_percent_of_a_wide_viewport_independently() {
+        let wide_viewport = 2400.0;
+        let mut layout = LayoutState::default();
+        layout.begin_drag(RailSide::Left, 100.0);
+        layout.resize(wide_viewport, 10_000.0);
+        assert!(layout.left.width >= 0.9 * wide_viewport);
+        assert_eq!(layout.right.width, ui_design::RAIL_DEFAULT_WIDTH);
+        layout.finish_drag();
+        layout.begin_drag(RailSide::Right, 2300.0);
+        layout.resize(wide_viewport, -10_000.0);
+        assert!(layout.right.width >= 0.9 * wide_viewport);
+        assert!(layout.left.width >= 0.9 * wide_viewport);
+    }
+
+    #[test]
+    fn rail_maximum_ignores_the_other_rail_width_and_collapse_state() {
+        let mut layout = LayoutState::default();
+        layout.right.width = 900.0;
+        layout.begin_drag(RailSide::Left, 0.0);
+        layout.resize(viewport(), 10_000.0);
+        assert_eq!(
+            layout.left.width,
+            viewport() - 2.0 * ui_design::COLUMN_GUTTER_WIDTH - 2.0 * ui_design::VIEWPORT_INSET
+        );
+        assert_eq!(layout.right.width, 900.0);
+        layout.toggle_collapsed(RailSide::Right, true);
+        layout.begin_drag(RailSide::Left, 0.0);
+        layout.resize(viewport(), 10_000.0);
+        assert_eq!(
+            layout.left.width,
+            viewport() - ui_design::COLUMN_GUTTER_WIDTH - 2.0 * ui_design::VIEWPORT_INSET
+        );
+        assert_eq!(layout.right.width, 900.0);
+        assert!(layout.is_collapsed(RailSide::Right));
     }
 
     #[test]
@@ -253,10 +274,6 @@ mod tests {
         assert_eq!(geometry.right_width, ui_design::RAIL_DEFAULT_WIDTH);
         assert!(!geometry.left_gutter);
         assert!(geometry.right_gutter);
-        assert_eq!(
-            layout.other_width(RailSide::Right),
-            ui_design::COLLAPSED_RAIL_WIDTH
-        );
     }
 
     #[test]

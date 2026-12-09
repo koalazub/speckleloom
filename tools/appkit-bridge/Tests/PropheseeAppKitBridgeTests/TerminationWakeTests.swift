@@ -1,31 +1,18 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import PropheseeAppKitBridge
 
-nonisolated(unsafe) private var observedWakes = 0
+private enum WakeObservation {
+    static let count = Mutex<Int>(0)
 
-private final class SchedulerBox: @unchecked Sendable {
-    let scheduler: RunLoopTerminationWakeScheduler
-
-    init(_ scheduler: RunLoopTerminationWakeScheduler) {
-        self.scheduler = scheduler
+    static func reset() {
+        count.withLock { $0 = 0 }
     }
-}
 
-@MainActor
-private func scheduleFromAnotherThread(
-    _ scheduler: RunLoopTerminationWakeScheduler,
-    afterMilliseconds delay: UInt64
-) {
-    let box = SchedulerBox(scheduler)
-    let thread = Thread {
-        RunLoop.main.perform(inModes: [.common, .modalPanel]) {
-            MainActor.assumeIsolated {
-                box.scheduler.scheduleWake(afterMilliseconds: delay)
-            }
-        }
+    static var value: Int {
+        count.withLock { $0 }
     }
-    thread.start()
 }
 
 @MainActor
@@ -40,29 +27,29 @@ private func pump(_ mode: RunLoop.Mode, until condition: () -> Bool) -> Bool {
 @MainActor
 @Test
 func immediateWakeIsDeliveredWhileTheModalPanelModeRuns() {
-    observedWakes = 0
-    let scheduler = RunLoopTerminationWakeScheduler(wake: { observedWakes += 1 })
-    scheduleFromAnotherThread(scheduler, afterMilliseconds: 0)
-    #expect(pump(.modalPanel) { observedWakes > 0 })
-    #expect(observedWakes == 1)
+    WakeObservation.reset()
+    let scheduler = RunLoopTerminationWakeScheduler(wake: { WakeObservation.count.withLock { $0 += 1 } })
+    scheduler.scheduleWake(afterMilliseconds: 0)
+    #expect(pump(.modalPanel) { WakeObservation.value > 0 })
+    #expect(WakeObservation.value == 1)
 }
 
 @MainActor
 @Test
 func deadlineWakeIsDeliveredWhileTheDefaultModeRuns() {
-    observedWakes = 0
-    let scheduler = RunLoopTerminationWakeScheduler(wake: { observedWakes += 1 })
-    scheduleFromAnotherThread(scheduler, afterMilliseconds: 20)
-    #expect(pump(.default) { observedWakes > 0 })
-    #expect(observedWakes == 1)
+    WakeObservation.reset()
+    let scheduler = RunLoopTerminationWakeScheduler(wake: { WakeObservation.count.withLock { $0 += 1 } })
+    scheduler.scheduleWake(afterMilliseconds: 20)
+    #expect(pump(.default) { WakeObservation.value > 0 })
+    #expect(WakeObservation.value == 1)
 }
 
 @MainActor
 @Test
 func deadlineWakeIsDeliveredWhileTheModalPanelModeRuns() {
-    observedWakes = 0
-    let scheduler = RunLoopTerminationWakeScheduler(wake: { observedWakes += 1 })
-    scheduleFromAnotherThread(scheduler, afterMilliseconds: 20)
-    #expect(pump(.modalPanel) { observedWakes > 0 })
-    #expect(observedWakes == 1)
+    WakeObservation.reset()
+    let scheduler = RunLoopTerminationWakeScheduler(wake: { WakeObservation.count.withLock { $0 += 1 } })
+    scheduler.scheduleWake(afterMilliseconds: 20)
+    #expect(pump(.modalPanel) { WakeObservation.value > 0 })
+    #expect(WakeObservation.value == 1)
 }

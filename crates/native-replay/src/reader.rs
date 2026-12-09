@@ -4,7 +4,7 @@ use mcap::{
     read::ChunkReader,
     records::{Record, op},
 };
-use native_stream_types::{NativeBatch, NativeEvent, NativeTrigger};
+use native_stream_types::{NativeBatch, NativeEvent, NativeTrigger, PiezoSample};
 
 use crate::{
     NativeReplayError, NativeReplayInfo, NativeReplayResult, ReplayCounters, ReplayIndexPhase,
@@ -38,6 +38,30 @@ struct SeekSelection {
     start_index: usize,
     start_entry: ReplayEntry,
     report_entry: ReplayEntry,
+}
+
+pub fn read_piezo_samples(path: &Path) -> crate::NativeReplayResult<Vec<PiezoSample>> {
+    let source = SourceFile::open(path)?;
+    let bytes = source.shared_bytes();
+    let stream = mcap::MessageStream::new(&bytes[..])
+        .map_err(|error| NativeReplayError::Mcap(error.to_string()))?;
+    let mut samples = Vec::new();
+    for message in stream {
+        let message = message.map_err(|error| NativeReplayError::Mcap(error.to_string()))?;
+        if message.channel.topic != crate::PIEZO_TOPIC {
+            continue;
+        }
+        let decoded = native_stream_types::decode_piezo_batch(&message.data).map_err(|error| {
+            NativeReplayError::InvalidSource(format!("invalid piezo payload: {error}"))
+        })?;
+        for sample in decoded.samples {
+            if samples.len() >= crate::MAX_PIEZO_REPLAY_SAMPLES {
+                return Ok(samples);
+            }
+            samples.push(sample);
+        }
+    }
+    Ok(samples)
 }
 
 pub struct NativeReplayReader {
@@ -120,7 +144,7 @@ impl NativeReplayReader {
             geometry: catalog.geometry,
             event_channel_id: catalog.event_channel_id,
             trigger_channel_id: catalog.trigger_channel_id,
-            options: options.clone(),
+            options,
             expected_events: opened.expected_events,
             expected_triggers: opened.expected_triggers,
         };
@@ -158,7 +182,7 @@ impl NativeReplayReader {
     pub fn poll_index(&mut self) -> bool {
         let poll = self.index.poll();
         let changed = poll.state != self.info.index_state;
-        if let Some(catalog) = poll.catalog {
+        if let Some(mut catalog) = poll.catalog {
             if catalog.sensor_start_us != self.info.sensor_start_us
                 || catalog.sensor_end_us != self.info.sensor_end_us
             {
@@ -179,8 +203,8 @@ impl NativeReplayReader {
                 self.info.seek_strategy = catalog.seek_strategy;
                 self.info.index_bytes = catalog.index_bytes;
                 self.info.sensor_bounds_complete = catalog.sensor_bounds_complete;
-                self.info.activity_on = catalog.activity_on.clone();
-                self.info.activity_off = catalog.activity_off.clone();
+                self.info.activity_on = std::mem::take(&mut catalog.activity_on);
+                self.info.activity_off = std::mem::take(&mut catalog.activity_off);
                 self.info.activity_complete = true;
                 self.catalog = catalog;
             }
@@ -570,18 +594,13 @@ impl NativeReplayReader {
     }
 
     fn decode_chunk(&self, ordinal: usize) -> NativeReplayResult<DecodedChunk> {
-        let chunk = self
-            .catalog
-            .chunks
-            .get(ordinal)
-            .ok_or_else(|| {
-                NativeReplayError::InvalidSource(format!(
-                    "replay chunk ordinal {ordinal} is out of range"
-                ))
-            })?
-            .clone();
+        let chunk = self.catalog.chunks.get(ordinal).ok_or_else(|| {
+            NativeReplayError::InvalidSource(format!(
+                "replay chunk ordinal {ordinal} is out of range"
+            ))
+        })?;
         self.source.verify_unchanged()?;
-        let (header, data) = read_chunk_payload(self.source.bytes(), &chunk, ordinal)?;
+        let (header, data) = read_chunk_payload(self.source.bytes(), chunk, ordinal)?;
         let mut events = Vec::new();
         let mut triggers = Vec::new();
         let mut spans = Vec::new();

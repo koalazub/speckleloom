@@ -1,6 +1,6 @@
 use gpui::{
     App, Context, FocusHandle, FontWeight, IntoElement, Render, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    WindowOptions, div, prelude::*, px, rems, rgb, size,
 };
 
 const APPLICATION_NAME: &str = "Prophesee Capture";
@@ -52,17 +52,27 @@ impl ApplicationInfo {
 pub struct AboutWindow {
     focus_handle: FocusHandle,
     _appearance_subscription: gpui::Subscription,
+    _bounds_subscription: gpui::Subscription,
 }
 
 impl AboutWindow {
     fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
-        window.set_rem_size(px(16.));
+        window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+            window.viewport_size().width,
+        )));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let appearance_subscription = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        let bounds_subscription = cx.observe_window_bounds(window, |_, window, cx| {
+            window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+                window.viewport_size().width,
+            )));
+            cx.notify();
+        });
         Self {
             focus_handle,
             _appearance_subscription: appearance_subscription,
+            _bounds_subscription: bounds_subscription,
         }
     }
 
@@ -125,7 +135,7 @@ impl Render for AboutWindow {
                     .gap_3()
                     .p_4()
                     .bg(rgb(palette.surface))
-                    .border_1()
+                    .border(rems(0.0625))
                     .border_color(rgb(palette.border))
                     .rounded_lg()
                     .child(metadata_row("Platform", info.platform_label(), palette))

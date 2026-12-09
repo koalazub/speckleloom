@@ -32,10 +32,12 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("preferences.conf");
-    let stored = settings::Settings {
-        default_source: settings::DefaultSource::Replay,
-        ..Default::default()
-    };
+    let stored = settings::Settings::default()
+        .changed(settings::SettingsChanges {
+            default_source: Some(settings::DefaultSource::Replay),
+            ..Default::default()
+        })
+        .unwrap();
     stored.save_to(&path).unwrap();
     let stored = settings::Settings::load_outcome_from(&path)
         .unwrap()
@@ -50,7 +52,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         let replay_analysis = cx.new(replay_analysis_ui::ReplayAnalysisPanel::new);
         let telemetry = cx.new(|cx| telemetry_ui::TelemetryPanel::new(window, cx));
         let selected_source =
-            source_from_default(window_preferences.lock().unwrap().default_source);
+            source_from_default(window_preferences.lock().unwrap().default_source());
         CaptureWindow {
             status: "Default source fixture".into(),
             focus_handle,
@@ -77,6 +79,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             frozen_frame: None,
             show_event_view: true,
             preview_focus_mode: false,
+            centre_view: super::CentreView::Events,
             show_telemetry_details: false,
             show_session_details: false,
             show_error_details: false,
@@ -88,6 +91,8 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             camera_usb_event_pending: false,
             calibrated_recording_deadline: None,
             calibrated_recording_deadline_generation: None,
+            idle_sleep_guard: None,
+            idle_sleep_task: None,
             layout_observations: None,
             layout_state: LayoutState::default(),
             pending_recording_path: None,
@@ -103,6 +108,8 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             preview_errors: Default::default(),
             preview_view: Default::default(),
             preview_focus_handle: cx.focus_handle(),
+            piezo_focus_handle: cx.focus_handle(),
+            piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
             _subscriptions: vec![],
         }
     });
@@ -142,14 +149,14 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         Source::Synthetic
     );
     assert_eq!(
-        preferences.lock().unwrap().default_source,
+        preferences.lock().unwrap().default_source(),
         settings::DefaultSource::Replay
     );
     assert_eq!(
         settings::Settings::load_outcome_from(&path)
             .unwrap()
             .unwrap()
-            .default_source,
+            .default_source(),
         settings::DefaultSource::Replay
     );
     let editor_preferences = preferences.clone();
@@ -170,13 +177,10 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     editor.update(window_cx, |settings, cx| {
         settings
             .apply(
-                None,
-                None,
-                Some(destination.clone()),
-                None,
-                None,
-                None,
-                None,
+                crate::settings::SettingsChanges {
+                    output_dir: Some(destination.clone()),
+                    ..Default::default()
+                },
                 cx,
             )
             .unwrap()

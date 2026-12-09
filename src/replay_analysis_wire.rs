@@ -291,6 +291,12 @@ fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, St
             range_start_us = range.start_us;
             range_end_us_exclusive = range.end_us_exclusive;
         }
+        crate::replay_analysis_ui::ReplayOperation::SelectRange { range } => {
+            validate_range(range.start_us, range.end_us_exclusive)?;
+            operation = wire::ReplayOperationKind::SelectRange;
+            range_start_us = range.start_us;
+            range_end_us_exclusive = range.end_us_exclusive;
+        }
         crate::replay_analysis_ui::ReplayOperation::SetPlaybackLoop { enabled } => {
             operation = wire::ReplayOperationKind::SetPlaybackLoop;
             playing = *enabled;
@@ -451,6 +457,7 @@ fn decode_snapshot(
             sensor_time_range,
             cursor_us: timeline.cursor_us(),
             playing: timeline.playing(),
+            playback_loop: timeline.playback_loop(),
             playback,
             previous_step_target_us: timeline
                 .has_previous_step_target()

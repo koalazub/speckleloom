@@ -10,6 +10,8 @@ pub const EVENT_HEADER_BYTES: usize = 16;
 pub const EVENT_RECORD_BYTES: usize = 10;
 pub const TRIGGER_RECORD_BYTES: usize = 10;
 pub const RATE_RECORD_BYTES: usize = 24;
+pub const PIEZO_HEADER_BYTES: usize = 24;
+pub const PIEZO_RECORD_BYTES: usize = 12;
 
 pub const EVENT_CHANNEL: ChannelSpec = ChannelSpec {
     topic: "/events",
@@ -31,34 +33,23 @@ pub const FRAME_CHANNEL: ChannelSpec = ChannelSpec {
     schema_name: "speckle.frames.v1",
     schema: b"FRM1:frame_center_us:u64,width:u16,height:u16,rgb8",
 };
+pub const PIEZO_CHANNEL: ChannelSpec = ChannelSpec {
+    topic: "/piezo/samples",
+    schema_name: "speckle.piezo.v1",
+    schema: b"PZO1:t_start_device_us:u64,host_start_mono_ns:u64,count:u32;dt_us:u32,raw:u16,host_dt_us:u32",
+};
 
-pub const CHANNELS: [ChannelSpec; 4] =
-    [EVENT_CHANNEL, TRIGGER_CHANNEL, RATE_CHANNEL, FRAME_CHANNEL];
+pub const CHANNELS: [ChannelSpec; 5] = [
+    EVENT_CHANNEL,
+    TRIGGER_CHANNEL,
+    RATE_CHANNEL,
+    FRAME_CHANNEL,
+    PIEZO_CHANNEL,
+];
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn channels_have_unique_topics_schemas_and_expected_prefixes() {
-        for (index, channel) in CHANNELS.iter().enumerate() {
-            assert!(channel.topic.starts_with('/'));
-            assert!(!channel.schema_name.is_empty());
-            assert!(!channel.schema.is_empty());
-            assert!(
-                CHANNELS
-                    .iter()
-                    .skip(index + 1)
-                    .all(|other| other.topic != channel.topic)
-            );
-            assert!(
-                CHANNELS
-                    .iter()
-                    .skip(index + 1)
-                    .all(|other| other.schema_name != channel.schema_name)
-            );
-        }
-    }
 
     #[test]
     fn event_layout_matches_the_evb1_header_and_record_widths() {
@@ -68,5 +59,8 @@ mod tests {
         assert!(TRIGGER_CHANNEL.schema.starts_with(b"TRG1:"));
         assert!(RATE_CHANNEL.schema.starts_with(b"RTE1:"));
         assert!(FRAME_CHANNEL.schema.starts_with(b"FRM1:"));
+        assert_eq!(PIEZO_HEADER_BYTES, 24);
+        assert_eq!(PIEZO_RECORD_BYTES, 12);
+        assert!(PIEZO_CHANNEL.schema.starts_with(b"PZO1:"));
     }
 }

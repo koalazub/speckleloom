@@ -29,12 +29,9 @@ impl Chunk {
     }
 
     pub fn max_t_sensor_us(&self) -> Option<u64> {
-        self.events
-            .last()
-            .map(|e| e.t_sensor_us)
-            .into_iter()
-            .chain(self.triggers.iter().map(|t| t.t_sensor_us).max())
-            .max()
+        let event_t = self.events.last().map(|e| e.t_sensor_us);
+        let trigger_t = self.triggers.iter().map(|t| t.t_sensor_us).max();
+        event_t.max(trigger_t)
     }
 }
 
@@ -230,6 +227,30 @@ mod tests {
 
     fn good_meta() -> TrialMeta {
         TrialMeta::new("trial-test", "2026-08-23T00:00:00Z")
+    }
+
+    #[test]
+    fn chunk_max_timestamp_covers_events_and_triggers() {
+        assert_eq!(Chunk::default().max_t_sensor_us(), None);
+        let mut chunk = Chunk::default();
+        chunk.events.push(EventCd {
+            t_sensor_us: 100,
+            x: 0,
+            y: 0,
+            polarity: true,
+        });
+        assert_eq!(chunk.max_t_sensor_us(), Some(100));
+        chunk.triggers.push(TriggerEvent {
+            t_sensor_us: 250,
+            id: 0,
+            rising: true,
+        });
+        chunk.triggers.push(TriggerEvent {
+            t_sensor_us: 200,
+            id: 0,
+            rising: false,
+        });
+        assert_eq!(chunk.max_t_sensor_us(), Some(250));
     }
 
     #[test]

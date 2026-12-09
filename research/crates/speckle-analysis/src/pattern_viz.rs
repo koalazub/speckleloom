@@ -1,14 +1,3 @@
-//! Pure-Rust raw-data pattern visualisations for inspecting real EVK4 speckle streams:
-//! 1. `pattern-timeline.svg`: full-recording total vs. same-polarity vs. alternating chatter
-//!    rates, rolling `P(same_pol)(t)`, external trigger stamps, and detector alarm bursts.
-//! 2. `pattern-spatial.svg`: 3-panel 2D spatial explorer (full-frame log event density,
-//!    spatial same-polarity coherence map, and zoomed 160x160 px speckle-grain close-up).
-//! 3. `pattern-kymograph.svg`: `x-t` and `y-t` space-time ribbons through the beam centroid
-//!    revealing in-plane speckle translation streaks (shear) vs. boiling/onset bursts (pressure).
-//!
-//! All raster panels are encoded in pure Rust as lossless PNGs embedded inline inside
-//! self-contained vector SVGs — zero external dependencies, zero Python.
-
 use anyhow::{Context, Result};
 use evs_dsp::point_process::CusumAlarm;
 use evs_schema::{EventCd, SensorGeometry};
@@ -333,7 +322,6 @@ fn render_timeline_svg(
         px0 + frac * pw
     };
 
-    // Panel A: Event rates in Mev/s (10 ms bin count * 1e-4 = Mev/s).
     let _ = writeln!(
         s,
         r#"<rect x="{px0}" y="{py_a}" width="{pw}" height="{ph_a}" fill="{PANEL_BG}" stroke="{GRID}" stroke-width="1"/>"#
@@ -370,7 +358,6 @@ fn render_timeline_svg(
         );
     }
 
-    // Trigger anchor vertical lines across both panels.
     for &anc in anchors_us {
         let x = x_time(anc);
         let _ = writeln!(
@@ -385,7 +372,6 @@ fn render_timeline_svg(
         );
     }
 
-    // Subsample polyline points cleanly if > 1000 bins (take max in stride to preserve sharp peaks).
     let stride = (n_bins / 720).max(1);
     let build_trace = |bins: &[u32], scale_f: f64, y_fn: &dyn Fn(f64) -> f64| -> String {
         let mut pts = String::new();
@@ -413,7 +399,6 @@ fn render_timeline_svg(
     let opp_pts = build_trace(opp_bin, 1e-4, &y_a);
     let same_pts = build_trace(same_bin, 1e-4, &y_a);
 
-    // Light shaded fill under total event rate.
     let y_zero_a = y_a(0.0);
     let _ = writeln!(
         s,
@@ -433,7 +418,6 @@ fn render_timeline_svg(
         r#"<polyline fill="none" stroke="{TEAL}" stroke-width="2.0" points="{same_pts}"/>"#
     );
 
-    // Panel B: Rolling P(same_pol)(t) + normalized POL-UCB / Coincidence alarm bursts.
     let _ = writeln!(
         s,
         r#"<rect x="{px0}" y="{py_b}" width="{pw}" height="{ph_b}" fill="{PANEL_BG}" stroke="{GRID}" stroke-width="1"/>"#
@@ -466,7 +450,6 @@ fn render_timeline_svg(
         px0 + pw
     );
 
-    // Bin POL-UCB and coincidence alarms at 10 ms and normalize to [0, 0.9] for clean overlay.
     let mut pol_bins = vec![0u32; n_bins];
     for a in pol_ucb_alarms {
         let bi = (a.t_sensor_us.saturating_sub(t0) / bin_us) as usize;
@@ -535,7 +518,6 @@ fn render_timeline_svg(
         r#"<polyline fill="none" stroke="{NAVY}" stroke-width="2.1" points="{psame_pts}"/>"#
     );
 
-    // Time axis ticks along bottom of Panel B.
     let n_ticks = 8usize;
     for ti in 0..=n_ticks {
         let sec = dur_s * ti as f64 / n_ticks as f64;
@@ -552,7 +534,6 @@ fn render_timeline_svg(
         );
     }
 
-    // Bottom legend.
     let ly = 484.0;
     let _ = writeln!(
         s,
@@ -601,7 +582,6 @@ fn render_spatial_svg(
     active_t_us: u64,
     t0: u64,
 ) -> String {
-    // Panel A raster: log1p(density) in Inferno colormap (sw x sh).
     let mut max_log = 1.0f64;
     for &c in density_map {
         let v = (f64::from(c) + 1.0).ln();
@@ -618,7 +598,6 @@ fn render_spatial_svg(
         rgb_a[i * 3 + 2] = b;
     }
 
-    // Panel B raster: spatial P(same_pol) map (bright cyan/teal where speckle moves coherently).
     let mut rgb_b = vec![0u8; sw * sh * 3];
     for i in 0..sw * sh {
         let tr = trans_map[i];
@@ -633,7 +612,6 @@ fn render_spatial_svg(
         rgb_b[i * 3 + 2] = b;
     }
 
-    // Panel C raster: zoomed 160x160 px speckle-grain snapshot over 4 ms during active burst.
     let z_size = 160usize;
     let x0 = cx.saturating_sub(z_size / 2).min(w.saturating_sub(z_size));
     let y0 = cy.saturating_sub(z_size / 2).min(h.saturating_sub(z_size));
@@ -671,7 +649,6 @@ fn render_spatial_svg(
             let intensity = (tot / 2.5).clamp(0.45, 1.0);
             let on_w = on / tot;
             let off_w = off / tot;
-            // Cyan (34, 211, 238) for ON, Coral/Orange (251, 113, 60) for OFF.
             let r = ((34.0 * on_w + 251.0 * off_w) * intensity).min(255.0) as u8;
             let g = ((211.0 * on_w + 113.0 * off_w) * intensity).min(255.0) as u8;
             let b = ((238.0 * on_w + 60.0 * off_w) * intensity).min(255.0) as u8;
@@ -708,13 +685,12 @@ fn render_spatial_svg(
 
     let py = 74.0f64;
     let full_w = 368.0f64;
-    let full_h = 207.0f64; // exact 16:9
+    let full_h = 207.0f64;
     let pa_x = 24.0f64;
     let pb_x = 412.0f64;
     let pc_x = 816.0f64;
     let pc_size = 292.0f64;
 
-    // Panel A
     let _ = writeln!(
         s,
         r#"<text x="{pa_x}" y="{}" font-size="12" font-weight="600" fill="{TEXT}">A. Log Event Density (Full Frame)</text>"#,
@@ -728,7 +704,6 @@ fn render_spatial_svg(
         s,
         r#"<rect x="{pa_x}" y="{py}" width="{full_w}" height="{full_h}" fill="none" stroke="{GRID}" stroke-width="1"/>"#
     );
-    // Zoom ROI box on Panel A.
     let rx = pa_x + (x0 as f64 / w as f64) * full_w;
     let ry = py + (y0 as f64 / h as f64) * full_h;
     let rw = (z_size as f64 / w as f64) * full_w;
@@ -743,7 +718,6 @@ fn render_spatial_svg(
         py + full_h + 18.0
     );
 
-    // Panel B
     let _ = writeln!(
         s,
         r#"<text x="{pb_x}" y="{}" font-size="12" font-weight="600" fill="{TEXT}">B. Spatial Polarity Coherence P(same_pol)</text>"#,
@@ -757,7 +731,6 @@ fn render_spatial_svg(
         s,
         r#"<rect x="{pb_x}" y="{py}" width="{full_w}" height="{full_h}" fill="none" stroke="{GRID}" stroke-width="1"/>"#
     );
-    // Crosshair at coherent centroid.
     let ccx = pb_x + (cx as f64 / w as f64) * full_w;
     let ccy = py + (cy as f64 / h as f64) * full_h;
     let _ = writeln!(
@@ -781,7 +754,6 @@ fn render_spatial_svg(
         h as f64 * 4.86e-3
     );
 
-    // Panel C: Zoomed 160x160 px grain snapshot.
     let _ = writeln!(
         s,
         r#"<text x="{pc_x}" y="{}" font-size="12" font-weight="600" fill="{TEXT}">C. Speckle Grains (160×160 px, 4 ms)</text>"#,
@@ -795,7 +767,6 @@ fn render_spatial_svg(
         s,
         r#"<rect x="{pc_x}" y="{py}" width="{pc_size}" height="{pc_size}" fill="none" stroke="{GRID}" stroke-width="1"/>"#
     );
-    // 100 um physical scale bar (~20.6 px = 37.5 SVG px).
     let bar_svg = (100.0 / 4.86) / (z_size as f64) * pc_size;
     let bx = pc_x + 14.0;
     let by = py + pc_size - 14.0;
@@ -840,7 +811,7 @@ fn render_kymograph_svg(
 ) -> String {
     let t_cols = 400usize;
     let strip_span = 240usize;
-    let half_band = 4usize; // 9 px strip thickness -> crisp individual grains without smearing.
+    let half_band = 4usize;
 
     let x0 = cx
         .saturating_sub(strip_span / 2)
@@ -977,7 +948,6 @@ fn render_kymograph_svg(
             s,
             r#"<rect x="{px0}" y="{py}" width="{pw}" height="{ph}" fill="none" stroke="{GRID}" stroke-width="1"/>"#
         );
-        // Spatial axis ticks (top, mid, bottom).
         for (frac, val) in [
             (0.0, lo_px),
             (0.5, lo_px + strip_span / 2),
@@ -997,7 +967,6 @@ fn render_kymograph_svg(
             py + ph * 0.5,
             py + ph * 0.5
         );
-        // Trigger anchors falling in this window.
         for &anc in anchors_us {
             if anc >= t_start && anc <= t_end {
                 let ax = px0 + ((anc - t_start) as f64 / dur as f64) * pw;
@@ -1010,7 +979,6 @@ fn render_kymograph_svg(
         }
     }
 
-    // Time ticks along bottom.
     for ti in 0..=8usize {
         let ms = dur_ms * ti as f64 / 8.0;
         let x = px0 + pw * ti as f64 / 8.0;
@@ -1035,10 +1003,6 @@ fn render_kymograph_svg(
     let _ = writeln!(s, "</svg>");
     s
 }
-
-// =========================================================================
-// Pure-Rust perceptual colormaps + minimal lossless PNG / Base64 encoder
-// =========================================================================
 
 fn lerp_lut(lut: &[(u8, u8, u8)], t: f64) -> (u8, u8, u8) {
     let clamped = t.clamp(0.0, 1.0);
@@ -1081,7 +1045,6 @@ fn viridis_rgb(t: f64) -> (u8, u8, u8) {
     lerp_lut(&LUT, t)
 }
 
-/// Encode RGB8 pixels into a valid lossless PNG (zlib stored blocks) as a `data:image/png;base64,...` URI.
 fn encode_rgb_png_data_uri(rgb: &[u8], width: u32, height: u32) -> String {
     let png = encode_rgb_png(rgb, width, height);
     let mut out = String::with_capacity(22 + (png.len() * 4) / 3 + 4);
@@ -1095,7 +1058,7 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     let raw_len = height as usize * (1 + row_bytes);
     let mut raw = Vec::with_capacity(raw_len);
     for y in 0..height as usize {
-        raw.push(0u8); // filter type 0 (None)
+        raw.push(0u8);
         let start = y * row_bytes;
         let end = (start + row_bytes).min(rgb.len());
         raw.extend_from_slice(&rgb[start..end]);
@@ -1104,7 +1067,6 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
         }
     }
 
-    // Wrap raw scanlines in valid zlib stream (stored DEFLATE blocks <= 65535 B + Adler-32).
     let mut zlib = Vec::with_capacity(raw.len() + 64);
     zlib.push(0x78);
     zlib.push(0x01);
@@ -1122,13 +1084,13 @@ fn encode_rgb_png(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
 
     let mut png = Vec::with_capacity(zlib.len() + 128);
-    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
     ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // 8-bit
-    ihdr[9] = 2; // RGB
+    ihdr[8] = 8;
+    ihdr[9] = 2;
     ihdr[10] = 0;
     ihdr[11] = 0;
     ihdr[12] = 0;

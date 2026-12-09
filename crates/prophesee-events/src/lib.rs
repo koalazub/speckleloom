@@ -1312,28 +1312,23 @@ where
     if count == 0 && base_us != 0 {
         return Err("empty EVB1 event batch has a nonzero timestamp base".into());
     }
-    let mut offset = 16;
-    for _ in 0..count {
-        let delta_us = u32::from_le_bytes(
-            data[offset..offset + 4]
-                .try_into()
-                .expect("four-byte event delta"),
-        );
+    for record in data[16..].as_chunks::<10>().0 {
+        let delta_us = u32::from_le_bytes(record[0..4].try_into().expect("four-byte event delta"));
         let timestamp_us = base_us.checked_add(u64::from(delta_us)).ok_or_else(|| {
             "EVB1 absolute sensor timestamp exceeds uint64 microseconds".to_string()
         })?;
         let x = u16::from_le_bytes(
-            data[offset + 4..offset + 6]
+            record[4..6]
                 .try_into()
                 .expect("two-byte event x coordinate"),
         );
         let y = u16::from_le_bytes(
-            data[offset + 6..offset + 8]
+            record[6..8]
                 .try_into()
                 .expect("two-byte event y coordinate"),
         );
-        let polarity = data[offset + 8];
-        let padding = data[offset + 9];
+        let polarity = record[8];
+        let padding = record[9];
         if polarity > 1 || padding != 0 {
             return Err("EVB1 event has invalid polarity or nonzero reserved byte".into());
         }
@@ -1354,7 +1349,6 @@ where
             on: polarity != 0,
         }))?;
         *last_timestamp_us = Some(timestamp_us);
-        offset += 10;
     }
     Ok(())
 }
@@ -1389,15 +1383,14 @@ where
             data.len()
         ));
     }
-    let mut offset = 8;
-    for _ in 0..count {
+    for record in data[8..].as_chunks::<10>().0 {
         let timestamp_us = u64::from_le_bytes(
-            data[offset..offset + 8]
+            record[0..8]
                 .try_into()
                 .expect("eight-byte trigger timestamp"),
         );
-        let id = data[offset + 8];
-        let edge = data[offset + 9];
+        let id = record[8];
+        let edge = record[9];
         if edge > 1 {
             return Err("TRG1 trigger has invalid rising edge value".into());
         }
@@ -1413,7 +1406,6 @@ where
             rising: edge != 0,
         }))?;
         *last_timestamp_us = Some(timestamp_us);
-        offset += 10;
     }
     Ok(())
 }
@@ -1962,6 +1954,180 @@ fn hex_digest(digest: &[u8; 32]) -> String {
     output
 }
 
+#[derive(Default)]
+struct CoverageCliState {
+    explicit_start: bool,
+    explicit_end: bool,
+    explicit_stride: bool,
+    trigger_index: Option<usize>,
+    trigger_edge: Option<importer::TriggerEdgeFilter>,
+    pre_ms: Option<u64>,
+    post_ms: Option<u64>,
+}
+
+fn is_coverage_option(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--start-us"
+            | "--end-us"
+            | "--stride"
+            | "--roi"
+            | "--compare-roi"
+            | "--trigger-index"
+            | "--trigger-edge"
+            | "--pre-ms"
+            | "--post-ms"
+    )
+}
+
+fn parse_coverage_option(
+    flag: &str,
+    value: &std::ffi::OsStr,
+    coverage: &mut importer::DisplayCoverage,
+    state: &mut CoverageCliState,
+) -> Result<bool, String> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| format!("{flag} requires valid UTF-8"))?;
+    match flag {
+        "--start-us" => {
+            coverage.start_us = text
+                .parse()
+                .map_err(|error| format!("Invalid display start: {error}"))?;
+            state.explicit_start = true;
+            Ok(true)
+        }
+        "--end-us" => {
+            coverage.end_us_exclusive = text
+                .parse()
+                .map_err(|error| format!("Invalid display end: {error}"))?;
+            state.explicit_end = true;
+            Ok(true)
+        }
+        "--stride" => {
+            coverage.stride = text
+                .parse()
+                .map_err(|error| format!("Invalid display stride: {error}"))?;
+            state.explicit_stride = true;
+            Ok(true)
+        }
+        "--roi" => {
+            coverage.roi = Some(importer::SpatialRoi::parse(text)?);
+            Ok(true)
+        }
+        "--compare-roi" => {
+            coverage.compare_roi = Some(importer::SpatialRoi::parse(text)?);
+            Ok(true)
+        }
+        "--trigger-index" => {
+            state.trigger_index = Some(
+                text.parse()
+                    .map_err(|error| format!("Invalid --trigger-index value {text:?}: {error}"))?,
+            );
+            Ok(true)
+        }
+        "--trigger-edge" => {
+            state.trigger_edge = Some(importer::TriggerEdgeFilter::parse(text)?);
+            Ok(true)
+        }
+        "--pre-ms" => {
+            state.pre_ms = Some(
+                text.parse()
+                    .map_err(|error| format!("Invalid --pre-ms value {text:?}: {error}"))?,
+            );
+            Ok(true)
+        }
+        "--post-ms" => {
+            state.post_ms = Some(
+                text.parse()
+                    .map_err(|error| format!("Invalid --post-ms value {text:?}: {error}"))?,
+            );
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn finalize_coverage_cli(
+    input: &Path,
+    mut coverage: importer::DisplayCoverage,
+    state: CoverageCliState,
+) -> Result<importer::DisplayCoverage, String> {
+    if let Some(index) = state.trigger_index {
+        if state.explicit_start || state.explicit_end {
+            return Err(
+                "--trigger-index cannot be combined with explicit --start-us or --end-us.".into(),
+            );
+        }
+        let pre_us = state
+            .pre_ms
+            .unwrap_or(50)
+            .checked_mul(1_000)
+            .ok_or_else(|| "--pre-ms exceeds sensor-time microseconds.".to_owned())?;
+        let post_us = state
+            .post_ms
+            .unwrap_or(450)
+            .checked_mul(1_000)
+            .ok_or_else(|| "--post-ms exceeds sensor-time microseconds.".to_owned())?;
+        let resolved = importer::resolve_trigger_window(
+            input,
+            importer::TriggerWindowSpec {
+                index,
+                edge: state.trigger_edge.unwrap_or_default(),
+                pre_us,
+                post_us,
+            },
+        )?;
+        coverage.start_us = resolved.start_us;
+        coverage.end_us_exclusive = resolved.end_us_exclusive;
+        coverage.anchor_us = Some(resolved.anchor_us);
+    } else if state.trigger_edge.is_some() || state.pre_ms.is_some() || state.post_ms.is_some() {
+        return Err("--trigger-edge, --pre-ms and --post-ms require --trigger-index N.".into());
+    }
+    if !state.explicit_stride && coverage.roi.is_some() && coverage.is_bounded() {
+        coverage.stride = 1;
+    }
+    coverage.validate()
+}
+
+fn format_coverage_roi_note(coverage: importer::DisplayCoverage) -> String {
+    match (coverage.roi, coverage.compare_roi) {
+        (Some(roi), Some(compare)) => format!(
+            ", ROI {}, compare ROI {}",
+            roi.format_compact(),
+            compare.format_compact()
+        ),
+        (Some(roi), None) => format!(", ROI {}", roi.format_compact()),
+        _ => String::new(),
+    }
+}
+
+fn list_triggers_cli(input: &Path) -> Result<(), String> {
+    let inventory = importer::list_triggers(input)?;
+    let geometry = inventory.geometry_px.map_or_else(
+        || "unknown".to_owned(),
+        |(width, height)| format!("{width}x{height}"),
+    );
+    println!(
+        "Recorded /triggers inventory for {} (geometry={}, origin_us={:?}, total_triggers={}, recording_completion.status={}; recorded trigger edges only, not calibrated contact onset):",
+        input.display(),
+        geometry,
+        inventory.origin_us,
+        inventory.triggers.len(),
+        inventory.recording_completion_status
+    );
+    let origin = inventory.origin_us.unwrap_or(0);
+    for (index, trigger) in inventory.triggers.iter().enumerate() {
+        let rel_ms = (i128::from(trigger.t_us) - i128::from(origin)) as f64 / 1_000.0;
+        let edge = if trigger.rising { "rising" } else { "falling" };
+        println!(
+            "  [{index}] sensor_time_us={} delta_ms={rel_ms:.3} id={} edge={edge}",
+            trigger.t_us, trigger.id
+        );
+    }
+    Ok(())
+}
+
 fn inspect(input: &Path) -> Result<(), String> {
     verify_recording_completion_markers(input)?;
     let mut file = File::open(input)
@@ -2047,12 +2213,13 @@ fn export(input: &Path, destination: &Path) -> Result<(), String> {
 fn usage() -> &'static str {
     concat!(
         "Usage:\n  prophesee-events inspect INPUT.mcap\n",
+        "  prophesee-events triggers INPUT.mcap\n",
         "  prophesee-events replay-index INPUT.mcap --output NEW_FILE.idx\n",
         "  prophesee-events derive-raw INPUT.evt3 --output NEW_FILE.mcap [--checkpoint-blocks N]\n",
         "  prophesee-events raw-seek INPUT.evt3 --checkpoint SIDECAR.pcapckp --from-block N [--resynchronise | --verify-full]\n",
-        "  prophesee-events view INPUT.mcap --viewer-app Rerun.app [--start-us N --end-us N --stride N] [--headless]\n",
+        "  prophesee-events view INPUT.mcap --viewer-app Rerun.app [--start-us N --end-us N | --trigger-index N [--trigger-edge any|rising|falling] [--pre-ms N] [--post-ms N]] [--roi X0,Y0,X1,Y1 [--compare-roi X0,Y0,X1,Y1]] [--stride N] [--headless]\n",
         "  prophesee-events viewer-state INPUT.mcap --endpoint http://127.0.0.1:PORT [--seek-us N --play true|false]\n",
-        "  prophesee-events observe INPUT.mcap --output NEW_FILE.rrd [--start-us N --end-us N --stride N]\n",
+        "  prophesee-events observe INPUT.mcap --output NEW_FILE.rrd [--start-us N --end-us N | --trigger-index N [--trigger-edge any|rising|falling] [--pre-ms N] [--post-ms N]] [--roi X0,Y0,X1,Y1 [--compare-roi X0,Y0,X1,Y1]] [--stride N]\n",
         "  prophesee-events export INPUT.mcap --output NEW_DIRECTORY\n",
         "  prophesee-events analyze INPUT.mcap --output NEW_FILE.rrd [--window-us N] [--xy-slab-us N] [--signal-window-us N] [--signal-bin-us N] [--signal-grid COLUMNSxROWS] [--spatial-soft-budget-bytes N] [--visual-soft-budget-bytes N] [--no-xy-time]\n",
         "  prophesee-events analyze INPUT.mcap --viewer-app Rerun.app [--window-us N] [--xy-slab-us N] [--signal-window-us N] [--signal-bin-us N] [--signal-grid COLUMNSxROWS] [--spatial-soft-budget-bytes N] [--visual-soft-budget-bytes N] [--no-xy-time]\n\n",
@@ -2418,6 +2585,12 @@ pub fn run_cli() -> Result<(), String> {
             }
             inspect(&input)
         }
+        Some("triggers") => {
+            if args.next().is_some() {
+                return Err(usage().into());
+            }
+            list_triggers_cli(&input)
+        }
         Some("export") => {
             let Some(option) = args.next() else {
                 return Err(usage().into());
@@ -2437,6 +2610,7 @@ pub fn run_cli() -> Result<(), String> {
             let mut viewer = None;
             let mut headless = false;
             let mut coverage = importer::DisplayCoverage::default();
+            let mut parsed = CoverageCliState::default();
             while let Some(option) = args.next() {
                 if option == "--headless" {
                     headless = true;
@@ -2447,29 +2621,14 @@ pub fn run_cli() -> Result<(), String> {
                     .ok_or_else(|| format!("{} requires a value", option.to_string_lossy()))?;
                 match option.to_str() {
                     Some("--viewer-app") => viewer = Some(PathBuf::from(value)),
-                    Some("--start-us") => {
-                        coverage.start_us = value
-                            .to_string_lossy()
-                            .parse()
-                            .map_err(|error| format!("Invalid display start: {error}"))?
-                    }
-                    Some("--end-us") => {
-                        coverage.end_us_exclusive = value
-                            .to_string_lossy()
-                            .parse()
-                            .map_err(|error| format!("Invalid display end: {error}"))?
-                    }
-                    Some("--stride") => {
-                        coverage.stride = value
-                            .to_string_lossy()
-                            .parse()
-                            .map_err(|error| format!("Invalid display stride: {error}"))?
-                    }
+                    Some(flag)
+                        if parse_coverage_option(flag, &value, &mut coverage, &mut parsed)? => {}
                     _ => return Err(format!("Unknown view option: {}", option.to_string_lossy())),
                 }
             }
             let application =
                 viewer.ok_or_else(|| "view requires --viewer-app Rerun.app".to_owned())?;
+            let coverage = finalize_coverage_cli(&input, coverage, parsed)?;
             let coverage = importer::capacity_safe_overview(&input, coverage);
             let executable = std::env::current_exe()
                 .map_err(|error| format!("Cannot locate packaged importer: {error}"))?;
@@ -2485,6 +2644,7 @@ pub fn run_cli() -> Result<(), String> {
         Some("observe") => {
             let mut output = None;
             let mut coverage = importer::DisplayCoverage::default();
+            let mut parsed = CoverageCliState::default();
             while let Some(option) = args.next() {
                 match option.to_str() {
                     Some("--output") if output.is_none() => {
@@ -2493,23 +2653,11 @@ pub fn run_cli() -> Result<(), String> {
                                 .ok_or("observe --output requires a new RRD file path")?,
                         ));
                     }
-                    Some("--start-us") => {
-                        coverage.start_us = args
+                    Some(flag) if is_coverage_option(flag) => {
+                        let value = args
                             .next()
-                            .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
-                            .ok_or("--start-us requires absolute integer sensor microseconds")?;
-                    }
-                    Some("--end-us") => {
-                        coverage.end_us_exclusive = args
-                            .next()
-                            .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
-                            .ok_or("--end-us requires absolute integer sensor microseconds")?;
-                    }
-                    Some("--stride") => {
-                        coverage.stride = args
-                            .next()
-                            .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
-                            .ok_or("--stride requires a positive event stride")?;
+                            .ok_or_else(|| format!("{flag} requires a value"))?;
+                        parse_coverage_option(flag, &value, &mut coverage, &mut parsed)?;
                     }
                     _ => {
                         return Err(format!(
@@ -2520,11 +2668,11 @@ pub fn run_cli() -> Result<(), String> {
                 }
             }
             let output = output.ok_or("observe requires --output NEW_FILE.rrd")?;
-            let coverage = coverage.validate()?;
+            let coverage = finalize_coverage_cli(&input, coverage, parsed)?;
             let _interrupt = InterruptGuard::install()?;
             let summary = importer::run_to_rrd(&input, &output, coverage)?;
             println!(
-                "Observation complete: {} displayed of {} events, {} displayed of {} triggers; stride {}, interval [{}, {}) sensor microseconds. The original MCAP is unchanged. recording_completion.status={}",
+                "Observation complete: {} displayed of {} events, {} displayed of {} triggers; stride {}, interval [{}, {}) sensor microseconds{}. The original MCAP is unchanged. recording_completion.status={}",
                 summary.events_displayed,
                 summary.events_seen,
                 summary.triggers_displayed,
@@ -2532,6 +2680,7 @@ pub fn run_cli() -> Result<(), String> {
                 coverage.stride,
                 coverage.start_us,
                 coverage.end_us_exclusive,
+                format_coverage_roi_note(coverage),
                 summary.recording_completion_status
             );
             Ok(())
@@ -2729,5 +2878,66 @@ mod attachment_tests {
             assert!(attachment_envelope(&valid[..11], name).is_err());
             assert!(attachment_envelope(&device_packet(2), name).is_err());
         }
+    }
+
+    #[test]
+    fn coverage_cli_defaults_bounded_roi_to_stride_1_and_rejects_conflicting_trigger_flags() {
+        use std::ffi::OsStr;
+
+        let mut coverage = importer::DisplayCoverage::default();
+        let mut state = CoverageCliState::default();
+        parse_coverage_option("--start-us", OsStr::new("1000"), &mut coverage, &mut state).unwrap();
+        parse_coverage_option("--end-us", OsStr::new("2000"), &mut coverage, &mut state).unwrap();
+        parse_coverage_option(
+            "--roi",
+            OsStr::new("10,20,42,52"),
+            &mut coverage,
+            &mut state,
+        )
+        .unwrap();
+        let resolved =
+            finalize_coverage_cli(Path::new("/nonexistent.mcap"), coverage, state).unwrap();
+        assert_eq!(resolved.stride, 1);
+        assert_eq!(
+            resolved.roi,
+            Some(importer::SpatialRoi::new(10, 20, 42, 52).unwrap())
+        );
+
+        let mut conflict_cov = importer::DisplayCoverage::default();
+        let mut conflict_state = CoverageCliState::default();
+        parse_coverage_option(
+            "--start-us",
+            OsStr::new("1000"),
+            &mut conflict_cov,
+            &mut conflict_state,
+        )
+        .unwrap();
+        parse_coverage_option(
+            "--trigger-index",
+            OsStr::new("0"),
+            &mut conflict_cov,
+            &mut conflict_state,
+        )
+        .unwrap();
+        assert!(
+            finalize_coverage_cli(Path::new("/nonexistent.mcap"), conflict_cov, conflict_state)
+                .unwrap_err()
+                .contains("cannot be combined")
+        );
+
+        let mut orphan_cov = importer::DisplayCoverage::default();
+        let mut orphan_state = CoverageCliState::default();
+        parse_coverage_option(
+            "--pre-ms",
+            OsStr::new("25"),
+            &mut orphan_cov,
+            &mut orphan_state,
+        )
+        .unwrap();
+        assert!(
+            finalize_coverage_cli(Path::new("/nonexistent.mcap"), orphan_cov, orphan_state)
+                .unwrap_err()
+                .contains("require --trigger-index")
+        );
     }
 }

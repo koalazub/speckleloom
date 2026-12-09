@@ -1,7 +1,10 @@
 use crate::{
-    native_event_job::{NativeEventJobManager, NativeEventJobSnapshot, NativeEventJobStatus},
+    native_event_job::{
+        NativeEventJobManager, NativeEventJobSnapshot, NativeEventJobStatus,
+        NativeEventJobSubscription,
+    },
     process_supervisor::{Phase, Snapshot, SnapshotSubscription, Supervisor},
-    wait_for_owned_jobs_with_deadline,
+    wait_for_owned_jobs_with_subscription,
 };
 use gpui::{BackgroundExecutor, Task};
 use std::{
@@ -252,7 +255,20 @@ impl ShutdownCoordinator {
                 };
                 ShutdownAdmission::Waiting { generation }
             }
-            ShutdownPhase::Approved { .. } => ShutdownAdmission::Approved,
+            ShutdownPhase::Approved {
+                intent: current_intent,
+                generation,
+            } => {
+                if intent == ShutdownIntent::QuitApplication
+                    && current_intent == ShutdownIntent::CloseWindow
+                {
+                    self.phase = ShutdownPhase::Approved {
+                        intent: ShutdownIntent::QuitApplication,
+                        generation,
+                    };
+                }
+                ShutdownAdmission::Approved
+            }
         }
     }
 
@@ -285,6 +301,14 @@ impl ShutdownCoordinator {
 
     fn record_completion(&self, generation: u64, result: CleanupResult) {
         self.completion_sink().record(generation, result);
+    }
+
+    fn has_completion(&self, generation: u64) -> bool {
+        self.completions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|(completed_generation, _)| *completed_generation == generation)
     }
 
     fn poll(
@@ -484,6 +508,7 @@ pub(crate) struct ShutdownWait {
     supervisor: Supervisor,
     subscription: SnapshotSubscription,
     jobs: NativeEventJobManager,
+    job_subscription: NativeEventJobSubscription,
     completion: CompletionSink,
 }
 
@@ -492,11 +517,12 @@ impl ShutdownWait {
         self.generation
     }
 
-    pub(crate) async fn wait(self, executor: &BackgroundExecutor) {
-        let terminal = wait_for_owned_jobs_with_deadline(
+    pub(crate) async fn wait(mut self, executor: &BackgroundExecutor) {
+        let terminal = wait_for_owned_jobs_with_subscription(
             &self.supervisor,
             &self.subscription,
             &self.jobs,
+            &mut self.job_subscription,
             executor,
             self.timeout,
         )
@@ -541,6 +567,7 @@ impl ShutdownCleanup {
             ShutdownAdmission::Begin { generation, .. } => {
                 self.jobs.set_admission_suspended(true);
                 let subscription = self.supervisor.subscribe();
+                let job_subscription = self.jobs.subscribe();
                 self.coordinator
                     .borrow_mut()
                     .begin_wait(generation, subscription.clone());
@@ -563,6 +590,7 @@ impl ShutdownCleanup {
                     supervisor: self.supervisor.clone(),
                     subscription,
                     jobs: self.jobs.clone(),
+                    job_subscription,
                     completion,
                 })
             }
@@ -748,17 +776,20 @@ impl Hook {
                 TerminationDecision::Defer
             }
             ShutdownStart::Deferred { generation } => {
-                let already_awaiting = self
-                    .cleanup
-                    .coordinator()
-                    .borrow()
-                    .appkit_reply_generation()
-                    == Some(generation);
+                let (already_awaiting, already_completed) = {
+                    let coordinator = self.cleanup.coordinator().borrow();
+                    (
+                        coordinator.appkit_reply_generation() == Some(generation),
+                        coordinator.has_completion(generation),
+                    )
+                };
                 self.cleanup
                     .coordinator()
                     .borrow_mut()
                     .await_appkit_reply(generation);
-                if !already_awaiting {
+                if already_completed {
+                    (self.schedule_wake)(Duration::ZERO);
+                } else if !already_awaiting {
                     (self.schedule_wake)(TERMINATION_FALLBACK);
                 }
                 TerminationDecision::Defer

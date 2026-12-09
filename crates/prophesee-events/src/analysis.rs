@@ -9,7 +9,7 @@ use std::{
 
 use rerun::{
     Color, LineStrips3D, Points2D, Points3D, RecordingStream, RecordingStreamBuilder, Scalars,
-    TextLog,
+    TextLog, ViewCoordinates,
     blueprint::{
         Blueprint, ContainerLike, Horizontal, Spatial2DView, Spatial3DView, Tabs, TensorView,
         TextLogView, TimeSeriesView, Vertical,
@@ -65,16 +65,20 @@ pub struct AnalysisConfig {
     pub signal: SignalConfig,
 }
 
+impl AnalysisConfig {
+    pub const DEFAULT: Self = Self {
+        window_us: DEFAULT_WINDOW_US,
+        xy_time_enabled: true,
+        xy_slab_us: DEFAULT_XY_SLAB_US,
+        spatial_soft_budget_bytes: DEFAULT_SPATIAL_SOFT_BUDGET_BYTES,
+        visual_soft_budget_bytes: DEFAULT_VISUAL_SOFT_BUDGET_BYTES,
+        signal: SignalConfig::DEFAULT,
+    };
+}
+
 impl Default for AnalysisConfig {
     fn default() -> Self {
-        Self {
-            window_us: DEFAULT_WINDOW_US,
-            xy_time_enabled: true,
-            xy_slab_us: DEFAULT_XY_SLAB_US,
-            spatial_soft_budget_bytes: DEFAULT_SPATIAL_SOFT_BUDGET_BYTES,
-            visual_soft_budget_bytes: DEFAULT_VISUAL_SOFT_BUDGET_BYTES,
-            signal: SignalConfig::DEFAULT,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -453,7 +457,7 @@ fn make_blueprint(signal_config: SignalConfig, include_kymograph: bool) -> Bluep
 
     let voxel = Vertical::new([
         Horizontal::new([
-            Spatial3DView::new("Spatiotemporal voxel volume · z is time-bin index")
+            Spatial3DView::new("Spatiotemporal voxel volume · x, y px · z ms")
                 .with_origin("events/voxel/map")
                 .into(),
             TensorView::new("Voxel tensor · bins × height × width")
@@ -897,6 +901,8 @@ impl AnalysisEngine {
         let relative = origin_us.map_or(Ok(0), |origin| relative_time(origin, origin))?;
         let rec = engine.rec.as_ref().expect("Rerun stream initialized");
         log_signal_static(rec, engine.config.signal)?;
+        rec.log_static("events/xy_time", &ViewCoordinates::RDF())
+            .map_err(|error| format!("cannot set XY-time 3D view coordinates: {error}"))?;
         status_text(
             rec,
             "analysis/provenance",
@@ -1085,6 +1091,8 @@ impl AnalysisEngine {
         };
         let rec = engine.rec.as_ref().expect("Rerun stream initialized");
         log_signal_static(rec, engine.config.signal)?;
+        rec.log_static("events/xy_time", &ViewCoordinates::RDF())
+            .map_err(|error| format!("cannot set XY-time 3D view coordinates: {error}"))?;
         status_text(
             rec,
             "analysis/provenance",
@@ -2268,9 +2276,9 @@ impl AnalysisEngine {
             let height = self.geometry.height as f32;
             let plane = vec![
                 [-0.5, -0.5, 0.0],
-                [width + 0.5, -0.5, 0.0],
-                [width + 0.5, height + 0.5, 0.0],
-                [-0.5, height + 0.5, 0.0],
+                [width - 0.5, -0.5, 0.0],
+                [width - 0.5, height - 0.5, 0.0],
+                [-0.5, height - 0.5, 0.0],
                 [-0.5, -0.5, 0.0],
             ];
             rec.log(
@@ -3059,8 +3067,143 @@ where
     Ok(summary)
 }
 
+pub fn run(input: &Path, output: &Path, config: AnalysisConfig) -> Result<AnalysisSummary, String> {
+    let started = Instant::now();
+    validate_config(&config)?;
+    super::verify_recording_completion_markers(input)?;
+    if input == output {
+        return Err("Rerun output must not replace the source MCAP".into());
+    }
+    let mut file = File::open(input)
+        .map_err(|error| format!("cannot open MCAP input {}: {error}", input.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect MCAP input: {error}"))?;
+    if !metadata.is_file() {
+        return Err("MCAP input must be a regular file".into());
+    }
+    let identity = file_identity(&metadata);
+    let mut latest_rising_trigger = None;
+    let mut latest_event = None;
+    let first_pass = scan_mcap_with_progress(
+        &mut file,
+        &mut |record| {
+            match record {
+                SensorRecord::Event(event) => latest_event = Some(event.t_us),
+                SensorRecord::Trigger(trigger) if trigger.rising => {
+                    latest_rising_trigger = Some(trigger.t_us)
+                }
+                SensorRecord::Trigger(_) => {}
+            }
+            Ok(())
+        },
+        "validate",
+    )?;
+    verify_input_unchanged(input, &file, &identity)?;
+    let origin_us = first_pass
+        .stats
+        .events
+        .first_us
+        .into_iter()
+        .chain(first_pass.stats.triggers.first_us)
+        .min();
+    let final_sensor_us = first_pass
+        .stats
+        .events
+        .last_us
+        .into_iter()
+        .chain(first_pass.stats.triggers.last_us)
+        .max();
+    let anchor = latest_rising_trigger
+        .map(|time| (time, true))
+        .or_else(|| latest_event.map(|time| (time, false)))
+        .or_else(|| final_sensor_us.map(|time| (time, false)));
+    let xy_bounds = anchor.map(|(time, _)| {
+        let half = config.xy_slab_us / 2;
+        let start = time.saturating_sub(half).max(origin_us.unwrap_or(time));
+        let end = time.saturating_add(half);
+        (start, end)
+    });
+    let mut engine = AnalysisEngine::new(
+        input,
+        output,
+        &first_pass.stats,
+        config,
+        &super::hex_digest(&first_pass.source_sha256),
+    )?;
+    engine.origin_us = origin_us;
+    engine.final_sensor_us = final_sensor_us;
+    engine.xy_final_anchor = anchor;
+    if let Some((start, end)) = xy_bounds {
+        engine.xy_start_us = Some(start);
+        engine.xy_end_us = Some(end);
+    }
+    let second_pass =
+        scan_mcap_with_progress(&mut file, &mut |record| engine.receive(record), "analyze")?;
+    if second_pass.stats != first_pass.stats
+        || second_pass.source_sha256 != first_pass.source_sha256
+    {
+        return Err("MCAP statistics or source bytes changed between analysis passes".into());
+    }
+    verify_input_unchanged(input, &file, &identity)?;
+    report_progress("finalize", 0, 0);
+    let output_string = output.display().to_string();
+    let signal = engine.config.signal;
+    let summary = engine.finish(first_pass)?;
+    println!(
+        "Native Rerun analysis finalized: {} events, {} triggers, origin={} µs, windows={} ({} partial, {} skipped empty), signal_window_us={} signal_bin_us={} signal_grid={}x{}, spatial_frames={}/{}, spatial_omitted={}, spatial_cadence_us={}, spatial_points={} ({} per polarity/view/frame), soft_cutoff={}, XY-time={} raw={} sampled={}, visual_frames={} visual_surfaces={} visual_voxel={} visual_maps={} visual_trigger_windows={} visual_cutoff={}, output={} bytes={} SHA-256={} recording_completion.status={}",
+        summary.event_count,
+        summary.trigger_count,
+        summary
+            .origin_sensor_us
+            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string()),
+        summary.logged_windows,
+        summary.partial_windows,
+        summary.skipped_empty_windows,
+        signal.window_us,
+        signal.bin_us,
+        signal.columns,
+        signal.rows,
+        summary.spatial_frames_logged,
+        summary.spatial_frames_planned_max,
+        summary.spatial_frames_omitted,
+        summary.spatial_cadence_us,
+        summary.spatial_points_logged,
+        summary.spatial_points_per_polarity_view,
+        summary.spatial_cutoff.as_deref().unwrap_or("not reached"),
+        summary.xy_status,
+        summary
+            .xy_raw_events
+            .map_or_else(|| "omitted".to_owned(), |value| value.to_string()),
+        summary
+            .xy_sampled_events
+            .map_or_else(|| "omitted".to_owned(), |value| value.to_string()),
+        summary.visual_frames_logged,
+        summary.visual_surface_frames_logged,
+        summary.visual_voxel_frames_logged,
+        summary.visual_map_frames_logged,
+        summary.visual_trigger_windows_logged,
+        summary.visual_cutoff.as_deref().unwrap_or("not_reached"),
+        output_string,
+        summary.output_bytes,
+        summary.source_sha256,
+        summary.recording_completion_status
+    );
+    eprintln!(
+        "analysis_stage_ms first_sdk_log={} warm_flush={} retained_budget_bytes={} total_ms={}",
+        summary
+            .first_sdk_log_ms
+            .map_or_else(|| "not_applicable".to_owned(), |value| value.to_string()),
+        summary
+            .warm_log_ms
+            .map_or_else(|| "not_applicable".to_owned(), |value| value.to_string()),
+        summary.retained_budget_bytes,
+        started.elapsed().as_millis()
+    );
+    Ok(summary)
+}
+
 #[cfg(test)]
-#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::{AnalysisConfig, SensorRecord, run_live_with_options};
     use native_recording::NativeRecorder;
@@ -3408,140 +3551,4 @@ mod tests {
             source_before.len()
         );
     }
-}
-
-pub fn run(input: &Path, output: &Path, config: AnalysisConfig) -> Result<AnalysisSummary, String> {
-    let started = Instant::now();
-    validate_config(&config)?;
-    super::verify_recording_completion_markers(input)?;
-    if input == output {
-        return Err("Rerun output must not replace the source MCAP".into());
-    }
-    let mut file = File::open(input)
-        .map_err(|error| format!("cannot open MCAP input {}: {error}", input.display()))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| format!("cannot inspect MCAP input: {error}"))?;
-    if !metadata.is_file() {
-        return Err("MCAP input must be a regular file".into());
-    }
-    let identity = file_identity(&metadata);
-    let mut latest_rising_trigger = None;
-    let mut latest_event = None;
-    let first_pass = scan_mcap_with_progress(
-        &mut file,
-        &mut |record| {
-            match record {
-                SensorRecord::Event(event) => latest_event = Some(event.t_us),
-                SensorRecord::Trigger(trigger) if trigger.rising => {
-                    latest_rising_trigger = Some(trigger.t_us)
-                }
-                SensorRecord::Trigger(_) => {}
-            }
-            Ok(())
-        },
-        "validate",
-    )?;
-    verify_input_unchanged(input, &file, &identity)?;
-    let origin_us = first_pass
-        .stats
-        .events
-        .first_us
-        .into_iter()
-        .chain(first_pass.stats.triggers.first_us)
-        .min();
-    let final_sensor_us = first_pass
-        .stats
-        .events
-        .last_us
-        .into_iter()
-        .chain(first_pass.stats.triggers.last_us)
-        .max();
-    let anchor = latest_rising_trigger
-        .map(|time| (time, true))
-        .or_else(|| latest_event.map(|time| (time, false)))
-        .or_else(|| final_sensor_us.map(|time| (time, false)));
-    let xy_bounds = anchor.map(|(time, _)| {
-        let half = config.xy_slab_us / 2;
-        let start = time.saturating_sub(half).max(origin_us.unwrap_or(time));
-        let end = time.saturating_add(half);
-        (start, end)
-    });
-    let mut engine = AnalysisEngine::new(
-        input,
-        output,
-        &first_pass.stats,
-        config,
-        &super::hex_digest(&first_pass.source_sha256),
-    )?;
-    engine.origin_us = origin_us;
-    engine.final_sensor_us = final_sensor_us;
-    engine.xy_final_anchor = anchor;
-    if let Some((start, end)) = xy_bounds {
-        engine.xy_start_us = Some(start);
-        engine.xy_end_us = Some(end);
-    }
-    let second_pass =
-        scan_mcap_with_progress(&mut file, &mut |record| engine.receive(record), "analyze")?;
-    if second_pass.stats != first_pass.stats
-        || second_pass.source_sha256 != first_pass.source_sha256
-    {
-        return Err("MCAP statistics or source bytes changed between analysis passes".into());
-    }
-    verify_input_unchanged(input, &file, &identity)?;
-    report_progress("finalize", 0, 0);
-    let output_string = output.display().to_string();
-    let signal = engine.config.signal;
-    let summary = engine.finish(first_pass)?;
-    println!(
-        "Native Rerun analysis finalized: {} events, {} triggers, origin={} µs, windows={} ({} partial, {} skipped empty), signal_window_us={} signal_bin_us={} signal_grid={}x{}, spatial_frames={}/{}, spatial_omitted={}, spatial_cadence_us={}, spatial_points={} ({} per polarity/view/frame), soft_cutoff={}, XY-time={} raw={} sampled={}, visual_frames={} visual_surfaces={} visual_voxel={} visual_maps={} visual_trigger_windows={} visual_cutoff={}, output={} bytes={} SHA-256={} recording_completion.status={}",
-        summary.event_count,
-        summary.trigger_count,
-        summary
-            .origin_sensor_us
-            .map_or_else(|| "unavailable".to_owned(), |value| value.to_string()),
-        summary.logged_windows,
-        summary.partial_windows,
-        summary.skipped_empty_windows,
-        signal.window_us,
-        signal.bin_us,
-        signal.columns,
-        signal.rows,
-        summary.spatial_frames_logged,
-        summary.spatial_frames_planned_max,
-        summary.spatial_frames_omitted,
-        summary.spatial_cadence_us,
-        summary.spatial_points_logged,
-        summary.spatial_points_per_polarity_view,
-        summary.spatial_cutoff.as_deref().unwrap_or("not reached"),
-        summary.xy_status,
-        summary
-            .xy_raw_events
-            .map_or_else(|| "omitted".to_owned(), |value| value.to_string()),
-        summary
-            .xy_sampled_events
-            .map_or_else(|| "omitted".to_owned(), |value| value.to_string()),
-        summary.visual_frames_logged,
-        summary.visual_surface_frames_logged,
-        summary.visual_voxel_frames_logged,
-        summary.visual_map_frames_logged,
-        summary.visual_trigger_windows_logged,
-        summary.visual_cutoff.as_deref().unwrap_or("not_reached"),
-        output_string,
-        summary.output_bytes,
-        summary.source_sha256,
-        summary.recording_completion_status
-    );
-    eprintln!(
-        "analysis_stage_ms first_sdk_log={} warm_flush={} retained_budget_bytes={} total_ms={}",
-        summary
-            .first_sdk_log_ms
-            .map_or_else(|| "not_applicable".to_owned(), |value| value.to_string()),
-        summary
-            .warm_log_ms
-            .map_or_else(|| "not_applicable".to_owned(), |value| value.to_string()),
-        summary.retained_budget_bytes,
-        started.elapsed().as_millis()
-    );
-    Ok(summary)
 }

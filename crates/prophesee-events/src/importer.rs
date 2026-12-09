@@ -14,14 +14,14 @@ use mcap::{
     records::Record,
     sans_io::{SummaryReadEvent, SummaryReader, SummaryReaderOptions},
 };
-use native_stream_types::MAX_NATIVE_BATCH_EVENTS;
+use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, PiezoSample};
 use rerun::{
-    Color, Points2D, Points3D, RecordingStream, RecordingStreamBuilder, TextLog, TimeColumn,
+    Color, LineStrips2D, LineStrips3D, Points2D, Points3D, Radius, RecordingStream,
+    RecordingStreamBuilder, Scalars, TextLog, TimeColumn, Transform3D, ViewCoordinates,
     blueprint::{
         Blueprint, ContainerLike, Horizontal, Spatial2DView, Spatial3DView, Tabs, TensorView,
         TextLogView, TimePanel, TimeSeriesView, Vertical,
     },
-    external::re_log_types::{EntityPath, TimeCell},
     log::{ChunkBatcherConfig, LogMsg},
 };
 use sha2::{Digest, Sha256};
@@ -30,16 +30,25 @@ use super::observation_scan::{BatchCache, BatchKind, BatchSummary, ScanVisitor, 
 use super::viewer_control::{SENSOR_MICROSECONDS, SENSOR_TIMELINE, ViewerConnection};
 use super::visuals::{DEFAULT_VISUAL_SOFT_BUDGET_BYTES, EventVisualizer, VisualClock, VisualPlan};
 use super::{
-    NativeEvent, NativeTrigger, ScanContext, SensorRecord, file_identity, scan_mcap_visiting,
-    verify_input_unchanged,
+    DeviceGeometry, NativeEvent, NativeTrigger, ScanContext, SensorRecord, file_identity,
+    scan_mcap_visiting, verify_input_unchanged,
 };
 
 mod display;
+mod kinematics;
+mod roi;
+
+pub use roi::{
+    ResolvedTriggerWindow, SpatialRoi, TriggerEdgeFilter, TriggerInventory, TriggerWindowSpec,
+    list_triggers, resolve_trigger_window,
+};
 
 const BATCH_ROWS: usize = 2048;
-const EVENT_BATCH_ROWS: usize = 8192;
-const RAW_EVENT_BIN_US: u64 = 5_000;
-const MAX_RAW_POINTS_PER_BIN: usize = 8192;
+const FIRST_FLUSH_SPAN_US: u64 = 50_000;
+const RAW_PLANE_TRAIL_NS: i64 = 50_000_000;
+const SPACE_TIME_HALF_WINDOW_NS: i64 = 250_000_000;
+const SPACE_TIME_FRAME_STEP_US: u64 = 100_000;
+const SPACE_TIME_TRANSFORM_STEP_US: u64 = 10_000;
 const PIPELINE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_DISPLAYED_EVENTS_PER_POLARITY: u64 = 100_000;
 pub const MAX_DISPLAYED_TRIGGER_EDGES: u64 = 100_000;
@@ -77,15 +86,25 @@ pub struct DisplayCoverage {
     pub start_us: u64,
     pub end_us_exclusive: u128,
     pub stride: u64,
+    pub roi: Option<SpatialRoi>,
+    pub compare_roi: Option<SpatialRoi>,
+    pub anchor_us: Option<u64>,
+}
+
+impl DisplayCoverage {
+    pub const DEFAULT: Self = Self {
+        start_us: 0,
+        end_us_exclusive: (u64::MAX as u128) + 1,
+        stride: OVERVIEW_STRIDE,
+        roi: None,
+        compare_roi: None,
+        anchor_us: None,
+    };
 }
 
 impl Default for DisplayCoverage {
     fn default() -> Self {
-        Self {
-            start_us: 0,
-            end_us_exclusive: u128::from(u64::MAX) + 1,
-            stride: OVERVIEW_STRIDE,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -97,7 +116,30 @@ impl DisplayCoverage {
         {
             return Err("Display coverage requires a positive stride and a nonempty half-open sensor-time interval.".into());
         }
+        if let Some(roi) = self.roi {
+            SpatialRoi::new(
+                roi.x_min,
+                roi.y_min,
+                roi.x_max_exclusive,
+                roi.y_max_exclusive,
+            )?;
+        }
+        if let Some(compare) = self.compare_roi {
+            if self.roi.is_none() {
+                return Err("Compare spatial ROI requires a primary --roi.".into());
+            }
+            SpatialRoi::new(
+                compare.x_min,
+                compare.y_min,
+                compare.x_max_exclusive,
+                compare.y_max_exclusive,
+            )?;
+        }
         Ok(self)
+    }
+
+    pub fn is_bounded(self) -> bool {
+        self.end_us_exclusive <= u128::from(u64::MAX)
     }
 
     fn contains(self, time_us: u64) -> bool {
@@ -289,13 +331,65 @@ fn times(events: impl IntoIterator<Item = u64>) -> Result<Vec<TimeColumn>, Strin
     ])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlueprintState {
+    Pending,
+    Sent { has_sensor_timeline: bool },
+}
+
+impl BlueprintState {
+    fn is_sent(self) -> bool {
+        matches!(self, Self::Sent { .. })
+    }
+
+    fn mark_sent(&mut self, has_sensor_timeline: bool) -> bool {
+        match self {
+            Self::Pending => {
+                *self = Self::Sent {
+                    has_sensor_timeline,
+                };
+                true
+            }
+            Self::Sent { .. } => false,
+        }
+    }
+}
+
+fn sensor_frame_2d(geometry: DeviceGeometry) -> [[f32; 2]; 5] {
+    let max_x = geometry.width as f32 - 0.5;
+    let max_y = geometry.height as f32 - 0.5;
+    [
+        [-0.5, -0.5],
+        [max_x, -0.5],
+        [max_x, max_y],
+        [-0.5, max_y],
+        [-0.5, -0.5],
+    ]
+}
+
+fn sensor_frame_3d(geometry: DeviceGeometry, z_ms: f32) -> [[f32; 3]; 5] {
+    let max_x = geometry.width as f32 - 0.5;
+    let max_y = geometry.height as f32 - 0.5;
+    [
+        [-0.5, -0.5, z_ms],
+        [max_x, -0.5, z_ms],
+        [max_x, max_y, z_ms],
+        [-0.5, max_y, z_ms],
+        [-0.5, -0.5, z_ms],
+    ]
+}
+
+fn relative_ms(origin_us: u64, time_us: u64) -> f32 {
+    ((i128::from(time_us) - i128::from(origin_us)) as f64 / 1000.0) as f32
+}
+
 struct ObservationWriter {
     rec: RecordingStream,
     coverage: DisplayCoverage,
     events: Vec<NativeEvent>,
-    raw_bin_index: Option<u64>,
-    raw_bin_clipped: bool,
-    raw_bins_clipped: u64,
+    first_buffered_event_us: Option<u64>,
+    last_space_time_frame_us: Option<u64>,
+    last_space_time_transform_us: Option<u64>,
     triggers: Vec<NativeTrigger>,
     seen: u64,
     polarity_seen: [u64; 2],
@@ -306,11 +400,16 @@ struct ObservationWriter {
     triggers_displayed: u64,
     origin_us: Option<u64>,
     last_us: Option<u64>,
+    geometry: Option<DeviceGeometry>,
+    blueprint: BlueprintState,
+    sensor_timeline_logged: bool,
     first_flushed: bool,
     visual_duration_us: u64,
     visuals: Option<EventVisualizer>,
     visuals_attempted: bool,
     descriptive: display::DescriptiveViews,
+    roi_session: roi::RoiSession,
+    kinematics: kinematics::KinematicsSession,
 }
 
 impl ObservationWriter {
@@ -328,7 +427,7 @@ impl ObservationWriter {
     }
 
     fn receive(&mut self, record: SensorRecord, context: ScanContext) -> Result<(), String> {
-        self.ensure_visuals(context.geometry)?;
+        self.ensure_geometry(context.geometry)?;
         match &record {
             SensorRecord::Event(event) => {
                 if self.coverage.contains(event.t_us) {
@@ -351,36 +450,58 @@ impl ObservationWriter {
             SensorRecord::Event(event) => {
                 self.descriptive
                     .receive(&self.rec, event, context.geometry)?;
-                if self.coverage.contains(event.t_us)
-                    && let Some(visuals) = self.visuals.as_mut()
-                {
-                    visuals.receive_event(&self.rec, event)?;
+                if self.coverage.contains(event.t_us) {
+                    self.sensor_timeline_logged = true;
+                    self.kinematics.receive_event(&self.rec, event)?;
+                    if let Some(visuals) = self.visuals.as_mut() {
+                        visuals.receive_event(&self.rec, event)?;
+                    }
                 }
                 self.origin_us.get_or_insert(event.t_us);
                 let polarity = usize::from(event.on);
                 let index = self.polarity_seen[polarity];
                 self.polarity_seen[polarity] += 1;
                 self.seen += 1;
-                if self.coverage.contains(event.t_us) && index.is_multiple_of(self.coverage.stride)
-                {
-                    if self.polarity_displayed[polarity] + self.polarity_buffered[polarity]
-                        >= MAX_DISPLAYED_EVENTS_PER_POLARITY
+                if self.roi_session.filters_primary_raw_stream() {
+                    if self.coverage.contains(event.t_us)
+                        && self.roi_session.receive_event(&self.rec, event)?
                     {
-                        return Err(format!(
-                            "Displayed coverage exceeds the {MAX_DISPLAYED_EVENTS_PER_POLARITY}-event capacity per polarity at stride {}. Increase the stride or narrow the interval; the original MCAP is unchanged and this observation is incomplete.",
-                            self.coverage.stride
-                        ));
-                    }
-                    let bin = event.t_us / RAW_EVENT_BIN_US;
-                    if self.raw_bin_index.is_some_and(|current| current != bin) {
-                        self.flush_events()?;
-                    }
-                    self.raw_bin_index = Some(bin);
-                    if self.events.len() < MAX_RAW_POINTS_PER_BIN {
+                        let first_buffered =
+                            *self.first_buffered_event_us.get_or_insert(event.t_us);
                         self.polarity_buffered[polarity] += 1;
                         self.events.push(event);
-                    } else {
-                        self.raw_bin_clipped = true;
+                        if self.events.len() >= BATCH_ROWS
+                            || (!self.first_flushed
+                                && event.t_us.saturating_sub(first_buffered) >= FIRST_FLUSH_SPAN_US)
+                        {
+                            self.flush_events()?;
+                        }
+                    }
+                } else {
+                    if self.coverage.contains(event.t_us) {
+                        let _ = self.roi_session.receive_event(&self.rec, event)?;
+                    }
+                    if self.coverage.contains(event.t_us)
+                        && index.is_multiple_of(self.coverage.stride)
+                    {
+                        if self.polarity_displayed[polarity] + self.polarity_buffered[polarity]
+                            >= MAX_DISPLAYED_EVENTS_PER_POLARITY
+                        {
+                            return Err(format!(
+                                "Displayed coverage exceeds the {MAX_DISPLAYED_EVENTS_PER_POLARITY}-event capacity per polarity at stride {}. Increase the stride or narrow the interval; the original MCAP is unchanged and this observation is incomplete.",
+                                self.coverage.stride
+                            ));
+                        }
+                        let first_buffered =
+                            *self.first_buffered_event_us.get_or_insert(event.t_us);
+                        self.polarity_buffered[polarity] += 1;
+                        self.events.push(event);
+                        if self.events.len() >= BATCH_ROWS
+                            || (!self.first_flushed
+                                && event.t_us.saturating_sub(first_buffered) >= FIRST_FLUSH_SPAN_US)
+                        {
+                            self.flush_events()?;
+                        }
                     }
                 }
             }
@@ -388,6 +509,8 @@ impl ObservationWriter {
                 self.origin_us.get_or_insert(trigger.t_us);
                 self.trigger_count += 1;
                 if self.coverage.contains(trigger.t_us) {
+                    self.kinematics.receive_trigger(trigger)?;
+                    self.roi_session.receive_trigger(&self.rec, trigger)?;
                     if let Some(visuals) = self.visuals.as_mut() {
                         visuals.receive_trigger(
                             &self.rec,
@@ -413,7 +536,35 @@ impl ObservationWriter {
         Ok(())
     }
 
-    fn ensure_visuals(&mut self, geometry: Option<super::DeviceGeometry>) -> Result<(), String> {
+    fn ensure_geometry(&mut self, geometry: Option<DeviceGeometry>) -> Result<(), String> {
+        let Some(geometry) = geometry else {
+            return Ok(());
+        };
+        if self.geometry.is_none() && geometry.width > 0 && geometry.height > 0 {
+            self.roi_session.ensure_geometry(&self.rec, geometry)?;
+            self.kinematics.ensure_geometry(&self.rec, geometry)?;
+            self.geometry = Some(geometry);
+            self.rec
+                .log_static(
+                    "events/raw/plane/sensor_frame",
+                    &LineStrips2D::new([sensor_frame_2d(geometry)])
+                        .with_colors([Color::from_rgb(96, 108, 128)])
+                        .with_radii([Radius::new_ui_points(1.0)]),
+                )
+                .map_err(|error| format!("Cannot log 2D sensor frame: {error}"))?;
+            self.rec
+                .log_static(
+                    "events/raw/cursor_frame",
+                    &LineStrips3D::new([sensor_frame_3d(geometry, 0.0)])
+                        .with_colors([Color::from_rgb(220, 228, 240)])
+                        .with_radii([Radius::new_ui_points(1.5)]),
+                )
+                .map_err(|error| format!("Cannot log 3D cursor sensor frame: {error}"))?;
+        }
+        self.ensure_visuals(Some(geometry))
+    }
+
+    fn ensure_visuals(&mut self, geometry: Option<DeviceGeometry>) -> Result<(), String> {
         if self.visuals.is_some() || self.visuals_attempted {
             return Ok(());
         }
@@ -467,44 +618,12 @@ impl ObservationWriter {
     }
 
     fn flush_events(&mut self) -> Result<(), String> {
+        self.roi_session.flush(&self.rec)?;
         if self.events.is_empty() {
-            self.raw_bin_index = None;
+            self.first_buffered_event_us = None;
             return Ok(());
         }
-        let bin_index = self
-            .raw_bin_index
-            .take()
-            .unwrap_or(self.events[0].t_us / RAW_EVENT_BIN_US);
-        let bin_start = bin_index.saturating_mul(RAW_EVENT_BIN_US);
-        let clear_time = bin_start.saturating_sub(1);
         let origin = self.origin_us.unwrap_or(0);
-        let clear_time_micros = i64::try_from(clear_time)
-            .map_err(|error| format!("Sensor bin clear exceeds timeline range: {error}"))?;
-        let clear_time_nanos = clear_time_micros
-            .checked_mul(1000)
-            .ok_or_else(|| "Sensor bin clear exceeds duration timeline range".to_owned())?;
-        self.rec.set_time(
-            SENSOR_MICROSECONDS,
-            TimeCell::from_sequence(clear_time_micros),
-        );
-        self.rec.set_time(
-            SENSOR_TIMELINE,
-            TimeCell::from_duration_nanos(clear_time_nanos),
-        );
-        for suffix in ["on", "off"] {
-            self.rec
-                .log(
-                    format!("events/raw/plane/{suffix}"),
-                    &Points2D::clear_fields(),
-                )
-                .map_err(|error| format!("Cannot clear spatial events: {error}"))?;
-            self.rec
-                .log(
-                    format!("events/raw/xy_time/{suffix}"),
-                    &Points3D::clear_fields(),
-                )
-                .map_err(|error| format!("Cannot clear spatiotemporal events: {error}"))?;
-        }
         for on in [true, false] {
             let events = self
                 .events
@@ -528,7 +647,7 @@ impl ObservationWriter {
                         .map(|event| [f32::from(event.x), f32::from(event.y)]),
                 )
                 .with_colors(std::iter::repeat_n(color, count))
-                .with_radii(std::iter::repeat_n(1.0_f32, count))
+                .with_radii(std::iter::repeat_n(Radius::new_ui_points(1.5), count))
                 .columns_of_unit_batches()
                 .map_err(|error| format!("Cannot encode spatial events: {error}"))?;
             self.rec
@@ -543,11 +662,11 @@ impl ObservationWriter {
                     [
                         f32::from(event.x),
                         f32::from(event.y),
-                        ((i128::from(event.t_us) - i128::from(origin)) as f64 / 1000.0) as f32,
+                        relative_ms(origin, event.t_us),
                     ]
                 }))
                 .with_colors(std::iter::repeat_n(color, count))
-                .with_radii(std::iter::repeat_n(1.0_f32, count))
+                .with_radii(std::iter::repeat_n(Radius::new_ui_points(2.0), count))
                 .columns_of_unit_batches()
                 .map_err(|error| format!("Cannot encode spatiotemporal events: {error}"))?;
             self.rec
@@ -559,13 +678,47 @@ impl ObservationWriter {
                 .map_err(|error| format!("Cannot stream spatiotemporal events: {error}"))?;
             self.polarity_displayed[usize::from(on)] += count as u64;
         }
+        log_space_time_transforms(
+            &self.rec,
+            &mut self.last_space_time_transform_us,
+            origin,
+            self.events.iter().map(|event| event.t_us),
+        )?;
+        if let Some(geometry) = self.geometry {
+            let mut frame_times = Vec::new();
+            let mut strips = Vec::new();
+            for event in &self.events {
+                if self
+                    .last_space_time_frame_us
+                    .is_none_or(|last| event.t_us.saturating_sub(last) >= SPACE_TIME_FRAME_STEP_US)
+                {
+                    self.last_space_time_frame_us = Some(event.t_us);
+                    frame_times.push(event.t_us);
+                    strips.push(sensor_frame_3d(geometry, relative_ms(origin, event.t_us)));
+                }
+            }
+            if !frame_times.is_empty() {
+                let count = frame_times.len();
+                let frames = LineStrips3D::update_fields()
+                    .with_strips(strips)
+                    .with_colors(std::iter::repeat_n(Color::from_rgb(96, 108, 128), count))
+                    .with_radii(std::iter::repeat_n(Radius::new_ui_points(1.0), count))
+                    .columns_of_unit_batches()
+                    .map_err(|error| format!("Cannot encode 3D sensor frames: {error}"))?;
+                self.rec
+                    .send_columns(
+                        "events/raw/xy_time/sensor_frame",
+                        times(frame_times)?,
+                        frames,
+                    )
+                    .map_err(|error| format!("Cannot stream 3D sensor frames: {error}"))?;
+            }
+        }
         self.displayed += self.events.len() as u64;
         self.polarity_buffered = [0; 2];
         self.events.clear();
-        if self.raw_bin_clipped {
-            self.raw_bins_clipped = self.raw_bins_clipped.saturating_add(1);
-            self.raw_bin_clipped = false;
-        }
+        self.first_buffered_event_us = None;
+        self.sensor_timeline_logged = true;
         self.flush_first()
     }
 
@@ -573,6 +726,12 @@ impl ObservationWriter {
         if self.triggers.is_empty() {
             return Ok(());
         }
+        let origin = self.origin_us.unwrap_or(0);
+        let trigger_times = self
+            .triggers
+            .iter()
+            .map(|edge| edge.t_us)
+            .collect::<Vec<_>>();
         let columns = TextLog::update_fields()
             .with_many_text(self.triggers.iter().map(|edge| {
                 format!(
@@ -585,13 +744,59 @@ impl ObservationWriter {
         self.rec
             .send_columns(
                 "triggers/raw/edges",
-                times(self.triggers.iter().map(|edge| edge.t_us))?,
+                times(trigger_times.iter().copied())?,
                 columns,
             )
             .map_err(|error| format!("Cannot stream recorded trigger edges: {error}"))?;
+        log_space_time_transforms(
+            &self.rec,
+            &mut self.last_space_time_transform_us,
+            origin,
+            trigger_times.iter().copied(),
+        )?;
+        if let Some(geometry) = self.geometry {
+            let count = trigger_times.len();
+            let planes = LineStrips3D::update_fields()
+                .with_strips(
+                    trigger_times
+                        .iter()
+                        .map(|time_us| sensor_frame_3d(geometry, relative_ms(origin, *time_us))),
+                )
+                .with_colors(std::iter::repeat_n(Color::from_rgb(255, 235, 120), count))
+                .with_radii(std::iter::repeat_n(Radius::new_ui_points(1.5), count))
+                .columns_of_unit_batches()
+                .map_err(|error| format!("Cannot encode 3D trigger planes: {error}"))?;
+            self.rec
+                .send_columns(
+                    "events/raw/xy_time/trigger_planes",
+                    times(trigger_times)?,
+                    planes,
+                )
+                .map_err(|error| format!("Cannot stream 3D trigger planes: {error}"))?;
+        }
         self.triggers_displayed += self.triggers.len() as u64;
         self.triggers.clear();
+        self.sensor_timeline_logged = true;
         self.flush_first()
+    }
+
+    fn ensure_blueprint_sent(&mut self, has_sensor_timeline: bool) -> Result<(), String> {
+        if !self.blueprint.mark_sent(has_sensor_timeline) {
+            return Ok(());
+        }
+        let roi_context = self.roi_session.blueprint_info();
+        let kinematics_context = self.kinematics.blueprint_info();
+        send_blueprint(
+            &self.rec,
+            has_sensor_timeline,
+            self.geometry,
+            roi_context,
+            kinematics_context,
+        )?;
+        self.rec
+            .flush_with_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("Cannot flush observation blueprint: {error}"))?;
+        Ok(())
     }
 
     fn flush_first(&mut self) -> Result<(), String> {
@@ -600,33 +805,86 @@ impl ObservationWriter {
                 .flush_with_timeout(Duration::from_secs(5))
                 .map_err(|error| format!("Cannot flush initial observations: {error}"))?;
             self.first_flushed = true;
+            self.ensure_blueprint_sent(self.sensor_timeline_logged)?;
         }
         Ok(())
     }
 }
 
-fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
-    use rerun::datatypes::{TimeRange, TimeRangeBoundary};
+fn log_space_time_transforms(
+    rec: &RecordingStream,
+    last_transform_us: &mut Option<u64>,
+    origin: u64,
+    timestamps: impl IntoIterator<Item = u64>,
+) -> Result<(), String> {
+    let mut transform_times = Vec::new();
+    let mut translations = Vec::new();
+    let mut last_seen = None;
+    for time_us in timestamps {
+        last_seen = Some(time_us);
+        if last_transform_us
+            .is_none_or(|last| time_us.saturating_sub(last) >= SPACE_TIME_TRANSFORM_STEP_US)
+        {
+            *last_transform_us = Some(time_us);
+            transform_times.push(time_us);
+            translations.push([0.0_f32, 0.0_f32, -relative_ms(origin, time_us)]);
+        }
+    }
+    if let Some(last_us) = last_seen
+        && last_transform_us.is_none_or(|last| last_us > last)
+    {
+        *last_transform_us = Some(last_us);
+        transform_times.push(last_us);
+        translations.push([0.0_f32, 0.0_f32, -relative_ms(origin, last_us)]);
+    }
+    if transform_times.is_empty() {
+        return Ok(());
+    }
+    let transforms = Transform3D::update_fields()
+        .with_many_translation(translations)
+        .columns_of_unit_batches()
+        .map_err(|error| format!("Cannot encode 3D space-time cursor transforms: {error}"))?;
+    rec.send_columns("events/raw/xy_time", times(transform_times)?, transforms)
+        .map_err(|error| format!("Cannot stream 3D space-time cursor transforms: {error}"))
+}
+
+fn send_blueprint(
+    rec: &RecordingStream,
+    has_sensor_timeline: bool,
+    geometry: Option<DeviceGeometry>,
+    roi_context: Option<roi::RoiBlueprintInfo>,
+    kinematics_context: Option<kinematics::KinematicsBlueprintInfo>,
+) -> Result<(), String> {
+    use rerun::datatypes::{Range1D, Range2D, TimeInt, TimeRange, TimeRangeBoundary};
     use rerun::external::re_sdk_types::blueprint::{
-        archetypes::VisibleTimeRanges, components::VisibleTimeRange,
+        archetypes::{SpatialInformation, VisibleTimeRanges, VisualBounds2D},
+        components::VisibleTimeRange,
     };
     let application_id = rec
         .store_info()
         .ok_or_else(|| "Observation recording is unavailable for its blueprint.".to_owned())?
         .application_id()
         .clone();
-    let plane: ContainerLike = Spatial2DView::new("Raw events · ON orange · OFF cyan")
+    let blueprint_path = |view: &ContainerLike| match view {
+        ContainerLike::View(view) => view.blueprint_path(),
+        _ => unreachable!(),
+    };
+    let overview_space_time: ContainerLike =
+        Spatial3DView::new("Space-time · x, y px · z ms (±250 ms)")
+            .with_origin("events/raw")
+            .with_contents(["events/raw/xy_time/**", "events/raw/cursor_frame"])
+            .into();
+    let overview_space_time_path = blueprint_path(&overview_space_time);
+    let plane: ContainerLike = Spatial2DView::new("Raw events · ON orange · OFF cyan (last 50 ms)")
         .with_origin("events/raw/plane")
         .with_contents(["events/raw/plane/**"])
         .into();
-    let space_time: ContainerLike = Spatial3DView::new("Space-time · z in milliseconds")
-        .with_origin("events/raw/xy_time")
-        .with_contents(["events/raw/xy_time/**"])
+    let plane_path = blueprint_path(&plane);
+    let space_time: ContainerLike = Spatial3DView::new("Space-time · x, y px · z ms (±250 ms)")
+        .with_origin("events/raw")
+        .with_contents(["events/raw/xy_time/**", "events/raw/cursor_frame"])
         .into();
-    let paths: [EntityPath; 2] = [&plane, &space_time].map(|view| match view {
-        ContainerLike::View(view) => view.blueprint_path(),
-        _ => unreachable!(),
-    });
+    let space_time_path = blueprint_path(&space_time);
     let overview = Vertical::new([
         Horizontal::new([
             Spatial2DView::new("Activity · events/cell/50 ms")
@@ -635,7 +893,9 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
             Spatial2DView::new("Last-event age · ms")
                 .with_origin("events/inspection/age_ms")
                 .into(),
+            overview_space_time,
         ])
+        .with_name("Spatial activity and space-time")
         .into(),
         Horizontal::new([
             TimeSeriesView::new("Event rate · events/s")
@@ -647,6 +907,7 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
                 .with_contents(["events/inspection/counts/**"])
                 .into(),
         ])
+        .with_name("Temporal rates and counts")
         .into(),
     ])
     .with_name("Overview");
@@ -677,6 +938,18 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
             .into(),
     ])
     .with_name("Timing");
+    let contact = Vertical::new([
+        TimeSeriesView::new("Piezo pin voltage · mV (device clock)")
+            .with_origin("piezo/voltage_mv")
+            .with_contents(["piezo/voltage_mv"])
+            .into(),
+        TextLogView::new("Piezo status and onset candidates")
+            .with_origin("piezo")
+            .with_contents(["piezo/status", "piezo/onsets"])
+            .into(),
+    ])
+    .with_row_shares([2.0, 1.0])
+    .with_name("Contact");
     let frames = Vertical::new([
         Horizontal::new([
             Spatial2DView::new("Full-resolution ON event frame · log1p intensity")
@@ -715,11 +988,14 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
             .into(),
     ])
     .with_name("Time surface");
+    let voxel_map: ContainerLike =
+        Spatial3DView::new("Spatiotemporal voxel volume · x, y px · z ms")
+            .with_origin("events/voxel/map")
+            .into();
+    let voxel_map_path = blueprint_path(&voxel_map);
     let voxel = Vertical::new([
         Horizontal::new([
-            Spatial3DView::new("Spatiotemporal voxel volume · z is time-bin index")
-                .with_origin("events/voxel/map")
-                .into(),
+            voxel_map,
             TensorView::new("Voxel tensor · bins × height × width")
                 .with_origin("events/voxel/tensor")
                 .into(),
@@ -750,18 +1026,21 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
             .into(),
     ])
     .with_name("Age / density / rate");
-    let triggers = Vertical::new([
-        Spatial3DView::new("Trigger-aligned XY-time windows · montage separated along Y")
+    let trigger_windows_view: ContainerLike =
+        Spatial3DView::new("Trigger-aligned XY-time windows · montage separated along +Y")
             .with_origin("events/trigger_windows")
             .with_contents(["events/trigger_windows/**"])
-            .into(),
+            .into();
+    let trigger_windows_path = blueprint_path(&trigger_windows_view);
+    let triggers = Vertical::new([
+        trigger_windows_view,
         TextLogView::new("Trigger window completeness, clipping and montage offset")
             .with_origin("events/trigger_windows")
             .with_contents(["events/trigger_windows/**"])
             .into(),
     ])
     .with_name("Trigger windows");
-    let limits: ContainerLike = Vertical::new([
+    let mut limit_views: Vec<ContainerLike> = vec![
         TextLogView::new("Visual entity layout, formulas and sampling limits")
             .with_origin("events/visuals/info")
             .into(),
@@ -771,17 +1050,292 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
         TextLogView::new("Descriptive display and inspection limits")
             .with_origin("recording/display")
             .into(),
-    ])
-    .with_name("Limits")
-    .into();
+    ];
+    let mut roi_cube_paths = Vec::new();
+    let mut kinematics_surface_paths = Vec::new();
+    let mut kinematics_patch_paths = Vec::new();
+    let mut kinematics_collapse_path = None;
+    let mut tabs: Vec<ContainerLike> = Vec::new();
+    if let Some(kctx) = kinematics_context {
+        let bin_label = if kctx.bin_us == 1_000 {
+            "1 ms".to_owned()
+        } else if kctx.bin_us.is_multiple_of(1_000) {
+            format!("{} ms", kctx.bin_us / 1_000)
+        } else {
+            format!("{} µs", kctx.bin_us)
+        };
+        let flow_field: ContainerLike = Spatial2DView::new(format!(
+            "Event-native speckle flow · {}×{} px · SAE + velocity vectors ({bin_label})",
+            kctx.analysis_region.width_px(),
+            kctx.analysis_region.height_px(),
+        ))
+        .with_origin("kinematics/flow_field")
+        .with_contents(["kinematics/flow_field/**"])
+        .into();
+        kinematics_surface_paths.push(blueprint_path(&flow_field));
+        let spatial_dist: ContainerLike =
+            Spatial2DView::new("Spatial distribution · beam-normalised coherence & 2σ footprint")
+                .with_origin("kinematics/spatial")
+                .with_contents(["kinematics/spatial/**"])
+                .into();
+        kinematics_surface_paths.push(blueprint_path(&spatial_dist));
+        let speckle_flow_tab = Vertical::new([
+            Horizontal::new([flow_field, spatial_dist])
+                .with_column_shares([1.25, 1.0])
+                .with_name("Event-native flow field and spatial distribution")
+                .into(),
+            Horizontal::new([
+                TimeSeriesView::new(format!(
+                    "{bin_label} event & coherent flow rate · kEvents/s"
+                ))
+                .with_origin("kinematics/rates")
+                .with_contents(["kinematics/rates/**"])
+                .into(),
+                Vertical::new([
+                    TimeSeriesView::new(format!(
+                        "{bin_label} speckle rate derivative · d(same-pol)/dt"
+                    ))
+                    .with_origin("kinematics/derivatives")
+                    .with_contents(["kinematics/derivatives/**"])
+                    .into(),
+                    TimeSeriesView::new(format!(
+                        "{bin_label} flow acceleration & boiling rate · |dv/dt| & d(boil)/dt"
+                    ))
+                    .with_origin("kinematics/kinematic_deriv")
+                    .with_contents(["kinematics/kinematic_deriv/**"])
+                    .into(),
+                ])
+                .with_name("Speckle change derivatives")
+                .into(),
+                TimeSeriesView::new(format!(
+                    "{bin_label} speckle velocity · SAE vs ZNCC (px/ms)"
+                ))
+                .with_origin("kinematics/velocity")
+                .with_contents(["kinematics/velocity/**"])
+                .into(),
+            ])
+            .with_column_shares([1.0, 1.15, 1.0])
+            .with_name("Millisecond flow, derivatives and velocity")
+            .into(),
+        ])
+        .with_row_shares([1.15, 1.0])
+        .with_name(format!("Speckle Flow ({bin_label})"));
+        tabs.push(speckle_flow_tab.into());
+
+        let patch_dim = format!(
+            "{}×{} px",
+            kctx.patch_roi.width_px(),
+            kctx.patch_roi.height_px()
+        );
+        let fps30_view: ContainerLike = Spatial2DView::new(format!(
+            "Simulated 30 fps (33.3 ms) · {patch_dim} · motion-blurred"
+        ))
+        .with_origin("kinematics/frames_vs_events/fps30")
+        .into();
+        kinematics_patch_paths.push(blueprint_path(&fps30_view));
+        let fps100_view: ContainerLike = Spatial2DView::new(format!(
+            "Simulated 100 fps (10 ms) · {patch_dim} · past grain ceiling"
+        ))
+        .with_origin("kinematics/frames_vs_events/fps100")
+        .into();
+        kinematics_patch_paths.push(blueprint_path(&fps100_view));
+        let event_native_view: ContainerLike = Spatial2DView::new(format!(
+            "Event-native moving speckles · {patch_dim} · SAE + flow arrows"
+        ))
+        .with_origin("kinematics/frames_vs_events/event_native")
+        .with_contents(["kinematics/frames_vs_events/event_native/**"])
+        .into();
+        kinematics_patch_paths.push(blueprint_path(&event_native_view));
+        let mut compare_top = vec![fps30_view, fps100_view, event_native_view];
+        if let Some(ctx) = roi_context {
+            let window_note = match ctx.timing.cube_mode {
+                roi::CubeMode::StationaryFullInterval => {
+                    format!("full interval · stride {}", ctx.stride)
+                }
+                roi::CubeMode::SlidingWindow { half_window_ns } => {
+                    format!(
+                        "±{} ms sliding · stride {}",
+                        half_window_ns / 1_000_000,
+                        ctx.stride
+                    )
+                }
+            };
+            let region_note = if ctx.automatic {
+                format!(
+                    "{}×{} px (default center)",
+                    ctx.primary.width_px(),
+                    ctx.primary.height_px()
+                )
+            } else {
+                format!("{}×{} px", ctx.primary.width_px(), ctx.primary.height_px())
+            };
+            let roi_cube: ContainerLike = Spatial3DView::new(format!(
+                "Moving speckle ribbons (x, y, t) · {region_note} · {window_note}",
+            ))
+            .with_origin("roi/primary/cube")
+            .with_contents(["roi/primary/cube/**"])
+            .into();
+            roi_cube_paths.push(blueprint_path(&roi_cube));
+            compare_top.push(roi_cube);
+        }
+        let collapse_view: ContainerLike =
+            Spatial2DView::new("Inter-slice correlation collapse · r(Δt) across 1–33 ms")
+                .with_origin("kinematics/frames_vs_events/collapse")
+                .with_contents(["kinematics/frames_vs_events/collapse/**"])
+                .into();
+        kinematics_collapse_path = Some(blueprint_path(&collapse_view));
+        let why_not_frames_tab = Vertical::new([
+            Horizontal::new(compare_top)
+                .with_name("Frame cameras vs event-native moving speckles")
+                .into(),
+            Horizontal::new([
+                collapse_view,
+                TextLogView::new("Why frames fail · correlation, continuity & bandwidth")
+                    .with_origin("kinematics/frames_vs_events/summary")
+                    .into(),
+            ])
+            .with_column_shares([1.2, 1.0])
+            .with_name("Quantitative frame collapse and bandwidth proof")
+            .into(),
+        ])
+        .with_row_shares([1.25, 1.0])
+        .with_name("Why Not Frames?");
+        tabs.push(why_not_frames_tab.into());
+
+        let nyq = kctx.nyquist_hz;
+        let motion_tab = Vertical::new([
+            Horizontal::new([
+                Spatial2DView::new(format!(
+                    "Unsigned rate spectrogram · 0–{nyq:.0} Hz (2f₀ speed peaks)"
+                ))
+                .with_origin("kinematics/spectrum/unsigned")
+                .with_contents(["kinematics/spectrum/unsigned/**"])
+                .into(),
+                Spatial2DView::new(format!(
+                    "Signed velocity spectrogram · 0–{nyq:.0} Hz (true f₀)"
+                ))
+                .with_origin("kinematics/spectrum/signed")
+                .with_contents(["kinematics/spectrum/signed/**"])
+                .into(),
+            ])
+            .with_name("Vibration spectrograms (unsigned vs signed flow)")
+            .into(),
+            Horizontal::new([
+                TimeSeriesView::new("Instantaneous frequency · signed f₀ vs unsigned 2f₀ (Hz)")
+                    .with_origin("kinematics/motion/frequency")
+                    .with_contents(["kinematics/motion/frequency/**"])
+                    .into(),
+                TimeSeriesView::new("Optical kinematic amplitude · integrated displacement (px)")
+                    .with_origin("kinematics/motion/amplitude")
+                    .with_contents(["kinematics/motion/amplitude/**"])
+                    .into(),
+            ])
+            .with_name("Vibration frequency and optical amplitude")
+            .into(),
+            Horizontal::new([
+                Vertical::new([
+                    TimeSeriesView::new(
+                        "Spatial motion mode · coherence R, boiling, vibration share",
+                    )
+                    .with_origin("kinematics/motion/modes")
+                    .with_contents(["kinematics/motion/modes/**"])
+                    .into(),
+                    TimeSeriesView::new("Field operators · divergence & curl (1/ms)")
+                        .with_origin("kinematics/motion/field_ops")
+                        .with_contents(["kinematics/motion/field_ops/**"])
+                        .into(),
+                ])
+                .with_name("Spatial motion mode decomposition")
+                .into(),
+                TextLogView::new("Motion, vibration & spatial summary")
+                    .with_origin("kinematics/motion/summary")
+                    .into(),
+            ])
+            .with_column_shares([1.3, 1.0])
+            .with_name("Motion modes and evidence boundary")
+            .into(),
+        ])
+        .with_row_shares([1.15, 0.9, 1.0])
+        .with_name("Motion & Vibrations");
+        tabs.push(motion_tab.into());
+    }
+    if let Some(ctx) = roi_context {
+        limit_views.insert(
+            0,
+            TextLogView::new("Single-impulse ROI summary, kymograph and raster tracks")
+                .with_origin("roi")
+                .with_contents([
+                    "roi/status",
+                    "roi/primary/kymograph/status",
+                    "roi/primary/raster/status",
+                ])
+                .into(),
+        );
+        if let Some(compare) = ctx.compare {
+            let primary_cmp_cube: ContainerLike = Spatial3DView::new(format!(
+                "Primary ROI · {}×{} @ ({},{})",
+                ctx.primary.width_px(),
+                ctx.primary.height_px(),
+                ctx.primary.x_min,
+                ctx.primary.y_min
+            ))
+            .with_origin("roi/primary/cube")
+            .with_contents(["roi/primary/cube/**"])
+            .into();
+            roi_cube_paths.push(blueprint_path(&primary_cmp_cube));
+            let compare_cmp_cube: ContainerLike = Spatial3DView::new(format!(
+                "Compare ROI · {}×{} @ ({},{})",
+                compare.width_px(),
+                compare.height_px(),
+                compare.x_min,
+                compare.y_min
+            ))
+            .with_origin("roi/compare/cube")
+            .with_contents(["roi/compare/cube/**"])
+            .into();
+            roi_cube_paths.push(blueprint_path(&compare_cmp_cube));
+            let compare_tab = Vertical::new([
+                Horizontal::new([primary_cmp_cube, compare_cmp_cube])
+                    .with_name("Primary vs Compare 3D impulse cubes")
+                    .into(),
+                Horizontal::new([
+                    Spatial2DView::new("Primary X–time kymograph")
+                        .with_origin("roi/primary/kymograph/x_time")
+                        .with_contents(["roi/primary/kymograph/x_time/**"])
+                        .into(),
+                    Spatial2DView::new("Compare X–time kymograph")
+                        .with_origin("roi/compare/kymograph/x_time")
+                        .with_contents(["roi/compare/kymograph/x_time/**"])
+                        .into(),
+                ])
+                .with_name("Primary vs Compare kymographs")
+                .into(),
+                Horizontal::new([
+                    TimeSeriesView::new("Primary vs Compare total rate · events/s")
+                        .with_origin("roi")
+                        .with_contents(["roi/primary/rates/total", "roi/compare/rates/total"])
+                        .into(),
+                    TextLogView::new("ROI comparison summary")
+                        .with_origin("roi/status")
+                        .into(),
+                ])
+                .with_name("Rate comparison and summary")
+                .into(),
+            ])
+            .with_name("ROI vs Compare");
+            tabs.push(compare_tab.into());
+        }
+    }
+    let limits: ContainerLike = Vertical::new(limit_views).with_name("Limits").into();
     let details = TextLogView::new("Recording details")
         .with_origin("recording")
         .with_contents(["recording/**"]);
-    let blueprint = Blueprint::new(Tabs::new([
+    tabs.extend([
         overview.into(),
         raw.into(),
         polarity.into(),
         timing.into(),
+        contact.into(),
         frames.into(),
         surface.into(),
         voxel.into(),
@@ -789,10 +1343,13 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
         triggers.into(),
         limits,
         details.into(),
-    ]))
-    .with_auto_layout(false)
-    .with_auto_views(false)
-    .with_time_panel(TimePanel::new().with_timeline(SENSOR_TIMELINE));
+    ]);
+    let mut blueprint = Blueprint::new(Tabs::new(tabs))
+        .with_auto_layout(false)
+        .with_auto_views(false);
+    if has_sensor_timeline {
+        blueprint = blueprint.with_time_panel(TimePanel::new().with_timeline(SENSOR_TIMELINE));
+    }
     let (collector, storage) = RecordingStreamBuilder::new(application_id.clone())
         .memory()
         .map_err(|error| format!("Cannot initialise observation blueprint: {error}"))?;
@@ -817,17 +1374,107 @@ fn send_blueprint(rec: &RecordingStream) -> Result<(), String> {
         .blueprint()
         .memory()
         .map_err(|error| format!("Cannot initialise temporal view properties: {error}"))?;
-    let range = VisibleTimeRanges::new([VisibleTimeRange(rerun::datatypes::VisibleTimeRange {
-        timeline: SENSOR_TIMELINE.into(),
-        range: TimeRange {
-            start: TimeRangeBoundary::Infinite,
-            end: TimeRangeBoundary::Infinite,
-        },
-    })]);
-    for path in paths {
+    if has_sensor_timeline {
+        let plane_range =
+            VisibleTimeRanges::new([VisibleTimeRange(rerun::datatypes::VisibleTimeRange {
+                timeline: SENSOR_TIMELINE.into(),
+                range: TimeRange {
+                    start: TimeRangeBoundary::CursorRelative(TimeInt(-RAW_PLANE_TRAIL_NS)),
+                    end: TimeRangeBoundary::CursorRelative(TimeInt(0)),
+                },
+            })]);
         properties
-            .log_static(format!("{path}/VisibleTimeRanges"), &range)
-            .map_err(|error| format!("Cannot set coordinated temporal queries: {error}"))?;
+            .log_static(format!("{plane_path}/VisibleTimeRanges"), &plane_range)
+            .map_err(|error| format!("Cannot set 2D temporal range: {error}"))?;
+        let space_time_range =
+            VisibleTimeRanges::new([VisibleTimeRange(rerun::datatypes::VisibleTimeRange {
+                timeline: SENSOR_TIMELINE.into(),
+                range: TimeRange {
+                    start: TimeRangeBoundary::CursorRelative(TimeInt(-SPACE_TIME_HALF_WINDOW_NS)),
+                    end: TimeRangeBoundary::CursorRelative(TimeInt(SPACE_TIME_HALF_WINDOW_NS)),
+                },
+            })]);
+        for path in [&overview_space_time_path, &space_time_path] {
+            properties
+                .log_static(format!("{path}/VisibleTimeRanges"), &space_time_range)
+                .map_err(|error| format!("Cannot set 3D space-time temporal range: {error}"))?;
+        }
+        if let Some(ctx) = roi_context {
+            let roi_cube_range =
+                VisibleTimeRanges::new([VisibleTimeRange(rerun::datatypes::VisibleTimeRange {
+                    timeline: SENSOR_TIMELINE.into(),
+                    range: match ctx.timing.cube_mode {
+                        roi::CubeMode::StationaryFullInterval => TimeRange {
+                            start: TimeRangeBoundary::Infinite,
+                            end: TimeRangeBoundary::Infinite,
+                        },
+                        roi::CubeMode::SlidingWindow { half_window_ns } => TimeRange {
+                            start: TimeRangeBoundary::CursorRelative(TimeInt(-half_window_ns)),
+                            end: TimeRangeBoundary::CursorRelative(TimeInt(half_window_ns)),
+                        },
+                    },
+                })]);
+            for path in &roi_cube_paths {
+                properties
+                    .log_static(format!("{path}/VisibleTimeRanges"), &roi_cube_range)
+                    .map_err(|error| format!("Cannot set ROI 3D cube temporal range: {error}"))?;
+            }
+        }
+    }
+    if let Some(geometry) = geometry
+        && geometry.width > 0
+        && geometry.height > 0
+    {
+        let bounds = VisualBounds2D::new(Range2D {
+            x_range: Range1D([-0.5, f64::from(geometry.width) - 0.5]),
+            y_range: Range1D([-0.5, f64::from(geometry.height) - 0.5]),
+        });
+        properties
+            .log_static(format!("{plane_path}/VisualBounds2D"), &bounds)
+            .map_err(|error| format!("Cannot set 2D sensor visual bounds: {error}"))?;
+    }
+    if let Some(kctx) = kinematics_context {
+        let surface_bounds = VisualBounds2D::new(Range2D {
+            x_range: Range1D([-0.5, f64::from(kctx.surface_width) - 0.5]),
+            y_range: Range1D([-0.5, f64::from(kctx.surface_height) - 0.5]),
+        });
+        for path in &kinematics_surface_paths {
+            properties
+                .log_static(format!("{path}/VisualBounds2D"), &surface_bounds)
+                .map_err(|error| format!("Cannot set kinematics surface visual bounds: {error}"))?;
+        }
+        let patch_bounds = VisualBounds2D::new(Range2D {
+            x_range: Range1D([-0.5, f64::from(kctx.patch_roi.width_px()) - 0.5]),
+            y_range: Range1D([-0.5, f64::from(kctx.patch_roi.height_px()) - 0.5]),
+        });
+        for path in &kinematics_patch_paths {
+            properties
+                .log_static(format!("{path}/VisualBounds2D"), &patch_bounds)
+                .map_err(|error| format!("Cannot set kinematics patch visual bounds: {error}"))?;
+        }
+        if let Some(collapse_path) = &kinematics_collapse_path {
+            let collapse_bounds = VisualBounds2D::new(Range2D {
+                x_range: Range1D([-6.0, 68.0]),
+                y_range: Range1D([-42.0, 42.0]),
+            });
+            properties
+                .log_static(format!("{collapse_path}/VisualBounds2D"), &collapse_bounds)
+                .map_err(|error| format!("Cannot set frame collapse visual bounds: {error}"))?;
+        }
+    }
+    let spatial_info = SpatialInformation::update_fields().with_show_axes(true);
+    for path in [
+        &overview_space_time_path,
+        &space_time_path,
+        &voxel_map_path,
+        &trigger_windows_path,
+    ]
+    .into_iter()
+    .chain(roi_cube_paths.iter())
+    {
+        properties
+            .log_static(format!("{path}/SpatialInformation"), &spatial_info)
+            .map_err(|error| format!("Cannot set 3D spatial axes visibility: {error}"))?;
     }
     for mut message in storage.take() {
         if let LogMsg::ArrowMsg(store, _) = &mut message {
@@ -903,30 +1550,52 @@ fn stream_source_while(
             .map_err(|error| format!("Cannot inspect original MCAP: {error}"))?,
     );
     verify_input_unchanged(input, &file, &identity)?;
+    let stats = source_statistics(input);
     let visual_duration_us = coverage_duration_us(coverage)
-        .or_else(|| source_statistics(input).and_then(|value| value.duration_us))
+        .or_else(|| stats.as_ref().and_then(|value| value.duration_us))
         .unwrap_or(0);
-    send_blueprint(&rec)?;
+    let events_total_estimate = stats.as_ref().map(|statistics| {
+        statistics
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("events_total"))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(statistics.event_upper_bound)
+    });
     display::DescriptiveViews::configure(&rec)?;
+    rec.log_static("events/raw", &ViewCoordinates::RDF())
+        .map_err(|error| format!("Cannot set 3D space-time origin coordinates: {error}"))?;
+    rec.log_static("events/raw/xy_time", &ViewCoordinates::RDF())
+        .map_err(|error| format!("Cannot set 3D space-time view coordinates: {error}"))?;
     rec.log_static("recording/source", &TextLog::new(format!(
-        "Original MCAP: {}\nViewer-owned incremental importer. No Capture preview stream or intermediate recording. Display interval [{}, {}), event stride {} per polarity. Stride 1 is exact selected coverage; larger strides sample uniformly across the whole interval, never an initial prefix. The default whole-recording stride increases above 256 when the validated event total would exceed the display capacity. Displayed rows are capped at {MAX_DISPLAYED_EVENTS_PER_POLARITY} events per polarity and {MAX_DISPLAYED_TRIGGER_EDGES} trigger edges; exceeding capacity fails visibly and requires a narrower interval or larger stride. ON is orange, OFF is cyan. Both views share absolute sensor_time in seconds and exact sensor_time_us. Raw event plane and space-time views are logged as {RAW_EVENT_BIN_US} µs time bins spanning the full validated display interval; each bin contains its sampled points under the selected stride; inspection images remain cursor-selected. The activity map is log-scaled grayscale for display; exact per-window counts remain in events/inspection/counts. Inspection images use a bounded frame cadence so long recordings keep a bounded number of image chunks. X/Y/time z is relative milliseconds, not depth. The Viewer has a 512 MB display-memory limit and may evict older displayed data; the original source remains unchanged. Trigger records are never inferred or joined with events. Integrity is provisional until EOF. Acquisition completion is unknown until completion.pcapmsg is validated; a missing attachment remains legacy_unknown. Physical loading and calibration remain unknown unless present in the original record.", input.display(), coverage.start_us, coverage.end_us_exclusive, coverage.stride)))
+        "Original MCAP: {}\nViewer-owned incremental importer. No Capture preview stream or intermediate recording. Display interval [{}, {}), event stride {} per polarity. Stride 1 is exact selected coverage; larger strides sample uniformly across the whole interval, never an initial prefix. The default whole-recording stride increases above 256 when the validated event total would exceed the display capacity. Displayed rows are capped at {MAX_DISPLAYED_EVENTS_PER_POLARITY} events per polarity and {MAX_DISPLAYED_TRIGGER_EDGES} trigger edges; exceeding capacity fails visibly and requires a narrower interval or larger stride. ON is orange, OFF is cyan. Both views share absolute sensor_time in seconds and exact sensor_time_us. Raw 2D event plane trails the cursor over the last 50 ms within the sensor frame; the 3D space-time view uses RDF coordinates (+x right, +y down in sensor pixels, +z forward in milliseconds relative to the recording's first sensor timestamp) and defaults to a ±250 ms (500 ms total) cursor-centered slab with 100 ms sensor-frame rings and trigger planes. The activity map is log-scaled grayscale for display; exact per-window counts remain in events/inspection/counts. Inspection images use a bounded frame cadence so long recordings keep a bounded number of image chunks. The Viewer has a 512 MB display-memory limit and may evict older displayed data; the original source remains unchanged. Trigger records are never inferred or joined with events. Integrity is provisional until EOF. Acquisition completion is unknown until completion.pcapmsg is validated; a missing attachment remains legacy_unknown. Physical loading and calibration remain unknown unless present in the original record.", input.display(), coverage.start_us, coverage.end_us_exclusive, coverage.stride)))
         .map_err(|error| format!("Cannot log source provenance: {error}"))?;
     rec.log_static(
         "events/visuals/xy_time_status",
         &TextLog::new(
-            "XY-time interpretation: x and y are sensor pixels; z is sensor time relative to the first displayed event in milliseconds. ON is orange, OFF is cyan. The raw plane and space-time views show the full validated display interval under the selected stride; trigger-aligned windows are a separate bounded montage under events/trigger_windows. This view is a derived display sample, not the primary event record.",
+            "XY-time interpretation: RDF coordinates with +x right and +y down in sensor pixels (matching 2D sensor views) and +z forward in milliseconds relative to the recording's first sensor timestamp. ON is orange, OFF is cyan. Default view shows a cursor-centered ±250 ms (500 ms) sliding slab with 100 ms gray sensor-frame rings and yellow trigger planes at recorded trigger timestamps; widen VisibleTimeRanges in the Blueprint panel to view more of the interval. Trigger-aligned windows are a separate bounded montage under events/trigger_windows. This view is a derived display sample, not the primary event record.",
         ),
     )
     .map_err(|error| format!("Cannot describe raw XY-time view: {error}"))?;
-    rec.flush_with_timeout(Duration::from_secs(5))
-        .map_err(|error| format!("Cannot flush initial source information: {error}"))?;
+    let roi_session = roi::RoiSession::new(
+        coverage.roi,
+        coverage.compare_roi,
+        coverage.stride,
+        coverage.start_us,
+        coverage.end_us_exclusive,
+        coverage.anchor_us,
+        visual_duration_us,
+        events_total_estimate,
+    );
+    let kinematics =
+        kinematics::KinematicsSession::new(coverage.roi, visual_duration_us, events_total_estimate);
     let mut writer = ObservationWriter {
         rec,
         coverage,
-        events: Vec::with_capacity(EVENT_BATCH_ROWS),
-        raw_bin_index: None,
-        raw_bin_clipped: false,
-        raw_bins_clipped: 0,
+        events: Vec::with_capacity(BATCH_ROWS),
+        first_buffered_event_us: None,
+        last_space_time_frame_us: None,
+        last_space_time_transform_us: None,
         triggers: Vec::with_capacity(BATCH_ROWS),
         seen: 0,
         polarity_seen: [0; 2],
@@ -937,6 +1606,9 @@ fn stream_source_while(
         triggers_displayed: 0,
         origin_us: None,
         last_us: None,
+        geometry: None,
+        blueprint: BlueprintState::Pending,
+        sensor_timeline_logged: false,
         first_flushed: false,
         visual_duration_us,
         visuals: None,
@@ -945,6 +1617,8 @@ fn stream_source_while(
             coverage,
             image_interval_us(visual_duration_us),
         ),
+        roi_session,
+        kinematics,
     };
     let mut cache = BatchCache::open(identity.clone());
     let result = scan_mcap_visiting(
@@ -961,6 +1635,12 @@ fn stream_source_while(
     writer.flush_events()?;
     writer.flush_triggers()?;
     let display_rec = writer.rec.clone();
+    if writer.kinematics.finish(&display_rec)? {
+        writer.sensor_timeline_logged = true;
+    }
+    if writer.roi_session.finish(&display_rec)? {
+        writer.sensor_timeline_logged = true;
+    }
     writer.descriptive.finish(&display_rec)?;
     if let Some(visuals) = writer.visuals.as_mut() {
         visuals.finish(&display_rec, writer.last_us, None)?;
@@ -974,6 +1654,38 @@ fn stream_source_while(
             )
             .map_err(|error| format!("Cannot report unavailable visualization geometry: {error}"))?;
     }
+    if result.is_ok() {
+        match native_replay::read_piezo_samples(input) {
+            Ok(samples) if !samples.is_empty() => {
+                log_piezo_offline(&display_rec, &samples)?;
+            }
+            Ok(_) => {
+                display_rec
+                    .log_static(
+                        "piezo/status",
+                        &TextLog::new(
+                            "No piezo samples recorded in this MCAP (/piezo/samples channel absent or empty).",
+                        ),
+                    )
+                    .map_err(|error| format!("Cannot log piezo absence: {error}"))?;
+            }
+            Err(error) => {
+                display_rec
+                    .log_static(
+                        "piezo/status",
+                        &TextLog::new(format!("Piezo scan unavailable: {error}")),
+                    )
+                    .map_err(|error| format!("Cannot log piezo scan failure: {error}"))?;
+            }
+        }
+    }
+    if writer.sensor_timeline_logged && !writer.blueprint.is_sent() {
+        writer
+            .rec
+            .flush_with_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("Cannot flush sensor timeline observations: {error}"))?;
+    }
+    writer.ensure_blueprint_sent(writer.sensor_timeline_logged)?;
     let confirmation = result.and_then(|scan| {
         verify_input_unchanged(input, &file, &identity)?;
         Ok(scan)
@@ -989,14 +1701,13 @@ fn stream_source_while(
                 |geometry| format!("{}×{}", geometry.width, geometry.height),
             );
             format!(
-                "Complete source scan. {} original events; {} displayed. {} recorded trigger edges; {} displayed. Trigger channel declared: {}. Geometry: {geometry}. Source SHA-256: {}. Original MCAP unchanged. Available CRCs checked; absent CRCs are not verification. Raw point views use {RAW_EVENT_BIN_US} µs time bins; {} bins exceeded the {MAX_RAW_POINTS_PER_BIN}-point cap. {}",
+                "Complete source scan. {} original events; {} displayed. {} recorded trigger edges; {} displayed. Trigger channel declared: {}. Geometry: {geometry}. Source SHA-256: {}. Original MCAP unchanged. Available CRCs checked; absent CRCs are not verification. {}",
                 scan.stats.events.count,
                 writer.displayed,
                 scan.stats.triggers.count,
                 writer.triggers_displayed,
                 scan.context.trigger_channel_declared,
                 super::hex_digest(&scan.source_sha256),
-                writer.raw_bins_clipped,
                 scan.stats.recording_completion.description()
             )
         }
@@ -1024,6 +1735,102 @@ fn stream_source_while(
     })
 }
 
+fn piezo_onset_device_us(samples: &[PiezoSample]) -> Vec<u64> {
+    if samples.len() < 3 {
+        return Vec::new();
+    }
+    let values: Vec<f64> = samples
+        .iter()
+        .map(|sample| f64::from(sample.raw) / 65_535.0 * 3_300.0)
+        .collect();
+    let median = |input: &[f64]| -> f64 {
+        let mut sorted = input.to_vec();
+        sorted.sort_by(|left, right| left.total_cmp(right));
+        let middle = sorted.len() / 2;
+        if sorted.len().is_multiple_of(2) {
+            (sorted[middle - 1] + sorted[middle]) / 2.0
+        } else {
+            sorted[middle]
+        }
+    };
+    let center = median(&values);
+    let deviations: Vec<f64> = values.iter().map(|value| (value - center).abs()).collect();
+    let threshold = 6.0 * 1.4826 * median(&deviations);
+    if threshold <= 0.0 {
+        return Vec::new();
+    }
+    let rearm_threshold = 2.0 * 1.4826 * median(&deviations);
+    let first_us = samples.first().map_or(0, |sample| sample.device_us);
+    let mut onsets = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut armed = true;
+    for (index, sample) in samples.iter().enumerate() {
+        if sample.device_us.saturating_sub(first_us) < 200_000 {
+            run_start = None;
+            continue;
+        }
+        let deviation = (values[index] - center).abs();
+        if deviation > threshold {
+            if armed {
+                if run_start.is_none() {
+                    run_start = Some(index);
+                }
+                if index - run_start.unwrap() + 1 >= 3 {
+                    onsets.push(samples[run_start.unwrap()].device_us);
+                    run_start = None;
+                    armed = false;
+                }
+            }
+        } else if deviation < rearm_threshold {
+            armed = true;
+            run_start = None;
+        } else {
+            run_start = None;
+        }
+    }
+    onsets
+}
+
+fn log_piezo_offline(rec: &RecordingStream, samples: &[PiezoSample]) -> Result<(), String> {
+    for sample in samples {
+        let sequence = i64::try_from(sample.device_us).map_err(|error| {
+            format!("piezo device time exceeds the pinned Rerun sequence range: {error}")
+        })?;
+        rec.set_time_sequence("piezo_device_time_us", sequence);
+        rec.set_time("piezo_device_time", Duration::from_micros(sample.device_us));
+        let pin_mv = f32::from(sample.raw) / 65_535.0 * 3_300.0;
+        rec.log("piezo/voltage_mv", &Scalars::new([pin_mv]))
+            .map_err(|error| format!("Cannot log piezo voltage: {error}"))?;
+    }
+    let onsets = piezo_onset_device_us(samples);
+    let onset_text = if onsets.is_empty() {
+        "No onset candidates (6 robust sigma, 3 consecutive samples, first 200 ms excluded)."
+            .to_owned()
+    } else {
+        let shown: Vec<String> = onsets.iter().take(100).map(u64::to_string).collect();
+        format!(
+            "{} onset candidate(s) at piezo device_us: {}",
+            onsets.len(),
+            shown.join(", ")
+        )
+    };
+    rec.log_static("piezo/onsets", &TextLog::new(onset_text))
+        .map_err(|error| format!("Cannot log piezo onsets: {error}"))?;
+    rec.log_static(
+        "piezo/status",
+        &TextLog::new(format!(
+            "{} piezo samples; device_us {}..{}; host_mono_ns {}..{}; timeline piezo_device_time_us is the piezo device clock and is not aligned to sensor_time. Pin voltage assumes a 3300 mV ADC reference with no divider applied. MCAP /piezo/samples remains authoritative.",
+            samples.len(),
+            samples.first().map_or(0, |sample| sample.device_us),
+            samples.last().map_or(0, |sample| sample.device_us),
+            samples.first().map_or(0, |sample| sample.host_mono_ns),
+            samples.last().map_or(0, |sample| sample.host_mono_ns),
+        )),
+    )
+    .map_err(|error| format!("Cannot log piezo status: {error}"))?;
+    Ok(())
+}
+
 fn inherited_coverage(input: &Path) -> Result<DisplayCoverage, String> {
     if std::env::var("PROPHESEE_RERUN_SOURCE").ok().as_deref()
         != Some(source_application_id(input)?.as_str())
@@ -1045,6 +1852,24 @@ fn inherited_coverage(input: &Path) -> Result<DisplayCoverage, String> {
         coverage.end_us_exclusive = raw
             .parse()
             .map_err(|error| format!("Invalid display endpoint: {error}"))?;
+    }
+    if let Ok(raw) = std::env::var("PROPHESEE_RERUN_ROI")
+        && !raw.is_empty()
+    {
+        coverage.roi = Some(SpatialRoi::parse(&raw)?);
+    }
+    if let Ok(raw) = std::env::var("PROPHESEE_RERUN_COMPARE_ROI")
+        && !raw.is_empty()
+    {
+        coverage.compare_roi = Some(SpatialRoi::parse(&raw)?);
+    }
+    if let Ok(raw) = std::env::var("PROPHESEE_RERUN_ANCHOR_US")
+        && !raw.is_empty()
+    {
+        coverage.anchor_us = Some(
+            raw.parse()
+                .map_err(|error| format!("Invalid PROPHESEE_RERUN_ANCHOR_US: {error}"))?,
+        );
     }
     coverage.validate()
 }
@@ -1194,11 +2019,23 @@ pub fn open_viewer(
             coverage.end_us_exclusive.to_string(),
         )
         .env("PROPHESEE_RERUN_STRIDE", coverage.stride.to_string())
+        .env_remove("PROPHESEE_RERUN_ROI")
+        .env_remove("PROPHESEE_RERUN_COMPARE_ROI")
+        .env_remove("PROPHESEE_RERUN_ANCHOR_US")
         .env_remove("PROPHESEE_EVENTS_PROGRESS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    if let Some(roi) = coverage.roi {
+        command.env("PROPHESEE_RERUN_ROI", roi.format_compact());
+    }
+    if let Some(compare_roi) = coverage.compare_roi {
+        command.env("PROPHESEE_RERUN_COMPARE_ROI", compare_roi.format_compact());
+    }
+    if let Some(anchor_us) = coverage.anchor_us {
+        command.env("PROPHESEE_RERUN_ANCHOR_US", anchor_us.to_string());
+    }
     if headless {
         command.arg("--headless");
     }
@@ -1296,6 +2133,7 @@ mod tests {
     use mcap::{WriteOptions, Writer as McapWriter, records::Metadata};
     use native_recording::NativeRecorder;
     use native_stream_types::{NativeBatch, NativeDeviceInfo};
+    use rerun::external::re_log_types::EntityPath;
     use std::{
         fs,
         io::BufReader,
@@ -1538,6 +2376,7 @@ mod tests {
             start_us: 9_000_000,
             end_us_exclusive: 9_000_100,
             stride: 1,
+            ..DisplayCoverage::default()
         };
         let (rec, _storage) = RecordingStreamBuilder::new("prime-cancellation-cache")
             .memory()
@@ -1725,6 +2564,7 @@ mod tests {
                 start_us,
                 end_us_exclusive: u128::from(end_us),
                 stride: 1,
+                ..DisplayCoverage::default()
             },
         )
         .unwrap();
@@ -1811,6 +2651,7 @@ mod tests {
                 start_us: 1_000_001,
                 end_us_exclusive: 1_000_005,
                 stride: 1,
+                ..DisplayCoverage::default()
             },
         )
         .unwrap();
@@ -1838,10 +2679,8 @@ mod tests {
         let xy = chunks
             .iter()
             .filter(|chunk| {
-                chunk
-                    .entity_path()
-                    .to_string()
-                    .starts_with("/events/raw/xy_time/")
+                let path = chunk.entity_path().to_string();
+                path == "/events/raw/xy_time/on" || path == "/events/raw/xy_time/off"
             })
             .map(|chunk| {
                 (0..chunk.num_rows())
@@ -1851,7 +2690,7 @@ mod tests {
                                 Points3D::descriptor_positions().component,
                                 row,
                             )
-                            .unwrap()
+                            .and_then(Result::ok)
                             .map_or(0, |positions| positions.len())
                     })
                     .sum::<usize>()
@@ -1887,10 +2726,98 @@ mod tests {
                 (1_000_004, [0.0, 1.0, 0.004])
             ]
         );
-        use rerun::datatypes::TimeRangeBoundary;
+        let has_rdf = chunks
+            .iter()
+            .filter(|chunk| chunk.entity_path() == &EntityPath::from("events/raw/xy_time"))
+            .any(|chunk| {
+                chunk
+                    .component_batch::<rerun::components::ViewCoordinates>(
+                        ViewCoordinates::descriptor_xyz().component,
+                        0,
+                    )
+                    .and_then(Result::ok)
+                    .is_some_and(|coords| {
+                        coords.first().copied() == Some(rerun::components::ViewCoordinates::RDF)
+                    })
+            });
+        assert!(has_rdf, "missing RDF ViewCoordinates on events/raw/xy_time");
+        assert!(
+            chunks.iter().any(|chunk| {
+                chunk.entity_path() == &EntityPath::from("events/raw/plane/sensor_frame")
+            }),
+            "missing 2D sensor frame outline"
+        );
+        assert!(
+            chunks.iter().any(|chunk| {
+                chunk.entity_path() == &EntityPath::from("events/raw/xy_time/sensor_frame")
+            }),
+            "missing 3D sensor frame rings"
+        );
+        assert!(
+            chunks.iter().any(|chunk| {
+                chunk.entity_path() == &EntityPath::from("events/raw/cursor_frame")
+            }),
+            "missing 3D cursor sensor frame at z=0"
+        );
+        let has_cursor_transform = chunks
+            .iter()
+            .filter(|chunk| chunk.entity_path() == &EntityPath::from("events/raw/xy_time"))
+            .any(|chunk| {
+                chunk
+                    .components()
+                    .get(Transform3D::descriptor_translation().component)
+                    .is_some()
+            });
+        assert!(
+            has_cursor_transform,
+            "missing cursor-centering Transform3D on events/raw/xy_time"
+        );
+        assert!(
+            chunks.iter().any(|chunk| {
+                chunk.entity_path() == &EntityPath::from("events/raw/xy_time/trigger_planes")
+            }),
+            "missing 3D trigger planes"
+        );
+        let min_sensor_us = chunks
+            .iter()
+            .filter_map(|chunk| {
+                chunk
+                    .timelines()
+                    .values()
+                    .find(|column| column.name() == SENSOR_MICROSECONDS)
+                    .and_then(|column| column.times_raw().iter().copied().min())
+            })
+            .min()
+            .unwrap();
+        assert_eq!(min_sensor_us, 1_000_001);
+        let messages = decode_messages(&output);
+        let first_sensor_chunk_index = messages
+            .iter()
+            .position(|message| match message {
+                LogMsg::ArrowMsg(_, arrow) => rerun::log::Chunk::from_arrow_msg(arrow)
+                    .ok()
+                    .is_some_and(|chunk| {
+                        chunk
+                            .timelines()
+                            .values()
+                            .any(|column| column.name() == SENSOR_TIMELINE)
+                    }),
+                _ => false,
+            })
+            .expect("sensor_time chunk must be present");
+        let activation_index = messages
+            .iter()
+            .position(|message| matches!(message, LogMsg::BlueprintActivationCommand(_)))
+            .expect("blueprint activation must be present");
+        assert!(
+            first_sensor_chunk_index < activation_index,
+            "first sensor_time chunk ({first_sensor_chunk_index}) must precede blueprint activation ({activation_index})"
+        );
+        use rerun::datatypes::{TimeInt, TimeRangeBoundary};
         use rerun::external::re_sdk_types::blueprint::{
             archetypes::VisibleTimeRanges, components::VisibleTimeRange,
         };
+        let mut visible_ranges = Vec::new();
         for chunk in chunks.iter().filter(|chunk| {
             chunk
                 .entity_path()
@@ -1906,14 +2833,58 @@ mod tests {
                 .unwrap();
             assert_eq!(ranges.len(), 1);
             assert_eq!(ranges[0].0.timeline.as_str(), SENSOR_TIMELINE);
-            assert_eq!(ranges[0].0.range.start, TimeRangeBoundary::Infinite);
-            assert_eq!(ranges[0].0.range.end, TimeRangeBoundary::Infinite);
+            visible_ranges.push((ranges[0].0.range.start, ranges[0].0.range.end));
         }
+        assert_eq!(visible_ranges.len(), 3);
+        assert_eq!(
+            visible_ranges
+                .iter()
+                .filter(|&&(start, end)| {
+                    start == TimeRangeBoundary::CursorRelative(TimeInt(-RAW_PLANE_TRAIL_NS))
+                        && end == TimeRangeBoundary::CursorRelative(TimeInt(0))
+                })
+                .count(),
+            1
+        );
+        assert_eq!(
+            visible_ranges
+                .iter()
+                .filter(|&&(start, end)| {
+                    start == TimeRangeBoundary::CursorRelative(TimeInt(-SPACE_TIME_HALF_WINDOW_NS))
+                        && end
+                            == TimeRangeBoundary::CursorRelative(TimeInt(SPACE_TIME_HALF_WINDOW_NS))
+                })
+                .count(),
+            2
+        );
         assert!(
             text(&chunks, "triggers/raw/edges").contains("sensor_time_us=1000001 id=7 rising=true")
         );
         assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
         assert!(text(&chunks, "recording/integrity").contains("Complete source scan"));
+    }
+
+    #[test]
+    fn importer_empty_interval_blueprint_omits_missing_sensor_timeline() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("empty-interval.mcap");
+        let output = scratch.0.join("empty-interval.rrd");
+        fixture(&source, 5, true);
+        let rec = RecordingStreamBuilder::new("empty-interval-test")
+            .save(&output)
+            .unwrap();
+        stream_source(
+            &source,
+            rec,
+            DisplayCoverage {
+                start_us: 1,
+                end_us_exclusive: 2,
+                stride: 1,
+                ..DisplayCoverage::default()
+            },
+        )
+        .unwrap();
+        let chunks = decode(&output);
         assert_eq!(
             chunks
                 .iter()
@@ -1922,8 +2893,20 @@ mod tests {
                     .to_string()
                     .ends_with("/VisibleTimeRanges"))
                 .count(),
-            2
+            0
         );
+        assert_eq!(
+            chunks
+                .iter()
+                .filter(|chunk| chunk.entity_path() == &EntityPath::from("time_panel"))
+                .count(),
+            0
+        );
+        let activations = decode_messages(&output)
+            .into_iter()
+            .filter(|message| matches!(message, LogMsg::BlueprintActivationCommand(_)))
+            .count();
+        assert_eq!(activations, 1);
     }
 
     #[test]
@@ -2002,6 +2985,7 @@ mod tests {
                 start_us: 10_000_000,
                 end_us_exclusive: 10_000_010,
                 stride: 1,
+                ..DisplayCoverage::default()
             },
         )
         .unwrap();
@@ -2264,6 +3248,7 @@ mod tests {
                 start_us: 1_000_001,
                 end_us_exclusive: 1_000_005,
                 stride: 1,
+                ..DisplayCoverage::default()
             },
         )
         .expect("write headless observation RRD");
@@ -2289,6 +3274,91 @@ mod tests {
             "{MAX_DISPLAYED_EVENTS_PER_POLARITY} events per polarity"
         )));
         assert!(text(&chunks, "recording/integrity").contains("Complete source scan"));
+    }
+
+    #[test]
+    fn piezo_samples_reach_offline_rrd_on_device_timeline() {
+        use native_stream_types::{PiezoBatch, PiezoSample};
+
+        let scratch = Scratch::new();
+        let source = scratch.0.join("piezo-offline.mcap");
+        let output = scratch.0.join("piezo-offline.rrd");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                name: "synthetic-labeled-fixture".into(),
+                serial: "importer-tests".into(),
+                width: 4,
+                height: 3,
+            },
+            None,
+        )
+        .unwrap();
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events: vec![NativeEvent {
+                    t_us: 1_000_000,
+                    x: 1,
+                    y: 1,
+                    on: true,
+                }],
+                triggers: Vec::new(),
+                sensor_clock_us: 1_000_000,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        let mut samples = Vec::new();
+        for index in 0..300u64 {
+            let raw = if (150..153).contains(&index) {
+                18_356
+            } else if index % 2 == 0 {
+                400
+            } else {
+                401
+            };
+            samples.push(PiezoSample {
+                device_us: 500_000 + index * 10_000,
+                raw,
+                host_mono_ns: 9_000_000_000 + index * 10_000_000,
+            });
+        }
+        recorder
+            .submit_piezo(Arc::new(PiezoBatch {
+                samples: samples.clone(),
+            }))
+            .unwrap();
+        let receipt = recorder.finish().unwrap();
+        assert_eq!(receipt.piezo_samples_written, 300);
+        run_to_rrd(&source, &output, DisplayCoverage::default())
+            .expect("write observation RRD with piezo channel");
+        let chunks = decode(&output);
+        let entity = EntityPath::from("piezo/voltage_mv");
+        let mut rows: Vec<(i64, f64)> = Vec::new();
+        for chunk in chunks.iter().filter(|chunk| chunk.entity_path() == &entity) {
+            let timeline = chunk
+                .timelines()
+                .values()
+                .find(|column| column.name() == "piezo_device_time_us")
+                .expect("piezo timeline");
+            for (row, time) in timeline.times_raw().iter().copied().enumerate() {
+                let values = chunk
+                    .component_batch::<rerun::components::Scalar>(
+                        rerun::Scalars::descriptor_scalars().component,
+                        row,
+                    )
+                    .unwrap()
+                    .unwrap();
+                rows.push((time, values.first().map_or(0.0, |value| value.0.0)));
+            }
+        }
+        rows.sort_by_key(|row| row.0);
+        assert_eq!(rows.len(), 300);
+        assert_eq!(rows[0].0, 500_000);
+        assert!((rows[0].1 - 20.149).abs() < 0.01);
+        assert!((rows[150].1 - 924.31).abs() < 0.1);
+        assert!(text(&chunks, "piezo/status").contains("300 piezo samples"));
+        assert!(text(&chunks, "piezo/onsets").contains("2000000"));
     }
 
     #[test]
@@ -2341,6 +3411,7 @@ mod tests {
             start_us: 1_000_000,
             end_us_exclusive: 1_000_100,
             stride: 1,
+            ..DisplayCoverage::default()
         };
         assert_eq!(capacity_safe_overview(&source, selected), selected);
     }
@@ -2355,6 +3426,7 @@ mod tests {
             start_us: 14_239_330,
             end_us_exclusive: u128::from(u64::MAX) + 1,
             stride: OVERVIEW_STRIDE,
+            ..DisplayCoverage::default()
         };
         let adjusted = capacity_safe_overview(&source, cursor);
         assert_eq!(adjusted.start_us, cursor.start_us);
@@ -2369,12 +3441,14 @@ mod tests {
             start_us: 1_000_000,
             end_us_exclusive: 2_000_000,
             stride: 1,
+            ..DisplayCoverage::default()
         };
         assert_eq!(capacity_safe_overview(&source, selected), selected);
         let bounded_overview = DisplayCoverage {
             start_us: 1_000_000,
             end_us_exclusive: 2_000_000,
             stride: OVERVIEW_STRIDE,
+            ..DisplayCoverage::default()
         };
         assert_eq!(
             capacity_safe_overview(&source, bounded_overview),
@@ -2447,6 +3521,7 @@ mod tests {
                 start_us: 1_000_000,
                 end_us_exclusive: u128::from(1_000_000 + MAX_DISPLAYED_TRIGGER_EDGES + 1),
                 stride: 1,
+                ..DisplayCoverage::default()
             },
         )
         .expect_err("trigger capacity overflow must fail");
@@ -2470,5 +3545,526 @@ mod tests {
         assert_eq!(OVERVIEW_STRIDE, 256);
         assert!(BATCH_ROWS * std::mem::size_of::<NativeEvent>() <= 64 * 1024);
         assert!(BATCH_ROWS * std::mem::size_of::<NativeTrigger>() <= 64 * 1024);
+    }
+
+    #[test]
+    fn spatial_roi_parse_and_validation_rules() {
+        let roi = SpatialRoi::parse("100, 50, 164, 114").unwrap();
+        assert_eq!(roi.width_px(), 64);
+        assert_eq!(roi.height_px(), 64);
+        assert_eq!(roi.area_px(), 4096);
+        assert_eq!(roi.format_compact(), "100,50,164,114");
+        assert!(roi.contains(100, 50));
+        assert!(roi.contains(163, 113));
+        assert!(!roi.contains(164, 50));
+        assert!(!roi.contains(100, 114));
+        assert!(SpatialRoi::parse("100,50,100,114").is_err());
+        assert!(SpatialRoi::parse("100,50,80,114").is_err());
+        assert!(SpatialRoi::parse("100,50,164").is_err());
+        assert!(
+            DisplayCoverage {
+                compare_roi: Some(roi),
+                ..DisplayCoverage::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn trigger_window_resolution_filters_edges_and_rejects_out_of_range() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("triggers-window.mcap");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                serial: "TEST".into(),
+                name: "EVK4".into(),
+                width: 64,
+                height: 64,
+            },
+            None,
+        )
+        .unwrap();
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events: vec![NativeEvent {
+                    t_us: 1_000_000,
+                    x: 10,
+                    y: 10,
+                    on: true,
+                }],
+                triggers: vec![
+                    NativeTrigger {
+                        t_us: 1_100_000,
+                        id: 0,
+                        rising: false,
+                    },
+                    NativeTrigger {
+                        t_us: 2_100_000,
+                        id: 0,
+                        rising: true,
+                    },
+                    NativeTrigger {
+                        t_us: 3_100_000,
+                        id: 0,
+                        rising: false,
+                    },
+                ],
+                sensor_clock_us: 3_200_000,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+
+        let inventory = list_triggers(&source).unwrap();
+        assert_eq!(inventory.triggers.len(), 3);
+        assert_eq!(inventory.geometry_px, Some((64, 64)));
+
+        let falling_second = resolve_trigger_window(
+            &source,
+            TriggerWindowSpec {
+                index: 1,
+                edge: TriggerEdgeFilter::Falling,
+                pre_us: 50_000,
+                post_us: 450_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(falling_second.anchor_us, 3_100_000);
+        assert_eq!(falling_second.start_us, 3_050_000);
+        assert_eq!(falling_second.end_us_exclusive, 3_550_000);
+        assert_eq!(falling_second.matching_triggers_total, 2);
+
+        let rising_first = resolve_trigger_window(
+            &source,
+            TriggerWindowSpec {
+                index: 0,
+                edge: TriggerEdgeFilter::Rising,
+                pre_us: 25_000,
+                post_us: 175_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(rising_first.anchor_us, 2_100_000);
+        assert_eq!(rising_first.start_us, 2_075_000);
+        assert_eq!(rising_first.end_us_exclusive, 2_275_000);
+
+        let out_of_range = resolve_trigger_window(
+            &source,
+            TriggerWindowSpec {
+                index: 1,
+                edge: TriggerEdgeFilter::Rising,
+                pre_us: 10_000,
+                post_us: 10_000,
+            },
+        )
+        .unwrap_err();
+        assert!(out_of_range.contains("out of range"), "{out_of_range}");
+    }
+
+    #[test]
+    fn roi_single_impulse_logs_lossless_cube_slice_minimap_kymographs_raster_rates_and_compare() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("roi-impulse.mcap");
+        let output = scratch.0.join("roi-impulse.rrd");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                serial: "TEST".into(),
+                name: "EVK4".into(),
+                width: 128,
+                height: 96,
+            },
+            None,
+        )
+        .unwrap();
+        let primary = SpatialRoi::new(32, 24, 64, 56).unwrap();
+        let compare = SpatialRoi::new(80, 24, 112, 56).unwrap();
+        let mut events = Vec::new();
+        let mut expected_primary = 0_u64;
+        for step in 0_u64..400 {
+            let t_us = 2_000_000 + step * 500;
+            events.push(NativeEvent {
+                t_us,
+                x: (step % 24) as u16,
+                y: (step % 20) as u16,
+                on: step % 2 == 0,
+            });
+            if step % 2 == 0 {
+                events.push(NativeEvent {
+                    t_us: t_us + 100,
+                    x: 32 + ((step / 2) % 32) as u16,
+                    y: 24 + ((step / 4) % 32) as u16,
+                    on: step % 4 == 0,
+                });
+                expected_primary += 1;
+            }
+            if step % 5 == 0 {
+                events.push(NativeEvent {
+                    t_us: t_us + 200,
+                    x: 80 + ((step / 5) % 32) as u16,
+                    y: 24 + ((step / 10) % 32) as u16,
+                    on: step % 10 == 0,
+                });
+            }
+        }
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events,
+                triggers: vec![NativeTrigger {
+                    t_us: 2_050_000,
+                    id: 0,
+                    rising: false,
+                }],
+                sensor_clock_us: 2_200_000,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+
+        let before = Sha256::digest(fs::read(&source).unwrap());
+        let coverage = DisplayCoverage {
+            start_us: 2_000_000,
+            end_us_exclusive: 2_200_000,
+            stride: 1,
+            roi: Some(primary),
+            compare_roi: Some(compare),
+            anchor_us: Some(2_050_000),
+        };
+        let summary = run_to_rrd(&source, &output, coverage).unwrap();
+        assert_eq!(summary.events_displayed, expected_primary);
+        assert_eq!(summary.triggers_displayed, 1);
+
+        let chunks = decode(&output);
+        for entity in [
+            "/roi/context/activity",
+            "/roi/context/boxes",
+            "/roi/status",
+            "/roi/primary/cube/events/on",
+            "/roi/primary/cube/events/off",
+            "/roi/primary/cube/axes_box",
+            "/roi/primary/cube/trigger_planes",
+            "/roi/primary/cube/cursor_plane",
+            "/roi/primary/cube/cursor_plane/frame",
+            "/roi/primary/plane/on",
+            "/roi/primary/plane/off",
+            "/roi/primary/plane/roi_frame",
+            "/roi/primary/kymograph/x_time/image",
+            "/roi/primary/kymograph/x_time/cursor",
+            "/roi/primary/kymograph/x_time/triggers",
+            "/roi/primary/kymograph/y_time/image",
+            "/roi/primary/kymograph/y_time/cursor",
+            "/roi/primary/kymograph/y_time/triggers",
+            "/roi/primary/raster/on",
+            "/roi/primary/raster/off",
+            "/roi/primary/raster/guides",
+            "/roi/primary/raster/triggers",
+            "/roi/primary/raster/cursor",
+            "/roi/primary/raster/status",
+            "/roi/primary/rates/total",
+            "/roi/primary/polarity_balance",
+            "/roi/compare/cube/events/on",
+            "/roi/compare/cube/events/off",
+            "/roi/compare/kymograph/x_time/image",
+            "/roi/compare/rates/total",
+        ] {
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| chunk.entity_path().to_string() == entity),
+                "missing ROI entity {entity}"
+            );
+        }
+
+        let roi_status = text(&chunks, "roi/status");
+        assert!(roi_status.contains("primary=32,24,64,56"), "{roi_status}");
+        assert!(roi_status.contains("compare=80,24,112,56"), "{roi_status}");
+        assert!(roi_status.contains("stride=1"), "{roi_status}");
+        assert!(
+            roi_status.contains("not calibrated contact onset"),
+            "{roi_status}"
+        );
+
+        let decoder = rerun::external::re_log_encoding::Decoder::decode_eager(BufReader::new(
+            fs::File::open(&output).unwrap(),
+        ))
+        .unwrap();
+        let messages = decoder.collect::<Result<Vec<_>, _>>().unwrap();
+        let first_sensor_chunk = messages
+            .iter()
+            .position(|message| {
+                let LogMsg::ArrowMsg(_, arrow) = message else {
+                    return false;
+                };
+                rerun::log::Chunk::from_arrow_msg(arrow)
+                    .map(|chunk| chunk.timelines().contains_key(&SENSOR_TIMELINE.into()))
+                    .unwrap_or(false)
+            })
+            .expect("expected sensor_time chunk");
+        let blueprint_activation = messages
+            .iter()
+            .position(|message| matches!(message, LogMsg::BlueprintActivationCommand(_)))
+            .expect("expected blueprint activation");
+        assert!(first_sensor_chunk < blueprint_activation);
+
+        let blueprint_text = messages
+            .iter()
+            .filter_map(|message| match message {
+                LogMsg::ArrowMsg(_, arrow) => Some(format!("{arrow:?}")),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(blueprint_text.contains("Speckle Flow (1 ms)"));
+        assert!(blueprint_text.contains("Why Not Frames?"));
+        assert!(blueprint_text.contains("Motion & Vibrations"));
+        assert!(blueprint_text.contains("ROI vs Compare"));
+        assert_eq!(Sha256::digest(fs::read(&source).unwrap()), before);
+    }
+
+    #[test]
+    fn speckle_kinematics_logs_1ms_flow_derivatives_frame_comparison_and_vibration_suite() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("speckle-kinematics.mcap");
+        let output = scratch.0.join("speckle-kinematics.rrd");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                serial: "TEST".into(),
+                name: "EVK4".into(),
+                width: 128,
+                height: 96,
+            },
+            None,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        for ms in 0_u64..320 {
+            let phase = 2.0 * std::f64::consts::PI * 20.0 * (ms as f64 / 1000.0);
+            let dir = if phase.cos() >= 0.0 { 1_i32 } else { -1_i32 };
+            let base_x = 44 + ((phase.sin() * 8.0).round() as i32);
+            for step in 0_i32..4 {
+                let t_us = 1_000_000 + ms * 1_000 + (step as u64) * 200;
+                for dy in 0_i32..24 {
+                    let x = (base_x + step * dir).clamp(2, 125) as u16;
+                    let y = (36 + dy) as u16;
+                    events.push(NativeEvent {
+                        t_us,
+                        x,
+                        y,
+                        on: (dy + step) % 2 == 0,
+                    });
+                }
+            }
+        }
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events,
+                triggers: vec![NativeTrigger {
+                    t_us: 1_120_000,
+                    id: 0,
+                    rising: false,
+                }],
+                sensor_clock_us: 1_320_000,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+
+        let summary = run_to_rrd(&source, &output, DisplayCoverage::default()).unwrap();
+        assert!(summary.events_seen > 10_000);
+        let chunks = decode(&output);
+        for entity in [
+            "/kinematics/flow_field/surface",
+            "/kinematics/flow_field/vectors",
+            "/kinematics/flow_field/roi_box",
+            "/kinematics/spatial/distribution",
+            "/kinematics/spatial/roi_box",
+            "/kinematics/rates/total_khz",
+            "/kinematics/rates/same_pol_khz",
+            "/kinematics/velocity/speed_px_per_ms",
+            "/kinematics/velocity/signed_axis_px_per_ms",
+            "/kinematics/derivatives/rate_deriv_khz_per_ms",
+            "/kinematics/kinematic_deriv/flow_accel_px_per_ms2",
+            "/kinematics/kinematic_deriv/boiling_rate_per_ms",
+            "/kinematics/frames_vs_events/fps30",
+            "/kinematics/frames_vs_events/fps100",
+            "/kinematics/frames_vs_events/event_native/surface",
+            "/kinematics/frames_vs_events/collapse/axes",
+            "/kinematics/frames_vs_events/collapse/points",
+            "/kinematics/frames_vs_events/summary",
+            "/kinematics/spectrum/unsigned/image",
+            "/kinematics/spectrum/unsigned/cursor",
+            "/kinematics/spectrum/unsigned/triggers",
+            "/kinematics/spectrum/signed/image",
+            "/kinematics/spectrum/signed/cursor",
+            "/kinematics/spectrum/signed/triggers",
+            "/kinematics/motion/frequency/signed_f0_hz",
+            "/kinematics/motion/frequency/unsigned_f_hz",
+            "/kinematics/motion/amplitude/displacement_px",
+            "/kinematics/motion/amplitude/displacement_env_px",
+            "/kinematics/motion/modes/coherence_r",
+            "/kinematics/motion/modes/boiling_index",
+            "/kinematics/motion/modes/vibration_ratio",
+            "/kinematics/motion/field_ops/divergence_per_ms",
+            "/kinematics/motion/field_ops/curl_per_ms",
+            "/kinematics/motion/summary",
+        ] {
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| chunk.entity_path().to_string() == entity),
+                "missing kinematics entity {entity}"
+            );
+        }
+        let motion_summary = text(&chunks, "kinematics/motion/summary");
+        assert!(motion_summary.contains("bin=1000 us"), "{motion_summary}");
+        assert!(motion_summary.contains("triggers=1"), "{motion_summary}");
+        assert!(
+            motion_summary.contains("Evidence boundary: optical speckle kinematics only"),
+            "{motion_summary}"
+        );
+        let frames_summary = text(&chunks, "kinematics/frames_vs_events/summary");
+        assert!(frames_summary.contains("1ms="), "{frames_summary}");
+        assert!(frames_summary.contains("33ms="), "{frames_summary}");
+    }
+
+    #[test]
+    fn roi_out_of_bounds_fails_visibly_and_empty_roi_interval_omits_sensor_timeline() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("roi-bounds.mcap");
+        fixture(&source, 8, false);
+
+        let out_of_bounds = run_to_rrd(
+            &source,
+            &scratch.0.join("oob.rrd"),
+            DisplayCoverage {
+                start_us: 1_000_000,
+                end_us_exclusive: 1_000_100,
+                stride: 1,
+                roi: Some(SpatialRoi::new(0, 0, 5, 3).unwrap()),
+                compare_roi: None,
+                anchor_us: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            out_of_bounds.contains("exceeds recorded sensor geometry"),
+            "{out_of_bounds}"
+        );
+
+        let empty_output = scratch.0.join("empty-roi.rrd");
+        let summary = run_to_rrd(
+            &source,
+            &empty_output,
+            DisplayCoverage {
+                start_us: 1,
+                end_us_exclusive: 2,
+                stride: 1,
+                roi: Some(SpatialRoi::new(0, 0, 2, 2).unwrap()),
+                compare_roi: None,
+                anchor_us: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.events_displayed, 0);
+        let chunks = decode(&empty_output);
+        assert!(text(&chunks, "roi/status").contains("no events or triggers"));
+        assert!(
+            !chunks
+                .iter()
+                .any(|chunk| chunk.timelines().contains_key(&SENSOR_TIMELINE.into()))
+        );
+    }
+
+    #[test]
+    fn default_open_in_rerun_populates_roi_across_entire_recording_timeline() {
+        let scratch = Scratch::new();
+        let source = scratch.0.join("auto-roi-full-timeline.mcap");
+        let output = scratch.0.join("auto-roi-full-timeline.rrd");
+        let mut recorder = NativeRecorder::start(
+            &source,
+            &NativeDeviceInfo {
+                serial: "TEST".into(),
+                name: "EVK4".into(),
+                width: 128,
+                height: 96,
+            },
+            None,
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        for step in 0_u64..400 {
+            let t_us = 1_000_000 + step * 7_500;
+            events.push(NativeEvent {
+                t_us,
+                x: 48 + (step % 32) as u16,
+                y: 32 + ((step / 2) % 32) as u16,
+                on: step % 2 == 0,
+            });
+            events.push(NativeEvent {
+                t_us: t_us + 500,
+                x: 12 + (step % 32) as u16,
+                y: 9 + ((step / 2) % 32) as u16,
+                on: step % 3 == 0,
+            });
+        }
+        recorder
+            .submit(Arc::new(NativeBatch {
+                events,
+                triggers: vec![
+                    NativeTrigger {
+                        t_us: 1_200_000,
+                        id: 0,
+                        rising: false,
+                    },
+                    NativeTrigger {
+                        t_us: 3_500_000,
+                        id: 0,
+                        rising: true,
+                    },
+                ],
+                sensor_clock_us: 4_000_000,
+                received_at: Instant::now(),
+                health: None,
+            }))
+            .unwrap();
+        recorder.finish().unwrap();
+
+        let summary = run_to_rrd(&source, &output, DisplayCoverage::default()).unwrap();
+        assert!(summary.events_displayed > 0);
+        let chunks = decode(&output);
+        for entity in [
+            "/roi/context/activity",
+            "/roi/context/boxes",
+            "/roi/status",
+            "/roi/primary/cube/events",
+            "/roi/primary/cube/events/on",
+            "/roi/primary/cube/events/off",
+            "/roi/primary/cube/events/time_rings",
+            "/roi/primary/cube/events/trigger_planes",
+            "/roi/primary/cube/cursor_plane/frame",
+            "/roi/primary/kymograph/x_time/image",
+            "/roi/primary/raster/on",
+            "/roi/primary/rates/total",
+            "/roi/compare/cube/events/on",
+            "/roi/compare/kymograph/x_time/image",
+            "/roi/compare/rates/total",
+        ] {
+            assert!(
+                chunks
+                    .iter()
+                    .any(|chunk| chunk.entity_path().to_string() == entity),
+                "missing full-timeline auto-ROI entity {entity}"
+            );
+        }
+        let status = text(&chunks, "roi/status");
+        assert!(status.contains("seen=400, displayed=400"), "{status}");
+        assert!(status.contains("triggers_in_interval=2"), "{status}");
+        assert!(status.contains("stride=1"), "{status}");
     }
 }

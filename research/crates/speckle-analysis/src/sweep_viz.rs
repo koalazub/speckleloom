@@ -88,7 +88,6 @@ pub(crate) fn render_transfer_svg(report: &SweepReport) -> String {
     freq_keys.sort_unstable();
     freq_keys.dedup();
 
-    // Panel A: Vpp -> Displacement (um)
     let _ = writeln!(
         s,
         r#"<rect x="{px_a}" y="{py0}" width="{pw}" height="{ph}" fill="{PANEL_BG}" stroke="{GRID}" stroke-width="1"/>"#
@@ -208,7 +207,6 @@ pub(crate) fn render_transfer_svg(report: &SweepReport) -> String {
         );
     }
 
-    // Panel B: Embodiment Coefficient EC(f) = d_mem / d_air (or gain um/V if unpaired).
     let _ = writeln!(
         s,
         r#"<rect x="{px_b}" y="{py0}" width="{pw}" height="{ph}" fill="{PANEL_BG}" stroke="{GRID}" stroke-width="1"/>"#
@@ -561,9 +559,6 @@ pub(crate) fn render_poc_svg(report: &SweepReport) -> String {
         );
     }
 
-    // Separate biological reference tasks per docs/proposal.typ §Analytic Strategy:
-    // Reschechtko et al. (2025) active single-shot feature (2 um) vs.
-    // Johansson & Vallbo (1979) static indentation PC (9.2 um) / RA (13.8 um).
     if use_um {
         for &(ref_um, lbl, y_off) in &[
             (2.0, "Active scan (2.0 µm)", 32.0),
@@ -694,9 +689,6 @@ pub(crate) fn render_poc_svg(report: &SweepReport) -> String {
     s
 }
 
-/// Core dissertation figure from `docs/proposal.typ`:
-/// Native reference-reset survival boundary under a fixed contrast threshold
-/// as background drift approaches the contact rate (`drift_to_contact_ratio -> 1`).
 pub(crate) fn render_tolerance_svg(report: &SweepReport) -> String {
     let w = 920.0f64;
     let h = 420.0f64;
@@ -788,7 +780,6 @@ pub(crate) fn render_tolerance_svg(report: &SweepReport) -> String {
         px0 + 16.0 + frac * (pw - 32.0)
     };
 
-    // Panel A: Drift FAR (Plain vs POL-UCB vs Coinc)
     let mut max_far = 10.0f64;
     for r in &tol_runs {
         for v in [
@@ -834,7 +825,6 @@ pub(crate) fn render_tolerance_svg(report: &SweepReport) -> String {
         );
     }
 
-    // Panel B: Contact latency (ms)
     let ll_min = 0.2f64.log10();
     let ll_max = 100.0f64.log10();
     let y_lat = |v: f64| -> f64 {
@@ -863,7 +853,6 @@ pub(crate) fn render_tolerance_svg(report: &SweepReport) -> String {
         );
     }
 
-    // Shared x-ticks & ratio = 1.0 convergence boundary on both panels.
     for px in [px_a, px_b] {
         for &(rv, rl) in &[(0.01, "0.01"), (0.1, "0.1"), (0.3, "0.3"), (1.0, "1.0")] {
             if rv < r_min * 0.9 || rv > r_max * 1.1 {

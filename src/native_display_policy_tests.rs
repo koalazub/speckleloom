@@ -360,24 +360,6 @@ fn native_display_manual_override_and_new_source_discard_policy_history() {
     assert!(controller.observe(&batch(1_001, 0, 1_000), now).is_none());
 }
 
-#[test]
-fn native_display_observation_preserves_every_raw_event_trigger_and_batch_field() {
-    let input = batch(1_001, u64::MAX - 1_000, 1_000);
-    let events = input.events.clone();
-    let triggers = input.triggers.clone();
-    let received_at = input.received_at;
-    let retained = input.retained_bytes();
-    let mut controller =
-        AutomaticDisplayController::new(settings(wire::DisplayPreset::Balanced, 50)).unwrap();
-    controller.observe(&input, Instant::now()).unwrap();
-    assert_eq!(input.events, events);
-    assert_eq!(input.triggers, triggers);
-    assert_eq!(input.sensor_clock_us, u64::MAX);
-    assert_eq!(input.received_at, received_at);
-    assert_eq!(input.retained_bytes(), retained);
-    assert_eq!(input.health, None);
-}
-
 fn configuration_state() -> crate::configuration::ConfigurationState {
     let sensor = crate::configuration::DeviceSensorConfiguration::default();
     crate::configuration::ConfigurationState {

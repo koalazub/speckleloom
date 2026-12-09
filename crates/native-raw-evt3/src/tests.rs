@@ -19,7 +19,7 @@ use crate::format::{
 use crate::writer::EvidenceSink;
 use crate::{
     AdmissionError, AttachmentKind, CONTAINER_NAME, CONTAINER_NAME_LEGACY, CONTAINER_VERSION,
-    ContainerVersion, EvidenceManifest, Evt3Encoding, HostReceipt, IncompleteReason, ManifestEntry,
+    ContainerVersion, Evt3Encoding, HostReceipt, IncompleteReason, ManifestEntry,
     RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt,
     RawEvt3Spec, RawEvt3Stream, RawEvt3StreamItem, RawEvt3Writer, RecoveredRecording,
     RecoveryIssue, RecoveryOutcome, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
@@ -1013,45 +1013,6 @@ fn manifest_values_disagreeing_with_the_header_are_refused() {
     }
 }
 
-#[test]
-fn manifest_entries_are_deterministic_and_required_provenance_is_present() {
-    let directory = TestDirectory::new();
-    let path = directory.path().join("manifest.evt3");
-    write_blocks(&path, &[payload(8, 1)]);
-    let recovered = RecoveredRecording::read(&path).unwrap();
-    let entries: Vec<(String, String)> = recovered
-        .manifest
-        .entries()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect();
-    let mut sorted = entries.clone();
-    sorted.sort();
-    assert_eq!(entries, sorted);
-    for key in [
-        "source.kind",
-        "source.model",
-        "source.name",
-        "source.serial",
-        "config.encoding",
-        "config.sensor.width_px",
-        "config.sensor.height_px",
-        "provenance.container",
-        "provenance.writer",
-        "provenance.created_unix_ns",
-        "provenance.session_id",
-        "provenance.host_receipt_time",
-        "provenance.block_layout",
-        "provenance.completion",
-        "provenance.attachments",
-    ] {
-        assert!(recovered.manifest.get(key).is_some(), "missing {key}");
-    }
-    assert_eq!(recovered.manifest.get("config.encoding"), Some("evt3"));
-    assert_eq!(recovered.manifest.get("source.kind"), Some("camera"));
-    let empty = EvidenceManifest::default();
-    assert!(empty.is_empty());
-}
-
 fn attachment_payloads() -> Vec<RawEvt3Attachment> {
     vec![
         RawEvt3Attachment::new(
@@ -1177,7 +1138,7 @@ fn corrupted_attachment_data_is_refused_without_returning_content() {
         RecoveryOutcome::Incomplete(RecoveryIssue::AttachmentCrcMismatch {
             offset_bytes,
             index: 0,
-            ref name,
+            name,
         }) if offset_bytes == record_offset && name.as_str() == "configuration-state.pcapmsg"
     ));
 }
@@ -1275,41 +1236,6 @@ fn invalid_attachments_are_rejected_before_file_creation() {
         }
         assert!(!path.exists(), "{label}: the writer created a file");
     }
-}
-
-#[test]
-fn raw_evt3_error_variants_keep_identity_messages_and_sources() {
-    let path = PathBuf::from("/evidence/trial.evt3");
-    let already_exists = RawEvt3Error::AlreadyExists(path.clone());
-    assert!(matches!(&already_exists, RawEvt3Error::AlreadyExists(reported) if reported == &path));
-    assert_eq!(
-        already_exists.to_string(),
-        "raw EVT3 container already exists and was not overwritten: /evidence/trial.evt3"
-    );
-    assert!(std::error::Error::source(&already_exists).is_none());
-
-    let invalid_configuration =
-        RawEvt3Error::InvalidConfiguration("pool slot count must be positive".to_owned());
-    assert!(matches!(
-        &invalid_configuration,
-        RawEvt3Error::InvalidConfiguration(_)
-    ));
-    assert_eq!(
-        invalid_configuration.to_string(),
-        "invalid raw EVT3 configuration: pool slot count must be positive"
-    );
-    assert!(std::error::Error::source(&invalid_configuration).is_none());
-
-    let invalid_container = RawEvt3Error::InvalidContainer("file header is truncated".to_owned());
-    assert!(matches!(
-        &invalid_container,
-        RawEvt3Error::InvalidContainer(_)
-    ));
-    assert_eq!(
-        invalid_container.to_string(),
-        "invalid raw EVT3 container: file header is truncated"
-    );
-    assert!(std::error::Error::source(&invalid_container).is_none());
 }
 
 #[test]

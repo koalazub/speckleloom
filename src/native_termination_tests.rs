@@ -365,6 +365,57 @@ fn approved_close_removes_the_window_without_quitting_the_application() {
         .poll(1, Instant::now())
         .expect("completion approves the close");
     assert_eq!(coordinator.borrow().action(), ShutdownAction::RemoveWindow);
+
+    assert_eq!(
+        coordinator.borrow_mut().submit(
+            ShutdownIntent::QuitApplication,
+            Instant::now() + CLEANUP_TIMEOUT,
+        ),
+        ShutdownAdmission::Approved
+    );
+    assert_eq!(
+        coordinator.borrow().action(),
+        ShutdownAction::QuitApplication
+    );
+}
+
+#[gpui::test]
+async fn deferred_appkit_request_wakes_immediately_when_completion_is_already_recorded(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    let controls = supervisor.install_test_control_channel(Snapshot {
+        phase: Phase::Running,
+        ..Default::default()
+    });
+    let jobs = NativeEventJobManager::default();
+    let coordinator = Rc::new(RefCell::new(ShutdownCoordinator::default()));
+    let cleanup = ShutdownCleanup::new(supervisor.clone(), jobs.clone(), coordinator.clone());
+    let start = cleanup.begin(
+        ShutdownIntent::CloseWindow,
+        WINDOW_CLOSE_TIMEOUT,
+        Instant::now(),
+    );
+    let ShutdownStart::Wait(wait) = start else {
+        panic!("expected active wait");
+    };
+    let generation = wait.generation();
+    coordinator
+        .borrow()
+        .record_completion(generation, synthetic_result(true));
+    let hook = HookFixture::new(cleanup, cx.background_executor.clone());
+    assert_eq!(hook.request(), TerminationDecision::Defer.code());
+    assert_eq!(hook.scheduled(), vec![Duration::ZERO]);
+    hook.wake();
+    assert_eq!(hook.replies(), vec![true]);
+    assert!(matches!(
+        hook.phase(),
+        ShutdownPhase::Approved {
+            intent: ShutdownIntent::QuitApplication,
+            ..
+        }
+    ));
+    drop(controls);
 }
 
 async fn slow_flush(cx: &mut TestAppContext, failed: bool) {

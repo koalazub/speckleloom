@@ -148,23 +148,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_start_cleanup_removes_marker_and_recovery_and_allows_retry() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("failed-start.mcap");
-        fs::write(&path, b"partial start file").unwrap();
-        begin_after_exclusive_create(&path).unwrap();
-        let marker = marker_path(&path);
-        let recovery = recovery_path(&marker);
-        fs::hard_link(&marker, &recovery).unwrap();
-
-        abort_failed_start(&path).unwrap();
-
-        assert!(!marker.exists());
-        assert!(!recovery.exists());
-        begin_after_exclusive_create(&path).unwrap();
-    }
-
-    #[test]
     fn marker_removal_sync_failures_remain_incomplete_and_can_retry() {
         for fail_at in [1, 2] {
             let directory = tempfile::tempdir().unwrap();

@@ -28,7 +28,7 @@ pub enum Message {
         device: Option<DeviceIdentity>,
         sensor_clock_us: u64,
     },
-    Diagnostics(Diagnostics),
+    Diagnostics(Box<Diagnostics>),
     Frame(FrameData),
     Error {
         category: String,
@@ -40,12 +40,13 @@ pub enum Message {
         error: Option<String>,
     },
     DeviceCapabilities(configuration::Evk4DeviceCapabilities),
-    ConfigurationState(configuration::ConfigurationState),
+    ConfigurationState(Box<configuration::ConfigurationState>),
     ReplayAnalysisReady(crate::replay_analysis_ui::ReplayAnalysisReady),
     ReplayAnalysisProgressEvent(crate::replay_analysis_ui::ReplayAnalysisProgressEvent),
     ReplayAnalysisResult(crate::replay_analysis_ui::ReplayAnalysisResult),
     HotPixelBaselineReport(HotPixelBaselineReport),
     Command,
+    Piezo(Box<native_stream_types::PiezoBatch>),
 }
 
 impl From<CommonMessage> for Message {
@@ -81,6 +82,7 @@ impl From<CommonMessage> for Message {
             }
             CommonMessage::ConfigurationState(state) => Self::ConfigurationState(state),
             CommonMessage::Command(_) => Self::Command,
+            CommonMessage::Piezo(batch) => Self::Piezo(batch),
         }
     }
 }

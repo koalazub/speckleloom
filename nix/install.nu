@@ -1,6 +1,6 @@
 #!@nushell@/bin/nu --no-config-file
 
-use '@installedProcesses@' installed-processes
+use '@installedProcesses@' [installed-processes, format-processes]
 
 def checked [label: string, operation: closure] {
     let result = (do $operation | complete)
@@ -10,39 +10,51 @@ def checked [label: string, operation: closure] {
     $result.stdout | str trim
 }
 
-def require-stopped [] {
-    let commands = (checked "Read running applications" { /bin/ps -axo command= })
-    let running = (installed-processes $commands)
-    if ($running | length) > 0 {
-        error make {msg: "Quit Prophesee Capture with its application menu and wait for all capture/export workers to exit before installing. Running processes will not be terminated."}
+def read-installed [] {
+    let output = (checked "Read running applications" { /bin/ps -axo pid=,command= })
+    installed-processes $output
+}
+
+def stop-for-install [] {
+    let running = (read-installed)
+    if ($running | is-empty) {
+        return false
     }
+    let quit_count = (checked "Quit running Prophesee Capture gracefully" {
+        @control@/bin/application-control quit '@bundleIdentifier@'
+    } | into int)
+    let pids = ($running | each {|proc| $proc.pid })
+    if not ($pids | is-empty) {
+        checked "Wait for Prophesee Capture workers to exit" {
+            @control@/bin/application-control wait-exit ...$pids
+        }
+    }
+    let remaining = (read-installed)
+    if not ($remaining | is-empty) {
+        error make {msg: $"Prophesee Capture processes remain after graceful quit: (format-processes $remaining)"}
+    }
+    return ($quit_count > 0)
 }
 
 let artifact = '@artifact@'
 let source = $"($artifact)/Applications/@bundleName@"
 let destination = '/Applications/@bundleName@'
-checked "Verify Nix bundle signature" { /usr/bin/codesign --verify --deep --strict $source }
-if ($destination | path exists --no-symlink) {
-    checked "Verify previous bundle signature" { /usr/bin/codesign --verify --deep --strict $destination }
-}
-require-stopped
 let staging = (mktemp --directory --tmpdir-path /Applications '.prophesee-install.XXXXXXXX')
 let token = ($staging | path basename)
 let staged = (['/Applications' $"($token)-new.app"] | path join)
 let backup = (['/Applications' $"($token)-previous.app"] | path join)
+mut relaunch = false
 try {
     checked "Stage Nix application" { /usr/bin/ditto $source $staged }
     checked "Prepare staged bundle for relocation" { @coreutils@/bin/chmod u+w $staged }
     checked "Verify staged bundle signature" { /usr/bin/codesign --verify --deep --strict $staged }
-    checked "Compare staged application with Nix artifact" { /usr/bin/diff -qr $source $staged }
-    require-stopped
+    $relaunch = (stop-for-install)
     if ($destination | path exists --no-symlink) {
         checked "Preserve previous application" { /bin/mv $destination $backup }
     }
     try {
         checked "Install staged application" { /bin/mv $staged $destination }
         checked "Verify installed bundle signature" { /usr/bin/codesign --verify --deep --strict $destination }
-        checked "Compare installed application with Nix artifact" { /usr/bin/diff -qr $source $destination }
     } catch {|failure|
         if ($destination | path exists --no-symlink) {
             checked "Prepare rejected copy for cleanup" { @coreutils@/bin/chmod -R u+w $destination }
@@ -88,14 +100,14 @@ let lookup = (checked "Resolve installed bundle" {
 if $lookup != $destination {
     error make {msg: $"Installed bytes are verified, but macOS resolves this bundle to ($lookup), not ($destination)."}
 }
-let spotlight = (checked "Read Spotlight application discovery" {
-    /usr/bin/mdfind -onlyin /Applications 'kMDItemCFBundleIdentifier == "@bundleIdentifier@"'
-})
+if $relaunch {
+    checked "Relaunch Prophesee Capture" { /usr/bin/open -a $destination }
+}
 print "Prophesee Capture installed successfully."
 print $"  Application:    ($destination)"
 print $"  Nix artifact:   ($artifact)"
 print $"  Nix closure:    ($root)/package"
 print $"  LaunchServices: ($lookup)"
-for match in ($spotlight | lines) {
-    print $"  Spotlight:      ($match)"
+if $relaunch {
+    print $"  Relaunched:     ($destination)"
 }

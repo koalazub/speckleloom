@@ -5,7 +5,7 @@ enum TerminationDecision: Equatable {
     case approve
     case deferred
 
-    init(reply: Int32) {
+    init?(reply: Int32) {
         switch reply {
         case PROPHESEE_APPKIT_TERMINATION_CANCEL:
             self = .cancel
@@ -14,7 +14,7 @@ enum TerminationDecision: Equatable {
         case PROPHESEE_APPKIT_TERMINATION_DEFER:
             self = .deferred
         default:
-            self = .cancel
+            return nil
         }
     }
 

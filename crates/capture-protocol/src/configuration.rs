@@ -79,20 +79,24 @@ impl Default for DeviceSensorConfiguration {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RingConfiguration {
     pub buffer_length: u64,
     pub ring_length: u64,
     pub parallel_submissions: u64,
 }
 
+impl RingConfiguration {
+    pub const DEFAULT: Self = Self {
+        buffer_length: 131072,
+        ring_length: 4096,
+        parallel_submissions: 32,
+    };
+}
+
 impl Default for RingConfiguration {
     fn default() -> Self {
-        Self {
-            buffer_length: 131072,
-            ring_length: 4096,
-            parallel_submissions: 32,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -106,16 +110,20 @@ pub struct TransportOptions {
     pub iterator_maximum_raw_packets: u64,
 }
 
+impl TransportOptions {
+    pub const DEFAULT: Self = Self {
+        iterator_timeout_seconds: None,
+        raw: false,
+        serial_selector: None,
+        address_selector: None,
+        ring: RingConfiguration::DEFAULT,
+        iterator_maximum_raw_packets: 64,
+    };
+}
+
 impl Default for TransportOptions {
     fn default() -> Self {
-        Self {
-            iterator_timeout_seconds: None,
-            raw: false,
-            serial_selector: None,
-            address_selector: None,
-            ring: RingConfiguration::default(),
-            iterator_maximum_raw_packets: 64,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -128,15 +136,19 @@ pub struct VisualizationSettings {
     pub display_preset: wire::DisplayPreset,
 }
 
+impl VisualizationSettings {
+    pub const DEFAULT: Self = Self {
+        target_fps: 120,
+        accumulation_ms: 50,
+        sampling_policy: wire::VisualizationSamplingPolicy::ReplaceLatest,
+        display_mode: wire::DisplayMode::Manual,
+        display_preset: wire::DisplayPreset::Balanced,
+    };
+}
+
 impl Default for VisualizationSettings {
     fn default() -> Self {
-        Self {
-            target_fps: 120,
-            accumulation_ms: 50,
-            sampling_policy: wire::VisualizationSamplingPolicy::ReplaceLatest,
-            display_mode: wire::DisplayMode::Manual,
-            display_preset: wire::DisplayPreset::Balanced,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -148,14 +160,18 @@ pub struct RecordingState {
     pub sensor_configuration_policy: wire::SensorConfigurationPolicy,
 }
 
+impl RecordingState {
+    pub const DEFAULT: Self = Self {
+        phase: wire::RecordingPhase::Idle,
+        output_path: None,
+        session_generation: 0,
+        sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording,
+    };
+}
+
 impl Default for RecordingState {
     fn default() -> Self {
-        Self {
-            phase: wire::RecordingPhase::Idle,
-            output_path: None,
-            session_generation: 0,
-            sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -816,11 +832,9 @@ fn decode_configuration_state_inner(
         readback_mode: table.readback_mode(),
         acknowledged_request_id: table.acknowledged_request_id(),
         transport: TransportOptions {
-            iterator_timeout_seconds: if transport_table.iterator_timeout_seconds_present() {
-                Some(transport_table.iterator_timeout_seconds())
-            } else {
-                None
-            },
+            iterator_timeout_seconds: transport_table
+                .iterator_timeout_seconds_present()
+                .then(|| transport_table.iterator_timeout_seconds()),
             raw: transport_table.raw(),
             serial_selector: transport_table.serial_selector().map(str::to_owned),
             address_selector: transport_table.address_selector().map(str::to_owned),

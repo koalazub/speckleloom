@@ -4,8 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum ControlPipeState<W> {
+    Open(W),
+    Closed,
+}
+
 pub(super) struct ControlPipe<W> {
-    input: Option<W>,
+    state: ControlPipeState<W>,
     timeout: Duration,
 }
 
@@ -13,7 +18,7 @@ impl<W: Write + AsRawFd> ControlPipe<W> {
     pub(super) fn new(input: W) -> io::Result<Self> {
         crate::unix_lifecycle::set_nonblocking(input.as_raw_fd())?;
         Ok(Self {
-            input: Some(input),
+            state: ControlPipeState::Open(input),
             timeout: Duration::from_millis(250),
         })
     }
@@ -25,13 +30,19 @@ impl<W: Write + AsRawFd> ControlPipe<W> {
                 "control packet exceeds 4 MiB",
             ));
         }
-        let input = self
-            .input
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "control pipe is closed"))?;
-        let result = write_until(input, packet, Instant::now() + self.timeout);
+        let result = match &mut self.state {
+            ControlPipeState::Open(input) => {
+                write_until(input, packet, Instant::now() + self.timeout)
+            }
+            ControlPipeState::Closed => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "control pipe is closed",
+                ));
+            }
+        };
         if result.is_err() {
-            self.input = None;
+            self.state = ControlPipeState::Closed;
         }
         result
     }

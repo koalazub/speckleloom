@@ -1,4 +1,3 @@
-//! Opt-in local software acceptance. Disabled unless an existing scratch directory is supplied.
 use crate::capture_protocol::{Source, UiCommand};
 use crate::{CaptureWindow, app_menu};
 use gpui::{Context, Window};
@@ -437,7 +436,7 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                                     let command = synthetic_release_command(view.source, view.preview_is_paused())?;
                                     let accumulation_ms = view.preferences.lock()
                                         .map_err(|_| "Preferences are unavailable".to_owned())?
-                                        .accumulation_ms;
+                                        .accumulation_ms();
                                     view.supervisor.command(command, String::new(), accumulation_ms)?;
                                 },
                                 "start_camera" => view.start_camera(cx),
@@ -470,8 +469,8 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                 let mut evidence = format!("id={last_id}\npid={}\nphase={:?}\nsource={}\ntotal={}\nbytes={}\nframe={}\npaint_sequence={}\npositive={}\nnegative={}\npaused={}\nsettings_open={}\naccumulation={}\nfit={}\noutput={}\nrecording={}\nerror={}\nselected_source={}\nphase_label={}\nprimary_label={}\nviewport_width={}\nviewport_height={}\n",
                     std::process::id(), s.phase, view.source.label(), s.total_events, s.output_bytes,
                     s.frame.as_ref().map(|f| f.sequence).unwrap_or(0), paint_sequence, positive, negative,
-                    view.preview_is_paused(), settings_open, prefs.accumulation_ms, prefs.fit_to_window,
-                    prefs.output_dir.display(), view.output_path.display(), error.replace(['\n','\r'], " "),
+                    view.preview_is_paused(), settings_open, prefs.accumulation_ms(), prefs.fit_to_window(),
+                    prefs.output_dir().display(), view.output_path.display(), error.replace(['\n','\r'], " "),
                     view.selected_source.label(), crate::ui_design::phase_label(view.source, &s.phase),
                     crate::ui_design::primary_action_label(view.selected_source,
                         matches!(s.phase, crate::process_supervisor::Phase::Starting | crate::process_supervisor::Phase::Running),
@@ -485,7 +484,14 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     f32::from(window_bounds.size.height)));
                 if let Some(frame) = s.frame.as_ref().filter(|frame| frame.sequence == paint_sequence) {
                     let mut digest = std::hash::DefaultHasher::new();
-                    frame.pixels.hash(&mut digest);
+                    for value in [
+                        frame.sequence,
+                        frame.sensor_clock_us,
+                        frame.positive_count,
+                        frame.negative_count,
+                    ] {
+                        value.hash(&mut digest);
+                    }
                     evidence.push_str(&format!("painted_frame_digest={}\npainted_sensor_clock_us={}\n", digest.finish(), frame.sensor_clock_us));
                 }
                 let panel = view.replay_analysis.read(cx);

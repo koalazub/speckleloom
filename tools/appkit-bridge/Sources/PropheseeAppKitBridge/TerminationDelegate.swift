@@ -25,46 +25,36 @@ final class ApplicationDelegateHost: TerminationDelegateHost {
 
 @MainActor
 final class ApplicationTerminationProxy: NSObject, NSApplicationDelegate {
-    nonisolated(unsafe) private let forwarded: any NSApplicationDelegate
-    nonisolated private let start: @convention(c) () -> Int32
-    var deferred: (@MainActor () -> Void)?
+    private let forwarded: RuntimeForwardedDelegate
+    private let start: @convention(c) () -> Int32
+    var onDeferred: (@MainActor () -> Void)?
 
     init(forwarded: any NSApplicationDelegate, start: @escaping @convention(c) () -> Int32) {
-        self.forwarded = forwarded
+        self.forwarded = RuntimeForwardedDelegate(forwarded)
         self.start = start
         super.init()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        switch TerminationDecision(reply: start()) {
+        switch TerminationDecision(reply: start()) ?? .cancel {
         case .cancel:
             return .terminateCancel
         case .approve:
             return .terminateNow
         case .deferred:
-            deferred?()
+            onDeferred?()
             return .terminateLater
         }
     }
 
     override func responds(to selector: Selector!) -> Bool {
-        super.responds(to: selector) || forwardedResponds(to: selector)
+        super.responds(to: selector) || forwarded.responds(to: selector)
     }
 
     override func forwardingTarget(for selector: Selector!) -> Any? {
-        if super.responds(to: selector) {
+        if super.responds(to: selector) || !forwarded.responds(to: selector) {
             return super.forwardingTarget(for: selector)
         }
-        if forwardedResponds(to: selector) {
-            return forwarded
-        }
-        return super.forwardingTarget(for: selector)
-    }
-
-    private nonisolated func forwardedResponds(to selector: Selector?) -> Bool {
-        guard let selector else {
-            return false
-        }
-        return forwarded.responds(to: selector)
+        return forwarded.target
     }
 }

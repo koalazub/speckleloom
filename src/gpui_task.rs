@@ -14,16 +14,12 @@ pub fn open_window_task<V: Render + 'static>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowOpenTicket(u64);
 
+#[derive(Default)]
 pub enum WindowSlot<V: 'static> {
+    #[default]
     Closed,
     Opening(WindowOpenTicket),
     Open(WindowHandle<V>),
-}
-
-impl<V: 'static> Default for WindowSlot<V> {
-    fn default() -> Self {
-        Self::Closed
-    }
 }
 
 impl<V: 'static> WindowSlot<V> {

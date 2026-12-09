@@ -53,6 +53,15 @@ pub struct DerivedMcapReport {
     pub derivation_elapsed_ms: u64,
     pub finalized: bool,
     pub error: Option<String>,
+    pub piezo_samples_written: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PiezoReport {
+    pub phase: wire::PiezoPhase,
+    pub port: Option<String>,
+    pub message: Option<String>,
+    pub samples_received: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -107,8 +116,44 @@ pub struct DiagnosticsReport {
     pub recording: RecordingReport,
     pub preview: PreviewReport,
     pub visualization: VisualizationReport,
+    pub piezo: PiezoReport,
     pub session_generation: u64,
     pub diagnostic_sequence: u64,
+}
+
+pub fn encode_piezo_batch(
+    batch: &native_stream_types::PiezoBatch,
+) -> Result<Vec<u8>, ProtocolError> {
+    if batch.samples.len() > crate::MAX_PIEZO_BATCH_SAMPLES {
+        return Err(ProtocolError::InvalidPiezoBatch);
+    }
+    let mut previous: Option<native_stream_types::PiezoSample> = None;
+    for sample in &batch.samples {
+        if previous.is_some_and(|prior| {
+            sample.device_us < prior.device_us || sample.host_mono_ns < prior.host_mono_ns
+        }) {
+            return Err(ProtocolError::InvalidPiezoBatch);
+        }
+        previous = Some(*sample);
+    }
+    let mut builder = FlatBufferBuilder::new();
+    let samples = batch
+        .samples
+        .iter()
+        .map(|sample| wire::PiezoSample::new(sample.device_us, sample.raw, sample.host_mono_ns))
+        .collect::<Vec<_>>();
+    let samples = builder.create_vector(&samples);
+    let value = wire::PiezoBatch::create(
+        &mut builder,
+        &wire::PiezoBatchArgs {
+            samples: Some(samples),
+        },
+    );
+    crate::encode_packet_bounded(
+        &mut builder,
+        wire::Payload::PiezoBatch,
+        value.as_union_value(),
+    )
 }
 
 pub fn encode_device_list(devices: &[DeviceDescriptor]) -> Vec<u8> {
@@ -334,6 +379,7 @@ pub fn encode_diagnostics(report: &DiagnosticsReport) -> Vec<u8> {
             derivation_elapsed_ms: report.recording.derived_mcap.derivation_elapsed_ms,
             finalized: report.recording.derived_mcap.finalized,
             error: derived_error,
+            piezo_samples_written: report.recording.derived_mcap.piezo_samples_written,
         },
     );
     let recording = wire::RecordingDiagnostics::create(
@@ -393,6 +439,25 @@ pub fn encode_diagnostics(report: &DiagnosticsReport) -> Vec<u8> {
             error: visualization_error,
         },
     );
+    let piezo_port = report
+        .piezo
+        .port
+        .as_deref()
+        .map(|port| builder.create_string(port));
+    let piezo_message = report
+        .piezo
+        .message
+        .as_deref()
+        .map(|message| builder.create_string(message));
+    let piezo = wire::PiezoReport::create(
+        &mut builder,
+        &wire::PiezoReportArgs {
+            phase: report.piezo.phase,
+            port: piezo_port,
+            message: piezo_message,
+            samples_received: report.piezo.samples_received,
+        },
+    );
     let diagnostics = wire::Diagnostics::create(
         &mut builder,
         &wire::DiagnosticsArgs {
@@ -402,6 +467,7 @@ pub fn encode_diagnostics(report: &DiagnosticsReport) -> Vec<u8> {
             visualization: Some(visualization),
             session_generation: report.session_generation,
             diagnostic_sequence: report.diagnostic_sequence,
+            piezo: Some(piezo),
         },
     );
     crate::encode_packet(

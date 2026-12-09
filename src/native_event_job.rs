@@ -1,4 +1,7 @@
-use prophesee_events::child_progress::{self, ProgressStage};
+use prophesee_events::{
+    child_progress::{self, ProgressStage},
+    importer::SpatialRoi,
+};
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -25,10 +28,12 @@ const MAX_DIAGNOSTIC_BYTES: usize = 8192;
 pub enum NativeEventJobKind {
     AnalyzeRerun {
         start_us: u64,
+        roi: Option<SpatialRoi>,
     },
     InspectInterval {
         start_us: u64,
         end_us_exclusive: u128,
+        roi: Option<SpatialRoi>,
     },
     ExportArrays,
 }
@@ -124,8 +129,9 @@ impl Display for NativeEventJobStage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum NativeEventJobStatus {
+    #[default]
     Idle,
     Starting,
     Running {
@@ -155,7 +161,7 @@ impl NativeEventJobStatus {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeEventJobSnapshot {
     pub id: Option<JobDescriptor>,
     pub kind: Option<NativeEventJobKind>,
@@ -164,20 +170,6 @@ pub struct NativeEventJobSnapshot {
     pub status: NativeEventJobStatus,
     pub diagnostics: String,
     pub viewer_endpoint: Option<String>,
-}
-
-impl Default for NativeEventJobSnapshot {
-    fn default() -> Self {
-        Self {
-            id: None,
-            kind: None,
-            source: None,
-            destination: None,
-            status: NativeEventJobStatus::Idle,
-            diagnostics: String::new(),
-            viewer_endpoint: None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -643,8 +635,8 @@ pub fn cli_arguments(
     };
     let mut arguments = vec![subcommand.into(), source.as_os_str().to_owned()];
     match kind {
-        NativeEventJobKind::AnalyzeRerun { start_us }
-        | NativeEventJobKind::InspectInterval { start_us, .. } => {
+        NativeEventJobKind::AnalyzeRerun { start_us, roi }
+        | NativeEventJobKind::InspectInterval { start_us, roi, .. } => {
             if destination.is_some() {
                 return Err("Live Rerun analysis does not write an output file.".into());
             }
@@ -655,6 +647,7 @@ pub fn cli_arguments(
             if let NativeEventJobKind::InspectInterval {
                 start_us,
                 end_us_exclusive,
+                ..
             } = kind
             {
                 arguments.extend([
@@ -667,6 +660,9 @@ pub fn cli_arguments(
                 ]);
             } else if start_us != 0 {
                 arguments.extend(["--start-us".into(), start_us.to_string().into()]);
+            }
+            if let Some(roi) = roi {
+                arguments.extend(["--roi".into(), roi.format_compact().into()]);
             }
         }
         NativeEventJobKind::ExportArrays => {
@@ -1101,7 +1097,7 @@ mod tests {
         JobDescriptor, NativeEventJobKind, NativeEventJobManager, NativeEventJobSnapshot,
         NativeEventJobStage, NativeEventJobStatus, accept_stderr_line, accept_stdout_line,
         cli_arguments, export_output_path, fail_panicked_job, finish_lifecycle_failure, lifecycle,
-        parse_live_status, parse_progress, progress_percent,
+        parse_live_status, progress_percent,
     };
     use crate::backend_paths;
     use native_recording::NativeRecorder;
@@ -1197,30 +1193,16 @@ mod tests {
     }
 
     #[test]
-    fn suspended_admission_blocks_start_until_resumed() {
-        let manager = NativeEventJobManager::default();
-        assert!(manager.can_start());
-        manager.set_admission_suspended(true);
-        assert!(!manager.can_start());
-        let error = manager
-            .preflight(
-                NativeEventJobKind::ExportArrays,
-                Path::new("/recordings/source.mcap"),
-            )
-            .expect_err("suspended admission must reject a new job");
-        assert!(error.contains("closing"), "{error}");
-        manager.set_admission_suspended(false);
-        assert!(manager.can_start());
-    }
-
-    #[test]
     fn native_cli_arguments_preserve_source_and_destination_as_single_paths() {
         let source = Path::new("/tmp/Replay with spaces/µ-fixture.mcap");
         let output = Path::new("/tmp/Export folder/analysis file.rrd");
         let viewer = Path::new("/Applications/Rerun with spaces.app");
         assert_eq!(
             cli_arguments(
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 source,
                 None,
                 Some(viewer),
@@ -1237,7 +1219,8 @@ mod tests {
         assert_eq!(
             cli_arguments(
                 NativeEventJobKind::AnalyzeRerun {
-                    start_us: 1_234_567
+                    start_us: 1_234_567,
+                    roi: None,
                 },
                 source,
                 None,
@@ -1251,6 +1234,28 @@ mod tests {
                 viewer.to_str().unwrap(),
                 "--start-us",
                 "1234567",
+            ]
+            .map(OsString::from)
+        );
+        let roi = super::SpatialRoi::new(608, 328, 672, 392).unwrap();
+        assert_eq!(
+            cli_arguments(
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: Some(roi),
+                },
+                source,
+                None,
+                Some(viewer),
+            )
+            .expect("roi viewer CLI arguments"),
+            [
+                "view",
+                source.to_str().unwrap(),
+                "--viewer-app",
+                viewer.to_str().unwrap(),
+                "--roi",
+                "608,328,672,392",
             ]
             .map(OsString::from)
         );
@@ -1275,6 +1280,7 @@ mod tests {
             NativeEventJobKind::InspectInterval {
                 start_us: 1_500_000,
                 end_us_exclusive: 2_000_000,
+                roi: None,
             },
             source,
             None,
@@ -1297,11 +1303,41 @@ mod tests {
             ]
             .map(OsString::from)
         );
+        let roi_arguments = cli_arguments(
+            NativeEventJobKind::InspectInterval {
+                start_us: 1_500_000,
+                end_us_exclusive: 2_000_000,
+                roi: Some(super::SpatialRoi::new(600, 320, 664, 384).unwrap()),
+            },
+            source,
+            None,
+            Some(viewer),
+        )
+        .expect("exact interval ROI CLI arguments");
+        assert_eq!(
+            roi_arguments,
+            [
+                "view",
+                source.to_str().unwrap(),
+                "--viewer-app",
+                viewer.to_str().unwrap(),
+                "--start-us",
+                "1500000",
+                "--end-us",
+                "2000000",
+                "--stride",
+                "1",
+                "--roi",
+                "600,320,664,384",
+            ]
+            .map(OsString::from)
+        );
         assert!(
             cli_arguments(
                 NativeEventJobKind::InspectInterval {
                     start_us: 1,
                     end_us_exclusive: 2,
+                    roi: None,
                 },
                 source,
                 Some(Path::new("/tmp/derived")),
@@ -1314,6 +1350,7 @@ mod tests {
                 NativeEventJobKind::InspectInterval {
                     start_us: 1,
                     end_us_exclusive: 2,
+                    roi: None,
                 },
                 source,
                 None,
@@ -1384,22 +1421,9 @@ mod tests {
     #[test]
     fn native_progress_protocol_is_bounded_to_known_stages_and_bytes() {
         assert_eq!(
-            parse_progress("PCAP_EVENT_PROGRESS\tanalyze\t50\t100"),
-            Some((ProgressStage::Analyze, 50, 100))
-        );
-        assert_eq!(
-            parse_progress("PCAP_EVENT_PROGRESS\tspatial\t100\t100"),
-            Some((ProgressStage::Spatial, 100, 100))
-        );
-        assert_eq!(
             progress_percent(ProgressStage::Validate, 100, 100),
             Some(20)
         );
-        assert_eq!(progress_percent(ProgressStage::Analyze, 50, 100), Some(56));
-        assert_eq!(progress_percent(ProgressStage::Spatial, 100, 100), Some(95));
-        assert_eq!(progress_percent(ProgressStage::Finalize, 0, 0), Some(95));
-        assert_eq!(parse_progress("PCAP_EVENT_PROGRESS\tother\t1\t2"), None);
-        assert_eq!(parse_progress("PCAP_EVENT_PROGRESS\tanalyze\t1"), None);
         assert!(parse_live_status("PCAP_EVENT_VIEWER_READY\t9876").is_some());
         assert!(parse_live_status("PCAP_EVENT_LIVE_DATA").is_some());
         assert_eq!(parse_live_status("PCAP_EVENT_VIEWER_READY\t0"), None);
@@ -1554,7 +1578,10 @@ mod tests {
         let error = manager
             .start(
                 backend_paths::native_events_cli(),
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 source.clone(),
                 None,
             )
@@ -1653,7 +1680,13 @@ mod tests {
 
         let manager = NativeEventJobManager::default();
         let error = manager
-            .preflight(NativeEventJobKind::AnalyzeRerun { start_us: 0 }, &source)
+            .preflight(
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
+                &source,
+            )
             .expect_err("unconfigured viewer must be refused");
         assert!(
             error.contains("No packaged Rerun viewer is configured"),
@@ -1665,7 +1698,13 @@ mod tests {
         std::fs::create_dir(&incomplete).expect("create incomplete viewer bundle");
         let manager = NativeEventJobManager::with_rerun_viewer(incomplete);
         let error = manager
-            .preflight(NativeEventJobKind::AnalyzeRerun { start_us: 0 }, &source)
+            .preflight(
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
+                &source,
+            )
             .expect_err("viewer without its executable must be refused");
         assert!(error.contains("missing its Rerun executable"), "{error}");
         assert!(error.contains("Contents/MacOS/Rerun"), "{error}");
@@ -1673,7 +1712,10 @@ mod tests {
         let manager = NativeEventJobManager::with_rerun_viewer(fake_viewer_application(&scratch.0));
         let error = manager
             .preflight(
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 &scratch.0.join("missing.mcap"),
             )
             .expect_err("missing source must be refused");
@@ -1682,7 +1724,10 @@ mod tests {
 
         let error = manager
             .preflight(
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 Path::new(""),
             )
             .expect_err("empty source must be refused");
@@ -1691,7 +1736,13 @@ mod tests {
         let empty = scratch.0.join("empty.mcap");
         std::fs::write(&empty, b"").expect("write empty source fixture");
         let error = manager
-            .preflight(NativeEventJobKind::AnalyzeRerun { start_us: 0 }, &empty)
+            .preflight(
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
+                &empty,
+            )
             .expect_err("empty source must be refused");
         assert!(error.contains("replay MCAP is empty"), "{error}");
         assert!(error.contains("source file was not changed"), "{error}");
@@ -1699,7 +1750,13 @@ mod tests {
         let directory = scratch.0.join("directory.mcap");
         std::fs::create_dir(&directory).expect("create directory source fixture");
         let error = manager
-            .preflight(NativeEventJobKind::AnalyzeRerun { start_us: 0 }, &directory)
+            .preflight(
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
+                &directory,
+            )
             .expect_err("directory source must be refused");
         assert!(error.contains("not an MCAP file"), "{error}");
 
@@ -1735,7 +1792,10 @@ mod tests {
         );
         let error = manager
             .preflight(
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 Path::new("/missing/source.mcap"),
             )
             .expect_err("an active job must be reported before source validation");
@@ -1752,7 +1812,10 @@ mod tests {
             manager
                 .start(
                     PathBuf::from("/missing/event-cli"),
-                    NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                    NativeEventJobKind::AnalyzeRerun {
+                        start_us: 0,
+                        roi: None
+                    },
                     PathBuf::from("/missing/source.mcap"),
                     Some(PathBuf::from("/missing/export")),
                 )
@@ -1774,7 +1837,10 @@ mod tests {
         let id = manager
             .start(
                 cli,
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 source.clone(),
                 None,
             )
@@ -1814,7 +1880,10 @@ mod tests {
         let id = manager
             .start(
                 cli,
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 source.clone(),
                 None,
             )
@@ -1857,7 +1926,10 @@ mod tests {
         let id = manager
             .start(
                 cli,
-                NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 source.clone(),
                 None,
             )

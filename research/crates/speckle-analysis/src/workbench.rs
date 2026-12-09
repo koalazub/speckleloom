@@ -1,10 +1,3 @@
-//! Self-contained multi-perspective HTML Research Workbench (`speckle-workbench.html`).
-//!
-//! Aggregates one or more EVK4 captures (plus optional shaker-calibration / tolerance-sweep
-//! results) into a single offline workspace with structured summary tables, interactive
-//! timeline zoom/crosshair scrubbing, side-by-side capture comparison, and 1x–4x zoomable
-//! figure inspection.
-
 use crate::analyze::{AnalyzeOutput, RrdTarget, analyze_capture_into};
 use crate::cli::{AnalyzeArgs, TriggerEdgeChoice, WorkbenchArgs};
 use crate::pattern_viz::TimelineSeries;
@@ -302,7 +295,6 @@ pub fn run(args: &WorkbenchArgs) -> Result<()> {
     Ok(())
 }
 
-/// Parse `path.mcap` or `path.mcap@falling:+185` (trigger edge + optional offset_ms).
 fn parse_capture_spec(
     raw: &str,
     default_edge: TriggerEdgeChoice,

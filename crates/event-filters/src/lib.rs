@@ -18,7 +18,7 @@ pub enum FilterKind {
     SpatiotemporalNeighbor,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterSpec {
     TemporalRange {
         start_us: u64,
@@ -61,7 +61,7 @@ impl FilterSpec {
                 start_us,
                 end_us_exclusive,
             } => {
-                if *end_us_exclusive <= u128::from(*start_us) || *end_us_exclusive == 0 {
+                if *end_us_exclusive <= u128::from(*start_us) {
                     return Err("end_us_exclusive must be greater than start_us".into());
                 }
             }
@@ -280,9 +280,9 @@ impl EventFilterPipeline {
         }
         self.generation = Some(generation);
         let input_count = events.len() as u64;
-        let filters = self.filters.clone();
-        let mut stages = Vec::with_capacity(filters.len());
-        for filter in &filters {
+        let mut stages = Vec::with_capacity(self.filters.len());
+        for index in 0..self.filters.len() {
+            let filter = self.filters[index];
             let input = events.len() as u64;
             match filter {
                 FilterSpec::TemporalRange {
@@ -290,7 +290,7 @@ impl EventFilterPipeline {
                     end_us_exclusive,
                 } => events.retain(|event| {
                     let timestamp = u128::from(event.t_us);
-                    timestamp >= u128::from(*start_us) && timestamp < *end_us_exclusive
+                    timestamp >= u128::from(start_us) && timestamp < end_us_exclusive
                 }),
                 FilterSpec::SpatialRoi {
                     x_min,
@@ -298,23 +298,23 @@ impl EventFilterPipeline {
                     x_max_exclusive,
                     y_max_exclusive,
                 } => events.retain(|event| {
-                    u32::from(event.x) >= *x_min
-                        && u32::from(event.x) < *x_max_exclusive
-                        && u32::from(event.y) >= *y_min
-                        && u32::from(event.y) < *y_max_exclusive
+                    u32::from(event.x) >= x_min
+                        && u32::from(event.x) < x_max_exclusive
+                        && u32::from(event.y) >= y_min
+                        && u32::from(event.y) < y_max_exclusive
                 }),
                 FilterSpec::Polarity {
                     include_on,
                     include_off,
-                } => events.retain(|event| if event.on { *include_on } else { *include_off }),
+                } => events.retain(|event| if event.on { include_on } else { include_off }),
                 FilterSpec::PerPixelRefractory { refractory_us } => {
-                    self.apply_refractory(events, *refractory_us)?
+                    self.apply_refractory(events, refractory_us)?
                 }
                 FilterSpec::SpatiotemporalNeighbor {
                     time_window_us,
                     radius_px,
                     min_neighbors,
-                } => self.apply_neighbor(events, *time_window_us, *radius_px, *min_neighbors)?,
+                } => self.apply_neighbor(events, time_window_us, radius_px, min_neighbors)?,
             }
             let retained = events.len() as u64;
             stages.push(FilterStageCounts {
@@ -431,12 +431,8 @@ impl EventFilterPipeline {
             let previous = batch.get(&pixel).map(|(last, _)| *last);
             batch.insert(pixel, (event.t_us, previous));
         }
-        let mut index = 0;
-        events.retain(|_| {
-            let keep = keep[index];
-            index += 1;
-            keep
-        });
+        let mut keep = keep.into_iter();
+        events.retain(|_| keep.next().unwrap_or(false));
         for (pixel, (last, previous)) in batch {
             if !state.seen[pixel] || state.last[pixel] < last {
                 let prior_last = state.seen[pixel].then_some(state.last[pixel]);

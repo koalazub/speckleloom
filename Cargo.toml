@@ -10,6 +10,7 @@ members = [
     "crates/capture-protocol",
     "crates/native-stream-types",
     "crates/native-camera",
+    "crates/native-piezo",
     "crates/native-preview",
     "crates/native-recording",
     "crates/native-raw-evt3",
@@ -23,14 +24,15 @@ resolver = "3"
 capture-protocol = { path = "crates/capture-protocol" }
 event-filters = { path = "crates/event-filters" }
 flatbuffers = "=25.12.19"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "278361180c07efbbe137a99321888c3c5a014aa4", package = "gpui" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "278361180c07efbbe137a99321888c3c5a014aa4", package = "gpui_platform", features = ["font-kit", "runtime_shaders"] }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", package = "gpui" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", package = "gpui_platform", features = ["font-kit", "runtime_shaders"] }
 image = "=0.25.10"
 libc = "0.2"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"
 native-stream-types = { path = "crates/native-stream-types" }
 native-camera = { path = "crates/native-camera" }
+native-piezo = { path = "crates/native-piezo" }
 native-preview = { path = "crates/native-preview" }
 native-raw-evt3 = { path = "crates/native-raw-evt3" }
 native-recording = { path = "crates/native-recording" }
@@ -42,7 +44,7 @@ rerun = { version = "=0.43.2", default-features = false, features = ["sdk"] }
 unicode-segmentation = "=1.13.3"
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", rev = "278361180c07efbbe137a99321888c3c5a014aa4", package = "gpui", default-features = false, features = ["test-support"] }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "5a8fc7705245321f2b099136710c4085c74b39ba", package = "gpui", default-features = false, features = ["test-support"] }
 tempfile = "=3.27.0"
 re_chunk = "=0.43.2"
 re_log_encoding = { version = "=0.43.2", default-features = false, features = ["decoder"] }
@@ -56,6 +58,9 @@ test-support = []
 name = "test_child"
 path = "tests/support/test_child.rs"
 required-features = ["test-support"]
+
+[patch.crates-io]
+block = { path = "crates/block" }
 
 [profile.dev]
 opt-level = 2

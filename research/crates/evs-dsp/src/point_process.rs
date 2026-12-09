@@ -1,19 +1,12 @@
-//! Event-domain point-process statistics, speckle-physics diagnostics, and
-//! single-pass streaming detectors.
-//!
-//! Operates directly on chronological `(t_sensor_us, x, y, polarity)` streams
-//! without global sorting or frame binning.
-
 use evs_schema::{EventCd, SensorGeometry};
 use std::f64::consts::PI;
 use std::time::Instant;
 
-const LOG_HIST_MIN_EXP: f64 = 0.0; // 1 us
-const LOG_HIST_MAX_EXP: f64 = 7.0; // 10 s
+const LOG_HIST_MIN_EXP: f64 = 0.0;
+const LOG_HIST_MAX_EXP: f64 = 7.0;
 const LOG_HIST_BINS_PER_DECADE: usize = 8;
-const LOG_HIST_BINS: usize = 56; // 7 decades * 8 bins/decade
+const LOG_HIST_BINS: usize = 56;
 
-/// Polarity balance and same-pixel polarity-transition statistics.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolarityStats {
     pub total_events: u64,
@@ -27,12 +20,6 @@ pub struct PolarityStats {
     pub opp_pol_median_iei_us: f64,
 }
 
-/// Single-pixel inter-event interval (IEI) distribution and renewal diagnostics.
-///
-/// `cv` is the global coefficient of variation (`std / mean`, `1.0` for
-/// homogeneous Poisson). `lv` is Shinomoto's local variation (`1.0` for any
-/// inhomogeneous Poisson process with smooth rate modulation, `< 1` for
-/// refractory/regular spiking, `> 1` for genuine local micro-bursting).
 #[derive(Clone, Debug, PartialEq)]
 pub struct IeiStats {
     pub n_intervals: u64,
@@ -51,7 +38,6 @@ pub struct IeiStats {
     pub p99_us: f64,
 }
 
-/// Combined single-pixel point-process summary over a segment.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PixelProcessSummary {
     pub duration_s: f64,
@@ -66,8 +52,6 @@ pub struct PixelProcessSummary {
     pub wall_s: f64,
 }
 
-/// Count-dispersion (Fano factor) measurement at one spatial support `w = tile^2`
-/// and one counting window `window_us`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DispersionScale {
     pub tile_px: u16,
@@ -79,11 +63,9 @@ pub struct DispersionScale {
     pub median_fano: f64,
     pub mean_fano: f64,
     pub p90_fano: f64,
-    /// Effective mean pairwise correlation implied by `F(w) = F(1) + (w - 1) * rho`.
     pub implied_within_corr: Option<f64>,
 }
 
-/// Marginal-rate-normalized event coincidence `g^(2)(r; dt)` at one spatial lag.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpatialCoincidenceBin {
     pub radius_px: f64,
@@ -94,22 +76,17 @@ pub struct SpatialCoincidenceBin {
     pub expected_indep_pairs: f64,
 }
 
-/// Direct event-domain spatio-temporal coincidence profile (unbinned `g^(2)`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpatialCoincidenceResult {
     pub dt_us: u64,
     pub sampled_events: u64,
     pub bins: Vec<SpatialCoincidenceBin>,
-    /// Global common-mode baseline `g^(2)(r_far)` measured at the farthest ring.
     pub far_ring_g2_total: f64,
     pub far_ring_g2_same_pol: f64,
-    /// Local speckle correlation radius (pixels) where `g2_same(r) - g2_same(r_far)`
-    /// drops to half of its `r = 1 px` excess, if monotonically detectable.
     pub half_excess_radius_px: Option<f64>,
     pub wall_s: f64,
 }
 
-/// One frequency peak in the event-rate power spectrum.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpectralPeak {
     pub freq_hz: f64,
@@ -117,7 +94,6 @@ pub struct SpectralPeak {
     pub snr_vs_median: f64,
 }
 
-/// Narrowband spectral check of event-rate modulation (e.g., 50/100 Hz mains ripple).
 #[derive(Clone, Debug, PartialEq)]
 pub struct RateSpectrumResult {
     pub bin_ms: f64,
@@ -131,75 +107,39 @@ pub struct RateSpectrumResult {
     pub top_peaks: Vec<SpectralPeak>,
 }
 
-/// Periodic harmonic tracking statistics for one asynchronous event stream
-/// (raw CD events, causal same-polarity continuations, or spatial-coincidence alarms)
-/// driven at mechanical frequency `f_drive`.
-///
-/// Sinusoidal shaker excitation produces velocity `|v(t)| ~ |cos(2*pi*f_drive*t)|`,
-/// concentrating unsigned event modulation at `2 * f_drive` and asymmetric
-/// loading/polarity modulation at `f_drive`. `amp_snr_*` is the square-root
-/// power ratio `sqrt(P_target / noise_psd_est)` against mains-excluded local
-/// sidebands, placing EVS SNR on the same linear amplitude scale as an
-/// oscilloscope voltage ratio `V_sig / V_noise`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HarmonicStreamResult {
     pub n_events: usize,
     pub rate_hz: f64,
-    /// Exact unbinned continuous-time Rayleigh/Schuster statistic `2/N * |sum e^{i 2 pi f t}|^2` at `f_drive`.
     pub rayleigh_z_f1: f64,
-    /// Exact unbinned continuous-time Rayleigh/Schuster statistic at `2 * f_drive`.
     pub rayleigh_z_f2: f64,
-    /// Sideband-normalized Hann-windowed amplitude SNR at `f_drive`.
     pub amp_snr_f1: f64,
-    /// Sideband-normalized Hann-windowed amplitude SNR at `2 * f_drive`.
     pub amp_snr_f2: f64,
-    /// `max(amp_snr_f1, amp_snr_f2)`.
     pub amp_snr_best: f64,
-    /// `1` if fundamental `f_drive` dominates, `2` if rectified `2 * f_drive` dominates.
     pub dominant_harmonic: u8,
 }
 
-/// Combined harmonic-tracking result for a shaker drive run across three
-/// event-domain representations (raw, causal same-polarity, and grain coincidence).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HarmonicDriveResult {
     pub drive_hz: f64,
     pub duration_s: f64,
-    /// True when `f_drive` or `2 * f_drive` lies within 2 Hz of 50/100/150/200 Hz mains.
     pub mains_overlap_warning: bool,
     pub same_pol_fraction: f64,
     pub lv: f64,
     pub raw: HarmonicStreamResult,
     pub same_pol: HarmonicStreamResult,
     pub coincidence: HarmonicStreamResult,
-    /// Best amplitude SNR among the physics-filtered streams (`same_pol`, `coincidence`),
-    /// falling back to `raw` if filtered streams are empty.
     pub best_evs_amp_snr: f64,
     pub wall_s: f64,
 }
 
-/// Likelihood / dispersion mode for single-pass streaming Page's CUSUM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CusumMode {
-    /// Textbook independent-Poisson log-likelihood increment:
-    /// `l_k = ln(gamma) - (gamma - 1) * lam0 * dt_k`.
     PlainPoisson,
-    /// Quasi-likelihood dispersion adjustment dividing each channel's increment
-    /// by its quiet-window Fano factor `max(F_c, 1.0)` so intra-grain correlation
-    /// and overdispersion do not inflate quiet false-alarm rates.
     QuasiDispersion { fano_window_us: u64 },
-    /// Circuit- and statistics-matched CUSUM:
-    /// 1) Keeps only same-polarity single-pixel continuations (rejecting alternating
-    ///    ON<->OFF band-limited photoreceptor shot-noise chatter per Graca et al. 2023
-    ///    while preserving monotonic Send-on-Delta speckle staircases per Miskowicz 2006).
-    /// 2) Uses a Gamma-Poisson upper confidence bound on each channel's baseline rate
-    ///    `(N + 1 + ucb_z * sqrt(N + 1)) / T_cal` to eliminate finite-sample plug-in
-    ///    underestimation drift across thousands of parallel tiles.
-    /// 3) Applies per-channel Fano dispersion scaling `1 / max(F_c, 1.0)`.
     PolarityCoherentUcb { fano_window_us: u64, ucb_z: f64 },
 }
 
-/// Configuration for single-pass streaming pooled Page's CUSUM.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamingCusumConfig {
     pub tile_px: u16,
@@ -214,14 +154,12 @@ pub struct StreamingCusumConfig {
     pub mode: CusumMode,
 }
 
-/// One alarm emitted by a streaming point-process detector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CusumAlarm {
     pub t_sensor_us: u64,
     pub channel: u32,
 }
 
-/// Output of single-pass streaming pooled Page's CUSUM.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StreamingCusumResult {
     pub tile_px: u16,
@@ -236,7 +174,6 @@ pub struct StreamingCusumResult {
     pub wall_s: f64,
 }
 
-/// Detection / FAR scoring summary for an alarm stream against reference anchors.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AlarmScore {
     pub n_anchors: usize,
@@ -247,9 +184,6 @@ pub struct AlarmScore {
     pub total_alarms: usize,
 }
 
-/// Event-driven local spatial-coincidence detector (no frame clock): fires when
-/// at least `min_distinct_pixels` distinct pixels inside a `tile_px x tile_px`
-/// receptive field emit events within `coincidence_us` of one another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoincidenceConfig {
     pub tile_px: u16,
@@ -274,11 +208,7 @@ fn log_hist_bin(dt_us: u64) -> usize {
     }
     let exp = (dt_us as f64).log10();
     let scaled = ((exp - LOG_HIST_MIN_EXP) * LOG_HIST_BINS_PER_DECADE as f64).floor();
-    if scaled <= 0.0 {
-        0
-    } else {
-        (scaled as usize).min(LOG_HIST_BINS - 1)
-    }
+    (scaled.max(0.0) as usize).min(LOG_HIST_BINS - 1)
 }
 
 fn log_hist_quantile(counts: &[u64; LOG_HIST_BINS], total: u64, q: f64) -> f64 {
@@ -321,7 +251,6 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
     sorted[idx]
 }
 
-/// Slice `[t_lo, t_hi)` from a chronologically ordered event stream.
 pub fn slice_window(events: &[EventCd], t_lo_us: u64, t_hi_us: u64) -> &[EventCd] {
     if t_hi_us <= t_lo_us || events.is_empty() {
         return &[];
@@ -331,7 +260,6 @@ pub fn slice_window(events: &[EventCd], t_lo_us: u64, t_hi_us: u64) -> &[EventCd
     &events[i0..i1]
 }
 
-/// Single-pass per-pixel polarity, firing-rate, IEI, CV, and Shinomoto Lv summary.
 pub fn analyze_pixel_process(
     events: &[EventCd],
     geometry: SensorGeometry,
@@ -350,7 +278,6 @@ pub fn analyze_pixel_process(
 
     let mut counts = vec![0u32; npix];
     let mut last_t = vec![0u64; npix];
-    // 0 = unseen, 1 = OFF, 2 = ON
     let mut last_pol = vec![0u8; npix];
     let mut prev_dt = vec![0u64; npix];
     let mut has_prev_dt = vec![false; npix];
@@ -367,10 +294,8 @@ pub fn analyze_pixel_process(
     let mut n_intervals = 0u64;
     let mut zero_dt_count = 0u64;
     let mut min_nonzero_us = u64::MAX;
-    // Welford online mean/M2 for global IEI CV.
     let mut mean_dt = 0.0f64;
     let mut m2_dt = 0.0f64;
-    // Shinomoto local variation Lv accumulator.
     let mut lv_sum = 0.0f64;
     let mut lv_count = 0u64;
 
@@ -511,12 +436,6 @@ pub fn analyze_pixel_process(
     }
 }
 
-/// Compute per-tile count Fano factors `Var(N) / Mean(N)` over non-overlapping
-/// `window_us` slices inside `[t_lo, t_hi)`.
-///
-/// Uses a single chronological pass over events without allocating a dense
-/// `(n_windows x n_tiles)` matrix: accumulates `sum_c` and `sum_sq_c` by flushing
-/// only tiles touched in each window.
 pub fn tile_fano_factors(
     events: &[EventCd],
     geometry: SensorGeometry,
@@ -588,15 +507,12 @@ pub fn tile_fano_factors(
         }
         let mean = sum[ch] as f64 / nw_f;
         means[ch] = mean;
-        // Unbiased sample variance across all `n_windows` (including zero-count windows).
         let var = ((sum_sq[ch] as f64) - nw_f * mean * mean).max(0.0) / (nw_f - 1.0);
         fanos[ch] = var / mean;
     }
     (fanos, means, n_windows)
 }
 
-/// Measure count dispersion (Fano factor) across multiple spatial supports
-/// `w = tile_px^2` and counting windows over a stationary segment.
 pub fn analyze_dispersion_scales(
     events: &[EventCd],
     geometry: SensorGeometry,
@@ -671,13 +587,6 @@ pub fn analyze_dispersion_scales(
     out
 }
 
-/// Measure direct event-domain spatial coincidence `g^(2)(r; dt_us)` normalized
-/// by each neighbour pixel's exact marginal firing probability `1 - exp(-lam_j * dt)`.
-///
-/// Exact marginal normalization removes any static beam-intensity gradient so
-/// independent inhomogeneous-intensity Poisson pixels yield `g^(2)(r) = 1.0` at
-/// every radius. Comparing small `r` against `r = 24 px` separates local speckle-grain
-/// coherence from whole-beam temporal modulation.
 pub fn analyze_spatial_coincidence(
     events: &[EventCd],
     geometry: SensorGeometry,
@@ -694,7 +603,6 @@ pub fn analyze_spatial_coincidence(
     let dur_s = (t_hi_us.saturating_sub(t_lo_us).max(1) as f64) * 1e-6;
     let dt_s = (dt_us.max(1) as f64) * 1e-6;
 
-    // Pass 1: exact per-pixel marginal ON and OFF rates in this segment.
     let mut on_cnt = vec![0u32; npix];
     let mut off_cnt = vec![0u32; npix];
     for e in seg {
@@ -710,7 +618,6 @@ pub fn analyze_spatial_coincidence(
         }
     }
 
-    // Ring offsets `(radius_px, &[(dx, dy), ...])`: isotropic 4-way or 8-way probes.
     let rings: &[(f64, &[(i32, i32)])] = &[
         (1.0, &[(1, 0), (-1, 0), (0, 1), (0, -1)]),
         (1.414, &[(1, 1), (1, -1), (-1, 1), (-1, -1)]),
@@ -732,7 +639,6 @@ pub fn analyze_spatial_coincidence(
     let mut exp_same = vec![0.0f64; n_rings];
     let mut exp_opp = vec![0.0f64; n_rings];
 
-    // Time surfaces (separate ON/OFF timestamps so opposite-polarity hits aren't masked).
     let mut last_on_t = vec![u64::MAX; npix];
     let mut last_off_t = vec![u64::MAX; npix];
     let stride = sample_stride.max(1);
@@ -745,7 +651,6 @@ pub fn analyze_spatial_coincidence(
             continue;
         }
         let t = e.t_sensor_us;
-        // Skip first dt_us warm-up so backward time-surface window is full.
         if ev_i % stride == 0 && t >= t_lo_us.saturating_add(dt_us) {
             sampled += 1;
             for (ri, &(_, offsets)) in rings.iter().enumerate() {
@@ -868,8 +773,6 @@ fn estimate_half_excess_radius(bins: &[SpatialCoincidenceBin], far_same: f64) ->
     None
 }
 
-/// Evaluate exact Hann-windowed DFT power spectrum of the 1 ms event-rate trace
-/// over `[t_lo, t_hi)` to test for periodic illumination ripple (50/100 Hz mains).
 pub fn analyze_rate_spectrum(
     events: &[EventCd],
     t_lo_us: u64,
@@ -902,7 +805,6 @@ pub fn analyze_rate_spectrum(
         }
     }
     let mean = series.iter().sum::<f64>() / n_bins as f64;
-    // Subtract mean and apply Hann window.
     let mut win_series = Vec::with_capacity(n_bins);
     for (i, &val) in series.iter().enumerate() {
         let w_hann = 0.5 * (1.0 - (2.0 * PI * i as f64 / (n_bins - 1) as f64).cos());
@@ -964,15 +866,6 @@ pub fn analyze_rate_spectrum(
     }
 }
 
-/// Evaluate exact unbinned Rayleigh/Schuster phase-locking (`Z(f1), Z(2*f1)`)
-/// and local mains-excluded sideband-normalized amplitude SNR at `drive_hz` and
-/// `2 * drive_hz` across three event-domain representations:
-/// 1. Raw CD events,
-/// 2. Causal 50 ms single-pixel same-polarity continuations (rejecting alternating
-///    ON<->OFF photoreceptor shot-noise chatter),
-/// 3. Same-polarity spatial-coincidence alarms (`tile=8, dt=500 us, min_px=5`)
-///    with drive-aware refractory spacing (`<= period / 8`) so `1..100 Hz`
-///    excitation does not alias.
 pub fn analyze_harmonic_drive(
     events: &[EventCd],
     geometry: SensorGeometry,
@@ -1014,7 +907,6 @@ pub fn analyze_harmonic_drive(
         };
     }
 
-    // Single pass to compute same-polarity continuations + circuit diagnostics (same_pol_fraction, Lv).
     const MAX_CONTINUATION_GAP_US: u64 = 50_000;
     let w = geometry.width as usize;
     let h = geometry.height as usize;
@@ -1080,7 +972,6 @@ pub fn analyze_harmonic_drive(
         f64::NAN
     };
 
-    // Drive-aware refractory: <= period / 8 so 100 Hz (200 Hz rectified) never aliases.
     let period_us = (1e6 / drive_hz).round() as u64;
     let coinc_refrac_us = (period_us / 8).clamp(500, 10_000);
     let coinc_res = run_spatial_coincidence_detector(
@@ -1151,8 +1042,6 @@ fn harmonic_metrics_for_timestamps(
         };
     }
 
-    // 1. Exact unbinned continuous-time Rayleigh/Schuster vector strength at f1 and 2*f1
-    //    using one sin_cos per event plus double-angle identities.
     let omega1 = 2.0 * PI * drive_hz * 1e-6;
     let mut c1 = 0.0f64;
     let mut s1 = 0.0f64;
@@ -1170,8 +1059,6 @@ fn harmonic_metrics_for_timestamps(
     let rayleigh_z_f1 = 2.0 * (c1 * c1 + s1 * s1) / nf;
     let rayleigh_z_f2 = 2.0 * (c2 * c2 + s2 * s2) / nf;
 
-    // 2. Local sideband-normalized Hann-windowed amplitude SNR at f1 and 2*f1.
-    //    Choose fine bin size (fs >= 40 * drive_hz, max 1 ms) so sinc attenuation < 0.8%.
     let bin_us: u64 = if drive_hz >= 80.0 {
         200
     } else if drive_hz >= 20.0 {
@@ -1237,9 +1124,6 @@ fn harmonic_metrics_for_timestamps(
     }
 }
 
-/// Evaluate Hann-windowed periodogram power at one exact frequency `freq_hz`
-/// using a renormalized unit-circle phasor recurrence (numerically exact from
-/// sub-Hz to Nyquist with zero per-sample trig overhead).
 fn exact_dft_power(series: &[f64], fs_hz: f64, freq_hz: f64) -> f64 {
     let omega = 2.0 * PI * freq_hz / fs_hz;
     let (sw, cw) = omega.sin_cos();
@@ -1277,8 +1161,6 @@ fn eval_local_harmonic_amp_snr(
         return f64::NAN;
     }
 
-    // Small ±1.0*df search around target_hz absorbs crystal clock mismatch between
-    // waveform generator and EVK4 without inflating null peak bias.
     let mut p_target = 0.0f64;
     for step in -2..=2i32 {
         let f = target_hz + (step as f64) * 0.5 * df;
@@ -1290,8 +1172,6 @@ fn eval_local_harmonic_amp_snr(
         }
     }
 
-    // Build clean local sideband frequencies avoiding integer drive harmonics and
-    // 50/100/150/200 Hz mains harmonics.
     let step_hz = (2.5 * df).max(0.04 * target_hz);
     let harm_guard = (2.0 * df).max(0.03 * base_drive_hz);
     let mains_guard = (2.0 * df).max(1.5);
@@ -1323,17 +1203,10 @@ fn eval_local_harmonic_amp_snr(
         return f64::NAN;
     }
     sidebands.sort_by(f64::total_cmp);
-    // For Exp(mean) periodogram noise, median = mean * ln(2), so median / ln(2) is an
-    // outlier-robust estimator of the local noise PSD mean.
     let noise_psd = (median_sorted(&sidebands) / std::f64::consts::LN_2).max(1e-18);
     (p_target / noise_psd).sqrt()
 }
 
-/// True `O(N)` single-pass chronological Page's CUSUM with optional tile pooling
-/// and optional quiet-Fano quasi-likelihood dispersion correction.
-///
-/// Zero global sorting, zero per-event heap allocations; mutable state per channel
-/// fits in L2 cache (`tile=8` => 14,400 channels => ~345 KB).
 pub fn run_streaming_cusum(
     events: &[EventCd],
     geometry: SensorGeometry,
@@ -1374,10 +1247,6 @@ pub fn run_streaming_cusum(
         | CusumMode::PolarityCoherentUcb { fano_window_us, .. } => Some(fano_window_us),
     };
 
-    // Optional single-pixel polarity-continuation filter: passes only events matching
-    // that pixel's immediately preceding polarity within a causal slope window (50 ms),
-    // suppressing both alternating ON<->OFF shot-noise chatter (Graca et al. 2023) and
-    // stale polarity memory carried across long silent intervals.
     const MAX_CONTINUATION_GAP_US: u64 = 50_000;
     let filtered_storage: Vec<EventCd>;
     let stream: &[EventCd] = if same_pol_only {
@@ -1406,7 +1275,6 @@ pub fn run_streaming_cusum(
         events
     };
 
-    // 1. Calibrate per-channel quiet rate lam0 (and raw illumination activity mask).
     let raw_cal_seg = slice_window(events, cfg.calib_start_us, cfg.calib_end_us);
     let mut raw_cal_counts = vec![0u64; n_ch];
     for e in raw_cal_seg {
@@ -1430,7 +1298,6 @@ pub fn run_streaming_cusum(
         }
     }
 
-    // Optional per-channel quiet Fano dispersion factor for quasi-likelihood adjustment.
     let mut inv_disp = vec![1.0f64; n_ch];
     let mut median_quiet_fano = 1.0f64;
     if let Some(fano_window_us) = fano_win_opt {
@@ -1456,7 +1323,6 @@ pub fn run_streaming_cusum(
         }
     }
 
-    // Precompute per-channel drift penalty `(gamma - 1) * lam0 / F_c` and reward `ln(gamma) / F_c`.
     let log_ratio = cfg.rate_ratio.ln();
     let ratio_m1 = cfg.rate_ratio - 1.0;
     let mut qual = vec![false; n_ch];
@@ -1496,7 +1362,6 @@ pub fn run_streaming_cusum(
         };
     }
 
-    // 2. Single chronological pass over all events from `eval_start_us` onward.
     let e0 = stream.partition_point(|e| e.t_sensor_us < cfg.eval_start_us);
     let mut last_t = vec![u64::MAX; n_ch];
     let mut state_s = vec![0.0f64; n_ch];
@@ -1517,7 +1382,6 @@ pub fn run_streaming_cusum(
         }
         let t = e.t_sensor_us;
         let prev = last_t[ch];
-        // First event in channel anchors its clock (no free +log_ratio credit).
         if prev == u64::MAX {
             last_t[ch] = t;
             continue;
@@ -1568,9 +1432,6 @@ pub fn run_streaming_cusum(
     }
 }
 
-/// Event-driven local spatial-coincidence detector: no frame binning, fires when
-/// `min_distinct_pixels` distinct pixels inside a `tile_px x tile_px` receptive field
-/// have fired within the trailing `coincidence_us` window.
 pub fn run_spatial_coincidence_detector(
     events: &[EventCd],
     geometry: SensorGeometry,
@@ -1610,7 +1471,6 @@ pub fn run_spatial_coincidence_detector(
             continue;
         }
 
-        // Count distinct pixels in this receptive field active within `coincidence_us`.
         let x0 = tx * tile;
         let y0 = ty * tile;
         let x1 = (x0 + tile).min(w);
@@ -1649,7 +1509,6 @@ pub fn run_spatial_coincidence_detector(
     }
 }
 
-/// Score chronological alarms against reference contact anchors and quiet intervals.
 pub fn score_alarms(
     alarms: &[CusumAlarm],
     anchors_us: &[u64],
@@ -1712,7 +1571,6 @@ mod tests {
         }
     }
 
-    // Simple deterministic SplitMix64 PRNG so tests need zero extra dependencies.
     struct Rng(u64);
     impl Rng {
         fn next_u64(&mut self) -> u64 {
@@ -1723,7 +1581,6 @@ mod tests {
             z ^ (z >> 31)
         }
         fn next_f64(&mut self) -> f64 {
-            // (0, 1) open on 0
             ((self.next_u64() >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
         }
         fn exp_us(&mut self, rate_hz: f64) -> u64 {
@@ -1738,13 +1595,11 @@ mod tests {
             width: 4,
             height: 4,
         };
-        // 1. Strictly periodic clock (1000 us): CV = 0, Lv = 0.
         let reg: Vec<EventCd> = (0..200u64).map(|i| ev(i * 1_000, 1, 1, true)).collect();
         let s_reg = analyze_pixel_process(&reg, geo, Some(200_000));
         assert!(s_reg.iei.cv < 1e-9);
         assert!(s_reg.iei.lv < 1e-9);
 
-        // 2. Homogeneous Poisson pixel: CV ~ 1, Lv ~ 1.
         let mut rng = Rng(42);
         let mut pois = Vec::with_capacity(4000);
         let mut t = 0u64;
@@ -1756,7 +1611,6 @@ mod tests {
         assert!((s_pois.iei.cv - 1.0).abs() < 0.08, "cv={}", s_pois.iei.cv);
         assert!((s_pois.iei.lv - 1.0).abs() < 0.08, "lv={}", s_pois.iei.lv);
 
-        // 3. Bursty alternating (50 us pairs separated by 5000 us quiet): Lv >> 1.
         let mut bursty = Vec::new();
         let mut tb = 0u64;
         for _ in 0..300 {
@@ -1776,7 +1630,6 @@ mod tests {
             width: 16,
             height: 16,
         };
-        // Independent Poisson across 4x4 tiles -> Fano ~ 1.0 at tile=1 and tile=4.
         let mut rng = Rng(7);
         let mut events = Vec::new();
         for y in 0..16u16 {
@@ -1795,7 +1648,6 @@ mod tests {
         assert!((scales[0].median_fano - 1.0).abs() < 0.15);
         assert!((scales[1].median_fano - 1.0).abs() < 0.15);
 
-        // Now inject coherent 4x4 grain bursts (all 16 pixels fire together): F(4) >> F(1).
         let mut coh = Vec::new();
         let mut t = 0u64;
         while t < 2_000_000 {
@@ -1825,7 +1677,6 @@ mod tests {
             height: 64,
         };
         let mut rng = Rng(99);
-        // Strong static Gaussian beam profile (5x brighter at centre) of independent Poisson pixels.
         let mut indep = Vec::new();
         for y in 0..64u16 {
             for x in 0..64u16 {
@@ -1850,7 +1701,6 @@ mod tests {
         );
         assert!(g2_indep.half_excess_radius_px.is_none());
 
-        // Inject coherent 3x3 same-polarity speckle flashes across the sensor: r=1..2 spikes, r=24 stays ~1.
         let mut grain = indep;
         let mut tg = 5_000u64;
         while tg < 495_000 {
@@ -1911,13 +1761,10 @@ mod tests {
             width: 8,
             height: 8,
         };
-        // Curriculum worked case: lam0 = 1 Hz, lam1 = 4 Hz (ratio=4), h=5.0.
-        // Calibrate 10 s with 10 spikes -> lam0 = 1.0 Hz.
         let mut events = Vec::new();
         for i in 0..10u64 {
             events.push(ev(i * 1_000_000 + 500_000, 0, 0, true));
         }
-        // Anchor spike at t=10.0s, 3 quiet gaps of 1.0s, then 5 burst gaps of 0.1s.
         let mut t = 10_000_000u64;
         events.push(ev(t, 0, 0, true));
         for _ in 0..3 {
@@ -1948,7 +1795,6 @@ mod tests {
         assert_eq!(res.alarms[0].t_sensor_us, 13_500_000);
         assert!((res.max_s - 5.0 * (4.0f64.ln() - 0.3)).abs() < 1e-9);
 
-        // Overdispersed stationary quiet bursts: all 16 pixels in a 4x4 tile fire together.
         let mut rng = Rng(555);
         let mut burst_q = Vec::new();
         let mut tq = 0u64;
@@ -2011,11 +1857,9 @@ mod tests {
             width: 16,
             height: 16,
         };
-        // One hot pixel chattering 100 times in 5 ms should NOT trigger min_distinct_pixels=4.
         let mut events: Vec<EventCd> = (0..100u64)
             .map(|i| ev(10_000 + i * 50, 2, 2, true))
             .collect();
-        // Coherent 4-pixel grain activation at t=50 ms within 200 us.
         events.push(ev(50_000, 1, 1, true));
         events.push(ev(50_050, 1, 2, true));
         events.push(ev(50_100, 2, 1, true));
@@ -2044,15 +1888,12 @@ mod tests {
             height: 8,
         };
         let mut events = Vec::new();
-        // Calibration (0..1s): 20 alternating ON/OFF noise events at pixel (1,1).
         for i in 0..20u64 {
             events.push(ev(i * 50_000, 1, 1, i % 2 == 0));
         }
-        // Quiet evaluation (1..2s): rapid alternating ON/OFF chatter burst (50 events in 50 ms).
         for i in 0..50u64 {
             events.push(ev(1_200_000 + i * 1_000, 1, 1, i % 2 == 0));
         }
-        // True monotonic speckle ramp at t=2.0s: 20 consecutive ON events 500 us apart.
         for i in 0..20u64 {
             events.push(ev(2_000_000 + i * 500, 1, 1, true));
         }
@@ -2092,8 +1933,6 @@ mod tests {
         };
         let mut rng = Rng(9001);
         let mut events = Vec::new();
-        // 1. Heavy unmodulated alternating ON<->OFF photoreceptor shot noise across all 256 pixels (2.0 s).
-        //    15 Hz/px (~12x real EVK4 quiet rate) => ~7,680 noise events vs. 480 signal events (16:1 noise/signal).
         for px in 0..256u16 {
             let x = px % 16;
             let y = px / 16;
@@ -2101,17 +1940,15 @@ mod tests {
             let mut pol = px % 2 == 0;
             while t < 2_000_000 {
                 events.push(ev(t, x, y, pol));
-                pol = !pol; // pure alternating chatter
+                pol = !pol;
                 t += rng.exp_us(15.0).max(500);
             }
         }
-        // 2. Weak 10 Hz sinusoidal speckle bursts (peaks at 2 * 10 Hz = 20 Hz, same-pol grain of 6 pixels).
         let drive_hz = 10.0f64;
-        let half_period_us = 50_000u64; // 20 Hz velocity peaks
+        let half_period_us = 50_000u64;
         for k in 0..40u64 {
             let t_peak = 25_000 + k * half_period_us;
             let pol = k % 2 == 0;
-            // Two consecutive same-pol events per pixel inside a 6-pixel grain.
             for p in 0..6u16 {
                 let x = 2 + (p % 3);
                 let y = 2 + (p / 3);

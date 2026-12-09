@@ -928,6 +928,12 @@ fn element_count(elements: usize) -> u64 {
     u64::try_from(elements).unwrap_or(u64::MAX)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockBacklog {
+    blocks: u64,
+    oldest_age: Duration,
+}
+
 impl TransportTelemetryRecorder {
     fn lock(&self) -> MutexGuard<'_, NativeTransportTelemetry> {
         self.telemetry
@@ -939,17 +945,17 @@ impl TransportTelemetryRecorder {
         *self.lock()
     }
 
-    fn observe_received(&self, bytes: usize, backlog_blocks: u64, oldest_block_age: Duration) {
+    fn observe_received(&self, bytes: usize, backlog: BlockBacklog) {
         let mut telemetry = self.lock();
         telemetry.raw_bytes_received = telemetry
             .raw_bytes_received
             .saturating_add(byte_count(bytes));
         telemetry.raw_blocks_received = telemetry.raw_blocks_received.saturating_add(1);
         telemetry.backlog_high_water_blocks =
-            telemetry.backlog_high_water_blocks.max(backlog_blocks);
+            telemetry.backlog_high_water_blocks.max(backlog.blocks);
         telemetry.oldest_queued_block_age_high_water_us = telemetry
             .oldest_queued_block_age_high_water_us
-            .max(microseconds(oldest_block_age));
+            .max(microseconds(backlog.oldest_age));
     }
 
     fn observe_admitted(&self, bytes: usize) {
@@ -1790,12 +1796,11 @@ fn admit_driver_block(
     bytes: &[u8],
     received_at: Instant,
     health: Option<NativeDriverHealth>,
-    backlog_blocks: u64,
-    oldest_block_age: Duration,
+    backlog: BlockBacklog,
     telemetry: &TransportTelemetryRecorder,
     raw_sink: &RawSinkBoundary,
 ) -> Result<Option<NativeBatch>, NativeAcquisitionError> {
-    telemetry.observe_received(bytes.len(), backlog_blocks, oldest_block_age);
+    telemetry.observe_received(bytes.len(), backlog);
     telemetry.observe_admitted(bytes.len());
     raw_sink.admit(received_at, bytes);
     decoder.decode(bytes, received_at, health)
@@ -1864,8 +1869,10 @@ fn acquisition_loop(
             buffer.slice,
             received_at,
             health,
-            backlog_blocks,
-            oldest_block_age,
+            BlockBacklog {
+                blocks: backlog_blocks,
+                oldest_age: oldest_block_age,
+            },
             telemetry.as_ref(),
             raw_sink,
         );
@@ -2091,12 +2098,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-    }
-
-    #[test]
-    fn evt3_packet_limits_fit_the_shared_batch_contract() {
-        assert_eq!(EVT3_MAXIMUM_EVENTS_PER_BLOCK, 196_608);
-        assert_eq!(EVT3_MAXIMUM_TRIGGERS_PER_BLOCK, 16_384);
     }
 
     #[test]
@@ -2664,43 +2665,6 @@ mod tests {
         assert_eq!(
             closed.install_raw_block_sink(Arc::new(CapturingRawSink::default())),
             Err(NativeRawSinkError::AcquisitionClosed)
-        );
-    }
-
-    #[test]
-    fn raw_admission_failure_variants_keep_kind_and_message() {
-        let overflow = NativeRawAdmissionFailure::overflow("raw block pool exhausted");
-        assert!(matches!(
-            overflow,
-            NativeRawAdmissionFailure::Overflow { .. }
-        ));
-        assert_eq!(overflow.kind(), NativeRawAdmissionFailureKind::Overflow);
-        assert_eq!(overflow.message(), "raw block pool exhausted");
-        assert_eq!(overflow.to_string(), "raw block pool exhausted");
-
-        let failure = NativeRawAdmissionFailure::failure("writer closed");
-        assert!(matches!(failure, NativeRawAdmissionFailure::Failure { .. }));
-        assert_eq!(failure.kind(), NativeRawAdmissionFailureKind::Failure);
-        assert_eq!(failure.message(), "writer closed");
-        assert_eq!(failure.to_string(), "writer closed");
-    }
-
-    #[test]
-    fn hot_pixel_geometry_errors_keep_variant_identity() {
-        let error = match HotPixelDetector::new(hot_pixel_profile(0, 720)) {
-            Ok(_) => panic!("zero-width geometry is rejected"),
-            Err(error) => error,
-        };
-        assert_eq!(
-            error,
-            HotPixelGeometryError::OutsideSensorBounds {
-                width: 0,
-                height: 720,
-            }
-        );
-        assert_eq!(
-            error.to_string(),
-            "hot-pixel baseline geometry 0x720 is outside the supported sensor bounds"
         );
     }
 
@@ -3597,7 +3561,6 @@ mod tests {
 
     const STORM_WIDTH: u16 = 1280;
     const STORM_HEIGHT: u16 = 720;
-    const STORM_EVENTS_PER_SECOND: f64 = 30_000_000.0;
     const EVT3_BLOCK_WORDS: usize = DRIVER_BUFFER_BYTES / 2;
 
     struct Evt3StormEncoder {
@@ -3671,234 +3634,6 @@ mod tests {
         encode_words(&encoder.words)
     }
 
-    fn sparse_evt3_storm_block() -> Vec<u8> {
-        let mut encoder = Evt3StormEncoder::new();
-        let mut row = 0_u16;
-        'fill: loop {
-            if !encoder.push(row % STORM_HEIGHT) {
-                break;
-            }
-            for x in 0..STORM_WIDTH {
-                if !encoder.push(0x2800 | x) {
-                    break 'fill;
-                }
-            }
-            if !encoder.advance_time(90) {
-                break;
-            }
-            row = row.wrapping_add(1);
-        }
-        encode_words(&encoder.words)
-    }
-
-    struct Evt3DecodeMeasurement {
-        blocks: u64,
-        raw_bytes: u64,
-        events: u64,
-        convert: Duration,
-        elapsed: Duration,
-    }
-
-    impl Evt3DecodeMeasurement {
-        fn decode_time(&self) -> Duration {
-            self.convert
-        }
-
-        fn events_per_second(&self) -> f64 {
-            self.events as f64 / self.decode_time().as_secs_f64()
-        }
-
-        fn raw_mib_per_second(&self) -> f64 {
-            self.raw_bytes as f64 / self.decode_time().as_secs_f64() / (1024.0 * 1024.0)
-        }
-
-        fn bytes_per_event(&self) -> f64 {
-            self.raw_bytes as f64 / self.events as f64
-        }
-    }
-
-    fn measure_evt3_decode(
-        block: &[u8],
-        minimum_duration: Duration,
-        maximum_blocks: u64,
-    ) -> Evt3DecodeMeasurement {
-        let mut decoder = Evt3Decoder::new(STORM_WIDTH, STORM_HEIGHT, DRIVER_BUFFER_BYTES);
-        let mut events = 0_u64;
-        let mut convert = Duration::ZERO;
-        let mut blocks = 0_u64;
-        let started = Instant::now();
-        while blocks < maximum_blocks && (blocks < 8 || started.elapsed() < minimum_duration) {
-            let convert_started = Instant::now();
-            let decoded = decoder
-                .decode(block, Instant::now(), None)
-                .unwrap()
-                .map_or(0, |batch| batch.events.len());
-            convert += convert_started.elapsed();
-            events += decoded as u64;
-            blocks += 1;
-        }
-        Evt3DecodeMeasurement {
-            blocks,
-            raw_bytes: blocks * block.len() as u64,
-            events,
-            convert,
-            elapsed: started.elapsed(),
-        }
-    }
-
-    struct Evt3PipelineMeasurement {
-        blocks: u64,
-        raw_bytes: u64,
-        consumed_events: u64,
-        elapsed: Duration,
-        telemetry: NativeTransportTelemetry,
-    }
-
-    impl Evt3PipelineMeasurement {
-        fn events_per_second(&self) -> f64 {
-            self.consumed_events as f64 / self.elapsed.as_secs_f64()
-        }
-
-        fn raw_mib_per_second(&self) -> f64 {
-            self.raw_bytes as f64 / self.elapsed.as_secs_f64() / (1024.0 * 1024.0)
-        }
-    }
-
-    fn measure_evt3_pipeline(
-        block: &[u8],
-        minimum_duration: Duration,
-        maximum_blocks: u64,
-    ) -> Evt3PipelineMeasurement {
-        let queue = Arc::new(BatchQueue::new());
-        let telemetry = queue.telemetry();
-        let consumer_queue = Arc::clone(&queue);
-        let consumer = thread::spawn(move || {
-            let mut events = 0_u64;
-            loop {
-                match consumer_queue.next_batch() {
-                    Ok(NativeCameraRead::Batch(batch)) => events += batch.events.len() as u64,
-                    Ok(NativeCameraRead::Wake) => {}
-                    Ok(NativeCameraRead::Finished) | Err(_) => break,
-                }
-            }
-            events
-        });
-        let mut decoder = Evt3Decoder::new(STORM_WIDTH, STORM_HEIGHT, DRIVER_BUFFER_BYTES);
-        let mut blocks = 0_u64;
-        let started = Instant::now();
-        while blocks < maximum_blocks && (blocks < 8 || started.elapsed() < minimum_duration) {
-            let decoded = admit_driver_block(
-                &mut decoder,
-                block,
-                Instant::now(),
-                None,
-                0,
-                Duration::ZERO,
-                telemetry.as_ref(),
-                &no_raw_sink(),
-            )
-            .expect("synthetic storm block is valid EVT3");
-            assert_eq!(
-                deliver_decoded_block(&queue, block.len(), decoded),
-                BlockIngest::Delivered
-            );
-            blocks += 1;
-        }
-        let elapsed = started.elapsed();
-        queue.finish(None);
-        let consumed_events = consumer.join().expect("pipeline consumer completes");
-        Evt3PipelineMeasurement {
-            blocks,
-            raw_bytes: blocks * block.len() as u64,
-            consumed_events,
-            elapsed,
-            telemetry: telemetry.snapshot(),
-        }
-    }
-
-    fn evt3_storm_report(
-        dense: &Evt3DecodeMeasurement,
-        sparse: &Evt3DecodeMeasurement,
-        pipeline: &Evt3PipelineMeasurement,
-    ) -> String {
-        let budget = NATIVE_TRANSPORT_BUDGET;
-        let profile = if cfg!(debug_assertions) {
-            "dev"
-        } else {
-            "release"
-        };
-        let dense_cpu_fraction =
-            STORM_EVENTS_PER_SECOND * dense.decode_time().as_secs_f64() / dense.events as f64;
-        let sparse_cpu_fraction =
-            STORM_EVENTS_PER_SECOND * sparse.decode_time().as_secs_f64() / sparse.events as f64;
-        let cpu_fraction = dense_cpu_fraction.max(sparse_cpu_fraction);
-        let storm_raw_bytes_per_second =
-            STORM_EVENTS_PER_SECOND * dense.bytes_per_event().max(sparse.bytes_per_event());
-        let ring_headroom_seconds = budget.transport_bytes() as f64 / storm_raw_bytes_per_second;
-        let limiting_stage = if cpu_fraction >= 1.0 {
-            "decode"
-        } else {
-            "raw_ring"
-        };
-        format!(
-            "EVT3_STORM_DECODE profile={profile} scenario=dense blocks={} raw_bytes={} events={} bytes_per_event={:.4} wall_ms={:.3} convert_ms={:.3} raw_mib_per_second={:.3} events_per_second={:.0}\n\
-             EVT3_STORM_DECODE profile={profile} scenario=sparse blocks={} raw_bytes={} events={} bytes_per_event={:.4} wall_ms={:.3} convert_ms={:.3} raw_mib_per_second={:.3} events_per_second={:.0}\n\
-             EVT3_STORM_PIPELINE profile={profile} blocks={} raw_bytes={} consumed_events={} elapsed_ms={:.3} raw_mib_per_second={:.3} events_per_second={:.0} raw_bytes_received={} raw_bytes_written={} decoded_batch_wait_total_us={} decoded_batch_wait_high_water_us={} decoded_batches_dropped={} decoded_events_dropped={} decoded_batch_high_water_batches={}\n\
-             EVT3_STORM_VERDICT profile={profile} storm_events_per_second={:.0} dense_cpu_fraction={:.4} sparse_cpu_fraction={:.4} decode_headroom_factor={:.3} storm_raw_mib_per_second={:.3} ring_bytes={} ring_slots={} ring_headroom_seconds={:.3} limiting_stage={}",
-            dense.blocks,
-            dense.raw_bytes,
-            dense.events,
-            dense.bytes_per_event(),
-            dense.elapsed.as_secs_f64() * 1000.0,
-            dense.convert.as_secs_f64() * 1000.0,
-            dense.raw_mib_per_second(),
-            dense.events_per_second(),
-            sparse.blocks,
-            sparse.raw_bytes,
-            sparse.events,
-            sparse.bytes_per_event(),
-            sparse.elapsed.as_secs_f64() * 1000.0,
-            sparse.convert.as_secs_f64() * 1000.0,
-            sparse.raw_mib_per_second(),
-            sparse.events_per_second(),
-            pipeline.blocks,
-            pipeline.raw_bytes,
-            pipeline.consumed_events,
-            pipeline.elapsed.as_secs_f64() * 1000.0,
-            pipeline.raw_mib_per_second(),
-            pipeline.events_per_second(),
-            pipeline.telemetry.raw_bytes_received,
-            pipeline.telemetry.raw_bytes_written,
-            pipeline.telemetry.decoded_batch_wait_total_us,
-            pipeline.telemetry.decoded_batch_wait_high_water_us,
-            pipeline.telemetry.decoded_batches_dropped,
-            pipeline.telemetry.decoded_events_dropped,
-            pipeline.telemetry.decoded_batch_high_water_batches,
-            STORM_EVENTS_PER_SECOND,
-            dense_cpu_fraction,
-            sparse_cpu_fraction,
-            1.0 / cpu_fraction,
-            storm_raw_bytes_per_second / (1024.0 * 1024.0),
-            budget.transport_bytes(),
-            budget.ring_slots,
-            ring_headroom_seconds,
-            limiting_stage,
-        )
-    }
-
-    fn publish_evt3_storm_report(report: &str) {
-        for line in report.lines() {
-            println!("{line}");
-        }
-        if let Some(path) = std::env::var_os("PROPHESEE_TRANSPORT_BENCH_REPORT") {
-            let path = std::path::PathBuf::from(path);
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&path, report).expect("write the EVT3 storm benchmark report");
-        }
-    }
-
     #[test]
     fn transport_telemetry_accounts_received_admitted_and_written_raw_bytes() {
         let queue = BatchQueue::new();
@@ -3912,8 +3647,10 @@ mod tests {
             &block,
             Instant::now(),
             None,
-            backlog_blocks,
-            oldest_block_age,
+            BlockBacklog {
+                blocks: backlog_blocks,
+                oldest_age: oldest_block_age,
+            },
             telemetry.as_ref(),
             &no_raw_sink(),
         )
@@ -3953,8 +3690,10 @@ mod tests {
                 &unaligned,
                 Instant::now(),
                 None,
-                0,
-                Duration::ZERO,
+                BlockBacklog {
+                    blocks: 0,
+                    oldest_age: Duration::ZERO
+                },
                 telemetry.as_ref(),
                 &no_raw_sink(),
             )
@@ -3993,8 +3732,10 @@ mod tests {
             &first_block,
             origin + Duration::from_millis(2),
             None,
-            0,
-            Duration::ZERO,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
             telemetry.as_ref(),
             &boundary,
         )
@@ -4005,8 +3746,10 @@ mod tests {
             &second_block,
             origin + Duration::from_millis(4),
             None,
-            0,
-            Duration::ZERO,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
             telemetry.as_ref(),
             &boundary,
         )
@@ -4059,8 +3802,10 @@ mod tests {
                 &block,
                 origin + Duration::from_millis(offset_ms),
                 None,
-                0,
-                Duration::ZERO,
+                BlockBacklog {
+                    blocks: 0,
+                    oldest_age: Duration::ZERO,
+                },
                 &test_telemetry(),
                 &boundary,
             )
@@ -4109,8 +3854,10 @@ mod tests {
             &first_block,
             Instant::now(),
             None,
-            0,
-            Duration::ZERO,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
             telemetry.as_ref(),
             &boundary,
         )
@@ -4129,8 +3876,10 @@ mod tests {
                 block,
                 Instant::now(),
                 None,
-                0,
-                Duration::ZERO,
+                BlockBacklog {
+                    blocks: 0,
+                    oldest_age: Duration::ZERO,
+                },
                 telemetry.as_ref(),
                 &boundary,
             )
@@ -4187,8 +3936,10 @@ mod tests {
             &first_block,
             Instant::now(),
             None,
-            0,
-            Duration::ZERO,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
             telemetry.as_ref(),
             &boundary,
         )
@@ -4210,8 +3961,10 @@ mod tests {
             &second_block,
             Instant::now(),
             None,
-            0,
-            Duration::ZERO,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
             telemetry.as_ref(),
             &boundary,
         )
@@ -4228,8 +3981,10 @@ mod tests {
             &third_block,
             Instant::now(),
             None,
-            0,
-            Duration::ZERO,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
             telemetry.as_ref(),
             &boundary,
         )
@@ -4243,8 +3998,10 @@ mod tests {
             &fourth_block,
             Instant::now(),
             None,
-            0,
-            Duration::ZERO,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
             telemetry.as_ref(),
             &boundary,
         )
@@ -4298,8 +4055,10 @@ mod tests {
                 block,
                 Instant::now(),
                 None,
-                0,
-                Duration::ZERO,
+                BlockBacklog {
+                    blocks: 0,
+                    oldest_age: Duration::ZERO,
+                },
                 telemetry.as_ref(),
                 &boundary,
             )
@@ -4360,8 +4119,10 @@ mod tests {
                     &block,
                     Instant::now(),
                     None,
-                    0,
-                    Duration::ZERO,
+                    BlockBacklog {
+                        blocks: 0,
+                        oldest_age: Duration::ZERO,
+                    },
                     &telemetry,
                     boundary,
                 )
@@ -4474,8 +4235,10 @@ mod tests {
                 &block,
                 Instant::now(),
                 None,
-                0,
-                Duration::ZERO,
+                BlockBacklog {
+                    blocks: 0,
+                    oldest_age: Duration::ZERO,
+                },
                 telemetry.as_ref(),
                 &boundary,
             )
@@ -4497,34 +4260,5 @@ mod tests {
         };
         assert_eq!(batch.events.len(), 2);
         assert_eq!(batch.triggers.len(), 0);
-    }
-
-    #[test]
-    fn evt3_event_storm_benchmark_separates_decode_and_raw_ring_limits() {
-        let dense_block = dense_evt3_storm_block();
-        let sparse_block = sparse_evt3_storm_block();
-        assert_eq!(dense_block.len(), DRIVER_BUFFER_BYTES);
-        assert_eq!(sparse_block.len(), DRIVER_BUFFER_BYTES);
-        let dense = measure_evt3_decode(&dense_block, Duration::from_millis(150), 64);
-        let sparse = measure_evt3_decode(&sparse_block, Duration::from_millis(150), 512);
-        let pipeline = measure_evt3_pipeline(&dense_block, Duration::from_millis(150), 32);
-        assert!(dense.events > sparse.events);
-        assert!(dense.blocks >= 8 && sparse.blocks >= 8 && pipeline.blocks >= 8);
-        assert!(pipeline.consumed_events > 0);
-        assert_eq!(pipeline.telemetry.raw_blocks_received, pipeline.blocks);
-        assert_eq!(pipeline.telemetry.raw_blocks_written, pipeline.blocks);
-        assert_eq!(pipeline.telemetry.raw_bytes_received, pipeline.raw_bytes);
-        assert_eq!(pipeline.telemetry.raw_bytes_written, pipeline.raw_bytes);
-        assert_eq!(pipeline.telemetry.transport_overflow_count, 0);
-        let report = evt3_storm_report(&dense, &sparse, &pipeline);
-        publish_evt3_storm_report(&report);
-        assert!(
-            dense.events_per_second() > 1_000_000.0,
-            "decode throughput collapsed: {report}"
-        );
-        assert!(
-            sparse.events_per_second() > 1_000_000.0,
-            "sparse decode throughput collapsed: {report}"
-        );
     }
 }

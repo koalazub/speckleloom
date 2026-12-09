@@ -39,13 +39,10 @@ swift-build: swift-application-control-build swift-appkit-build
 swift-test: swift-application-control-test swift-appkit-test
 
 rust-lock:
-    cargo update --offline --package prophesee-gpui --package prophesee-events
+    cargo update --offline --package prophesee-gpui --package prophesee-events --package native-piezo
 
 rust-lock-refresh:
-    cargo update --package prophesee-gpui --package prophesee-events --package gpui --package gpui_platform
-
-rerun-control-test:
-    just rust-test 'test(viewer_control) | test(importer) | test(rerun_link)'
+    cargo update --package prophesee-gpui --package prophesee-events --package gpui --package gpui_platform --package native-piezo
 
 rust-clippy: clean-if-needed
     cargo clippy --workspace --all-targets --locked -- -D elided_lifetimes_in_paths
@@ -55,6 +52,9 @@ rust-clippy-package package:
 
 rust-test-package package:
     cargo nextest run -p {{ package }} --locked --no-fail-fast
+
+piezo-probe seconds="5":
+    cargo run -p native-piezo --example probe --locked -- {{ seconds }}
 
 rust-test-target package target:
     cargo nextest run -p {{ package }} --locked --no-fail-fast --test {{ target }}
@@ -78,9 +78,6 @@ check-fast: nix-parse nix-format-check rust-format-check research-fmt-check
 check: check-fast rust-clippy research-clippy test research-test package
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.bundle' 'path:{{justfile_directory()}}#checks.aarch64-darwin.installer'
     nix build --no-link --rebuild --option keep-failed true 'path:{{justfile_directory()}}#binaries' 'path:{{justfile_directory()}}#prophesee-capture'
-
-nu-check target:
-    nu-check --debug ($env.target | path expand)
 
 nix-parse:
     nix-instantiate --parse flake.nix | ignore
@@ -119,6 +116,18 @@ analyze-local-window input output window_us:
 rerun-open input:
     ^$env.PROPHESEE_RERUN_CLI $env.input
 
+rerun-verify input:
+    ^$env.PROPHESEE_RERUN_CLI rrd verify $env.input
+
+rerun-stats input:
+    ^$env.PROPHESEE_RERUN_CLI rrd stats $env.input
+
+rerun-print input verbosity="":
+    let flags = (if ($env.verbosity | is-empty) { [] } else { [$env.verbosity] }); ^$env.PROPHESEE_RERUN_CLI rrd print ...$flags $env.input
+
+events-triggers input:
+    cargo run -p prophesee-events --locked --bin prophesee-events -- triggers $env.input
+
 derive-raw input output:
     cargo run -p prophesee-events --locked --bin prophesee-events -- derive-raw $env.input --output $env.output
 
@@ -127,6 +136,18 @@ rerun-view input mode="window" executable="result/Applications/Prophesee Capture
 
 rerun-observe input output start_us end_us stride="1" executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
     ^$env.executable observe $env.input --output $env.output --start-us $env.start_us --end-us $env.end_us --stride $env.stride
+
+rerun-observe-full input output roi="" compare_roi="":
+    let roi_args = (if ($env.roi | is-empty) { [] } else { [--roi $env.roi] }); let compare = (if ($env.compare_roi | is-empty) { [] } else { [--compare-roi $env.compare_roi] }); cargo run -p prophesee-events --locked --bin prophesee-events -- observe $env.input --output $env.output ...$roi_args ...$compare
+
+rerun-observe-roi input output roi start_us end_us stride="1" compare_roi="":
+    let compare = (if ($env.compare_roi | is-empty) { [] } else { [--compare-roi $env.compare_roi] }); cargo run -p prophesee-events --locked --bin prophesee-events -- observe $env.input --output $env.output --start-us $env.start_us --end-us $env.end_us --roi $env.roi --stride $env.stride ...$compare
+
+rerun-observe-trigger-roi input output roi trigger_index="0" trigger_edge="any" pre_ms="50" post_ms="450" stride="1" compare_roi="":
+    let compare = (if ($env.compare_roi | is-empty) { [] } else { [--compare-roi $env.compare_roi] }); cargo run -p prophesee-events --locked --bin prophesee-events -- observe $env.input --output $env.output --trigger-index $env.trigger_index --trigger-edge $env.trigger_edge --pre-ms $env.pre_ms --post-ms $env.post_ms --roi $env.roi --stride $env.stride ...$compare
+
+rerun-view-trigger-roi input roi trigger_index="0" trigger_edge="any" pre_ms="50" post_ms="450" stride="1" compare_roi="" mode="window" executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
+    let app = 'result/Applications/Prophesee Capture.app'; let manifest = (open ($app | path join 'Contents/Resources/build.json')); let viewer = ($app | path join $manifest.rerunViewer); let flags = (if $env.mode == "headless" { [--headless] } else { [] }); let compare = (if ($env.compare_roi | is-empty) { [] } else { [--compare-roi $env.compare_roi] }); ^$env.executable view $env.input --viewer-app $viewer --trigger-index $env.trigger_index --trigger-edge $env.trigger_edge --pre-ms $env.pre_ms --post-ms $env.post_ms --roi $env.roi --stride $env.stride ...$compare ...$flags
 
 rerun-viewer-state input endpoint executable="result/Applications/Prophesee Capture.app/Contents/MacOS/prophesee-events":
     ^$env.executable viewer-state $env.input --endpoint $env.endpoint
@@ -169,12 +190,6 @@ research-workbench-rrd RRD *TARGETS: research-build
         ^nu --no-config-file research/tools/workbench.nu build --rrd $rrd_path --out $out ...$targets
     }
 
-native-event-job-test: events-cli-build
-    cargo nextest run -p prophesee-gpui --locked --no-fail-fast -E 'test(native_event_job)'
-
-rust-replay-test:
-    cargo nextest run --workspace --all-targets --locked -E 'test(replay) | test(drop)'
-
 rust-format:
     cargo fmt --all
 
@@ -186,9 +201,6 @@ rust-format-check:
 
 rust-test filter="all()": build
     with-env { RUST_MIN_STACK: "16777216" } { cargo nextest run --workspace --all-targets --locked --features prophesee-gpui/test-support --no-fail-fast -E '{{ filter }}' }
-
-preview-benchmark:
-    cargo test -p native-preview --release --locked production_preview_reports_ingress_rate_and_frame_render_cost -- --nocapture
 
 replay-benchmark events="10000000" seeks="200":
     let fixture = ($env.TMPDIR | path join "native-replay-bench.mcap"); cargo run -p native-replay --example replay_bench --release --locked -- --fixture-events {{events}} --fixture-path $fixture --seek-samples {{seeks}}

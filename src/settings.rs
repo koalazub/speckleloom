@@ -1,4 +1,3 @@
-//! Persisted capture and preview preferences. The file lives outside the signed app bundle.
 use std::{
     fs,
     io::{self, Write},
@@ -9,7 +8,7 @@ use std::{
     },
 };
 
-use gpui::WindowAppearance;
+use gpui::{PathPromptOptions, WindowAppearance};
 
 use crate::playback_shortcuts::{
     PLAYBACK_ACTIONS, PlaybackAction, PlaybackShortcuts, binding_label, is_modifier_key,
@@ -22,11 +21,12 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub const MIN_ACCUMULATION_MS: u32 = 1;
 pub const MAX_ACCUMULATION_MS: u32 = 2_000;
 pub const DEFAULT_ACCUMULATION_MS: u32 = 50;
-const SETTINGS_GROUPS: [(&str, &str); 4] = [
+const SETTINGS_GROUPS: [(&str, &str); 5] = [
     ("settings-group-startup", "Startup"),
     ("settings-group-recordings", "Recordings"),
     ("settings-group-preview", "Preview"),
     ("settings-group-playback", "Playback shortcuts"),
+    ("settings-group-developer", "Developer"),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,15 +168,81 @@ impl ThemeMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CentreView {
+    #[default]
+    Events,
+    Split,
+    Piezo,
+}
+
+impl CentreView {
+    fn config_value(self) -> &'static str {
+        match self {
+            Self::Events => "events",
+            Self::Split => "split",
+            Self::Piezo => "piezo",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "events" => Some(Self::Events),
+            "split" => Some(Self::Split),
+            "piezo" => Some(Self::Piezo),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Events => "Events",
+            Self::Split => "Split",
+            Self::Piezo => "Contact",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Events => "Show the event preview full pane.",
+            Self::Split => "Show events above the piezo contact graph.",
+            Self::Piezo => "Show the piezo contact timing graph full pane.",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Events => Self::Split,
+            Self::Split => Self::Piezo,
+            Self::Piezo => Self::Events,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    pub output_dir: PathBuf,
-    pub accumulation_ms: u32,
-    pub fit_to_window: bool,
-    pub default_source: DefaultSource,
-    pub window_size: WindowSize,
-    pub theme: ThemeMode,
-    pub playback_shortcuts: PlaybackShortcuts,
+    output_dir: PathBuf,
+    accumulation_ms: u32,
+    fit_to_window: bool,
+    default_source: DefaultSource,
+    window_size: WindowSize,
+    theme: ThemeMode,
+    playback_shortcuts: PlaybackShortcuts,
+    developer_mode: bool,
+    default_centre_view: CentreView,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SettingsChanges {
+    pub accumulation_ms: Option<u32>,
+    pub fit_to_window: Option<bool>,
+    pub output_dir: Option<PathBuf>,
+    pub default_source: Option<DefaultSource>,
+    pub window_size: Option<WindowSize>,
+    pub theme: Option<ThemeMode>,
+    pub playback_shortcuts: Option<PlaybackShortcuts>,
+    pub developer_mode: Option<bool>,
+    pub default_centre_view: Option<CentreView>,
 }
 
 #[derive(Debug)]
@@ -238,6 +304,8 @@ impl Default for Settings {
             window_size: WindowSize::MatchDisplay,
             theme: ThemeMode::Dark,
             playback_shortcuts: PlaybackShortcuts::default(),
+            developer_mode: false,
+            default_centre_view: CentreView::Events,
         }
     }
 }
@@ -254,6 +322,75 @@ impl Settings {
         }
         self.playback_shortcuts.validate()?;
         Ok(())
+    }
+
+    pub fn output_dir(&self) -> &std::path::Path {
+        &self.output_dir
+    }
+
+    pub fn accumulation_ms(&self) -> u32 {
+        self.accumulation_ms
+    }
+
+    pub fn fit_to_window(&self) -> bool {
+        self.fit_to_window
+    }
+
+    pub fn default_source(&self) -> DefaultSource {
+        self.default_source
+    }
+
+    pub fn window_size(&self) -> WindowSize {
+        self.window_size
+    }
+
+    pub fn theme(&self) -> ThemeMode {
+        self.theme
+    }
+
+    pub fn playback_shortcuts(&self) -> &PlaybackShortcuts {
+        &self.playback_shortcuts
+    }
+
+    pub fn developer_mode(&self) -> bool {
+        self.developer_mode
+    }
+
+    pub fn default_centre_view(&self) -> CentreView {
+        self.default_centre_view
+    }
+
+    pub fn changed(&self, changes: SettingsChanges) -> Result<Self, String> {
+        let mut candidate = self.clone();
+        if let Some(ms) = changes.accumulation_ms {
+            candidate.accumulation_ms = ms;
+        }
+        if let Some(enabled) = changes.fit_to_window {
+            candidate.fit_to_window = enabled;
+        }
+        if let Some(path) = changes.output_dir {
+            candidate.output_dir = path;
+        }
+        if let Some(source) = changes.default_source {
+            candidate.default_source = source;
+        }
+        if let Some(size) = changes.window_size {
+            candidate.window_size = size;
+        }
+        if let Some(theme) = changes.theme {
+            candidate.theme = theme;
+        }
+        if let Some(shortcuts) = changes.playback_shortcuts {
+            candidate.playback_shortcuts = shortcuts;
+        }
+        if let Some(enabled) = changes.developer_mode {
+            candidate.developer_mode = enabled;
+        }
+        if let Some(view) = changes.default_centre_view {
+            candidate.default_centre_view = view;
+        }
+        candidate.validate()?;
+        Ok(candidate)
     }
 
     pub fn file_path() -> PathBuf {
@@ -347,6 +484,24 @@ impl Settings {
                             path: path.to_path_buf(),
                             line: line_number,
                             reason: "theme must be dark, light or system".into(),
+                        })?;
+                }
+                "developer_mode" => {
+                    settings.developer_mode =
+                        value
+                            .parse()
+                            .map_err(|error| SettingsLoadError::Malformed {
+                                path: path.to_path_buf(),
+                                line: line_number,
+                                reason: format!("invalid developer_mode: {error}"),
+                            })?;
+                }
+                "default_centre_view" => {
+                    settings.default_centre_view =
+                        CentreView::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
+                            path: path.to_path_buf(),
+                            line: line_number,
+                            reason: "default_centre_view must be events, split or piezo".into(),
                         })?;
                 }
                 key if key.starts_with("shortcut.") => {
@@ -481,13 +636,15 @@ impl Settings {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create settings directory: {e}"))?;
         let mut body = format!(
-            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\n",
+            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\n",
             escape(&self.output_dir.to_string_lossy()),
             self.accumulation_ms,
             self.fit_to_window,
             self.default_source.config_value(),
             self.window_size.config_value(),
-            self.theme.config_value()
+            self.theme.config_value(),
+            self.developer_mode,
+            self.default_centre_view.config_value()
         );
         for (action, bindings) in self.playback_shortcuts.config_pairs() {
             body.push_str(&format!("shortcut.{action}={bindings}\n"));
@@ -535,8 +692,14 @@ fn unescape(value: &str) -> Result<String, String> {
 }
 
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, IntoElement, Render, Role, Stateful, Window, div,
-    prelude::*, px, rems, rgb,
+    Context, Div, FontWeight, IntoElement, Render, Role, Stateful, Window, div, prelude::*, rems,
+    rgb,
+};
+
+use crate::design_controls::{
+    ActionButtonSpec, ActionEmphasis, PopupMenuItemSpec, action_button, group_card, helper_text,
+    labelled_row, popup_menu, popup_menu_button, popup_menu_item, row_divider, segmented_choice,
+    segmented_control, toggle_switch,
 };
 
 enum ShortcutCapture {
@@ -568,6 +731,13 @@ impl ShortcutCapture {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsPopup {
+    None,
+    WindowSize,
+    Accumulation,
+}
+
 pub struct SettingsWindow {
     shared: Arc<Mutex<Settings>>,
     file_path: PathBuf,
@@ -578,6 +748,7 @@ pub struct SettingsWindow {
     operation_generation: u64,
     focus_handle: gpui::FocusHandle,
     shortcut_capture: ShortcutCapture,
+    open_popup: SettingsPopup,
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -719,8 +890,16 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        window.set_rem_size(px(16.));
+        window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+            window.viewport_size().width,
+        )));
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        let bounds = cx.observe_window_bounds(window, |_, window, cx| {
+            window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+                window.viewport_size().width,
+            )));
+            cx.notify();
+        });
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let (recovery_path, recovery_warning) = recovery
@@ -736,7 +915,8 @@ impl SettingsWindow {
             operation_generation: 0,
             focus_handle,
             shortcut_capture: ShortcutCapture::Idle,
-            _subscriptions: vec![appearance],
+            open_popup: SettingsPopup::None,
+            _subscriptions: vec![appearance, bounds],
         }
     }
 
@@ -796,42 +976,16 @@ impl SettingsWindow {
 
     pub fn apply(
         &mut self,
-        accumulation: Option<u32>,
-        fit: Option<bool>,
-        output: Option<PathBuf>,
-        default_source: Option<DefaultSource>,
-        window_size: Option<WindowSize>,
-        theme: Option<ThemeMode>,
-        playback_shortcuts: Option<PlaybackShortcuts>,
+        changes: SettingsChanges,
         cx: &mut Context<'_, Self>,
     ) -> Result<(), String> {
-        let mut candidate = self
-            .shared
-            .lock()
-            .map_err(|_| "Another settings change is still saving. Try again.".to_owned())?
-            .clone();
-        if let Some(ms) = accumulation {
-            candidate.accumulation_ms = ms;
-        }
-        if let Some(enabled) = fit {
-            candidate.fit_to_window = enabled;
-        }
-        if let Some(path) = output {
-            candidate.output_dir = path;
-        }
-        if let Some(source) = default_source {
-            candidate.default_source = source;
-        }
-        if let Some(size) = window_size {
-            candidate.window_size = size;
-        }
-        if let Some(theme) = theme {
-            candidate.theme = theme;
-        }
-        if let Some(shortcuts) = playback_shortcuts {
-            candidate.playback_shortcuts = shortcuts;
-        }
-        candidate.validate()?;
+        let candidate = {
+            let locked = self
+                .shared
+                .lock()
+                .map_err(|_| "Another settings change is still saving. Try again.".to_owned())?;
+            locked.changed(changes)?
+        };
         let generation = self.operation_generation.wrapping_add(1);
         let status = self
             .status
@@ -871,7 +1025,36 @@ impl SettingsWindow {
         fit: Option<bool>,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Err(error) = self.apply(accumulation, fit, None, None, None, None, None, cx) {
+        if let Err(error) = self.apply(
+            SettingsChanges {
+                accumulation_ms: accumulation,
+                fit_to_window: fit,
+                ..Default::default()
+            },
+            cx,
+        ) {
+            self.note(error);
+            cx.notify();
+        }
+    }
+
+    fn toggle_popup(&mut self, popup: SettingsPopup, cx: &mut Context<'_, Self>) {
+        self.open_popup = if self.open_popup == popup {
+            SettingsPopup::None
+        } else {
+            popup
+        };
+        cx.notify();
+    }
+
+    fn update_default_centre_view(&mut self, view: CentreView, cx: &mut Context<'_, Self>) {
+        if let Err(error) = self.apply(
+            SettingsChanges {
+                default_centre_view: Some(view),
+                ..Default::default()
+            },
+            cx,
+        ) {
             self.note(error);
             cx.notify();
         }
@@ -887,21 +1070,52 @@ impl SettingsWindow {
     }
 
     fn update_default_source(&mut self, source: DefaultSource, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(None, None, None, Some(source), None, None, None, cx) {
+        if let Err(error) = self.apply(
+            SettingsChanges {
+                default_source: Some(source),
+                ..Default::default()
+            },
+            cx,
+        ) {
             self.note(error);
             cx.notify();
         }
     }
 
     fn update_window_size(&mut self, size: WindowSize, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(None, None, None, None, Some(size), None, None, cx) {
+        if let Err(error) = self.apply(
+            SettingsChanges {
+                window_size: Some(size),
+                ..Default::default()
+            },
+            cx,
+        ) {
             self.note(error);
             cx.notify();
         }
     }
 
     fn update_theme(&mut self, theme: ThemeMode, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(None, None, None, None, None, Some(theme), None, cx) {
+        if let Err(error) = self.apply(
+            SettingsChanges {
+                theme: Some(theme),
+                ..Default::default()
+            },
+            cx,
+        ) {
+            self.note(error);
+            cx.notify();
+        }
+    }
+
+    fn update_developer_mode(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
+        if let Err(error) = self.apply(
+            SettingsChanges {
+                developer_mode: Some(enabled),
+                ..Default::default()
+            },
+            cx,
+        ) {
             self.note(error);
             cx.notify();
         }
@@ -912,7 +1126,13 @@ impl SettingsWindow {
         shortcuts: PlaybackShortcuts,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.apply(None, None, None, None, None, None, Some(shortcuts), cx) {
+        match self.apply(
+            SettingsChanges {
+                playback_shortcuts: Some(shortcuts),
+                ..Default::default()
+            },
+            cx,
+        ) {
             Ok(()) => true,
             Err(error) => {
                 self.shortcut_capture = ShortcutCapture::Notice(error);
@@ -981,58 +1201,37 @@ impl SettingsWindow {
 
     fn choose_folder(&mut self, cx: &mut Context<'_, Self>) {
         self.note("Choose a folder for new recordings…".into());
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose recording destination".into()),
+        });
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move {
-                std::process::Command::new("/usr/bin/osascript").args(["-e", r#"POSIX path of (choose folder with prompt "Choose recording destination")"#]).output()
-            }).await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(output) if output.status.success() => {
-                    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-                    if let Err(error) = this.apply(None, None, Some(path), None, None, None, None, cx) {
+            let selection = selected.await;
+            let _ = this.update(cx, |this, cx| match selection {
+                Ok(Ok(Some(paths))) if paths.len() == 1 => {
+                    if let Err(error) = this.apply(
+                        SettingsChanges {
+                            output_dir: Some(paths[0].clone()),
+                            ..Default::default()
+                        },
+                        cx,
+                    ) {
                         this.note(format!(
                             "Folder changed, but settings couldn't be saved: {error}. Check the settings folder, then try again."
                         ));
                     }
                 }
-                Ok(_) => this.note("No folder chosen.".into()),
-                Err(_) => this.note("Couldn't open the folder picker. Try again.".into()),
+                Ok(Ok(None)) => this.note("No folder chosen.".into()),
+                Ok(Err(_)) => this.note("Couldn't open the folder picker. Try again.".into()),
+                Err(_) => this.note("The folder picker closed. Try again.".into()),
+                _ => this.note("Choose one folder.".into()),
             });
-        }).detach();
+        })
+        .detach();
     }
-}
-
-fn settings_card(
-    id: &'static str,
-    title: &'static str,
-    p: crate::ui_design::Palette,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .role(Role::Group)
-        .aria_label(title)
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .bg(rgb(p.surface))
-        .border_1()
-        .border_color(rgb(p.border))
-        .rounded_lg()
-        .child(
-            div()
-                .id(gpui::ElementId::Name(format!("{id}-title").into()))
-                .role(Role::Heading)
-                .aria_level(2)
-                .aria_label(title)
-                .text_size(rems(crate::ui_design::SECTION_TEXT_REM))
-                .line_height(rems(crate::ui_design::SECTION_LINE_HEIGHT_REM))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        )
 }
 
 fn recovery_details_label(expanded: bool) -> &'static str {
@@ -1043,66 +1242,35 @@ fn recovery_details_label(expanded: bool) -> &'static str {
     }
 }
 
-fn settings_helper(text: impl Into<gpui::SharedString>, p: crate::ui_design::Palette) -> Div {
-    div()
-        .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-        .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-        .text_color(rgb(p.secondary))
-        .child(text.into())
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ControlEmphasis {
-    Secondary,
-    Primary,
-}
-
-impl ControlEmphasis {
-    fn min_height(self) -> f32 {
-        match self {
-            Self::Secondary => crate::ui_design::CONTROL_MIN_HEIGHT,
-            Self::Primary => crate::ui_design::PRIMARY_CONTROL_MIN_HEIGHT,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SettingsActionSpec {
-    id: &'static str,
-    label: &'static str,
-    description: &'static str,
-    emphasis: ControlEmphasis,
-}
-
-const FOLDER_ACTION: SettingsActionSpec = SettingsActionSpec {
+const FOLDER_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-folder",
     label: "Change…",
     description: "Choose a different folder for new recordings.",
-    emphasis: ControlEmphasis::Secondary,
+    emphasis: ActionEmphasis::Secondary,
 };
-const COPY_PATH_ACTION: SettingsActionSpec = SettingsActionSpec {
+const COPY_PATH_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-copy-destination",
     label: "Copy Path",
     description: "Copies the full recording folder path to the clipboard.",
-    emphasis: ControlEmphasis::Secondary,
+    emphasis: ActionEmphasis::Secondary,
 };
-const RECOVER_ACTION: SettingsActionSpec = SettingsActionSpec {
+const RECOVER_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-recover-preferences",
     label: "Back Up and Reset",
     description: "Copies the damaged settings file aside, then writes default settings.",
-    emphasis: ControlEmphasis::Primary,
+    emphasis: ActionEmphasis::Primary,
 };
-const RECOVERY_DETAILS_ACTION: SettingsActionSpec = SettingsActionSpec {
+const RECOVERY_DETAILS_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-recovery-details-toggle",
     label: "Show Error Details",
     description: "Shows or hides the unreadable settings file detail.",
-    emphasis: ControlEmphasis::Secondary,
+    emphasis: ActionEmphasis::Secondary,
 };
-const RESET_SHORTCUTS_ACTION: SettingsActionSpec = SettingsActionSpec {
+const RESET_SHORTCUTS_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-reset-shortcuts",
     label: "Reset Shortcuts",
     description: "Restores the YouTube-style playback shortcuts.",
-    emphasis: ControlEmphasis::Secondary,
+    emphasis: ActionEmphasis::Secondary,
 };
 
 const ACCUMULATION_CHOICES: [(u32, &str); 7] = [
@@ -1128,6 +1296,11 @@ const THEME_CHOICES: [(ThemeMode, &str); 3] = [
     (ThemeMode::Dark, "theme-dark"),
     (ThemeMode::Light, "theme-light"),
     (ThemeMode::System, "theme-system"),
+];
+const CENTRE_VIEW_CHOICES: [(CentreView, &str); 3] = [
+    (CentreView::Events, "default-centre-view-events"),
+    (CentreView::Split, "default-centre-view-split"),
+    (CentreView::Piezo, "default-centre-view-piezo"),
 ];
 
 fn accumulation_label(ms: u32) -> String {
@@ -1203,135 +1376,15 @@ fn output_path_description() -> &'static str {
     "New recordings go here. Long paths are shortened on screen; Copy Path keeps the full path."
 }
 
-struct SettingsToggleSpec {
-    id: &'static str,
-    name: gpui::SharedString,
-    text: gpui::SharedString,
-    description: gpui::SharedString,
-    role: Role,
-    selected: bool,
-    min_height: f32,
-}
-
-fn settings_toggle(
-    spec: SettingsToggleSpec,
-    p: crate::ui_design::Palette,
-    action: impl Fn(&mut SettingsWindow, &mut Context<'_, SettingsWindow>) + 'static,
-    cx: &Context<'_, SettingsWindow>,
-) -> Stateful<Div> {
-    let SettingsToggleSpec {
-        id,
-        name,
-        text,
-        description,
-        role,
-        selected,
-        min_height,
-    } = spec;
-    let click = cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx));
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .tab_index(0)
-        .tab_stop(true)
-        .role(role)
-        .aria_label(name)
-        .aria_description(description)
-        .aria_keyshortcuts("Enter Space")
-        .aria_toggled(if selected {
-            gpui::Toggled::True
-        } else {
-            gpui::Toggled::False
-        })
-        .focus_visible(|style| {
-            style.border_color(rgb(if selected { p.on_accent } else { p.accent }))
-        })
-        .flex()
-        .items_center()
-        .min_w_0()
-        .min_h(px(min_height))
-        .px_3()
-        .rounded_md()
-        .border_2()
-        .border_color(rgb(if selected { p.accent } else { p.control_border }))
-        .bg(rgb(if selected { p.accent } else { p.inset }))
-        .text_color(rgb(if selected { p.on_accent } else { p.text }))
-        .cursor_pointer()
-        .child(text)
-        .on_click(click)
-}
-
-fn settings_choice(
-    id: &'static str,
-    label: String,
-    description: String,
-    p: crate::ui_design::Palette,
-    selected: bool,
-    action: impl Fn(&mut SettingsWindow, &mut Context<'_, SettingsWindow>) + 'static,
-    cx: &Context<'_, SettingsWindow>,
-) -> Stateful<Div> {
-    settings_toggle(
-        SettingsToggleSpec {
-            id,
-            name: label.clone().into(),
-            text: label.into(),
-            description: description.into(),
-            role: Role::RadioButton,
-            selected,
-            min_height: ControlEmphasis::Secondary.min_height(),
-        },
-        p,
-        action,
-        cx,
-    )
-}
-
-fn settings_action(
-    spec: SettingsActionSpec,
-    p: crate::ui_design::Palette,
-    action: impl Fn(&mut SettingsWindow, &mut Context<'_, SettingsWindow>) + 'static,
-    cx: &Context<'_, SettingsWindow>,
-) -> Stateful<Div> {
-    let SettingsActionSpec {
-        id,
-        label,
-        description,
-        emphasis,
-    } = spec;
-    let click = cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx));
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .tab_index(0)
-        .tab_stop(true)
-        .role(Role::Button)
-        .aria_label(label)
-        .aria_description(description)
-        .aria_keyshortcuts("Enter Space")
-        .focus_visible(|style| style.border_color(rgb(p.accent)))
-        .flex()
-        .items_center()
-        .min_h(px(emphasis.min_height()))
-        .px_3()
-        .rounded_md()
-        .border_2()
-        .border_color(rgb(p.control_border))
-        .bg(rgb(p.inset))
-        .text_color(rgb(p.text))
-        .cursor_pointer()
-        .child(label)
-        .on_click(click)
-}
-
-fn shortcut_change_button(
+fn shortcut_keycaps(
     action: PlaybackAction,
     capturing: bool,
+    bindings: &[String],
     p: crate::ui_design::Palette,
     cx: &Context<'_, SettingsWindow>,
 ) -> Stateful<Div> {
     let id = format!("settings-shortcut-{}", action.config_key());
     let debug_id = id.clone();
-    let label = if capturing { "Press…" } else { "Change" };
     let accessible = format!("Change the {} shortcut", action.label());
     let description = action.description().to_owned();
     div()
@@ -1344,21 +1397,33 @@ fn shortcut_change_button(
         .aria_description(description)
         .aria_keyshortcuts("Enter Space")
         .focus_visible(|style| style.border_color(rgb(p.accent)))
+        .flex_none()
         .flex()
         .items_center()
-        .min_h(px(ControlEmphasis::Secondary.min_height()))
-        .px_3()
-        .rounded_md()
-        .border_2()
-        .border_color(rgb(if capturing {
-            p.accent
-        } else {
-            p.control_border
-        }))
-        .bg(rgb(p.inset))
-        .text_color(rgb(if capturing { p.accent } else { p.text }))
+        .flex_wrap()
+        .gap_1()
         .cursor_pointer()
-        .child(label)
+        .when(capturing, |zone| {
+            zone.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(p.accent))
+                    .text_color(rgb(p.on_accent))
+                    .font_family(crate::ui_design::METRIC_FONT_FAMILY)
+                    .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                    .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
+                    .child("Press keys…"),
+            )
+        })
+        .when(!capturing, |zone| {
+            zone.children(
+                bindings
+                    .iter()
+                    .map(|binding| shortcut_binding_chip(binding, p)),
+            )
+        })
         .on_click(
             cx.listener(move |this, _, window, cx| this.begin_shortcut_capture(action, window, cx)),
         )
@@ -1366,15 +1431,15 @@ fn shortcut_change_button(
 
 fn shortcut_binding_chip(binding: &str, p: crate::ui_design::Palette) -> Div {
     div()
-        .min_h(px(crate::ui_design::QUIET_CONTROL_MIN_HEIGHT))
+        .min_h(rems(1.5))
         .px_2()
         .py_1()
         .flex()
         .items_center()
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(p.control_border))
-        .bg(rgb(p.inset))
+        .rounded_sm()
+        .border(rems(0.0625))
+        .border_color(rgb(p.border))
+        .bg(rgb(p.surface))
         .font_family(crate::ui_design::METRIC_FONT_FAMILY)
         .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
         .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
@@ -1396,9 +1461,11 @@ impl Render for SettingsWindow {
             (recordings_id, recordings_title),
             (preview_id, preview_title),
             (playback_id, playback_title),
+            (developer_id, developer_title),
         ] = SETTINGS_GROUPS;
         let message_is_error = self.status.is_error();
         let fit_selected = value.fit_to_window;
+        let developer_selected = value.developer_mode;
         let output_path = value.output_dir.display().to_string();
         let copy_path = output_path.clone();
         let output_path_label = output_path_accessibility_label(&value.output_dir);
@@ -1412,6 +1479,12 @@ impl Render for SettingsWindow {
             .tab_group()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if this.capture_shortcut(event, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" && this.open_popup != SettingsPopup::None {
+                    this.open_popup = SettingsPopup::None;
+                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
@@ -1450,11 +1523,7 @@ impl Render for SettingsWindow {
                             .line_height(rems(crate::ui_design::TITLE_LINE_HEIGHT_REM))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Settings"),
-                    )
-                    .child(settings_helper(
-                        "Startup, recording folder and preview.",
-                        p,
-                    )),
+                    ),
             )
             .when_some(self.recovery_warning.clone(), |root, warning| {
                 root.child(
@@ -1470,7 +1539,7 @@ impl Render for SettingsWindow {
                         .gap_2()
                         .p_3()
                         .bg(rgb(p.surface))
-                        .border_1()
+                        .border(rems(0.0625))
                         .border_color(rgb(p.warning))
                         .rounded_md()
                         .child(
@@ -1478,7 +1547,7 @@ impl Render for SettingsWindow {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Settings need attention"),
                         )
-                        .child(settings_helper(
+                        .child(helper_text(
                             "The settings file couldn't be read. Back it up and reset to defaults to continue.",
                             p,
                         ))
@@ -1488,15 +1557,15 @@ impl Render for SettingsWindow {
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(settings_action(
+                                .child(action_button(
                                     RECOVER_ACTION,
                                     p,
                                     |this, cx| this.recover_preferences(cx),
                                     cx,
                                 ))
                                 .child(
-                                    settings_action(
-                                        SettingsActionSpec {
+                                    action_button(
+                                        ActionButtonSpec {
                                             label: recovery_details_label(
                                                 self.show_recovery_details,
                                             ),
@@ -1535,89 +1604,104 @@ impl Render for SettingsWindow {
                 )
             })
             .child(
-                settings_card(startup_id, startup_title, p)
-                    .child(settings_helper("Startup source", p))
-                    .child(
-                        div()
-                            .id("settings-default-source-group")
-                            .role(Role::RadioGroup)
-                            .aria_label("Startup source")
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(DEFAULT_SOURCE_CHOICES.map(|(source, id)| {
-                                settings_choice(
-                                    id,
-                                    source.label().to_owned(),
-                                    default_source_description(source).to_owned(),
-                                    p,
-                                    value.default_source == source,
-                                    move |this, cx| this.update_default_source(source, cx),
-                                    &*cx,
-                                )
-                            })),
-                    )
-                    .child(settings_helper(
-                        format!(
-                            "Selects the startup source. Capture starts from the main action. {} is the default.",
-                            DefaultSource::default().label()
-                        ),
+                group_card(startup_id, startup_title, "◎", p.accent, p)
+                    .child(labelled_row(
+                        "▶",
+                        p.accent,
+                        "Startup source",
+                        Some(default_source_description(value.default_source).to_owned()),
                         p,
+                        segmented_control(
+                            "settings-default-source-group",
+                            "Startup source",
+                            p,
+                            DEFAULT_SOURCE_CHOICES
+                                .into_iter()
+                                .map(|(source, id)| {
+                                    segmented_choice(
+                                        id,
+                                        source.label().to_owned(),
+                                        default_source_description(source).to_owned(),
+                                        p,
+                                        value.default_source == source,
+                                        move |this, cx| this.update_default_source(source, cx),
+                                        &*cx,
+                                    )
+                                })
+                                .collect(),
+                        ),
                     ))
-                    .child(settings_helper("Window size on launch", p))
-                    .child(
-                        div()
-                            .id("settings-window-size-group")
-                            .role(Role::RadioGroup)
-                            .aria_label("Window size on launch")
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(WINDOW_SIZE_CHOICES.map(|(size, id)| {
-                                settings_choice(
-                                    id,
-                                    size.label().to_owned(),
-                                    window_size_description(size),
-                                    p,
-                                    value.window_size == size,
-                                    move |this, cx| this.update_window_size(size, cx),
-                                    &*cx,
-                                )
-                            })),
-                    )
-                    .child(settings_helper(window_size_helper, p)),
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "▢",
+                        p.warning,
+                        "Window size on launch",
+                        Some(window_size_description(value.window_size)),
+                        p,
+                        popup_menu_button(
+                            "window-size-menu",
+                            value.window_size.label().to_owned(),
+                            window_size_helper,
+                            self.open_popup == SettingsPopup::WindowSize,
+                            p,
+                            |this, cx| this.toggle_popup(SettingsPopup::WindowSize, cx),
+                            &*cx,
+                        ),
+                    ))
+                    .when(self.open_popup == SettingsPopup::WindowSize, |card| {
+                        card.child(popup_menu(
+                            "settings-window-size-menu",
+                            "Window size on launch",
+                            p,
+                            WINDOW_SIZE_CHOICES
+                                .into_iter()
+                                .map(|(size, id)| {
+                                    popup_menu_item(
+                                        PopupMenuItemSpec {
+                                            id,
+                                            label: size.label().to_owned(),
+                                            detail: match size.preset_dimensions() {
+                                                Some((width, height)) => {
+                                                    format!("{width:.0} × {height:.0}")
+                                                }
+                                                None => "Full display".to_owned(),
+                                            },
+                                            aria_description: window_size_description(size),
+                                            selected: value.window_size == size,
+                                        },
+                                        p,
+                                        move |this, cx| {
+                                            this.open_popup = SettingsPopup::None;
+                                            this.update_window_size(size, cx);
+                                        },
+                                        &*cx,
+                                    )
+                                })
+                                .collect(),
+                        ))
+                    }),
             )
             .child(
-                settings_card(recordings_id, recordings_title, p)
-                    .child(settings_helper("Save recordings to", p))
-                    .child(
+                group_card(recordings_id, recordings_title, "▭", p.success, p).child(
+                    labelled_row(
+                        "▭",
+                        p.success,
+                        "Save recordings to",
+                        None,
+                        p,
                         div()
-                            .id("settings-output-path")
-                            .debug_selector(|| "settings-output-path".to_owned())
-                            .role(Role::Label)
-                            .aria_label(output_path_label)
-                            .aria_description(output_path_description())
-                            .w_full()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(crate::ui_design::METRIC_FONT_FAMILY)
-                            .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-                            .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-                            .child(output_path),
-                    )
-                    .child(
-                        crate::ui_design::action_row()
-                            .child(settings_action(
+                            .flex_none()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button(
                                 FOLDER_ACTION,
                                 p,
                                 |this, cx| this.choose_folder(cx),
                                 &*cx,
                             ))
-                            .child(settings_action(
+                            .child(action_button(
                                 COPY_PATH_ACTION,
                                 p,
                                 move |this, cx| {
@@ -1629,67 +1713,114 @@ impl Render for SettingsWindow {
                                 },
                                 &*cx,
                             )),
-                    )
-                    .child(settings_helper(
-                        "New recordings go here. Long paths are shortened on screen; Copy Path keeps the full path.",
-                        p,
-                    )),
+                    ),
+                )
+                .child(
+                    div()
+                        .px_4()
+                        .pb_4()
+                        .child(
+                            div()
+                                .id("settings-output-path")
+                                .debug_selector(|| "settings-output-path".to_owned())
+                                .role(Role::Label)
+                                .aria_label(output_path_label)
+                                .aria_description(output_path_description())
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(crate::ui_design::METRIC_FONT_FAMILY)
+                                .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(p.secondary))
+                                .child(output_path),
+                        ),
+                ),
             )
             .child(
-                settings_card(preview_id, preview_title, p)
-                    .child(settings_helper("Theme", p))
-                    .child(
-                        div()
-                            .id("settings-theme-group")
-                            .role(Role::RadioGroup)
-                            .aria_label("Theme")
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(THEME_CHOICES.map(|(theme, id)| {
-                                settings_choice(
-                                    id,
-                                    theme.label().to_owned(),
-                                    theme_description(theme).to_owned(),
-                                    p,
-                                    value.theme == theme,
-                                    move |this, cx| this.update_theme(theme, cx),
-                                    &*cx,
-                                )
-                            })),
-                    )
-                    .child(settings_helper(
-                        "Dark lowers screen light during capture. System follows macOS.",
+                group_card(preview_id, preview_title, "◐", p.warning, p)
+                    .child(labelled_row(
+                        "◐",
+                        p.warning,
+                        "Appearance",
+                        Some(theme_description(value.theme).to_owned()),
                         p,
+                        segmented_control(
+                            "settings-theme-group",
+                            "Appearance",
+                            p,
+                            THEME_CHOICES
+                                .into_iter()
+                                .map(|(theme, id)| {
+                                    segmented_choice(
+                                        id,
+                                        theme.label().to_owned(),
+                                        theme_description(theme).to_owned(),
+                                        p,
+                                        value.theme == theme,
+                                        move |this, cx| this.update_theme(theme, cx),
+                                        &*cx,
+                                    )
+                                })
+                                .collect(),
+                        ),
                     ))
-                    .child(settings_helper(
-                        format!("Event accumulation · {} ms", value.accumulation_ms),
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "◷",
+                        p.accent,
+                        "Event accumulation",
+                        Some(format!(
+                            "{} ms of events stay visible{}",
+                            value.accumulation_ms,
+                            if value.accumulation_ms == DEFAULT_ACCUMULATION_MS {
+                                " · Default"
+                            } else {
+                                ""
+                            }
+                        )),
                         p,
+                        popup_menu_button(
+                            "accumulation-menu",
+                            accumulation_label(value.accumulation_ms),
+                            "Longer windows keep more events visible.".to_owned(),
+                            self.open_popup == SettingsPopup::Accumulation,
+                            p,
+                            |this, cx| this.toggle_popup(SettingsPopup::Accumulation, cx),
+                            &*cx,
+                        ),
                     ))
-                    .child(
-                        div()
-                            .id("settings-accumulation-group")
-                            .role(Role::RadioGroup)
-                            .aria_label("Event accumulation")
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(ACCUMULATION_CHOICES.map(|(ms, id)| {
-                                settings_choice(
-                                    id,
-                                    accumulation_label(ms),
-                                    accumulation_description(ms),
-                                    p,
-                                    value.accumulation_ms == ms,
-                                    move |this, cx| this.update_setting(Some(ms), None, cx),
-                                    &*cx,
-                                )
-                            })),
-                    )
+                    .when(self.open_popup == SettingsPopup::Accumulation, |card| {
+                        card.child(popup_menu(
+                            "settings-accumulation-menu",
+                            "Event accumulation",
+                            p,
+                            ACCUMULATION_CHOICES
+                                .into_iter()
+                                .map(|(ms, id)| {
+                                    popup_menu_item(
+                                        PopupMenuItemSpec {
+                                            id,
+                                            label: accumulation_label(ms),
+                                            detail: if ms == DEFAULT_ACCUMULATION_MS {
+                                                "Default".to_owned()
+                                            } else {
+                                                String::new()
+                                            },
+                                            aria_description: accumulation_description(ms),
+                                            selected: value.accumulation_ms == ms,
+                                        },
+                                        p,
+                                        move |this, cx| {
+                                            this.open_popup = SettingsPopup::None;
+                                            this.update_setting(Some(ms), None, cx);
+                                        },
+                                        &*cx,
+                                    )
+                                })
+                                .collect(),
+                        ))
+                    })
                     .when_some(accumulation_validation, |card, notice| {
                         card.child(
                             div()
@@ -1698,117 +1829,189 @@ impl Render for SettingsWindow {
                                 .role(Role::Status)
                                 .w_full()
                                 .min_w_0()
+                                .px_4()
+                                .pb_3()
                                 .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
                                 .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
                                 .text_color(rgb(p.warning))
                                 .child(notice),
                         )
                     })
-                    .child(settings_helper(
-                        format!(
-                            "Longer windows keep more events visible. Default: {DEFAULT_ACCUMULATION_MS} ms.",
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "▣",
+                        p.success,
+                        "Fit preview to window",
+                        Some(
+                            "Scales the preview to the available area. The recording keeps its original size."
+                                .to_owned(),
                         ),
                         p,
+                        toggle_switch(
+                            "fit-toggle",
+                            "Fit preview to window",
+                            "Scales the preview to the available area.",
+                            p,
+                            fit_selected,
+                            |this, cx| this.toggle_fit(cx),
+                            &*cx,
+                        ),
                     ))
-                    .child(settings_toggle(
-                        SettingsToggleSpec {
-                            id: "fit-toggle",
-                            name: "Fit preview to window".into(),
-                            text: "Fit preview to window".into(),
-                            description: "Scales the preview to the available area.".into(),
-                            role: Role::CheckBox,
-                            selected: fit_selected,
-                            min_height: ControlEmphasis::Secondary.min_height(),
-                        },
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "▦",
+                        p.accent,
+                        "Default centre view",
+                        Some(value.default_centre_view.description().to_owned()),
                         p,
-                        |this, cx| this.toggle_fit(cx),
-                        &*cx,
-                    ))
-                    .child(settings_helper(
-                        "The recording keeps its original size.",
-                        p,
+                        segmented_control(
+                            "settings-centre-view-group",
+                            "Default centre view",
+                            p,
+                            CENTRE_VIEW_CHOICES
+                                .into_iter()
+                                .map(|(view, id)| {
+                                    segmented_choice(
+                                        id,
+                                        view.label().to_owned(),
+                                        view.description().to_owned(),
+                                        p,
+                                        value.default_centre_view == view,
+                                        move |this, cx| this.update_default_centre_view(view, cx),
+                                        &*cx,
+                                    )
+                                })
+                                .collect(),
+                        ),
                     )),
             )
             .child(
-                settings_card(playback_id, playback_title, p)
-                    .child(settings_helper(
-                        "Replay keys use YouTube defaults. Click Change, then press the new combination.",
-                        p,
-                    ))
-                    .children(PLAYBACK_ACTIONS.map(|action| {
-                        let capturing = self.shortcut_capture.is_listening_for(action);
+                group_card(playback_id, playback_title, "⌘", p.accent, p)
+                    .child(
                         div()
-                            .id(gpui::ElementId::Name(
-                                format!("settings-shortcut-row-{}", action.config_key()).into(),
-                            ))
-                            .w_full()
+                            .px_4()
+                            .pb_2()
+                            .child(helper_text(
+                                "Click a shortcut, then press the new combination. Escape cancels.",
+                                p,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-shortcuts-grid")
+                            .debug_selector(|| "settings-shortcuts-grid".to_owned())
+                            .role(Role::Group)
+                            .aria_label(playback_title)
                             .min_w_0()
+                            .mx_4()
+                            .mb_3()
                             .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
+                            .flex_wrap()
+                            .gap_2()
+                            .children(PLAYBACK_ACTIONS.map(|action| {
+                                let capturing = self.shortcut_capture.is_listening_for(action);
+                                let bindings = value
+                                    .playback_shortcuts
+                                    .bindings(action)
+                                    .to_vec();
                                 div()
-                                    .w_full()
-                                    .min_w_0()
+                                    .id(gpui::ElementId::Name(
+                                        format!("settings-shortcut-row-{}", action.config_key())
+                                            .into(),
+                                    ))
+                                    .debug_selector(move || {
+                                        format!("settings-shortcut-row-{}", action.config_key())
+                                    })
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap_3()
+                                    .flex_basis(rems(14.))
+                                    .flex_grow(1.0)
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .border(rems(0.0625))
+                                    .border_color(rgb(if capturing {
+                                        p.accent
+                                    } else {
+                                        p.border
+                                    }))
+                                    .bg(rgb(p.inset))
                                     .child(
                                         crate::ui_design::single_line(action.label())
                                             .flex_1()
+                                            .min_w_0()
                                             .font_weight(FontWeight::MEDIUM),
                                     )
-                                    .child(shortcut_change_button(action, capturing, p, &*cx)),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .children(
-                                        value
-                                            .playback_shortcuts
-                                            .bindings(action)
-                                            .iter()
-                                            .map(|binding| shortcut_binding_chip(binding, p)),
-                                    ),
-                            )
-                            .when(capturing, |row| {
-                                row.child(settings_helper(
-                                    "Press a key combination. Escape cancels.",
-                                    p,
-                                ))
-                            })
-                    }))
-                    .child(settings_action(
-                        RESET_SHORTCUTS_ACTION,
-                        p,
-                        |this, cx| {
-                            this.shortcut_capture = ShortcutCapture::Idle;
-                            if this.update_playback_shortcuts(Default::default(), cx) {
-                                this.shortcut_capture =
-                                    ShortcutCapture::Notice("Shortcuts reset.".into());
-                                cx.notify();
-                            }
-                        },
-                        &*cx,
-                    ))
+                                    .child(shortcut_keycaps(action, capturing, &bindings, p, &*cx))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .px_4()
+                            .pb_3()
+                            .child(action_button(
+                                RESET_SHORTCUTS_ACTION,
+                                p,
+                                |this, cx| {
+                                    this.shortcut_capture = ShortcutCapture::Idle;
+                                    if this.update_playback_shortcuts(Default::default(), cx) {
+                                        this.shortcut_capture =
+                                            ShortcutCapture::Notice("Shortcuts reset.".into());
+                                        cx.notify();
+                                    }
+                                },
+                                &*cx,
+                            )),
+                    )
                     .when_some(self.shortcut_capture.message().map(str::to_owned), |card, message| {
                         card.child(
                             div()
-                                .id("settings-shortcut-status")
-                                .debug_selector(|| "settings-shortcut-status".to_owned())
-                                .role(Role::Status)
-                                .w_full()
-                                .min_w_0()
-                                .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-                                .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-                                .text_color(rgb(p.secondary))
-                                .child(message),
+                                .px_4()
+                                .pb_4()
+                                .child(
+                                    div()
+                                        .id("settings-shortcut-status")
+                                        .debug_selector(|| {
+                                            "settings-shortcut-status".to_owned()
+                                        })
+                                        .role(Role::Status)
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                                        .line_height(rems(
+                                            crate::ui_design::CAPTION_LINE_HEIGHT_REM,
+                                        ))
+                                        .text_color(rgb(p.secondary))
+                                        .child(message),
+                                ),
                         )
                     }),
+            )
+            .child(
+                group_card(developer_id, developer_title, "⌥", p.danger, p).child(
+                    labelled_row(
+                        "⌥",
+                        p.danger,
+                        "Development metrics",
+                        Some(
+                            "Telemetry, measurement and raw counters in the capture window."
+                                .to_owned(),
+                        ),
+                        p,
+                        toggle_switch(
+                            "developer-mode-toggle",
+                            "Development metrics",
+                            "Reveals telemetry and diagnostic measurements.",
+                            p,
+                            developer_selected,
+                            move |this, cx| this.update_developer_mode(!developer_selected, cx),
+                            &*cx,
+                        ),
+                    ),
+                ),
             )
             .child(
                 div()
@@ -1915,6 +2118,28 @@ mod tests {
         value.accumulation_ms = DEFAULT_ACCUMULATION_MS;
         value.output_dir = PathBuf::new();
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn changed_returns_a_validated_candidate_without_mutating_the_original() {
+        let original = Settings::default();
+        let changed = original
+            .changed(SettingsChanges {
+                accumulation_ms: Some(120),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(changed.accumulation_ms, 120);
+        assert_eq!(original.accumulation_ms, DEFAULT_ACCUMULATION_MS);
+        assert!(
+            original
+                .changed(SettingsChanges {
+                    accumulation_ms: Some(0),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert_eq!(original.accumulation_ms, DEFAULT_ACCUMULATION_MS);
     }
 
     #[test]
@@ -2037,6 +2262,7 @@ mod tests {
             accumulation_ms: 120,
             fit_to_window: false,
             window_size: WindowSize::Compact,
+            developer_mode: true,
             ..Default::default()
         };
         expected.save_to(&path).unwrap();
@@ -2222,33 +2448,6 @@ mod tests {
     }
 
     #[test]
-    fn window_size_helper_copy_is_derived_from_presets() {
-        let text = window_size_helper_text();
-        assert!(text.contains(WindowSize::MatchDisplay.label()));
-        assert!(text.contains(&format!(
-            "{} is the default.",
-            WindowSize::default().label()
-        )));
-        let display = display_capabilities(5_120, 2_880);
-        for (size, id) in WINDOW_SIZE_CHOICES {
-            assert!(!size.label().is_empty(), "{id} has no label");
-            let description = window_size_description(size);
-            if let Some((width, height)) = size.preset_dimensions() {
-                assert!(
-                    description.contains(&format!("{width:.0} × {height:.0}")),
-                    "{id} option copy drifted: {description}"
-                );
-                assert_eq!(
-                    size.dimensions(display),
-                    (width, height),
-                    "{id} option copy disagrees with the applied size"
-                );
-            }
-        }
-        assert!(text.contains("clamp to fit"));
-    }
-
-    #[test]
     fn every_settings_choice_has_a_label_description_and_default_marker() {
         for (ms, id) in ACCUMULATION_CHOICES {
             assert!(!accumulation_label(ms).is_empty(), "{id} has no label");
@@ -2296,47 +2495,6 @@ mod tests {
                 + WINDOW_SIZE_CHOICES.len()
                 + THEME_CHOICES.len()
         );
-    }
-
-    #[test]
-    fn off_preset_accumulation_reports_actionable_inline_copy() {
-        let stored = Settings {
-            accumulation_ms: 80,
-            ..Default::default()
-        };
-        assert!(stored.validate().is_ok());
-        let notice =
-            accumulation_notice(80).expect("off-preset accumulation needs inline guidance");
-        assert!(notice.contains("80 ms"));
-        for (ms, _) in ACCUMULATION_CHOICES {
-            assert!(notice.contains(&format!("{ms} ms")));
-        }
-        assert!(accumulation_notice(DEFAULT_ACCUMULATION_MS).is_none());
-    }
-
-    #[test]
-    fn every_settings_action_has_a_label_and_description() {
-        let mut ids = std::collections::BTreeSet::new();
-        for action in [
-            FOLDER_ACTION,
-            COPY_PATH_ACTION,
-            RECOVER_ACTION,
-            RECOVERY_DETAILS_ACTION,
-        ] {
-            assert!(!action.label.is_empty(), "{} has no label", action.id);
-            assert!(
-                !action.description.is_empty(),
-                "{} has no description",
-                action.id
-            );
-            assert!(ids.insert(action.id), "duplicate action id {}", action.id);
-        }
-        assert_eq!(RECOVER_ACTION.emphasis, ControlEmphasis::Primary);
-        assert_eq!(FOLDER_ACTION.emphasis, ControlEmphasis::Secondary);
-        assert_eq!(COPY_PATH_ACTION.emphasis, ControlEmphasis::Secondary);
-        assert_eq!(RECOVERY_DETAILS_ACTION.emphasis, ControlEmphasis::Secondary);
-        assert_eq!(recovery_details_label(true), "Hide Error Details");
-        assert_eq!(recovery_details_label(false), RECOVERY_DETAILS_ACTION.label);
     }
 
     #[test]

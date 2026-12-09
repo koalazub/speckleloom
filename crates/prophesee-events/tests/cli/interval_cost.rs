@@ -202,6 +202,7 @@ fn cached_intervals_match_full_rows_and_preserve_source_and_stride() {
                         start_us: event(start).t_us,
                         end_us_exclusive: u128::from(event(start + 1001).t_us),
                         stride: 7,
+                        ..DisplayCoverage::default()
                     },
                 )
                 .unwrap();
@@ -287,6 +288,7 @@ fn excluded_batches_still_validate_interior_events_and_schemas() {
                 start_us: 9_000_000,
                 end_us_exclusive: 9_000_100,
                 stride: 1,
+                ..DisplayCoverage::default()
             },
         )
         .unwrap_err();
@@ -303,6 +305,7 @@ fn cached_source_rechecks_markers_and_rejects_crc_damage_with_restored_mtime() {
         start_us: event(0).t_us,
         end_us_exclusive: u128::from(event(5).t_us),
         stride: 1,
+        ..DisplayCoverage::default()
     };
     observe(&input, &scratch.path().join("valid.rrd"), coverage).unwrap();
     for suffix in [".incomplete", ".incomplete.recovery"] {
@@ -353,6 +356,7 @@ fn cursor_positioned_overview_derives_capacity_safe_stride() {
         start_us: 14_239_330,
         end_us_exclusive: u128::from(u64::MAX) + 1,
         stride: OVERVIEW_STRIDE,
+        ..DisplayCoverage::default()
     };
     let safe = capacity_safe_overview(&input, coverage);
     assert_eq!(safe.start_us, coverage.start_us);
@@ -364,6 +368,7 @@ fn cursor_positioned_overview_derives_capacity_safe_stride() {
         start_us: 1_000_000,
         end_us_exclusive: 1_001_000,
         stride: 1,
+        ..DisplayCoverage::default()
     };
     assert_eq!(capacity_safe_overview(&input, selected), selected);
 }

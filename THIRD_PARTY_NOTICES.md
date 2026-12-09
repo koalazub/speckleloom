@@ -16,19 +16,21 @@ Prophesee Capture is built on open-source software. This file records the primar
 
 | Component | Version | License | Repository |
 | --- | --- | --- | --- |
-| Rerun | 0.36.2 Rust SDK, 0.36.3 viewer | MIT OR Apache-2.0 | https://github.com/rerun-io/rerun |
-| MCAP | 0.25.0 | MIT | https://github.com/foxglove/mcap |
+| Rerun | 0.43.2 Rust SDK and viewer | MIT OR Apache-2.0 | https://github.com/rerun-io/rerun |
+| MCAP | 0.26.0 | MIT | https://github.com/foxglove/mcap |
 | FlatBuffers | 25.12.19 | Apache-2.0 | https://github.com/google/flatbuffers |
 
 ## macOS application
 
 | Component | Version | License | Repository |
 | --- | --- | --- | --- |
-| GPUI and gpui_platform | 0.2.2, Zed revision 41d72f6 | Apache-2.0 | https://github.com/zed-industries/zed |
+| GPUI and gpui_platform | 0.3.0, gpui revision 29358526635178823e10facbc4c0d1f713deeb0f | Apache-2.0 | https://github.com/zed-industries/gpui |
 | font-kit | Zed fork, revision 94b0f28 | MIT OR Apache-2.0 | https://github.com/zed-industries/font-kit |
 | Pathfinder geometry and SIMD | 0.5.1, 0.5.6 | MIT OR Apache-2.0 | https://github.com/servo/pathfinder |
 | image | 0.25.10 | MIT OR Apache-2.0 | https://github.com/image-rs/image |
-| memmap2 | 0.9.11 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
+| memmap2 | 0.9.12 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/memmap2-rs |
+| metal | 0.33.0 | MIT OR Apache-2.0 | https://github.com/gfx-rs/metal-rs |
+| block (vendored, patched 0.1.6) | 0.1.6 | MIT | http://github.com/SSheldon/rust-block |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation |
 | libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
@@ -43,4 +45,4 @@ The AppKit, Metal, CoreGraphics, Foundation and Swift runtime components are pro
 
 ## Licensing notes
 
-Dual-licensed dependencies are used under the terms of either offered license. The full text of each license is available from the upstream repository and in the installed package metadata. The bundled `neuromorphic_drivers.LICENSE` covers the native driver used by the acquisition path.
+Dual-licensed dependencies are used under the terms of either offered license. The full text of each license is available from the upstream repository and in the installed package metadata. The bundled `neuromorphic_drivers.LICENSE` covers the native driver used by the acquisition path. The `block` crate is vendored at `crates/block` with a local edition-2024 compatibility patch (inhabited extern class type, explicit `"C"` ABIs, `unsafe` blocks in unsafe functions); upstream `block` releases predate those requirements and are unmaintained.

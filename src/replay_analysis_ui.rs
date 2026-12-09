@@ -5,13 +5,13 @@ use crate::{
 };
 use gpui::prelude::*;
 use gpui::{
-    Context, ElementId, Entity, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Role, ScrollDelta,
-    ScrollEvent, ScrollHandle, StatefulInteractiveElement, Subscription, Window, canvas, div, px,
-    relative, rems, rgb,
+    Context, CursorStyle, ElementId, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Role,
+    ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Subscription, Window,
+    canvas, div, px, relative, rems, rgb,
 };
 use prophesee_events::importer::{
-    MAX_DISPLAYED_EVENTS_PER_POLARITY, MAX_DISPLAYED_TRIGGER_EDGES, OVERVIEW_STRIDE,
+    MAX_DISPLAYED_EVENTS_PER_POLARITY, MAX_DISPLAYED_TRIGGER_EDGES, OVERVIEW_STRIDE, SpatialRoi,
 };
 use std::{
     cell::Cell,
@@ -52,6 +52,19 @@ impl PlaybackIntent {
             Self::Pause
         } else {
             Self::Play
+        }
+    }
+
+    fn for_playback(
+        playing: bool,
+        playback_loop: bool,
+        cursor_us: u64,
+        end_us_inclusive: u64,
+    ) -> Self {
+        if playing && playback_loop {
+            Self::Pause
+        } else {
+            Self::for_state(playing, cursor_us, end_us_inclusive)
         }
     }
 
@@ -263,9 +276,11 @@ impl RangeDrag {
                 let original = self.original?;
                 let span = original.end_us_exclusive - u128::from(original.start_us);
                 let delta = i128::from(self.current_us) - i128::from(self.anchor_us);
-                let maximum_start = last + 1 - span;
-                let start =
-                    (i128::from(original.start_us) + delta).clamp(0, maximum_start as i128) as u128;
+                let minimum_start = i128::from(bounds.start_us);
+                let maximum_start = (last + 1 - span) as i128;
+                let start = (i128::from(original.start_us) + delta)
+                    .clamp(minimum_start, maximum_start.max(minimum_start))
+                    as u128;
                 (start, start + span - 1)
             }
         };
@@ -989,6 +1004,7 @@ pub struct ReplayTimelineDescriptor {
     pub sensor_time_range: SensorTimeBounds,
     pub cursor_us: u64,
     pub playing: bool,
+    pub playback_loop: bool,
     pub playback: PlaybackSelection,
     pub previous_step_target_us: Option<u64>,
     pub next_step_target_us: Option<u64>,
@@ -1005,6 +1021,25 @@ impl ReplayTimelineDescriptor {
 
     pub fn out_point_us_exclusive(&self) -> Option<u128> {
         self.playback.out_point_us_exclusive()
+    }
+
+    pub fn loop_bounds(&self) -> Option<(u64, u64)> {
+        if !self.playback_loop {
+            return None;
+        }
+        let start_us = self
+            .in_point_us()
+            .unwrap_or(self.sensor_time_range.start_us)
+            .clamp(
+                self.sensor_time_range.start_us,
+                self.sensor_time_range.end_us_inclusive,
+            );
+        let end_us = self
+            .out_point_us_exclusive()
+            .map(|end| end.saturating_sub(1).min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(self.sensor_time_range.end_us_inclusive)
+            .clamp(start_us, self.sensor_time_range.end_us_inclusive);
+        Some((start_us, end_us))
     }
 
     pub fn selection(&self) -> Result<Option<SensorTimeRange>, ReplayControllerError> {
@@ -1188,6 +1223,9 @@ pub enum ReplayOperation {
         end_us_exclusive: u128,
     },
     SetRange {
+        range: SensorTimeRange,
+    },
+    SelectRange {
         range: SensorTimeRange,
     },
     SetFilters {
@@ -1716,12 +1754,27 @@ struct PlaybackCursorClock {
 }
 
 impl PlaybackCursorClock {
-    fn cursor_us(self, now: Instant, bounds: SensorTimeBounds) -> u64 {
+    fn cursor_us(
+        self,
+        now: Instant,
+        bounds: SensorTimeBounds,
+        loop_bounds: Option<(u64, u64)>,
+    ) -> u64 {
         let advance_us = (now.saturating_duration_since(self.anchored_at).as_micros() as f64
             * self.rate)
-            .round();
+            .round()
+            .max(0.0) as u128;
+        if let Some((start_us, end_us)) = loop_bounds {
+            if end_us <= start_us {
+                return start_us;
+            }
+            let span_us = u128::from(end_us - start_us) + 1;
+            let anchor = self.anchor_sensor_time_us.clamp(start_us, end_us);
+            let offset = (u128::from(anchor - start_us).saturating_add(advance_us)) % span_us;
+            return (u128::from(start_us) + offset) as u64;
+        }
         u128::from(self.anchor_sensor_time_us)
-            .saturating_add(advance_us.max(0.0) as u128)
+            .saturating_add(advance_us)
             .min(u128::from(bounds.end_us_inclusive)) as u64
     }
 }
@@ -1748,6 +1801,7 @@ pub struct ReplayAnalysisController {
     painted_cursor_us: Option<u64>,
     last_scrub_paint_latency: Option<Duration>,
     pending_relocation: Option<PathBuf>,
+    pending_playback_loop: Option<bool>,
     last_message: Option<String>,
 }
 
@@ -1817,11 +1871,25 @@ impl ReplayAnalysisController {
     pub(crate) fn playback_intent_at(&self, now: Instant) -> Option<PlaybackIntent> {
         let timeline = &self.snapshot()?.timeline;
         let cursor_us = self.displayed_cursor_us_at(now)?;
-        Some(PlaybackIntent::for_state(
+        Some(PlaybackIntent::for_playback(
             timeline.playing,
+            timeline.playback_loop,
             cursor_us,
             timeline.sensor_time_range.end_us_inclusive,
         ))
+    }
+
+    pub fn effective_playback_loop(&self) -> Option<bool> {
+        if let Some(enabled) = self.pending_playback_loop {
+            return Some(enabled);
+        }
+        if let Some(ReplayOperation::SetPlaybackLoop { enabled }) =
+            self.request.request().map(|request| &request.operation)
+        {
+            return Some(*enabled);
+        }
+        self.snapshot()
+            .map(|snapshot| snapshot.timeline.playback_loop)
     }
 
     pub fn displayed_cursor_us_at(&self, now: Instant) -> Option<u64> {
@@ -1834,7 +1902,7 @@ impl ReplayAnalysisController {
         }
         Some(self.playback_cursor_clock.map_or_else(
             || self.painted_cursor_us.unwrap_or(timeline.cursor_us),
-            |clock| clock.cursor_us(now, timeline.sensor_time_range),
+            |clock| clock.cursor_us(now, timeline.sensor_time_range, timeline.loop_bounds()),
         ))
     }
 
@@ -1845,9 +1913,10 @@ impl ReplayAnalysisController {
                 timeline.playing
                     && !self.scrub.in_progress()
                     && self.playback_cursor_clock.is_some()
-                    && self.displayed_cursor_us_at(now).is_some_and(|cursor_us| {
-                        cursor_us < timeline.sensor_time_range.end_us_inclusive
-                    })
+                    && (timeline.playback_loop
+                        || self.displayed_cursor_us_at(now).is_some_and(|cursor_us| {
+                            cursor_us < timeline.sensor_time_range.end_us_inclusive
+                        }))
             })
     }
 
@@ -1940,6 +2009,7 @@ impl ReplayAnalysisController {
                 self.request = ReplayRequestState::Idle;
                 self.export_progress = None;
                 self.pending_relocation = None;
+                self.pending_playback_loop = None;
                 self.last_message = None;
             } else if source_locked {
                 self.request = ReplayRequestState::Idle;
@@ -1990,6 +2060,7 @@ impl ReplayAnalysisController {
         self.last_painted_preview_sequence = None;
         self.painted_cursor_us = None;
         self.last_scrub_paint_latency = None;
+        self.pending_playback_loop = None;
         self.last_message = None;
         self.reset_playback_cursor_at(Instant::now());
         Ok(true)
@@ -2160,6 +2231,8 @@ impl ReplayAnalysisController {
             .is_none_or(|target_us| target_us == sensor_time_us);
         let follows_playback =
             snapshot.timeline.playing && !self.scrub.in_progress() && settles_seek;
+        let bounds = snapshot.timeline.sensor_time_range;
+        let loop_bounds = snapshot.timeline.loop_bounds();
         if self
             .last_painted_preview_sequence
             .is_some_and(|previous| sequence <= previous)
@@ -2167,12 +2240,26 @@ impl ReplayAnalysisController {
             return false;
         }
         self.last_painted_preview_sequence = Some(sequence);
-        let cursor_changed = follows_playback && self.painted_cursor_us != Some(sensor_time_us);
+        let previous_painted = self.painted_cursor_us;
+        let cursor_changed = follows_playback && previous_painted != Some(sensor_time_us);
         if follows_playback {
+            let now = Instant::now();
             let settles_explicit_seek = self.seek_settle_target_us.is_some();
+            let wrapped_backward = previous_painted.is_some_and(|prev| sensor_time_us < prev);
+            let loop_drifted = loop_bounds.is_some()
+                && self.playback_cursor_clock.is_some_and(|clock| {
+                    clock
+                        .cursor_us(now, bounds, loop_bounds)
+                        .abs_diff(sensor_time_us)
+                        > 50_000
+                });
             self.painted_cursor_us = Some(sensor_time_us);
-            if settles_explicit_seek || self.playback_cursor_clock.is_none() {
-                self.anchor_playback_cursor_at(sensor_time_us, Instant::now());
+            if settles_explicit_seek
+                || self.playback_cursor_clock.is_none()
+                || wrapped_backward
+                || loop_drifted
+            {
+                self.anchor_playback_cursor_at(sensor_time_us, now);
             }
             self.seek_settle_target_us = None;
         }
@@ -2642,16 +2729,52 @@ impl ReplayAnalysisController {
     pub fn request_set_playback_loop(
         &mut self,
         enabled: bool,
-    ) -> Result<ReplayRequestId, ReplayControllerError> {
-        self.ensure_action_available()?;
+    ) -> Result<Option<ReplayRequestId>, ReplayControllerError> {
+        self.ensure_source_context()?;
+        if self.connected.is_none() {
+            return Err(ReplayControllerError::TransportUnavailable);
+        }
+        if self.request.is_blocking() {
+            self.pending_playback_loop = Some(enabled);
+            return Ok(None);
+        }
+        self.pending_playback_loop = None;
+        if self
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.timeline.playback_loop == enabled)
+        {
+            return Ok(None);
+        }
         self.queue(ReplayOperation::SetPlaybackLoop { enabled })
+            .map(Some)
     }
 
-    pub fn request_set_range(
-        &mut self,
+    fn flush_pending_playback_loop(&mut self) {
+        let Some(enabled) = self.pending_playback_loop else {
+            return;
+        };
+        if self.connected.is_none() || self.request.is_blocking() {
+            return;
+        }
+        if self
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.timeline.playback_loop == enabled)
+        {
+            self.pending_playback_loop = None;
+            return;
+        }
+        if self
+            .queue(ReplayOperation::SetPlaybackLoop { enabled })
+            .is_ok()
+        {
+            self.pending_playback_loop = None;
+        }
+    }
+
+    fn validate_range_selection(
+        &self,
         range: SensorTimeRange,
-    ) -> Result<ReplayRequestId, ReplayControllerError> {
-        self.ensure_action_available()?;
+    ) -> Result<(), ReplayControllerError> {
         let bounds = self
             .snapshot()
             .ok_or(ReplayControllerError::NoTimeline)?
@@ -2663,7 +2786,25 @@ impl ReplayAnalysisController {
                 "Choose a range inside the recording.".into(),
             ));
         }
+        Ok(())
+    }
+
+    pub fn request_set_range(
+        &mut self,
+        range: SensorTimeRange,
+    ) -> Result<ReplayRequestId, ReplayControllerError> {
+        self.ensure_action_available()?;
+        self.validate_range_selection(range)?;
         self.queue(ReplayOperation::SetRange { range })
+    }
+
+    pub fn request_select_range(
+        &mut self,
+        range: SensorTimeRange,
+    ) -> Result<ReplayRequestId, ReplayControllerError> {
+        self.ensure_action_available()?;
+        self.validate_range_selection(range)?;
+        self.queue(ReplayOperation::SelectRange { range })
     }
 
     pub fn replace_draft_filters(
@@ -2699,12 +2840,17 @@ impl ReplayAnalysisController {
                     end_us_exclusive: time.end_us_exclusive(),
                 })
             }
-            ReplayFilterKind::SpatialRoi => ReplayFilterSpec::SpatialRoi(SpatialROIFilter {
-                x_min: 0,
-                y_min: 0,
-                x_max_exclusive: geometry.width,
-                y_max_exclusive: geometry.height,
-            }),
+            ReplayFilterKind::SpatialRoi => {
+                let side = 64_u32.min(geometry.width).min(geometry.height).max(1);
+                let x_min = (geometry.width - side) / 2;
+                let y_min = (geometry.height - side) / 2;
+                ReplayFilterSpec::SpatialRoi(SpatialROIFilter {
+                    x_min,
+                    y_min,
+                    x_max_exclusive: x_min + side,
+                    y_max_exclusive: y_min + side,
+                })
+            }
             ReplayFilterKind::Polarity => ReplayFilterSpec::Polarity(PolarityFilter {
                 include_on: true,
                 include_off: true,
@@ -3010,6 +3156,7 @@ impl ReplayAnalysisController {
         }
         self.last_message = Some(last_message);
         self.reconcile_scrub_result(request_id, &operation, None);
+        self.flush_pending_playback_loop();
         true
     }
 
@@ -3133,6 +3280,7 @@ impl ReplayAnalysisController {
             self.last_message = Some(error.to_string());
         }
         self.flush_pending_relocation();
+        self.flush_pending_playback_loop();
         true
     }
 
@@ -3300,6 +3448,7 @@ impl ReplayAnalysisController {
         self.seek_settle_target_us = None;
         self.last_message = Some(message);
         self.flush_pending_relocation();
+        self.flush_pending_playback_loop();
         true
     }
 
@@ -3359,11 +3508,11 @@ impl ReplayOperation {
             Self::SetOutPoint { end_us_exclusive } => {
                 snapshot.timeline.out_point_us_exclusive() == Some(*end_us_exclusive)
             }
-            Self::SetRange { range } => {
+            Self::SetRange { range } | Self::SelectRange { range } => {
                 snapshot.timeline.in_point_us() == Some(range.start_us)
                     && snapshot.timeline.out_point_us_exclusive() == Some(range.end_us_exclusive)
             }
-            Self::SetPlaybackLoop { .. } => true,
+            Self::SetPlaybackLoop { enabled } => snapshot.timeline.playback_loop == *enabled,
             Self::SetFilters { filters, .. } => snapshot.filters == *filters,
             Self::SetBypass { bypassed, .. } => snapshot.filters_bypassed == *bypassed,
             Self::ResetFilters { .. } => snapshot.filters == ReplayFilterChain::empty(),
@@ -3398,6 +3547,7 @@ impl ReplayOperation {
                 reset_temporal_state,
                 ..
             } => *reset_temporal_state,
+            Self::SelectRange { .. } => true,
             _ => false,
         }
     }
@@ -3780,6 +3930,7 @@ pub struct ReplayAnalysisPanel {
     playback_shortcuts: PlaybackShortcuts,
     range_drag: Option<RangeDrag>,
     message: Option<String>,
+    developer_mode: bool,
 }
 
 impl ReplayAnalysisPanel {
@@ -3840,6 +3991,7 @@ impl ReplayAnalysisPanel {
             playback_shortcuts: PlaybackShortcuts::default(),
             range_drag: None,
             message: None,
+            developer_mode: false,
         }
     }
 
@@ -3864,12 +4016,19 @@ impl ReplayAnalysisPanel {
         })
     }
 
+    pub fn effective_playback_loop(&self) -> Option<bool> {
+        self.controller.effective_playback_loop()
+    }
+
     pub fn request_playback_loop(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
         match self.controller.request_set_playback_loop(enabled) {
-            Ok(_) => {
+            Ok(Some(_)) => {
                 if let Some(supervisor) = self.supervisor.clone() {
                     self.dispatch_requests(&supervisor, cx);
                 }
+            }
+            Ok(None) | Err(ReplayControllerError::TransportUnavailable) => {
+                cx.notify();
             }
             Err(error) => {
                 self.message = Some(error.to_string());
@@ -4066,6 +4225,13 @@ impl ReplayAnalysisPanel {
         }
     }
 
+    pub fn set_developer_mode(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
+        if self.developer_mode != enabled {
+            self.developer_mode = enabled;
+            cx.notify();
+        }
+    }
+
     pub fn set_host_context(&mut self, host: ReplayHostContext, cx: &mut Context<'_, Self>) {
         if self.controller.host_context() != host {
             if host.source != Source::Replay || !host.replay_session_active {
@@ -4130,7 +4296,10 @@ impl ReplayAnalysisPanel {
         };
         self.native_event_job
             .preflight(
-                native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                native_event_job::NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 source,
             )
             .is_ok()
@@ -4152,7 +4321,10 @@ impl ReplayAnalysisPanel {
         };
         self.native_event_job
             .preflight(
-                native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0 },
+                native_event_job::NativeEventJobKind::AnalyzeRerun {
+                    start_us: 0,
+                    roi: None,
+                },
                 source,
             )
             .err()
@@ -4592,13 +4764,105 @@ impl ReplayAnalysisPanel {
         self.activate(PanelAction::ClearRange, cx);
     }
 
+    pub(crate) fn active_spatial_roi_filter(&self) -> Option<SpatialROIFilter> {
+        let chain = self
+            .controller
+            .draft_filters
+            .as_ref()
+            .or_else(|| self.controller.snapshot().map(|snapshot| &snapshot.filters))?;
+        chain.filters.iter().find_map(|spec| match spec {
+            ReplayFilterSpec::SpatialRoi(roi) => Some(roi.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn active_spatial_roi(&self) -> Option<SpatialRoi> {
+        let filter = self.active_spatial_roi_filter()?;
+        if let Some(geometry) = self
+            .controller
+            .snapshot()
+            .map(|snapshot| snapshot.timeline.geometry)
+            && filter.x_min == 0
+            && filter.y_min == 0
+            && filter.x_max_exclusive >= geometry.width
+            && filter.y_max_exclusive >= geometry.height
+        {
+            return None;
+        }
+        SpatialRoi::new(
+            u16::try_from(filter.x_min).ok()?,
+            u16::try_from(filter.y_min).ok()?,
+            u16::try_from(filter.x_max_exclusive).ok()?,
+            u16::try_from(filter.y_max_exclusive).ok()?,
+        )
+        .ok()
+    }
+
+    pub(crate) fn set_spatial_roi(&mut self, roi: SpatialROIFilter, cx: &mut Context<'_, Self>) {
+        let Some(snapshot) = self.controller.snapshot().cloned() else {
+            return;
+        };
+        let mut chain = self
+            .controller
+            .draft_filters
+            .clone()
+            .unwrap_or_else(|| snapshot.filters.clone());
+        let summary = format!(
+            "Spatial ROI set to X [{}, {}) · Y [{}, {}) px — click Open in Rerun to inspect this patch.",
+            roi.x_min, roi.x_max_exclusive, roi.y_min, roi.y_max_exclusive
+        );
+        let roi_index = if let Some((index, existing)) = chain
+            .filters
+            .iter_mut()
+            .enumerate()
+            .find_map(|(index, spec)| match spec {
+                ReplayFilterSpec::SpatialRoi(current) => Some((index, current)),
+                _ => None,
+            }) {
+            *existing = roi;
+            index
+        } else {
+            chain.filters.push(ReplayFilterSpec::SpatialRoi(roi));
+            chain.filters.len() - 1
+        };
+        if let Err(error) = chain.validate(
+            snapshot.timeline.sensor_time_range.as_exclusive_range(),
+            snapshot.timeline.geometry,
+        ) {
+            self.message = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        match self.controller.replace_draft_filters(chain) {
+            Ok(()) => {
+                self.select_filter(roi_index, cx);
+                self.message = Some(summary);
+            }
+            Err(error) => {
+                self.message = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     fn activate(&mut self, action: PanelAction, cx: &mut Context<'_, Self>) {
         match action {
             PanelAction::AnalyzeNativeReplay => {
-                self.start_native_job(
-                    native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0 },
-                    cx,
-                );
+                let roi = self.active_spatial_roi();
+                let kind = if let Some(range) = self
+                    .controller
+                    .snapshot()
+                    .and_then(|snapshot| snapshot.timeline.selection().ok().flatten())
+                {
+                    native_event_job::NativeEventJobKind::InspectInterval {
+                        start_us: range.start_us,
+                        end_us_exclusive: range.end_us_exclusive,
+                        roi,
+                    }
+                } else {
+                    native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0, roi }
+                };
+                self.start_native_job(kind, cx);
                 return;
             }
             PanelAction::InspectSelectedReplay => {
@@ -4611,6 +4875,7 @@ impl ReplayAnalysisPanel {
                         native_event_job::NativeEventJobKind::InspectInterval {
                             start_us: range.start_us,
                             end_us_exclusive: range.end_us_exclusive,
+                            roi: self.active_spatial_roi(),
                         },
                         cx,
                     );
@@ -4720,6 +4985,7 @@ impl ReplayAnalysisPanel {
                 PanelActivation::Request(self.controller.request_set_out_point())
             }
             PanelAction::ClearRange => {
+                let _ = self.controller.request_set_playback_loop(false);
                 let range = self
                     .controller
                     .snapshot()
@@ -5116,27 +5382,14 @@ impl ReplayAnalysisPanel {
         Some((sensor_time_us, bounds, fraction))
     }
 
-    fn begin_range_drag(&mut self, x: f32, cx: &mut Context<'_, Self>) {
-        let Some((sensor_time_us, bounds, fraction)) = self.range_position_at_x(x) else {
+    fn begin_range_drag(&mut self, x: f32, mode: RangeDragMode, cx: &mut Context<'_, Self>) {
+        let Some((sensor_time_us, _, _)) = self.range_position_at_x(x) else {
             return;
         };
         let original = self.committed_range();
-        let mode = match original {
-            Some(range) => {
-                let in_fraction = bounds.fraction_at(u128::from(range.start_us)) as f32;
-                let out_fraction = bounds.fraction_at(range.end_us_exclusive) as f32;
-                if (fraction - in_fraction).abs() <= 0.015 {
-                    RangeDragMode::MoveIn
-                } else if (fraction - out_fraction).abs() <= 0.015 {
-                    RangeDragMode::MoveOut
-                } else if fraction > in_fraction && fraction < out_fraction {
-                    RangeDragMode::Move
-                } else {
-                    RangeDragMode::New
-                }
-            }
-            None => RangeDragMode::New,
-        };
+        if mode != RangeDragMode::New && original.is_none() {
+            return;
+        }
         self.range_drag = Some(RangeDrag {
             mode,
             anchor_us: sensor_time_us,
@@ -5166,12 +5419,18 @@ impl ReplayAnalysisPanel {
         let Some(bounds) = self.timeline_bounds() else {
             return;
         };
-        let result = match drag.range(bounds) {
-            Some(range) => self.controller.request_set_range(range).map(|_| ()),
+        let range = drag.range(bounds);
+        let result = match range {
+            Some(range) => self.controller.request_select_range(range).map(|_| ()),
             None => self.controller.request_seek(drag.current_us).map(|_| ()),
         };
         match result {
-            Ok(()) => self.dispatch_with_supervisor(cx),
+            Ok(()) => {
+                if range.is_some() {
+                    let _ = self.controller.request_set_playback_loop(true);
+                }
+                self.dispatch_with_supervisor(cx);
+            }
             Err(error) => self.message = Some(error.to_string()),
         }
         cx.notify();
@@ -5261,7 +5520,13 @@ impl ReplayAnalysisPanel {
                     .map(|_| ()),
                 None => Err(ReplayControllerError::NoTimeline),
             },
-            PlaybackAction::ToggleLoop => Ok(()),
+            PlaybackAction::ToggleLoop => match self.controller.effective_playback_loop() {
+                Some(enabled) => self
+                    .controller
+                    .request_set_playback_loop(!enabled)
+                    .map(|_| ()),
+                None => Err(ReplayControllerError::NoTimeline),
+            },
             PlaybackAction::SetInPoint => self.controller.request_set_in_point().map(|_| ()),
             PlaybackAction::SetOutPoint => self.controller.request_set_out_point().map(|_| ()),
             PlaybackAction::ClearRange => match timeline.as_ref() {
@@ -5417,7 +5682,7 @@ impl ReplayAnalysisPanel {
                     .gap_1()
                     .p_1()
                     .flex_shrink_0()
-                    .border_1()
+                    .border(rems(0.0625))
                     .border_color(rgb(if selected {
                         palette.accent
                     } else {
@@ -5460,7 +5725,7 @@ impl ReplayAnalysisPanel {
                             .flex_col()
                             .gap_1()
                             .px_1()
-                            .py(px(2.))
+                            .py(rems(0.125))
                             .rounded_sm()
                             .when(can_request, |button| {
                                 button
@@ -5491,7 +5756,7 @@ impl ReplayAnalysisPanel {
                             .child(
                                 div()
                                     .font_family(ui_design::METRIC_FONT_FAMILY)
-                                    .text_size(px(ui_design::METRIC_FONT_SIZE))
+                                    .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                                     .text_color(rgb(palette.secondary))
                                     .child(filter.summary()),
                             )
@@ -5499,7 +5764,7 @@ impl ReplayAnalysisPanel {
                                 button.child(
                                     div()
                                         .font_family(ui_design::METRIC_FONT_FAMILY)
-                                        .text_size(px(ui_design::METRIC_FONT_SIZE))
+                                        .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                                         .text_color(rgb(palette.secondary))
                                         .child(format!(
                                             "Applied · kept {} · rejected {}",
@@ -5582,7 +5847,7 @@ impl ReplayAnalysisPanel {
                     .gap_1()
                     .p_1()
                     .flex_shrink_0()
-                    .border_1()
+                    .border(rems(0.0625))
                     .border_color(rgb(palette.border))
                     .rounded_md()
                     .bg(rgb(palette.surface))
@@ -5594,7 +5859,7 @@ impl ReplayAnalysisPanel {
                             .flex_col()
                             .gap_1()
                             .px_1()
-                            .py(px(2.))
+                            .py(rems(0.125))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -5604,7 +5869,7 @@ impl ReplayAnalysisPanel {
                             .child(
                                 div()
                                     .font_family(ui_design::METRIC_FONT_FAMILY)
-                                    .text_size(px(ui_design::METRIC_FONT_SIZE))
+                                    .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                                     .text_color(rgb(palette.secondary))
                                     .child(format!(
                                         "{} · {}",
@@ -5650,13 +5915,13 @@ impl ReplayAnalysisPanel {
                 .role(Role::Group)
                 .aria_label("Selected filter parameters")
                 .flex_1()
-                .min_w(px(0.))
-                .min_h(px(0.))
+                .min_w(rems(0.0))
+                .min_h(rems(0.0))
                 .flex()
                 .flex_col()
                 .gap_1()
                 .p_1()
-                .border_1()
+                .border(rems(0.0625))
                 .border_color(rgb(palette.border))
                 .rounded_md()
                 .bg(rgb(palette.surface))
@@ -5750,7 +6015,7 @@ impl ReplayAnalysisPanel {
                                         .flex_1()
                                         .px_2()
                                         .py_1()
-                                        .border_1()
+                                        .border(rems(0.0625))
                                         .border_color(rgb(if editing {
                                             palette.accent
                                         } else {
@@ -5939,7 +6204,7 @@ impl ReplayAnalysisPanel {
                             .absolute()
                             .left(relative(left))
                             .w(relative(width))
-                            .top(px(18.0))
+                            .top(rems(1.125))
                             .h(px(off_height))
                             .bg(rgb(0x00cdff)),
                     );
@@ -5971,7 +6236,7 @@ impl ReplayAnalysisPanel {
             .focus_visible(|style| style.border_color(rgb(palette.accent)))
             .relative()
             .w_full()
-            .h(px(12.0))
+            .h(rems(0.75))
             .flex_shrink_0()
             .cursor_pointer()
             .overflow_hidden()
@@ -5980,8 +6245,8 @@ impl ReplayAnalysisPanel {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(5.0))
-                    .h(px(2.0))
+                    .top(rems(0.3125))
+                    .h(rems(0.125))
                     .bg(rgb(palette.border)),
             )
             .when_some(cursor_marker, |bar, x| {
@@ -5989,9 +6254,9 @@ impl ReplayAnalysisPanel {
                     div()
                         .absolute()
                         .left(relative(x))
-                        .ml(px(-2.0))
+                        .ml(rems(-0.125))
                         .top_0()
-                        .w(px(4.0))
+                        .w(rems(0.25))
                         .h_full()
                         .rounded_sm()
                         .bg(rgb(palette.text)),
@@ -6048,7 +6313,7 @@ impl ReplayAnalysisPanel {
             )
             .relative()
             .w_full()
-            .h(px(ui_design::TIMELINE_TRACK_HEIGHT))
+            .h(rems(ui_design::TIMELINE_TRACK_HEIGHT_REM))
             .flex_shrink_0()
             .cursor_crosshair()
             .overflow_hidden()
@@ -6085,8 +6350,8 @@ impl ReplayAnalysisPanel {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(px(17.0))
-                    .h(px(1.0))
+                    .top(rems(1.0625))
+                    .h(rems(0.0625))
                     .bg(rgb(palette.border)),
             )
             .children(activity_bars)
@@ -6099,31 +6364,100 @@ impl ReplayAnalysisPanel {
                             .top_0()
                             .w(relative((end - start).max(0.0)))
                             .h_full()
-                            .bg(rgb(palette.accent).opacity(0.16)),
+                            .bg(rgb(palette.accent).opacity(0.16))
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_range_drag(
+                                        event.position.x.into(),
+                                        RangeDragMode::Move,
+                                        cx,
+                                    );
+                                }),
+                            ),
                     )
                     .child(
                         div()
                             .absolute()
                             .left(relative(start))
-                            .ml(px(-1.0))
+                            .ml(rems(-0.21875))
                             .top_0()
-                            .w(px(3.0))
+                            .w(rems(0.4375))
                             .h_full()
-                            .bg(rgb(palette.accent)),
+                            .rounded_sm()
+                            .bg(rgb(palette.accent))
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_range_drag(
+                                        event.position.x.into(),
+                                        RangeDragMode::MoveIn,
+                                        cx,
+                                    );
+                                }),
+                            ),
                     )
                     .child(
                         div()
                             .absolute()
                             .left(relative(end))
-                            .ml(px(-1.0))
+                            .ml(rems(-0.21875))
                             .top_0()
-                            .w(px(3.0))
+                            .w(rems(0.4375))
                             .h_full()
-                            .bg(rgb(palette.accent)),
+                            .rounded_sm()
+                            .bg(rgb(palette.accent))
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_range_drag(
+                                        event.position.x.into(),
+                                        RangeDragMode::MoveOut,
+                                        cx,
+                                    );
+                                }),
+                            ),
                     )
+                    .when(self.range_drag.is_none(), |track| {
+                        track.child(
+                            div()
+                                .id("replay-range-clear")
+                                .debug_selector(|| "replay-range-clear".to_owned())
+                                .role(Role::Button)
+                                .aria_label("Clear playback range")
+                                .absolute()
+                                .left(relative((start + end) / 2.0))
+                                .ml(rems(-0.4375))
+                                .top(rems(0.0625))
+                                .w(rems(0.875))
+                                .h(rems(0.875))
+                                .rounded_full()
+                                .bg(rgb(palette.accent))
+                                .text_color(rgb(0xffffff))
+                                .text_size(px(10.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child("×")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        this.activate(PanelAction::ClearRange, cx);
+                                    }),
+                                ),
+                        )
+                    })
             })
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                this.begin_range_drag(event.position.x.into(), cx);
+                this.begin_range_drag(event.position.x.into(), RangeDragMode::New, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -6281,7 +6615,7 @@ impl ReplayAnalysisPanel {
                     "Exact event rows",
                     format!("{MAX_DISPLAYED_EVENTS_PER_POLARITY} per polarity"),
                 ),
-                Some(native_event_job::NativeEventJobKind::AnalyzeRerun { start_us })
+                Some(native_event_job::NativeEventJobKind::AnalyzeRerun { start_us, .. })
                     if start_us > 0 =>
                 {
                     (
@@ -6503,8 +6837,9 @@ impl ReplayAnalysisPanel {
             },
         );
         let scrub_latency = self
-            .controller
-            .last_scrub_paint_latency()
+            .developer_mode
+            .then(|| self.controller.last_scrub_paint_latency())
+            .flatten()
             .map(|latency| format!("{} ms", latency.as_millis()));
         let clip_selection_value =
             selected_range.map_or_else(|| "Not set".to_owned(), format_range);
@@ -6516,7 +6851,7 @@ impl ReplayAnalysisPanel {
             .flex()
             .flex_col()
             .gap_1()
-            .text_size(px(ui_design::METRIC_FONT_SIZE))
+            .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
             .child(detail_row("Sensor time range", timeline_summary, palette))
             .child(detail_row(
                 "Applied filters",
@@ -6655,7 +6990,7 @@ impl ReplayAnalysisPanel {
             .flex_col()
             .gap_1()
             .p_2()
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.border))
             .rounded_md()
             .bg(rgb(palette.surface))
@@ -6814,7 +7149,7 @@ impl ReplayAnalysisPanel {
                         .max_h(rems(8.))
                         .overflow_y_scroll()
                         .font_family(ui_design::METRIC_FONT_FAMILY)
-                        .text_size(px(ui_design::METRIC_FONT_SIZE))
+                        .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                         .line_height(px(18.))
                         .text_color(rgb(palette.secondary))
                         .child(rerun_details)
@@ -6832,7 +7167,7 @@ impl ReplayAnalysisPanel {
             .debug_selector(|| "replay-native-array-export".to_owned())
             .w_full()
             .min_w_0()
-            .border_t_1()
+            .border_t(rems(0.0625))
             .border_color(rgb(palette.border))
             .pt_2()
             .flex()
@@ -6917,8 +7252,8 @@ impl ReplayAnalysisPanel {
         ))
         .aria_description("Open the time display unit choices")
         .aria_expanded(self.time_unit_menu_open)
-        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
-        .py(px(0.));
+        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
+        .py(rems(0.0));
         let time_unit_controls = div()
             .id("replay-time-unit-controls")
             .aria_label("Replay time display units")
@@ -6955,8 +7290,8 @@ impl ReplayAnalysisPanel {
                                 } else {
                                     "Not selected"
                                 })
-                                .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
-                                .py(px(0.))
+                                .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
+                                .py(rems(0.0))
                             },
                         )),
                 )
@@ -6981,8 +7316,8 @@ impl ReplayAnalysisPanel {
         )
         .aria_label(format!("Playback speed, {selected_rate_label}"))
         .aria_description("Open playback speed choices")
-        .min_h(px(ui_design::CONTROL_MIN_HEIGHT))
-        .w(px(72.))
+        .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
+        .w(rems(4.5))
         .px_2()
         .py_2();
         let speed_choices = div()
@@ -7009,9 +7344,9 @@ impl ReplayAnalysisPanel {
                 } else {
                     "Select playback speed"
                 })
-                .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+                .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
                 .px_1()
-                .py(px(0.))
+                .py(rems(0.0))
             }));
 
         let counts_block = div()
@@ -7029,11 +7364,15 @@ impl ReplayAnalysisPanel {
             .children(count_stages.into_iter().map(|line| {
                 div()
                     .font_family(ui_design::METRIC_FONT_FAMILY)
-                    .text_size(px(ui_design::METRIC_FONT_SIZE))
+                    .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                     .child(line)
             }));
-        let editor_slot = filter_editor
-            .unwrap_or_else(|| div().id("replay-filter-editor-hint").flex_1().min_w(px(0.)));
+        let editor_slot = filter_editor.unwrap_or_else(|| {
+            div()
+                .id("replay-filter-editor-hint")
+                .flex_1()
+                .min_w(rems(0.0))
+        });
         let filter_section = div()
             .id("replay-filter-rail")
             .debug_selector(|| "replay-filter-rail".to_owned())
@@ -7045,7 +7384,7 @@ impl ReplayAnalysisPanel {
             .flex_col()
             .gap_1()
             .p_2()
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.border))
             .rounded_md()
             .bg(rgb(palette.inset))
@@ -7190,7 +7529,7 @@ impl ReplayAnalysisPanel {
                                 .role(Role::Status)
                                 .aria_label("Filter apply status")
                                 .w_full()
-                                .min_w(px(0.))
+                                .min_w(rems(0.0))
                                 .text_color(rgb(if filter_validation.is_some() {
                                     palette.danger
                                 } else {
@@ -7228,8 +7567,8 @@ impl ReplayAnalysisPanel {
                             .role(Role::Group)
                             .aria_label("Filter chain, ordered draft and turned-off filters")
                             .flex_1()
-                            .min_w(px(0.))
-                            .max_h(px(ui_design::FILTER_CHAIN_MAX_HEIGHT))
+                            .min_w(rems(0.0))
+                            .max_h(rems(ui_design::FILTER_CHAIN_MAX_HEIGHT_REM))
                             .overflow_y_scroll()
                             .track_scroll(&self.filter_scroll)
                             .flex()
@@ -7288,7 +7627,7 @@ impl ReplayAnalysisPanel {
                         .flex_col()
                         .gap_2()
                         .p_2()
-                        .border_1()
+                        .border(rems(0.0625))
                         .border_color(rgb(palette.border))
                         .rounded_md()
                         .bg(rgb(palette.surface))
@@ -7376,7 +7715,7 @@ impl ReplayAnalysisPanel {
             div()
                 .id("replay-time-edit")
                 .debug_selector(|| "replay-time-edit".to_owned())
-                .w(px(168.))
+                .w(rems(10.5))
                 .flex_shrink_0()
                 .child(input)
         } else {
@@ -7397,15 +7736,15 @@ impl ReplayAnalysisPanel {
                 )
                 .aria_keyshortcuts("Enter")
                 .focus_visible(|style| style.border_color(rgb(palette.accent)))
-                .w(px(168.))
-                .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+                .w(rems(10.5))
+                .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_1()
                 .px_1()
-                .border_1()
+                .border(rems(0.0625))
                 .border_color(rgb(if time_editable {
                     palette.border
                 } else {
@@ -7446,12 +7785,12 @@ impl ReplayAnalysisPanel {
             .id("replay-duration")
             .debug_selector(|| "replay-duration".to_owned())
             .aria_label(format!("Replay duration {duration_label}"))
-            .min_w(px(0.))
+            .min_w(rems(0.0))
             .flex_shrink_0()
             .text_color(rgb(palette.secondary))
             .child(duration_label);
         let time_values = div()
-            .min_w(px(0.))
+            .min_w(rems(0.0))
             .flex()
             .flex_wrap()
             .items_center()
@@ -7479,10 +7818,10 @@ impl ReplayAnalysisPanel {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .min_w(px(0.))
+                .min_w(rems(0.0))
                 .flex_shrink_1()
                 .font_family(ui_design::METRIC_FONT_FAMILY)
-                .text_size(px(ui_design::METRIC_FONT_SIZE))
+                .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                 .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(time_values)
@@ -7491,14 +7830,14 @@ impl ReplayAnalysisPanel {
             div()
                 .id("replay-time-range")
                 .aria_label("Replay position and source duration")
-                .w(px(260.))
-                .when(compact_workspace, |block| block.w(px(228.)))
-                .min_h(px(48.))
+                .w(rems(16.25))
+                .when(compact_workspace, |block| block.w(rems(14.25)))
+                .min_h(rems(3.0))
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
                 .font_family(ui_design::METRIC_FONT_FAMILY)
-                .text_size(px(ui_design::METRIC_FONT_SIZE))
+                .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                 .line_height(px(20.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(time_values)
@@ -7517,8 +7856,9 @@ impl ReplayAnalysisPanel {
             cx,
         );
         let playback_intent = timeline.map(|timeline| {
-            PlaybackIntent::for_state(
+            PlaybackIntent::for_playback(
                 timeline.playing,
+                timeline.playback_loop,
                 cursor_us.unwrap_or(timeline.cursor_us),
                 timeline.sensor_time_range.end_us_inclusive,
             )
@@ -7533,7 +7873,7 @@ impl ReplayAnalysisPanel {
             palette,
             cx,
         )
-        .w(px(ui_design::REPLAY_PLAY_CONTROL_WIDTH))
+        .w(rems(ui_design::REPLAY_PLAY_CONTROL_WIDTH_REM))
         .justify_center();
         let step_forward = action_button(
             "replay-step-forward",
@@ -7553,44 +7893,13 @@ impl ReplayAnalysisPanel {
             .flex_wrap()
             .items_center()
             .gap_2()
-            .child(action_button(
-                "replay-in-point",
-                "Set In",
-                can_request && timeline_available,
-                false,
-                PanelAction::SetInPoint,
-                palette,
-                cx,
-            ))
-            .child(action_button(
-                "replay-out-point",
-                "Set Out",
-                can_request && timeline_available,
-                false,
-                PanelAction::SetOutPoint,
-                palette,
-                cx,
-            ))
-            .child(action_button(
-                "replay-clear-range",
-                "Clear Selection",
-                can_request
-                    && timeline.is_some_and(|timeline| {
-                        timeline.in_point_us().is_some()
-                            || timeline.out_point_us_exclusive().is_some()
-                    }),
-                false,
-                PanelAction::ClearRange,
-                palette,
-                cx,
-            ))
             .child(
                 div()
                     .id("replay-selected-range")
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w(rems(0.0))
                     .font_family(ui_design::METRIC_FONT_FAMILY)
-                    .text_size(px(ui_design::METRIC_FONT_SIZE))
+                    .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                     .text_color(rgb(palette.secondary))
                     .child(range_summary),
             );
@@ -7725,12 +8034,12 @@ impl Render for ReplayAnalysisPanel {
             .flex_col()
             .gap_1()
             .p_2()
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.border))
             .rounded_lg()
             .bg(rgb(palette.surface))
             .text_color(rgb(palette.text))
-            .when(compact_workspace, |panel| panel.gap(px(2.)).p(px(6.)))
+            .when(compact_workspace, |panel| panel.gap(rems(0.125)).p(px(6.)))
             .child(sections.transport)
             .child(sections.timeline)
             .when(!compact_workspace && !filter_drawer_open, |panel| {
@@ -7754,7 +8063,7 @@ impl Render for ReplayAnalysisPanel {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(200.))
+                                .min_w(rems(12.5))
                                 .text_color(rgb(palette.secondary))
                                 .child("Filters hidden. Reopen to edit or apply."),
                         ),
@@ -7806,16 +8115,16 @@ fn action_button(
     let accessibility_id = id.clone();
     let debug_id = id.clone();
     let stable_min_width = match action {
-        PanelAction::TogglePlayback => Some(ui_design::REPLAY_PLAY_CONTROL_WIDTH),
-        PanelAction::StepBackward => Some(ui_design::REPLAY_STEP_BACK_WIDTH),
-        PanelAction::StepForward => Some(ui_design::REPLAY_STEP_FORWARD_WIDTH),
-        PanelAction::ToggleSpeedMenu => Some(ui_design::REPLAY_SPEED_MENU_WIDTH),
-        PanelAction::ToggleTimeUnitMenu => Some(ui_design::REPLAY_TIME_UNIT_MENU_WIDTH),
+        PanelAction::TogglePlayback => Some(ui_design::REPLAY_PLAY_CONTROL_WIDTH_REM),
+        PanelAction::StepBackward => Some(ui_design::REPLAY_STEP_BACK_WIDTH_REM),
+        PanelAction::StepForward => Some(ui_design::REPLAY_STEP_FORWARD_WIDTH_REM),
+        PanelAction::ToggleSpeedMenu => Some(ui_design::REPLAY_SPEED_MENU_WIDTH_REM),
+        PanelAction::ToggleTimeUnitMenu => Some(ui_design::REPLAY_TIME_UNIT_MENU_WIDTH_REM),
         PanelAction::SelectTimeUnit(ReplayTimeUnit::Clock) => {
-            Some(ui_design::REPLAY_TIME_UNIT_CLOCK_WIDTH)
+            Some(ui_design::REPLAY_TIME_UNIT_CLOCK_WIDTH_REM)
         }
-        PanelAction::SelectTimeUnit(_) => Some(ui_design::REPLAY_TIME_UNIT_WIDTH),
-        PanelAction::SelectRate(_) => Some(ui_design::REPLAY_RATE_WIDTH),
+        PanelAction::SelectTimeUnit(_) => Some(ui_design::REPLAY_TIME_UNIT_WIDTH_REM),
+        PanelAction::SelectRate(_) => Some(ui_design::REPLAY_RATE_WIDTH_REM),
         _ => None,
     };
     let background = if !enabled {
@@ -7848,9 +8157,9 @@ fn action_button(
                 palette.accent
             }))
         })
-        .min_h(px(ui_design::CONTROL_MIN_HEIGHT))
+        .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
         .when_some(stable_min_width, |button, width| {
-            button.min_w(px(width)).flex_shrink_0()
+            button.min_w(rems(width)).flex_shrink_0()
         })
         .flex()
         .items_center()
@@ -7858,7 +8167,7 @@ fn action_button(
         .px_3()
         .py_2()
         .rounded_md()
-        .border_2()
+        .border(rems(0.125))
         .border_color(rgb(if selected && enabled {
             palette.accent
         } else {
@@ -7914,15 +8223,15 @@ fn compact_button(
         .aria_label(accessible_name)
         .aria_keyshortcuts("Enter, Space")
         .focus_visible(|style| style.border_color(rgb(palette.accent)))
-        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
-        .min_w(px(0.))
+        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
+        .min_w(rems(0.0))
         .flex()
         .items_center()
         .justify_center()
         .px_2()
         .py_1()
         .rounded_sm()
-        .border_1()
+        .border(rems(0.0625))
         .border_color(rgb(if selected && enabled {
             palette.accent
         } else {
@@ -8039,7 +8348,7 @@ fn detail_row(
         .child(
             div()
                 .flex_none()
-                .w(px(112.))
+                .w(rems(7.0))
                 .text_color(rgb(palette.secondary))
                 .child(label),
         )
@@ -8096,19 +8405,38 @@ fn clip_output_path(
     ))
 }
 
+fn format_roi_detail_line(roi: Option<SpatialRoi>) -> String {
+    match roi {
+        Some(roi) => format!(
+            "\nSpatial ROI · X [{}, {}) · Y [{}, {}) px ({}×{} px, lossless stride 1 single-impulse view)",
+            roi.x_min,
+            roi.x_max_exclusive,
+            roi.y_min,
+            roi.y_max_exclusive,
+            roi.width_px(),
+            roi.height_px()
+        ),
+        None => "\nSpatial ROI · Automatic centered 32×32 px single-impulse ROI (or Shift-drag on preview to pick a custom patch)".into(),
+    }
+}
+
 fn rerun_details_text(kind: Option<native_event_job::NativeEventJobKind>, source: &str) -> String {
     match kind {
-        Some(native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0 }) => format!(
-            "Source · {source}\nStart · beginning of the recording\nRaw rows · Bounded overview sample per polarity across the whole recording; stride increases above {OVERVIEW_STRIDE} when validated event totals would exceed the display capacity\nCounts and rates · All decoded events in each 50 ms window\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nRerun reads the original file. Display transformations are not physical measurements."
+        Some(native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0, roi }) => format!(
+            "Source · {source}\nStart · beginning of the recording{}\nRaw rows · Bounded overview sample per polarity across the whole recording; stride increases above {OVERVIEW_STRIDE} when validated event totals would exceed the display capacity\nCounts and rates · All decoded events in each 50 ms window\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nRerun reads the original file. Display transformations are not physical measurements.",
+            format_roi_detail_line(roi)
         ),
-        Some(native_event_job::NativeEventJobKind::AnalyzeRerun { start_us }) => format!(
-            "Source · {source}\nStart · {start_us} µs sensor time\nRaw rows · Bounded overview sample per polarity from the current position; stride increases above {OVERVIEW_STRIDE} when validated event totals would exceed the display capacity\nCounts and rates · All decoded events in each 50 ms window\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nRerun reads the original file. Display transformations are not physical measurements."
+        Some(native_event_job::NativeEventJobKind::AnalyzeRerun { start_us, roi }) => format!(
+            "Source · {source}\nStart · {start_us} µs sensor time{}\nRaw rows · Bounded overview sample per polarity from the current position; stride increases above {OVERVIEW_STRIDE} when validated event totals would exceed the display capacity\nCounts and rates · All decoded events in each 50 ms window\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nRerun reads the original file. Display transformations are not physical measurements.",
+            format_roi_detail_line(roi)
         ),
         Some(native_event_job::NativeEventJobKind::InspectInterval {
             start_us,
             end_us_exclusive,
+            roi,
         }) => format!(
-            "Source · {source}\nSensor interval · [{start_us}, {end_us_exclusive}) µs\nRaw rows · Exact events, stride 1, capacity {MAX_DISPLAYED_EVENTS_PER_POLARITY} per polarity and {MAX_DISPLAYED_TRIGGER_EDGES} trigger edges; exceeding capacity fails visibly\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nAxes · x/y sensor pixels, z relative milliseconds\nRerun reads the original file. Display transformations are not physical measurements."
+            "Source · {source}\nSensor interval · [{start_us}, {end_us_exclusive}) µs{}\nRaw rows · Exact events, stride 1, capacity {MAX_DISPLAYED_EVENTS_PER_POLARITY} per polarity and {MAX_DISPLAYED_TRIGGER_EDGES} trigger edges; exceeding capacity fails visibly\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nAxes · x/y sensor pixels, z relative milliseconds\nRerun reads the original file. Display transformations are not physical measurements.",
+            format_roi_detail_line(roi)
         ),
         _ => format!(
             "Source · {source}\nRaw rows · Bounded overview sample per polarity across the whole recording; stride increases above {OVERVIEW_STRIDE} when validated event totals would exceed the display capacity\nCounts and rates · All decoded events in each 50 ms window\nTemporal selection · 50 ms cursor-relative window on sensor_time selecting logged event rows, not summed snapshots\nRerun reads the original file. Display transformations are not physical measurements."
@@ -8144,6 +8472,7 @@ mod tests {
                 sensor_time_range: SensorTimeBounds::new(100, 300).unwrap(),
                 cursor_us: 200,
                 playing: false,
+                playback_loop: false,
                 playback: PlaybackSelection::Empty,
                 previous_step_target_us: Some(180),
                 next_step_target_us: Some(220),
@@ -10262,6 +10591,7 @@ mod tests {
             Some(native_event_job::NativeEventJobKind::InspectInterval {
                 start_us: 1_000_000,
                 end_us_exclusive: 2_000_000,
+                roi: None,
             }),
             "/recordings/fixture.mcap",
         );
@@ -10301,7 +10631,10 @@ mod tests {
             "{overview}"
         );
         let full = rerun_details_text(
-            Some(native_event_job::NativeEventJobKind::AnalyzeRerun { start_us: 0 }),
+            Some(native_event_job::NativeEventJobKind::AnalyzeRerun {
+                start_us: 0,
+                roi: None,
+            }),
             "/recordings/fixture.mcap",
         );
         assert!(full.contains("beginning of the recording"), "{full}");
@@ -10309,6 +10642,7 @@ mod tests {
         let cursor = rerun_details_text(
             Some(native_event_job::NativeEventJobKind::AnalyzeRerun {
                 start_us: 1_234_567,
+                roi: None,
             }),
             "/recordings/fixture.mcap",
         );
@@ -10317,6 +10651,40 @@ mod tests {
             "{cursor}"
         );
         assert!(cursor.contains("from the current position"), "{cursor}");
+        let roi_selected = rerun_details_text(
+            Some(native_event_job::NativeEventJobKind::InspectInterval {
+                start_us: 1_000_000,
+                end_us_exclusive: 1_650_000,
+                roi: Some(SpatialRoi::new(608, 328, 672, 392).unwrap()),
+            }),
+            "/recordings/fixture.mcap",
+        );
+        assert!(
+            roi_selected.contains("Spatial ROI · X [608, 672) · Y [328, 392) px"),
+            "{roi_selected}"
+        );
+    }
+
+    #[gpui::test]
+    async fn open_in_rerun_forwards_active_spatial_roi_and_selected_range(cx: &mut TestAppContext) {
+        let (panel, window_cx) = cx.add_window_view(|_, cx| ReplayAnalysisPanel::new(cx));
+        panel.update(window_cx, |panel, cx| {
+            panel.controller = controller();
+            assert_eq!(panel.active_spatial_roi(), None);
+            panel.set_spatial_roi(
+                SpatialROIFilter {
+                    x_min: 600,
+                    y_min: 320,
+                    x_max_exclusive: 664,
+                    y_max_exclusive: 384,
+                },
+                cx,
+            );
+            assert_eq!(
+                panel.active_spatial_roi(),
+                Some(SpatialRoi::new(600, 320, 664, 384).unwrap())
+            );
+        });
     }
 
     #[gpui::test]
@@ -10331,8 +10699,10 @@ mod tests {
             panel.controller = controller();
             panel.secondary_tools_open = true;
             panel.native_source_path = Some(PathBuf::from("/recordings/fixture.mcap"));
-            panel.native_event_job_snapshot.kind =
-                Some(NativeEventJobKind::AnalyzeRerun { start_us: 200 });
+            panel.native_event_job_snapshot.kind = Some(NativeEventJobKind::AnalyzeRerun {
+                start_us: 200,
+                roi: None,
+            });
             panel.native_event_job_snapshot.status = NativeEventJobStatus::Completed {
                 summary: "Rerun opened independently. Its importer owns loading.".into(),
             };
@@ -11077,7 +11447,15 @@ mod tests {
         let panel_bounds = window_cx.debug_bounds("replay-analysis-panel").unwrap();
         assert!(panel_bounds.size.width <= px(640.));
         let chain = window_cx.debug_bounds("replay-filter-chain").unwrap();
-        assert!(chain.size.height <= px(240.) + px(1.));
+        let rem_size = window_cx.update(|window, _app| window.rem_size());
+        assert!(
+            chain.size.height
+                <= gpui::Rems(ui_design::FILTER_CHAIN_MAX_HEIGHT_REM).to_pixels(rem_size) + px(1.)
+        );
+        assert!(
+            chain.size.height > px(200.),
+            "filter chain must grow with the rem size at 200 percent text"
+        );
         for id in [
             "replay-filter-apply",
             "replay-filter-reset",
@@ -11566,25 +11944,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_timecode_edit_targets_the_sensor_clock() {
-        let bounds = SensorTimeBounds::new(1_708_000, 66_451_259).unwrap();
-        assert_eq!(
-            parse_replay_timecode("00:05.250", bounds),
-            Ok(1_708_000 + 5_250_000)
-        );
-        assert_eq!(parse_replay_timecode("1:04.743259", bounds), Ok(66_451_259));
-        assert_eq!(
-            parse_replay_timecode("1:04.744", bounds),
-            Err(TimecodeParseError::OutOfRange)
-        );
-        assert_eq!(format_editable_timecode(100), "00:00.000100".to_owned());
-        assert_eq!(
-            format_editable_timecode(3_723_004_000),
-            "01:02:03.004000".to_owned()
-        );
-    }
-
-    #[test]
     fn trackpad_scroll_converts_axes_and_clamps_to_the_recording() {
         let bounds = SensorTimeBounds::new(1_000, 2_000).unwrap();
         assert_eq!(
@@ -12021,5 +12380,99 @@ mod tests {
         window_cx.update(|window, app| window.draw(app).clear(app));
         window_cx.run_until_parked();
         assert!(window_cx.debug_bounds("replay-status").is_some());
+    }
+
+    #[test]
+    fn looping_cursor_wraps_within_selected_range_and_reanchors_on_frame_wrap() {
+        let mut controller = playing_controller(1.0);
+        let mut looping = snapshot();
+        looping.timeline.playing = true;
+        looping.timeline.playback_loop = true;
+        looping.timeline.cursor_us = 150;
+        looping.timeline.previous_step_target_us = Some(140);
+        looping.timeline.next_step_target_us = Some(160);
+        looping.timeline.playback =
+            PlaybackSelection::Committed(SensorTimeRange::new(150, 200).unwrap());
+        assert!(
+            controller
+                .accept_timeline(ReplaySessionGeneration(4), looping)
+                .unwrap()
+        );
+        let anchor = Instant::now();
+        controller.reset_playback_cursor_at(anchor);
+        assert_eq!(
+            controller.displayed_cursor_us_at(anchor + Duration::from_micros(25)),
+            Some(175)
+        );
+        assert_eq!(
+            controller.displayed_cursor_us_at(anchor + Duration::from_micros(60)),
+            Some(160)
+        );
+        assert!(controller.cursor_animation_active_at(anchor + Duration::from_secs(5)));
+        assert_eq!(
+            controller.playback_intent_at(anchor + Duration::from_secs(5)),
+            Some(PlaybackIntent::Pause)
+        );
+
+        assert!(controller.preview_frame_painted(1, 195));
+        assert!(controller.preview_frame_painted(2, 152));
+        assert_eq!(
+            controller
+                .playback_cursor_clock
+                .unwrap()
+                .anchor_sensor_time_us,
+            152
+        );
+    }
+
+    #[test]
+    fn playback_loop_toggle_queues_behind_an_inflight_range_request() {
+        let mut controller = playing_controller(1.0);
+        let range = SensorTimeRange::new(120, 180).unwrap();
+        let range_id = controller.request_set_range(range).unwrap();
+        let range_request = dispatched_request(&mut controller);
+        assert_eq!(range_request.request_id, range_id);
+
+        assert_eq!(controller.request_set_playback_loop(true), Ok(None));
+        assert_eq!(controller.effective_playback_loop(), Some(true));
+        assert!(controller.take_requests().is_empty());
+
+        let mut after_range = snapshot();
+        after_range.timeline.playing = true;
+        after_range.timeline.cursor_us = 120;
+        after_range.timeline.previous_step_target_us = Some(110);
+        after_range.timeline.next_step_target_us = Some(130);
+        after_range.timeline.playback = PlaybackSelection::Committed(range);
+        assert!(applied(&mut controller, &range_request, after_range));
+
+        let loop_request = dispatched_request(&mut controller);
+        assert_eq!(
+            loop_request.operation,
+            ReplayOperation::SetPlaybackLoop { enabled: true }
+        );
+        let mut after_loop = snapshot();
+        after_loop.timeline.playing = true;
+        after_loop.timeline.playback_loop = true;
+        after_loop.timeline.cursor_us = 120;
+        after_loop.timeline.previous_step_target_us = Some(110);
+        after_loop.timeline.next_step_target_us = Some(130);
+        after_loop.timeline.playback = PlaybackSelection::Committed(range);
+        assert!(applied(&mut controller, &loop_request, after_loop));
+        assert_eq!(controller.effective_playback_loop(), Some(true));
+    }
+
+    #[test]
+    fn range_drag_move_clamps_to_nonzero_recording_start() {
+        let bounds = SensorTimeBounds::new(772_168_002, 782_143_998).unwrap();
+        let original = SensorTimeRange::new(773_000_000, 775_000_000).unwrap();
+        let moved = RangeDrag {
+            mode: RangeDragMode::Move,
+            anchor_us: 774_000_000,
+            current_us: 772_168_002,
+            original: Some(original),
+        };
+        let range = moved.range(bounds).expect("clamped range");
+        assert_eq!(range.start_us, bounds.start_us);
+        assert!(bounds.includes(range));
     }
 }

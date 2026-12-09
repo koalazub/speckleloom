@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Physical apparatus loading condition (Lo Preti two-stage characterisation).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepCondition {
@@ -24,28 +23,20 @@ pub enum SweepCondition {
     Membrane,
 }
 
-/// Experimental role aligned with `docs/proposal.typ` ("What Makes Touch, Touch?")
-/// and the 30 Nov 2026 shaker calibration / piezo benchmark plan (AFFiNE `-qgV8aDMcG`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrialRole {
-    /// Mechanical transfer / Embodiment Coefficient run (free air or membrane-loaded).
     #[default]
     Calibration,
-    /// Sensitivity benchmark pairing EVS speckle stream with piezoelectric reference.
     PiezoBenchmark,
-    /// Background drift only (no discrete contact) — measures false-positive floor under drift.
     DriftOnly,
-    /// Discrete contact at minimal background drift — baseline onset latency & detection.
     ContactOnly,
-    /// Background drift converging toward contact timescale — tests native reference-reset survival.
     Combined,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PocRegime {
-    /// Piezo SNR is below threshold (in noise) while EVS tracks drive above threshold.
     EvsAdvantage,
     BothDetect,
     BothInNoise,
@@ -54,19 +45,13 @@ pub enum PocRegime {
     CalibrationOnly,
 }
 
-/// Native threshold-tolerance outcome for `drift_only`, `contact_only`, and `combined` trials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToleranceStatus {
-    /// Contact detected reliably (>= 80%), low drift FAR, short latency.
     Holds,
-    /// Contact still detected or partial, but elevated drift FAR or latency degradation.
     Degrading,
-    /// Contact lost (< 50% detection) or swamped by drift false alarms.
     BrokenDown,
-    /// Drift-only floor measurement (evaluated via `drift_far_pol_ucb_hz`).
     DriftFloorMeasured,
-    /// Calibration or harmonic-sensitivity run without discrete contact triggers.
     SensitivityOrCalibration,
 }
 
@@ -74,10 +59,7 @@ pub enum ToleranceStatus {
 pub struct SweepManifest {
     #[serde(default = "default_title")]
     pub title: String,
-    /// Fixed contrast-threshold / bias setting identifier held constant across all trials
-    /// (proposal invariant: native reference-reset tolerance without adaptive bias retuning).
     pub fixed_contrast_threshold: Option<String>,
-    /// Optional verified side-view spatial scale (µm per pixel) used to convert `side_view_px`.
     pub side_view_um_per_px: Option<f64>,
     pub runs: Vec<SweepRunInput>,
 }
@@ -93,35 +75,23 @@ pub struct SweepRunInput {
     pub role: TrialRole,
     #[serde(default)]
     pub condition: SweepCondition,
-    /// Loading mode (`pressure`, `shear`, etc.); falls back to MCAP `trial.meta.loading_mode`.
     pub loading_mode: Option<String>,
-    /// Compliant skin identifier; falls back to MCAP `trial.meta.skin_sample`.
     pub skin_sample: Option<String>,
-    /// Contrast-threshold / bias label recorded for this run; checked against fixed invariant.
     pub contrast_threshold: Option<String>,
-    /// Shaker / periodic excitation frequency in Hz (used for transfer & harmonic SNR when > 0).
     pub drive_hz: Option<f64>,
     pub drive_vpp: Option<f64>,
     pub drive_offset_v: Option<f64>,
     pub displacement_um: Option<f64>,
     pub side_view_px: Option<f64>,
-    /// Background drift rate (e.g. µm/s or Hz) for drift-to-contact timescale convergence.
     pub drift_rate: Option<f64>,
-    /// Contact rate (same units as `drift_rate`) for computing `drift_to_contact_ratio`.
     pub contact_rate: Option<f64>,
-    /// Explicit drift-to-contact timescale/rate ratio (overrides `drift_rate / contact_rate`).
     pub drift_to_contact_ratio: Option<f64>,
-    /// Piezoelectric benchmark voltage / SNR readings.
     pub piezo_vpp_mv: Option<f64>,
     pub piezo_noise_mv: Option<f64>,
     pub piezo_snr: Option<f64>,
-    /// Optional MCAP recording path (resolved relative to manifest directory or `~/`).
     pub mcap: Option<PathBuf>,
-    /// Trigger edge polarity for external contact-timing stamps (`rising`, `falling`, `both`).
     pub trigger_edge: Option<String>,
-    /// Trigger alignment offset in ms (default `0.0`).
     pub trigger_offset_ms: Option<f64>,
-    /// Baseline calibration window duration in seconds for streaming `POL-UCB` CUSUM (default `0.8`).
     pub calib_s: Option<f64>,
     pub window_start_s: Option<f64>,
     pub window_end_s: Option<f64>,
@@ -148,21 +118,17 @@ pub struct SweepRunReport {
     pub n_triggers: Option<usize>,
     pub duration_s: Option<f64>,
     pub mains_overlap_warning: bool,
-    /// Pixel reference-reset & circuit diagnostics.
     pub same_pol_fraction: Option<f64>,
     pub lv: Option<f64>,
-    /// Unbinned speckle grain geometry (tests pressure vs. shear decorrelation signatures).
     pub speckle_r_half_px: Option<f64>,
     pub g2_same_1px: Option<f64>,
     pub g2_opp_1px: Option<f64>,
-    /// Periodic harmonic tracking SNR (linear amplitude scale, comparable to piezo V_sig/V_noise).
     pub evs_raw_amp_snr: Option<f64>,
     pub evs_same_pol_amp_snr: Option<f64>,
     pub evs_coinc_amp_snr: Option<f64>,
     pub evs_best_amp_snr: Option<f64>,
     pub evs_dominant_harmonic: Option<u8>,
     pub evs_rayleigh_z_best: Option<f64>,
-    /// Native reference-reset tolerance metrics (against independent contact triggers & drift floor).
     pub contact_det_frac_pol_ucb: Option<f64>,
     pub contact_latency_ms_pol_ucb: Option<f64>,
     pub drift_far_hz_plain: Option<f64>,
@@ -182,7 +148,6 @@ pub struct EmbodimentPair {
     pub membrane_label: String,
     pub d_free_air_um: f64,
     pub d_membrane_um: f64,
-    /// Lo Preti Embodiment Coefficient `d_membrane / d_free_air`.
     pub embodiment_coeff: f64,
     pub gain_free_air_um_per_v: f64,
     pub gain_membrane_um_per_v: f64,
@@ -196,7 +161,6 @@ pub struct FrequencySummary {
     pub max_displacement_um: Option<f64>,
     pub gain_low_um_per_v: Option<f64>,
     pub gain_high_um_per_v: Option<f64>,
-    /// `gain_high / gain_low`: `< 0.85` flags nonlinear saturation / LED-style knee.
     pub compression_ratio: Option<f64>,
     pub min_detectable_evs_um: Option<f64>,
     pub min_detectable_piezo_um: Option<f64>,
@@ -219,7 +183,6 @@ pub struct SweepReport {
     pub title: String,
     pub snr_threshold: f64,
     pub fixed_contrast_threshold: Option<String>,
-    /// True iff all runs declaring a contrast threshold share the same fixed setting.
     pub fixed_threshold_consistent: bool,
     pub side_view_um_per_px: Option<f64>,
     pub runs: Vec<SweepRunReport>,
@@ -227,7 +190,6 @@ pub struct SweepReport {
     pub frequency_summaries: Vec<FrequencySummary>,
     pub loading_mode_summaries: Vec<LoadingModeSummary>,
     pub total_poc_advantage_runs: usize,
-    /// Lowest drift-to-contact ratio where native reference-reset tolerance degrades or breaks down.
     pub tolerance_breakdown_ratio: Option<f64>,
 }
 
@@ -343,9 +305,11 @@ pub fn evaluate_manifest(
             bail!("run '{}' has invalid drive_hz={f}", item.label);
         }
 
-        let displacement_um = item
-            .displacement_um
-            .or_else(|| Some(item.side_view_px? * manifest.side_view_um_per_px?));
+        let displacement_um = item.displacement_um.or_else(|| {
+            item.side_view_px
+                .zip(manifest.side_view_um_per_px)
+                .map(|(px, um_per_px)| px * um_per_px)
+        });
         let gain_um_per_v = match (displacement_um, item.drive_vpp) {
             (Some(d), Some(v)) if v > 0.0 => Some(d / v),
             _ => None,
@@ -460,7 +424,6 @@ pub fn evaluate_manifest(
                 n_events = Some(seg.len());
                 duration_s = Some(hi.saturating_sub(lo) as f64 * 1e-6);
 
-                // 1. Harmonic periodic drive metrics (when drive_hz is specified).
                 if let Some(drive_hz) = item.drive_hz {
                     let h = analyze_harmonic_drive(&trial.events, geometry, drive_hz, lo, hi);
                     mains_overlap_warning = h.mains_overlap_warning;
@@ -495,7 +458,6 @@ pub fn evaluate_manifest(
                     lv = opt_finite(summary.iei.lv);
                 }
 
-                // 2. Unbinned speckle grain geometry g^(2)(r; 500 us) for pressure vs. shear separation.
                 let g2_stride = (seg.len() / 120_000).max(1);
                 let g2 =
                     analyze_spatial_coincidence(&trial.events, geometry, lo, hi, 500, g2_stride);
@@ -505,7 +467,6 @@ pub fn evaluate_manifest(
                     g2_opp_1px = opt_finite(b0.g2_opp_pol);
                 }
 
-                // 3. Contact-timing & drift-tolerance evaluation (proposal core metrics).
                 let edge_choice = parse_edge_choice(item.trigger_edge.as_deref());
                 let offset_us = (item.trigger_offset_ms.unwrap_or(0.0) * 1_000.0).round() as i64;
                 let anchors_us: Vec<u64> = trial
@@ -1188,7 +1149,6 @@ mod tests {
         let mut writer = TrialWriter::create_with_overwrite(path, &meta, true)?;
 
         let mut events = Vec::new();
-        // Low alternating baseline chatter across tile (0,0) (0..3s).
         for px in 0..16u16 {
             let x = px % 8;
             let y = px / 8;
@@ -1201,7 +1161,6 @@ mod tests {
                 });
             }
         }
-        // Two discrete contact bursts at t=1.6s and t=2.4s (same-pol monotonic grain staircase).
         let triggers = vec![
             TriggerEvent {
                 t_sensor_us: 1_600_000,
@@ -1261,7 +1220,7 @@ mod tests {
                     drive_vpp: Some(0.5),
                     drive_offset_v: Some(0.5),
                     displacement_um: None,
-                    side_view_px: Some(10.0), // 15.0 um
+                    side_view_px: Some(10.0),
                     drift_rate: None,
                     contact_rate: None,
                     drift_to_contact_ratio: None,
@@ -1286,12 +1245,12 @@ mod tests {
                     drive_vpp: Some(0.5),
                     drive_offset_v: Some(0.5),
                     displacement_um: None,
-                    side_view_px: Some(8.0), // 12.0 um -> EC = 0.80
+                    side_view_px: Some(8.0),
                     drift_rate: None,
                     contact_rate: None,
                     drift_to_contact_ratio: None,
                     piezo_vpp_mv: Some(16.0),
-                    piezo_noise_mv: Some(2.0), // Piezo SNR = 8.0
+                    piezo_noise_mv: Some(2.0),
                     piezo_snr: None,
                     mcap: Some(mcap_hi),
                     trigger_edge: None,
@@ -1316,7 +1275,7 @@ mod tests {
                     contact_rate: None,
                     drift_to_contact_ratio: None,
                     piezo_vpp_mv: Some(2.2),
-                    piezo_noise_mv: Some(2.0), // Piezo SNR = 1.1 (in noise!)
+                    piezo_noise_mv: Some(2.0),
                     piezo_snr: None,
                     mcap: Some(mcap_lo),
                     trigger_edge: None,
@@ -1329,7 +1288,7 @@ mod tests {
                     label: "comb-r01-pressure".to_owned(),
                     role: TrialRole::Combined,
                     condition: SweepCondition::Membrane,
-                    loading_mode: None, // auto-read from MCAP meta
+                    loading_mode: None,
                     skin_sample: Some("silicone-A".to_owned()),
                     contrast_threshold: None,
                     drive_hz: None,
@@ -1338,7 +1297,7 @@ mod tests {
                     displacement_um: Some(12.0),
                     side_view_px: None,
                     drift_rate: Some(10.0),
-                    contact_rate: Some(100.0), // ratio = 0.10
+                    contact_rate: Some(100.0),
                     drift_to_contact_ratio: None,
                     piezo_vpp_mv: None,
                     piezo_noise_mv: None,

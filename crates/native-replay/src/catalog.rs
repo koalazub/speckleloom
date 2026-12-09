@@ -16,8 +16,8 @@ use mcap::{
 
 use crate::{
     EVENT_TOPIC, FRAME_TOPIC, MAX_DEVICE_ATTACHMENT_BYTES, MAX_REPLAY_CHUNKS, MAX_REPLAY_MESSAGES,
-    NativeReplayError, NativeReplayResult, RATE_TOPIC, ReplayOptions, SeekStrategy, SensorGeometry,
-    TRIGGER_TOPIC,
+    NativeReplayError, NativeReplayResult, PIEZO_TOPIC, RATE_TOPIC, ReplayOptions, SeekStrategy,
+    SensorGeometry, TRIGGER_TOPIC,
     payload::{
         decode_event_payload, decode_trigger_payload, validate_frame_payload, validate_rate_payload,
     },
@@ -111,6 +111,7 @@ pub(crate) struct Signatures {
     pub(crate) trigger_channel_id: Option<u16>,
     pub(crate) rate_channel_id: Option<u16>,
     pub(crate) frame_channel_id: Option<u16>,
+    pub(crate) piezo_channel_id: Option<u16>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -569,6 +570,7 @@ impl Signatures {
             TRIGGER_TOPIC => set_once(&mut self.trigger_channel_id, id, TRIGGER_TOPIC)?,
             RATE_TOPIC => set_once(&mut self.rate_channel_id, id, RATE_TOPIC)?,
             FRAME_TOPIC => set_once(&mut self.frame_channel_id, id, FRAME_TOPIC)?,
+            PIEZO_TOPIC => set_once(&mut self.piezo_channel_id, id, PIEZO_TOPIC)?,
             other => {
                 return Err(NativeReplayError::InvalidSource(format!(
                     "MCAP channel topic {other} is not supported"
@@ -876,6 +878,13 @@ fn probe_chunk(
                     match channel.topic.as_str() {
                         RATE_TOPIC => validate_rate_payload(&data)?,
                         FRAME_TOPIC => validate_frame_payload(&data, geometry)?,
+                        PIEZO_TOPIC => {
+                            native_stream_types::decode_piezo_batch(&data).map_err(|error| {
+                                NativeReplayError::InvalidSource(format!(
+                                    "chunk {ordinal} piezo payload is invalid: {error}"
+                                ))
+                            })?;
+                        }
                         other => {
                             return Err(NativeReplayError::InvalidSource(format!(
                                 "chunk {ordinal} has unsupported channel {other}"
@@ -1560,6 +1569,13 @@ impl Builder<'_> {
             }
             RATE_TOPIC => validate_rate_payload(data)?,
             FRAME_TOPIC => validate_frame_payload(data, self.geometry)?,
+            PIEZO_TOPIC => {
+                native_stream_types::decode_piezo_batch(data).map_err(|error| {
+                    NativeReplayError::InvalidSource(format!(
+                        "chunk {ordinal} piezo payload is invalid: {error}"
+                    ))
+                })?;
+            }
             _ => {
                 return Err(NativeReplayError::InvalidSource(format!(
                     "chunk {ordinal} has unsupported channel {}",

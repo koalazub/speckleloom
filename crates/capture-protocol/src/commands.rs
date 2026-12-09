@@ -74,11 +74,11 @@ impl Command {
 }
 
 pub fn decode_command(command: wire::Command<'_>) -> Result<Command, ProtocolError> {
-    let recording_context = if command.recording_context().is_some() {
-        Some(recording_context::command_context(command).map_err(ProtocolError::Configuration)?)
-    } else {
-        None
-    };
+    let recording_context = command
+        .recording_context()
+        .is_some()
+        .then(|| recording_context::command_context(command).map_err(ProtocolError::Configuration))
+        .transpose()?;
     Ok(Command {
         kind: command.kind(),
         path: command.path().unwrap_or_default().to_owned(),

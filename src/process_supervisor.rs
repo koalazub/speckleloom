@@ -81,17 +81,29 @@ pub enum ReplayAnalysisEvent {
 pub struct PreviewFrame {
     pub sequence: u64,
     pub sensor_clock_us: u64,
-    pub pixels: Vec<u8>,
+    pub positive_count: u64,
+    pub negative_count: u64,
     pub image: Arc<gpui::RenderImage>,
     pub sensor_width: u32,
     pub sensor_height: u32,
 }
 
 impl PreviewFrame {
-    fn make_image(pixels: &[u8], width: u32, height: u32) -> Option<Arc<gpui::RenderImage>> {
+    fn make_image(
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<(Arc<gpui::RenderImage>, u64, u64)> {
         const PALETTE: [[u8; 4]; 3] = [[0, 0, 0, 255], [255, 205, 0, 255], [0, 184, 255, 255]];
         let mut bgra = vec![0; pixels.len() * 4];
+        let mut positive_count = 0u64;
+        let mut negative_count = 0u64;
         for (pixel, target) in pixels.iter().zip(bgra.as_chunks_mut::<4>().0.iter_mut()) {
+            match pixel {
+                1 => positive_count += 1,
+                2 => negative_count += 1,
+                _ => {}
+            }
             let color = PALETTE
                 .get(usize::from(*pixel))
                 .copied()
@@ -99,9 +111,11 @@ impl PreviewFrame {
             target.copy_from_slice(&color);
         }
         let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
-        Some(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
-            buffer,
-        )])))
+        Some((
+            Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)])),
+            positive_count,
+            negative_count,
+        ))
     }
 }
 
@@ -532,14 +546,14 @@ pub enum HotPixelCalibrationEvidence {
     #[default]
     None,
     AwaitingVerification {
-        record: HotPixelCalibrationRecord,
+        record: Box<HotPixelCalibrationRecord>,
     },
     Current {
-        record: HotPixelCalibrationRecord,
-        post_mask_report: HotPixelBaselineReport,
+        record: Box<HotPixelCalibrationRecord>,
+        post_mask_report: Box<HotPixelBaselineReport>,
     },
     Invalidated {
-        record: HotPixelCalibrationRecord,
+        record: Box<HotPixelCalibrationRecord>,
         reason: HotPixelCalibrationInvalidationReason,
     },
 }
@@ -606,7 +620,9 @@ impl HotPixelCalibrationState {
     }
 
     fn begin_application(&mut self, record: HotPixelCalibrationRecord) {
-        self.evidence = HotPixelCalibrationEvidence::AwaitingVerification { record };
+        self.evidence = HotPixelCalibrationEvidence::AwaitingVerification {
+            record: Box::new(record),
+        };
     }
 
     fn invalidate(&mut self, reason: HotPixelCalibrationInvalidationReason) {
@@ -695,7 +711,7 @@ impl HotPixelCalibrationState {
         }
         self.evidence = HotPixelCalibrationEvidence::Current {
             record,
-            post_mask_report: report.clone(),
+            post_mask_report: Box::new(report.clone()),
         };
         true
     }
@@ -1213,27 +1229,9 @@ impl CalibratedRecordingState {
         }
     }
 
-    pub fn preserve(
-        destination: String,
-        accumulation_ms: u32,
-        recording_context: RecordingContext,
-        selection: HotPixelMaskSelection,
-        verify_post_mask: bool,
-        start_recording: bool,
-        session_generation: u64,
-        profile: HotPixelProfile,
-    ) -> Self {
+    pub fn preserve(plan: CalibratedRecordingPlan) -> Self {
         Self::Active {
-            plan: CalibratedRecordingPlan {
-                destination,
-                accumulation_ms,
-                recording_context,
-                selection,
-                verify_post_mask,
-                start_recording,
-                session_generation,
-                profile,
-            },
+            plan,
             phase: CalibratedRecordingPhase::BaselineRequested,
         }
     }
@@ -1474,12 +1472,12 @@ enum CalibratedRecordingDecision {
         generation: u64,
     },
     ApplyMask {
-        configuration: ConfigurationState,
-        application: HotPixelMaskApplication,
+        configuration: Box<ConfigurationState>,
+        application: Box<HotPixelMaskApplication>,
         mask: CalibratedRecordingMask,
     },
     ReopenCamera {
-        configuration: ConfigurationState,
+        configuration: Box<ConfigurationState>,
     },
     StartVerification,
     StartRecording,
@@ -1618,8 +1616,8 @@ fn calibrated_baseline_decision(
                     applied_mask_words: mask.words.clone(),
                 };
                 return CalibratedRecordingDecision::ApplyMask {
-                    configuration,
-                    application,
+                    configuration: Box::new(configuration),
+                    application: Box::new(application),
                     mask,
                 };
             }
@@ -1783,7 +1781,7 @@ fn calibrated_apply_decision(
         && state.requested.pixel_mask == mask.words
     {
         return CalibratedRecordingDecision::ReopenCamera {
-            configuration: state.clone(),
+            configuration: Box::new(state.clone()),
         };
     }
     let acknowledged = snapshot
@@ -1807,7 +1805,9 @@ fn calibrated_apply_decision(
     };
     let mut configuration = state.clone();
     configuration.requested = acknowledged.clone();
-    CalibratedRecordingDecision::ReopenCamera { configuration }
+    CalibratedRecordingDecision::ReopenCamera {
+        configuration: Box::new(configuration),
+    }
 }
 
 fn calibrated_reopen_decision(
@@ -2526,6 +2526,7 @@ pub struct Snapshot {
     pub recording_context_locked: bool,
     pub recorded_context: Option<RecordingContext>,
     pub recorded_context_path: Option<String>,
+    pub piezo_frame: Option<Arc<crate::piezo_graph::PiezoSignalFrame>>,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -2557,6 +2558,7 @@ impl Default for Snapshot {
             recording_context_locked: false,
             recorded_context: None,
             recorded_context_path: None,
+            piezo_frame: None,
         }
     }
 }
@@ -3425,16 +3427,16 @@ impl Supervisor {
                     "choose a new recording destination; this path was already used".into(),
                 );
             }
-            *calibrated = CalibratedRecordingState::preserve(
+            *calibrated = CalibratedRecordingState::preserve(CalibratedRecordingPlan {
                 destination,
                 accumulation_ms,
-                snapshot.recording_context.clone(),
+                recording_context: snapshot.recording_context.clone(),
                 selection,
                 verify_post_mask,
                 start_recording,
                 session_generation,
                 profile,
-            );
+            });
         }
         self.notifications.notify();
         match self.advance_calibrated_recording() {
@@ -3534,7 +3536,7 @@ impl Supervisor {
                 mask,
             } => {
                 let session_generation = plan.session_generation;
-                match self.submit_hot_pixel_mask_application(configuration, application) {
+                match self.submit_hot_pixel_mask_application(*configuration, *application) {
                     Ok(request_id) => {
                         if self
                             .update_calibrated_recording(|state| {
@@ -3568,7 +3570,7 @@ impl Supervisor {
                     return CalibratedRecordingAdvance::Failed(failure);
                 };
                 let session_generation = plan.session_generation;
-                match self.submit_camera_reopen_state_with_id(configuration) {
+                match self.submit_camera_reopen_state_with_id(*configuration) {
                     Ok(request_id) => {
                         if self
                             .update_calibrated_recording(|state| {
@@ -4555,6 +4557,8 @@ struct ReaderState {
     configuration_state: Option<ConfigurationState>,
     replay_analysis_ready: Option<ReplayAnalysisReady>,
     hot_pixel_reports: VecDeque<capture_protocol::HotPixelBaselineReport>,
+    piezo_builder: crate::piezo_graph::PiezoSignalBuilder,
+    piezo_dirty: bool,
     camera: MessageReceived,
     stdout: PipeState,
     stderr: String,
@@ -4830,15 +4834,16 @@ fn run_worker(
             match capture_protocol::read_message(&mut reader, &mut sequence) {
                 Ok(Some(Ok(capture_protocol::Message::Frame(frame)))) => {
                     match PreviewFrame::make_image(&frame.pixels, frame.width, frame.height) {
-                        Some(image) => {
+                        Some((image, positive_count, negative_count)) => {
                             let mut state = stdout_state
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             state.frame = Some(PreviewFrame {
                                 sequence: frame.sequence,
                                 sensor_clock_us: frame.sensor_clock_us,
+                                positive_count,
+                                negative_count,
                                 image,
-                                pixels: frame.pixels,
                                 sensor_width: frame.sensor_width,
                                 sensor_height: frame.sensor_height,
                             });
@@ -4884,7 +4889,7 @@ fn run_worker(
                         let mut state = stdout_state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.configuration_state = Some(configuration);
+                        state.configuration_state = Some(*configuration);
                     }
                     stdout_latch.signal(WakeReason::StdoutState);
                 }
@@ -4944,6 +4949,18 @@ fn run_worker(
                     }
                     stdout_latch.signal(WakeReason::StdoutState);
                 }
+                Ok(Some(Ok(capture_protocol::Message::Piezo(batch)))) => {
+                    {
+                        let mut state = stdout_state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        for sample in &batch.samples {
+                            state.piezo_builder.push(sample);
+                        }
+                        state.piezo_dirty = true;
+                    }
+                    stdout_latch.signal(WakeReason::StdoutState);
+                }
                 Ok(Some(Ok(capture_protocol::Message::Diagnostics(diagnostics)))) => {
                     {
                         let mut state = stdout_state
@@ -4952,7 +4969,7 @@ fn run_worker(
                         if let Some(total) = diagnostics.acquisition.total_events {
                             state.total_events = state.total_events.max(total);
                         }
-                        accept_worker_diagnostics(&mut state, diagnostics);
+                        accept_worker_diagnostics(&mut state, *diagnostics);
                     }
                     stdout_latch.signal(WakeReason::StdoutState);
                 }
@@ -5329,6 +5346,14 @@ fn run_worker(
                 set(&inner, &notifications, |snapshot| {
                     snapshot.frame = Some(Arc::new(frame));
                 });
+            }
+            if state.piezo_dirty {
+                state.piezo_dirty = false;
+                if let Some(frame) = state.piezo_builder.publish() {
+                    set(&inner, &notifications, |snapshot| {
+                        snapshot.piezo_frame = Some(frame);
+                    });
+                }
             }
             if let Some(diagnostics) = state.diagnostics.take() {
                 let rate = diagnostics.acquisition.total_rate_hz;
@@ -5801,7 +5826,9 @@ mod tests {
 
     #[test]
     fn texture_keeps_sparse_positive_and_negative_pixels() {
-        let image = PreviewFrame::make_image(&[0, 1, 0, 2, 0, 0], 3, 2).expect("valid test image");
+        let (image, positive, negative) =
+            PreviewFrame::make_image(&[0, 1, 0, 2, 0, 0], 3, 2).expect("valid test image");
+        assert_eq!((positive, negative), (1, 1));
         let bytes = image.as_bytes(0).unwrap();
         assert_eq!(bytes.len(), 24);
         assert_eq!(&bytes[4..8], &[255, 205, 0, 255]);
@@ -6344,12 +6371,12 @@ mod tests {
     }
     #[test]
     fn preview_texture_uses_gpui_bgra_polarity_colors() {
-        let image = PreviewFrame::make_image(&[0, 1, 2], 3, 1).expect("valid test image");
+        let (image, _, _) = PreviewFrame::make_image(&[0, 1, 2], 3, 1).expect("valid test image");
         assert_eq!(
             image.as_bytes(0).unwrap(),
             &[0, 0, 0, 255, 255, 205, 0, 255, 0, 184, 255, 255]
         );
-        let invalid = PreviewFrame::make_image(&[3], 1, 1).expect("valid test image");
+        let (invalid, _, _) = PreviewFrame::make_image(&[3], 1, 1).expect("valid test image");
         assert_eq!(invalid.as_bytes(0).unwrap(), &[0, 0, 0, 255]);
         assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
     }
@@ -6368,7 +6395,7 @@ mod tests {
             .frame
             .expect("replay frame must be published before completion");
         assert_eq!((frame.sensor_width, frame.sensor_height), (2, 1));
-        assert_eq!(frame.pixels, [1, 2]);
+        assert_eq!((frame.positive_count, frame.negative_count), (1, 1));
     }
     #[test]
     fn native_worker_replays_production_mcap_to_eof() {
@@ -6414,7 +6441,7 @@ mod tests {
             .frame
             .expect("replay must flush its final rendered frame");
         assert_eq!((frame.sensor_width, frame.sensor_height), (32, 24));
-        assert!(frame.pixels.iter().any(|pixel| *pixel != 0));
+        assert!(frame.positive_count + frame.negative_count > 0);
         supervisor.stop();
         let done = wait(&supervisor, Phase::Completed);
         assert_eq!(done.total_events, expected_events);
@@ -6885,6 +6912,250 @@ mod tests {
     }
 
     #[test]
+    fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
+        use native_recording::NativeRecorder;
+        use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeEvent};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("gpui loop replay {} {unique}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let directory = directory.canonicalize().unwrap();
+        let input = directory.join("loop source.mcap");
+        let info = NativeDeviceInfo {
+            name: "Synthetic loop fixture".into(),
+            serial: "loop-serial".into(),
+            width: 32,
+            height: 24,
+        };
+        let mut recorder =
+            NativeRecorder::start(&input, &info, None).expect("start loop replay fixture");
+        let base_us = 1_000_000_u64;
+        for step in 0..40_u64 {
+            let t0 = base_us + step * 10_000;
+            let events = (0..5_u64)
+                .map(|offset| NativeEvent {
+                    t_us: t0 + offset * 2_000,
+                    x: ((step + offset) % 32) as u16,
+                    y: (step % 24) as u16,
+                    on: (step + offset) % 2 == 0,
+                })
+                .collect::<Vec<_>>();
+            recorder
+                .submit(Arc::new(NativeBatch {
+                    sensor_clock_us: t0 + 8_000,
+                    events,
+                    triggers: Vec::new(),
+                    received_at: Instant::now(),
+                    health: None,
+                }))
+                .expect("write loop batch");
+        }
+        recorder.finish().expect("finish loop replay fixture");
+
+        let supervisor = Supervisor::new();
+        let subscription = supervisor.subscribe();
+        let mut launch = replay_analysis_launch(&input);
+        launch.args.extend(["--preview-fps".into(), "60".into()]);
+        supervisor
+            .start_source(launch, Some(capture_protocol::Source::Replay))
+            .unwrap();
+        let ready_snapshot = wait_for_event(
+            &supervisor,
+            &subscription,
+            Instant::now() + Duration::from_secs(20),
+            |snapshot| snapshot.phase == Phase::Running && snapshot.replay_analysis_ready.is_some(),
+            "loop replay worker did not become ready",
+        );
+        let ready = ready_snapshot
+            .replay_analysis_ready
+            .expect("validated loop replay readiness");
+        let canonical = input.canonicalize().unwrap();
+        assert!(!ready.snapshot.timeline.playback_loop);
+
+        let _ = wait_for_event(
+            &supervisor,
+            &subscription,
+            Instant::now() + Duration::from_secs(10),
+            |snapshot| {
+                snapshot
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.sensor_clock_us >= base_us + 398_000)
+            },
+            "initial non-looping replay did not reach the end of the recording",
+        );
+        std::thread::sleep(Duration::from_millis(50));
+
+        supervisor
+            .submit_replay_analysis_request(ReplayAnalysisRequest {
+                generation: ready.generation,
+                request_id: crate::replay_analysis_ui::ReplayRequestId(1),
+                input_path: canonical.clone(),
+                operation: ReplayOperation::SetPlaybackLoop { enabled: true },
+            })
+            .unwrap();
+        let looped = wait_for_replay_result(
+            &supervisor,
+            &subscription,
+            ready.generation.0,
+            1,
+            Instant::now() + Duration::from_secs(10),
+        );
+        let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+            snapshot: looped_snapshot,
+            ..
+        } = looped.outcome
+        else {
+            panic!("enabling playback loop was not acknowledged: {looped:?}");
+        };
+        assert!(looped_snapshot.timeline.playback_loop);
+        assert_eq!(looped_snapshot.timeline.cursor_us, base_us);
+
+        let mut full_wraps = 0_usize;
+        let mut full_last_seq = supervisor
+            .snapshot()
+            .frame
+            .as_ref()
+            .map_or(0, |frame| frame.sequence);
+        let mut full_last_clock = 0_u64;
+        let full_deadline = Instant::now() + Duration::from_secs(10);
+        while full_wraps < 1 && Instant::now() < full_deadline {
+            let current = supervisor.snapshot();
+            if let Some(frame) = current.frame.as_ref()
+                && frame.sequence > full_last_seq
+            {
+                full_last_seq = frame.sequence;
+                if full_last_clock >= base_us + 250_000
+                    && frame.sensor_clock_us <= base_us + 150_000
+                {
+                    full_wraps += 1;
+                }
+                full_last_clock = frame.sensor_clock_us;
+            }
+            let _ = subscription.wait_timeout(Duration::from_millis(20));
+        }
+        assert!(
+            full_wraps >= 1,
+            "expected full-recording loop to wrap across EOF without stalling (last_clock={full_last_clock})"
+        );
+
+        let range_start = base_us + 100_000;
+        let range_end_exclusive = base_us + 200_000;
+        supervisor
+            .submit_replay_analysis_request(ReplayAnalysisRequest {
+                generation: ready.generation,
+                request_id: crate::replay_analysis_ui::ReplayRequestId(2),
+                input_path: canonical.clone(),
+                operation: ReplayOperation::SelectRange {
+                    range: crate::replay_analysis_ui::SensorTimeRange::new(
+                        range_start,
+                        u128::from(range_end_exclusive),
+                    )
+                    .unwrap(),
+                },
+            })
+            .unwrap();
+        let ranged = wait_for_replay_result(
+            &supervisor,
+            &subscription,
+            ready.generation.0,
+            2,
+            Instant::now() + Duration::from_secs(10),
+        );
+        let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+            snapshot: ranged_snapshot,
+            ..
+        } = ranged.outcome
+        else {
+            panic!("range selection was not acknowledged: {ranged:?}");
+        };
+        assert!(ranged_snapshot.timeline.playback_loop);
+        assert_eq!(ranged_snapshot.timeline.cursor_us, range_start);
+
+        let mut wraps = 0_usize;
+        let mut last_sequence = supervisor
+            .snapshot()
+            .frame
+            .as_ref()
+            .map_or(0, |frame| frame.sequence);
+        let mut last_clock = 0_u64;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while wraps < 2 && Instant::now() < deadline {
+            let current = supervisor.snapshot();
+            if let Some(frame) = current.frame.as_ref()
+                && frame.sequence > last_sequence
+            {
+                last_sequence = frame.sequence;
+                if frame.sensor_clock_us >= range_start
+                    && frame.sensor_clock_us < range_end_exclusive
+                {
+                    if last_clock > 0 && frame.sensor_clock_us + 20_000 < last_clock {
+                        wraps += 1;
+                    }
+                    last_clock = frame.sensor_clock_us;
+                }
+            }
+            let _ = subscription.wait_timeout(Duration::from_millis(20));
+        }
+        assert!(
+            wraps >= 2,
+            "expected at least 2 loop wraps inside [{range_start}, {range_end_exclusive}), observed {wraps} (last_clock={last_clock})"
+        );
+
+        supervisor
+            .submit_replay_analysis_request(ReplayAnalysisRequest {
+                generation: ready.generation,
+                request_id: crate::replay_analysis_ui::ReplayRequestId(3),
+                input_path: canonical.clone(),
+                operation: ReplayOperation::SetPlaybackLoop { enabled: false },
+            })
+            .unwrap();
+        let unlooped = wait_for_replay_result(
+            &supervisor,
+            &subscription,
+            ready.generation.0,
+            3,
+            Instant::now() + Duration::from_secs(10),
+        );
+        let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
+            snapshot: unlooped_snapshot,
+            ..
+        } = unlooped.outcome
+        else {
+            panic!("disabling playback loop was not acknowledged: {unlooped:?}");
+        };
+        assert!(!unlooped_snapshot.timeline.playback_loop);
+
+        let _ = wait_for_event(
+            &supervisor,
+            &subscription,
+            Instant::now() + Duration::from_secs(10),
+            |snapshot| {
+                snapshot
+                    .frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.sensor_clock_us >= base_us + 350_000)
+            },
+            "disabling loop did not allow playback to continue past the old out point",
+        );
+
+        supervisor.stop();
+        let stopped = wait_for_event(
+            &supervisor,
+            &subscription,
+            Instant::now() + Duration::from_secs(10),
+            |snapshot| matches!(snapshot.phase, Phase::Completed | Phase::Error),
+            "loop replay did not cleanly stop",
+        );
+        assert_eq!(stopped.phase, Phase::Completed, "{}", stopped.message);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn malformed_analysis_replay_fails_without_ready_and_drains_pipes() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7062,7 +7333,7 @@ mod tests {
             .frame
             .expect("latest frame must survive bounded preview overflow");
         assert_eq!(frame.sequence, 1024);
-        assert_eq!(frame.pixels, [1, 2]);
+        assert_eq!((frame.positive_count, frame.negative_count), (1, 1));
         assert_eq!(done.output_bytes, 0);
     }
     #[test]
@@ -7558,6 +7829,7 @@ mod camera_configuration_supervisor_tests {
             },
             session_generation: 0,
             diagnostic_sequence: 0,
+            piezo: Default::default(),
         }
     }
 
@@ -7942,10 +8214,12 @@ mod camera_configuration_supervisor_tests {
         let record = hot_pixel_calibration_record();
         let evidence = match post_mask_generation {
             Some(generation) => HotPixelCalibrationEvidence::Current {
-                record,
-                post_mask_report: hot_pixel_calibration_report(generation, &[]),
+                record: Box::new(record),
+                post_mask_report: Box::new(hot_pixel_calibration_report(generation, &[])),
             },
-            None => HotPixelCalibrationEvidence::AwaitingVerification { record },
+            None => HotPixelCalibrationEvidence::AwaitingVerification {
+                record: Box::new(record),
+            },
         };
         HotPixelCalibrationState { evidence }
     }
@@ -8489,16 +8763,7 @@ mod camera_configuration_supervisor_tests {
 
         let plan = calibrated_recording_plan();
         let mask = calibrated_recording_mask();
-        let mut state = CalibratedRecordingState::preserve(
-            plan.destination.clone(),
-            plan.accumulation_ms,
-            plan.recording_context.clone(),
-            plan.selection.clone(),
-            plan.verify_post_mask,
-            plan.start_recording,
-            plan.session_generation,
-            plan.profile,
-        );
+        let mut state = CalibratedRecordingState::preserve(plan.clone());
         assert!(state.is_active());
         assert_eq!(state.stage(), CalibratedRecordingStage::Baseline);
         assert_eq!(state.plan(), Some(&plan));
@@ -8582,16 +8847,7 @@ mod camera_configuration_supervisor_tests {
             Err(CalibratedRecordingTransitionError::NotActive)
         );
 
-        let mut cancelled = CalibratedRecordingState::preserve(
-            plan.destination,
-            plan.accumulation_ms,
-            plan.recording_context,
-            plan.selection,
-            plan.verify_post_mask,
-            plan.start_recording,
-            plan.session_generation,
-            plan.profile,
-        );
+        let mut cancelled = CalibratedRecordingState::preserve(plan);
         let cancellation = CalibratedRecordingCancellation {
             stage: CalibratedRecordingFailureStage::Baseline,
             reason: CalibratedRecordingCancellationReason::OperatorRequested,
@@ -10202,11 +10458,40 @@ mod camera_configuration_supervisor_tests {
         let mut latest = initial_state(73, RecordingPhase::Idle);
         latest.request_id = 2;
         latest.apply_status = ApplyStatus::Pending;
-        snapshot.configuration_state = Some(latest);
+        snapshot.configuration_state = Some(latest.clone());
         snapshot.pending_configuration_request = Some((73, 2));
         let stale = initial_state(73, RecordingPhase::Idle);
         assert!(accept_configuration_state(&mut snapshot, stale).is_err());
         assert_eq!(snapshot.pending_configuration_request, Some((73, 2)));
         assert_eq!(snapshot.configuration_state.as_ref().unwrap().request_id, 2);
+
+        let mut returned = latest.clone();
+        returned.apply_status = ApplyStatus::DriverCallReturned;
+        accept_configuration_state(&mut snapshot, returned.clone()).unwrap();
+        assert_eq!(snapshot.pending_configuration_request, None);
+        assert_eq!(snapshot.configuration_state, Some(returned));
+        assert_eq!(
+            snapshot
+                .configuration_state
+                .as_ref()
+                .unwrap()
+                .acknowledged_request_id,
+            0
+        );
+        assert!(snapshot.acknowledged_configuration.is_none());
+
+        let mut shadow_changed = latest;
+        shadow_changed.apply_status = ApplyStatus::DriverCallReturned;
+        shadow_changed.current = Some(DeviceSensorConfiguration::default());
+        let mut snapshot = Snapshot {
+            pending_configuration_request: Some((73, 2)),
+            ..Default::default()
+        };
+        let mut latest = initial_state(73, RecordingPhase::Idle);
+        latest.request_id = 2;
+        latest.apply_status = ApplyStatus::Pending;
+        snapshot.configuration_state = Some(latest);
+        assert!(accept_configuration_state(&mut snapshot, shadow_changed).is_err());
+        assert_eq!(snapshot.pending_configuration_request, Some((73, 2)));
     }
 }

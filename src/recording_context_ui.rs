@@ -4,7 +4,7 @@ use crate::display_capabilities::DisplayCapabilities;
 use crate::process_supervisor::{SnapshotSubscription, Supervisor};
 use crate::ui_design::{
     BODY_LINE_HEIGHT_REM, BODY_TEXT_REM, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM,
-    CONTROL_MIN_HEIGHT, MIN_HEIGHT, MIN_WIDTH, PRIMARY_CONTROL_MIN_HEIGHT, Palette,
+    CONTROL_MIN_HEIGHT_REM, MIN_HEIGHT, MIN_WIDTH, PRIMARY_CONTROL_MIN_HEIGHT_REM, Palette,
     SECTION_LINE_HEIGHT_REM, SECTION_TEXT_REM, TITLE_LINE_HEIGHT_REM, TITLE_TEXT_REM,
 };
 use gpui::{
@@ -854,7 +854,9 @@ impl RecordingContextWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        window.set_rem_size(px(16.));
+        window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+            window.viewport_size().width,
+        )));
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let draft = ContextDraft::new(&context);
@@ -862,6 +864,9 @@ impl RecordingContextWindow {
         let mut observers = vec![
             cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
             cx.observe_window_bounds(window, |this, window, cx| {
+                window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+                    window.viewport_size().width,
+                )));
                 this.reveal_focused_field(window, cx);
                 cx.notify();
             }),
@@ -1209,7 +1214,7 @@ impl RecordingContextWindow {
             .gap_2()
             .p_3()
             .bg(rgb(palette.surface))
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.border))
             .rounded_lg()
             .child(
@@ -1395,7 +1400,7 @@ impl RecordingContextWindow {
             .gap_2()
             .p_3()
             .bg(rgb(palette.inset))
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.accent))
             .rounded_lg()
             .child(caption(
@@ -1435,7 +1440,7 @@ impl RecordingContextWindow {
             .gap_2()
             .p_3()
             .bg(rgb(palette.surface))
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.border))
             .rounded_lg()
             .child(label(title, palette))
@@ -1648,7 +1653,7 @@ impl RecordingContextWindow {
                     } else {
                         palette.surface
                     }))
-                    .border_1()
+                    .border(rems(0.0625))
                     .border_color(rgb(if is_file {
                         palette.accent
                     } else {
@@ -1745,7 +1750,7 @@ impl Render for RecordingContextWindow {
             .flex_col()
             .bg(rgb(palette.background))
             .text_color(rgb(palette.text))
-            .font_family(".AppleSystemUIFont")
+            .font_family(".SystemUIFont")
             .text_size(rems(BODY_TEXT_REM))
             .line_height(rems(BODY_LINE_HEIGHT_REM))
             .child(
@@ -1778,7 +1783,7 @@ impl Render for RecordingContextWindow {
                     .aria_label(scroll_label)
                     .tab_index(0)
                     .tab_stop(!editing || locked)
-                    .border_2()
+                    .border(rems(0.125))
                     .border_color(rgb(palette.background))
                     .focus_visible(|style| style.border_color(rgb(palette.accent)))
                     .flex_1()
@@ -1801,7 +1806,7 @@ impl Render for RecordingContextWindow {
                     .flex_none()
                     .p_3()
                     .bg(rgb(palette.surface))
-                    .border_t_1()
+                    .border_t(rems(0.0625))
                     .border_color(rgb(palette.border))
                     .flex()
                     .flex_col()
@@ -2061,10 +2066,10 @@ enum ButtonRole {
 }
 
 impl ButtonRole {
-    fn min_height(self) -> f32 {
+    fn min_height_rem(self) -> f32 {
         match self {
-            Self::Primary => PRIMARY_CONTROL_MIN_HEIGHT,
-            Self::Secondary | Self::Destructive => CONTROL_MIN_HEIGHT,
+            Self::Primary => PRIMARY_CONTROL_MIN_HEIGHT_REM,
+            Self::Secondary | Self::Destructive => CONTROL_MIN_HEIGHT_REM,
         }
     }
 }
@@ -2111,7 +2116,7 @@ fn button(
         .role(gpui::Role::Button)
         .aria_label(text.clone())
         .aria_keyshortcuts("Enter Space")
-        .min_h(px(role.min_height()))
+        .min_h(rems(role.min_height_rem()))
         .px_3()
         .py_0()
         .flex()
@@ -2119,7 +2124,7 @@ fn button(
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .border_2()
+        .border(rems(0.125))
         .rounded_md()
         .cursor_pointer()
         .border_color(rgb(border))
@@ -2177,7 +2182,7 @@ fn compact_button(
         .role(gpui::Role::Button)
         .aria_label(text.clone())
         .aria_keyshortcuts("Enter Space")
-        .min_h(px(CONTROL_MIN_HEIGHT))
+        .min_h(rems(CONTROL_MIN_HEIGHT_REM))
         .px_2()
         .py_0()
         .flex()
@@ -2185,7 +2190,7 @@ fn compact_button(
         .items_center()
         .justify_center()
         .whitespace_nowrap()
-        .border_2()
+        .border(rems(0.125))
         .rounded_md()
         .cursor_pointer()
         .border_color(rgb(palette.control_border))

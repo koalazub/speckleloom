@@ -138,7 +138,8 @@ mod tests {
         Arc::new(PreviewFrame {
             sequence,
             sensor_clock_us: sequence,
-            pixels: vec![0],
+            positive_count: 0,
+            negative_count: 0,
             image: Arc::new(RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(1, 1),
             )])),

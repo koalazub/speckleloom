@@ -6,16 +6,16 @@ mod runtime_paths;
 pub use runtime_paths::rerun_app;
 use runtime_paths::{SOURCE_ROOT, resources_for};
 
+fn sibling(executable: &Path, name: &str) -> Option<PathBuf> {
+    executable.parent().map(|directory| directory.join(name))
+}
+
 pub fn native_worker_for(executable: &Path) -> Option<PathBuf> {
-    executable
-        .parent()
-        .map(|directory| directory.join("capture_native"))
+    sibling(executable, "capture_native")
 }
 
 pub fn native_replay_worker_for(executable: &Path) -> Option<PathBuf> {
-    executable
-        .parent()
-        .map(|directory| directory.join("capture_replay"))
+    sibling(executable, "capture_replay")
 }
 
 pub fn native_replay_worker() -> PathBuf {
@@ -32,9 +32,7 @@ pub fn native_replay_worker() -> PathBuf {
 }
 
 pub fn native_events_cli_for(executable: &Path) -> Option<PathBuf> {
-    executable
-        .parent()
-        .map(|directory| directory.join("prophesee-events"))
+    sibling(executable, "prophesee-events")
 }
 
 pub fn native_worker() -> PathBuf {

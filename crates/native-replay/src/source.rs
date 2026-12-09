@@ -14,8 +14,9 @@ use memmap2::Mmap;
 
 use crate::{
     EVENT_SCHEMA, EVENT_SCHEMA_NAME, EVENT_TOPIC, FRAME_SCHEMA, FRAME_SCHEMA_NAME, FRAME_TOPIC,
-    MESSAGE_ENCODING, NativeReplayError, NativeReplayResult, RATE_SCHEMA, RATE_SCHEMA_NAME,
-    RATE_TOPIC, SensorGeometry, TRIGGER_SCHEMA, TRIGGER_SCHEMA_NAME, TRIGGER_TOPIC,
+    MESSAGE_ENCODING, NativeReplayError, NativeReplayResult, PIEZO_SCHEMA, PIEZO_SCHEMA_NAME,
+    PIEZO_TOPIC, RATE_SCHEMA, RATE_SCHEMA_NAME, RATE_TOPIC, SensorGeometry, TRIGGER_SCHEMA,
+    TRIGGER_SCHEMA_NAME, TRIGGER_TOPIC,
 };
 
 pub const MAX_METADATA_RECORDS: usize = 64;
@@ -201,6 +202,7 @@ pub(crate) fn expected_schema(topic: &str) -> Option<(&'static str, &'static [u8
         TRIGGER_TOPIC => Some((TRIGGER_SCHEMA_NAME, TRIGGER_SCHEMA)),
         RATE_TOPIC => Some((RATE_SCHEMA_NAME, RATE_SCHEMA)),
         FRAME_TOPIC => Some((FRAME_SCHEMA_NAME, FRAME_SCHEMA)),
+        PIEZO_TOPIC => Some((PIEZO_SCHEMA_NAME, PIEZO_SCHEMA)),
         _ => None,
     }
 }
@@ -238,6 +240,7 @@ fn topic_for_schema(signature: &SchemaSignature) -> Option<(&'static str, &'stat
         TRIGGER_SCHEMA_NAME => Some((TRIGGER_SCHEMA_NAME, TRIGGER_SCHEMA)),
         RATE_SCHEMA_NAME => Some((RATE_SCHEMA_NAME, RATE_SCHEMA)),
         FRAME_SCHEMA_NAME => Some((FRAME_SCHEMA_NAME, FRAME_SCHEMA)),
+        PIEZO_SCHEMA_NAME => Some((PIEZO_SCHEMA_NAME, PIEZO_SCHEMA)),
         _ => None,
     }
 }

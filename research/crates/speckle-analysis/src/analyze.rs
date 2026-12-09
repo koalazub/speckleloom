@@ -300,7 +300,6 @@ pub fn analyze_capture_into(
         load_wall_s,
     );
 
-    // 1. Single-pixel point-process & circuit physics: quiet, first burst, full.
     println!("\n[1] Single-pixel point-process & DVS circuit diagnostics:");
     let quiet_seg = slice_window(&trial.events, cal_lo, cal_hi);
     let quiet_sum = analyze_pixel_process(quiet_seg, geometry, Some(cal_hi.saturating_sub(cal_lo)));
@@ -321,7 +320,6 @@ pub fn analyze_capture_into(
     let full_sum = analyze_pixel_process(&trial.events, geometry, Some(t_end.saturating_sub(t0)));
     print_summary("full", &full_sum);
 
-    // 2. Quiet-window temporal rate spectrum (mains 50/100 Hz ripple test).
     let spec = analyze_rate_spectrum(&trial.events, cal_lo, cal_hi, 1_000);
     println!(
         "\n[2] Quiet-window 1ms rate spectrum ({:.2}s): SNR 50Hz={:.1}x  100Hz={:.1}x  150Hz={:.1}x  200Hz={:.1}x",
@@ -334,7 +332,6 @@ pub fn analyze_capture_into(
         .collect();
     println!("    top peaks: {}", peak_str.join(", "));
 
-    // 3. Multi-scale Fano factor dispersion F(w, T) on quiet window.
     let tiles: &[u16] = &[1, 2, 4, 8, 16, 32, 64];
     let disp_1ms =
         analyze_dispersion_scales(&trial.events, geometry, tiles, 1_000, cal_lo, cal_hi, 5);
@@ -364,7 +361,6 @@ pub fn analyze_capture_into(
         );
     }
 
-    // 4. Direct event-domain spatial coincidence g^(2)(r; dt_us) (marginal-rate normalized).
     let quiet_stride = (quiet_seg.len() / 200_000).max(1);
     let g2_quiet = analyze_spatial_coincidence(
         &trial.events,
@@ -406,7 +402,6 @@ pub fn analyze_capture_into(
         g2_b
     });
 
-    // Build quiet scoring intervals ahead of anchors.
     let mut quiet_intervals: Vec<(u64, u64)> = Vec::new();
     for &anc in &anchors_us {
         let lo = anc.saturating_sub(600_000).max(cal_hi);
@@ -416,7 +411,6 @@ pub fn analyze_capture_into(
         }
     }
 
-    // 5. Native Rust single-pass streaming CUSUM sweep: Plain vs Quasi-Fano vs Polarity-Coherent UCB.
     println!(
         "\n[5] Single-pass Rust streaming CUSUM sweep (ratio={:.1}, h={:.1}, refrac={}ms):",
         args.rate_ratio,
@@ -553,7 +547,6 @@ pub fn analyze_capture_into(
         });
     }
 
-    // 6. Event-driven local spatial-coincidence receptive-field detector (no frame clock).
     println!(
         "\n[6] Event-driven local spatial-coincidence detector (receptive-field recruitment):"
     );

@@ -18,14 +18,20 @@ enum UsbWatcherEvent: Equatable {
 
 enum UsbWatcherInstallationError: Error, Equatable {
     case notificationPort
-    case notification(kern_return_t)
+    case notification
 }
 
 struct UsbWatcherCallbacks: Sendable {
     let event: @convention(c) (Int32) -> Void
 }
 
-final class UsbWatcher: @unchecked Sendable {
+@MainActor
+final class UsbWatcher {
+    private enum Lifecycle: Equatable {
+        case running
+        case stopped
+    }
+
     private static let deviceClassNames = ["IOUSBHostDevice", "IOUSBDevice"]
     private static let attachNotification = kIOFirstMatchNotification
     private static let detachNotification = kIOTerminatedNotification
@@ -33,12 +39,11 @@ final class UsbWatcher: @unchecked Sendable {
     private let notificationPort: IONotificationPortRef
     private let queue: DispatchQueue
     private let contexts: [UsbNotificationContext]
-    private let lock = NSLock()
-    private var stopped = false
+    private var lifecycle: Lifecycle = .running
     private var attachIterator: io_iterator_t = 0
     private var detachIterator: io_iterator_t = 0
 
-    init(callbacks: UsbWatcherCallbacks) throws {
+    init(callbacks: UsbWatcherCallbacks) throws(UsbWatcherInstallationError) {
         guard let port = IONotificationPortCreate(kIOMainPortDefault) else {
             throw UsbWatcherInstallationError.notificationPort
         }
@@ -47,14 +52,8 @@ final class UsbWatcher: @unchecked Sendable {
             label: "dev.prophesee.capture.usb-notifications",
             qos: .utility
         )
-        let attachContext = UsbNotificationContext(
-            eventCode: UsbWatcherEvent.attached.code,
-            callback: callbacks.event
-        )
-        let detachContext = UsbNotificationContext(
-            eventCode: UsbWatcherEvent.detached.code,
-            callback: callbacks.event
-        )
+        let attachContext = UsbNotificationContext(event: .attached, callback: callbacks.event)
+        let detachContext = UsbNotificationContext(event: .detached, callback: callbacks.event)
         contexts = [attachContext, detachContext]
         IONotificationPortSetDispatchQueue(port, queue)
         guard install(
@@ -62,33 +61,34 @@ final class UsbWatcher: @unchecked Sendable {
             context: attachContext,
             iterator: &attachIterator
         ) else {
-            stop()
-            throw UsbWatcherInstallationError.notification(KERN_FAILURE)
+            transitionToStopped()
+            throw UsbWatcherInstallationError.notification
         }
-        drain(attachIterator)
+        drainUsbNotificationIterator(attachIterator)
         guard install(
             notification: Self.detachNotification,
             context: detachContext,
             iterator: &detachIterator
         ) else {
-            stop()
-            throw UsbWatcherInstallationError.notification(KERN_FAILURE)
+            transitionToStopped()
+            throw UsbWatcherInstallationError.notification
         }
-        drain(detachIterator)
+        drainUsbNotificationIterator(detachIterator)
     }
 
-    deinit {
+    isolated deinit {
         stop()
     }
 
     func stop() {
-        lock.lock()
-        guard !stopped else {
-            lock.unlock()
+        transitionToStopped()
+    }
+
+    private func transitionToStopped() {
+        guard lifecycle == .running else {
             return
         }
-        stopped = true
-        lock.unlock()
+        lifecycle = .stopped
         contexts.forEach { $0.stop() }
         IONotificationPortSetDispatchQueue(notificationPort, nil)
         queue.sync {}
@@ -131,63 +131,5 @@ final class UsbWatcher: @unchecked Sendable {
             }
         }
         return false
-    }
-}
-
-private final class UsbNotificationContext: @unchecked Sendable {
-    let eventCode: Int32
-    let callback: @convention(c) (Int32) -> Void
-    private let lock = NSLock()
-    private var active = true
-
-    init(eventCode: Int32, callback: @escaping @convention(c) (Int32) -> Void) {
-        self.eventCode = eventCode
-        self.callback = callback
-    }
-
-    func stop() {
-        lock.lock()
-        active = false
-        lock.unlock()
-    }
-
-    func receive(_ iterator: io_iterator_t) {
-        drain(iterator)
-        guard isActive else {
-            return
-        }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isActive else {
-                return
-            }
-            self.callback(self.eventCode)
-        }
-    }
-
-    private var isActive: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return active
-    }
-}
-
-private func usbNotificationCallback(
-    _ refcon: UnsafeMutableRawPointer?,
-    _ iterator: io_iterator_t
-) {
-    guard let refcon else {
-        return
-    }
-    let context = Unmanaged<UsbNotificationContext>
-        .fromOpaque(refcon)
-        .takeUnretainedValue()
-    context.receive(iterator)
-}
-
-private func drain(_ iterator: io_iterator_t) {
-    var service = IOIteratorNext(iterator)
-    while service != 0 {
-        _ = IOObjectRelease(service)
-        service = IOIteratorNext(iterator)
     }
 }

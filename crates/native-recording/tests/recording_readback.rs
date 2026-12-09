@@ -9,10 +9,13 @@ use std::{
 };
 
 use capture_protocol_core::{recording_context as context_protocol, wire};
-use native_recording::{NativeRecorder, NativeRecordingPhase, SOURCE_KIND_METADATA_KEY};
+use native_recording::{
+    NativeRecorder, NativeRecordingPhase, RecordingTopic, SOURCE_KIND_METADATA_KEY,
+};
 use native_stream_types::{
     MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo, NativeEvent,
-    NativeRecordingConfiguration, NativeTrigger,
+    NativeRecordingConfiguration, NativeTrigger, PiezoBatch, PiezoSample, decode_piezo_batch,
+    mcap_contract::{CHANNELS, MESSAGE_ENCODING},
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -486,8 +489,8 @@ fn verify_native_readback(path: &Path) {
     let mut triggers = Vec::new();
     for message in mcap::MessageStream::new(&bytes).expect("open native MCAP messages") {
         let message = message.expect("read native MCAP message");
-        match message.channel.topic.as_str() {
-            "/events" => {
+        match RecordingTopic::from_topic(&message.channel.topic) {
+            Some(RecordingTopic::Events) => {
                 let data = message.data.as_ref();
                 assert_eq!(&data[..4], b"EVB1");
                 let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
@@ -503,7 +506,7 @@ fn verify_native_readback(path: &Path) {
                     ));
                 }
             }
-            "/triggers" => {
+            Some(RecordingTopic::Triggers) => {
                 let data = message.data.as_ref();
                 assert_eq!(&data[..4], b"TRG1");
                 let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
@@ -516,8 +519,9 @@ fn verify_native_readback(path: &Path) {
                     ));
                 }
             }
-            "/dsp/rates" => {}
-            topic => panic!("unexpected native MCAP topic {topic}"),
+            Some(RecordingTopic::Rates) => {}
+            Some(topic) => panic!("unexpected native MCAP topic {}", topic.topic()),
+            None => panic!("unexpected native MCAP topic {}", message.channel.topic),
         }
     }
     let base = u64::from(u32::MAX) + 103;
@@ -547,4 +551,287 @@ fn verify_native_readback(path: &Path) {
         events.len(),
         triggers.len()
     );
+}
+
+#[test]
+fn piezo_samples_round_trip_through_native_mcap_reader() {
+    let scratch = ScratchDirectory::new();
+    let path = scratch.path().join("piezo.mcap");
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))
+        .expect("start production native MCAP writer");
+    let first = PiezoBatch {
+        samples: vec![
+            PiezoSample {
+                device_us: 1_000_000,
+                raw: 400,
+                host_mono_ns: 9_000_000_000,
+            },
+            PiezoSample {
+                device_us: 1_000_120,
+                raw: 401,
+                host_mono_ns: 9_000_120_000,
+            },
+            PiezoSample {
+                device_us: 1_000_240,
+                raw: 18_356,
+                host_mono_ns: 9_000_240_000,
+            },
+        ],
+    };
+    let second = PiezoBatch {
+        samples: vec![
+            PiezoSample {
+                device_us: 1_500_000,
+                raw: 399,
+                host_mono_ns: 9_500_000_000,
+            },
+            PiezoSample {
+                device_us: 1_500_120,
+                raw: 0,
+                host_mono_ns: 9_500_120_000,
+            },
+        ],
+    };
+    let expected: Vec<PiezoSample> = first
+        .samples
+        .iter()
+        .chain(second.samples.iter())
+        .copied()
+        .collect();
+    recorder
+        .submit_piezo(Arc::new(first))
+        .expect("admit first piezo batch");
+    recorder
+        .submit_piezo(Arc::new(second))
+        .expect("admit second piezo batch");
+    let receipt = recorder.finish().expect("finalize piezo recording");
+    assert_eq!(receipt.piezo_samples_written, 5);
+    let bytes = fs::read(&path).expect("read finished piezo MCAP");
+    let summary = mcap::Summary::read(&bytes)
+        .expect("read piezo MCAP summary")
+        .expect("piezo MCAP summary");
+    assert!(
+        summary
+            .schemas
+            .values()
+            .any(|schema| schema.name == RecordingTopic::Piezo.schema_name()),
+        "piezo schema missing from MCAP summary"
+    );
+    let mut decoded = Vec::new();
+    let mut piezo_messages = 0usize;
+    for message in mcap::MessageStream::new(&bytes).expect("open piezo MCAP messages") {
+        let message = message.expect("read piezo MCAP message");
+        if RecordingTopic::from_topic(&message.channel.topic) == Some(RecordingTopic::Piezo) {
+            piezo_messages += 1;
+            assert_eq!(&message.data[..4], b"PZO1".as_slice());
+            decoded.extend(
+                decode_piezo_batch(message.data.as_ref())
+                    .expect("decode piezo payload")
+                    .samples,
+            );
+        }
+    }
+    assert_eq!(piezo_messages, 2);
+    assert_eq!(decoded.len(), expected.len());
+    assert_eq!(decoded, expected);
+}
+
+#[test]
+fn recording_topic_registry_matches_the_mcap_contract_in_order() {
+    assert_eq!(RecordingTopic::ALL.len(), CHANNELS.len());
+    for (topic, spec) in RecordingTopic::ALL.iter().zip(CHANNELS.iter()) {
+        assert_eq!(topic.topic(), spec.topic);
+        assert_eq!(topic.schema_name(), spec.schema_name);
+        assert_eq!(topic.schema(), spec.schema);
+        assert_eq!(RecordingTopic::from_topic(spec.topic), Some(*topic));
+    }
+    assert_eq!(RecordingTopic::from_topic("/piezo/unknown"), None);
+    assert_eq!(RecordingTopic::from_topic(""), None);
+}
+
+#[test]
+fn full_recording_carries_events_triggers_rates_and_piezo_samples() {
+    let scratch = ScratchDirectory::new();
+    let path = scratch.path().join("full-recording.mcap");
+    let mut recorder = NativeRecorder::start(&path, &device(), Some(&configuration()))
+        .expect("start production native MCAP writer");
+    let expected_events = [
+        (100u64, 2u16, 3u16, true),
+        (120, 5, 8, false),
+        (200, 9, 10, false),
+        (220, 11, 12, true),
+    ];
+    let expected_triggers = [(110u64, 3u8, true), (210, 7, false)];
+    recorder
+        .submit(batch(
+            vec![
+                NativeEvent {
+                    t_us: expected_events[0].0,
+                    x: expected_events[0].1,
+                    y: expected_events[0].2,
+                    on: expected_events[0].3,
+                },
+                NativeEvent {
+                    t_us: expected_events[1].0,
+                    x: expected_events[1].1,
+                    y: expected_events[1].2,
+                    on: expected_events[1].3,
+                },
+            ],
+            vec![NativeTrigger {
+                t_us: expected_triggers[0].0,
+                id: expected_triggers[0].1,
+                rising: expected_triggers[0].2,
+            }],
+            120,
+        ))
+        .expect("admit first camera batch");
+    let first_piezo = PiezoBatch {
+        samples: vec![
+            PiezoSample {
+                device_us: 1_000_000,
+                raw: 400,
+                host_mono_ns: 9_000_000_000,
+            },
+            PiezoSample {
+                device_us: 1_000_120,
+                raw: 18_356,
+                host_mono_ns: 9_000_120_000,
+            },
+        ],
+    };
+    let second_piezo = PiezoBatch {
+        samples: vec![PiezoSample {
+            device_us: 1_500_000,
+            raw: 399,
+            host_mono_ns: 9_500_000_000,
+        }],
+    };
+    let expected_piezo: Vec<PiezoSample> = first_piezo
+        .samples
+        .iter()
+        .chain(second_piezo.samples.iter())
+        .copied()
+        .collect();
+    recorder
+        .submit_piezo(Arc::new(first_piezo))
+        .expect("admit first piezo batch");
+    recorder
+        .submit(batch(
+            vec![
+                NativeEvent {
+                    t_us: expected_events[2].0,
+                    x: expected_events[2].1,
+                    y: expected_events[2].2,
+                    on: expected_events[2].3,
+                },
+                NativeEvent {
+                    t_us: expected_events[3].0,
+                    x: expected_events[3].1,
+                    y: expected_events[3].2,
+                    on: expected_events[3].3,
+                },
+            ],
+            vec![NativeTrigger {
+                t_us: expected_triggers[1].0,
+                id: expected_triggers[1].1,
+                rising: expected_triggers[1].2,
+            }],
+            220,
+        ))
+        .expect("admit second camera batch");
+    recorder
+        .submit_piezo(Arc::new(second_piezo))
+        .expect("admit second piezo batch");
+    let receipt = recorder.finish().expect("finalize full recording");
+    assert_eq!(receipt.events_written, expected_events.len() as u64);
+    assert_eq!(receipt.triggers_written, expected_triggers.len() as u64);
+    assert_eq!(receipt.piezo_samples_written, expected_piezo.len() as u64);
+    let bytes = fs::read(&path).expect("read finalized full recording");
+    let summary = mcap::Summary::read(&bytes)
+        .expect("read full recording summary")
+        .expect("full recording summary");
+    let mut channels_by_id: Vec<_> = summary.channels.values().collect();
+    channels_by_id.sort_by_key(|channel| channel.id);
+    let registered_topics: Vec<&str> = channels_by_id
+        .iter()
+        .map(|channel| channel.topic.as_str())
+        .collect();
+    let expected_registrations: Vec<&str> = RecordingTopic::ALL
+        .iter()
+        .map(|topic| topic.topic())
+        .collect();
+    assert_eq!(registered_topics, expected_registrations);
+    for topic in RecordingTopic::ALL {
+        let channel = summary
+            .channels
+            .values()
+            .find(|channel| channel.topic == topic.topic())
+            .unwrap_or_else(|| panic!("missing channel for {}", topic.topic()));
+        assert_eq!(channel.message_encoding, MESSAGE_ENCODING);
+        let schema = channel
+            .schema
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing schema for {}", topic.topic()));
+        assert_eq!(schema.name, topic.schema_name());
+        assert_eq!(schema.encoding, MESSAGE_ENCODING);
+        assert_eq!(schema.data.as_ref(), topic.schema());
+    }
+    let mut events = Vec::new();
+    let mut triggers = Vec::new();
+    let mut piezo = Vec::new();
+    let mut rates_messages = 0usize;
+    for message in mcap::MessageStream::new(&bytes).expect("open full recording messages") {
+        let message = message.expect("read full recording message");
+        let data = message.data.as_ref();
+        match RecordingTopic::from_topic(&message.channel.topic) {
+            Some(RecordingTopic::Events) => {
+                assert_eq!(&data[..4], b"EVB1");
+                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+                assert_eq!(data.len(), 16 + 10 * count);
+                let base = u64::from_le_bytes(data[8..16].try_into().unwrap());
+                for record in data[16..].as_chunks::<10>().0 {
+                    events.push((
+                        base + u64::from(u32::from_le_bytes(record[..4].try_into().unwrap())),
+                        u16::from_le_bytes(record[4..6].try_into().unwrap()),
+                        u16::from_le_bytes(record[6..8].try_into().unwrap()),
+                        record[8] != 0,
+                    ));
+                }
+            }
+            Some(RecordingTopic::Triggers) => {
+                assert_eq!(&data[..4], b"TRG1");
+                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+                assert_eq!(data.len(), 8 + 10 * count);
+                for record in data[8..].as_chunks::<10>().0 {
+                    triggers.push((
+                        u64::from_le_bytes(record[..8].try_into().unwrap()),
+                        record[8],
+                        record[9] != 0,
+                    ));
+                }
+            }
+            Some(RecordingTopic::Rates) => {
+                assert_eq!(&data[..4], b"RTE1");
+                let count = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+                assert!((1..=4096).contains(&count));
+                assert_eq!(data.len(), 8 + 24 * count);
+                rates_messages += 1;
+            }
+            Some(RecordingTopic::Piezo) => {
+                piezo.extend(
+                    decode_piezo_batch(data)
+                        .expect("decode piezo payload")
+                        .samples,
+                );
+            }
+            Some(topic) => panic!("unexpected full recording topic {}", topic.topic()),
+            None => panic!("unexpected full recording topic {}", message.channel.topic),
+        }
+    }
+    assert_eq!(events, expected_events);
+    assert_eq!(triggers, expected_triggers);
+    assert!(rates_messages > 0);
+    assert_eq!(piezo.len(), expected_piezo.len());
+    assert_eq!(piezo, expected_piezo);
 }

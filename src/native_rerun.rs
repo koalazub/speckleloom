@@ -1,9 +1,10 @@
 use crate::{DisplayCadence, SessionWake};
-use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeEvent};
+use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeEvent, PiezoBatch};
 use prophesee_events::signals::{SignalAccumulator, SignalConfig};
 use prophesee_events::signals_view::{log_signal_frame, log_signal_static};
 use rerun::{
     Color, Image, Points2D, Points3D, RecordingStream, RecordingStreamBuilder, Scalars, TextLog,
+    ViewCoordinates,
     blueprint::{
         Blueprint, BlueprintPanel, Horizontal, SelectionPanel, Spatial2DView, Spatial3DView, Tabs,
         TextLogView, TimePanel, TimeSeriesView, Vertical,
@@ -34,6 +35,8 @@ use std::{
 };
 
 const TIMELINE: &str = "sensor_time_rel_us";
+const PIEZO_TIMELINE: &str = "piezo_device_time_us";
+const MAX_PIEZO_BATCH_SAMPLES: usize = 65_536;
 const MAX_POINTS_PER_POLARITY: usize = 4096;
 const MAX_SENSOR_PIXELS: usize = 2_073_600;
 const MAX_PROJECTION_MEMORY_BYTES: usize = 128 * 1024 * 1024;
@@ -79,6 +82,7 @@ struct RerunWork {
 
 struct RerunInputState {
     pending: Option<Arc<NativeBatch>>,
+    pending_piezo: Option<Arc<PiezoBatch>>,
     skipped_batches: u64,
     target_fps: u16,
     closed: bool,
@@ -95,6 +99,7 @@ impl RerunInput {
         Self {
             state: Mutex::new(RerunInputState {
                 pending: None,
+                pending_piezo: None,
                 skipped_batches: 0,
                 target_fps: 120,
                 closed: false,
@@ -113,6 +118,20 @@ impl RerunInput {
             state.skipped_batches = state.skipped_batches.saturating_add(1);
         }
         self.changed.notify_one();
+    }
+
+    fn publish_piezo(&self, batch: Arc<PiezoBatch>) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.closed {
+            return;
+        }
+        state.pending_piezo = Some(batch);
+        self.changed.notify_one();
+    }
+
+    fn take_piezo(&self) -> Option<Arc<PiezoBatch>> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.pending_piezo.take()
     }
 
     fn take_at(&self, deadline: Instant, target_fps: u16, timeout: Duration) -> Option<RerunWork> {
@@ -151,7 +170,13 @@ impl RerunInput {
             state
                 .pending
                 .as_ref()
-                .map_or(0, |batch| batch.retained_bytes()),
+                .map_or(0, |batch| batch.retained_bytes())
+                .saturating_add(
+                    state
+                        .pending_piezo
+                        .as_ref()
+                        .map_or(0, |batch| batch.retained_bytes()),
+                ),
             state.skipped_batches,
             state.closed,
             state.target_fps,
@@ -284,6 +309,18 @@ impl NativeRerun {
             return;
         }
         self.input.publish(batch);
+    }
+
+    pub fn submit_piezo(&self, batch: Arc<PiezoBatch>) {
+        if batch.samples.len() > MAX_PIEZO_BATCH_SAMPLES {
+            self.input.close();
+            fail(
+                &self.status,
+                "Rerun piezo batch exceeds the bounded sample limit".into(),
+            );
+            return;
+        }
+        self.input.publish_piezo(batch);
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -550,10 +587,12 @@ fn run_session(
     let _close_input = CloseRerunInput(Arc::clone(&input));
     let mut projection = Projection::new(width, height, signal)?;
     log_signal_static(&rec, projection.signals.config())?;
+    rec.log_static("events/xy_time", &ViewCoordinates::RDF())
+        .map_err(|error| format!("cannot set live XY-time 3D view coordinates: {error}"))?;
     rec.log_static(
         "analysis/provenance",
         &TextLog::new(format!(
-            "Live native camera projection at {}x{} from a {}x{} sensor. MCAP remains the full event/trigger record. Views are sampled, replace-latest batches may be skipped, and viewer acknowledgement is unavailable. Contact metadata is not inferred.",
+            "Live native camera projection at {}x{} from a {}x{} sensor. MCAP remains the full event/trigger record. Views are sampled, replace-latest batches may be skipped, and viewer acknowledgement is unavailable. Contact metadata is not inferred. Piezo pin voltage, when present, uses the separate piezo_device_time_us device clock and is not aligned to sensor time.",
             projection.display_width,
             projection.display_height,
             projection.width,
@@ -588,6 +627,9 @@ fn run_session(
             continue;
         };
         let sampled = log_batch(&rec, &work.batch, &mut projection, work.skipped_batches)?;
+        if let Some(piezo) = input.take_piezo() {
+            log_piezo_batch(&rec, &piezo)?;
+        }
         cadence.published(Instant::now());
         let mut snapshot = status
             .snapshot
@@ -599,6 +641,9 @@ fn run_session(
         status.changed.notify_all();
     }
     input.close();
+    if let Some(piezo) = input.take_piezo() {
+        log_piezo_batch(&rec, &piezo)?;
+    }
     if projection.origin_us.is_none() {
         rec.log_static(
             "events/window/status",
@@ -924,6 +969,18 @@ fn make_blueprint(live: bool, signal_config: SignalConfig) -> Blueprint {
     ])
     .with_row_shares([1.0, 1.0, 2.0])
     .with_name("Timing");
+    let contact = Vertical::new([
+        TimeSeriesView::new("Piezo pin voltage (mV, device clock)")
+            .with_origin("piezo/voltage_mv")
+            .with_contents(["piezo/voltage_mv"])
+            .into(),
+        TextLogView::new("Piezo status")
+            .with_origin("piezo/status")
+            .with_contents(["piezo/status"])
+            .into(),
+    ])
+    .with_row_shares([2.0, 1.0])
+    .with_name("Contact");
     let diagnostics = Vertical::new([
         TextLogView::new("Session provenance")
             .with_origin("analysis/provenance")
@@ -949,6 +1006,7 @@ fn make_blueprint(live: bool, signal_config: SignalConfig) -> Blueprint {
         polarity.into(),
         age.into(),
         timing.into(),
+        contact.into(),
         diagnostics.into(),
     ]))
     .with_auto_layout(false)
@@ -1069,6 +1127,26 @@ fn log_signal(
     if log_signal_frame(rec, &frame, relative_us, width, height)? {
         state.signal_started = true;
     }
+    Ok(())
+}
+
+fn log_piezo_batch(rec: &RecordingStream, batch: &PiezoBatch) -> Result<(), String> {
+    for sample in &batch.samples {
+        let device_us = i64::try_from(sample.device_us)
+            .map_err(|error| format!("piezo device time exceeds Rerun range: {error}"))?;
+        rec.set_time_sequence(PIEZO_TIMELINE, device_us);
+        let pin_mv = f32::from(sample.raw) / 65_535.0 * 3_300.0;
+        rec.log("piezo/voltage_mv", &Scalars::new([pin_mv]))
+            .map_err(|error| error.to_string())?;
+    }
+    rec.log(
+        "piezo/status",
+        &TextLog::new(format!(
+            "samples={}; timeline=piezo_device_time_us (device clock, not aligned to sensor_time_rel_us); pin_mv assumes 3300 mV ADC reference with no divider applied",
+            batch.samples.len()
+        )),
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1955,7 +2033,7 @@ mod blueprint_layout {
             layout.active_tabs.is_empty(),
             "no stored active tab override is needed because the first tab is the default"
         );
-        assert_eq!(root.contents.len(), 6);
+        assert_eq!(root.contents.len(), 7);
         assert_eq!(
             child_names(&layout, &root_path),
             [
@@ -1964,6 +2042,7 @@ mod blueprint_layout {
                 "Polarity",
                 "Age",
                 "Timing",
+                "Contact",
                 "Diagnostics"
             ]
         );
@@ -2058,10 +2137,20 @@ mod blueprint_layout {
             Some("/triggers/edges")
         );
 
-        let diagnostics = container(&layout, &root.contents[5]);
-        assert_eq!(diagnostics.kind, Some(ContainerKind::Vertical));
+        let contact = container(&layout, &root.contents[5]);
+        assert_eq!(contact.kind, Some(ContainerKind::Vertical));
         assert_eq!(
             child_names(&layout, &root.contents[5]),
+            ["Piezo pin voltage (mV, device clock)", "Piezo status"]
+        );
+        let piezo_voltage = view(&layout, &contact.contents[0]);
+        assert_eq!(piezo_voltage.class.as_deref(), Some("TimeSeries"));
+        assert_eq!(piezo_voltage.origin.as_deref(), Some("/piezo/voltage_mv"));
+
+        let diagnostics = container(&layout, &root.contents[6]);
+        assert_eq!(diagnostics.kind, Some(ContainerKind::Vertical));
+        assert_eq!(
+            child_names(&layout, &root.contents[6]),
             [
                 "Session provenance",
                 "Window coverage",
@@ -2079,6 +2168,7 @@ mod blueprint_layout {
             "Polarity",
             "Age",
             "Timing",
+            "Contact",
             "Diagnostics",
         ]
         .into_iter()
@@ -2096,6 +2186,11 @@ mod blueprint_layout {
                     .unwrap_or_default();
                 if tab == "Diagnostics" {
                     assert_eq!(class, "TextLog");
+                } else if tab == "Contact" {
+                    assert!(
+                        matches!(class, "TimeSeries" | "TextLog"),
+                        "unexpected Contact view class {class}"
+                    );
                 } else if tab == "Signal" {
                     assert!(
                         matches!(class, "2D" | "TimeSeries" | "TextLog"),
@@ -2162,6 +2257,7 @@ mod blueprint_layout {
                 "Polarity",
                 "Age",
                 "Timing",
+                "Contact",
                 "Diagnostics"
             ]
         );

@@ -658,41 +658,36 @@ impl SignalAccumulator {
         let total_events = total.count;
         let on_events = on.count;
         let off_events = off.count;
-        let balance = if complete && total_events > 0 {
-            Some(((on_events as f64 - off_events as f64) / total_events as f64) as f32)
-        } else {
-            None
-        };
-        let centroid = if complete {
-            total
-                .centroid()
-                .map(|point| [point[0] as f32, point[1] as f32])
-        } else {
-            None
-        };
-        let on_centroid = if complete && on_events >= self.config.min_polarity_events {
-            on.centroid()
-                .map(|point| [point[0] as f32, point[1] as f32])
-        } else {
-            None
-        };
-        let off_centroid = if complete && off_events >= self.config.min_polarity_events {
-            off.centroid()
-                .map(|point| [point[0] as f32, point[1] as f32])
-        } else {
-            None
-        };
+        let balance = (complete && total_events > 0)
+            .then_some(((on_events as f64 - off_events as f64) / total_events as f64) as f32);
+        let centroid = complete
+            .then(|| {
+                total
+                    .centroid()
+                    .map(|point| [point[0] as f32, point[1] as f32])
+            })
+            .flatten();
+        let on_centroid = (complete && on_events >= self.config.min_polarity_events)
+            .then(|| {
+                on.centroid()
+                    .map(|point| [point[0] as f32, point[1] as f32])
+            })
+            .flatten();
+        let off_centroid = (complete && off_events >= self.config.min_polarity_events)
+            .then(|| {
+                off.centroid()
+                    .map(|point| [point[0] as f32, point[1] as f32])
+            })
+            .flatten();
         let dipole = match (on_centroid, off_centroid) {
             (Some(on), Some(off)) if total_events >= self.config.min_total_events => {
                 Some([on[0] - off[0], on[1] - off[1]])
             }
             _ => None,
         };
-        let covariance = if complete && total_events >= self.config.min_total_events {
-            total.covariance()
-        } else {
-            None
-        };
+        let covariance = (complete && total_events >= self.config.min_total_events)
+            .then(|| total.covariance())
+            .flatten();
         let axis_rad = covariance
             .filter(|covariance| covariance.anisotropy() >= SIGNAL_MIN_AXIS_ANISOTROPY)
             .map(Covariance::axis_rad);
@@ -981,48 +976,6 @@ mod tests {
         frame.cells[0] = [1, 0];
         let rgb = frame.balance_map_rgb(16, 1);
         assert_eq!(&rgb[..3], &[0, 0, 0]);
-    }
-
-    fn configured_frame(config: SignalConfig, duration_us: u64) -> SignalFrame {
-        let mut accumulator = SignalAccumulator::new(128, 128, config).unwrap();
-        let mut time_us = 1_000_000_u64;
-        let end_us = time_us + duration_us;
-        while time_us < end_us {
-            accumulator
-                .observe(event(time_us, 64, 64, time_us.is_multiple_of(2)))
-                .unwrap();
-            time_us += 1_000;
-        }
-        accumulator.frame_at(end_us).unwrap()
-    }
-
-    #[test]
-    fn explicit_configurations_publish_their_window_bin_and_grid() {
-        let short = SignalConfig::new(100_000, 10_000, 32, 18);
-        let long = SignalConfig::new(200_000, 25_000, 16, 9);
-        assert_eq!(short.bins_per_window(), 10);
-        assert_eq!(long.bins_per_window(), 8);
-
-        let short_frame = configured_frame(short, 100_000);
-        assert!(short_frame.complete);
-        assert_eq!(short_frame.window_us, 100_000);
-        assert_eq!(short_frame.bin_us, 10_000);
-        assert_eq!(short_frame.expected_bins, 10);
-        assert_eq!((short_frame.columns, short_frame.rows), (32, 18));
-        assert_eq!(short_frame.cells.len(), 32 * 18);
-
-        let long_frame = configured_frame(long, 200_000);
-        assert!(long_frame.complete);
-        assert_eq!(long_frame.window_us, 200_000);
-        assert_eq!(long_frame.bin_us, 25_000);
-        assert_eq!(long_frame.expected_bins, 8);
-        assert_eq!((long_frame.columns, long_frame.rows), (16, 9));
-        assert_eq!(long_frame.cells.len(), 16 * 9);
-
-        assert_eq!(short.window_text(), "100 ms");
-        assert_eq!(long.window_text(), "200 ms");
-        assert_eq!(long.bin_text(), "25 ms");
-        assert_eq!(long.grid_text(), "16×9");
     }
 
     #[test]

@@ -13,6 +13,7 @@ libc = "0.2"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"
 native-raw-evt3 = { path = "../native-raw-evt3" }
+native-replay = { path = "../native-replay" }
 native-stream-types = { path = "../native-stream-types" }
 neuromorphic-drivers = "=0.17.0"
 rayon = "=1.12.0"
@@ -25,6 +26,5 @@ tonic = { version = "=0.14.9", default-features = false, features = ["transport"
 
 [dev-dependencies]
 native-recording = { path = "../native-recording" }
-native-replay = { path = "../native-replay" }
 re_log_encoding = { version = "=0.43.2", default-features = false, features = ["decoder"] }
 tempfile = "=3.27.0"

@@ -67,7 +67,7 @@ fn reads_exact_counts_and_preserves_ordering() {
         background_index: false,
         ..ReplayOptions::default()
     };
-    let mut reader = NativeReplayReader::open_with_options(&path, options.clone()).expect("open");
+    let mut reader = NativeReplayReader::open_with_options(&path, options).expect("open");
     let info = reader.info();
     assert_eq!(info.declared_event_count, Some(report.events));
     assert_eq!(info.declared_trigger_count, Some(report.triggers));
@@ -274,7 +274,7 @@ fn batch_limits_bound_every_batch() {
         max_batch_span_us: u64::MAX,
         ..ReplayOptions::default()
     };
-    let mut reader = NativeReplayReader::open_with_options(&path, options.clone()).expect("open");
+    let mut reader = NativeReplayReader::open_with_options(&path, options).expect("open");
     let mut buffer = batch();
     let mut events = 0_u64;
     let mut triggers = 0_u64;
@@ -448,7 +448,7 @@ fn open_work_is_bounded_independently_of_data_section_size() {
         ..ReplayOptions::default()
     };
     let small_reader =
-        NativeReplayReader::open_with_options(&small_path, options.clone()).expect("small open");
+        NativeReplayReader::open_with_options(&small_path, options).expect("small open");
     let large_reader = NativeReplayReader::open_with_options(&large_path, options).expect("open");
     assert!(large.bytes > small.bytes.saturating_mul(4));
     let small_info = small_reader.info();
@@ -571,6 +571,73 @@ fn unindexed_seek_does_not_start_before_the_target_message() {
         buffer.events.first().map(|event| event.t_us),
         buffer.triggers.first().map(|trigger| trigger.t_us),
         buffer.sensor_clock_us
+    );
+}
+
+#[test]
+fn piezo_samples_scan_returns_only_piezo_channel_samples() {
+    use std::collections::BTreeMap;
+
+    use mcap::{
+        Writer,
+        records::{MessageHeader, Metadata},
+    };
+    use native_replay::{PIEZO_SCHEMA, PIEZO_SCHEMA_NAME, PIEZO_TOPIC, read_piezo_samples};
+    use native_stream_types::{PiezoBatch, PiezoSample, encode_piezo_batch};
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("piezo-only.mcap");
+    let expected = vec![
+        PiezoSample {
+            device_us: 1_000,
+            raw: 400,
+            host_mono_ns: 9_000_000_000,
+        },
+        PiezoSample {
+            device_us: 1_120,
+            raw: 18_356,
+            host_mono_ns: 9_000_120_000,
+        },
+    ];
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create piezo fixture");
+        let mut writer = Writer::new(std::io::BufWriter::new(file)).expect("mcap writer");
+        let schema = writer
+            .add_schema(PIEZO_SCHEMA_NAME, "speckle-bin-v1", PIEZO_SCHEMA)
+            .expect("piezo schema");
+        let channel = writer
+            .add_channel(schema, PIEZO_TOPIC, "speckle-bin-v1", &BTreeMap::new())
+            .expect("piezo channel");
+        writer
+            .write_metadata(&Metadata {
+                name: "bench".to_owned(),
+                metadata: BTreeMap::from([("schema_version".to_owned(), "1".to_owned())]),
+            })
+            .expect("metadata");
+        let payload = encode_piezo_batch(&PiezoBatch {
+            samples: expected.clone(),
+        })
+        .expect("encode piezo payload");
+        writer
+            .write_to_known_channel(
+                &MessageHeader {
+                    channel_id: channel,
+                    sequence: 0,
+                    log_time: 9_000_000_000,
+                    publish_time: 9_000_000_000,
+                },
+                &payload,
+            )
+            .expect("write piezo message");
+        writer.finish().expect("finish piezo fixture");
+    }
+    assert_eq!(
+        read_piezo_samples(&path).expect("scan piezo samples"),
+        expected
     );
 }
 

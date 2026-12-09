@@ -16,7 +16,7 @@ use crate::process_supervisor::{
 use crate::ui_design;
 use gpui::{
     ClipboardItem, Context, ElementId, FocusHandle, FontWeight, IntoElement, Render, SharedString,
-    Subscription, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    Subscription, Window, WindowBounds, WindowOptions, div, prelude::*, px, rems, rgb, size,
 };
 use native_stream_types::{HotPixelProfile, PixelMaskEncoding, PixelMaskProfile};
 use std::collections::BTreeSet;
@@ -3349,9 +3349,16 @@ pub struct DeviceControlsWindow {
 
 impl DeviceControlsWindow {
     pub fn new(supervisor: Supervisor, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
-        window.set_rem_size(px(16.));
+        window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+            window.viewport_size().width,
+        )));
         let appearance = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
-        let bounds = cx.observe_window_bounds(window, |_, _, cx| cx.notify());
+        let bounds = cx.observe_window_bounds(window, |_, window, cx| {
+            window.set_rem_size(crate::ui_design::rem_size_for_width(f32::from(
+                window.viewport_size().width,
+            )));
+            cx.notify();
+        });
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let snapshot_subscription = supervisor.subscribe();
@@ -3811,7 +3818,7 @@ impl DeviceControlsWindow {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        let destination = crate::recording_policy::session_stem(&settings.output_dir, timestamp)
+        let destination = crate::recording_policy::session_stem(settings.output_dir(), timestamp)
             .with_extension("mcap")
             .to_string_lossy()
             .into_owned();
@@ -3819,7 +3826,7 @@ impl DeviceControlsWindow {
             .diagnostics
             .as_ref()
             .and_then(|diagnostics| diagnostics.preview.accumulation_ms)
-            .unwrap_or(settings.accumulation_ms);
+            .unwrap_or(settings.accumulation_ms());
         match self.supervisor.start_calibrated_recording(
             destination,
             accumulation_ms,
@@ -4364,7 +4371,7 @@ fn readable_value_box(
         .min_w_0()
         .px_2()
         .py_1()
-        .border_1()
+        .border(rems(0.0625))
         .border_color(rgb(if accented {
             palette.accent
         } else {
@@ -4401,12 +4408,12 @@ fn disclosure(
             .aria_expanded(expanded)
             .aria_keyshortcuts("Enter Space")
             .focus_visible(|style| style.border_color(rgb(palette.accent)))
-            .min_h(px(ui_design::CONTROL_MIN_HEIGHT))
+            .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
             .w_full()
             .min_w_0()
-            .px(px(12.))
-            .py(px(6.))
-            .border_1()
+            .px(rems(0.75))
+            .py(rems(0.375))
+            .border(rems(0.0625))
             .border_color(rgb(palette.control_border))
             .rounded_md()
             .bg(rgb(palette.inset))
@@ -4798,7 +4805,7 @@ impl DeviceControlsWindow {
                     .id("dc-hot-pixel-candidates")
                     .w_full()
                     .min_w_0()
-                    .max_h(px(320.))
+                    .max_h(rems(20.0))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -5058,13 +5065,13 @@ impl Render for DeviceControlsWindow {
                 .child(
                     div()
                         .debug_selector(move || format!("dc-bias-value-{}", id.0))
-                        .min_w(px(120.))
+                        .min_w(rems(7.5))
                         .flex_grow(1.)
                         .flex_shrink(1.)
                         .flex_basis(gpui::rems(10.))
                         .px_2()
                         .py_1()
-                        .border_1()
+                        .border(rems(0.0625))
                         .border_color(rgb(if editing {
                             palette.accent
                         } else {
@@ -6192,12 +6199,12 @@ impl Render for DeviceControlsWindow {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .px(px(16.))
-            .pt(px(16.))
-            .pb(px(8.))
+            .px(rems(1.0))
+            .pt(rems(1.0))
+            .pb(rems(0.5))
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(rems(0.25))
             .child(
                 div()
                     .text_size(gpui::rems(ui_design::TITLE_TEXT_REM))
@@ -6226,7 +6233,7 @@ impl Render for DeviceControlsWindow {
                     )),
             );
         let footer_state = sensor_footer_state(&snapshot, &self.controller);
-        let mut footer_reasons = div().w_full().min_w_0().flex().flex_col().gap(px(2.));
+        let mut footer_reasons = div().w_full().min_w_0().flex().flex_col().gap(rems(0.125));
         if apply_availability.reason.is_some()
             && apply_availability.reason == revert_availability.reason
         {
@@ -6262,11 +6269,11 @@ impl Render for DeviceControlsWindow {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .px(px(16.))
-            .py(px(10.))
+            .gap(rems(0.25))
+            .px(rems(1.0))
+            .py(rems(0.625))
             .bg(rgb(palette.surface))
-            .border_t_1()
+            .border_t(rems(0.0625))
             .border_color(rgb(palette.border))
             .child(
                 div()
@@ -6275,7 +6282,7 @@ impl Render for DeviceControlsWindow {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(rems(0.5))
                     .child(
                         primary_action_button_with_reason(
                             "dc-apply",
@@ -6317,7 +6324,7 @@ impl Render for DeviceControlsWindow {
             .role(gpui::Role::Group)
             .aria_label("Camera controls")
             .focus_visible(|style| style.border_color(rgb(palette.accent)))
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.border))
             .w(viewport.width)
             .h(viewport.height)
@@ -6338,11 +6345,11 @@ impl Render for DeviceControlsWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(16.))
-                    .py(px(8.))
+                    .px(rems(1.0))
+                    .py(rems(0.5))
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
+                    .gap(rems(0.75))
                     .child(status_card)
                     .child(groups),
             )
@@ -6358,10 +6365,10 @@ fn card(title: impl Into<SharedString>, palette: crate::ui_design::Palette) -> g
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(rems(0.5))
         .p(px(12.))
         .bg(rgb(palette.surface))
-        .border_1()
+        .border(rems(0.0625))
         .border_color(rgb(palette.border))
         .rounded_lg()
         .child(
@@ -6411,10 +6418,10 @@ fn boolean_control(
         .aria_toggled(checked.into())
         .when(enabled, |control| control.aria_keyshortcuts("Enter Space"))
         .focus_visible(|style| style.border_color(rgb(palette.accent)))
-        .min_h(px(40.))
-        .px(px(12.))
-        .py(px(6.))
-        .border_1()
+        .min_h(rems(2.5))
+        .px(rems(0.75))
+        .py(rems(0.375))
+        .border(rems(0.0625))
         .border_color(rgb(palette.border))
         .rounded_md()
         .bg(rgb(if enabled {
@@ -6447,7 +6454,7 @@ fn action_button(
         palette,
         click,
         enabled,
-        ui_design::CONTROL_MIN_HEIGHT,
+        ui_design::CONTROL_MIN_HEIGHT_REM,
         None,
     )
 }
@@ -6468,7 +6475,7 @@ fn action_button_with_reason(
         palette,
         click,
         enabled,
-        ui_design::CONTROL_MIN_HEIGHT,
+        ui_design::CONTROL_MIN_HEIGHT_REM,
         disabled_reason,
     )
 }
@@ -6489,7 +6496,7 @@ fn primary_action_button_with_reason(
         palette,
         click,
         enabled,
-        ui_design::PRIMARY_CONTROL_MIN_HEIGHT,
+        ui_design::PRIMARY_CONTROL_MIN_HEIGHT_REM,
         disabled_reason,
     )
 }
@@ -6520,12 +6527,12 @@ fn action_button_with(
         .when(enabled, |button| button.aria_keyshortcuts("Enter Space"))
         .when(!enabled, |button| button.aria_description(description))
         .focus_visible(|style| style.border_color(rgb(palette.accent)))
-        .min_h(px(min_height))
+        .min_h(rems(min_height))
         .min_w_0()
         .flex_shrink(1.)
-        .px(px(12.))
-        .py(px(6.))
-        .border_1()
+        .px(rems(0.75))
+        .py(rems(0.375))
+        .border(rems(0.0625))
         .border_color(rgb(if enabled {
             palette.control_border
         } else {
@@ -6655,7 +6662,7 @@ mod tests {
                         .tab_stop(true)
                         .role(gpui::Role::Button)
                         .aria_label("Edit X mask")
-                        .min_h(px(36.))
+                        .min_h(rems(2.25))
                         .child("Edit X mask"),
                     true,
                     cx.listener(|this, _, _, cx| {
@@ -6790,6 +6797,7 @@ mod tests {
             },
             session_generation: 0,
             diagnostic_sequence: 0,
+            piezo: Default::default(),
         }
     }
 
@@ -8633,28 +8641,7 @@ mod tests {
         candidates: Vec<HotPixelCandidateReport>,
         overflow_count: u32,
     ) -> HotPixelBaselineReport {
-        hot_pixel_report_with_profile(
-            native_stream_types::EVK4_HOT_PIXEL_PROFILE,
-            generation,
-            status,
-            sampled_event_count,
-            median_rate_hz,
-            threshold_rate_hz,
-            candidates,
-            overflow_count,
-        )
-    }
-
-    fn hot_pixel_report_with_profile(
-        profile: HotPixelProfile,
-        generation: u64,
-        status: wire::HotPixelBaselineStatus,
-        sampled_event_count: u64,
-        median_rate_hz: f64,
-        threshold_rate_hz: f64,
-        candidates: Vec<HotPixelCandidateReport>,
-        overflow_count: u32,
-    ) -> HotPixelBaselineReport {
+        let profile = native_stream_types::EVK4_HOT_PIXEL_PROFILE;
         HotPixelBaselineReport {
             status,
             generation,
@@ -9461,16 +9448,6 @@ mod tests {
                 .unwrap()
                 .contains("confirmed idle")
         );
-    }
-
-    #[test]
-    fn controls_header_names_sensor_display_and_hot_pixel_scope_without_a_model_claim() {
-        let copy = controls_scope_copy();
-        assert!(copy.contains("Sensor"));
-        assert!(copy.contains("display"));
-        assert!(copy.contains("hot-pixel"));
-        assert!(!copy.contains("EVK4"));
-        assert!(!copy.contains("settings only"));
     }
 
     #[test]

@@ -4,14 +4,14 @@ use capture_protocol_core::{
     HotPixelProfileState, PreviewReport, ProtocolError, RecordingReport, Source,
     VisualizationReport, configuration, decode_hot_pixel_baseline_report, decode_size_prefixed,
     encode_command, encode_device_list, encode_diagnostics, encode_frame_packet,
-    encode_hot_pixel_baseline_command, encode_hot_pixel_baseline_report, encode_session_error,
-    encode_session_finished, encode_session_ready, read_message, read_packet, recording_context,
-    wire,
+    encode_hot_pixel_baseline_command, encode_hot_pixel_baseline_report, encode_piezo_batch,
+    encode_session_error, encode_session_finished, encode_session_ready, read_message, read_packet,
+    recording_context, wire,
 };
 use flatbuffers::FlatBufferBuilder;
 use native_stream_types::{
-    EVK4_HOT_PIXEL_PROFILE, HotPixelDetectionProfile, HotPixelProfile, PixelMaskEncoding,
-    PixelMaskProfile,
+    EVK4_HOT_PIXEL_PROFILE, HotPixelDetectionProfile, HotPixelProfile, PiezoBatch, PiezoSample,
+    PixelMaskEncoding, PixelMaskProfile,
 };
 use std::time::Duration;
 
@@ -86,6 +86,7 @@ fn diagnostics_report() -> DiagnosticsReport {
                 derivation_elapsed_ms: 0,
                 finalized: false,
                 error: None,
+                piezo_samples_written: 5,
             },
         },
         preview: PreviewReport {
@@ -111,6 +112,12 @@ fn diagnostics_report() -> DiagnosticsReport {
             skipped_batches: 1,
             queue_bytes: 2_048,
             error: None,
+        },
+        piezo: capture_protocol_core::PiezoReport {
+            phase: wire::PiezoPhase::Streaming,
+            port: Some("/dev/cu.usbmodem1101".to_owned()),
+            message: None,
+            samples_received: 5,
         },
         session_generation: 77,
         diagnostic_sequence: 19,
@@ -318,6 +325,13 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
         Some(wire::VisualizationPhase::Connected)
     );
     assert_eq!(decoded.visualization.sampled_events, Some(400));
+    assert_eq!(decoded.piezo.phase, Some(wire::PiezoPhase::Streaming));
+    assert_eq!(decoded.piezo.port.as_deref(), Some("/dev/cu.usbmodem1101"));
+    assert_eq!(decoded.piezo.samples_received, Some(5));
+    assert_eq!(
+        decoded.recording.derived_mcap.piezo_samples_written,
+        Some(5)
+    );
     assert_eq!(decoded.session_generation, 77);
     assert_eq!(decoded.diagnostic_sequence, 19);
     assert_eq!(decoded.recording.outcome, wire::RecordingOutcome::Unknown);
@@ -335,6 +349,47 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     assert_eq!(decoded.acquisition.delivery_latency_ms, None);
     assert_eq!(decoded.acquisition.dropped_packets, None);
     assert_eq!(decoded.preview.display_adjustment, None);
+}
+
+#[test]
+fn piezo_batch_round_trips_and_rejects_regression() {
+    let batch = PiezoBatch {
+        samples: vec![
+            PiezoSample {
+                device_us: 1_000,
+                raw: 400,
+                host_mono_ns: 9_000_000_000,
+            },
+            PiezoSample {
+                device_us: 1_120,
+                raw: 18_356,
+                host_mono_ns: 9_000_120_000,
+            },
+        ],
+    };
+    let packet = encode_piezo_batch(&batch).unwrap();
+    let CommonMessage::Piezo(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+        panic!("piezo batch expected");
+    };
+    assert_eq!(decoded.as_ref(), &batch);
+    let regressing = PiezoBatch {
+        samples: vec![
+            PiezoSample {
+                device_us: 2_000,
+                raw: 1,
+                host_mono_ns: 9_000_000_000,
+            },
+            PiezoSample {
+                device_us: 1_000,
+                raw: 2,
+                host_mono_ns: 9_000_120_000,
+            },
+        ],
+    };
+    assert!(matches!(
+        encode_piezo_batch(&regressing),
+        Err(ProtocolError::InvalidPiezoBatch)
+    ));
 }
 
 #[test]
@@ -381,7 +436,7 @@ fn configuration_state_round_trips_through_the_shared_envelope() {
     let packet = configuration::encode_configuration_state(&state).expect("configuration packet");
     assert_eq!(
         decode_size_prefixed(&packet, &mut 0).unwrap(),
-        CommonMessage::ConfigurationState(state.clone())
+        CommonMessage::ConfigurationState(Box::new(state.clone()))
     );
     assert_eq!(
         configuration::decode_configuration_state(&packet, None, None, None).unwrap(),

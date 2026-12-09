@@ -32,20 +32,24 @@ pub struct FixtureConfig {
     pub device_attachment: Option<Vec<u8>>,
 }
 
+impl FixtureConfig {
+    pub const DEFAULT: Self = Self {
+        events: 10_000,
+        events_per_message: 1_024,
+        trigger_interval_us: 100_000,
+        start_us: 0,
+        width: 1_280,
+        height: 720,
+        chunk_size_bytes: 64 * 1024,
+        indexed: true,
+        message_indexes: true,
+        device_attachment: None,
+    };
+}
+
 impl Default for FixtureConfig {
     fn default() -> Self {
-        Self {
-            events: 10_000,
-            events_per_message: 1_024,
-            trigger_interval_us: 100_000,
-            start_us: 0,
-            width: 1_280,
-            height: 720,
-            chunk_size_bytes: 64 * 1024,
-            indexed: true,
-            message_indexes: true,
-            device_attachment: None,
-        }
+        Self::DEFAULT
     }
 }
 

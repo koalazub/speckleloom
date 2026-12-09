@@ -23,12 +23,16 @@ pub struct RawEvt3PoolConfig {
     pub block_capacity_bytes: usize,
 }
 
+impl RawEvt3PoolConfig {
+    pub const DEFAULT: Self = Self {
+        slots: DEFAULT_POOL_SLOTS,
+        block_capacity_bytes: DEFAULT_BLOCK_CAPACITY_BYTES,
+    };
+}
+
 impl Default for RawEvt3PoolConfig {
     fn default() -> Self {
-        Self {
-            slots: DEFAULT_POOL_SLOTS,
-            block_capacity_bytes: DEFAULT_BLOCK_CAPACITY_BYTES,
-        }
+        Self::DEFAULT
     }
 }
 

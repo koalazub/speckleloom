@@ -3,25 +3,12 @@ use std::time::{Duration, Instant};
 
 use crate::capture_protocol::wire::RecordingPhase;
 
-use crate::ui_design;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordingTone {
     Normal,
     Live,
     Success,
     Danger,
-}
-
-impl RecordingTone {
-    pub fn color(self, palette: ui_design::Palette) -> u32 {
-        match self {
-            Self::Normal => palette.text,
-            Self::Live => palette.danger,
-            Self::Success => palette.success,
-            Self::Danger => palette.danger,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

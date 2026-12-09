@@ -12,17 +12,21 @@ use std::{
 };
 
 use native_stream_types::mcap_contract::{
-    EVENT_CHANNEL, FRAME_CHANNEL, MESSAGE_ENCODING, RATE_CHANNEL, TRIGGER_CHANNEL,
+    EVENT_CHANNEL, FRAME_CHANNEL, MESSAGE_ENCODING, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch};
 
-pub use reader::NativeReplayReader;
+pub use reader::{NativeReplayReader, read_piezo_samples};
 pub use source::SourceIdentity;
 
 pub const EVENT_TOPIC: &str = EVENT_CHANNEL.topic;
 pub const TRIGGER_TOPIC: &str = TRIGGER_CHANNEL.topic;
 pub const RATE_TOPIC: &str = RATE_CHANNEL.topic;
 pub const FRAME_TOPIC: &str = FRAME_CHANNEL.topic;
+pub const PIEZO_TOPIC: &str = PIEZO_CHANNEL.topic;
+pub const PIEZO_SCHEMA_NAME: &str = PIEZO_CHANNEL.schema_name;
+pub const PIEZO_SCHEMA: &[u8] = PIEZO_CHANNEL.schema;
+pub const MAX_PIEZO_REPLAY_SAMPLES: usize = 4_000_000;
 pub const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
 pub const TRIGGER_SCHEMA_NAME: &str = TRIGGER_CHANNEL.schema_name;
 pub const RATE_SCHEMA_NAME: &str = RATE_CHANNEL.schema_name;
@@ -116,7 +120,7 @@ impl SeekStrategy {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct ReplayOptions {
     pub max_events_per_batch: usize,
     pub max_triggers_per_batch: usize,
@@ -126,16 +130,20 @@ pub struct ReplayOptions {
     pub background_index: bool,
 }
 
+impl ReplayOptions {
+    pub const DEFAULT: Self = Self {
+        max_events_per_batch: DEFAULT_MAX_EVENTS_PER_BATCH,
+        max_triggers_per_batch: DEFAULT_MAX_TRIGGERS_PER_BATCH,
+        max_batch_span_us: DEFAULT_MAX_BATCH_SPAN_US,
+        max_index_bytes: DEFAULT_MAX_INDEX_BYTES,
+        max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
+        background_index: true,
+    };
+}
+
 impl Default for ReplayOptions {
     fn default() -> Self {
-        Self {
-            max_events_per_batch: DEFAULT_MAX_EVENTS_PER_BATCH,
-            max_triggers_per_batch: DEFAULT_MAX_TRIGGERS_PER_BATCH,
-            max_batch_span_us: DEFAULT_MAX_BATCH_SPAN_US,
-            max_index_bytes: DEFAULT_MAX_INDEX_BYTES,
-            max_chunk_bytes: DEFAULT_MAX_CHUNK_BYTES,
-            background_index: true,
-        }
+        Self::DEFAULT
     }
 }
 

@@ -38,7 +38,7 @@ fn diagnostics(phase: wire::RecordingPhase, path: Option<&str>, finalized: bool)
     else {
         panic!("expected diagnostics");
     };
-    diagnostics
+    *diagnostics
 }
 
 fn ready() -> (Supervisor, Receiver<Control>) {

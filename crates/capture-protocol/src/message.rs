@@ -65,7 +65,7 @@ pub enum CommonMessage {
         device: Option<crate::DeviceDescriptor>,
         sensor_clock_us: u64,
     },
-    Diagnostics(Diagnostics),
+    Diagnostics(Box<Diagnostics>),
     Frame(FrameData),
     Error {
         category: String,
@@ -77,8 +77,37 @@ pub enum CommonMessage {
         error: Option<String>,
     },
     DeviceCapabilities(configuration::Evk4DeviceCapabilities),
-    ConfigurationState(configuration::ConfigurationState),
+    ConfigurationState(Box<configuration::ConfigurationState>),
     Command(crate::Command),
+    Piezo(Box<native_stream_types::PiezoBatch>),
+}
+
+pub const MAX_PIEZO_BATCH_SAMPLES: usize = 65_536;
+
+pub fn decode_piezo_batch(
+    batch: wire::PiezoBatch<'_>,
+) -> Result<native_stream_types::PiezoBatch, ProtocolError> {
+    let samples = batch.samples().ok_or(ProtocolError::InvalidPiezoBatch)?;
+    if samples.len() > MAX_PIEZO_BATCH_SAMPLES {
+        return Err(ProtocolError::InvalidPiezoBatch);
+    }
+    let mut decoded = Vec::with_capacity(samples.len());
+    let mut previous: Option<native_stream_types::PiezoSample> = None;
+    for sample in samples.iter() {
+        let current = native_stream_types::PiezoSample {
+            device_us: sample.device_us(),
+            raw: sample.raw(),
+            host_mono_ns: sample.host_mono_ns(),
+        };
+        if previous.is_some_and(|prior| {
+            current.device_us < prior.device_us || current.host_mono_ns < prior.host_mono_ns
+        }) {
+            return Err(ProtocolError::InvalidPiezoBatch);
+        }
+        previous = Some(current);
+        decoded.push(current);
+    }
+    Ok(native_stream_types::PiezoBatch { samples: decoded })
 }
 
 pub fn decode_device_identity(device: wire::Device<'_>) -> DeviceIdentity {

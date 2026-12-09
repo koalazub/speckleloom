@@ -1,5 +1,5 @@
 use crate::{CaptureWindow, native_termination::appkit_contract};
-use gpui::{AsyncApp, Entity};
+use gpui::{AsyncApp, WeakEntity};
 use std::cell::RefCell;
 
 #[repr(i32)]
@@ -26,14 +26,14 @@ unsafe extern "C" {
 
 struct Hook {
     app: AsyncApp,
-    capture: Entity<CaptureWindow>,
+    capture: WeakEntity<CaptureWindow>,
 }
 
 thread_local! {
     static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
-pub(super) fn install(app: AsyncApp, capture: Entity<CaptureWindow>) -> Result<(), String> {
+pub(super) fn install(app: AsyncApp, capture: WeakEntity<CaptureWindow>) -> Result<(), String> {
     if unsafe { libc::pthread_main_np() } != 1 {
         return Err("native USB watcher requires the main thread".into());
     }
@@ -88,6 +88,10 @@ extern "C" fn usb_event(code: i32) {
             .map(|hook| (hook.app.clone(), hook.capture.clone()))
     });
     let Some((app, capture)) = hook else {
+        return;
+    };
+    let Some(capture) = capture.upgrade() else {
+        remove();
         return;
     };
     app.update(|cx| {

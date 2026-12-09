@@ -2191,6 +2191,7 @@ mod tests {
             },
             session_generation: generation,
             diagnostic_sequence,
+            piezo: Default::default(),
         });
         snapshot
     }

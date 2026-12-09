@@ -8,6 +8,7 @@ mod camera_discovery;
 mod capture_protocol;
 mod command_state;
 mod context_text_input;
+mod design_controls;
 mod device_controls_ui;
 mod display_capabilities;
 mod event_view;
@@ -17,6 +18,7 @@ mod native_event_job;
 mod native_termination;
 mod native_usb;
 mod output_folder;
+mod piezo_graph;
 mod playback_shortcuts;
 mod preview_texture;
 mod process_supervisor;
@@ -48,11 +50,11 @@ use process_supervisor::{
     Supervisor,
 };
 use recording_presentation::RecordingPresentation;
+use settings::CentreView;
 use shell_layout::{LayoutState, RailSide};
 use std::{
     future::{Future, poll_fn},
     path::{Path, PathBuf},
-    process::Command,
     task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -87,10 +89,11 @@ pub(crate) fn install_test_child(path: &Path) {
     std::fs::set_permissions(path, permissions).expect("make test child executable");
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupWindowState {
     Opening,
     Open(WindowHandle<CaptureWindow>),
+    Closed,
     Quitting,
 }
 
@@ -98,7 +101,7 @@ impl StartupWindowState {
     fn open_handle(self) -> Option<WindowHandle<CaptureWindow>> {
         match self {
             Self::Open(handle) => Some(handle),
-            Self::Opening | Self::Quitting => None,
+            Self::Opening | Self::Closed | Self::Quitting => None,
         }
     }
 
@@ -108,18 +111,32 @@ impl StartupWindowState {
                 *self = Self::Open(handle);
                 true
             }
-            Self::Open(_) | Self::Quitting => false,
+            Self::Open(_) | Self::Closed | Self::Quitting => false,
+        }
+    }
+
+    fn mark_closed(&mut self, closed_id: gpui::WindowId) -> bool {
+        match *self {
+            Self::Open(handle) if handle.window_id() == closed_id => {
+                *self = Self::Closed;
+                true
+            }
+            Self::Opening | Self::Open(_) | Self::Closed | Self::Quitting => false,
         }
     }
 
     fn request_quit(&mut self) -> Option<WindowHandle<CaptureWindow>> {
         match *self {
             Self::Open(handle) => Some(handle),
-            Self::Opening | Self::Quitting => {
+            Self::Opening | Self::Closed | Self::Quitting => {
                 *self = Self::Quitting;
                 None
             }
         }
+    }
+
+    fn mark_quitting(&mut self) {
+        *self = Self::Quitting;
     }
 
     fn is_quitting(self) -> bool {
@@ -166,6 +183,7 @@ struct CaptureWindow {
     frozen_frame: Option<std::sync::Arc<process_supervisor::PreviewFrame>>,
     show_event_view: bool,
     preview_focus_mode: bool,
+    centre_view: CentreView,
     show_telemetry_details: bool,
     show_session_details: bool,
     show_error_details: bool,
@@ -177,6 +195,8 @@ struct CaptureWindow {
     camera_usb_event_pending: bool,
     calibrated_recording_deadline: Option<Task<()>>,
     calibrated_recording_deadline_generation: Option<u64>,
+    idle_sleep_guard: Option<ActivityGuard>,
+    idle_sleep_task: Option<Task<()>>,
     layout_observations: Option<LayoutObservations>,
     layout_state: LayoutState,
     pending_recording_path: Option<PathBuf>,
@@ -192,7 +212,158 @@ struct CaptureWindow {
     preview_errors: std::rc::Rc<std::cell::RefCell<PreviewRendererErrors>>,
     preview_view: std::rc::Rc<std::cell::RefCell<PreviewView>>,
     preview_focus_handle: FocusHandle,
+    piezo_focus_handle: FocusHandle,
+    piezo_view: std::rc::Rc<std::cell::RefCell<PiezoViewState>>,
     _subscriptions: Vec<Subscription>,
+}
+
+const PIEZO_PLOT_PAD_PX: f32 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PiezoPointerState {
+    Idle { hover_us: Option<u64> },
+    Dragging { origin_x_px: f32, origin_y_px: f32 },
+}
+
+impl PiezoPointerState {
+    fn hover_us(&self) -> Option<u64> {
+        match self {
+            Self::Idle { hover_us } => *hover_us,
+            Self::Dragging { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PiezoKeyAction {
+    CycleCentreView,
+    ExitFocusMode,
+    ZoomIn,
+    ZoomOut,
+    ResetView,
+    PanLeft,
+    PanRight,
+}
+
+impl PiezoKeyAction {
+    fn from_keystroke(keystroke: &Keystroke) -> Option<Self> {
+        match keystroke.key.as_str() {
+            "c" | "C" => Some(Self::CycleCentreView),
+            "escape" => Some(Self::ExitFocusMode),
+            "+" | "=" => Some(Self::ZoomIn),
+            "-" | "_" => Some(Self::ZoomOut),
+            "0" => Some(Self::ResetView),
+            "left" => Some(Self::PanLeft),
+            "right" => Some(Self::PanRight),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewKeyAction {
+    ExitFocusMode,
+    TogglePreview,
+    ZoomIn,
+    ZoomOut,
+    FitView,
+    CycleCentreView,
+    PanLeft,
+    PanRight,
+    PanUp,
+    PanDown,
+}
+
+impl PreviewKeyAction {
+    fn from_keystroke(keystroke: &Keystroke) -> Option<Self> {
+        match keystroke.key.as_str() {
+            "escape" => Some(Self::ExitFocusMode),
+            "space" => Some(Self::TogglePreview),
+            "+" | "=" => Some(Self::ZoomIn),
+            "-" | "_" => Some(Self::ZoomOut),
+            "0" => Some(Self::FitView),
+            "c" | "C" => Some(Self::CycleCentreView),
+            "left" => Some(Self::PanLeft),
+            "right" => Some(Self::PanRight),
+            "up" => Some(Self::PanUp),
+            "down" => Some(Self::PanDown),
+            _ => None,
+        }
+    }
+}
+
+struct PiezoViewState {
+    viewport: piezo_graph::PiezoViewport,
+    bounds: Option<Bounds<Pixels>>,
+    frame_start_us: u64,
+    frame_end_us: u64,
+    pointer: PiezoPointerState,
+    cached_frame_sequence: u64,
+    cached_visible_start_us: u64,
+    cached_visible_end_us: u64,
+    cached_buckets: Vec<piezo_graph::PiezoBucket>,
+    cached_data_min_mv: f32,
+    cached_data_max_mv: f32,
+}
+
+impl Default for PiezoViewState {
+    fn default() -> Self {
+        Self {
+            viewport: piezo_graph::PiezoViewport::default(),
+            bounds: None,
+            frame_start_us: 0,
+            frame_end_us: 0,
+            pointer: PiezoPointerState::Idle { hover_us: None },
+            cached_frame_sequence: 0,
+            cached_visible_start_us: 0,
+            cached_visible_end_us: 0,
+            cached_buckets: Vec::new(),
+            cached_data_min_mv: 0.0,
+            cached_data_max_mv: 0.0,
+        }
+    }
+}
+
+impl PiezoViewState {
+    fn visible_window(&self) -> (u64, u64) {
+        self.viewport
+            .visible_window(self.frame_start_us, self.frame_end_us)
+    }
+
+    fn time_at_x(&self, x: f32) -> Option<u64> {
+        let bounds = self.bounds?;
+        let width: f32 = bounds.size.width.into();
+        let plot_width = width - 2.0 * PIEZO_PLOT_PAD_PX;
+        if plot_width <= 0.0 {
+            return None;
+        }
+        let fraction =
+            ((x - f32::from(bounds.origin.x) - PIEZO_PLOT_PAD_PX) / plot_width).clamp(0.0, 1.0);
+        let (start, end) = self.visible_window();
+        Some(start + (fraction * (end - start) as f32) as u64)
+    }
+
+    fn zoom_at_fraction(&mut self, fraction: f32, factor: f32) {
+        self.viewport
+            .zoom_at(self.frame_start_us, self.frame_end_us, fraction, factor);
+    }
+
+    fn pan_pixels(&mut self, dx_px: f32) {
+        let Some(bounds) = self.bounds else {
+            return;
+        };
+        let plot_width = f32::from(bounds.size.width) - 2.0 * PIEZO_PLOT_PAD_PX;
+        if plot_width <= 0.0 {
+            return;
+        }
+        let (start, end) = self.visible_window();
+        let delta_us = -(dx_px / plot_width) * (end - start) as f32;
+        self.viewport.pan_by(
+            self.frame_start_us,
+            self.frame_end_us,
+            delta_us.round() as i64,
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,6 +371,7 @@ struct PreviewView {
     zoom: f32,
     pan: (f32, f32),
     drag_origin: Option<(f32, f32)>,
+    roi_drag: Option<((f32, f32), (f32, f32))>,
     bounds: Option<Bounds<Pixels>>,
     frame_size: Option<(u32, u32)>,
     fit_to_window: bool,
@@ -211,6 +383,7 @@ impl Default for PreviewView {
             zoom: 1.0,
             pan: (0.0, 0.0),
             drag_origin: None,
+            roi_drag: None,
             bounds: None,
             frame_size: None,
             fit_to_window: true,
@@ -223,6 +396,7 @@ impl PreviewView {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
         self.drag_origin = None;
+        self.roi_drag = None;
     }
 
     fn clamp(&mut self) {
@@ -250,6 +424,78 @@ impl PreviewView {
             bounds.size.height.into(),
             self.fit_to_window,
         )
+    }
+
+    fn screen_box_to_roi(
+        &self,
+        start: (f32, f32),
+        end: (f32, f32),
+    ) -> Option<replay_analysis_ui::SpatialROIFilter> {
+        let bounds = self.bounds?;
+        let (sensor_w, sensor_h) = self.frame_size?;
+        if sensor_w == 0 || sensor_h == 0 {
+            return None;
+        }
+        let base = self.base_rect(bounds)?;
+        let rect = event_view::navigated_rect(
+            base,
+            bounds.size.width.into(),
+            bounds.size.height.into(),
+            self.zoom,
+            self.pan.0,
+            self.pan.1,
+        );
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return None;
+        }
+        let origin_x: f32 = bounds.origin.x.into();
+        let origin_y: f32 = bounds.origin.y.into();
+        let img_x = origin_x + rect.x;
+        let img_y = origin_y + rect.y;
+        let to_sensor = |pos: (f32, f32)| -> (u32, u32) {
+            let nx = ((pos.0 - img_x) / rect.width).clamp(0.0, 1.0);
+            let ny = ((pos.1 - img_y) / rect.height).clamp(0.0, 1.0);
+            (
+                (nx * sensor_w as f32).round().clamp(0.0, sensor_w as f32) as u32,
+                (ny * sensor_h as f32).round().clamp(0.0, sensor_h as f32) as u32,
+            )
+        };
+        let drag_dx = (end.0 - start.0).abs();
+        let drag_dy = (end.1 - start.1).abs();
+        let (x_min, y_min, x_max, y_max) = if drag_dx < 4.0 && drag_dy < 4.0 {
+            let (cx, cy) = to_sensor(end);
+            let side = 64_u32.min(sensor_w).min(sensor_h).max(1);
+            let half = side / 2;
+            let x0 = cx.saturating_sub(half).min(sensor_w.saturating_sub(side));
+            let y0 = cy.saturating_sub(half).min(sensor_h.saturating_sub(side));
+            (x0, y0, x0 + side, y0 + side)
+        } else {
+            let (ax, ay) = to_sensor(start);
+            let (bx, by) = to_sensor(end);
+            let mut x0 = ax.min(bx);
+            let mut y0 = ay.min(by);
+            let mut x1 = ax.max(bx);
+            let mut y1 = ay.max(by);
+            let min_side = 8_u32.min(sensor_w).min(sensor_h).max(1);
+            if x1.saturating_sub(x0) < min_side {
+                x1 = (x0 + min_side).min(sensor_w);
+                x0 = x1.saturating_sub(min_side);
+            }
+            if y1.saturating_sub(y0) < min_side {
+                y1 = (y0 + min_side).min(sensor_h);
+                y0 = y1.saturating_sub(min_side);
+            }
+            (x0, y0, x1, y1)
+        };
+        if x_min >= x_max || y_min >= y_max {
+            return None;
+        }
+        Some(replay_analysis_ui::SpatialROIFilter {
+            x_min,
+            y_min,
+            x_max_exclusive: x_max,
+            y_max_exclusive: y_max,
+        })
     }
 }
 
@@ -715,6 +961,7 @@ pub(crate) async fn wait_for_supervisor_terminal(
     }
 }
 
+#[cfg(test)]
 async fn wait_for_owned_jobs_with_deadline(
     supervisor: &Supervisor,
     subscription: &SnapshotSubscription,
@@ -723,45 +970,107 @@ async fn wait_for_owned_jobs_with_deadline(
     timeout: Duration,
 ) -> bool {
     let mut job_subscription = jobs.subscribe();
+    wait_for_owned_jobs_with_subscription(
+        supervisor,
+        subscription,
+        jobs,
+        &mut job_subscription,
+        executor,
+        timeout,
+    )
+    .await
+}
+
+async fn wait_for_owned_jobs_with_subscription(
+    supervisor: &Supervisor,
+    subscription: &SnapshotSubscription,
+    jobs: &native_event_job::NativeEventJobManager,
+    job_subscription: &mut native_event_job::NativeEventJobSubscription,
+    executor: &BackgroundExecutor,
+    timeout: Duration,
+) -> bool {
     let mut timer = Box::pin(executor.timer(timeout));
+    let mut capture_open = true;
+    let mut job_open = true;
     loop {
         if !supervisor_is_active(supervisor) && !jobs.snapshot().status.is_active() {
             return true;
         }
-        let mut capture_changed = Box::pin(subscription.changed());
-        let mut job_changed = Box::pin(job_subscription.changed());
-        let changed = poll_fn(|cx| {
+        if !capture_open && !job_open {
+            return false;
+        }
+        let mut capture_changed = capture_open.then(|| Box::pin(subscription.changed()));
+        let mut job_changed = job_open.then(|| Box::pin(job_subscription.changed()));
+        enum WaitOutcome {
+            TimedOut,
+            Capture(bool),
+            Job(bool),
+        }
+        let outcome = poll_fn(|cx| {
             if timer.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(false);
+                return Poll::Ready(WaitOutcome::TimedOut);
             }
-            if let Poll::Ready(changed) = capture_changed.as_mut().poll(cx) {
-                return Poll::Ready(changed);
+            if let Some(future) = capture_changed.as_mut()
+                && let Poll::Ready(changed) = future.as_mut().poll(cx)
+            {
+                return Poll::Ready(WaitOutcome::Capture(changed));
             }
-            job_changed.as_mut().poll(cx)
+            if let Some(future) = job_changed.as_mut()
+                && let Poll::Ready(changed) = future.as_mut().poll(cx)
+            {
+                return Poll::Ready(WaitOutcome::Job(changed));
+            }
+            Poll::Pending
         })
         .await;
-        if !changed {
-            return !supervisor_is_active(supervisor) && !jobs.snapshot().status.is_active();
+        match outcome {
+            WaitOutcome::TimedOut => {
+                return !supervisor_is_active(supervisor) && !jobs.snapshot().status.is_active();
+            }
+            WaitOutcome::Capture(false) => capture_open = false,
+            WaitOutcome::Job(false) => job_open = false,
+            WaitOutcome::Capture(true) | WaitOutcome::Job(true) => {}
         }
+    }
+}
+
+fn apply_shutdown_action(
+    cleanup: &ShutdownCleanup,
+    window: Option<gpui::AnyWindowHandle>,
+    app: &mut App,
+) {
+    let action = cleanup.coordinator().borrow().action();
+    match action {
+        ShutdownAction::RemoveWindow => {
+            if let Some(window) = window {
+                let _ = window.update(app, |_, window, _| window.remove_window());
+            }
+        }
+        ShutdownAction::QuitApplication => app.quit(),
+        ShutdownAction::ReplyToAppKit(_) => native_termination::wake_termination_hook(),
+        ShutdownAction::None | ShutdownAction::Wait => {}
     }
 }
 
 fn apply_shutdown_settlement(
     cleanup: &ShutdownCleanup,
     settlement: ShutdownSettlement,
-    window: &mut Window,
+    window: Option<gpui::AnyWindowHandle>,
     app: &mut App,
 ) {
     let action = cleanup.coordinator().borrow().action();
     match action {
-        ShutdownAction::RemoveWindow => window.remove_window(),
-        ShutdownAction::QuitApplication => app.quit(),
-        ShutdownAction::ReplyToAppKit(_) => native_termination::wake_termination_hook(),
+        ShutdownAction::RemoveWindow
+        | ShutdownAction::QuitApplication
+        | ShutdownAction::ReplyToAppKit(_) => {
+            apply_shutdown_action(cleanup, window, app);
+        }
         ShutdownAction::None | ShutdownAction::Wait => {
             if settlement.outcome.rejected()
                 && !cleanup.coordinator().borrow().appkit_reply_pending()
+                && let Some(window) = window
             {
-                window.refresh();
+                let _ = window.update(app, |_, window, _| window.refresh());
             }
         }
     }
@@ -777,16 +1086,17 @@ fn begin_close_when_stopped(
     timeout: Duration,
 ) {
     let cleanup = ShutdownCleanup::new(supervisor, native_jobs, close_state.clone());
+    let window_handle = window.window_handle();
     match cleanup.begin(intent, timeout, std::time::Instant::now()) {
         ShutdownStart::Wait(wait) => {
             let generation = wait.generation();
             let executor = cx.background_executor().clone();
-            let task = window.spawn(cx, async move |cx| {
+            let task = cx.spawn(async move |cx| {
                 wait.wait(&executor).await;
-                let _ = cx.update(|window, app| {
+                cx.update(|app| {
                     if let Some(settlement) = cleanup.settle(generation, std::time::Instant::now())
                     {
-                        apply_shutdown_settlement(&cleanup, settlement, window, app);
+                        apply_shutdown_settlement(&cleanup, settlement, Some(window_handle), app);
                     }
                 });
             });
@@ -794,10 +1104,46 @@ fn begin_close_when_stopped(
         }
         ShutdownStart::Immediate { generation } => {
             if let Some(settlement) = cleanup.settle(generation, std::time::Instant::now()) {
-                apply_shutdown_settlement(&cleanup, settlement, window, cx);
+                apply_shutdown_settlement(&cleanup, settlement, Some(window_handle), cx);
             }
         }
-        ShutdownStart::Deferred { .. } | ShutdownStart::AlreadySettled => {}
+        ShutdownStart::AlreadySettled => {
+            apply_shutdown_action(&cleanup, Some(window_handle), cx);
+        }
+        ShutdownStart::Deferred { .. } => {}
+    }
+}
+
+fn begin_app_quit_without_window(cleanup: ShutdownCleanup, cx: &mut App) {
+    match cleanup.begin(
+        ShutdownIntent::QuitApplication,
+        native_termination::WINDOW_CLOSE_TIMEOUT,
+        std::time::Instant::now(),
+    ) {
+        ShutdownStart::Wait(wait) => {
+            let generation = wait.generation();
+            let executor = cx.background_executor().clone();
+            let coordinator = cleanup.coordinator().clone();
+            let task = cx.spawn(async move |cx| {
+                wait.wait(&executor).await;
+                cx.update(|app| {
+                    if let Some(settlement) = cleanup.settle(generation, std::time::Instant::now())
+                    {
+                        apply_shutdown_settlement(&cleanup, settlement, None, app);
+                    }
+                });
+            });
+            coordinator.borrow_mut().store_task(task);
+        }
+        ShutdownStart::Immediate { generation } => {
+            if let Some(settlement) = cleanup.settle(generation, std::time::Instant::now()) {
+                apply_shutdown_settlement(&cleanup, settlement, None, cx);
+            }
+        }
+        ShutdownStart::AlreadySettled => {
+            apply_shutdown_action(&cleanup, None, cx);
+        }
+        ShutdownStart::Deferred { .. } => {}
     }
 }
 
@@ -841,7 +1187,16 @@ impl SettingsShell {
     ) -> Result<(), String> {
         self.settings
             .update(cx, |settings, cx| {
-                settings.apply(accumulation, fit, output, None, window_size, None, None, cx)
+                settings.apply(
+                    settings::SettingsChanges {
+                        accumulation_ms: accumulation,
+                        fit_to_window: fit,
+                        output_dir: output,
+                        window_size,
+                        ..Default::default()
+                    },
+                    cx,
+                )
             })
             .map_err(|error| error.to_string())
     }
@@ -900,14 +1255,14 @@ impl PreviewRendererErrors {
 
 fn schedule_preview_retirement(
     window: &mut Window,
-    view_id: EntityId,
+    _view_id: EntityId,
     textures: std::rc::Rc<std::cell::RefCell<preview_texture::PreviewTextureKeeper>>,
     errors: std::rc::Rc<std::cell::RefCell<PreviewRendererErrors>>,
 ) {
     let Some(retired) = textures.borrow_mut().schedule_retirement() else {
         return;
     };
-    window.on_next_frame(move |window, cx| {
+    window.on_next_frame(move |window, _cx| {
         let result = window.drop_image(retired.image.clone());
         textures
             .borrow_mut()
@@ -916,7 +1271,6 @@ fn schedule_preview_retirement(
             Ok(()) => errors.borrow_mut().clear_release(),
             Err(error) => errors.borrow_mut().set_release(error.to_string()),
         }
-        cx.notify(view_id);
     });
 }
 
@@ -1296,19 +1650,29 @@ impl CaptureWindow {
             return;
         }
         self.status = "Choose a folder for new recordings…".into();
+        let selected = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose recording destination".into()),
+        });
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { Command::new("/usr/bin/osascript").args(["-e", r#"POSIX path of (choose folder with prompt "Choose recording destination")"#]).output() }).await;
+            let selection = selected.await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(output) if output.status.success() => {
-                        let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+                match selection {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 => {
                         {
                             let mut prefs = this
                                 .preferences
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            prefs.output_dir = path;
+                            if let Ok(changed) = prefs.changed(settings::SettingsChanges {
+                                output_dir: Some(paths[0].clone()),
+                                ..Default::default()
+                            }) {
+                                *prefs = changed;
+                            }
                         }
                         this.status = "Saving the new folder…".into();
                         let shared = this.preferences.clone();
@@ -1317,12 +1681,17 @@ impl CaptureWindow {
                             let _ = this.update(cx, |this, cx| { this.status = match result { Ok(()) => "Recordings will be saved in the new folder.".into(), Err(_) => "Folder changed, but the setting couldn't be saved. Open Settings to review it.".into() }; cx.notify(); });
                         }).detach();
                     }
-                    Ok(_) => this.status = "No folder chosen.".into(),
-                    Err(_) => this.status = "Couldn't open the folder picker. Try again.".into(),
+                    Ok(Ok(None)) => this.status = "No folder chosen.".into(),
+                    Ok(Err(_)) => {
+                        this.status = "Couldn't open the folder picker. Try again.".into()
+                    }
+                    Err(_) => this.status = "The folder picker closed. Try again.".into(),
+                    _ => this.status = "Choose one folder.".into(),
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn observe_settings(
@@ -1333,12 +1702,13 @@ impl CaptureWindow {
         self.settings_subscription = Some(cx.subscribe(
             settings,
             |this, _, _: &settings::SettingsChanged, cx| {
-                let theme = this
+                let (theme, centre_view) = this
                     .preferences
                     .lock()
-                    .map(|settings| settings.theme)
+                    .map(|settings| (settings.theme(), settings.default_centre_view()))
                     .unwrap_or_default();
                 cx.set_window_appearance(theme.appearance());
+                this.centre_view = centre_view;
                 let snapshot = this.supervisor.snapshot();
                 this.sync_replay_panel(&snapshot, cx);
                 cx.notify();
@@ -1489,7 +1859,7 @@ impl CaptureWindow {
     fn playback_shortcuts(&self) -> playback_shortcuts::PlaybackShortcuts {
         self.preferences
             .lock()
-            .map(|settings| settings.playback_shortcuts.clone())
+            .map(|settings| settings.playback_shortcuts().clone())
             .unwrap_or_default()
     }
 
@@ -1523,7 +1893,12 @@ impl CaptureWindow {
                 .preferences
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            preferences.fit_to_window = true;
+            if let Ok(changed) = preferences.changed(settings::SettingsChanges {
+                fit_to_window: Some(true),
+                ..Default::default()
+            }) {
+                *preferences = changed;
+            }
         }
         let shared = self.preferences.clone();
         cx.spawn(async move |this, cx| {
@@ -1595,7 +1970,7 @@ impl CaptureWindow {
 
     fn output_folder(&mut self, cx: &mut Context<'_, Self>) {
         let folder = match self.preferences.lock() {
-            Ok(preferences) => preferences.output_dir.clone(),
+            Ok(preferences) => preferences.output_dir().to_path_buf(),
             Err(_) => {
                 self.status = "Settings are unavailable. Open Settings to review them.".into();
                 cx.notify();
@@ -1639,11 +2014,17 @@ impl CaptureWindow {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    fn close_when_stopped(&mut self, window: &mut Window, cx: &mut App, intent: ShutdownIntent) {
+    fn prepare_shutdown(&mut self) {
         self.pending_launch = None;
         self.provenance.cancel();
         self.camera_discovery.cancel();
         self.camera_discovery_task = None;
+        self.idle_sleep_guard = None;
+        self.idle_sleep_task = None;
+    }
+
+    fn close_when_stopped(&mut self, window: &mut Window, cx: &mut App, intent: ShutdownIntent) {
+        self.prepare_shutdown();
         begin_close_when_stopped(
             self.supervisor.clone(),
             self.replay_analysis.read(cx).native_jobs(),
@@ -1710,6 +2091,29 @@ impl CaptureWindow {
         }
     }
 
+    fn sync_idle_sleep_guard(&mut self, cx: &mut Context<'_, Self>) {
+        if self.command_state.recording_active() != Some(true) {
+            self.idle_sleep_guard = None;
+            self.idle_sleep_task = None;
+            return;
+        }
+        if self.idle_sleep_guard.is_some() || self.idle_sleep_task.is_some() {
+            return;
+        }
+        self.idle_sleep_task = Some(cx.spawn(async move |this, cx| {
+            let task = cx.update(|cx| cx.prevent_idle_sleep("Recording in progress"));
+            let guard = task.await;
+            let _ = this.update(cx, |this, _| {
+                if let Ok(guard) = guard
+                    && this.command_state.recording_active() == Some(true)
+                {
+                    this.idle_sleep_guard = Some(guard);
+                }
+                this.idle_sleep_task = None;
+            });
+        }));
+    }
+
     fn start_recording(&mut self, cx: &mut Context<'_, Self>) {
         if self.reject_during_close(cx) {
             return;
@@ -1737,7 +2141,7 @@ impl CaptureWindow {
             }
         };
         let output = self.pending_recording_path.clone().unwrap_or_else(|| {
-            recording_policy::session_stem(&prefs.output_dir, started_at).with_extension("mcap")
+            recording_policy::session_stem(prefs.output_dir(), started_at).with_extension("mcap")
         });
         if output.exists() {
             self.status = format!(
@@ -1751,7 +2155,7 @@ impl CaptureWindow {
         match self.source {
             Source::Camera | Source::Synthetic => match self
                 .supervisor
-                .start_recording(output_path.clone(), prefs.accumulation_ms)
+                .start_recording(output_path.clone(), prefs.accumulation_ms())
             {
                 Ok(()) => {
                     self.pending_recording_path = None;
@@ -1801,7 +2205,7 @@ impl CaptureWindow {
                 let started_at = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default();
-                recording_policy::session_stem(&prefs.output_dir, started_at)
+                recording_policy::session_stem(prefs.output_dir(), started_at)
                     .with_extension("mcap")
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
@@ -1923,7 +2327,7 @@ impl CaptureWindow {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
                 let destination = match inline_name_edit::resolve_pending_destination(
-                    &prefs.output_dir,
+                    prefs.output_dir(),
                     &typed,
                     self.pending_recording_path.as_deref(),
                 ) {
@@ -2140,7 +2544,7 @@ impl CaptureWindow {
             }
         };
         let destination = self.pending_recording_path.clone().unwrap_or_else(|| {
-            recording_policy::session_stem(&prefs.output_dir, started_at).with_extension("mcap")
+            recording_policy::session_stem(prefs.output_dir(), started_at).with_extension("mcap")
         });
         if destination.exists() {
             self.status = format!(
@@ -2152,7 +2556,7 @@ impl CaptureWindow {
         }
         match self.supervisor.start_calibrated_recording(
             destination.display().to_string(),
-            prefs.accumulation_ms,
+            prefs.accumulation_ms(),
             HotPixelMaskSelection::Detected,
             true,
             false,
@@ -2399,9 +2803,11 @@ impl CaptureWindow {
         }
         self.replay_selection.toggle_looping();
         let looping = self.replay_selection.looping();
-        self.replay_analysis.update(cx, |panel, cx| {
-            panel.request_playback_loop(looping, cx);
-        });
+        if matches!(phase, Phase::Running) {
+            self.replay_analysis.update(cx, |panel, cx| {
+                panel.request_playback_loop(looping, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -2549,10 +2955,11 @@ impl CaptureWindow {
     }
 
     fn sync_replay_panel(&mut self, snapshot: &Snapshot, cx: &mut Context<'_, Self>) {
-        let (export_directory, playback_shortcuts) = match self.preferences.lock() {
+        let (export_directory, playback_shortcuts, developer_mode) = match self.preferences.lock() {
             Ok(settings) => (
-                settings.output_dir.clone(),
-                settings.playback_shortcuts.clone(),
+                settings.output_dir().to_path_buf(),
+                settings.playback_shortcuts().clone(),
+                settings.developer_mode(),
             ),
             Err(_) => {
                 self.status =
@@ -2583,20 +2990,27 @@ impl CaptureWindow {
         let panel = self.replay_analysis.clone();
         let supervisor = self.supervisor.clone();
         let replay_path = self.replay_selection.path().map(Path::to_path_buf);
-        panel.update(cx, |panel, cx| {
+        let desired_looping = self.replay_selection.looping();
+        let authoritative_looping = panel.update(cx, |panel, cx| {
             panel.set_supervisor(supervisor.clone());
+            panel.set_developer_mode(developer_mode, cx);
             panel.set_playback_shortcuts(playback_shortcuts, cx);
             panel.set_native_source_path(replay_path.clone(), cx);
             panel.set_host_context(host, cx);
             if let Some(ready) = snapshot.replay_analysis_ready.as_ref()
                 && panel.connected_generation() != Some(ready.generation)
             {
-                let _ = panel.accept_timeline_for_source(
+                let accepted = panel.accept_timeline_for_source(
                     ready.generation.0,
                     ready.generation,
                     ready.snapshot.clone(),
                     cx,
                 );
+                if accepted.is_ok_and(|accepted| accepted)
+                    && ready.snapshot.timeline.playback_loop != desired_looping
+                {
+                    panel.request_playback_loop(desired_looping, cx);
+                }
             }
             for event in supervisor.take_replay_analysis_events() {
                 match event {
@@ -2613,7 +3027,11 @@ impl CaptureWindow {
                 }
             }
             panel.dispatch_requests(&supervisor, cx);
+            panel.effective_playback_loop()
         });
+        if let Some(looping) = authoritative_looping {
+            self.replay_selection.set_looping(looping);
+        }
     }
 
     fn reject_during_close(&mut self, cx: &mut Context<'_, Self>) -> bool {
@@ -2762,7 +3180,7 @@ impl CaptureWindow {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let output = if source != Source::Replay {
-            recording_policy::session_stem(&prefs.output_dir, stamp).with_extension("mcap")
+            recording_policy::session_stem(prefs.output_dir(), stamp).with_extension("mcap")
         } else {
             PathBuf::new()
         };
@@ -2772,14 +3190,14 @@ impl CaptureWindow {
             Source::Camera => args.extend([
                 "camera".into(),
                 "--accumulation-ms".into(),
-                prefs.accumulation_ms.to_string(),
+                prefs.accumulation_ms().to_string(),
                 "--preview-fps".into(),
                 display.max_fps.to_string(),
             ]),
             Source::Synthetic => args.extend([
                 "synthetic".into(),
                 "--accumulation-ms".into(),
-                prefs.accumulation_ms.to_string(),
+                prefs.accumulation_ms().to_string(),
                 "--preview-fps".into(),
                 display.max_fps.to_string(),
             ]),
@@ -2792,7 +3210,7 @@ impl CaptureWindow {
                 };
                 args.extend(replay_worker_arguments(
                     path,
-                    prefs.accumulation_ms,
+                    prefs.accumulation_ms(),
                     display.max_fps,
                     playback,
                     looping,
@@ -2807,6 +3225,11 @@ impl CaptureWindow {
         };
         match self.supervisor.start_source(launch, Some(source)) {
             Ok(()) => {
+                if source == Source::Replay
+                    && let Some(path) = replay_path.as_ref()
+                {
+                    cx.add_recent_document(path);
+                }
                 self.command_state.begin_source(source);
                 self.output_path = output;
                 self.source = source;
@@ -2853,7 +3276,7 @@ fn setup_card(
     p: ui_design::Palette,
     output_folder_name: String,
     cx: &mut Context<'_, CaptureWindow>,
-) -> Div {
+) -> Stateful<Div> {
     let active = matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping);
     let connection = ui_design::CameraConnectionState::from_snapshot(s);
     let connection_color = connection.color(p);
@@ -2872,13 +3295,13 @@ fn setup_card(
             true,
         )
         .w_full()
-        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
         .track_focus(&capture.connection_focus_handle.clone())
         .aria_description("Open sensor, hot-pixel and display controls."),
         "camera-controls",
         capture.layout_observations.clone(),
     );
-    card(card_title("Setup"), p)
+    design_controls::titled_pane("setup-pane", "Setup", card_title("Setup"), p)
         .child(section_label("CAMERA HARDWARE", p))
         .child(
             div()
@@ -3077,15 +3500,13 @@ fn setup_card(
 impl Drop for CaptureWindow {
     fn drop(&mut self) {
         native_usb::remove();
-        self.camera_discovery.cancel();
-        self.camera_discovery_task = None;
+        self.prepare_shutdown();
         let supervisor = self.supervisor.clone();
         if matches!(
             supervisor.snapshot().phase,
             Phase::Starting | Phase::Running | Phase::Stopping
         ) {
             supervisor.stop();
-            // The supervisor worker owns bounded flush/kill/reap. Never wait on the UI thread.
         }
     }
 }
@@ -3093,6 +3514,11 @@ impl Drop for CaptureWindow {
 impl Render for CaptureWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let view_id = cx.entity_id();
+        let developer_mode = self
+            .preferences
+            .lock()
+            .map(|settings| settings.developer_mode())
+            .unwrap_or(false);
         if !self.show_event_view {
             self.preview_textures.borrow_mut().record_painted(None);
             schedule_preview_retirement(
@@ -3145,10 +3571,10 @@ impl Render for CaptureWindow {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         let output_folder_name = preferences
-            .output_dir
+            .output_dir()
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| preferences.output_dir.display().to_string());
+            .unwrap_or_else(|| preferences.output_dir().display().to_string());
         let preview_frame = if !active || !self.show_event_view {
             None
         } else if self.command_state.preview_paused() == Some(true) {
@@ -3394,28 +3820,26 @@ impl Render for CaptureWindow {
                     ))
                 },
             );
-        status_row = status_row.when(
-            self.source == Source::Replay
-                && s.replay_analysis_ready.is_none()
-                && matches!(s.phase, Phase::Starting | Phase::Running),
-            |row| {
-                row.child(observe_layout(
-                    button(
-                        "replace-replay",
-                        "Open Another…",
-                        p,
-                        false,
-                        cx.listener(|this, _, _, cx| this.open_recording(cx)),
-                        !self.close_state.borrow().blocks_actions(),
-                    )
-                    .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
-                    .px_3()
-                    .aria_description("Choose a different recording while this one loads."),
+        let open_another_replay_visible = self.source == Source::Replay
+            && s.replay_analysis_ready.is_none()
+            && matches!(s.phase, Phase::Starting | Phase::Running);
+        status_row = status_row.when(open_another_replay_visible, |row| {
+            row.child(observe_layout(
+                button(
                     "replace-replay",
-                    self.layout_observations.clone(),
-                ))
-            },
-        );
+                    "Open Another…",
+                    p,
+                    false,
+                    cx.listener(|this, _, _, cx| this.open_recording(cx)),
+                    !self.close_state.borrow().blocks_actions(),
+                )
+                .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
+                .px_3()
+                .aria_description("Choose a different recording while this one loads."),
+                "replace-replay",
+                self.layout_observations.clone(),
+            ))
+        });
         let camera_choice = observe_layout(
             source_choice(
                 "source-camera",
@@ -3465,7 +3889,7 @@ impl Render for CaptureWindow {
                 connect_camera_enabled,
             )
             .w_full()
-            .min_h(px(ui_design::CONTROL_MIN_HEIGHT))
+            .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
             .aria_description(
                 "Checks the USB connection and starts the camera preview when exactly one supported camera is connected.",
             ),
@@ -3479,7 +3903,7 @@ impl Render for CaptureWindow {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(ui_design::RAIL_CONTROL_GAP))
+            .gap(rems(ui_design::RAIL_CONTROL_GAP_REM))
             .child(camera_choice)
             .child(synthetic_choice)
             .child(replay_choice);
@@ -3487,7 +3911,7 @@ impl Render for CaptureWindow {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(ui_design::RAIL_CONTROL_GAP))
+            .gap(rems(ui_design::RAIL_CONTROL_GAP_REM))
             .child(connect_camera)
             .when_some(attach_prompt, |group, notice| {
                 group.child(observe_layout(
@@ -3503,7 +3927,7 @@ impl Render for CaptureWindow {
                         .gap_1()
                         .p_2()
                         .rounded_md()
-                        .border_1()
+                        .border(rems(0.0625))
                         .border_color(rgb(p.accent))
                         .bg(rgb(p.inset))
                         .child(
@@ -3532,7 +3956,7 @@ impl Render for CaptureWindow {
                 cx.listener(|this, _, _, cx| this.activate_primary(cx)),
                 primary_enabled,
             )
-            .min_h(px(ui_design::PRIMARY_CONTROL_MIN_HEIGHT))
+            .min_h(rems(ui_design::PRIMARY_CONTROL_MIN_HEIGHT_REM))
             .w_full()
             .px_4()
             .font_weight(FontWeight::SEMIBOLD)
@@ -3580,7 +4004,7 @@ impl Render for CaptureWindow {
                 record_enabled,
             )
             .w_full()
-            .min_h(px(ui_design::PRIMARY_CONTROL_MIN_HEIGHT))
+            .min_h(rems(ui_design::PRIMARY_CONTROL_MIN_HEIGHT_REM))
             .font_weight(FontWeight::SEMIBOLD)
             .aria_description(if recording_live {
                 "Stops the active recording and saves it. The preview keeps running."
@@ -3645,7 +4069,7 @@ impl Render for CaptureWindow {
                     actions.open_recording.is_enabled(),
                 )
                 .w_full()
-                .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+                .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
                 .aria_description(
                     "Choose an MCAP or raw EVT3 recording. Replay starts from the beginning; the source file stays unchanged.",
                 )
@@ -3667,7 +4091,7 @@ impl Render for CaptureWindow {
                 cx.listener(|this, _, _, cx| this.replay_from_start(cx)),
                 actions.replay_restart.is_enabled(),
             )
-            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+            .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
             .aria_description("Start the loaded recording again from the beginning."),
             "replay-from-start",
             self.layout_observations.clone(),
@@ -3701,7 +4125,7 @@ impl Render for CaptureWindow {
                 actions.focus.is_enabled(),
             )
             .w_full()
-            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+            .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
             .aria_description(
                 "Hides both rails and the replay timeline so the preview fills the window. Escape returns.",
             ),
@@ -3720,7 +4144,7 @@ impl Render for CaptureWindow {
                 }),
                 true,
             )
-            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+            .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
             .aria_description("Returns to the source rail, replay timeline and inspection rail."),
             "preview-focus-exit",
             self.layout_observations.clone(),
@@ -3740,21 +4164,14 @@ impl Render for CaptureWindow {
                 })
                 .into_any_element()
         });
-        let top_bar = div()
-            .id("capture-toolbar")
+        let top_bar = design_controls::pane("capture-toolbar", "Session header", p)
             .role(Role::Toolbar)
-            .aria_label("Session header")
-            .w_full()
-            .flex()
+            .flex_row()
             .flex_wrap()
             .items_center()
             .gap_2()
             .px_3()
             .py_2()
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.border))
-            .rounded_lg()
             .child(status_row)
             .when_some(self.layout_observations.clone(), |bar, observations| {
                 bar.child(layout_marker("capture-toolbar", observations))
@@ -3769,47 +4186,98 @@ impl Render for CaptureWindow {
         let preview_errors = self.preview_errors.clone();
         let preview_view = self.preview_view.clone();
         let canvas_frame = preview_frame.clone();
-        let preview_zoom_percent = (self.preview_view.borrow().zoom * 100.0).round() as u32;
-        let preview_legend = div()
-            .flex()
-            .flex_wrap()
-            .gap_4()
-            .text_size(rems(ui_design::CAPTION_TEXT_REM))
-            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-            .text_color(rgb(p.secondary))
-            .child("ON · orange")
-            .child("OFF · cyan");
         let preview_caption = if let Some(frame) = canvas_frame.as_ref() {
             format!("{}×{} sensor", frame.sensor_width, frame.sensor_height)
-        } else if s.phase == Phase::Error {
-            "Preview unavailable".to_owned()
-        } else if !active {
-            ui_design::source_prompt(self.selected_source).to_owned()
         } else {
-            "Waiting for events…".to_owned()
+            String::new()
         };
         let preview_title = div()
             .w_full()
-            .min_w(px(0.))
+            .min_w(rems(0.0))
             .flex()
-            .flex_col()
-            .gap_1()
-            .child(card_title("Event preview"))
+            .items_start()
+            .justify_between()
+            .gap_2()
             .child(
-                ui_design::single_line(preview_caption)
-                    .text_size(rems(ui_design::CAPTION_TEXT_REM))
-                    .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                    .text_color(rgb(p.secondary)),
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(card_title(match self.centre_view {
+                        CentreView::Events => "Event preview",
+                        CentreView::Split => "Events + piezo contact",
+                        CentreView::Piezo => "Piezo contact",
+                    }))
+                    .when(!preview_caption.is_empty(), |column| {
+                        column.child(
+                            ui_design::single_line(preview_caption)
+                                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(p.secondary)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        button(
+                            "centre-view-events",
+                            "Events",
+                            p,
+                            self.centre_view == CentreView::Events,
+                            cx.listener(|this, _, _, cx| {
+                                this.centre_view = CentreView::Events;
+                                cx.notify();
+                            }),
+                            true,
+                        )
+                        .aria_label("Show event preview")
+                        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM)),
+                    )
+                    .child(
+                        button(
+                            "centre-view-split",
+                            "Split",
+                            p,
+                            self.centre_view == CentreView::Split,
+                            cx.listener(|this, _, _, cx| {
+                                this.centre_view = CentreView::Split;
+                                cx.notify();
+                            }),
+                            true,
+                        )
+                        .aria_label("Show event preview above piezo contact graph")
+                        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM)),
+                    )
+                    .child(
+                        button(
+                            "centre-view-piezo",
+                            "Contact",
+                            p,
+                            self.centre_view == CentreView::Piezo,
+                            cx.listener(|this, _, _, cx| {
+                                this.centre_view = CentreView::Piezo;
+                                cx.notify();
+                            }),
+                            true,
+                        )
+                        .aria_label("Show piezo contact timing graph full pane")
+                        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM)),
+                    ),
             );
-        let preview_footer = div()
-            .w_full()
-            .min_w_0()
-            .flex()
+        let preview_footer = design_controls::pane("preview-footer", "Preview actions", p)
+            .flex_row()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
-            .child(preview_legend)
+            .px_3()
+            .py_2()
             .when(self.source != Source::Replay, |footer| {
                 footer.child(button(
                     "toggle-preview",
@@ -3821,45 +4289,502 @@ impl Render for CaptureWindow {
                         && self.command_state.preview_action_available(),
                 ))
             });
-        let preview = card(preview_title, p)
+        let piezo_frame = s.piezo_frame.clone();
+        let piezo_stats = piezo_frame.as_ref().map(|frame| frame.stats);
+        let piezo_view_state = self.piezo_view.clone();
+        {
+            let mut view = piezo_view_state.borrow_mut();
+            if let Some(frame) = &piezo_frame {
+                view.frame_start_us = frame.window_start_us;
+                view.frame_end_us = frame.window_end_us;
+            }
+        }
+        let piezo_viewport = piezo_view_state.borrow().viewport;
+        let piezo_hover_text = {
+            let hover_us = piezo_view_state.borrow().pointer.hover_us();
+            hover_us.and_then(|hover_us| {
+                let frame = piezo_frame.as_ref()?;
+                let bucket = frame.buckets.iter().find(|bucket| {
+                    hover_us >= bucket.start_us
+                        && hover_us < bucket.start_us + piezo_graph::BUCKET_US
+                })?;
+                Some(format!(
+                    "{:.1} mV · {:.1}–{:.1} mV · {:.2} s",
+                    bucket.median_mv,
+                    bucket.q1_mv,
+                    bucket.q3_mv,
+                    (bucket.start_us - frame.window_start_us) as f32 / 1_000_000.0
+                ))
+            })
+        };
+        let piezo_phase_text = match s
+            .diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.piezo.phase)
+        {
+            Some(capture_protocol::wire::PiezoPhase::Streaming) => "Streaming".to_owned(),
+            Some(capture_protocol::wire::PiezoPhase::Connecting) => "Connecting".to_owned(),
+            Some(capture_protocol::wire::PiezoPhase::Failed) => "Failed".to_owned(),
+            Some(capture_protocol::wire::PiezoPhase::Absent) | None => {
+                if piezo_frame.is_none() {
+                    "No piezo device".to_owned()
+                } else {
+                    "Receiving samples".to_owned()
+                }
+            }
+            _ => "Unknown".to_owned(),
+        };
+        let piezo_metrics = {
+            let stats = piezo_stats;
+            let value = |mv: f32| match stats {
+                Some(_) => format!("{mv:.1} mV"),
+                None => "—".to_owned(),
+            };
+            design_controls::pane("piezo-metrics", "Piezo contact metrics", p)
+                .pt_3()
+                .px_3()
+                .pb_3()
+                .gap_2()
+                .child(section_label("PIEZO CONTACT", p))
+                .child(ui_design::label_value_row(
+                    "Status",
+                    piezo_phase_text.clone(),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Median",
+                    value(stats.map_or(0.0, |stats| stats.median_mv)),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Minimum",
+                    value(stats.map_or(0.0, |stats| stats.min_mv)),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Maximum",
+                    value(stats.map_or(0.0, |stats| stats.max_mv)),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Samples",
+                    match stats {
+                        Some(stats) => format!("{}", stats.samples),
+                        None => "0".to_owned(),
+                    },
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Span",
+                    match stats {
+                        Some(stats) => format!("{:.2} s", stats.duration_s),
+                        None => "—".to_owned(),
+                    },
+                    p,
+                ))
+                .child(quiet_caption(
+                    "Pin voltage in the last 10 s. No divider applied; device clock, not aligned to the sensor clock.",
+                    p,
+                ))
+        };
+        let piezo_canvas_frame = piezo_frame.clone();
+        let piezo_bg = p.inset;
+        let piezo_border = p.border;
+        let piezo_accent = p.accent;
+        let piezo_danger = p.danger;
+        let piezo_contact_overlay = design_controls::focusable_pane(
+            "piezo-contact-view",
+            "Piezo contact graph",
+            p,
+            &self.piezo_focus_handle,
+            cx,
+        )
+        .bg(rgb(p.inset))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            let Some(action) = PiezoKeyAction::from_keystroke(&event.keystroke) else {
+                return;
+            };
+            match action {
+                PiezoKeyAction::CycleCentreView => {
+                    this.centre_view = this.centre_view.toggled();
+                }
+                PiezoKeyAction::ExitFocusMode => {
+                    if !this.preview_focus_mode {
+                        return;
+                    }
+                    this.preview_focus_mode = false;
+                }
+                PiezoKeyAction::ZoomIn => {
+                    this.piezo_view.borrow_mut().zoom_at_fraction(0.5, 1.25);
+                }
+                PiezoKeyAction::ZoomOut => {
+                    this.piezo_view.borrow_mut().zoom_at_fraction(0.5, 0.8);
+                }
+                PiezoKeyAction::ResetView => {
+                    this.piezo_view.borrow_mut().viewport.reset();
+                }
+                PiezoKeyAction::PanLeft | PiezoKeyAction::PanRight => {
+                    let mut view = this.piezo_view.borrow_mut();
+                    let (start, end) = view.visible_window();
+                    let delta = ((end - start) / 10) as i64;
+                    let frame = (view.frame_start_us, view.frame_end_us);
+                    let signed = if action == PiezoKeyAction::PanLeft {
+                        -delta
+                    } else {
+                        delta
+                    };
+                    view.viewport.pan_by(frame.0, frame.1, signed);
+                }
+            }
+            cx.notify();
+            cx.stop_propagation();
+        }))
+        .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+            let mut view = this.piezo_view.borrow_mut();
+            let (visible_start, visible_end) = view.visible_window();
+            let span = (visible_end - visible_start) as f32;
+            if span <= 0.0 {
+                return;
+            }
+            let fraction = match view.time_at_x(f32::from(event.position.x)) {
+                Some(time_us) => ((time_us - visible_start) as f32 / span).clamp(0.0, 1.0),
+                None => 0.5,
+            };
+            let amount = match event.delta {
+                ScrollDelta::Pixels(delta) => f32::from(delta.y) * 0.01,
+                ScrollDelta::Lines(delta) => delta.y * 0.12,
+            };
+            view.zoom_at_fraction(fraction, (-amount).exp2());
+            cx.notify();
+            cx.stop_propagation();
+        }))
+        .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+            this.piezo_view
+                .borrow_mut()
+                .zoom_at_fraction(0.5, (1.0 + event.delta).max(0.1));
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                this.piezo_focus_handle.focus(window, cx);
+                this.piezo_view.borrow_mut().pointer = PiezoPointerState::Dragging {
+                    origin_x_px: f32::from(event.position.x),
+                    origin_y_px: f32::from(event.position.y),
+                };
+            }),
+        )
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            let pos_x = f32::from(event.position.x);
+            let pos_y = f32::from(event.position.y);
+            let changed = {
+                let mut view = this.piezo_view.borrow_mut();
+                match view.pointer {
+                    PiezoPointerState::Dragging { origin_x_px, .. } => {
+                        view.pan_pixels(pos_x - origin_x_px);
+                        view.pointer = PiezoPointerState::Dragging {
+                            origin_x_px: pos_x,
+                            origin_y_px: pos_y,
+                        };
+                        true
+                    }
+                    PiezoPointerState::Idle { hover_us } => {
+                        let hover = view.time_at_x(pos_x);
+                        let changed = hover_us != hover;
+                        view.pointer = PiezoPointerState::Idle { hover_us: hover };
+                        changed
+                    }
+                }
+            };
+            if changed {
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseUpEvent, _, _| {
+                let mut view = this.piezo_view.borrow_mut();
+                view.pointer = PiezoPointerState::Idle {
+                    hover_us: view.time_at_x(f32::from(event.position.x)),
+                };
+            }),
+        )
+        .on_mouse_exit(cx.listener(|this, _, _, cx| {
+            let mut view = this.piezo_view.borrow_mut();
+            if view.pointer.hover_us().is_some() {
+                view.pointer = PiezoPointerState::Idle { hover_us: None };
+                drop(view);
+                cx.notify();
+            }
+        }))
+        .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+            if event.click_count() >= 2 {
+                this.piezo_view.borrow_mut().viewport.reset();
+                cx.notify();
+            }
+        }))
+        .when(self.centre_view == CentreView::Piezo, |overlay| {
+            overlay.flex_1().min_h(rems(0.0))
+        })
+        .when(self.centre_view == CentreView::Split, |overlay| {
+            overlay.flex_none().h(relative(0.45))
+        })
+        .child(
+            div()
+                .px_3()
+                .py_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(rems(ui_design::BODY_TEXT_REM))
+                        .line_height(rems(ui_design::BODY_LINE_HEIGHT_REM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text))
+                        .child("Piezo contact"),
+                )
+                .child(
+                    div()
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child(piezo_hover_text.unwrap_or(piezo_phase_text)),
+                ),
+        )
+        .child(
+            div().relative().flex_1().min_h(rems(0.0)).child(
+                canvas(
+                    move |_, _, _| {},
+                    move |bounds, _, window, _cx| {
+                        window.paint_quad(gpui::quad(
+                            bounds,
+                            gpui::Corners::all(px(0.)),
+                            rgb(piezo_bg),
+                            gpui::Edges::all(px(0.)),
+                            gpui::rgba(0x0000_0000),
+                            gpui::BorderStyle::Solid,
+                        ));
+                        piezo_view_state.borrow_mut().bounds = Some(bounds);
+                        let Some(frame) = piezo_canvas_frame.as_ref() else {
+                            return;
+                        };
+                        let width: f32 = bounds.size.width.into();
+                        let height: f32 = bounds.size.height.into();
+                        let plot_width = width - 2.0 * PIEZO_PLOT_PAD_PX;
+                        let plot_height = height - 2.0 * PIEZO_PLOT_PAD_PX;
+                        if plot_width <= 0.0 || plot_height <= 0.0 {
+                            return;
+                        }
+                        let (visible_start, visible_end) = piezo_viewport
+                            .visible_window(frame.window_start_us, frame.window_end_us);
+                        let visible_span = (visible_end - visible_start) as f32;
+                        if visible_span <= 0.0 {
+                            return;
+                        }
+                        let cache_hit = {
+                            let view = piezo_view_state.borrow();
+                            view.cached_frame_sequence == frame.sequence
+                                && view.cached_visible_start_us == visible_start
+                                && view.cached_visible_end_us == visible_end
+                                && !view.cached_buckets.is_empty()
+                        };
+                        if !cache_hit {
+                            let mut view = piezo_view_state.borrow_mut();
+                            view.cached_buckets = frame
+                                .buckets
+                                .iter()
+                                .copied()
+                                .filter(|bucket| {
+                                    bucket.start_us + piezo_graph::BUCKET_US > visible_start
+                                        && bucket.start_us < visible_end
+                                })
+                                .collect();
+                            view.cached_data_min_mv = view
+                                .cached_buckets
+                                .iter()
+                                .map(|bucket| bucket.min_mv)
+                                .fold(f32::MAX, f32::min);
+                            view.cached_data_max_mv = view
+                                .cached_buckets
+                                .iter()
+                                .map(|bucket| bucket.max_mv)
+                                .fold(f32::MIN, f32::max);
+                            view.cached_frame_sequence = frame.sequence;
+                            view.cached_visible_start_us = visible_start;
+                            view.cached_visible_end_us = visible_end;
+                        }
+                        let cached_view = piezo_view_state.borrow();
+                        if cached_view.cached_buckets.is_empty() {
+                            return;
+                        }
+                        let data_min = cached_view.cached_data_min_mv;
+                        let data_max = cached_view.cached_data_max_mv;
+                        let range_pad = (data_max - data_min).max(1.0) * 0.12;
+                        let y_min = data_min - range_pad;
+                        let y_max = data_max + range_pad;
+                        let y_for = |mv: f32| -> f32 {
+                            f32::from(bounds.origin.y)
+                                + PIEZO_PLOT_PAD_PX
+                                + (1.0 - (mv - y_min) / (y_max - y_min)) * plot_height
+                        };
+                        let x_for = |start_us: u64| -> f32 {
+                            f32::from(bounds.origin.x)
+                                + PIEZO_PLOT_PAD_PX
+                                + ((start_us.saturating_sub(visible_start) as f32) / visible_span)
+                                    * plot_width
+                        };
+                        for fraction in [0.25f32, 0.5, 0.75] {
+                            window.paint_quad(gpui::quad(
+                                Bounds::new(
+                                    point(
+                                        bounds.origin.x + px(PIEZO_PLOT_PAD_PX),
+                                        px(y_for(y_min + (y_max - y_min) * fraction)),
+                                    ),
+                                    size(px(plot_width), px(1.)),
+                                ),
+                                gpui::Corners::all(px(0.)),
+                                rgb(piezo_border).opacity(0.45),
+                                gpui::Edges::all(px(0.)),
+                                gpui::rgba(0x0000_0000),
+                                gpui::BorderStyle::Solid,
+                            ));
+                        }
+                        let bucket_width =
+                            plot_width * piezo_graph::BUCKET_US as f32 / visible_span;
+                        let stride = if bucket_width >= 1.0 {
+                            1
+                        } else {
+                            (1.0 / bucket_width).ceil() as usize
+                        };
+                        let quad_width = (bucket_width * stride as f32).max(1.0);
+                        let mut median_line = PathBuilder::stroke(px(2.));
+                        let mut first_point = true;
+                        for bucket in cached_view.cached_buckets.iter().step_by(stride) {
+                            let x = x_for(bucket.start_us);
+                            window.paint_quad(gpui::quad(
+                                Bounds::new(
+                                    point(px(x), px(y_for(bucket.q3_mv))),
+                                    size(
+                                        px(quad_width),
+                                        px(y_for(bucket.q1_mv) - y_for(bucket.q3_mv)),
+                                    ),
+                                ),
+                                gpui::Corners::all(px(0.)),
+                                rgb(piezo_accent).opacity(0.3),
+                                gpui::Edges::all(px(0.)),
+                                gpui::rgba(0x0000_0000),
+                                gpui::BorderStyle::Solid,
+                            ));
+                            let center_x = x + quad_width / 2.0;
+                            window.paint_quad(gpui::quad(
+                                Bounds::new(
+                                    point(px(center_x - 0.5), px(y_for(bucket.max_mv))),
+                                    size(px(1.), px(y_for(bucket.min_mv) - y_for(bucket.max_mv))),
+                                ),
+                                gpui::Corners::all(px(0.)),
+                                rgb(piezo_accent).opacity(0.45),
+                                gpui::Edges::all(px(0.)),
+                                gpui::rgba(0x0000_0000),
+                                gpui::BorderStyle::Solid,
+                            ));
+                            if first_point {
+                                median_line
+                                    .move_to(point(px(center_x), px(y_for(bucket.median_mv))));
+                                first_point = false;
+                            }
+                            median_line.line_to(point(px(center_x), px(y_for(bucket.median_mv))));
+                        }
+                        if let Ok(path) = median_line.build() {
+                            window.paint_path(path, rgb(piezo_accent));
+                        }
+                        for &index in &frame.onsets {
+                            let Some(bucket) = frame.buckets.get(index) else {
+                                continue;
+                            };
+                            if bucket.start_us + piezo_graph::BUCKET_US <= visible_start
+                                || bucket.start_us >= visible_end
+                            {
+                                continue;
+                            }
+                            let x = x_for(bucket.start_us);
+                            window.paint_quad(gpui::quad(
+                                Bounds::new(
+                                    point(px(x), bounds.origin.y + px(PIEZO_PLOT_PAD_PX)),
+                                    size(px(2.), px(18.)),
+                                ),
+                                gpui::Corners::all(px(0.)),
+                                rgb(piezo_danger),
+                                gpui::Edges::all(px(0.)),
+                                gpui::rgba(0x0000_0000),
+                                gpui::BorderStyle::Solid,
+                            ));
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            ),
+        );
+        let preview = div()
             .id("preview-card")
+            .debug_selector(|| "preview-card".to_owned())
             .relative()
+            .flex()
+            .flex_col()
+            .gap_2()
             .flex_1()
-            .min_h(px(ui_design::MIN_PREVIEW_HEIGHT))
+            .min_h(rems(ui_design::MIN_PREVIEW_HEIGHT_REM))
             .when(!layout.rails, |preview| {
                 preview
-                    .py_2()
                     .gap_2()
-                    .min_h(px(ui_design::MIN_PREVIEW_HEIGHT))
+                    .min_h(rems(ui_design::MIN_PREVIEW_HEIGHT_REM))
                     .flex_shrink_0()
             })
-            .when(focus_mode, |preview| preview.p_2().gap_0())
+            .when(focus_mode, |preview| preview.p_2().gap_2())
+            .child(
+                design_controls::pane("preview-title-pane", "Preview", p)
+                    .flex_row()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .child(preview_title),
+            )
             .child(
                 div()
-                    .id("event-image")
+                    .id("preview-panes")
+                    .debug_selector(|| "preview-panes".to_owned())
                     .relative()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .flex_1()
-                    .min_h(px(if layout.rails && !focus_mode {
+                    .min_h(rems(if layout.rails && !focus_mode {
                         0.0
                     } else {
-                        ui_design::MIN_PREVIEW_HEIGHT + 2.0 * ui_design::PREVIEW_PANE_BORDER
+                        ui_design::MIN_PREVIEW_HEIGHT_REM + 2.0 * ui_design::PREVIEW_PANE_BORDER_REM
                     }))
                     .when(!layout.rails, |image| image.flex_shrink_0())
                     .w_full()
-                    .bg(rgb(p.inset))
-                    .rounded_md()
-                    .overflow_hidden()
-                    .track_focus(&self.preview_focus_handle)
-                    .focus(|style| style.bg(rgb(p.surface)))
-                    .border_2()
-                    .border_color(rgb(p.inset))
-                    .focus(|style| style.border_color(rgb(p.accent)))
-                    .role(Role::Group)
-                    .aria_label("Event preview")
-                    .aria_description(
-                        "Scroll or pinch to zoom, drag to pan, double-click to fit. Use plus, minus, zero or arrow keys when focused.",
-                    )
-                    .cursor_pointer()
+                    .when(self.centre_view != CentreView::Piezo, |panes| {
+                        panes.child(
+                            design_controls::focusable_pane(
+                                "event-image",
+                                "Event preview",
+                                p,
+                                &self.preview_focus_handle,
+                                cx,
+                            )
+                            .relative()
+                            .flex_1()
+                            .min_h(rems(0.0))
+                            .w_full()
+                            .bg(rgb(p.inset))
+                            .aria_description(
+                                "Scroll or pinch to zoom, drag to pan, double-click to fit. Use plus, minus, zero or arrow keys when focused. Press C to cycle events only, split events with piezo contact graph, and piezo contact only.",
+                            )
+                            .cursor_pointer()
                     .on_scroll(cx.listener(
                         |this, event: &gpui::ScrollEvent, _, cx| {
                             let Some(bounds) = this.preview_view.borrow().bounds else {
@@ -3891,9 +4816,14 @@ impl Render for CaptureWindow {
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.preview_focus_handle.focus(window, cx);
-                            if this.preview_view.borrow().zoom > event_view::MIN_ZOOM {
-                                this.preview_view.borrow_mut().drag_origin =
-                                    Some((f32::from(event.position.x), f32::from(event.position.y)));
+                            let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                            if this.source == Source::Replay && event.modifiers.shift {
+                                let mut view = this.preview_view.borrow_mut();
+                                view.drag_origin = None;
+                                view.roi_drag = Some((pos, pos));
+                                cx.notify();
+                            } else if this.preview_view.borrow().zoom > event_view::MIN_ZOOM {
+                                this.preview_view.borrow_mut().drag_origin = Some(pos);
                             }
                         }),
                     )
@@ -3901,22 +4831,33 @@ impl Render for CaptureWindow {
                         if !event.dragging() {
                             return;
                         }
-                        let previous = this
-                            .preview_view
-                            .borrow_mut()
-                            .drag_origin
-                            .replace((f32::from(event.position.x), f32::from(event.position.y)));
+                        let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                        {
+                            let mut view = this.preview_view.borrow_mut();
+                            if let Some((_, current)) = view.roi_drag.as_mut() {
+                                *current = pos;
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        let previous = this.preview_view.borrow_mut().drag_origin.replace(pos);
                         if let Some(previous) = previous {
-                            this.pan_preview(
-                                f32::from(event.position.x) - previous.0,
-                                f32::from(event.position.y) - previous.1,
-                                cx,
-                            );
+                            this.pan_preview(pos.0 - previous.0, pos.1 - previous.1, cx);
                         }
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
+                            let roi_drag = this.preview_view.borrow_mut().roi_drag.take();
+                            if let Some((start, end)) = roi_drag {
+                                let roi = this.preview_view.borrow().screen_box_to_roi(start, end);
+                                if let Some(roi) = roi {
+                                    this.replay_analysis
+                                        .update(cx, |panel, cx| panel.set_spatial_roi(roi, cx));
+                                }
+                                cx.notify();
+                                return;
+                            }
                             this.preview_view.borrow_mut().drag_origin = None;
                             cx.notify();
                         }),
@@ -3941,26 +4882,36 @@ impl Render for CaptureWindow {
                         } else {
                             40.0
                         };
-                        match event.keystroke.key.as_str() {
-                            "escape" if this.preview_focus_mode => {
+                        let Some(action) =
+                            PreviewKeyAction::from_keystroke(&event.keystroke)
+                        else {
+                            return;
+                        };
+                        match action {
+                            PreviewKeyAction::ExitFocusMode => {
+                                if !this.preview_focus_mode {
+                                    return;
+                                }
                                 this.preview_focus_mode = false;
                                 cx.notify();
                             }
-                            "space" => this.toggle_preview(cx),
-                            "+" | "=" => this.zoom_preview(1.25, None, cx),
-                            "-" | "_" => this.zoom_preview(0.8, None, cx),
-                            "0" => this.fit_preview(cx),
-                            "left" => this.pan_preview(step, 0.0, cx),
-                            "right" => this.pan_preview(-step, 0.0, cx),
-                            "up" => this.pan_preview(0.0, step, cx),
-                            "down" => this.pan_preview(0.0, -step, cx),
-                            _ => return,
+                            PreviewKeyAction::TogglePreview => this.toggle_preview(cx),
+                            PreviewKeyAction::ZoomIn => this.zoom_preview(1.25, None, cx),
+                            PreviewKeyAction::ZoomOut => this.zoom_preview(0.8, None, cx),
+                            PreviewKeyAction::FitView => this.fit_preview(cx),
+                            PreviewKeyAction::CycleCentreView => {
+                                this.centre_view = this.centre_view.toggled();
+                            }
+                            PreviewKeyAction::PanLeft => this.pan_preview(step, 0.0, cx),
+                            PreviewKeyAction::PanRight => this.pan_preview(-step, 0.0, cx),
+                            PreviewKeyAction::PanUp => this.pan_preview(0.0, step, cx),
+                            PreviewKeyAction::PanDown => this.pan_preview(0.0, -step, cx),
                         }
                         cx.stop_propagation();
                     }))
                     .child(
                         canvas(
-                            move |_, _, _| {},
+                                        move |_, _, _| {},
                             move |bounds, _, window, cx| {
                                 let target = preview_textures
                                     .borrow()
@@ -3979,7 +4930,7 @@ impl Render for CaptureWindow {
                                     let mut view = preview_view.borrow_mut();
                                     view.bounds = Some(bounds);
                                     view.frame_size = Some((frame.sensor_width, frame.sensor_height));
-                                    view.fit_to_window = preferences.fit_to_window;
+                                    view.fit_to_window = preferences.fit_to_window();
                                     view.clamp();
                                     let Some(base) = view.base_rect(bounds) else {
                                         return;
@@ -4007,6 +4958,58 @@ impl Render for CaptureWindow {
                                         false,
                                     ) {
                                         Ok(()) => {
+                                            if preview_source == Source::Replay
+                                                && frame.sensor_width > 0
+                                                && frame.sensor_height > 0
+                                            {
+                                                let overlay_roi = {
+                                                    let view = preview_view.borrow();
+                                                    view.roi_drag.and_then(|(start, end)| {
+                                                        view.screen_box_to_roi(start, end)
+                                                    })
+                                                }
+                                                .or_else(|| {
+                                                    replay_analysis
+                                                        .read(cx)
+                                                        .active_spatial_roi_filter()
+                                                });
+                                                if let Some(roi) = overlay_roi
+                                                    && !(roi.x_min == 0
+                                                        && roi.y_min == 0
+                                                        && roi.x_max_exclusive
+                                                            >= frame.sensor_width
+                                                        && roi.y_max_exclusive
+                                                            >= frame.sensor_height)
+                                                {
+                                                    let sx =
+                                                        rect.width / frame.sensor_width as f32;
+                                                    let sy =
+                                                        rect.height / frame.sensor_height as f32;
+                                                    let roi_bounds = Bounds::new(
+                                                        image_bounds.origin
+                                                            + point(
+                                                                px(roi.x_min as f32 * sx),
+                                                                px(roi.y_min as f32 * sy),
+                                                            ),
+                                                        size(
+                                                            px((roi.x_max_exclusive - roi.x_min)
+                                                                as f32
+                                                                * sx),
+                                                            px((roi.y_max_exclusive - roi.y_min)
+                                                                as f32
+                                                                * sy),
+                                                        ),
+                                                    );
+                                                    window.paint_quad(gpui::quad(
+                                                        roi_bounds,
+                                                        gpui::Corners::all(px(1.0)),
+                                                        gpui::rgba(0xffd23c1a),
+                                                        gpui::Edges::all(px(2.0)),
+                                                        gpui::rgb(0xffd23c),
+                                                        gpui::BorderStyle::Solid,
+                                                    ));
+                                                }
+                                            }
                                             preview_textures
                                                 .borrow_mut()
                                                 .record_painted(Some(frame.clone()));
@@ -4033,18 +5036,8 @@ impl Render for CaptureWindow {
                                                         cx,
                                                     )
                                                 });
-                                                let positive = frame
-                                                    .pixels
-                                                    .iter()
-                                                    .filter(|value| **value == 1)
-                                                    .count()
-                                                    as u64;
-                                                let negative = frame
-                                                    .pixels
-                                                    .iter()
-                                                    .filter(|value| **value == 2)
-                                                    .count()
-                                                    as u64;
+                                                let positive = frame.positive_count;
+                                                let negative = frame.negative_count;
                                                 paint_evidence.set((
                                                     frame.sequence,
                                                     positive,
@@ -4086,117 +5079,36 @@ impl Render for CaptureWindow {
                             },
                         )
                         .size_full(),
-                    )
-                    .when(
-                        preview_frame.is_none() && s.phase != Phase::Error,
-                        |image| {
-                            image.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .left_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
+                                )
+                                .when(focus_mode, |pane| {
+                                    pane.child(
                                         div()
-                                            .px_4()
-                                            .py_2()
+                                            .absolute()
+                                            .top_2()
+                                            .right_2()
+                                            .p_1()
                                             .rounded_md()
                                             .bg(rgb(p.surface))
-                                            .border_1()
+                                            .border(rems(0.0625))
                                             .border_color(rgb(p.border))
-                                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
-                                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                                            .text_color(rgb(p.secondary))
-                                            .child(if active {
-                                                "Waiting for events…"
-                                            } else {
-                                                "Preview is off"
-                                            }),
-                                    ),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_2()
-                            .right_2()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .p_1()
-                            .rounded_md()
-                            .bg(rgb(p.surface))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .child(button(
-                                "preview-zoom-out",
-                                "−",
-                                p,
-                                false,
-                                cx.listener(|this, _, _, cx| this.zoom_preview(0.8, None, cx)),
-                                self.preview_view.borrow().zoom > event_view::MIN_ZOOM,
-                            )
-                            .aria_label("Zoom out")
-                            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT)))
-                            .child(
-                                div()
-                                    .min_w(px(46.0))
-                                    .text_align(TextAlign::Center)
-                                    .font_family(ui_design::METRIC_FONT_FAMILY)
-                                    .text_size(px(ui_design::METRIC_FONT_SIZE))
-                                    .child(format!("{preview_zoom_percent}%")),
-                            )
-                            .child(button(
-                                "preview-zoom-in",
-                                "+",
-                                p,
-                                false,
-                                cx.listener(|this, _, _, cx| this.zoom_preview(1.25, None, cx)),
-                                self.preview_view.borrow().zoom < event_view::MAX_ZOOM,
-                            )
-                            .aria_label("Zoom in")
-                            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT)))
-                            .child(button(
-                                "preview-fit",
-                                "Fit",
-                                p,
-                                false,
-                                cx.listener(|this, _, _, cx| this.fit_preview(cx)),
-                                self.preview_view.borrow().zoom > event_view::MIN_ZOOM
-                                    || self.preview_view.borrow().pan != (0.0, 0.0),
-                            )
-                            .aria_label("Fit event preview")
-                            .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT)))
-                            .when(focus_mode, |bar| bar.child(focus_exit)),
-                    )
-                    .when(!layout.rails, |image| {
-                        image.child(
-                            div()
-                                .absolute()
-                                .bottom_2()
-                                .left_2()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(p.surface))
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .text_size(rems(ui_design::CAPTION_TEXT_REM))
-                                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                                .text_color(rgb(p.secondary))
-                                .child("Scroll to zoom · Drag to pan · Double-click to fit"),
+                                            .child(focus_exit),
+                                    )
+                                })
+                                .when_some(
+                                    self.layout_observations.clone(),
+                                    |pane, observations| {
+                                        pane.child(layout_marker("event-image", observations))
+                                    },
+                                )
                         )
                     })
-                    .when_some(self.layout_observations.clone(), |image, observations| {
-                        image.child(layout_marker("event-image", observations))
+                    .when(self.centre_view != CentreView::Events, |image| {
+                        image.child(piezo_contact_overlay)
                     }),
             )
-            .when(!focus_mode, |preview| preview.child(preview_footer))
+            .when(!focus_mode && self.source != Source::Replay, |preview| {
+                preview.child(preview_footer)
+            })
             .when_some(self.layout_observations.clone(), |preview, observations| {
                 preview.child(layout_marker("preview-card", observations))
             });
@@ -4214,7 +5126,6 @@ impl Render for CaptureWindow {
             self.pending_recording_path.as_deref(),
             &output_folder_name,
         );
-        let recording_status_color = recording.tone.color(p);
         let recording_note = recording.note;
         let can_name_recording = recording.editable;
         let recording_name = recording.name.clone();
@@ -4282,7 +5193,7 @@ impl Render for CaptureWindow {
                 .child(
                     div()
                         .w_full()
-                        .min_w(px(0.))
+                        .min_w(rems(0.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -4292,7 +5203,7 @@ impl Render for CaptureWindow {
                 .child(
                     div()
                         .w_full()
-                        .min_w(px(0.))
+                        .min_w(rems(0.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -4325,7 +5236,7 @@ impl Render for CaptureWindow {
             .gap_2()
             .p_2()
             .rounded_md()
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(p.control_border))
             .bg(rgb(p.inset))
             .when(can_name_recording && !pending_name_editing, |row| {
@@ -4357,73 +5268,55 @@ impl Render for CaptureWindow {
             && !calibrated_active
             && !s.hot_pixel_calibration.is_current())
         .then_some("No current hot-pixel mask. Hot pixels stay unmasked in the recording.");
-        let recording_status_block = ui_design::text_stack()
-            .id("recording-status")
-            .debug_selector(|| "recording-status".to_owned())
-            .role(Role::Status)
-            .aria_label(recording_status_text.clone())
-            .child(
-                ui_design::single_line(recording_status_text.clone())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(recording_status_color)),
-            )
-            .when(recording_live, |status| {
-                status.child(
-                    ui_design::single_line(format!("Elapsed {recording_elapsed_label}"))
+        let recording_controls =
+            design_controls::titled_pane("recording-pane", "Recording", card_title("Recording"), p)
+                .child(recording_name_row)
+                .child(record_toggle)
+                .child(calibrate_toggle.w_full())
+                .when_some(calibration_status, |card, status| {
+                    card.child(quiet_caption(status, p))
+                })
+                .when_some(calibration_warning, |card, warning| {
+                    card.child(quiet_caption(warning, p))
+                })
+                .child(
+                    ui_design::action_row()
+                        .child(
+                            button(
+                                "choose-folder",
+                                "Change Folder",
+                                p,
+                                false,
+                                cx.listener(|this, _, _, cx| this.choose_output(cx)),
+                                !active,
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            button(
+                                "open-output-folder",
+                                "Open Folder",
+                                p,
+                                false,
+                                cx.listener(|this, _, _, cx| this.output_folder(cx)),
+                                true,
+                            )
+                            .flex_1(),
+                        ),
+                )
+                .child(
+                    div()
                         .text_size(rems(ui_design::CAPTION_TEXT_REM))
                         .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                        .text_color(rgb(p.secondary)),
+                        .text_color(rgb(p.secondary))
+                        .child(recording_note),
                 )
-            });
-        let recording_controls = card(card_title("Recording"), p)
-            .child(recording_name_row)
-            .child(recording_status_block)
-            .child(record_toggle)
-            .child(calibrate_toggle.w_full())
-            .when_some(calibration_status, |card, status| {
-                card.child(quiet_caption(status, p))
-            })
-            .when_some(calibration_warning, |card, warning| {
-                card.child(quiet_caption(warning, p))
-            })
-            .child(
-                ui_design::action_row()
-                    .child(
-                        button(
-                            "choose-folder",
-                            "Change Folder",
-                            p,
-                            false,
-                            cx.listener(|this, _, _, cx| this.choose_output(cx)),
-                            !active,
-                        )
-                        .flex_1(),
-                    )
-                    .child(
-                        button(
-                            "open-output-folder",
-                            "Open Folder",
-                            p,
-                            false,
-                            cx.listener(|this, _, _, cx| this.output_folder(cx)),
-                            true,
-                        )
-                        .flex_1(),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(rems(ui_design::CAPTION_TEXT_REM))
-                    .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                    .text_color(rgb(p.secondary))
-                    .child(recording_note),
-            )
-            .when_some(
-                self.layout_observations.clone(),
-                |controls, observations| {
-                    controls.child(layout_marker("session-controls", observations))
-                },
-            );
+                .when_some(
+                    self.layout_observations.clone(),
+                    |controls, observations| {
+                        controls.child(layout_marker("session-controls", observations))
+                    },
+                );
 
         let telemetry_summary_text = self.telemetry.read(cx).compact_summary();
         let telemetry_parts = telemetry_summary_text
@@ -4439,12 +5332,6 @@ impl Render for CaptureWindow {
             .flex_col()
             .items_stretch()
             .gap_2()
-            .px_3()
-            .py_2()
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.border))
-            .rounded_md()
             .child(
                 div()
                     .w_full()
@@ -4629,7 +5516,7 @@ impl Render for CaptureWindow {
                 .gap_2()
                 .p_3()
                 .bg(rgb(p.surface))
-                .border_1()
+                .border(rems(0.0625))
                 .border_color(rgb(if camera_disconnected {
                     p.warning
                 } else {
@@ -4661,7 +5548,7 @@ impl Render for CaptureWindow {
                             .id("session-error-details")
                             .w_full()
                             .min_w_0()
-                            .max_h(px(120.))
+                            .max_h(rems(7.5))
                             .overflow_y_scroll()
                             .font_family(ui_design::METRIC_FONT_FAMILY)
                             .text_size(rems(ui_design::CAPTION_TEXT_REM))
@@ -4720,11 +5607,6 @@ impl Render for CaptureWindow {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_3()
-                        .bg(rgb(p.surface))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .rounded_md()
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -4735,7 +5617,7 @@ impl Render for CaptureWindow {
                                 .id("session-details-text")
                                 .w_full()
                                 .min_w_0()
-                                .max_h(px(120.))
+                                .max_h(rems(7.5))
                                 .overflow_y_scroll()
                                 .font_family(ui_design::METRIC_FONT_FAMILY)
                                 .text_size(rems(ui_design::CAPTION_TEXT_REM))
@@ -4773,7 +5655,7 @@ impl Render for CaptureWindow {
                 .child(
                     div()
                         .w_full()
-                        .min_w(px(0.))
+                        .min_w(rems(0.0))
                         .child(format!("{status_symbol} {status_text}")),
                 )
                 .when_some(details_toggle, |status, details_toggle| {
@@ -4790,19 +5672,14 @@ impl Render for CaptureWindow {
             div()
                 .id("settings-warning")
                 .w_full()
-                .min_w(px(0.))
+                .min_w(rems(0.0))
                 .flex()
                 .flex_col()
                 .gap_2()
-                .p_3()
-                .bg(rgb(p.surface))
-                .border_1()
-                .border_color(rgb(p.warning))
-                .rounded_md()
                 .child(
                     div()
                         .w_full()
-                        .min_w(px(0.))
+                        .min_w(rems(0.0))
                         .text_color(rgb(p.text))
                         .child("Settings couldn't be loaded. Defaults are active."),
                 )
@@ -4849,22 +5726,18 @@ impl Render for CaptureWindow {
         };
         let mut left_rail = div()
             .id("shell-left-rail")
+            .debug_selector(|| "shell-left-rail".to_owned())
             .role(Role::Group)
             .aria_label("Source and session controls")
             .flex()
             .flex_col()
-            .gap(px(ui_design::RAIL_SECTION_GAP))
+            .gap(rems(ui_design::RAIL_SECTION_GAP_REM))
             .min_w_0()
-            .p_3()
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.border))
-            .rounded_lg()
             .text_color(rgb(p.text));
         if layout.rails {
             left_rail = left_rail
                 .w(px(self.layout_state.width(RailSide::Left)))
-                .min_w(px(ui_design::RAIL_MIN_WIDTH))
+                .min_w(rems(ui_design::RAIL_MIN_WIDTH_REM))
                 .flex_shrink(0.0)
                 .h_full()
                 .min_h_0()
@@ -4873,22 +5746,41 @@ impl Render for CaptureWindow {
             left_rail = left_rail.w_full();
         }
         let left_rail = left_rail
-            .child(rail_section_header(RailSide::Left, "SOURCE", p, cx))
-            .child(source_group)
-            .child(camera_connect_group)
-            .child(primary_capture)
-            .when(actions.open_recording.is_visible(), |rail| {
-                rail.child(rail_open)
-            })
-            .when_some(
-                actions
-                    .open_recording
-                    .blocked_reason()
-                    .filter(|_| actions.open_recording.is_visible()),
-                |rail, reason| rail.child(quiet_caption(reason, p)),
+            .child(
+                design_controls::pane("shell-source-pane", "Source", p)
+                    .child(rail_section_header(RailSide::Left, "SOURCE", p, cx))
+                    .child(
+                        design_controls::pane_body()
+                            .gap(rems(ui_design::RAIL_SECTION_GAP_REM))
+                            .child(source_group)
+                            .child(camera_connect_group)
+                            .child(primary_capture)
+                            .when(
+                                actions.open_recording.is_visible()
+                                    && actions.primary_action
+                                        != ui_design::PrimaryAction::OpenRecording
+                                    && !open_another_replay_visible,
+                                |body| body.child(rail_open),
+                            )
+                            .when_some(
+                                actions
+                                    .open_recording
+                                    .blocked_reason()
+                                    .filter(|_| actions.open_recording.is_visible()),
+                                |body, reason| body.child(quiet_caption(reason, p)),
+                            ),
+                    ),
             )
             .when(actions.focus.is_visible(), |rail| {
-                rail.child(section_label("VIEW", p)).child(focus_toggle)
+                rail.child(
+                    design_controls::pane("shell-view-pane", "View", p).child(
+                        design_controls::pane_body()
+                            .pt_3()
+                            .gap_2()
+                            .child(section_label("VIEW", p))
+                            .child(focus_toggle),
+                    ),
+                )
             })
             .when(self.source != Source::Replay, |rail| {
                 rail.child(recording_controls).child(setup)
@@ -4896,28 +5788,45 @@ impl Render for CaptureWindow {
             .when(replay_mode, |rail| {
                 rail.child(section_label("CLIP & FILTERS", p))
                     .when_some(replay_selection_controls, |rail, section| {
-                        rail.child(replay_section_slot(
-                            "replay-selection-slot",
-                            "replay-selection-mount",
-                            section,
-                            self.layout_observations.clone(),
-                        ))
+                        rail.child(
+                            design_controls::pane("replay-selection-pane", "Clip selection", p)
+                                .child(design_controls::pane_body().pt_3().child(
+                                    replay_section_slot(
+                                        "replay-selection-slot",
+                                        "replay-selection-mount",
+                                        section,
+                                        self.layout_observations.clone(),
+                                    ),
+                                )),
+                        )
                     })
                     .when_some(replay_filters, |rail, section| {
-                        rail.child(replay_section_slot(
-                            "replay-filter-slot",
-                            "replay-filter-mount",
-                            section,
-                            self.layout_observations.clone(),
-                        ))
+                        rail.child(
+                            design_controls::pane("replay-filter-pane", "Filters", p).child(
+                                design_controls::pane_body()
+                                    .pt_3()
+                                    .child(replay_section_slot(
+                                        "replay-filter-slot",
+                                        "replay-filter-mount",
+                                        section,
+                                        self.layout_observations.clone(),
+                                    )),
+                            ),
+                        )
                     })
                     .when_some(replay_export, |rail, section| {
-                        rail.child(replay_section_slot(
-                            "replay-export-slot",
-                            "replay-export-mount",
-                            section,
-                            self.layout_observations.clone(),
-                        ))
+                        rail.child(
+                            design_controls::pane("replay-export-pane", "Export", p).child(
+                                design_controls::pane_body()
+                                    .pt_3()
+                                    .child(replay_section_slot(
+                                        "replay-export-slot",
+                                        "replay-export-mount",
+                                        section,
+                                        self.layout_observations.clone(),
+                                    )),
+                            ),
+                        )
                     })
             });
         let left_rail = observe_layout(
@@ -4927,22 +5836,18 @@ impl Render for CaptureWindow {
         );
         let mut right_rail = div()
             .id("shell-right-rail")
+            .debug_selector(|| "shell-right-rail".to_owned())
             .role(Role::Group)
             .aria_label("Inspection, telemetry and diagnostics")
             .flex()
             .flex_col()
-            .gap(px(ui_design::RAIL_SECTION_GAP))
+            .gap(rems(ui_design::RAIL_SECTION_GAP_REM))
             .min_w_0()
-            .p_3()
-            .bg(rgb(p.surface))
-            .border_1()
-            .border_color(rgb(p.border))
-            .rounded_lg()
             .text_color(rgb(p.text));
         if layout.rails {
             right_rail = right_rail
                 .w(px(self.layout_state.width(RailSide::Right)))
-                .min_w(px(ui_design::RAIL_MIN_WIDTH))
+                .min_w(rems(ui_design::RAIL_MIN_WIDTH_REM))
                 .flex_shrink(0.0)
                 .h_full()
                 .min_h_0()
@@ -4951,27 +5856,50 @@ impl Render for CaptureWindow {
             right_rail = right_rail.w_full();
         }
         let right_rail = right_rail
-            .child(rail_section_header(RailSide::Right, "RERUN", p, cx))
-            .when_some(replay_rerun, |rail, section| {
-                rail.child(replay_section_slot(
-                    "replay-rerun-slot",
-                    "replay-rerun-mount",
-                    section,
-                    self.layout_observations.clone(),
-                ))
+            .child(
+                design_controls::pane("shell-rerun-pane", "Rerun", p)
+                    .child(rail_section_header(RailSide::Right, "RERUN", p, cx))
+                    .child(
+                        design_controls::pane_body()
+                            .gap_2()
+                            .when_some(replay_rerun, |body, section| {
+                                body.child(replay_section_slot(
+                                    "replay-rerun-slot",
+                                    "replay-rerun-mount",
+                                    section,
+                                    self.layout_observations.clone(),
+                                ))
+                            })
+                            .when(self.source != Source::Replay, |body| {
+                                body.child(rerun_toggle.w_full())
+                            }),
+                    ),
+            )
+            .child(piezo_metrics)
+            .when(developer_mode, |rail| {
+                rail.child(
+                    design_controls::pane("telemetry-section", "Telemetry", p)
+                        .pt_3()
+                        .px_3()
+                        .pb_3()
+                        .gap(rems(ui_design::RAIL_SECTION_GAP_REM))
+                        .child(section_label("TELEMETRY", p))
+                        .child(telemetry_summary)
+                        .when(self.show_telemetry_details, |pane| {
+                            pane.child(telemetry_details)
+                        }),
+                )
             })
-            .when(self.source != Source::Replay, |rail| {
-                rail.child(rerun_toggle.w_full())
-                    .child(quiet_caption("Sends live events to Rerun.", p))
-            })
-            .child(section_label("TELEMETRY", p))
-            .child(telemetry_summary)
-            .when(self.show_telemetry_details, |rail| {
-                rail.child(telemetry_details)
-            })
-            .child(section_label("DIAGNOSTICS", p))
-            .child(session_message)
-            .when_some(settings_notice, |rail, notice| rail.child(notice));
+            .child(
+                design_controls::pane("shell-diagnostics-pane", "Diagnostics", p)
+                    .pt_3()
+                    .px_3()
+                    .pb_3()
+                    .gap_2()
+                    .child(section_label("DIAGNOSTICS", p))
+                    .child(session_message)
+                    .when_some(settings_notice, |pane, notice| pane.child(notice)),
+            );
         let right_rail = observe_layout(
             right_rail,
             "shell-right-rail",
@@ -4979,20 +5907,21 @@ impl Render for CaptureWindow {
         );
         let mut center = div()
             .id("shell-center")
+            .debug_selector(|| "shell-center".to_owned())
             .role(Role::Group)
             .aria_label("Event preview and replay timeline")
             .flex()
             .flex_col()
-            .gap(px(0.0))
+            .gap(rems(0.0))
             .min_w_0()
             .min_h_0();
         if layout.rails {
             center = center
-                .flex_basis(px(0.0))
+                .flex_basis(rems(0.0))
                 .flex_grow(ui_design::PREVIEW_FLEX_WEIGHT)
                 .flex_shrink(1.0)
                 .h_full()
-                .min_w(px(0.0));
+                .min_w(rems(0.0));
         } else {
             center = center.w_full().flex_shrink_0();
         }
@@ -5000,20 +5929,14 @@ impl Render for CaptureWindow {
         let center = center
             .when(preview_visible, |center| center.child(preview))
             .when_some(replay_transport, |center, transport| {
-                let mut controls = div()
-                    .id("replay-controls-card")
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .bg(rgb(p.surface))
-                    .border_1()
-                    .border_color(rgb(p.border))
-                    .rounded_lg();
+                let mut transport_pane =
+                    design_controls::pane("replay-controls-pane", "Replay transport", p)
+                        .flex_shrink_0()
+                        .gap_2()
+                        .px_3()
+                        .py_3();
                 if replay_time_display.is_some() || replay_actions.is_some() {
-                    controls = controls.child(
+                    transport_pane = transport_pane.child(
                         div()
                             .w_full()
                             .min_w_0()
@@ -5025,15 +5948,7 @@ impl Render for CaptureWindow {
                             .when_some(replay_actions, |row, actions| row.child(actions)),
                     );
                 }
-                if let Some(section) = replay_timeline {
-                    controls = controls.child(replay_section_slot(
-                        "replay-timeline-slot",
-                        "replay-timeline-mount",
-                        section,
-                        self.layout_observations.clone(),
-                    ));
-                }
-                controls = controls.child(
+                transport_pane = transport_pane.child(
                     div()
                         .w_full()
                         .min_w_0()
@@ -5041,7 +5956,23 @@ impl Render for CaptureWindow {
                         .justify_center()
                         .child(transport),
                 );
-                center.child(controls)
+                let center = center.child(transport_pane);
+                if let Some(section) = replay_timeline {
+                    center.child(
+                        design_controls::pane("replay-timeline-pane", "Replay timeline", p)
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_3()
+                            .child(replay_section_slot(
+                                "replay-timeline-slot",
+                                "replay-timeline-mount",
+                                section,
+                                self.layout_observations.clone(),
+                            )),
+                    )
+                } else {
+                    center
+                }
             });
         let center = observe_layout(center, "shell-center", self.layout_observations.clone());
         let body = if focus_mode {
@@ -5068,8 +5999,9 @@ impl Render for CaptureWindow {
                 .flex()
                 .items_stretch()
                 .overflow_hidden()
-                .gap(px(0.0))
-                .p(px(ui_design::VIEWPORT_INSET));
+                .overflow_x_scroll()
+                .gap(rems(0.0))
+                .p(rems(ui_design::VIEWPORT_INSET_REM));
             if self.layout_state.is_collapsed(RailSide::Left) {
                 row = row.child(collapsed_rail(
                     RailSide::Left,
@@ -5111,14 +6043,14 @@ impl Render for CaptureWindow {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p(px(ui_design::VIEWPORT_INSET))
+                .p(rems(ui_design::VIEWPORT_INSET_REM))
                 .child(
                     div()
                         .id("capture-scroll")
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(ui_design::RAIL_SECTION_GAP))
+                        .gap(rems(ui_design::RAIL_SECTION_GAP_REM))
                         .child(center)
                         .child(left_rail)
                         .child(right_rail)
@@ -5176,7 +6108,7 @@ impl Render for CaptureWindow {
                 root.child(
                     div()
                         .w_full()
-                        .p(px(ui_design::VIEWPORT_INSET))
+                        .p(rems(ui_design::VIEWPORT_INSET_REM))
                         .pb_0()
                         .flex_shrink_0()
                         .child(top_bar),
@@ -5200,7 +6132,7 @@ impl Render for CaptureWindow {
                     .child(
                         div()
                             .p_6()
-                            .border_2()
+                            .border(rems(0.125))
                             .border_color(rgb(p.accent))
                             .rounded_lg()
                             .bg(rgb(p.surface))
@@ -5237,9 +6169,6 @@ impl Render for CaptureWindow {
                 }),
             )
             .on_action(cx.listener(|this, _: &app_menu::OpenRerun, _, cx| this.toggle_rerun(cx)))
-            .on_action(cx.listener(|this, _: &app_menu::StartCamera, _, cx| this.start_camera(cx)))
-            .on_action(cx.listener(|this, _: &app_menu::StartSynthetic, _, cx| this.start_demo(cx)))
-            .on_action(cx.listener(|this, _: &app_menu::StopAndSave, _, cx| this.stop(cx)))
             .on_action(
                 cx.listener(|this, _: &app_menu::OpenOutputFolder, _, cx| this.output_folder(cx)),
             )
@@ -5351,12 +6280,12 @@ fn status_chip(
         .role(Role::Status)
         .aria_label(label.clone())
         .aria_description(description)
-        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
         .px_2()
         .py_1()
         .flex()
         .items_center()
-        .border_1()
+        .border(rems(0.0625))
         .border_color(rgb(color))
         .rounded_md()
         .bg(rgb(p.inset))
@@ -5438,21 +6367,6 @@ fn card_title(title: &'static str) -> Div {
         .child(title)
 }
 
-fn card(title: impl IntoElement, p: ui_design::Palette) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .bg(rgb(p.surface))
-        .border_1()
-        .border_color(rgb(p.border))
-        .rounded_lg()
-        .child(title)
-}
-
 fn source_choice(
     id: &'static str,
     label: &'static str,
@@ -5468,7 +6382,7 @@ fn source_choice(
         .aria_keyshortcuts("Enter Space")
         .w_full()
         .min_w_0()
-        .min_h(px(ui_design::CONTROL_MIN_HEIGHT))
+        .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
         .aria_toggled(if selected {
             gpui::Toggled::True
         } else {
@@ -5508,18 +6422,20 @@ fn replay_loop_toggle(
         .aria_keyshortcuts("Enter Space")
         .aria_toggled(presentation.toggled)
         .focus_visible(|style| style.border_color(rgb(p.accent)))
-        .min_h(px(ui_design::QUIET_CONTROL_MIN_HEIGHT))
+        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
         .px_3()
         .py_0()
         .flex()
         .flex_none()
         .items_center()
         .rounded_md()
-        .border_2()
-        .border_color(rgb(if enabled {
-            p.control_border
-        } else {
+        .border(rems(0.125))
+        .border_color(rgb(if !enabled {
             p.disabled
+        } else if checked {
+            p.accent
+        } else {
+            p.control_border
         }))
         .bg(rgb(if !enabled {
             p.disabled
@@ -5551,6 +6467,11 @@ fn replay_loop_toggle(
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RailResizeDrag {
+    side: RailSide,
+}
+
 fn split_handle(
     side: RailSide,
     p: ui_design::Palette,
@@ -5567,7 +6488,7 @@ fn split_handle(
         .flex()
         .items_center()
         .justify_center()
-        .w(px(ui_design::COLUMN_GUTTER_WIDTH))
+        .w(rems(ui_design::COLUMN_GUTTER_WIDTH_REM))
         .h_full()
         .cursor(CursorStyle::ResizeLeftRight)
         .on_mouse_down(
@@ -5588,6 +6509,21 @@ fn split_handle(
             );
             cx.notify();
         }))
+        .on_drag(RailResizeDrag { side }, |_, _, _, cx| {
+            cx.new(|_| gpui::Empty)
+        })
+        .on_drag_move(cx.listener(
+            move |this, event: &DragMoveEvent<RailResizeDrag>, window, cx| {
+                if event.drag(cx).side != side {
+                    return;
+                }
+                this.layout_state.resize(
+                    f32::from(window.viewport_size().width),
+                    f32::from(event.event.position.x),
+                );
+                cx.notify();
+            },
+        ))
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
@@ -5611,7 +6547,7 @@ fn split_handle(
         }))
         .child(
             div()
-                .w(px(ui_design::RAIL_DIVIDER_WIDTH))
+                .w(rems(ui_design::RAIL_DIVIDER_WIDTH_REM))
                 .h_full()
                 .bg(rgb(p.border)),
         )
@@ -5630,11 +6566,13 @@ fn rail_section_header(
     };
     div()
         .w_full()
-        .min_w(px(0.))
+        .min_w(rems(0.0))
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
+        .px_3()
+        .pt_3()
         .child(section_label(label, p))
         .child(icon_button(
             button_id,
@@ -5665,7 +6603,7 @@ fn collapsed_rail(
     div()
         .id(container_id)
         .debug_selector(move || container_id.to_string())
-        .w(px(ui_design::COLLAPSED_RAIL_WIDTH))
+        .w(rems(ui_design::COLLAPSED_RAIL_WIDTH_REM))
         .h_full()
         .flex_none()
         .flex()
@@ -5673,7 +6611,7 @@ fn collapsed_rail(
         .items_center()
         .pt_3()
         .bg(rgb(p.surface))
-        .border_1()
+        .border(rems(0.0625))
         .border_color(rgb(p.border))
         .rounded_md()
         .child(icon_button(
@@ -5684,6 +6622,27 @@ fn collapsed_rail(
             click,
             true,
         ))
+}
+
+struct TooltipText {
+    label: &'static str,
+    palette: ui_design::Palette,
+}
+
+impl Render for TooltipText {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border(rems(0.0625))
+            .border_color(rgb(self.palette.border))
+            .bg(rgb(self.palette.inset))
+            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+            .text_color(rgb(self.palette.text))
+            .child(self.label)
+    }
 }
 
 fn icon_button(
@@ -5701,15 +6660,19 @@ fn icon_button(
         .tab_stop(enabled)
         .role(Role::Button)
         .aria_label(label)
+        .tooltip(move |window, cx| {
+            let palette = ui_design::Palette::for_appearance(window.appearance());
+            cx.new(|_| TooltipText { label, palette }).into()
+        })
         .aria_keyshortcuts("Enter Space")
         .focus_visible(|style| style.border_color(rgb(p.accent)))
-        .min_w(px(ui_design::ICON_BUTTON_MIN_SIZE))
-        .min_h(px(ui_design::ICON_BUTTON_MIN_SIZE))
+        .min_w(rems(ui_design::ICON_BUTTON_MIN_SIZE_REM))
+        .min_h(rems(ui_design::ICON_BUTTON_MIN_SIZE_REM))
         .flex()
         .items_center()
         .justify_center()
         .rounded_md()
-        .border_1()
+        .border(rems(0.0625))
         .border_color(rgb(p.control_border))
         .bg(rgb(p.surface))
         .text_color(rgb(p.text))
@@ -5785,10 +6748,10 @@ fn button_toned(
         .aria_label(label)
         .aria_keyshortcuts("Enter Space")
         .focus_visible(|style| style.border_color(rgb(focus_color)))
-        .min_h(px(if emphasized {
-            ui_design::PRIMARY_CONTROL_MIN_HEIGHT
+        .min_h(rems(if emphasized {
+            ui_design::PRIMARY_CONTROL_MIN_HEIGHT_REM
         } else {
-            ui_design::CONTROL_MIN_HEIGHT
+            ui_design::CONTROL_MIN_HEIGHT_REM
         }))
         .px_3()
         .py_0()
@@ -5796,7 +6759,7 @@ fn button_toned(
         .flex_none()
         .items_center()
         .rounded_md()
-        .border_2()
+        .border(rems(0.125))
         .border_color(rgb(if emphasized && enabled {
             match tone {
                 ui_design::ButtonTone::Primary => p.accent,
@@ -5818,7 +6781,7 @@ fn button_toned(
         })
         .child(
             div()
-                .min_w(px(0.))
+                .min_w(rems(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
@@ -5979,14 +6942,43 @@ fn main() {
                 Some(settings_path),
             ),
         };
-    let selected_source = source_from_default(settings_value.default_source);
-    let initial_window_size = settings_value.window_size;
-    let initial_theme = settings_value.theme;
+    let selected_source = source_from_default(settings_value.default_source());
+    let initial_window_size = settings_value.window_size();
+    let initial_theme = settings_value.theme();
+    let initial_centre_view = settings_value.default_centre_view();
     let settings = std::sync::Arc::new(std::sync::Mutex::new(settings_value));
     let global_capture = std::rc::Rc::new(std::cell::RefCell::new(StartupWindowState::Opening));
+    let global_cleanup = std::rc::Rc::new(std::cell::RefCell::new(Option::<ShutdownCleanup>::None));
     let action_capture = global_capture.clone();
+    let action_cleanup = global_cleanup.clone();
     gpui_platform::application().run(move |cx| {
         cx.set_menus(app_menu::menus(&app_menu::MenuState::default()));
+        cx.set_dock_menu(vec![gpui::MenuItem::action(
+            "Open Recording…",
+            app_menu::OpenRecording,
+        )]);
+        cx.on_app_quit(|_| {
+            native_usb::remove();
+            async {}
+        })
+        .detach();
+        let closed_capture = global_capture.clone();
+        let closed_cleanup = global_cleanup.clone();
+        cx.on_window_closed(move |cx, closed_id| {
+            if !closed_capture.borrow_mut().mark_closed(closed_id) {
+                return;
+            }
+            for remaining in cx.windows() {
+                let _ = remaining.update(cx, |_, window, _| window.remove_window());
+            }
+            native_usb::remove();
+            if let Some(cleanup) = closed_cleanup.borrow().clone() {
+                begin_app_quit_without_window(cleanup, cx);
+            } else {
+                cx.quit();
+            }
+        })
+        .detach();
         let capture = action_capture.clone();
         cx.on_action(move |_: &app_menu::OpenSettings, cx| {
             if let Some(handle) = capture.borrow().open_handle() {
@@ -5994,54 +6986,76 @@ fn main() {
             }
         });
         let capture = action_capture.clone();
+        let cleanup_holder = action_cleanup.clone();
         cx.on_action(move |_: &app_menu::QuitApp, cx| {
-            if let Some(handle) = capture.borrow_mut().request_quit() {
-                let _ = handle.update(cx, |this, window, cx| {
-                    this.close_when_stopped(window, cx, ShutdownIntent::QuitApplication)
-                });
-            } else {
-                cx.quit();
+            let routed = capture.borrow_mut().request_quit().is_some_and(|handle| {
+                handle
+                    .update(cx, |this, window, cx| {
+                        this.close_when_stopped(window, cx, ShutdownIntent::QuitApplication)
+                    })
+                    .is_ok()
+            });
+            if !routed {
+                capture.borrow_mut().mark_quitting();
+                if let Some(cleanup) = cleanup_holder.borrow().clone() {
+                    begin_app_quit_without_window(cleanup, cx);
+                } else {
+                    cx.quit();
+                }
             }
         });
         let capture = action_capture.clone();
         cx.on_action(move |_: &app_menu::CloseWindow, cx| {
+            let active = cx.active_window();
             if let Some(handle) = capture.borrow().open_handle() {
-                let _ = handle.update(cx, |this, window, cx| {
-                    if let Some(settings) = this
-                        .settings_handle
-                        .active_handle()
-                        .filter(|h| cx.active_window() == Some((*h).into()))
-                    {
-                        let _ = this.settings_handle.close();
-                        let _ = settings.update(cx, |_, window, _| window.remove_window());
-                        if runtime_probe::enabled() {
-                            runtime_probe::notify();
+                let handled = handle
+                    .update(cx, |this, window, cx| {
+                        if let Some(settings) = this
+                            .settings_handle
+                            .active_handle()
+                            .filter(|h| active == Some((*h).into()))
+                        {
+                            let _ = this.settings_handle.close();
+                            let _ = settings.update(cx, |_, window, _| window.remove_window());
+                            if runtime_probe::enabled() {
+                                runtime_probe::notify();
+                            }
+                        } else if let Some(controls) = this
+                            .camera_controls_handle
+                            .active_handle()
+                            .filter(|h| active == Some((*h).into()))
+                        {
+                            let _ = this.camera_controls_handle.close();
+                            let _ = controls.update(cx, |_, window, _| window.remove_window());
+                        } else if let Some(context) = this
+                            .recording_context_handle
+                            .active_handle()
+                            .filter(|h| active == Some((*h).into()))
+                        {
+                            let _ = this.recording_context_handle.close();
+                            let _ = context.update(cx, |_, window, _| window.remove_window());
+                        } else if let Some(provenance) = this
+                            .provenance
+                            .active_handle()
+                            .filter(|h| active == Some((*h).into()))
+                        {
+                            this.provenance.clear_handle();
+                            let _ = provenance.update(cx, |_, window, _| window.remove_window());
+                        } else if let Some(other) =
+                            active.filter(|active_window| *active_window != window.window_handle())
+                        {
+                            let _ = other.update(cx, |_, window, _| window.remove_window());
+                        } else {
+                            this.close_when_stopped(window, cx, ShutdownIntent::CloseWindow);
                         }
-                    } else if let Some(controls) = this
-                        .camera_controls_handle
-                        .active_handle()
-                        .filter(|h| cx.active_window() == Some((*h).into()))
-                    {
-                        let _ = this.camera_controls_handle.close();
-                        let _ = controls.update(cx, |_, window, _| window.remove_window());
-                    } else if let Some(context) = this
-                        .recording_context_handle
-                        .active_handle()
-                        .filter(|h| cx.active_window() == Some((*h).into()))
-                    {
-                        let _ = this.recording_context_handle.close();
-                        let _ = context.update(cx, |_, window, _| window.remove_window());
-                    } else if let Some(provenance) = this
-                        .provenance
-                        .active_handle()
-                        .filter(|h| cx.active_window() == Some((*h).into()))
-                    {
-                        this.provenance.clear_handle();
-                        let _ = provenance.update(cx, |_, window, _| window.remove_window());
-                    } else {
-                        this.close_when_stopped(window, cx, ShutdownIntent::CloseWindow);
-                    }
-                });
+                    })
+                    .is_ok();
+                if handled {
+                    return;
+                }
+            }
+            if let Some(other) = active {
+                let _ = other.update(cx, |_, window, _| window.remove_window());
             }
         });
         cx.on_action(move |_: &app_menu::About, cx| {
@@ -6086,24 +7100,6 @@ fn main() {
             '_,
             CaptureWindow,
         >| this.toggle_rerun(cx));
-        capture_action!(app_menu::StartCamera, |this,
-                                                _: &mut Window,
-                                                cx: &mut Context<
-            '_,
-            CaptureWindow,
-        >| this.start_camera(cx));
-        capture_action!(app_menu::StartSynthetic, |this,
-                                                   _: &mut Window,
-                                                   cx: &mut Context<
-            '_,
-            CaptureWindow,
-        >| this.start_demo(cx));
-        capture_action!(app_menu::StopAndSave, |this,
-                                                _: &mut Window,
-                                                cx: &mut Context<
-            '_,
-            CaptureWindow,
-        >| this.stop(cx));
         capture_action!(app_menu::OpenOutputFolder, |this,
                                                      _: &mut Window,
                                                      cx: &mut Context<
@@ -6208,7 +7204,9 @@ fn main() {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    window.set_rem_size(px(16.));
+                    window.set_rem_size(ui_design::rem_size_for_width(f32::from(
+                        window.viewport_size().width,
+                    )));
                     if std::env::var_os("PROPHESEE_TEXT_DIAGNOSTIC").is_some() {
                         let text: SharedString = "Prophesee Capture".into();
                         let line = window.text_system().shape_line(
@@ -6240,7 +7238,10 @@ fn main() {
                     let close_state =
                         std::rc::Rc::new(std::cell::RefCell::new(ShutdownCoordinator::default()));
                     let close_state_weak = std::rc::Rc::downgrade(&close_state);
+                    let closing_view: gpui::WeakEntity<CaptureWindow> = cx.entity().downgrade();
                     window.on_window_should_close(cx, move |window, cx| {
+                        let _ = closing_view
+                            .update(cx, |this: &mut CaptureWindow, _| this.prepare_shutdown());
                         if !supervisor_is_active(&closing_supervisor)
                             && !closing_native_jobs.snapshot().status.is_active()
                         {
@@ -6264,7 +7265,10 @@ fn main() {
                         .observe_window_appearance(window, |_: &mut CaptureWindow, _, cx| {
                             cx.notify()
                         });
-                    let bounds = cx.observe_window_bounds(window, |_, _, cx| {
+                    let bounds = cx.observe_window_bounds(window, |_, window, cx| {
+                        window.set_rem_size(ui_design::rem_size_for_width(f32::from(
+                            window.viewport_size().width,
+                        )));
                         if runtime_probe::enabled() {
                             runtime_probe::notify();
                         }
@@ -6299,6 +7303,7 @@ fn main() {
                             let delivery_failure = snapshot.control_delivery_failure.as_ref();
                             this.command_state
                                 .reconcile_with_delivery(snapshot, delivery_failure);
+                            this.sync_idle_sleep_guard(cx);
                             this.recording_clock.observe(
                                 this.command_state.recording_phase(),
                                 snapshot.diagnostics.as_ref().and_then(|diagnostics| {
@@ -6371,6 +7376,7 @@ fn main() {
                         frozen_frame: None,
                         show_event_view: true,
                         preview_focus_mode: false,
+                        centre_view: initial_centre_view,
                         show_telemetry_details: false,
                         show_session_details: false,
                         show_error_details: false,
@@ -6382,6 +7388,8 @@ fn main() {
                         camera_usb_event_pending: false,
                         calibrated_recording_deadline: None,
                         calibrated_recording_deadline_generation: None,
+                        idle_sleep_guard: None,
+                        idle_sleep_task: None,
                         layout_observations: None,
                         layout_state: LayoutState::default(),
                         pending_recording_path: None,
@@ -6397,12 +7405,17 @@ fn main() {
                         preview_errors: Default::default(),
                         preview_view: Default::default(),
                         preview_focus_handle: cx.focus_handle(),
+                        piezo_focus_handle: cx.focus_handle(),
+                        piezo_view: std::rc::Rc::new(std::cell::RefCell::new(
+                            PiezoViewState::default(),
+                        )),
                         _subscriptions: vec![appearance, bounds, replay_subscription],
                     }
                 })
             },
         );
         let startup_capture = global_capture.clone();
+        let startup_cleanup = global_cleanup.clone();
         cx.spawn(async move |cx| {
             let main_handle = match open_main.await {
                 Ok(handle) => handle,
@@ -6419,13 +7432,20 @@ fn main() {
             }
             main_handle
                 .update(cx, |view, _, cx| {
-                    if let Err(error) = native_usb::install(cx.to_async(), cx.entity()) {
+                    if let Err(error) = native_usb::install(cx.to_async(), cx.entity().downgrade())
+                    {
                         eprintln!("USB camera detection is unavailable: {error}");
                     }
                     view.start_camera_discovery(cx);
+                    let native_jobs = view.replay_analysis.read(cx).native_jobs();
+                    *startup_cleanup.borrow_mut() = Some(ShutdownCleanup::new(
+                        view.supervisor.clone(),
+                        native_jobs.clone(),
+                        view.close_state.clone(),
+                    ));
                     native_termination::install(
                         view.supervisor.clone(),
-                        view.replay_analysis.read(cx).native_jobs(),
+                        native_jobs,
                         view.close_state.clone(),
                         cx.background_executor().clone(),
                     )
@@ -6441,8 +7461,8 @@ fn main() {
 #[cfg(test)]
 mod replay_drop_tests {
     use super::{
-        CaptureWindow, Launch, LayoutState, Phase, ShutdownCoordinator, ShutdownIntent, Source,
-        Supervisor, settings, wait_for_supervisor_terminal,
+        CaptureWindow, Launch, LayoutState, Phase, PiezoViewState, ShutdownCoordinator,
+        ShutdownIntent, Source, Supervisor, settings, wait_for_supervisor_terminal,
     };
     use gpui::{
         AppContext, ExternalPaths, FileDropEvent, InputEvent, TestAppContext, WindowOptions, point,
@@ -6574,6 +7594,7 @@ mod replay_drop_tests {
                                 frozen_frame: None,
                                 show_event_view: true,
                                 preview_focus_mode: false,
+                                centre_view: super::CentreView::Events,
                                 show_telemetry_details: false,
                                 show_session_details: false,
                                 show_error_details: false,
@@ -6586,6 +7607,8 @@ mod replay_drop_tests {
                                 camera_usb_event_pending: false,
                                 calibrated_recording_deadline: None,
                                 calibrated_recording_deadline_generation: None,
+                                idle_sleep_guard: None,
+                                idle_sleep_task: None,
                                 layout_observations: None,
                                 layout_state: LayoutState::default(),
                                 pending_recording_path: None,
@@ -6601,6 +7624,10 @@ mod replay_drop_tests {
                                 preview_errors: Default::default(),
                                 preview_view: Default::default(),
                                 preview_focus_handle: view_cx.focus_handle(),
+                                piezo_focus_handle: view_cx.focus_handle(),
+                                piezo_view: std::rc::Rc::new(std::cell::RefCell::new(
+                                    PiezoViewState::default(),
+                                )),
                                 _subscriptions: Vec::new(),
                             }
                         })
@@ -6662,7 +7689,7 @@ mod replay_drop_tests {
             super::Snapshot {
                 phase: Phase::Running,
                 source: Some(Source::Synthetic),
-                diagnostics: Some(diagnostics),
+                diagnostics: Some(*diagnostics),
                 ..super::Snapshot::default()
             }
         };
@@ -6944,6 +7971,7 @@ mod replay_drop_tests {
                 frozen_frame: None,
                 show_event_view: true,
                 preview_focus_mode: false,
+                centre_view: super::CentreView::Events,
                 show_telemetry_details: false,
                 show_session_details: false,
                 show_error_details: false,
@@ -6955,6 +7983,8 @@ mod replay_drop_tests {
                 camera_usb_event_pending: false,
                 calibrated_recording_deadline: None,
                 calibrated_recording_deadline_generation: None,
+                idle_sleep_guard: None,
+                idle_sleep_task: None,
                 layout_observations: None,
                 layout_state: LayoutState::default(),
                 pending_recording_path: None,
@@ -6970,6 +8000,8 @@ mod replay_drop_tests {
                 preview_errors: Default::default(),
                 preview_view: Default::default(),
                 preview_focus_handle: view_cx.focus_handle(),
+                piezo_focus_handle: view_cx.focus_handle(),
+                piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
                 _subscriptions: Vec::new(),
             }
         });
@@ -7036,6 +8068,7 @@ mod replay_drop_tests {
                 frozen_frame: None,
                 show_event_view: true,
                 preview_focus_mode: false,
+                centre_view: super::CentreView::Events,
                 show_telemetry_details: false,
                 show_session_details: false,
                 show_error_details: false,
@@ -7047,6 +8080,8 @@ mod replay_drop_tests {
                 camera_usb_event_pending: false,
                 calibrated_recording_deadline: None,
                 calibrated_recording_deadline_generation: None,
+                idle_sleep_guard: None,
+                idle_sleep_task: None,
                 layout_observations: None,
                 layout_state: LayoutState::default(),
                 pending_recording_path: None,
@@ -7062,6 +8097,8 @@ mod replay_drop_tests {
                 preview_errors: Default::default(),
                 preview_view: Default::default(),
                 preview_focus_handle: view_cx.focus_handle(),
+                piezo_focus_handle: view_cx.focus_handle(),
+                piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
                 _subscriptions: Vec::new(),
             }
         });
@@ -7177,6 +8214,73 @@ mod notification_tests {
         assert_eq!(fs::read(source).unwrap(), b"unchanged fixture source");
     }
 
+    #[gpui::test]
+    async fn startup_window_state_tracks_closure_and_rejects_invalid_transitions(
+        cx: &mut TestAppContext,
+    ) {
+        let first = cx
+            .update(|app| {
+                crate::gpui_task::open_window_task(app, gpui::WindowOptions::default(), |_, app| {
+                    app.new(|_| gpui::EmptyView)
+                })
+            })
+            .await
+            .unwrap();
+        let other = cx
+            .update(|app| {
+                crate::gpui_task::open_window_task(app, gpui::WindowOptions::default(), |_, app| {
+                    app.new(|_| gpui::EmptyView)
+                })
+            })
+            .await
+            .unwrap();
+        let main_handle = gpui::WindowHandle::<super::CaptureWindow>::new(first.window_id());
+        let mut state = super::StartupWindowState::Opening;
+        assert!(state.open_handle().is_none());
+        assert!(!state.mark_closed(first.window_id()));
+        assert!(state.finish_opening(main_handle));
+        assert!(!state.finish_opening(main_handle));
+        assert_eq!(state.open_handle(), Some(main_handle));
+        assert!(!state.mark_closed(other.window_id()));
+        assert_eq!(state.open_handle(), Some(main_handle));
+        assert!(state.mark_closed(first.window_id()));
+        assert_eq!(state, super::StartupWindowState::Closed);
+        assert!(state.open_handle().is_none());
+        assert!(!state.finish_opening(main_handle));
+        assert!(!state.mark_closed(first.window_id()));
+        assert!(state.request_quit().is_none());
+        assert!(state.is_quitting());
+        assert!(!state.finish_opening(main_handle));
+        assert!(!state.mark_closed(first.window_id()));
+    }
+
+    #[gpui::test]
+    async fn app_quit_without_window_settles_after_window_close_and_active_cleanup(
+        cx: &mut TestAppContext,
+    ) {
+        let supervisor = Supervisor::new();
+        let controls = supervisor.install_test_control_channel(Snapshot {
+            phase: Phase::Running,
+            ..Snapshot::default()
+        });
+        let jobs = crate::native_event_job::NativeEventJobManager::default();
+        let coordinator = std::rc::Rc::new(std::cell::RefCell::new(
+            super::ShutdownCoordinator::default(),
+        ));
+        let cleanup =
+            super::ShutdownCleanup::new(supervisor.clone(), jobs.clone(), coordinator.clone());
+        cx.update(|app| super::begin_app_quit_without_window(cleanup.clone(), app));
+        assert!(coordinator.borrow().blocks_actions());
+        assert!(!jobs.can_start());
+        drop(controls);
+        let _ = supervisor.install_test_control_channel(Snapshot::default());
+        cx.run_until_parked();
+        assert_eq!(
+            coordinator.borrow().action(),
+            super::ShutdownAction::QuitApplication
+        );
+    }
+
     struct DeferredRetirementProbe {
         textures: std::rc::Rc<std::cell::RefCell<crate::preview_texture::PreviewTextureKeeper>>,
         errors: std::rc::Rc<std::cell::RefCell<super::PreviewRendererErrors>>,
@@ -7208,7 +8312,8 @@ mod notification_tests {
         let first = Arc::new(PreviewFrame {
             sequence: 1,
             sensor_clock_us: 1,
-            pixels: vec![0],
+            positive_count: 0,
+            negative_count: 0,
             image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(1, 1),
             )])),
@@ -7218,7 +8323,8 @@ mod notification_tests {
         let second = Arc::new(PreviewFrame {
             sequence: 2,
             sensor_clock_us: 2,
-            pixels: vec![0],
+            positive_count: 0,
+            negative_count: 0,
             image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
                 image::RgbaImage::new(1, 1),
             )])),
@@ -7368,7 +8474,6 @@ mod shell_activation_tests {
         primary: Rc<Cell<usize>>,
         source: Rc<Cell<usize>>,
         replay_loop: Rc<Cell<usize>>,
-        replay_loop_checked: Rc<Cell<bool>>,
         disabled: Rc<Cell<usize>>,
         preview_toggles: Rc<Cell<usize>>,
     }
@@ -7379,7 +8484,6 @@ mod shell_activation_tests {
                 primary: Rc::new(Cell::new(0)),
                 source: Rc::new(Cell::new(0)),
                 replay_loop: Rc::new(Cell::new(0)),
-                replay_loop_checked: Rc::new(Cell::new(false)),
                 disabled: Rc::new(Cell::new(0)),
                 preview_toggles: Rc::new(Cell::new(0)),
             }
@@ -7407,7 +8511,6 @@ mod shell_activation_tests {
             let primary = self.counts.primary.clone();
             let source = self.counts.source.clone();
             let replay_loop = self.counts.replay_loop.clone();
-            let replay_loop_checked = self.counts.replay_loop_checked.clone();
             let disabled = self.counts.disabled.clone();
             div()
                 .id("activation-fixture")
@@ -7436,7 +8539,6 @@ mod shell_activation_tests {
                 ))
                 .child(replay_loop_toggle(false, true, palette, move |_, _, _| {
                     replay_loop.set(replay_loop.get() + 1);
-                    replay_loop_checked.set(!replay_loop_checked.get());
                 }))
                 .child(button(
                     "disabled-capture",
@@ -7532,23 +8634,6 @@ mod shell_activation_tests {
     }
 
     #[gpui::test]
-    fn focused_loop_replay_toggle_flips_exactly_once_per_space_press(cx: &mut TestAppContext) {
-        let counts = ActivationCounts::new();
-        let (_fixture, window_cx) = mount(cx, counts.clone());
-        click(window_cx, "replay-loop-toggle");
-        let clicked = counts.replay_loop_checked.get();
-
-        press(window_cx, "space");
-        assert_eq!(counts.replay_loop.get(), 2);
-        assert_ne!(counts.replay_loop_checked.get(), clicked);
-
-        let first_space = counts.replay_loop_checked.get();
-        press(window_cx, "space");
-        assert_eq!(counts.replay_loop.get(), 3);
-        assert_ne!(counts.replay_loop_checked.get(), first_space);
-    }
-
-    #[gpui::test]
     fn disabled_shell_control_ignores_click_and_keyboard_activation(cx: &mut TestAppContext) {
         let counts = ActivationCounts::new();
         let (_fixture, window_cx) = mount(cx, counts.clone());
@@ -7603,9 +8688,9 @@ mod shell_activation_tests {
 #[cfg(test)]
 mod preview_key_tests {
     use super::{
-        CaptureWindow, LayoutState, Phase, ProvenanceWindowState, ShutdownCoordinator, Snapshot,
-        Source, Supervisor, app_menu, command_state, inline_name_edit, replay_analysis_ui,
-        replay_selection, settings, telemetry_ui,
+        CaptureWindow, LayoutState, Phase, PiezoViewState, ProvenanceWindowState,
+        ShutdownCoordinator, Snapshot, Source, Supervisor, app_menu, command_state,
+        inline_name_edit, replay_analysis_ui, replay_selection, settings, telemetry_ui,
     };
     use crate::capture_protocol::{self, UiCommand};
     use crate::process_supervisor::Control;
@@ -7667,6 +8752,7 @@ mod preview_key_tests {
                 },
                 session_generation: 1,
                 diagnostic_sequence,
+                piezo: Default::default(),
             }),
             ..Snapshot::default()
         }
@@ -7710,6 +8796,7 @@ mod preview_key_tests {
                 frozen_frame: None,
                 show_event_view: true,
                 preview_focus_mode: false,
+                centre_view: super::CentreView::Events,
                 show_telemetry_details: false,
                 show_session_details: false,
                 show_error_details: false,
@@ -7721,6 +8808,8 @@ mod preview_key_tests {
                 camera_usb_event_pending: false,
                 calibrated_recording_deadline: None,
                 calibrated_recording_deadline_generation: None,
+                idle_sleep_guard: None,
+                idle_sleep_task: None,
                 layout_observations: None,
                 layout_state: LayoutState::default(),
                 pending_recording_path: None,
@@ -7736,6 +8825,8 @@ mod preview_key_tests {
                 preview_errors: Default::default(),
                 preview_view: Default::default(),
                 preview_focus_handle: view_cx.focus_handle(),
+                piezo_focus_handle: view_cx.focus_handle(),
+                piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
                 _subscriptions: Vec::new(),
             }
         })
@@ -7806,10 +8897,16 @@ mod preview_key_tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let output_dir = directory.path().to_path_buf();
         capture.update(window_cx, |view, _| {
-            view.preferences
+            let mut preferences = view
+                .preferences
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .output_dir = output_dir.clone();
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Ok(changed) = preferences.changed(settings::SettingsChanges {
+                output_dir: Some(output_dir.clone()),
+                ..Default::default()
+            }) {
+                *preferences = changed;
+            }
         });
 
         window_cx.update(|window, app| {
@@ -7945,5 +9042,35 @@ mod preview_key_tests {
             Some(renamed)
         );
         capture.update(window_cx, |view, cx| view.cancel_inline_name(cx));
+    }
+
+    #[gpui::test]
+    fn loop_toggle_switches_selection_without_flashing_transport_errors_when_idle(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = directory.path().join("loop.mcap");
+        std::fs::write(&recording, b"\x89MCAP0\r\n").expect("mcap header");
+        let (capture, window_cx) = mount_capture(cx, Supervisor::new());
+        capture.update(window_cx, |view, cx| {
+            let request =
+                replay_selection::ReplayRequest::validate(recording.clone()).expect("valid");
+            view.selected_source = Source::Replay;
+            view.source = Source::Replay;
+            view.replay_selection.load(request);
+            cx.notify();
+        });
+        assert!(!capture.read_with(window_cx, |view, _| view.replay_selection.looping()));
+        capture.update(window_cx, |view, cx| view.toggle_replay_loop(cx));
+        assert!(capture.read_with(window_cx, |view, _| view.replay_selection.looping()));
+        assert!(capture.read_with(window_cx, |view, cx| {
+            view.replay_analysis
+                .read(cx)
+                .controller()
+                .last_message()
+                .is_none()
+        }));
+        capture.update(window_cx, |view, cx| view.toggle_replay_loop(cx));
+        assert!(!capture.read_with(window_cx, |view, _| view.replay_selection.looping()));
     }
 }

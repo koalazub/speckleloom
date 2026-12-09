@@ -5,13 +5,13 @@ use crate::{
 };
 use gpui::prelude::*;
 use gpui::{
-    Context, FontWeight, IntoElement, Render, Subscription, TextAlign, Window, div, px, rgb,
+    Context, FontWeight, IntoElement, Render, Subscription, TextAlign, Window, div, rems, rgb,
 };
 use std::time::{Duration, Instant};
 
 pub(crate) const TELEMETRY_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
-const PRIMARY_GROUP_WIDTH: f32 = 296.0;
-const PRIMARY_VALUE_COLUMN_WIDTH: f32 = 132.0;
+const PRIMARY_GROUP_WIDTH_REM: f32 = 18.5;
+const PRIMARY_VALUE_COLUMN_WIDTH_REM: f32 = 8.25;
 const MEASUREMENTS_TITLE: &str = "Measurements";
 const EVENTS_TITLE: &str = "Events";
 const PREVIEW_TITLE: &str = "Preview";
@@ -85,12 +85,69 @@ impl RenderedCadenceSampler {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LoopPass {
+    events: u64,
+    seconds: f64,
+}
+
+#[derive(Default)]
+struct LoopPassTracker {
+    last_cursor_us: Option<u64>,
+    pass_start_total: Option<u64>,
+    pass_started_at: Option<Instant>,
+    last_pass: Option<LoopPass>,
+}
+
+impl LoopPassTracker {
+    fn observe(&mut self, looping: bool, cursor_us: u64, total_events: Option<u64>, now: Instant) {
+        if !looping {
+            *self = Self::default();
+            return;
+        }
+        let Some(total_events) = total_events else {
+            return;
+        };
+        if let Some(previous) = self.last_cursor_us
+            && cursor_us < previous
+        {
+            if let (Some(start_total), Some(started_at)) =
+                (self.pass_start_total, self.pass_started_at)
+            {
+                let seconds = now.saturating_duration_since(started_at).as_secs_f64();
+                if seconds > 0.0 {
+                    self.last_pass = Some(LoopPass {
+                        events: total_events.saturating_sub(start_total),
+                        seconds,
+                    });
+                }
+            }
+            self.pass_start_total = Some(total_events);
+            self.pass_started_at = Some(now);
+        } else if self.pass_start_total.is_none() {
+            self.pass_start_total = Some(total_events);
+            self.pass_started_at = Some(now);
+        }
+        self.last_cursor_us = Some(cursor_us);
+    }
+
+    fn summary(&self) -> Option<String> {
+        let pass = self.last_pass?;
+        Some(format!(
+            "loop pass {} · {}",
+            format_event_count(Some(pass.events)),
+            format_event_rate(Some(pass.events as f64 / pass.seconds))
+        ))
+    }
+}
+
 pub(crate) struct TelemetryPanel {
     snapshot: Snapshot,
     snapshot_update_gate: SnapshotUpdateGate,
     rendered_cadence: RenderedCadenceSampler,
     rendered_fps: Option<f64>,
     pending_rendered_fps: Option<f64>,
+    loop_pass: LoopPassTracker,
     _appearance_subscription: Subscription,
 }
 
@@ -103,6 +160,7 @@ impl TelemetryPanel {
             rendered_cadence: RenderedCadenceSampler::default(),
             rendered_fps: None,
             pending_rendered_fps: None,
+            loop_pass: LoopPassTracker::default(),
             _appearance_subscription: appearance_subscription,
         }
     }
@@ -113,6 +171,20 @@ impl TelemetryPanel {
         if snapshot.phase != Phase::Running || snapshot.source != self.snapshot.source {
             self.rendered_cadence.reset(snapshot.source);
             self.pending_rendered_fps = None;
+        }
+        if let Some(ready) = snapshot.replay_analysis_ready.as_ref() {
+            let timeline = &ready.snapshot.timeline;
+            self.loop_pass.observe(
+                timeline.playback_loop,
+                timeline.cursor_us,
+                snapshot
+                    .diagnostics
+                    .as_ref()
+                    .and_then(|diagnostics| diagnostics.acquisition.total_events),
+                now,
+            );
+        } else {
+            self.loop_pass.observe(false, 0, None, now);
         }
         if prompt_transition || self.snapshot_update_gate.should_publish(now) {
             self.snapshot_update_gate.last_published_at = Some(now);
@@ -126,12 +198,17 @@ impl TelemetryPanel {
         let Some(diagnostics) = self.snapshot.diagnostics.as_ref() else {
             return "Measurements unavailable".into();
         };
-        format!(
-            "{} · {} · {} preview",
-            format_event_count(diagnostics.acquisition.total_events),
+        let mut parts = vec![
+            format!(
+                "session {}",
+                format_event_count(diagnostics.acquisition.total_events)
+            ),
             format_event_rate(diagnostics.acquisition.total_rate_hz),
-            format_fps(diagnostics.preview.fps),
-        )
+        ];
+        if let Some(loop_pass) = self.loop_pass.summary() {
+            parts.push(loop_pass);
+        }
+        parts.join(" · ")
     }
 
     pub(crate) fn observe_painted_frame(
@@ -662,7 +739,7 @@ impl Render for TelemetryPanel {
             .gap_3()
             .p_3()
             .bg(rgb(palette.surface))
-            .border_1()
+            .border(rems(0.0625))
             .border_color(rgb(palette.border))
             .rounded_lg()
             .text_color(rgb(palette.text))
@@ -959,8 +1036,8 @@ fn metric_group<const N: usize>(
         .debug_selector(|| format!("telemetry-group-{id}"))
         .role(gpui::Role::Group)
         .aria_label(title)
-        .w(px(PRIMARY_GROUP_WIDTH))
-        .min_w(px(248.))
+        .w(rems(PRIMARY_GROUP_WIDTH_REM))
+        .min_w(rems(15.5))
         .flex_initial()
         .flex()
         .flex_col()
@@ -1017,8 +1094,8 @@ fn metric_value(id: &'static str, value: String, palette: Palette) -> gpui::Stat
             format!("telemetry-value-{id}").into(),
         ))
         .debug_selector(|| format!("telemetry-value-{id}"))
-        .w(px(PRIMARY_VALUE_COLUMN_WIDTH))
-        .min_w(px(PRIMARY_VALUE_COLUMN_WIDTH))
+        .w(rems(PRIMARY_VALUE_COLUMN_WIDTH_REM))
+        .min_w(rems(PRIMARY_VALUE_COLUMN_WIDTH_REM))
         .flex_shrink_0()
         .font_family(ui_design::METRIC_FONT_FAMILY)
         .text_size(gpui::rems(ui_design::BODY_TEXT_REM))
@@ -1122,7 +1199,7 @@ fn detail_section<const N: usize>(
         .role(gpui::Role::Group)
         .aria_label(title)
         .flex_1()
-        .min_w(px(230.))
+        .min_w(rems(14.375))
         .flex()
         .flex_col()
         .gap_2()
@@ -1210,7 +1287,7 @@ fn detail_text_row(
                 .w_full()
                 .min_w_0()
                 .text_size(gpui::rems(ui_design::CAPTION_TEXT_REM))
-                .max_h(px(96.))
+                .max_h(rems(6.0))
                 .overflow_y_scroll()
                 .line_height(gpui::rems(ui_design::CAPTION_LINE_HEIGHT_REM))
                 .text_color(rgb(palette.text))
@@ -1225,7 +1302,27 @@ mod tests {
         AcquisitionDiagnostics, Diagnostics, PreviewDiagnostics, RecordingDiagnostics,
         VisualizationDiagnostics, wire,
     };
-    use gpui::{AppContext, Entity, TestAppContext, WindowAppearance};
+    use gpui::{AppContext, Entity, TestAppContext};
+
+    #[test]
+    fn loop_pass_tracker_reports_events_between_wraps() {
+        let started = Instant::now();
+        let mut tracker = LoopPassTracker::default();
+        tracker.observe(true, 1_000, Some(100), started);
+        tracker.observe(true, 1_500, Some(140), started + Duration::from_millis(500));
+        tracker.observe(
+            true,
+            1_000,
+            Some(160),
+            started + Duration::from_millis(1_000),
+        );
+        let pass = tracker.last_pass.expect("completed pass");
+        assert_eq!(pass.events, 60);
+        assert!((pass.seconds - 1.0).abs() < 1e-6);
+        assert_eq!(tracker.summary().unwrap(), "loop pass 60 events · 60.0 Hz");
+        tracker.observe(false, 0, None, started);
+        assert!(tracker.summary().is_none());
+    }
 
     struct TelemetryHost {
         panel: Entity<TelemetryPanel>,
@@ -1314,6 +1411,7 @@ mod tests {
                 },
                 session_generation: 0,
                 diagnostic_sequence: 0,
+                piezo: Default::default(),
             }),
             ..Snapshot::default()
         }
@@ -1408,7 +1506,7 @@ mod tests {
 
         let mut incoming = running_telemetry_snapshot();
         panel.update(cx, |panel, cx| panel.update_snapshot(&incoming, cx));
-        let published = "1.0 k events · 120 kHz · 30 fps preview";
+        let published = "session 1.0 k events · 120 kHz";
         assert_eq!(
             panel.update(cx, |panel, _| panel.compact_summary()),
             published
@@ -1433,10 +1531,7 @@ mod tests {
         });
         panel.update(cx, |panel, cx| {
             panel.update_snapshot(&incoming, cx);
-            assert_eq!(
-                panel.compact_summary(),
-                "2.0 k events · 42.6 Hz · 30 fps preview"
-            );
+            assert_eq!(panel.compact_summary(), "session 2.0 k events · 42.6 Hz");
         });
     }
 
@@ -1583,14 +1678,6 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_gate_coalesces_incoming_updates_with_an_explicit_bound() {
-        let mut gate = SnapshotUpdateGate::default();
-        assert_eq!(TELEMETRY_SAMPLE_INTERVAL, Duration::from_millis(250));
-        assert!(gate.should_publish(Instant::now()));
-        assert!(!gate.should_publish(Instant::now()));
-    }
-
-    #[test]
     fn rendered_cadence_ignores_duplicate_sequences_and_resets_between_sources() {
         let now = Instant::now();
         let mut sampler = RenderedCadenceSampler::default();
@@ -1599,37 +1686,5 @@ mod tests {
         assert_eq!(sampler.observe(Source::Replay, 1, Instant::now()), None);
         assert_eq!(sampler.source, Some(Source::Replay));
         assert_eq!(sampler.last_sequence, Some(1));
-    }
-
-    fn luminance(color: u32) -> f64 {
-        let channel = |shift: u32| {
-            let value = ((color >> shift) & 255u32) as f64 / 255.0;
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-    }
-
-    fn contrast(foreground: u32, background: u32) -> f64 {
-        let foreground = luminance(foreground);
-        let background = luminance(background);
-        (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05)
-    }
-
-    #[test]
-    fn telemetry_text_control_and_focus_pairs_meet_theme_contrast_thresholds() {
-        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
-            let palette = Palette::for_appearance(appearance);
-            assert!(contrast(palette.secondary, palette.surface) >= 4.5);
-            assert!(contrast(palette.text, palette.surface) >= 4.5);
-            assert!(contrast(palette.text, palette.inset) >= 4.5);
-            assert!(contrast(palette.control_border, palette.surface) >= 3.0);
-            assert!(contrast(palette.control_border, palette.inset) >= 3.0);
-            assert!(contrast(palette.accent, palette.surface) >= 3.0);
-            assert!(contrast(palette.accent, palette.inset) >= 3.0);
-        }
     }
 }

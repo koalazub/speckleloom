@@ -5,6 +5,21 @@ enum TerminationInstallationError: Error, Equatable {
     case missingDelegate
 }
 
+enum TerminationReplyOutcome: Equatable {
+    case replied
+    case noDeferredRequest
+}
+
+enum TerminationBridgeState: Equatable {
+    case idle
+    case awaitingReply
+}
+
+struct TerminationCallbacks: Sendable {
+    let start: @convention(c) () -> Int32
+    let wake: @convention(c) () -> Void
+}
+
 @MainActor
 protocol TerminationResponder: AnyObject {
     func reply(toApplicationShouldTerminate terminal: Bool)
@@ -26,6 +41,8 @@ final class ApplicationTerminationResponder: TerminationResponder {
 @MainActor
 protocol TerminationWakeScheduling: AnyObject {
     func scheduleWake(afterMilliseconds delay: UInt64)
+    func invokeWakeNow()
+    func cancelPendingWake()
 }
 
 @MainActor
@@ -34,7 +51,7 @@ final class TerminationBridge {
     private let responder: TerminationResponder
     private let scheduler: TerminationWakeScheduling
     private let proxy: ApplicationTerminationProxy
-    private(set) var awaitingReply = false
+    private(set) var state: TerminationBridgeState = .idle
 
     private init(
         host: TerminationDelegateHost,
@@ -53,7 +70,7 @@ final class TerminationBridge {
         responder: TerminationResponder,
         scheduler: TerminationWakeScheduling,
         start: @escaping @convention(c) () -> Int32
-    ) throws -> TerminationBridge {
+    ) throws(TerminationInstallationError) -> TerminationBridge {
         guard let forwarded = host.terminationDelegate else {
             throw TerminationInstallationError.missingDelegate
         }
@@ -68,7 +85,7 @@ final class TerminationBridge {
             scheduler: scheduler,
             proxy: proxy
         )
-        proxy.deferred = { [weak bridge] in bridge?.awaitingReply = true }
+        proxy.onDeferred = { [weak bridge] in bridge?.noteDeferred() }
         host.terminationDelegate = proxy
         return bridge
     }
@@ -77,17 +94,29 @@ final class TerminationBridge {
         proxy
     }
 
+    var awaitingReply: Bool {
+        state == .awaitingReply
+    }
+
+    func noteDeferred() {
+        state = .awaitingReply
+    }
+
     func scheduleWake(afterMilliseconds delay: UInt64) {
         scheduler.scheduleWake(afterMilliseconds: delay)
     }
 
-    @discardableResult
-    func reply(terminal: Bool) -> Bool {
-        guard awaitingReply else {
-            return false
+    func invokeWakeNow() {
+        scheduler.invokeWakeNow()
+    }
+
+    func reply(terminal: Bool) -> TerminationReplyOutcome {
+        guard state == .awaitingReply else {
+            return .noDeferredRequest
         }
-        awaitingReply = false
+        state = .idle
+        scheduler.cancelPendingWake()
         responder.reply(toApplicationShouldTerminate: terminal)
-        return true
+        return .replied
     }
 }

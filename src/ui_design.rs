@@ -1,8 +1,10 @@
-//! Shared deterministic layout and semantic color tokens for the GPUI view.
 use crate::capture_protocol::Source;
 use crate::process_supervisor::{Phase, Snapshot};
 use crate::session_diagnostics::{DiagnosticKind, SessionDiagnostic};
-use gpui::{Div, ParentElement, SharedString, Styled, WindowAppearance, div, px};
+use gpui::{
+    Div, FontWeight, ParentElement, Pixels, SharedString, Styled, WindowAppearance, div, px, rems,
+    rgb,
+};
 
 pub const DEFAULT_WIDTH: f32 = 1100.0;
 pub const DEFAULT_HEIGHT: f32 = 800.0;
@@ -21,6 +23,13 @@ pub const CAPTION_LINE_HEIGHT_REM: f32 = 1.0;
 pub const CONTROL_MIN_HEIGHT: f32 = 28.0;
 pub const PRIMARY_CONTROL_MIN_HEIGHT: f32 = 32.0;
 pub const QUIET_CONTROL_MIN_HEIGHT: f32 = 28.0;
+pub const SETTINGS_ICON_TILE_SIZE: f32 = 28.0;
+pub const SETTINGS_ROW_MIN_HEIGHT: f32 = 52.0;
+pub const SEGMENTED_CONTROL_HEIGHT: f32 = 28.0;
+pub const SWITCH_TRACK_WIDTH: f32 = 44.0;
+pub const SWITCH_TRACK_HEIGHT: f32 = 26.0;
+pub const SWITCH_KNOB_SIZE: f32 = 20.0;
+pub const POPUP_MENU_MIN_WIDTH: f32 = 176.0;
 
 pub const SYSTEM_FONT_FAMILY: &str = ".SystemUIFont";
 pub const METRIC_FONT_SIZE: f32 = 13.0;
@@ -61,6 +70,43 @@ pub const MIN_SPLIT_VIEWPORT_WIDTH: f32 = 740.0;
 pub const MIN_SHELL_VIEWPORT_WIDTH: f32 = MIN_SPLIT_VIEWPORT_WIDTH;
 pub const MIN_SHELL_VIEWPORT_HEIGHT: f32 = MIN_PREVIEW_HEIGHT + 220.0;
 
+pub const FONT_SIZE_REM: f32 = FONT_SIZE / 16.0;
+pub const CONTROL_MIN_HEIGHT_REM: f32 = CONTROL_MIN_HEIGHT / 16.0;
+pub const PRIMARY_CONTROL_MIN_HEIGHT_REM: f32 = PRIMARY_CONTROL_MIN_HEIGHT / 16.0;
+pub const QUIET_CONTROL_MIN_HEIGHT_REM: f32 = QUIET_CONTROL_MIN_HEIGHT / 16.0;
+pub const SETTINGS_ICON_TILE_SIZE_REM: f32 = SETTINGS_ICON_TILE_SIZE / 16.0;
+pub const SETTINGS_ROW_MIN_HEIGHT_REM: f32 = SETTINGS_ROW_MIN_HEIGHT / 16.0;
+pub const SEGMENTED_CONTROL_HEIGHT_REM: f32 = SEGMENTED_CONTROL_HEIGHT / 16.0;
+pub const SWITCH_TRACK_WIDTH_REM: f32 = SWITCH_TRACK_WIDTH / 16.0;
+pub const SWITCH_TRACK_HEIGHT_REM: f32 = SWITCH_TRACK_HEIGHT / 16.0;
+pub const SWITCH_KNOB_SIZE_REM: f32 = SWITCH_KNOB_SIZE / 16.0;
+pub const POPUP_MENU_MIN_WIDTH_REM: f32 = POPUP_MENU_MIN_WIDTH / 16.0;
+pub const METRIC_FONT_SIZE_REM: f32 = METRIC_FONT_SIZE / 16.0;
+pub const VIEWPORT_INSET_REM: f32 = VIEWPORT_INSET / 16.0;
+pub const RAIL_MIN_WIDTH_REM: f32 = RAIL_MIN_WIDTH / 16.0;
+pub const COLUMN_GUTTER_WIDTH_REM: f32 = COLUMN_GUTTER_WIDTH / 16.0;
+pub const COLLAPSED_RAIL_WIDTH_REM: f32 = COLLAPSED_RAIL_WIDTH / 16.0;
+pub const RAIL_DIVIDER_WIDTH_REM: f32 = RAIL_DIVIDER_WIDTH / 16.0;
+pub const ICON_BUTTON_MIN_SIZE_REM: f32 = ICON_BUTTON_MIN_SIZE / 16.0;
+pub const MIN_PREVIEW_HEIGHT_REM: f32 = MIN_PREVIEW_HEIGHT / 16.0;
+pub const PREVIEW_PANE_BORDER_REM: f32 = PREVIEW_PANE_BORDER / 16.0;
+pub const REPLAY_STEP_BACK_WIDTH_REM: f32 = REPLAY_STEP_BACK_WIDTH / 16.0;
+pub const REPLAY_STEP_FORWARD_WIDTH_REM: f32 = REPLAY_STEP_FORWARD_WIDTH / 16.0;
+pub const REPLAY_SPEED_MENU_WIDTH_REM: f32 = REPLAY_SPEED_MENU_WIDTH / 16.0;
+pub const REPLAY_TIME_UNIT_MENU_WIDTH_REM: f32 = REPLAY_TIME_UNIT_MENU_WIDTH / 16.0;
+pub const REPLAY_TIME_UNIT_CLOCK_WIDTH_REM: f32 = REPLAY_TIME_UNIT_CLOCK_WIDTH / 16.0;
+pub const REPLAY_TIME_UNIT_WIDTH_REM: f32 = REPLAY_TIME_UNIT_WIDTH / 16.0;
+pub const REPLAY_RATE_WIDTH_REM: f32 = REPLAY_RATE_WIDTH / 16.0;
+pub const RAIL_CONTROL_GAP_REM: f32 = RAIL_CONTROL_GAP / 16.0;
+pub const RAIL_SECTION_GAP_REM: f32 = RAIL_SECTION_GAP / 16.0;
+pub const TIMELINE_TRACK_HEIGHT_REM: f32 = TIMELINE_TRACK_HEIGHT / 16.0;
+pub const REPLAY_PLAY_CONTROL_WIDTH_REM: f32 = REPLAY_PLAY_CONTROL_WIDTH / 16.0;
+pub const FILTER_CHAIN_MAX_HEIGHT_REM: f32 = FILTER_CHAIN_MAX_HEIGHT / 16.0;
+
+pub fn rem_size_for_width(viewport_width: f32) -> Pixels {
+    px((viewport_width / 75.0).clamp(14.0, 16.0))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShellLayout {
     pub rails: bool,
@@ -75,25 +121,75 @@ pub fn shell_layout(viewport_width: f32, viewport_height: f32) -> ShellLayout {
 
 pub fn single_line(text: impl Into<SharedString>) -> Div {
     div()
-        .min_w(px(0.))
+        .min_w(rems(0.0))
         .overflow_hidden()
         .whitespace_nowrap()
         .text_ellipsis()
         .child(text.into())
 }
 
-pub fn text_stack() -> Div {
-    div().w_full().min_w(px(0.)).flex().flex_col().gap_1()
-}
-
 pub fn action_row() -> Div {
     div()
         .w_full()
-        .min_w(px(0.))
+        .min_w(rems(0.0))
         .flex()
         .flex_wrap()
         .items_center()
         .gap_2()
+}
+
+pub fn icon_tile(glyph: &'static str, tint: u32) -> Div {
+    div()
+        .flex_none()
+        .size(rems(SETTINGS_ICON_TILE_SIZE_REM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .bg(rgb(tint).opacity(0.16))
+        .text_color(rgb(tint))
+        .text_size(rems(BODY_TEXT_REM))
+        .line_height(rems(BODY_LINE_HEIGHT_REM))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(glyph)
+}
+
+pub fn hairline(p: Palette) -> Div {
+    div()
+        .w_full()
+        .h(rems(0.0625))
+        .bg(rgb(p.border).opacity(0.55))
+}
+
+pub fn label_value_row(label: &'static str, value: String, p: Palette) -> Div {
+    div()
+        .w_full()
+        .min_w(rems(0.0))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .flex_none()
+                .text_size(rems(BODY_TEXT_REM))
+                .line_height(rems(BODY_LINE_HEIGHT_REM))
+                .text_color(rgb(p.secondary))
+                .child(label),
+        )
+        .child(
+            div()
+                .min_w(rems(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_family(METRIC_FONT_FAMILY)
+                .text_size(rems(BODY_TEXT_REM))
+                .line_height(rems(BODY_LINE_HEIGHT_REM))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.text))
+                .child(value),
+        )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +216,8 @@ pub struct Palette {
     pub success: u32,
     pub disabled: u32,
     pub disabled_text: u32,
+    pub switch_knob: u32,
+    pub switch_on: u32,
 }
 
 impl Palette {
@@ -141,6 +239,8 @@ impl Palette {
                 success: 0x86efac,
                 disabled: 0x2b3038,
                 disabled_text: 0x9aa3b1,
+                switch_knob: 0xffffff,
+                switch_on: 0x30d158,
             },
             WindowAppearance::Light | WindowAppearance::VibrantLight => Self {
                 background: 0xf1f3f6,
@@ -158,6 +258,8 @@ impl Palette {
                 success: 0x166534,
                 disabled: 0xe5e8ed,
                 disabled_text: 0x596476,
+                switch_knob: 0xffffff,
+                switch_on: 0x34c759,
             },
         }
     }
@@ -493,14 +595,6 @@ pub fn source_description(source: Source) -> &'static str {
         Source::Camera => "Preview a connected event camera. Recording stays separate.",
         Source::Synthetic => "Preview generated test events without a camera.",
         Source::Replay => "Open an MCAP or raw EVT3 recording.",
-    }
-}
-
-pub fn source_prompt(source: Source) -> &'static str {
-    match source {
-        Source::Camera => "Start the camera preview to see live events.",
-        Source::Synthetic => "Start the synthetic preview to see test events.",
-        Source::Replay => "Open a recording.",
     }
 }
 
@@ -900,6 +994,14 @@ mod tests {
             assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
             assert!(actions.primary.is_enabled());
         }
+    }
+
+    #[test]
+    fn rem_size_for_width_clamps_between_14_and_16_pixels() {
+        assert_eq!(f32::from(rem_size_for_width(640.0)), 14.0);
+        assert_eq!(f32::from(rem_size_for_width(1050.0)), 14.0);
+        assert_eq!(f32::from(rem_size_for_width(1200.0)), 16.0);
+        assert_eq!(f32::from(rem_size_for_width(2560.0)), 16.0);
     }
 
     #[test]

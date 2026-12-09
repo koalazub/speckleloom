@@ -26,7 +26,7 @@ use native_recording::{NativeRecorder, NativeRecordingPhase};
 use native_replay::{NativeReplayInfo, NativeReplayReader};
 use native_stream_types::{
     MAX_NATIVE_PREVIEW_EDGE, NativeBatch, NativeDeviceInfo, NativeEvent,
-    NativeRecordingConfiguration,
+    NativeRecordingConfiguration, PiezoBatch, PiezoSample,
 };
 use protocol::{
     CommandKind, ConfigurationOutcome, ConfigurationStatePacket, ControlMessage, DecodeError,
@@ -126,6 +126,17 @@ fn run() -> Result<u8, String> {
         accumulation_ms: arguments.accumulation_ms,
         ..VisualizationSettings::default()
     };
+    let piezo_samples = match native_replay::read_piezo_samples(input) {
+        Ok(samples) => samples,
+        Err(error) => {
+            if let Ok(packet) =
+                protocol::session_error("piezo", &format!("piezo replay scan failed: {error}"))
+            {
+                let _ = output.send_control(&packet);
+            }
+            Vec::new()
+        }
+    };
     let preview = new_preview(&info, arguments.accumulation_ms)?;
     let filter_pipeline =
         EventFilterPipeline::new(info.geometry.width, info.geometry.height, Vec::new())
@@ -180,6 +191,10 @@ fn run() -> Result<u8, String> {
         last_error: None,
         diagnostic_sequence: 0,
         wake_counters: WakeCounters::default(),
+        piezo_samples,
+        piezo_index: 0,
+        piezo_first_sensor_us: None,
+        piezo_last_frame_us: None,
     };
     if playback_start_us > info.sensor_start_us {
         worker
@@ -1056,6 +1071,10 @@ struct Worker {
     last_error: Option<String>,
     diagnostic_sequence: u64,
     wake_counters: WakeCounters,
+    piezo_samples: Vec<PiezoSample>,
+    piezo_index: usize,
+    piezo_first_sensor_us: Option<u64>,
+    piezo_last_frame_us: Option<u64>,
 }
 
 impl Worker {
@@ -1084,7 +1103,7 @@ impl Worker {
 
     fn run(&mut self, controls: &Receiver<ControlEvent>) -> Result<(), String> {
         loop {
-            if self.playback_loop && self.source == SourceState::Exhausted {
+            if self.should_loop_now() {
                 if preview_frame_pending(&self.preview_state) {
                     self.emit_frame()?;
                 }
@@ -1125,7 +1144,11 @@ impl Worker {
             if should_read {
                 match self.reader.read_batch_into(&mut self.batch) {
                     Ok(true) => {
-                        let endpoint_us = self.batch.sensor_clock_us;
+                        let (playback_start_us, playback_end_us) = self.active_playback_bounds();
+                        if self.playback_loop && self.batch.sensor_clock_us < playback_start_us {
+                            continue;
+                        }
+                        let endpoint_us = self.batch.sensor_clock_us.min(playback_end_us);
                         let navigation_before = self.navigation_generation;
                         let mut outcome = self.wait_for_pacing(endpoint_us, controls)?;
                         while outcome == WaitOutcome::FrameDue {
@@ -1159,7 +1182,10 @@ impl Worker {
             {
                 self.immediate = ImmediateFrame::NotRequested;
             }
-            if self.playback_loop && self.cursor_us >= self.playback_range().1 {
+            if self.playback_loop
+                && self.playback.is_playing()
+                && self.cursor_us >= self.playback_range().1
+            {
                 self.source = SourceState::Exhausted;
             }
             let plan = self.wait_plan(Instant::now());
@@ -1236,6 +1262,7 @@ impl Worker {
         replay_wait_plan(
             self.immediate,
             self.playback,
+            self.playback_loop,
             self.source,
             &self.preview_state,
             self.next_frame_at,
@@ -1252,12 +1279,19 @@ impl Worker {
     }
 
     fn accept_batch(&mut self) -> Result<(), String> {
-        let playback_end_us = if self.playback_loop {
-            self.playback_range().1
-        } else {
-            self.playback_end_us
-        };
-        if self.batch.sensor_clock_us > playback_end_us {
+        let (playback_start_us, playback_end_us) = self.active_playback_bounds();
+        if self.playback_loop {
+            self.batch
+                .events
+                .retain(|event| event.t_us >= playback_start_us && event.t_us <= playback_end_us);
+            self.batch.triggers.retain(|trigger| {
+                trigger.t_us >= playback_start_us && trigger.t_us <= playback_end_us
+            });
+            self.batch.sensor_clock_us = self
+                .batch
+                .sensor_clock_us
+                .clamp(playback_start_us, playback_end_us);
+        } else if self.batch.sensor_clock_us > playback_end_us {
             self.batch
                 .events
                 .retain(|event| event.t_us <= playback_end_us);
@@ -1321,17 +1355,63 @@ impl Worker {
             .preview
             .frame()
             .map_err(|error| format!("preview frame failed: {error}"))?;
-        if self.immediate == ImmediateFrame::Requested {
+        if self.immediate == ImmediateFrame::Requested
+            || frame.sensor_clock_us < self.start_us
+            || frame.sensor_clock_us > self.end_us
+        {
             frame.sensor_clock_us = self.cursor_us;
+        }
+        if self.playback_loop {
+            let (start_us, end_us) = self.playback_range();
+            frame.sensor_clock_us = frame.sensor_clock_us.clamp(start_us, end_us);
         }
         let packet = protocol::frame_packet(&frame)?;
         self.output.send_frame(packet)?;
+        self.emit_piezo(frame.sensor_clock_us)?;
         self.processing_ms = started.elapsed().as_secs_f64() * 1_000.0;
         self.preview_state.clear_dirty();
         self.immediate = ImmediateFrame::NotRequested;
         self.next_frame_at = started + self.frame_interval;
         self.wake_counters.frames_emitted = self.wake_counters.frames_emitted.saturating_add(1);
         self.send_diagnostics()
+    }
+
+    fn emit_piezo(&mut self, sensor_clock_us: u64) -> Result<(), String> {
+        if self.piezo_samples.is_empty() {
+            return Ok(());
+        }
+        if self
+            .piezo_last_frame_us
+            .is_some_and(|last| sensor_clock_us < last.saturating_sub(1_000_000))
+        {
+            self.piezo_index = 0;
+            self.piezo_first_sensor_us = None;
+        }
+        self.piezo_last_frame_us = Some(sensor_clock_us);
+        let first_sensor_us = *self.piezo_first_sensor_us.get_or_insert(sensor_clock_us);
+        let first_host_ns = self
+            .piezo_samples
+            .first()
+            .map_or(0, |sample| sample.host_mono_ns);
+        let due_host_ns = first_host_ns.saturating_add(
+            sensor_clock_us
+                .saturating_sub(first_sensor_us)
+                .saturating_mul(1_000),
+        );
+        let mut batch: Vec<PiezoSample> = Vec::new();
+        while self.piezo_index < self.piezo_samples.len()
+            && self.piezo_samples[self.piezo_index].host_mono_ns <= due_host_ns
+            && batch.len() < 1024
+        {
+            batch.push(self.piezo_samples[self.piezo_index]);
+            self.piezo_index += 1;
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let packet = capture_protocol_core::encode_piezo_batch(&PiezoBatch { samples: batch })
+            .map_err(|error| format!("piezo packet failed: {error}"))?;
+        self.output.send_piezo(packet)
     }
 
     fn handle_event(&mut self, event: ControlEvent) -> Result<EventAction, String> {
@@ -1502,16 +1582,28 @@ impl Worker {
         match operation {
             ReplayOperation::SetPlaybackLoop { enabled } => {
                 self.playback_loop = enabled;
+                if enabled {
+                    let (start_us, end_us) = self.playback_range();
+                    if self.playback.is_playing()
+                        && (self.cursor_us < start_us
+                            || self.cursor_us >= end_us
+                            || self.source == SourceState::Exhausted)
+                    {
+                        return self.apply_seek(request_id, start_us, start_us);
+                    }
+                } else if self.source == SourceState::Exhausted
+                    && self.cursor_us < self.playback_end_us
+                {
+                    return self.apply_seek(request_id, self.cursor_us, self.cursor_us);
+                }
                 self.send_applied(request_id, false)
             }
             ReplayOperation::SetPlayback { playing } => {
-                let (playback_start_us, playback_end_us) = if self.playback_loop {
-                    self.playback_range()
-                } else {
-                    (self.playback_start_us, self.playback_end_us)
-                };
+                let (playback_start_us, playback_end_us) = self.active_playback_bounds();
                 if playing
-                    && (self.source == SourceState::Exhausted || self.cursor_us >= playback_end_us)
+                    && (self.source == SourceState::Exhausted
+                        || self.cursor_us >= playback_end_us
+                        || (self.playback_loop && self.cursor_us < playback_start_us))
                 {
                     self.playback = Playback::Playing;
                     return self.apply_seek(request_id, playback_start_us, playback_start_us);
@@ -1567,6 +1659,15 @@ impl Worker {
                     }
                 };
                 self.selection = selection;
+                if self.playback_loop && self.playback.is_playing() {
+                    let (start_us, end_us) = self.playback_range();
+                    if self.cursor_us < start_us
+                        || self.cursor_us >= end_us
+                        || self.source == SourceState::Exhausted
+                    {
+                        return self.apply_seek(request_id, start_us, start_us);
+                    }
+                }
                 self.send_applied(request_id, false)
             }
             ReplayOperation::SetOutPoint { end_us_exclusive } => {
@@ -1590,6 +1691,15 @@ impl Worker {
                     }
                 };
                 self.selection = selection;
+                if self.playback_loop && self.playback.is_playing() {
+                    let (start_us, end_us) = self.playback_range();
+                    if self.cursor_us < start_us
+                        || self.cursor_us >= end_us
+                        || self.source == SourceState::Exhausted
+                    {
+                        return self.apply_seek(request_id, start_us, start_us);
+                    }
+                }
                 self.send_applied(request_id, false)
             }
             ReplayOperation::SetRange {
@@ -1610,10 +1720,27 @@ impl Worker {
                     protocol::SensorTimeRange::new(start_us, end_us_exclusive)
                         .map_err(|error| format!("invalid replay range: {error}"))?,
                 );
-                if self.cursor_us < start_us || self.cursor_us >= end_us_exclusive {
-                    return self.apply_seek(request_id, start_us, start_us);
-                }
                 self.send_applied(request_id, false)
+            }
+            ReplayOperation::SelectRange {
+                start_us,
+                end_us_exclusive,
+            } => {
+                if !(self.start_us <= start_us
+                    && start_us < end_us_exclusive
+                    && end_us_exclusive <= self.end_us.saturating_add(1))
+                {
+                    return self.send_rejected(
+                        generation,
+                        request_id,
+                        "half-open range must be nonempty and inside the indexed recording",
+                    );
+                }
+                self.selection = PlaybackSelection::Committed(
+                    protocol::SensorTimeRange::new(start_us, end_us_exclusive)
+                        .map_err(|error| format!("invalid replay range: {error}"))?,
+                );
+                self.apply_seek(request_id, start_us, start_us)
             }
             ReplayOperation::SetFilters {
                 filters,
@@ -1773,6 +1900,18 @@ impl Worker {
         self.send_applied(request_id, false)
     }
 
+    fn active_playback_bounds(&self) -> (u64, u64) {
+        if self.playback_loop {
+            self.playback_range()
+        } else {
+            (self.playback_start_us, self.playback_end_us)
+        }
+    }
+
+    fn should_loop_now(&self) -> bool {
+        self.playback_loop && self.playback.is_playing() && self.source == SourceState::Exhausted
+    }
+
     fn playback_range(&self) -> (u64, u64) {
         let start_us = self
             .selection
@@ -1799,7 +1938,7 @@ impl Worker {
         self.cursor_us = start_us;
         self.delivered_endpoint_us = Some(start_us);
         self.source = SourceState::Active;
-        self.immediate = ImmediateFrame::Requested;
+        self.immediate = ImmediateFrame::NotRequested;
         self.navigation_generation = self.navigation_generation.saturating_add(1);
         self.reset_rate_window();
         self.reset_pacing();
@@ -2103,6 +2242,7 @@ impl Worker {
             end_us_inclusive: self.end_us,
             cursor_us: self.cursor_us,
             playing: self.playback.is_playing(),
+            playback_loop: self.playback_loop,
             previous_step_target_us: targets.previous_us,
             next_step_target_us: targets.next_us,
             width: self.width,
@@ -2322,6 +2462,7 @@ fn frame_due(
 fn replay_wait_plan(
     immediate: ImmediateFrame,
     playback: Playback,
+    playback_loop: bool,
     source: SourceState,
     preview_state: &PreviewRuntime,
     next_frame_at: Instant,
@@ -2334,6 +2475,9 @@ fn replay_wait_plan(
         return WaitPlan::Immediate;
     }
     if preview_frame_pending(preview_state) {
+        return WaitPlan::from_deadline(next_frame_at, now);
+    }
+    if playback_loop && playback.is_playing() && source == SourceState::Exhausted {
         return WaitPlan::from_deadline(next_frame_at, now);
     }
     WaitPlan::Idle
@@ -2432,6 +2576,7 @@ struct OutputShared {
 struct OutputState {
     control: VecDeque<Vec<u8>>,
     frame: Option<Vec<u8>>,
+    piezo: Option<Vec<u8>>,
     closed: bool,
     failed: Option<String>,
     dropped_frames: u64,
@@ -2450,6 +2595,7 @@ impl OutputBus {
             state: Mutex::new(OutputState {
                 control: VecDeque::new(),
                 frame: None,
+                piezo: None,
                 closed: false,
                 failed: None,
                 dropped_frames: 0,
@@ -2507,6 +2653,23 @@ impl OutputBus {
             state.dropped_frames = state.dropped_frames.saturating_add(1);
         }
         state.frame = Some(packet);
+        self.shared.changed.notify_one();
+        Ok(())
+    }
+
+    fn send_piezo(&self, packet: Vec<u8>) -> Result<(), String> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(error) = &state.failed {
+            return Err(error.clone());
+        }
+        if state.closed {
+            return Err("protocol output is closed".to_owned());
+        }
+        state.piezo = Some(packet);
         self.shared.changed.notify_one();
         Ok(())
     }
@@ -2574,6 +2737,9 @@ fn output_writer<W: Write>(
                     break Some(packet);
                 }
                 if let Some(packet) = state.frame.take() {
+                    break Some(packet);
+                }
+                if let Some(packet) = state.piezo.take() {
                     break Some(packet);
                 }
                 if state.closed {
@@ -2884,6 +3050,7 @@ mod tests {
             replay_wait_plan(
                 ImmediateFrame::NotRequested,
                 Playback::Paused,
+                false,
                 SourceState::Active,
                 &clean,
                 now,
@@ -2895,6 +3062,19 @@ mod tests {
             replay_wait_plan(
                 ImmediateFrame::NotRequested,
                 Playback::Playing,
+                false,
+                SourceState::Exhausted,
+                &clean,
+                now,
+                now,
+            ),
+            WaitPlan::Idle
+        );
+        assert_eq!(
+            replay_wait_plan(
+                ImmediateFrame::NotRequested,
+                Playback::Paused,
+                true,
                 SourceState::Exhausted,
                 &clean,
                 now,
@@ -2906,6 +3086,7 @@ mod tests {
             replay_wait_plan(
                 ImmediateFrame::Requested,
                 Playback::Paused,
+                false,
                 SourceState::Exhausted,
                 &clean,
                 now,
@@ -2922,6 +3103,7 @@ mod tests {
             replay_wait_plan(
                 ImmediateFrame::NotRequested,
                 Playback::Paused,
+                false,
                 SourceState::Active,
                 &paused,
                 now,
@@ -2932,13 +3114,14 @@ mod tests {
     }
 
     #[test]
-    fn replay_wait_plan_schedules_reads_and_frame_deadlines() {
+    fn replay_wait_plan_schedules_reads_frame_deadlines_and_loop_wraps() {
         let now = Instant::now();
         let clean = PreviewRuntime::default();
         assert_eq!(
             replay_wait_plan(
                 ImmediateFrame::NotRequested,
                 Playback::Playing,
+                false,
                 SourceState::Active,
                 &clean,
                 now,
@@ -2947,14 +3130,40 @@ mod tests {
             WaitPlan::Immediate
         );
 
-        let mut pending = PreviewRuntime::default();
-        pending.set_data(true);
-        pending.mark_dirty();
         let deadline = now + Duration::from_millis(8);
         assert_eq!(
             replay_wait_plan(
                 ImmediateFrame::NotRequested,
+                Playback::Playing,
+                true,
+                SourceState::Exhausted,
+                &clean,
+                deadline,
+                now,
+            ),
+            WaitPlan::Until(deadline)
+        );
+        assert_eq!(
+            replay_wait_plan(
+                ImmediateFrame::NotRequested,
+                Playback::Playing,
+                true,
+                SourceState::Exhausted,
+                &clean,
+                deadline,
+                deadline,
+            ),
+            WaitPlan::Immediate
+        );
+
+        let mut pending = PreviewRuntime::default();
+        pending.set_data(true);
+        pending.mark_dirty();
+        assert_eq!(
+            replay_wait_plan(
+                ImmediateFrame::NotRequested,
                 Playback::Paused,
+                false,
                 SourceState::Exhausted,
                 &pending,
                 deadline,
@@ -2966,6 +3175,7 @@ mod tests {
             replay_wait_plan(
                 ImmediateFrame::NotRequested,
                 Playback::Paused,
+                false,
                 SourceState::Exhausted,
                 &pending,
                 deadline,

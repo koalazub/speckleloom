@@ -254,22 +254,24 @@ fn lifecycle(mode: &str) -> ! {
             unsafe {
                 libc::signal(libc::SIGINT, libc::SIG_IGN);
             }
-            let mut stdout = std::io::stdout().lock();
-            let mut stderr = std::io::stderr().lock();
-            stdout.write_all(&[0xff; 8192]).unwrap();
-            stderr.write_all(&[0xfe; 8192]).unwrap();
-            stdout.write_all(b"\n").unwrap();
-            stderr.write_all(b"\n").unwrap();
-            stdout.flush().unwrap();
-            stderr.flush().unwrap();
-            drop(stdout);
-            drop(stderr);
             println!("READY_PID={}", process::id());
-            loop {
-                unsafe {
-                    libc::pause();
+            let stdout = thread::spawn(|| {
+                let mut output = std::io::stdout().lock();
+                let payload = [0xff; 1024];
+                loop {
+                    output.write_all(&payload).unwrap();
                 }
-            }
+            });
+            let stderr = thread::spawn(|| {
+                let mut output = std::io::stderr().lock();
+                let payload = [0xfe; 1024];
+                loop {
+                    output.write_all(&payload).unwrap();
+                }
+            });
+            let _ = stdout.join();
+            let _ = stderr.join();
+            unreachable!("flood writers exited")
         }
         "job" => {
             unsafe {

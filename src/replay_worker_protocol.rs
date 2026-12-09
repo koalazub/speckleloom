@@ -228,6 +228,10 @@ pub enum ReplayOperation {
         start_us: u64,
         end_us_exclusive: u64,
     },
+    SelectRange {
+        start_us: u64,
+        end_us_exclusive: u64,
+    },
     SetFilters {
         filters: Vec<FilterSpec>,
         preserve_original_events: bool,
@@ -520,6 +524,7 @@ pub struct DecodedReplaySnapshot {
     pub end_us_inclusive: u64,
     pub cursor_us: u64,
     pub playing: bool,
+    pub playback_loop: bool,
     pub previous_step_target_us: Option<u64>,
     pub next_step_target_us: Option<u64>,
     pub width: u32,
@@ -951,6 +956,7 @@ fn decode_snapshot(
         end_us_inclusive: timeline.end_us_inclusive(),
         cursor_us: timeline.cursor_us(),
         playing: timeline.playing(),
+        playback_loop: timeline.playback_loop(),
         previous_step_target_us: timeline
             .has_previous_step_target()
             .then_some(timeline.previous_step_target_us()),
@@ -1114,6 +1120,10 @@ fn decode_replay_operation(
             end_us_exclusive: request.range_end_us_exclusive_lo(),
         },
         wire::ReplayOperationKind::SetRange => ReplayOperation::SetRange {
+            start_us: request.range_start_us(),
+            end_us_exclusive: request.range_end_us_exclusive_lo(),
+        },
+        wire::ReplayOperationKind::SelectRange => ReplayOperation::SelectRange {
             start_us: request.range_start_us(),
             end_us_exclusive: request.range_end_us_exclusive_lo(),
         },
@@ -1342,6 +1352,7 @@ pub fn diagnostics_packet_with_recording(
                     derivation_elapsed_ms: 0,
                     finalized: recording.finalized,
                     error: recording.error.map(str::to_owned),
+                    piezo_samples_written: 0,
                 },
             },
             preview: capture_protocol_core::PreviewReport {
@@ -1359,6 +1370,12 @@ pub fn diagnostics_packet_with_recording(
                 skipped_batches: 0,
                 queue_bytes: 0,
                 error: None,
+            },
+            piezo: capture_protocol_core::PiezoReport {
+                phase: wire::PiezoPhase::Absent,
+                port: None,
+                message: None,
+                samples_received: 0,
             },
         },
     ))
@@ -1496,6 +1513,7 @@ pub struct ReplaySnapshot<'a> {
     pub end_us_inclusive: u64,
     pub cursor_us: u64,
     pub playing: bool,
+    pub playback_loop: bool,
     pub previous_step_target_us: Option<u64>,
     pub next_step_target_us: Option<u64>,
     pub width: u32,
@@ -1696,6 +1714,7 @@ fn encode_snapshot<'a>(
             rate: snapshot.rate,
             activity_on: Some(activity_on),
             activity_off: Some(activity_off),
+            playback_loop: snapshot.playback_loop,
         },
     );
     let filters = snapshot
@@ -1860,6 +1879,14 @@ pub fn encode_replay_command(command: &ReplayCommand) -> Vec<u8> {
             args.range_start_us = *start_us;
             args.range_end_us_exclusive_lo = *end_us_exclusive;
         }
+        ReplayOperation::SelectRange {
+            start_us,
+            end_us_exclusive,
+        } => {
+            args.operation = wire::ReplayOperationKind::SelectRange;
+            args.range_start_us = *start_us;
+            args.range_end_us_exclusive_lo = *end_us_exclusive;
+        }
         ReplayOperation::SetFilters {
             filters,
             preserve_original_events,
@@ -2000,8 +2027,12 @@ mod tests {
                 start_us: 1_250,
                 end_us_exclusive: 8_000,
             },
+            ReplayOperation::SelectRange {
+                start_us: 1_250,
+                end_us_exclusive: 8_000,
+            },
             ReplayOperation::SetFilters {
-                filters: vec![filter.clone()],
+                filters: vec![filter],
                 preserve_original_events: true,
             },
             ReplayOperation::SetBypass {

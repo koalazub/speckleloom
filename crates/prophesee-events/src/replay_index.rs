@@ -18,13 +18,14 @@ use memmap2::Mmap;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
 use native_stream_types::mcap_contract::{
-    EVENT_CHANNEL, FRAME_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
+    EVENT_CHANNEL, FRAME_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 
 const EVENT_TOPIC: &str = EVENT_CHANNEL.topic;
 const TRIGGER_TOPIC: &str = TRIGGER_CHANNEL.topic;
 const RATE_TOPIC: &str = RATE_CHANNEL.topic;
 const FRAME_TOPIC: &str = FRAME_CHANNEL.topic;
+const PIEZO_TOPIC: &str = PIEZO_CHANNEL.topic;
 const MAX_BATCH_EVENTS: usize = 200_000;
 const DATA_END_RECORD_LEN: u64 = 13;
 const CRC_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -156,7 +157,7 @@ struct IndexEntry {
 struct ChunkSummary {
     ordinal: usize,
     message_count: u64,
-    channel_messages: [u64; 4],
+    channel_messages: [u64; 5],
     event_count: u64,
     trigger_count: u64,
     first_event_us: Option<u64>,
@@ -298,7 +299,7 @@ struct SourceInspection {
     expected_events: u64,
     expected_triggers: u64,
     chunks: Vec<ChunkIndex>,
-    slot_channel_ids: [Option<u16>; 4],
+    slot_channel_ids: [Option<u16>; 5],
     data_end_offset: u64,
     data_end_start: usize,
     declared_crc: u32,
@@ -394,7 +395,7 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
     let expected_events = metadata_u64(run_stats, "events_total")?;
     let expected_triggers = metadata_u64(run_stats, "triggers_total")?;
     let mut channel_slots = BTreeMap::new();
-    let mut slot_channel_ids = [None; 4];
+    let mut slot_channel_ids = [None; 5];
     for channel in summary.channels.values() {
         let slot =
             channel_slot(&channel.topic).ok_or_else(|| ReplayIndexError::UnsupportedChannel {
@@ -414,7 +415,8 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
             0 => (b"EVB1", "EVB1"),
             1 => (b"TRG1", "TRG1"),
             2 => (b"RTE1", "RTE1"),
-            _ => (b"FRM1", "FRM1"),
+            3 => (b"FRM1", "FRM1"),
+            _ => (b"PZO1", "PZO1"),
         };
         if !schema.data.starts_with(expected_magic) {
             return Err(ReplayIndexError::SchemaMismatch {
@@ -433,7 +435,7 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
             }
         }
     }
-    if slot_channel_ids.iter().any(Option::is_none) {
+    if slot_channel_ids[..4].iter().any(Option::is_none) {
         return Err("MCAP is missing a required sensor or derived channel".into());
     }
     if channel_slots.len() != statistics.channel_count as usize {
@@ -544,7 +546,7 @@ fn aggregate_totals(
     let mut message_count = 0_u64;
     let mut event_count = 0_u64;
     let mut trigger_count = 0_u64;
-    let mut channel_messages = [0_u64; 4];
+    let mut channel_messages = [0_u64; 5];
     let mut first_event_us: Option<u64> = None;
     let mut last_event_us: Option<u64> = None;
     let mut first_trigger_us: Option<u64> = None;
@@ -555,7 +557,7 @@ fn aggregate_totals(
         message_count += chunk.message_count;
         event_count += chunk.event_count;
         trigger_count += chunk.trigger_count;
-        for slot in 0..4 {
+        for slot in 0..5 {
             channel_messages[slot] += chunk.channel_messages[slot];
         }
         if let (Some(first), Some(last)) = (chunk.first_event_us, chunk.last_event_us) {
@@ -595,12 +597,14 @@ fn aggregate_totals(
         }
     }
     for (slot, channel_id) in inspection.slot_channel_ids.iter().enumerate() {
-        let channel_id = channel_id.expect("validated channel slot");
+        let Some(channel_id) = channel_id else {
+            continue;
+        };
         let decoded = channel_messages[slot];
         let declared = inspection
             .statistics
             .channel_message_counts
-            .get(&channel_id)
+            .get(channel_id)
             .copied()
             .unwrap_or(0);
         if decoded != declared {
@@ -609,7 +613,7 @@ fn aggregate_totals(
             )
             .into());
         }
-        channel_message_counts.insert(channel_id, decoded);
+        channel_message_counts.insert(*channel_id, decoded);
     }
     if event_count != inspection.expected_events {
         return Err(format!(
@@ -801,6 +805,7 @@ fn channel_slot(topic: &str) -> Option<usize> {
         TRIGGER_TOPIC => Some(1),
         RATE_TOPIC => Some(2),
         FRAME_TOPIC => Some(3),
+        PIEZO_TOPIC => Some(4),
         _ => None,
     }
 }
@@ -1066,7 +1071,12 @@ fn decode_chunk(
                 }
             }
             2 => validate_rate_batch(&message.data)?,
-            _ => validate_frame_batch(&message.data, geometry)?,
+            3 => validate_frame_batch(&message.data, geometry)?,
+            _ => {
+                native_stream_types::decode_piezo_batch(&message.data).map_err(|error| {
+                    format!("chunk {ordinal} piezo payload is invalid: {error}")
+                })?;
+            }
         }
     }
     let observed_bounds = if result.message_count == 0 {

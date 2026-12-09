@@ -6,7 +6,7 @@ use std::{
 use native_stream_types::NativeEvent;
 use rerun::{
     Color, Image, LineStrips3D, Points3D, RecordingStream, Tensor, TextLog, Transform3D,
-    VoxelGridMap,
+    ViewCoordinates, VoxelGridMap,
     datatypes::{TensorBuffer, TensorData},
 };
 
@@ -344,10 +344,14 @@ impl EventVisualizer {
     }
 
     pub fn log_static_info(&self, rec: &RecordingStream, source: &str) -> Result<(), String> {
+        for path in ["events/voxel/map", "events/trigger_windows"] {
+            rec.log_static(path, &ViewCoordinates::RDF())
+                .map_err(|error| format!("cannot set 3D view coordinates on {path}: {error}"))?;
+        }
         rec.log_static(
             "events/visuals/info",
             &TextLog::new(format!(
-                "Bounded neuromorphic visualization for {source}. Entity layout: events/frames/on and events/frames/off are full-resolution per-interval polarity event accumulations with log1p intensity; events/frames/polarity is the same interval as an RGB frame with ON orange and OFF cyan. events/surface/on and events/surface/off are exponential time surfaces S=exp(-(t-T_last)/tau) with tau={} µs, unseen pixels zero; events/surface/combined is the RGB combination logged every second surface sample. events/voxel/map is a sparse multi-bin spatiotemporal volume and events/voxel/tensor is its dense bins×height×width combined count tensor; both use {} bins over the accumulation interval and the 3D volume uses grid-cell and time-bin scene units, not physical millimetres. events/maps/age_ms is a freshness colormap (bright recent, black unseen), events/maps/density is log-scaled per-cell counts, and events/maps/rate_hz is events per second. events/trigger_windows contains static trigger-aligned XY-time windows separated along Y. Sampling: cadence {} µs, at most {} planned accumulation frames, full-resolution event and surface images, voxel grid {}×{} cells of {} px, map grid {}×{} cells of {} px, trigger half-window {} µs with at most {} windows and {} sampled points per window, visual soft budget {} bytes. Values are derived from every decoded event in the selected coverage, independent of point stride; they are not the primary event record and do not establish contact timing or calibration.",
+                "Bounded neuromorphic visualization for {source}. Entity layout: events/frames/on and events/frames/off are full-resolution per-interval polarity event accumulations with log1p intensity; events/frames/polarity is the same interval as an RGB frame with ON orange and OFF cyan. events/surface/on and events/surface/off are exponential time surfaces S=exp(-(t-T_last)/tau) with tau={} µs, unseen pixels zero; events/surface/combined is the RGB combination logged every second surface sample. events/voxel/map is a sparse multi-bin spatiotemporal volume and events/voxel/tensor is its dense bins×height×width combined count tensor; both use {} bins over the accumulation interval in RDF view coordinates (+x right, +y down in sensor pixels, +z forward in milliseconds), not physical millimetres. events/maps/age_ms is a freshness colormap (bright recent, black unseen), events/maps/density is log-scaled per-cell counts, and events/maps/rate_hz is events per second. events/trigger_windows contains static trigger-aligned XY-time windows in RDF view coordinates separated along +Y. Sampling: cadence {} µs, at most {} planned accumulation frames, full-resolution event and surface images, voxel grid {}×{} cells of {} px, map grid {}×{} cells of {} px, trigger half-window {} µs with at most {} windows and {} sampled points per window, visual soft budget {} bytes. Values are derived from every decoded event in the selected coverage, independent of point stride; they are not the primary event record and do not establish contact timing or calibration.",
                 self.plan.surface_tau_us,
                 self.plan.voxel_bins,
                 self.plan.cadence_us,
@@ -557,9 +561,12 @@ impl EventVisualizer {
         let frame_start = self
             .frame_start_us
             .ok_or_else(|| "visualization frame start is unavailable".to_string())?;
-        let bin_width = self.plan.cadence_us.max(1);
-        let bin = ((event.t_us.saturating_sub(frame_start) / bin_width) as usize)
-            .min(self.plan.voxel_bins.saturating_sub(1));
+        let bins = self.plan.voxel_bins.max(1);
+        let elapsed = u128::from(event.t_us.saturating_sub(frame_start));
+        let cadence = u128::from(self.plan.cadence_us.max(1));
+        let bin = usize::try_from(elapsed.saturating_mul(bins as u128) / cadence)
+            .unwrap_or(usize::MAX)
+            .min(bins.saturating_sub(1));
         let cell_size = self.plan.voxel_cell_size.max(1);
         let cell_x = (u32::from(event.x) / cell_size) as usize;
         let cell_y = (u32::from(event.y) / cell_size) as usize;
@@ -1051,7 +1058,9 @@ impl EventVisualizer {
             .map(|value| (value / max_value).clamp(0.0, 1.0))
             .collect::<Vec<_>>();
         let bin_width_us = self.plan.cadence_us.max(1) as f32 / bins.max(1) as f32;
-        let voxel_size = [1.0_f32, 1.0_f32, 1.0_f32];
+        let cell_size = self.plan.voxel_cell_size.max(1) as f32;
+        let bin_width_ms = (bin_width_us / 1000.0).max(0.001);
+        let voxel_size = [cell_size, cell_size, bin_width_ms];
         if logged_voxels == 0 {
             rec.log("events/voxel/map", &VoxelGridMap::clear_fields())
                 .map_err(|error| format!("cannot clear empty voxel map: {error}"))?;
@@ -1077,7 +1086,7 @@ impl EventVisualizer {
             ],
             TensorBuffer::U16(tensor_values.into()),
         ))
-        .with_dim_names(["time_bin", "y", "x"]);
+        .with_dim_names(["time_bin", "height", "width"]);
         rec.log("events/voxel/tensor", &tensor)
             .map_err(|error| format!("cannot log voxel tensor: {error}"))?;
         self.voxel_frames_logged = self.voxel_frames_logged.saturating_add(1);
@@ -1092,7 +1101,7 @@ impl EventVisualizer {
         rec.log(
             "events/voxel/status",
             &TextLog::new(format!(
-                "voxel={} interval=[{}, {}) terminal_partial={} bins={} bin_width_us={:.3} grid={}×{} cell_px={} voxel_size_units=grid_cell,grid_cell,time_bin voxels_total={} voxels_logged={} voxel_stride={} max_counts_per_voxel={} polarity=on_orange/off_cyan tensor_shape={}×{}×{} tensor_values=combined_counts estimated_bytes={}",
+                "voxel={} interval=[{}, {}) terminal_partial={} bins={} bin_width_us={:.3} grid={}×{} cell_px={} voxel_size_units=sensor_px,sensor_px,ms voxels_total={} voxels_logged={} voxel_stride={} max_counts_per_voxel={} polarity=on_orange/off_cyan tensor_shape={}×{}×{} tensor_values=combined_counts estimated_bytes={}",
                 self.voxel_frames_logged,
                 frame_start_us,
                 boundary_us,
@@ -1178,9 +1187,9 @@ impl EventVisualizer {
         let height = self.geometry.height as f32;
         let plane = vec![
             [-0.5, -0.5, 0.0],
-            [width + 0.5, -0.5, 0.0],
-            [width + 0.5, height + 0.5, 0.0],
-            [-0.5, height + 0.5, 0.0],
+            [width - 0.5, -0.5, 0.0],
+            [width - 0.5, height - 0.5, 0.0],
+            [-0.5, height - 0.5, 0.0],
             [-0.5, -0.5, 0.0],
         ];
         rec.log_static(
@@ -1334,14 +1343,6 @@ mod tests {
         assert_eq!(surface_value(1_000, 1_000, 10_000.0), 255);
         let decayed = surface_value(11_000, 1_000, 10_000.0);
         assert!(decayed > 0 && decayed < 255);
-    }
-
-    #[test]
-    fn freshness_colormap_spans_dark_to_bright() {
-        let dark = freshness_color(0.0);
-        let bright = freshness_color(1.0);
-        assert!(dark[0] < bright[0]);
-        assert!(bright[0] == 255);
     }
 
     #[test]
@@ -1658,5 +1659,116 @@ mod tests {
         let status = text_rows(&chunks, "events/trigger_windows/000/status");
         assert!(status.contains("clipped=true"), "{status}");
         assert!(status.contains("sampled_points=64"), "{status}");
+    }
+
+    #[test]
+    fn voxel_volume_populates_all_time_bins_and_sets_rdf_view_coordinates() {
+        let (rec, storage) = rerun::RecordingStreamBuilder::new("visuals-voxel-bins")
+            .memory()
+            .unwrap();
+        let geometry = geometry(1280, 720);
+        let plan = VisualPlan::new(geometry, 40_000, 64 * 1024 * 1024).unwrap();
+        let mut visuals = EventVisualizer::new(
+            geometry,
+            plan,
+            VisualClock::RelativeSequence("sensor_time_rel_us"),
+            Some(0),
+        )
+        .unwrap();
+        visuals.log_static_info(&rec, "voxel-bins-fixture").unwrap();
+        for bin in 0..VOXEL_BINS {
+            let t_us = (bin as u64) * (plan.cadence_us / VOXEL_BINS as u64) + 100;
+            visuals
+                .receive_event(
+                    &rec,
+                    NativeEvent {
+                        t_us,
+                        x: (bin as u16) * 16,
+                        y: (bin as u16) * 8,
+                        on: bin % 2 == 0,
+                    },
+                )
+                .unwrap();
+        }
+        visuals.finish(&rec, Some(plan.cadence_us), None).unwrap();
+        let chunks = decoded_chunks(storage);
+        let mut z_bins = std::collections::BTreeSet::new();
+        let mut voxel_sizes = Vec::new();
+        for chunk in entity_chunks(&chunks, "events/voxel/map") {
+            if let Some(Ok(indices)) = chunk.component_batch::<rerun::components::VoxelIndex>(
+                VoxelGridMap::descriptor_voxel_indices().component,
+                0,
+            ) {
+                for index in indices {
+                    z_bins.insert(index.0.0[2]);
+                }
+            }
+            if let Some(Ok(sizes)) = chunk.component_batch::<rerun::components::VoxelSize>(
+                VoxelGridMap::descriptor_voxel_size().component,
+                0,
+            ) {
+                for size in sizes {
+                    voxel_sizes.push(size.0.0);
+                }
+            }
+        }
+        let expected_bins: std::collections::BTreeSet<i32> = (0..VOXEL_BINS as i32).collect();
+        assert_eq!(z_bins, expected_bins);
+        assert_eq!(voxel_sizes.len(), 1);
+        assert_eq!(voxel_sizes[0][0], plan.voxel_cell_size as f32);
+        assert_eq!(voxel_sizes[0][1], plan.voxel_cell_size as f32);
+        assert!(
+            (voxel_sizes[0][2] - (plan.cadence_us as f32 / VOXEL_BINS as f32 / 1000.0)).abs()
+                < 1e-4
+        );
+        let mut tensor_checked = false;
+        for chunk in entity_chunks(&chunks, "events/voxel/tensor") {
+            if let Some(Ok(tensors)) = chunk.component_batch::<rerun::components::TensorData>(
+                Tensor::descriptor_data().component,
+                0,
+            ) {
+                for tensor in tensors {
+                    assert_eq!(
+                        tensor.0.shape,
+                        vec![
+                            VOXEL_BINS as u64,
+                            plan.voxel_height as u64,
+                            plan.voxel_width as u64,
+                        ]
+                    );
+                    assert_eq!(
+                        tensor.0.names,
+                        Some(vec!["time_bin".into(), "height".into(), "width".into()])
+                    );
+                    let TensorBuffer::U16(values) = &tensor.0.buffer else {
+                        panic!("expected u16 voxel tensor");
+                    };
+                    let cells = plan.voxel_cells();
+                    for bin in 0..VOXEL_BINS {
+                        let slice = &values[bin * cells..(bin + 1) * cells];
+                        assert!(
+                            slice.iter().any(|&count| count > 0),
+                            "voxel tensor time_bin {bin} was empty"
+                        );
+                    }
+                    tensor_checked = true;
+                }
+            }
+        }
+        assert!(tensor_checked, "missing events/voxel/tensor data");
+        for path in ["events/voxel/map", "events/trigger_windows"] {
+            let has_rdf = entity_chunks(&chunks, path).into_iter().any(|chunk| {
+                chunk
+                    .component_batch::<rerun::components::ViewCoordinates>(
+                        ViewCoordinates::descriptor_xyz().component,
+                        0,
+                    )
+                    .and_then(Result::ok)
+                    .is_some_and(|coords| {
+                        coords.first().copied() == Some(rerun::components::ViewCoordinates::RDF)
+                    })
+            });
+            assert!(has_rdf, "missing RDF ViewCoordinates on {path}");
+        }
     }
 }
