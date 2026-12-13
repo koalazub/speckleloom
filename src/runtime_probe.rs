@@ -1,6 +1,7 @@
-use crate::capture_protocol::{Source, UiCommand};
+use crate::capture_protocol::{Diagnostics, Source, UiCommand};
 use crate::{CaptureWindow, app_menu};
 use gpui::{Context, Window};
+use std::fmt::Display;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -177,6 +178,42 @@ fn write_evidence(directory: &Path, evidence: &str) -> std::io::Result<()> {
     let temporary = directory.join("evidence.tmp");
     std::fs::write(&temporary, evidence)?;
     std::fs::rename(temporary, path)
+}
+
+const UNKNOWN_EVIDENCE_VALUE: &str = "unknown";
+
+fn evidence_value<T: Display>(value: Option<T>) -> String {
+    value.map_or_else(
+        || UNKNOWN_EVIDENCE_VALUE.to_owned(),
+        |value| value.to_string(),
+    )
+}
+
+fn paint_evidence_value(paint_sequence: u64, value: u64) -> String {
+    evidence_value((paint_sequence != 0).then_some(value))
+}
+
+fn diagnostics_evidence(diagnostics: Option<&Diagnostics>) -> String {
+    match diagnostics {
+        Some(diagnostics) => format!(
+            "recording_phase={:?}\nrecording_finalized={}\nrecorded_events={}\nrecorded_triggers={}\npreview_fps={}\ndriver_to_worker_ms={}\n",
+            diagnostics.recording.phase,
+            diagnostics.recording.finalized,
+            evidence_value(diagnostics.recording.events_written),
+            evidence_value(diagnostics.recording.triggers_written),
+            evidence_value(diagnostics.preview.fps),
+            evidence_value(diagnostics.acquisition.delivery_latency_ms),
+        ),
+        None => format!(
+            "recording_phase={}\nrecording_finalized={}\nrecorded_events={}\nrecorded_triggers={}\npreview_fps={}\ndriver_to_worker_ms={}\n",
+            UNKNOWN_EVIDENCE_VALUE,
+            UNKNOWN_EVIDENCE_VALUE,
+            UNKNOWN_EVIDENCE_VALUE,
+            UNKNOWN_EVIDENCE_VALUE,
+            UNKNOWN_EVIDENCE_VALUE,
+            UNKNOWN_EVIDENCE_VALUE,
+        ),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -465,10 +502,14 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
                 let (paint_sequence, positive, negative) = view.paint_evidence.get();
+                let frame_sequence = evidence_value(s.frame.as_ref().map(|frame| frame.sequence));
+                let paint_sequence_evidence = paint_evidence_value(paint_sequence, paint_sequence);
+                let positive_evidence = paint_evidence_value(paint_sequence, positive);
+                let negative_evidence = paint_evidence_value(paint_sequence, negative);
                 let settings_open = view.settings_handle.is_open(cx);
                 let mut evidence = format!("id={last_id}\npid={}\nphase={:?}\nsource={}\ntotal={}\nbytes={}\nframe={}\npaint_sequence={}\npositive={}\nnegative={}\npaused={}\nsettings_open={}\naccumulation={}\nfit={}\noutput={}\nrecording={}\nerror={}\nselected_source={}\nphase_label={}\nprimary_label={}\nviewport_width={}\nviewport_height={}\n",
                     std::process::id(), s.phase, view.source.label(), s.total_events, s.output_bytes,
-                    s.frame.as_ref().map(|f| f.sequence).unwrap_or(0), paint_sequence, positive, negative,
+                    frame_sequence, paint_sequence_evidence, positive_evidence, negative_evidence,
                     view.preview_is_paused(), settings_open, prefs.accumulation_ms(), prefs.fit_to_window(),
                     prefs.output_dir().display(), view.output_path.display(), error.replace(['\n','\r'], " "),
                     view.selected_source.label(), crate::ui_design::phase_label(view.source, &s.phase),
@@ -478,7 +519,7 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     f32::from(viewport.width), f32::from(viewport.height));
                 evidence.push_str(&format!("replay_analysis_ready={}\nreplay_analysis_generation={}\n",
                     s.replay_analysis_ready.is_some(),
-                    s.replay_analysis_ready.as_ref().map(|ready| ready.generation.0.to_string()).unwrap_or_default()));
+                    evidence_value(s.replay_analysis_ready.as_ref().map(|ready| ready.generation.0))));
                 evidence.push_str(&format!("window_x={}\nwindow_y={}\nwindow_height={}\n",
                     f32::from(window_bounds.origin.x), f32::from(window_bounds.origin.y),
                     f32::from(window_bounds.size.height)));
@@ -501,28 +542,20 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                 let controller = panel.controller();
                 evidence.push_str(&format!("replay_scrubbing={}\nreplay_scrub_target={}\nreplay_request_pending={}\n",
                     controller.scrub_target_us().is_some(),
-                    controller.scrub_target_us().map(|value| value.to_string()).unwrap_or_default(),
+                    evidence_value(controller.scrub_target_us()),
                     controller.pending_request().is_some()));
                 if let Some(snapshot) = controller.snapshot() {
                     let timeline = &snapshot.timeline;
                     evidence.push_str(&format!("replay_cursor={}\nreplay_start={}\nreplay_end={}\nreplay_playing={}\nreplay_in={}\nreplay_out={}\n",
                         timeline.cursor_us, timeline.sensor_time_range.start_us,
                         timeline.sensor_time_range.end_us_inclusive, timeline.playing,
-                        timeline.in_point_us().map(|value| value.to_string()).unwrap_or_default(),
-                        timeline.out_point_us_exclusive().map(|value| value.to_string()).unwrap_or_default()));
+                        evidence_value(timeline.in_point_us()),
+                        evidence_value(timeline.out_point_us_exclusive())));
                 }
                 if let Some(latency) = controller.last_scrub_paint_latency() {
                     evidence.push_str(&format!("replay_seek_to_paint_ms={}\n", latency.as_secs_f64() * 1000.0));
                 }
-                if let Some(diagnostics) = s.diagnostics.as_ref() {
-                    evidence.push_str(&format!("recording_phase={:?}\nrecording_finalized={}\nrecorded_events={}\nrecorded_triggers={}\npreview_fps={}\ndriver_to_worker_ms={}\n",
-                        diagnostics.recording.phase,
-                        diagnostics.recording.finalized,
-                        diagnostics.recording.events_written.unwrap_or(0),
-                        diagnostics.recording.triggers_written.unwrap_or(0),
-                        diagnostics.preview.fps.unwrap_or(f64::NAN),
-                        diagnostics.acquisition.delivery_latency_ms.unwrap_or(f64::NAN)));
-                }
+                evidence.push_str(&diagnostics_evidence(s.diagnostics.as_ref()));
                 evidence
             });
             let Ok(evidence) = evidence else { break; };
@@ -560,6 +593,82 @@ mod tests {
                 assert!(synthetic_release_command(source, paused).is_err());
             }
         }
+    }
+
+    #[test]
+    fn missing_measurements_stay_unknown_and_reported_zeroes_stay_zero() {
+        assert_eq!(evidence_value(None::<u64>), UNKNOWN_EVIDENCE_VALUE);
+        assert_eq!(evidence_value(None::<f64>), UNKNOWN_EVIDENCE_VALUE);
+        assert_eq!(evidence_value(Some(0_u64)), "0");
+        assert_eq!(evidence_value(Some(60.0_f64)), "60");
+        assert_eq!(paint_evidence_value(0, 0), UNKNOWN_EVIDENCE_VALUE);
+        assert_eq!(paint_evidence_value(0, 7), UNKNOWN_EVIDENCE_VALUE);
+        assert_eq!(paint_evidence_value(7, 0), "0");
+        assert_eq!(paint_evidence_value(7, 7), "7");
+    }
+
+    #[test]
+    fn absent_diagnostics_emit_unknown_recording_evidence() {
+        assert_eq!(
+            diagnostics_evidence(None),
+            "recording_phase=unknown\nrecording_finalized=unknown\nrecorded_events=unknown\nrecorded_triggers=unknown\npreview_fps=unknown\ndriver_to_worker_ms=unknown\n"
+        );
+    }
+
+    #[test]
+    fn present_diagnostics_emit_reported_values_and_unknown_missing_measurements() {
+        let diagnostics = Diagnostics {
+            acquisition: crate::capture_protocol::AcquisitionDiagnostics {
+                sensor_clock_us: None,
+                total_events: None,
+                positive_events: None,
+                negative_events: None,
+                total_rate_hz: None,
+                positive_rate_hz: None,
+                negative_rate_hz: None,
+                backlog: None,
+                dropped_packets: None,
+                dropped_packets_available: false,
+                delivery_latency_ms: Some(1.5),
+                driver_status_available: false,
+            },
+            recording: crate::capture_protocol::RecordingDiagnostics {
+                phase: Some(crate::capture_protocol::wire::RecordingPhase::Recording),
+                path: None,
+                bytes_written: None,
+                events_written: None,
+                triggers_written: Some(0),
+                queue_bytes: None,
+                finalized: false,
+                error: None,
+                outcome: crate::capture_protocol::wire::RecordingOutcome::Unknown,
+                raw_evidence: Default::default(),
+                derived_mcap: Default::default(),
+            },
+            preview: crate::capture_protocol::PreviewDiagnostics {
+                sequence: None,
+                fps: None,
+                accumulation_ms: None,
+                paused: false,
+                skipped_batches: None,
+                processing_ms: None,
+                display_adjustment: None,
+            },
+            visualization: crate::capture_protocol::VisualizationDiagnostics {
+                phase: None,
+                sampled_events: None,
+                skipped_batches: None,
+                queue_bytes: None,
+                error: None,
+            },
+            piezo: Default::default(),
+            session_generation: 0,
+            diagnostic_sequence: 0,
+        };
+        assert_eq!(
+            diagnostics_evidence(Some(&diagnostics)),
+            "recording_phase=Some(Recording)\nrecording_finalized=false\nrecorded_events=unknown\nrecorded_triggers=0\npreview_fps=unknown\ndriver_to_worker_ms=1.5\n"
+        );
     }
 }
 

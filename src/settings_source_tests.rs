@@ -363,7 +363,13 @@ fn default_centre_view_choices_persist(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn settings_controls_stay_inside_the_minimum_window_width(cx: &mut TestAppContext) {
-    let mounted = mount_settings(cx, Settings::default(), 420.0, 2200.0, 16.0);
+    let mounted = mount_settings(
+        cx,
+        Settings::default(),
+        crate::ui_design::SETTINGS_MIN_WIDTH,
+        2200.0,
+        16.0,
+    );
     let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
     let mut selectors = vec![
         "settings-group-startup".to_owned(),
@@ -400,7 +406,7 @@ fn settings_controls_stay_inside_the_minimum_window_width(cx: &mut TestAppContex
             .unwrap_or_else(|| panic!("rendered settings control {selector} at minimum width"));
         let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
         assert!(
-            f32::from(bounds.origin.x) >= 0.0 && right <= 420.0,
+            f32::from(bounds.origin.x) >= 0.0 && right <= crate::ui_design::SETTINGS_MIN_WIDTH,
             "settings control {selector} escapes the minimum window width: {bounds:?}"
         );
     }

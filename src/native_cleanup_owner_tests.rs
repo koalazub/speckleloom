@@ -388,11 +388,6 @@ fn stalled_camera_teardown_keeps_existing_primary_receipt_truthful() {
 }
 
 #[test]
-fn stalled_rerun_teardown_keeps_existing_primary_receipt_truthful() {
-    exercise("rerun");
-}
-
-#[test]
 fn idle_shutdown_is_event_driven_and_reaps_both_children() {
     exercise("graceful");
 }

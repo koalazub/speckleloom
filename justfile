@@ -166,6 +166,12 @@ events-cli-build:
 events-cli-test: events-cli-build
     cargo nextest run -p prophesee-events --locked --no-fail-fast
 
+mcp-build:
+    cargo build -p prophesee-gpui --locked
+
+mcp-test: mcp-build
+    cargo nextest run -p prophesee-gpui --locked --no-fail-fast -E 'test(mcp_server)'
+
 research-build:
     cargo build --manifest-path research/Cargo.toml --release --locked
 

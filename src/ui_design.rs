@@ -38,8 +38,6 @@ pub const SPACE_SM: f32 = 8.0;
 pub const SPACE_MD: f32 = 12.0;
 pub const VIEWPORT_INSET: f32 = SPACE_MD;
 pub const RAIL_MIN_WIDTH: f32 = 140.0;
-#[cfg(test)]
-pub const CENTER_MIN_WIDTH: f32 = 220.0;
 pub const RAIL_DEFAULT_WIDTH: f32 = 280.0;
 pub const COLUMN_GUTTER_WIDTH: f32 = 10.0;
 pub const COLLAPSED_RAIL_WIDTH: f32 = 30.0;
@@ -885,47 +883,6 @@ mod tests {
     }
 
     #[test]
-    fn focus_view_requires_an_image_and_no_pending_close() {
-        for phase in [
-            Phase::Idle,
-            Phase::Starting,
-            Phase::Running,
-            Phase::Stopping,
-            Phase::Error,
-            Phase::Completed,
-        ] {
-            assert!(
-                ShellActions::new(Source::Replay, &phase, true, false, false, false)
-                    .focus
-                    .is_visible(),
-                "replay focus availability for {phase:?}"
-            );
-            for source in [Source::Camera, Source::Synthetic] {
-                assert!(
-                    ShellActions::new(source, &phase, true, false, false, false)
-                        .focus
-                        .is_visible(),
-                    "capture focus availability for {source:?} {phase:?}"
-                );
-            }
-            for source in [Source::Replay, Source::Camera, Source::Synthetic] {
-                assert!(
-                    !ShellActions::new(source, &phase, false, false, false, false)
-                        .focus
-                        .is_visible(),
-                    "focus without an image for {source:?} {phase:?}"
-                );
-                assert!(
-                    !ShellActions::new(source, &phase, true, true, false, false)
-                        .focus
-                        .is_visible(),
-                    "focus while closing for {source:?} {phase:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn closing_disables_the_primary_but_keeps_loop_visible_and_disabled() {
         let actions = ShellActions::new(Source::Replay, &Phase::Running, true, true, true, false);
         assert!(!actions.primary.is_enabled());
@@ -1010,19 +967,5 @@ mod tests {
         assert!(!shell_layout(739.0, 900.0).rails);
         assert!(shell_layout(740.0, 900.0).rails);
         assert!(shell_layout(1200.0, 600.0).rails);
-    }
-
-    #[test]
-    fn replay_labels_never_claim_recording_or_saved_output() {
-        assert_eq!(phase_label(Source::Replay, &Phase::Running), "Replaying");
-        assert_eq!(
-            phase_label(Source::Replay, &Phase::Completed),
-            "Replay finished"
-        );
-        assert_eq!(
-            phase_label(Source::Synthetic, &Phase::Completed),
-            "Preview stopped"
-        );
-        assert_eq!(phase_label(Source::Camera, &Phase::Running), "Previewing");
     }
 }

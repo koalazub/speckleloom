@@ -108,12 +108,16 @@ fn read_text(path: &Path, entity: &str) -> String {
 fn file_session_finalizes_and_retains_exact_sensor_trigger_times() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("native.rrd");
-    let session = NativeRerun::start(Some(path.clone()), false, 1280, 720).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 1280, 720).unwrap();
     session.submit(fixture_batch());
     assert!(session.wait_for_samples(3, Duration::from_secs(10)));
     let snapshot = session.shutdown();
     assert_eq!(snapshot.phase, Phase::Disabled);
-    assert!(snapshot.file_finalized);
+    assert_eq!(snapshot.recording_state, RecordingState::Finalized);
+    assert!(matches!(
+        &snapshot.session_kind,
+        SessionKind::Recording { path: recorded } if *recorded == path
+    ));
     assert!(!directory.path().join("native.rrd.INCOMPLETE.txt").exists());
     let entities = read_times(&path);
     for name in [
@@ -133,11 +137,77 @@ fn file_session_finalizes_and_retains_exact_sensor_trigger_times() {
     assert!(entities.contains_key("analysis/provenance"));
 }
 
+fn memory_times(messages: &[LogMsg]) -> BTreeMap<String, Vec<i64>> {
+    let timeline: re_log_types::TimelineName = TIMELINE.into();
+    let mut entities = BTreeMap::<String, Vec<i64>>::new();
+    for message in messages {
+        if let LogMsg::ArrowMsg(_, arrow) = message {
+            let chunk = re_chunk::Chunk::from_arrow_msg(arrow).unwrap();
+            let times = entities
+                .entry(
+                    chunk
+                        .entity_path()
+                        .to_string()
+                        .trim_start_matches('/')
+                        .to_owned(),
+                )
+                .or_default();
+            times.extend(
+                chunk
+                    .iter_timepoints()
+                    .filter_map(|point| point.get(&timeline).map(|time| time.get())),
+            );
+        }
+    }
+    entities
+}
+
+#[test]
+fn streaming_session_is_view_only_and_reaches_bounded_memory_sink_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let messages = Arc::new(Mutex::new(Vec::<LogMsg>::new()));
+    let session = NativeRerun::start_streaming_to_memory(8, 8, Arc::clone(&messages)).unwrap();
+    assert!(matches!(
+        session.snapshot().session_kind,
+        SessionKind::Streaming {
+            sink: StreamSink::Memory(_)
+        }
+    ));
+    assert_eq!(
+        session.snapshot().recording_state,
+        RecordingState::NotRecording
+    );
+    let batch = fixture_batch();
+    let retained = batch.retained_bytes();
+    for _ in 0..4 {
+        session.submit(Arc::clone(&batch));
+    }
+    assert!(session.wait_for_samples(2, Duration::from_secs(10)));
+    let snapshot = session.snapshot();
+    assert_eq!(snapshot.recording_state, RecordingState::NotRecording);
+    assert!(snapshot.queue_bytes <= retained);
+    assert!(snapshot.skipped_batches <= 3);
+    let snapshot = session.shutdown();
+    let captured = std::mem::take(&mut *messages.lock().unwrap());
+    assert!(!captured.is_empty());
+    let entities = memory_times(&captured);
+    assert!(entities["events/activity"].contains(&2));
+    assert_eq!(snapshot.phase, Phase::Disabled);
+    assert_eq!(snapshot.recording_state, RecordingState::NotRecording);
+    assert!(matches!(
+        snapshot.session_kind,
+        SessionKind::Streaming {
+            sink: StreamSink::Memory(_)
+        }
+    ));
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn live_signal_publishes_complete_polarity_window() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("signal.rrd");
-    let session = NativeRerun::start(Some(path.clone()), false, 64, 64).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 64, 64).unwrap();
     let events = (0..500_u64)
         .map(|index| NativeEvent {
             t_us: 1_000_000 + index * 400,
@@ -156,7 +226,7 @@ fn live_signal_publishes_complete_polarity_window() {
     }));
     assert!(session.wait_for_samples(500, Duration::from_secs(10)));
     let snapshot = session.shutdown();
-    assert!(snapshot.file_finalized);
+    assert_eq!(snapshot.recording_state, RecordingState::Finalized);
     let entities = read_times(&path);
     for name in [
         "signals/field/balance",
@@ -181,7 +251,7 @@ fn live_signal_uses_explicit_window_bin_and_grid() {
     let path = directory.path().join("signal-configured.rrd");
     let signal = prophesee_events::signals::SignalConfig::new(40_000, 20_000, 8, 4);
     let session =
-        NativeRerun::start_with_wake(Some(path.clone()), false, 64, 64, signal, Arc::new(|| {}))
+        NativeRerun::start_recording_with_wake(path.clone(), 64, 64, signal, Arc::new(|| {}))
             .unwrap();
     let events = (0..300_u64)
         .map(|index| NativeEvent {
@@ -201,7 +271,7 @@ fn live_signal_uses_explicit_window_bin_and_grid() {
     }));
     assert!(session.wait_for_samples(300, Duration::from_secs(10)));
     let snapshot = session.shutdown();
-    assert!(snapshot.file_finalized);
+    assert_eq!(snapshot.recording_state, RecordingState::Finalized);
 
     let info = read_text(&path, "signals/info");
     assert!(info.contains("40 ms"), "signal info lacked 40 ms: {info}");
@@ -242,11 +312,11 @@ fn native_spatial_blueprint_readback_has_exact_2d_and_3d_membership() {
     let directory = evidence.as_deref().unwrap_or(temporary.path());
     fs::create_dir_all(directory).unwrap();
     let path = directory.join("native-spatial-blueprint.rrd");
-    let session = NativeRerun::start(Some(path.clone()), false, 8, 8).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
     session.submit(fixture_batch());
     assert!(session.wait_for_samples(3, Duration::from_secs(10)));
     let snapshot = session.shutdown();
-    assert!(snapshot.file_finalized);
+    assert_eq!(snapshot.recording_state, RecordingState::Finalized);
     assert_eq!(snapshot.phase, Phase::Disabled);
     let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
         File::open(&path).unwrap(),
@@ -412,13 +482,14 @@ fn spatial_sampling_caps_each_polarity_without_changing_input() {
 #[test]
 fn independent_empty_sessions_finalize_and_cannot_share_generations() {
     let directory = tempfile::tempdir().unwrap();
-    let first = NativeRerun::start(Some(directory.path().join("first.rrd")), false, 8, 8)
+    let first = NativeRerun::start_recording(directory.path().join("first.rrd"), 8, 8)
         .unwrap()
         .shutdown();
-    let second = NativeRerun::start(Some(directory.path().join("second.rrd")), false, 8, 8)
+    let second = NativeRerun::start_recording(directory.path().join("second.rrd"), 8, 8)
         .unwrap()
         .shutdown();
-    assert!(first.file_finalized && second.file_finalized);
+    assert_eq!(first.recording_state, RecordingState::Finalized);
+    assert_eq!(second.recording_state, RecordingState::Finalized);
     assert_eq!(first.sampled_events, 0);
     assert_eq!(second.sampled_events, 0);
     assert!(second.generation > first.generation);
@@ -430,7 +501,7 @@ fn existing_rrd_is_never_truncated() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("existing.rrd");
     fs::write(&path, b"existing research artifact").unwrap();
-    let session = NativeRerun::start(Some(path.clone()), false, 8, 8).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
     session.submit(fixture_batch());
     assert!(!session.wait_for_samples(1, Duration::from_secs(10)));
     assert_eq!(session.shutdown().phase, Phase::Failed);
@@ -526,9 +597,8 @@ fn asynchronous_failure_and_completion_wake_an_idle_owner_without_sensor_batches
     let path = directory.path().join("existing.rrd");
     fs::write(&path, b"preserve existing bytes").unwrap();
     let (sender, receiver) = std::sync::mpsc::sync_channel(8);
-    let session = NativeRerun::start_with_wake(
-        Some(path.clone()),
-        false,
+    let session = NativeRerun::start_recording_with_wake(
+        path.clone(),
         8,
         8,
         prophesee_events::signals::SignalConfig::DEFAULT,
@@ -886,7 +956,7 @@ fn projection_uses_full_sensor_resolution_with_bounded_state() {
 fn full_resolution_rerun_images_and_points_keep_sensor_geometry() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("full-resolution.rrd");
-    let session = NativeRerun::start(Some(path.clone()), false, 1_280, 720).unwrap();
+    let session = NativeRerun::start_recording(path.clone(), 1_280, 720).unwrap();
     let batch = Arc::new(NativeBatch {
         events: vec![
             NativeEvent {
@@ -928,7 +998,7 @@ fn full_resolution_rerun_images_and_points_keep_sensor_geometry() {
     assert!(session.wait_for_samples(4, Duration::from_secs(20)));
     let elapsed = started.elapsed();
     let snapshot = session.shutdown();
-    assert!(snapshot.file_finalized);
+    assert_eq!(snapshot.recording_state, RecordingState::Finalized);
     assert_eq!(snapshot.phase, Phase::Disabled);
     let rrd_bytes = fs::metadata(&path).unwrap().len();
     let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(

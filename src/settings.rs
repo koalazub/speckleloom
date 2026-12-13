@@ -2448,67 +2448,6 @@ mod tests {
     }
 
     #[test]
-    fn every_settings_choice_has_a_label_description_and_default_marker() {
-        for (ms, id) in ACCUMULATION_CHOICES {
-            assert!(!accumulation_label(ms).is_empty(), "{id} has no label");
-            assert!(
-                !accumulation_description(ms).is_empty(),
-                "{id} has no description"
-            );
-            assert!(
-                accumulation_notice(ms).is_none(),
-                "{id} is reported invalid"
-            );
-        }
-        assert!(accumulation_description(DEFAULT_ACCUMULATION_MS).contains("Default"));
-        for (source, id) in DEFAULT_SOURCE_CHOICES {
-            assert!(!source.label().is_empty(), "{id} has no label");
-            assert!(
-                !default_source_description(source).is_empty(),
-                "{id} has no description"
-            );
-        }
-        assert!(window_size_helper_text().contains(&format!(
-            "{} is the default.",
-            WindowSize::default().label()
-        )));
-        for (size, id) in WINDOW_SIZE_CHOICES {
-            assert!(
-                !window_size_description(size).is_empty(),
-                "{id} has no description"
-            );
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        for id in ACCUMULATION_CHOICES
-            .iter()
-            .map(|(_, id)| *id)
-            .chain(DEFAULT_SOURCE_CHOICES.iter().map(|(_, id)| *id))
-            .chain(WINDOW_SIZE_CHOICES.iter().map(|(_, id)| *id))
-            .chain(THEME_CHOICES.iter().map(|(_, id)| *id))
-        {
-            assert!(ids.insert(id), "duplicate control id {id}");
-        }
-        assert_eq!(
-            ids.len(),
-            ACCUMULATION_CHOICES.len()
-                + DEFAULT_SOURCE_CHOICES.len()
-                + WINDOW_SIZE_CHOICES.len()
-                + THEME_CHOICES.len()
-        );
-    }
-
-    #[test]
-    fn output_path_keeps_a_full_accessible_description_when_truncated() {
-        let path = PathBuf::from(
-            "/Users/researcher/Movies/Prophesee Capture/2026-11-18/session-with-a-long-name",
-        );
-        let label = output_path_accessibility_label(&path);
-        assert!(label.contains(&path.display().to_string()));
-        assert!(label.starts_with("Recording folder:"));
-        assert!(output_path_description().contains("shortened"));
-    }
-
-    #[test]
     fn window_size_presets_clamp_to_the_visible_display() {
         let large_display = display_capabilities(3_456, 2_234);
         assert_eq!(

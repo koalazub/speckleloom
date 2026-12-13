@@ -247,7 +247,8 @@ impl Default for PiezoViewport {
 }
 
 impl PiezoViewport {
-    pub const MAX_ZOOM: f32 = 20.0;
+    pub const MAX_ZOOM: f32 = 100.0;
+    pub const MIN_SELECTION_US: u64 = 10 * BUCKET_US;
 
     pub fn zoom(&self) -> f32 {
         match self {
@@ -307,6 +308,17 @@ impl PiezoViewport {
             zoom: self.zoom(),
             end_us: next.max(0) as u64,
         };
+    }
+
+    pub fn zoom_to_span(&mut self, span_us: u64) {
+        let zoom = ((GRAPH_WINDOW_US as f32) / span_us.max(1) as f32).clamp(1.0, Self::MAX_ZOOM);
+        *self = Self::Live { zoom };
+    }
+
+    pub fn show_range(&mut self, start_us: u64, end_us: u64) {
+        let span = end_us.saturating_sub(start_us).max(1) as f32;
+        let zoom = ((GRAPH_WINDOW_US as f32) / span).clamp(1.0, Self::MAX_ZOOM);
+        *self = Self::Anchored { zoom, end_us };
     }
 
     pub fn reset(&mut self) {
@@ -398,21 +410,6 @@ mod tests {
     }
 
     #[test]
-    fn viewport_defaults_to_the_full_frame_and_resets() {
-        let mut viewport = PiezoViewport::default();
-        assert_eq!(
-            viewport.visible_window(0, GRAPH_WINDOW_US),
-            (0, GRAPH_WINDOW_US)
-        );
-        viewport.zoom_at(0, GRAPH_WINDOW_US, 0.5, 4.0);
-        viewport.reset();
-        assert_eq!(
-            viewport.visible_window(0, GRAPH_WINDOW_US),
-            (0, GRAPH_WINDOW_US)
-        );
-    }
-
-    #[test]
     fn viewport_zoom_anchors_the_focused_fraction() {
         let mut viewport = PiezoViewport::default();
         viewport.zoom_at(0, GRAPH_WINDOW_US, 0.5, 2.0);
@@ -435,6 +432,22 @@ mod tests {
         assert_eq!(
             viewport.visible_window(0, GRAPH_WINDOW_US),
             (5_000_000, GRAPH_WINDOW_US)
+        );
+    }
+
+    #[test]
+    fn viewport_show_range_zooms_exactly_to_the_range() {
+        let mut viewport = PiezoViewport::default();
+        viewport.show_range(2_000_000, 4_000_000);
+        assert_eq!(
+            viewport.visible_window(0, GRAPH_WINDOW_US),
+            (2_000_000, 4_000_000)
+        );
+        viewport.show_range(9_900_000, GRAPH_WINDOW_US);
+        assert_eq!(viewport.zoom(), PiezoViewport::MAX_ZOOM);
+        assert_eq!(
+            viewport.visible_window(0, GRAPH_WINDOW_US).1,
+            GRAPH_WINDOW_US
         );
     }
 

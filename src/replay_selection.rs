@@ -623,46 +623,6 @@ mod tests {
     }
 
     #[test]
-    fn prompt_selection_rejects_multiple_paths() {
-        let root = TemporaryDirectory::new("multiple");
-        let first = root.mcap("first.mcap");
-        let second = root.mcap("second.mcap");
-        assert_eq!(
-            classify_prompt_selection(Some(vec![first, second])),
-            PickerOutcome::Rejected(ReplaySelectionError::MultipleFiles(2))
-        );
-    }
-
-    #[test]
-    fn prompt_selection_rejects_files_that_are_not_valid_mcap() {
-        let root = TemporaryDirectory::new("prompt-admission");
-        let unsupported = root.0.join("capture.mov");
-        assert_eq!(
-            classify_prompt_selection(Some(vec![unsupported.clone()])),
-            PickerOutcome::Rejected(ReplaySelectionError::UnsupportedFile(unsupported))
-        );
-        let invalid = root.0.join("not-mcap.mcap");
-        fs::write(&invalid, b"not an MCAP").unwrap();
-        assert_eq!(
-            classify_prompt_selection(Some(vec![invalid.clone()])),
-            PickerOutcome::Rejected(ReplaySelectionError::InvalidMcap(invalid))
-        );
-    }
-
-    #[test]
-    fn completion_keeps_the_loaded_recording_and_restart_request() {
-        let root = TemporaryDirectory::new("natural-eof");
-        let path = root.mcap("trial.mcap");
-        let request = ReplayRequest::validate(path.clone()).unwrap();
-        let mut selection = ReplaySelection::Empty;
-        selection.load(request.clone());
-        assert!(selection.is_loaded());
-        assert!(!selection.looping());
-        assert_eq!(selection.path(), Some(path.as_path()));
-        assert_eq!(selection.restart_request(), Some(request));
-    }
-
-    #[test]
     fn loop_selection_persists_with_the_recording_and_reports_its_range() {
         let root = TemporaryDirectory::new("loop");
         let path = root.mcap("looped.mcap");

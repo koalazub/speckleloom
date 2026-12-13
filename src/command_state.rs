@@ -1465,6 +1465,24 @@ mod tests {
     }
 
     #[test]
+    fn rerun_stream_request_never_starts_a_recording() {
+        use capture_protocol::wire::{RecordingPhase, VisualizationPhase};
+        let mut state = CommandState::default();
+        state.reconcile(&rerun_snapshot(63, VisualizationPhase::Disabled));
+        state.request_rerun(true).unwrap();
+        assert!(state.rerun_pending());
+        assert!(!state.recording_pending());
+        assert_eq!(state.recording_phase(), Some(RecordingPhase::Idle));
+        state.reconcile(&rerun_snapshot(63, VisualizationPhase::Connected));
+        assert!(!state.rerun_pending());
+        assert_eq!(state.rerun_phase(), Some(VisualizationPhase::Connected));
+        assert_eq!(state.rerun_label(), "Stop Rerun Stream");
+        assert!(!state.recording_pending());
+        assert_eq!(state.recording_phase(), Some(RecordingPhase::Idle));
+        assert_eq!(state.recording_label(), "Start Recording");
+    }
+
+    #[test]
     fn command_enqueue_stays_pending_and_rejection_preserves_applied_preview() {
         let mut state = CommandState::default();
         let snapshot = snapshot(41, capture_protocol::wire::RecordingPhase::Idle, false);

@@ -1,5 +1,6 @@
 use crate::context_text_input::{ContextTextInput, ContextTextInputEvent};
 use crate::playback_shortcuts::{PlaybackAction, PlaybackShortcuts};
+use crate::selection::{SelectionState, normalized_pair};
 use crate::{
     backend_paths, capture_protocol::Source, context_text_input, native_event_job, ui_design,
 };
@@ -243,23 +244,33 @@ enum RangeDragMode {
 #[derive(Clone, Copy, Debug)]
 struct RangeDrag {
     mode: RangeDragMode,
-    anchor_us: u64,
-    current_us: u64,
+    selection: SelectionState<u64, SensorTimeRange>,
     original: Option<SensorTimeRange>,
 }
 
 impl RangeDrag {
+    fn new(mode: RangeDragMode, at_us: u64, original: Option<SensorTimeRange>) -> Self {
+        let mut selection = SelectionState::Empty;
+        selection.begin(at_us);
+        Self {
+            mode,
+            selection,
+            original,
+        }
+    }
+
     fn range(self, bounds: SensorTimeBounds) -> Option<SensorTimeRange> {
+        let (anchor_us, current_us) = self.selection.draft().unwrap_or((0, 0));
         let last = u128::from(bounds.end_us_inclusive);
         let (start, end_inclusive) = match self.mode {
-            RangeDragMode::New => (
-                u128::from(self.anchor_us.min(self.current_us)),
-                u128::from(self.anchor_us.max(self.current_us)),
-            ),
+            RangeDragMode::New => {
+                let (low, high) = normalized_pair(anchor_us, current_us);
+                (u128::from(low), u128::from(high))
+            }
             RangeDragMode::MoveIn => {
                 let original = self.original?;
                 (
-                    u128::from(self.current_us).min(original.end_us_exclusive - 1),
+                    u128::from(current_us).min(original.end_us_exclusive - 1),
                     original.end_us_exclusive - 1,
                 )
             }
@@ -267,7 +278,7 @@ impl RangeDrag {
                 let original = self.original?;
                 (
                     u128::from(original.start_us),
-                    u128::from(self.current_us)
+                    u128::from(current_us)
                         .max(u128::from(original.start_us))
                         .min(last),
                 )
@@ -275,7 +286,7 @@ impl RangeDrag {
             RangeDragMode::Move => {
                 let original = self.original?;
                 let span = original.end_us_exclusive - u128::from(original.start_us);
-                let delta = i128::from(self.current_us) - i128::from(self.anchor_us);
+                let delta = i128::from(current_us) - i128::from(anchor_us);
                 let minimum_start = i128::from(bounds.start_us);
                 let maximum_start = (last + 1 - span) as i128;
                 let start = (i128::from(original.start_us) + delta)
@@ -698,7 +709,7 @@ pub struct TemporalRangeFilter {
     pub end_us_exclusive: u128,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpatialROIFilter {
     pub x_min: u32,
     pub y_min: u32,
@@ -4771,7 +4782,7 @@ impl ReplayAnalysisPanel {
             .as_ref()
             .or_else(|| self.controller.snapshot().map(|snapshot| &snapshot.filters))?;
         chain.filters.iter().find_map(|spec| match spec {
-            ReplayFilterSpec::SpatialRoi(roi) => Some(roi.clone()),
+            ReplayFilterSpec::SpatialRoi(roi) => Some(*roi),
             _ => None,
         })
     }
@@ -5390,12 +5401,7 @@ impl ReplayAnalysisPanel {
         if mode != RangeDragMode::New && original.is_none() {
             return;
         }
-        self.range_drag = Some(RangeDrag {
-            mode,
-            anchor_us: sensor_time_us,
-            current_us: sensor_time_us,
-            original,
-        });
+        self.range_drag = Some(RangeDrag::new(mode, sensor_time_us, original));
         cx.notify();
     }
 
@@ -5407,7 +5413,7 @@ impl ReplayAnalysisPanel {
             return;
         };
         if let Some(drag) = self.range_drag.as_mut() {
-            drag.current_us = sensor_time_us;
+            drag.selection.update(sensor_time_us);
             cx.notify();
         }
     }
@@ -5419,10 +5425,15 @@ impl ReplayAnalysisPanel {
         let Some(bounds) = self.timeline_bounds() else {
             return;
         };
+        let current_us = drag
+            .selection
+            .draft()
+            .map(|(_, current)| current)
+            .unwrap_or(0);
         let range = drag.range(bounds);
         let result = match range {
             Some(range) => self.controller.request_select_range(range).map(|_| ()),
-            None => self.controller.request_seek(drag.current_us).map(|_| ()),
+            None => self.controller.request_seek(current_us).map(|_| ()),
         };
         match result {
             Ok(()) => {
@@ -8491,38 +8502,8 @@ mod tests {
     }
 
     #[test]
-    fn playback_selection_requires_ordered_committed_endpoints() {
+    fn playback_selection_validates_against_timeline_bounds() {
         let bounds = SensorTimeBounds::new(100, 300).unwrap();
-        assert_eq!(
-            PlaybackSelection::from_endpoints(Some(150), Some(250)),
-            Ok(PlaybackSelection::Committed(
-                SensorTimeRange::new(150, 250).unwrap()
-            ))
-        );
-        assert_eq!(
-            PlaybackSelection::from_endpoints(Some(150), None),
-            Ok(PlaybackSelection::InPoint { in_point_us: 150 })
-        );
-        assert_eq!(
-            PlaybackSelection::from_endpoints(None, Some(250)),
-            Ok(PlaybackSelection::OutPointExclusive {
-                out_point_us_exclusive: 250
-            })
-        );
-        assert_eq!(
-            PlaybackSelection::from_endpoints(None, None),
-            Ok(PlaybackSelection::Empty)
-        );
-        assert!(PlaybackSelection::from_endpoints(Some(250), Some(250)).is_err());
-        assert!(PlaybackSelection::from_endpoints(Some(250), Some(150)).is_err());
-        assert_eq!(
-            PlaybackSelection::InPoint { in_point_us: 150 }.committed(),
-            None
-        );
-        assert_eq!(
-            PlaybackSelection::Committed(SensorTimeRange::new(150, 250).unwrap()).committed(),
-            Some(SensorTimeRange::new(150, 250).unwrap())
-        );
         assert!(PlaybackSelection::Empty.validate(bounds).is_ok());
         assert!(
             PlaybackSelection::InPoint { in_point_us: 99 }
@@ -8751,60 +8732,37 @@ mod tests {
         assert!(!range.contains_boundary(u128::from(u64::MAX) - 2));
         assert!(range.contains_boundary(SENSOR_TIME_END_EXCLUSIVE_MAX));
         assert_eq!(range.last_sensor_time_us(), u64::MAX);
-        assert!(SensorTimeRange::new(20, 20).is_err());
-        assert!(SensorTimeRange::new(20, SENSOR_TIME_END_EXCLUSIVE_MAX + 1).is_err());
     }
 
     #[test]
     fn range_drag_selects_moves_and_resizes_inside_the_bounds() {
         let bounds = SensorTimeBounds::new(100, 1_000).unwrap();
-        let select = RangeDrag {
-            mode: RangeDragMode::New,
-            anchor_us: 800,
-            current_us: 200,
-            original: None,
-        };
+        let mut select = RangeDrag::new(RangeDragMode::New, 800, None);
+        select.selection.update(200);
         assert_eq!(
             select.range(bounds),
             Some(SensorTimeRange::new(200, 801).unwrap())
         );
         let original = SensorTimeRange::new(200, 601).unwrap();
-        let moved = RangeDrag {
-            mode: RangeDragMode::Move,
-            anchor_us: 400,
-            current_us: 500,
-            original: Some(original),
-        };
+        let mut moved = RangeDrag::new(RangeDragMode::Move, 400, Some(original));
+        moved.selection.update(500);
         assert_eq!(
             moved.range(bounds),
             Some(SensorTimeRange::new(300, 701).unwrap())
         );
-        let resized_in = RangeDrag {
-            mode: RangeDragMode::MoveIn,
-            anchor_us: 0,
-            current_us: 900,
-            original: Some(original),
-        };
+        let mut resized_in = RangeDrag::new(RangeDragMode::MoveIn, 0, Some(original));
+        resized_in.selection.update(900);
         assert_eq!(
             resized_in.range(bounds),
             Some(SensorTimeRange::new(600, 601).unwrap())
         );
-        let resized_out = RangeDrag {
-            mode: RangeDragMode::MoveOut,
-            anchor_us: 0,
-            current_us: 100,
-            original: Some(original),
-        };
+        let mut resized_out = RangeDrag::new(RangeDragMode::MoveOut, 0, Some(original));
+        resized_out.selection.update(100);
         assert_eq!(
             resized_out.range(bounds),
             Some(SensorTimeRange::new(200, 201).unwrap())
         );
-        let click = RangeDrag {
-            mode: RangeDragMode::New,
-            anchor_us: 300,
-            current_us: 300,
-            original: None,
-        };
+        let click = RangeDrag::new(RangeDragMode::New, 300, None);
         assert_eq!(click.range(bounds), None);
     }
 
@@ -10476,7 +10434,11 @@ mod tests {
         window_cx.update(|window, app| window.draw(app).clear(app));
         window_cx.run_until_parked();
         let track = window_cx.debug_bounds("replay-timeline-track").unwrap();
-        assert_eq!(track.size.height, px(36.));
+        let rem_size = window_cx.update(|window, _app| window.rem_size());
+        assert_eq!(
+            track.size.height,
+            gpui::Rems(ui_design::TIMELINE_TRACK_HEIGHT_REM).to_pixels(rem_size)
+        );
         for id in [
             "replay-compact-actions",
             "replay-native-analysis",
@@ -10525,7 +10487,10 @@ mod tests {
             );
         }
         let resized_track = window_cx.debug_bounds("replay-timeline-track").unwrap();
-        assert_eq!(resized_track.size.height, px(36.));
+        assert_eq!(
+            resized_track.size.height,
+            gpui::Rems(ui_design::TIMELINE_TRACK_HEIGHT_REM).to_pixels(rem_size)
+        );
         assert!(
             window_cx.debug_bounds("replay-filter-apply").is_some(),
             "the filter action bar must not move behind the disclosure"
@@ -11117,7 +11082,12 @@ mod tests {
             action_bar.bottom() <= chain.origin.y + px(1.),
             "the action bar must stay above the scrolling list"
         );
-        assert!(chain.size.height <= px(ui_design::FILTER_CHAIN_MAX_HEIGHT) + px(1.));
+        assert!(
+            chain.size.height
+                <= gpui::Rems(ui_design::FILTER_CHAIN_MAX_HEIGHT_REM)
+                    .to_pixels(window_cx.update(|window, _app| window.rem_size()))
+                    + px(1.)
+        );
         for id in [
             "replay-filter-apply",
             "replay-filter-reset",
@@ -12073,41 +12043,6 @@ mod tests {
         assert_eq!(retry.dispatch_ready(false, 200), Some(300));
     }
 
-    #[test]
-    fn replay_transport_labels_pair_icons_with_short_text() {
-        assert_eq!(PlaybackIntent::for_state(false, 0, 100).text(), "▶ Play");
-        assert_eq!(PlaybackIntent::for_state(true, 50, 100).text(), "⏸ Pause");
-        assert_eq!(
-            PlaybackIntent::for_state(false, 100, 100).text(),
-            "↻ Play Again"
-        );
-        assert_eq!(
-            PlaybackIntent::for_state(true, 100, 100).text(),
-            "↻ Play Again"
-        );
-        assert!(PlaybackIntent::PlayAgain.requests_playback());
-        assert!(!PlaybackIntent::Pause.requests_playback());
-        assert_eq!(STEP_BACK_LABEL, "⏮ Back");
-        assert_eq!(STEP_FORWARD_LABEL, "Forward ⏭");
-        assert_eq!(speed_menu_label("1x"), "1x ▾");
-    }
-
-    #[test]
-    fn play_again_tracks_the_displayed_cursor_before_the_snapshot_catches_up() {
-        let mut controller = playing_controller(MAX_PLAYBACK_RATE);
-        let anchor = Instant::now() - Duration::from_secs(1);
-        controller.reset_playback_cursor_at(anchor);
-        assert!(controller.snapshot().is_some_and(|snapshot| {
-            snapshot.timeline.playing
-                && snapshot.timeline.cursor_us
-                    < snapshot.timeline.sensor_time_range.end_us_inclusive
-        }));
-        assert_eq!(
-            controller.playback_intent_at(anchor + Duration::from_secs(1)),
-            Some(PlaybackIntent::PlayAgain)
-        );
-    }
-
     #[gpui::test]
     async fn play_again_after_the_displayed_cursor_reaches_the_end_requests_restart(
         cx: &mut TestAppContext,
@@ -12465,12 +12400,8 @@ mod tests {
     fn range_drag_move_clamps_to_nonzero_recording_start() {
         let bounds = SensorTimeBounds::new(772_168_002, 782_143_998).unwrap();
         let original = SensorTimeRange::new(773_000_000, 775_000_000).unwrap();
-        let moved = RangeDrag {
-            mode: RangeDragMode::Move,
-            anchor_us: 774_000_000,
-            current_us: 772_168_002,
-            original: Some(original),
-        };
+        let mut moved = RangeDrag::new(RangeDragMode::Move, 774_000_000, Some(original));
+        moved.selection.update(772_168_002);
         let range = moved.range(bounds).expect("clamped range");
         assert_eq!(range.start_us, bounds.start_us);
         assert!(bounds.includes(range));

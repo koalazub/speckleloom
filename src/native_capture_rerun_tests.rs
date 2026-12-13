@@ -57,10 +57,10 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
     let second = directory.path().join("second.rrd");
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = OutputBus::default();
-    let mut lifecycle = NativeRerunLifecycle::new(false);
+    let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
     handle_rerun_command(
         &mut lifecycle,
-        WorkerCommand::EnableRerun(Some(first.clone())),
+        WorkerCommand::RecordRerun(first.clone()),
         (32, 24),
         &stats,
         &bus,
@@ -83,7 +83,7 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
     );
     handle_rerun_command(
         &mut lifecycle,
-        WorkerCommand::EnableRerun(Some(second.clone())),
+        WorkerCommand::RecordRerun(second.clone()),
         (32, 24),
         &stats,
         &bus,
@@ -118,10 +118,10 @@ fn production_handler_finalizes_an_empty_headless_session() {
     let path = directory.path().join("empty.rrd");
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = OutputBus::default();
-    let mut lifecycle = NativeRerunLifecycle::new(false);
+    let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
     handle_rerun_command(
         &mut lifecycle,
-        WorkerCommand::EnableRerun(Some(path.clone())),
+        WorkerCommand::RecordRerun(path.clone()),
         (32, 24),
         &stats,
         &bus,
@@ -134,83 +134,6 @@ fn production_handler_finalizes_an_empty_headless_session() {
         &bus,
     );
     finalized(&mut lifecycle, &stats, &bus, &path);
-    assert_eq!(
-        stats.lock().unwrap().visualization.phase,
-        wire::VisualizationPhase::Disabled
-    );
-}
-
-#[test]
-fn production_lifecycle_renders_full_hd_geometry_before_finalizing() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("full-hd.rrd");
-    let stats = Arc::new(Mutex::new(StreamStats::default()));
-    let bus = OutputBus::default();
-    let mut lifecycle = NativeRerunLifecycle::new(false);
-    handle_rerun_command(
-        &mut lifecycle,
-        WorkerCommand::EnableRerun(Some(path.clone())),
-        (1_280, 720),
-        &stats,
-        &bus,
-    );
-    let batch = Arc::new(NativeBatch {
-        events: vec![
-            native_stream_types::NativeEvent {
-                t_us: 10_000,
-                x: 0,
-                y: 0,
-                on: true,
-            },
-            native_stream_types::NativeEvent {
-                t_us: 10_001,
-                x: 1_279,
-                y: 0,
-                on: false,
-            },
-            native_stream_types::NativeEvent {
-                t_us: 10_002,
-                x: 0,
-                y: 719,
-                on: true,
-            },
-            native_stream_types::NativeEvent {
-                t_us: 10_003,
-                x: 1_279,
-                y: 719,
-                on: false,
-            },
-        ],
-        triggers: vec![native_stream_types::NativeTrigger {
-            t_us: 10_000,
-            id: 1,
-            rising: true,
-        }],
-        sensor_clock_us: 10_003,
-        received_at: Instant::now(),
-        health: None,
-    });
-    lifecycle
-        .session
-        .as_ref()
-        .unwrap()
-        .submit(Arc::clone(&batch));
-    assert!(
-        lifecycle
-            .session
-            .as_ref()
-            .unwrap()
-            .wait_for_samples(4, Duration::from_secs(20))
-    );
-    handle_rerun_command(
-        &mut lifecycle,
-        WorkerCommand::DisableRerun,
-        (1_280, 720),
-        &stats,
-        &bus,
-    );
-    finalized(&mut lifecycle, &stats, &bus, &path);
-    assert!(path.metadata().unwrap().len() > 0);
     assert_eq!(
         stats.lock().unwrap().visualization.phase,
         wire::VisualizationPhase::Disabled
@@ -225,13 +148,13 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = OutputBus::default();
     let (sender, receiver) = mpsc::sync_channel(16);
-    let mut lifecycle = NativeRerunLifecycle::new(false);
+    let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
     lifecycle.wake = Arc::new(move || {
         let _ = sender.try_send(());
     });
     handle_rerun_command(
         &mut lifecycle,
-        WorkerCommand::EnableRerun(Some(first.clone())),
+        WorkerCommand::RecordRerun(first.clone()),
         (32, 24),
         &stats,
         &bus,
@@ -246,7 +169,7 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
     );
     handle_rerun_command(
         &mut lifecycle,
-        WorkerCommand::EnableRerun(Some(second.clone())),
+        WorkerCommand::RecordRerun(second.clone()),
         (32, 24),
         &stats,
         &bus,
@@ -334,10 +257,10 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     }
-    let mut lifecycle = NativeRerunLifecycle::new(false);
+    let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
     handle_rerun_command(
         &mut lifecycle,
-        WorkerCommand::EnableRerun(Some(rerun_path.clone())),
+        WorkerCommand::RecordRerun(rerun_path.clone()),
         (32, 24),
         &stats,
         &bus,

@@ -53,6 +53,10 @@ Visualization pipelines mirror the event preview architecture: a worker computes
 
 Stop recording by flushing, finalizing, syncing and closing the MCAP before reporting success. Keep preview running. Quit requests bounded graceful cleanup, drains diagnostics and reaps child processes. Never replace an installed app while it is recording.
 
+## Agent access (MCP)
+
+Agents get live sensor and app state through the Prophesee Capture MCP server, never by opening hardware, attaching to serial devices, reading the supervisor's pipes, or asking the user for screenshots when structured state answers the question. The server is a read-only client of supervisor state: it must never open a second camera or piezo connection, and it must never be given a path that bypasses the typed supervisor/control protocol. Every tool returns typed values with units, frame sequence and both sensor-clock and wall-clock timestamps so stale data is detectable; unknown hardware status stays unknown, never a fabricated zero. Hardware-affecting operations (biases, recording start/stop, calibration, shutdown) are not MCP tools unless a separate deliberate design with interlocks is approved and recorded on the owning bead. The server is off unless explicitly launched for agent troubleshooting, and live-device MCP evidence never substitutes for the EVK4 visual/performance acceptance gate below.
+
 ## Toolchain and verification
 
 The project-local flake and lockfile are the only toolchain authority. Do not change global SDK selection or PATH, and do not let an external environment satisfy or hide a project dependency. Rust, FlatBuffers and the Rust application SDK are flake-pinned and must stay version-compatible.

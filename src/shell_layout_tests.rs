@@ -178,6 +178,8 @@ fn mount(
             preview_focus_handle: view_cx.focus_handle(),
             piezo_focus_handle: view_cx.focus_handle(),
             piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+            agent_bridge: None,
+            bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
             _subscriptions: Vec::new(),
         }
     })
@@ -369,7 +371,7 @@ async fn split_view_stacks_event_and_piezo_panes_without_overlap(cx: &mut TestAp
 }
 
 #[gpui::test]
-async fn rail_collapse_controls_live_inside_their_own_rails(cx: &mut TestAppContext) {
+async fn rail_collapse_controls_live_in_the_splitters(cx: &mut TestAppContext) {
     let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
     let handle = window_cx.windows()[0];
     window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(800.)));
@@ -708,4 +710,168 @@ fn telemetry_rail_section_follows_developer_mode(cx: &mut TestAppContext) {
     });
     window_cx.update(|window, app| window.draw(app).clear(app));
     assert!(window_cx.debug_bounds("telemetry-section").is_some());
+}
+
+fn preview_view_fixture() -> PreviewView {
+    PreviewView {
+        bounds: Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))),
+        frame_size: Some((400, 300)),
+        ..Default::default()
+    }
+}
+
+fn preview_magnify_commit(
+    view: &mut PreviewView,
+    shift: bool,
+    candidate: Arc<PreviewFrame>,
+) -> PreviewPointerRelease {
+    assert!(view.begin_pointer((100., 100.), shift, false));
+    assert!(view.drag_to((300., 300.)));
+    view.end_pointer((300., 300.), Some(candidate))
+}
+
+#[test]
+fn preview_magnify_sensor_rect_fills_pane_and_centers_rect() {
+    let mut view = preview_view_fixture();
+    let rect = crate::replay_analysis_ui::SpatialROIFilter {
+        x_min: 150,
+        y_min: 75,
+        x_max_exclusive: 350,
+        y_max_exclusive: 225,
+    };
+    assert!(view.magnify_sensor_rect(rect));
+    assert!((view.zoom - 2.0).abs() < 0.01, "zoom {}", view.zoom);
+    assert!((view.pan.0 + 200.0).abs() < 0.01, "pan {:?}", view.pan);
+    assert!(view.pan.1.abs() < 0.01, "pan {:?}", view.pan);
+    let bounds = view.bounds.unwrap();
+    let base = view.base_rect(bounds).unwrap();
+    let navigated =
+        crate::event_view::navigated_rect(base, 800.0, 600.0, view.zoom, view.pan.0, view.pan.1);
+    assert!((navigated.x + 600.0).abs() < 0.01, "{navigated:?}");
+    assert!((navigated.y + 300.0).abs() < 0.01, "{navigated:?}");
+    assert!((navigated.width - 1600.0).abs() < 0.01, "{navigated:?}");
+    assert!((navigated.height - 1200.0).abs() < 0.01, "{navigated:?}");
+    let scale_x = navigated.width / 400.0;
+    let scale_y = navigated.height / 300.0;
+    assert!((navigated.x + 150.0 * scale_x).abs() < 0.01);
+    assert!((navigated.y + 75.0 * scale_y).abs() < 0.01);
+    assert!((navigated.x + 250.0 * scale_x - 400.0).abs() < 0.01);
+    assert!((navigated.y + 150.0 * scale_y - 300.0).abs() < 0.01);
+}
+
+#[test]
+fn preview_magnify_draft_commits_selection_and_freezes_frame() {
+    let mut view = preview_view_fixture();
+    let candidate = frame(7);
+    assert!(view.begin_pointer((100., 100.), true, false));
+    assert!(matches!(
+        view.pointer,
+        PreviewPointerState::MagnifyDraft { .. }
+    ));
+    assert!(view.selection.is_drafting());
+    assert!(view.drag_to((300., 300.)));
+    assert_eq!(view.selection.draft(), Some(((100., 100.), (300., 300.))));
+    assert_eq!(
+        view.end_pointer((300., 300.), Some(candidate.clone())),
+        PreviewPointerRelease::MagnifyCommitted
+    );
+    assert_eq!(view.pointer, PreviewPointerState::Idle);
+    assert_eq!(
+        view.selection.committed(),
+        Some(replay_analysis_ui::SpatialROIFilter {
+            x_min: 50,
+            y_min: 50,
+            x_max_exclusive: 150,
+            y_max_exclusive: 150,
+        })
+    );
+    assert!(Arc::ptr_eq(view.frozen_frame.as_ref().unwrap(), &candidate));
+    assert!((view.zoom - 3.0).abs() < 0.01, "zoom {}", view.zoom);
+    assert!((view.pan.0 - 600.0).abs() < 1.0, "pan {:?}", view.pan);
+    assert!((view.pan.1 - 300.0).abs() < 1.0, "pan {:?}", view.pan);
+}
+
+#[test]
+fn preview_pointer_precedence_and_draft_cancellation() {
+    let mut view = preview_view_fixture();
+    assert!(view.begin_pointer((100., 100.), false, false));
+    assert!(matches!(
+        view.pointer,
+        PreviewPointerState::MagnifyDraft { .. }
+    ));
+    assert!(view.cancel_draft_or_clear_selection());
+    assert_eq!(view.pointer, PreviewPointerState::Idle);
+    assert!(!view.selection.is_drafting());
+
+    view.zoom = 2.0;
+    view.clamp();
+    assert!(!view.begin_pointer((100., 100.), false, false));
+    assert!(matches!(view.pointer, PreviewPointerState::Panning { .. }));
+    assert!(view.drag_to((150., 120.)));
+    assert!((view.pan.0 - 50.0).abs() < 0.01, "pan {:?}", view.pan);
+    assert!((view.pan.1 - 20.0).abs() < 0.01, "pan {:?}", view.pan);
+    assert_eq!(
+        view.end_pointer((150., 120.), None),
+        PreviewPointerRelease::Panning
+    );
+
+    assert!(view.begin_pointer((100., 100.), true, false));
+    assert!(matches!(
+        view.pointer,
+        PreviewPointerState::MagnifyDraft { .. }
+    ));
+    assert_eq!(
+        view.end_pointer((102., 101.), None),
+        PreviewPointerRelease::MagnifyDraftCancelled
+    );
+    assert_eq!(view.selection.committed(), None);
+
+    assert!(view.begin_pointer((100., 100.), true, true));
+    assert!(matches!(view.pointer, PreviewPointerState::RoiDraft { .. }));
+    assert!(view.drag_to((300., 300.)));
+    assert!(matches!(
+        view.end_pointer((300., 300.), None),
+        PreviewPointerRelease::RoiDraft(Some(_))
+    ));
+    assert_eq!(view.pointer, PreviewPointerState::Idle);
+    assert!(!view.selection.is_drafting());
+    assert_eq!(view.selection.committed(), None);
+
+    view.reset();
+    assert!(view.begin_pointer((100., 100.), false, true));
+    assert!(matches!(
+        view.pointer,
+        PreviewPointerState::MagnifyDraft { .. }
+    ));
+}
+
+#[test]
+fn preview_escape_clears_committed_selection_and_reset_clears_view() {
+    let mut view = preview_view_fixture();
+    assert_eq!(
+        preview_magnify_commit(&mut view, false, frame(9)),
+        PreviewPointerRelease::MagnifyCommitted
+    );
+    assert!(view.has_selection_freeze());
+    let (zoom, pan) = (view.zoom, view.pan);
+    assert!(view.cancel_draft_or_clear_selection());
+    assert_eq!(view.selection.committed(), None);
+    assert!(view.frozen_frame.is_none());
+    assert_eq!(view.pointer, PreviewPointerState::Idle);
+    assert!((view.zoom - zoom).abs() < 0.01);
+    assert!((view.pan.0 - pan.0).abs() < 0.01);
+    assert!((view.pan.1 - pan.1).abs() < 0.01);
+    assert!(!view.cancel_draft_or_clear_selection());
+
+    assert_eq!(
+        preview_magnify_commit(&mut view, true, frame(10)),
+        PreviewPointerRelease::MagnifyCommitted
+    );
+    view.reset();
+    assert_eq!(view.zoom, 1.0);
+    assert_eq!(view.pan, (0.0, 0.0));
+    assert_eq!(view.pointer, PreviewPointerState::Idle);
+    assert_eq!(view.selection.committed(), None);
+    assert_eq!(view.selection.draft(), None);
+    assert!(view.frozen_frame.is_none());
 }

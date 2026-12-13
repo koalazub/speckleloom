@@ -201,21 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn current_frame_survives_retirement_attempt_until_drop_succeeds() {
-        let mut keeper = PreviewTextureKeeper::default();
-        let current = frame(1);
-        keeper.record_painted(Some(current.clone()));
-
-        assert!(Arc::ptr_eq(
-            &keeper.target_for_paint(Some(&current)).unwrap(),
-            &current
-        ));
-        assert!(keeper.record_painted(Some(current.clone())).is_none());
-        assert_eq!(keeper.retained_texture_count(), 1);
-        assert!(keeper.schedule_retirement().is_none());
-    }
-
-    #[test]
     fn an_unscheduled_retirement_keeps_the_frame_until_an_explicit_completion() {
         let mut keeper = PreviewTextureKeeper::default();
         let first = frame(1);

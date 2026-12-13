@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+mod agent_bridge;
 mod app_info;
 mod app_menu;
 mod backend_paths;
@@ -14,6 +15,7 @@ mod display_capabilities;
 mod event_view;
 mod gpui_task;
 mod inline_name_edit;
+mod mcp_server;
 mod native_event_job;
 mod native_termination;
 mod native_usb;
@@ -31,6 +33,7 @@ pub(crate) mod replay_analysis_wire;
 mod replay_selection;
 mod rerun_link;
 mod runtime_probe;
+mod selection;
 mod session_diagnostics;
 mod settings;
 mod shell_layout;
@@ -214,6 +217,8 @@ struct CaptureWindow {
     preview_focus_handle: FocusHandle,
     piezo_focus_handle: FocusHandle,
     piezo_view: std::rc::Rc<std::cell::RefCell<PiezoViewState>>,
+    agent_bridge: Option<agent_bridge::AgentBridge>,
+    bridge_command_queue: agent_bridge::BridgeCommandQueue,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -222,14 +227,15 @@ const PIEZO_PLOT_PAD_PX: f32 = 10.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PiezoPointerState {
     Idle { hover_us: Option<u64> },
-    Dragging { origin_x_px: f32, origin_y_px: f32 },
+    Panning { origin_x_px: f32, last_x_px: f32 },
+    Selecting { freeze_on_commit: bool },
 }
 
 impl PiezoPointerState {
     fn hover_us(&self) -> Option<u64> {
         match self {
             Self::Idle { hover_us } => *hover_us,
-            Self::Dragging { .. } => None,
+            Self::Panning { .. } | Self::Selecting { .. } => None,
         }
     }
 }
@@ -298,6 +304,10 @@ struct PiezoViewState {
     frame_start_us: u64,
     frame_end_us: u64,
     pointer: PiezoPointerState,
+    selection: selection::SelectionState<u64, (u64, u64)>,
+    frozen_frame: Option<std::sync::Arc<piezo_graph::PiezoSignalFrame>>,
+    paused_frame: Option<std::sync::Arc<piezo_graph::PiezoSignalFrame>>,
+    last_frame: Option<std::sync::Arc<piezo_graph::PiezoSignalFrame>>,
     cached_frame_sequence: u64,
     cached_visible_start_us: u64,
     cached_visible_end_us: u64,
@@ -314,6 +324,10 @@ impl Default for PiezoViewState {
             frame_start_us: 0,
             frame_end_us: 0,
             pointer: PiezoPointerState::Idle { hover_us: None },
+            selection: selection::SelectionState::Empty,
+            frozen_frame: None,
+            paused_frame: None,
+            last_frame: None,
             cached_frame_sequence: 0,
             cached_visible_start_us: 0,
             cached_visible_end_us: 0,
@@ -364,14 +378,161 @@ impl PiezoViewState {
             delta_us.round() as i64,
         );
     }
+
+    fn display_frame(&self) -> Option<std::sync::Arc<piezo_graph::PiezoSignalFrame>> {
+        self.frozen_frame
+            .clone()
+            .or_else(|| self.paused_frame.clone())
+            .or_else(|| self.last_frame.clone())
+    }
+
+    fn overlay_range(&self) -> Option<(u64, u64)> {
+        match self.selection.draft() {
+            Some((anchor, current)) => Some(selection::normalized_pair(anchor, current)),
+            None => self.selection.committed(),
+        }
+    }
+
+    fn has_selection_freeze(&self) -> bool {
+        self.selection.committed().is_some() || self.frozen_frame.is_some()
+    }
+
+    fn begin_pointer(&mut self, x_px: f32, shift: bool) {
+        if shift || self.viewport.zoom() <= 1.0 {
+            if let Some(time_us) = self.time_at_x(x_px) {
+                self.selection.begin(time_us);
+                self.pointer = PiezoPointerState::Selecting {
+                    freeze_on_commit: shift,
+                };
+            }
+        } else {
+            self.pointer = PiezoPointerState::Panning {
+                origin_x_px: x_px,
+                last_x_px: x_px,
+            };
+        }
+    }
+
+    fn drag_to(&mut self, x_px: f32) {
+        match self.pointer {
+            PiezoPointerState::Panning {
+                origin_x_px,
+                last_x_px,
+            } => {
+                self.pan_pixels(x_px - last_x_px);
+                self.pointer = PiezoPointerState::Panning {
+                    origin_x_px,
+                    last_x_px: x_px,
+                };
+            }
+            PiezoPointerState::Selecting { .. } => {
+                if let Some(time_us) = self.time_at_x(x_px) {
+                    self.selection.update(time_us);
+                }
+            }
+            PiezoPointerState::Idle { .. } => {}
+        }
+    }
+
+    fn end_pointer(&mut self, x_px: f32) {
+        match self.pointer {
+            PiezoPointerState::Selecting { freeze_on_commit } => {
+                if let Some(time_us) = self.time_at_x(x_px) {
+                    self.selection.update(time_us);
+                }
+                let was_frozen = self.frozen_frame.is_some()
+                    || matches!(
+                        self.selection,
+                        selection::SelectionState::Draft {
+                            previous: Some(_),
+                            ..
+                        }
+                    );
+                let committed = self.selection.draft().and_then(|(anchor, current)| {
+                    let range = selection::normalized_pair(anchor, current);
+                    (range.1.saturating_sub(range.0)
+                        >= piezo_graph::PiezoViewport::MIN_SELECTION_US)
+                        .then_some(range)
+                });
+                if let Some(range) = committed {
+                    if freeze_on_commit {
+                        self.frozen_frame = self.display_frame();
+                        self.viewport.show_range(range.0, range.1);
+                    } else {
+                        self.frozen_frame = None;
+                        self.viewport.zoom_to_span(range.1 - range.0);
+                    }
+                    self.selection.commit(Some(range));
+                } else if was_frozen {
+                    self.clear_selection();
+                } else {
+                    self.selection.commit(None);
+                }
+                self.pointer = PiezoPointerState::Idle {
+                    hover_us: self.time_at_x(x_px),
+                };
+            }
+            PiezoPointerState::Panning { origin_x_px, .. } => {
+                if (x_px - origin_x_px).abs() < 4.0 && self.has_selection_freeze() {
+                    self.clear_selection();
+                }
+                self.pointer = PiezoPointerState::Idle {
+                    hover_us: self.time_at_x(x_px),
+                };
+            }
+            PiezoPointerState::Idle { .. } => {}
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.frozen_frame = None;
+        self.viewport = piezo_graph::PiezoViewport::Live {
+            zoom: self.viewport.zoom(),
+        };
+    }
+
+    fn reset_view(&mut self) {
+        self.viewport.reset();
+        self.selection.clear();
+        self.frozen_frame = None;
+        self.pointer = PiezoPointerState::Idle { hover_us: None };
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PreviewPointerState {
+    Idle,
+    Panning {
+        origin: (f32, f32),
+    },
+    RoiDraft {
+        start: (f32, f32),
+        end: (f32, f32),
+    },
+    MagnifyDraft {
+        start: (f32, f32),
+        end: (f32, f32),
+        freeze_on_commit: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PreviewPointerRelease {
+    Idle,
+    Panning,
+    RoiDraft(Option<replay_analysis_ui::SpatialROIFilter>),
+    MagnifyCommitted,
+    MagnifyDraftCancelled,
+}
+
+#[derive(Clone, Debug)]
 struct PreviewView {
     zoom: f32,
     pan: (f32, f32),
-    drag_origin: Option<(f32, f32)>,
-    roi_drag: Option<((f32, f32), (f32, f32))>,
+    pointer: PreviewPointerState,
+    selection: selection::SelectionState<(f32, f32), replay_analysis_ui::SpatialROIFilter>,
+    frozen_frame: Option<std::sync::Arc<process_supervisor::PreviewFrame>>,
     bounds: Option<Bounds<Pixels>>,
     frame_size: Option<(u32, u32)>,
     fit_to_window: bool,
@@ -382,8 +543,9 @@ impl Default for PreviewView {
         Self {
             zoom: 1.0,
             pan: (0.0, 0.0),
-            drag_origin: None,
-            roi_drag: None,
+            pointer: PreviewPointerState::Idle,
+            selection: selection::SelectionState::Empty,
+            frozen_frame: None,
             bounds: None,
             frame_size: None,
             fit_to_window: true,
@@ -395,8 +557,9 @@ impl PreviewView {
     fn reset(&mut self) {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
-        self.drag_origin = None;
-        self.roi_drag = None;
+        self.pointer = PreviewPointerState::Idle;
+        self.selection.clear();
+        self.frozen_frame = None;
     }
 
     fn clamp(&mut self) {
@@ -496,6 +659,191 @@ impl PreviewView {
             x_max_exclusive: x_max,
             y_max_exclusive: y_max,
         })
+    }
+
+    fn has_selection_freeze(&self) -> bool {
+        self.selection.committed().is_some() || self.frozen_frame.is_some()
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.frozen_frame = None;
+    }
+
+    fn cancel_draft_or_clear_selection(&mut self) -> bool {
+        if self.selection.is_drafting() {
+            self.selection.cancel_draft();
+            self.pointer = PreviewPointerState::Idle;
+            true
+        } else if self.has_selection_freeze() {
+            self.clear_selection();
+            self.pointer = PreviewPointerState::Idle;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn begin_pointer(&mut self, pos: (f32, f32), shift: bool, is_replay: bool) -> bool {
+        if is_replay && shift {
+            self.selection.begin(pos);
+            self.pointer = PreviewPointerState::RoiDraft {
+                start: pos,
+                end: pos,
+            };
+            true
+        } else if shift || self.zoom <= event_view::MIN_ZOOM {
+            self.selection.begin(pos);
+            self.pointer = PreviewPointerState::MagnifyDraft {
+                start: pos,
+                end: pos,
+                freeze_on_commit: shift,
+            };
+            true
+        } else {
+            self.pointer = PreviewPointerState::Panning { origin: pos };
+            false
+        }
+    }
+
+    fn drag_to(&mut self, pos: (f32, f32)) -> bool {
+        match self.pointer {
+            PreviewPointerState::Idle => false,
+            PreviewPointerState::Panning { origin } => {
+                self.pan.0 += pos.0 - origin.0;
+                self.pan.1 += pos.1 - origin.1;
+                self.clamp();
+                self.pointer = PreviewPointerState::Panning { origin: pos };
+                true
+            }
+            PreviewPointerState::RoiDraft { start, .. } => {
+                self.pointer = PreviewPointerState::RoiDraft { start, end: pos };
+                self.selection.update(pos);
+                true
+            }
+            PreviewPointerState::MagnifyDraft {
+                start,
+                freeze_on_commit,
+                ..
+            } => {
+                self.pointer = PreviewPointerState::MagnifyDraft {
+                    start,
+                    end: pos,
+                    freeze_on_commit,
+                };
+                self.selection.update(pos);
+                true
+            }
+        }
+    }
+
+    fn end_pointer(
+        &mut self,
+        pos: (f32, f32),
+        frame: Option<std::sync::Arc<process_supervisor::PreviewFrame>>,
+    ) -> PreviewPointerRelease {
+        match self.pointer {
+            PreviewPointerState::Idle => PreviewPointerRelease::Idle,
+            PreviewPointerState::Panning { origin } => {
+                self.pointer = PreviewPointerState::Idle;
+                if (pos.0 - origin.0).abs() < 4.0
+                    && (pos.1 - origin.1).abs() < 4.0
+                    && self.has_selection_freeze()
+                {
+                    self.clear_selection();
+                }
+                PreviewPointerRelease::Panning
+            }
+            PreviewPointerState::RoiDraft { start, .. } => {
+                self.selection.update(pos);
+                let roi = self.screen_box_to_roi(start, pos);
+                self.selection.cancel_draft();
+                self.pointer = PreviewPointerState::Idle;
+                PreviewPointerRelease::RoiDraft(roi)
+            }
+            PreviewPointerState::MagnifyDraft {
+                start,
+                freeze_on_commit,
+                ..
+            } => {
+                self.selection.update(pos);
+                self.pointer = PreviewPointerState::Idle;
+                if (pos.0 - start.0).abs() < 4.0 && (pos.1 - start.1).abs() < 4.0 {
+                    self.selection.cancel_draft();
+                    return PreviewPointerRelease::MagnifyDraftCancelled;
+                }
+                let Some(rect) = self.screen_box_to_roi(start, pos) else {
+                    self.selection.cancel_draft();
+                    return PreviewPointerRelease::MagnifyDraftCancelled;
+                };
+                if !self.magnify_sensor_rect(rect) {
+                    self.selection.cancel_draft();
+                    return PreviewPointerRelease::MagnifyDraftCancelled;
+                }
+                self.frozen_frame = if freeze_on_commit { frame } else { None };
+                self.selection.commit(Some(rect));
+                PreviewPointerRelease::MagnifyCommitted
+            }
+        }
+    }
+
+    fn magnify_sensor_rect(&mut self, rect: replay_analysis_ui::SpatialROIFilter) -> bool {
+        let Some(bounds) = self.bounds else {
+            return false;
+        };
+        let Some((sensor_width, sensor_height)) = self.frame_size else {
+            return false;
+        };
+        if sensor_width == 0 || sensor_height == 0 {
+            return false;
+        }
+        let x_min = rect.x_min.min(sensor_width);
+        let y_min = rect.y_min.min(sensor_height);
+        let x_max = rect.x_max_exclusive.min(sensor_width);
+        let y_max = rect.y_max_exclusive.min(sensor_height);
+        if x_max <= x_min || y_max <= y_min {
+            return false;
+        }
+        let Some(base) = self.base_rect(bounds) else {
+            return false;
+        };
+        let bounds_width: f32 = bounds.size.width.into();
+        let bounds_height: f32 = bounds.size.height.into();
+        if bounds_width <= 0.0 || bounds_height <= 0.0 || base.width <= 0.0 || base.height <= 0.0 {
+            return false;
+        }
+        let current = event_view::navigated_rect(
+            base,
+            bounds_width,
+            bounds_height,
+            self.zoom,
+            self.pan.0,
+            self.pan.1,
+        );
+        if current.width <= 0.0 || current.height <= 0.0 {
+            return false;
+        }
+        let rect_width = (x_max - x_min) as f32;
+        let rect_height = (y_max - y_min) as f32;
+        let scale_factor = ((bounds_width / rect_width) / (current.width / sensor_width as f32))
+            .min((bounds_height / rect_height) / (current.height / sensor_height as f32));
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return false;
+        }
+        let zoom = (self.zoom * scale_factor).clamp(event_view::MIN_ZOOM, event_view::MAX_ZOOM);
+        let u_center = ((x_min as f32 + x_max as f32) / 2.0) / sensor_width as f32;
+        let v_center = ((y_min as f32 + y_max as f32) / 2.0) / sensor_height as f32;
+        let pan = event_view::clamp_pan(
+            base,
+            bounds_width,
+            bounds_height,
+            zoom,
+            base.width * zoom * (0.5 - u_center),
+            base.height * zoom * (0.5 - v_center),
+        );
+        self.zoom = zoom;
+        self.pan = pan;
+        true
     }
 }
 
@@ -1709,6 +2057,7 @@ impl CaptureWindow {
                     .unwrap_or_default();
                 cx.set_window_appearance(theme.appearance());
                 this.centre_view = centre_view;
+                this.sync_agent_bridge();
                 let snapshot = this.supervisor.snapshot();
                 this.sync_replay_panel(&snapshot, cx);
                 cx.notify();
@@ -2038,6 +2387,232 @@ impl CaptureWindow {
 
     fn preview_is_paused(&self) -> bool {
         self.command_state.preview_paused() == Some(true)
+    }
+
+    fn sync_agent_bridge(&mut self) {
+        let socket_path = agent_bridge::socket_path_from_env().or_else(|| {
+            let developer = self
+                .preferences
+                .lock()
+                .map(|preferences| preferences.developer_mode())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().developer_mode());
+            developer.then(|| {
+                std::env::temp_dir()
+                    .join("prophesee-capture-agent")
+                    .join("bridge.sock")
+            })
+        });
+        match socket_path {
+            Some(path) if self.agent_bridge.is_none() => {
+                match agent_bridge::AgentBridge::start(
+                    self.supervisor.clone(),
+                    path,
+                    self.bridge_command_queue.clone(),
+                ) {
+                    Ok(bridge) => {
+                        let socket_path = bridge.socket_path().to_path_buf();
+                        self.agent_bridge = Some(bridge);
+                        self.status =
+                            format!("Agent bridge listening on {}", socket_path.display());
+                    }
+                    Err(error) => {
+                        self.status = format!("Agent bridge unavailable: {error}");
+                    }
+                }
+            }
+            None if self.agent_bridge.is_some() => {
+                self.agent_bridge = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn execute_bridge_command(
+        &mut self,
+        command: agent_bridge::BridgeCommand,
+        cx: &mut Context<'_, Self>,
+    ) -> (bool, String) {
+        use agent_bridge::BridgeCommand;
+        match command {
+            BridgeCommand::PausePreview => match self.command_state.preview_paused() {
+                Some(true) => (false, "preview is already paused".into()),
+                Some(false) => {
+                    if self.command_state.preview_pending() {
+                        (false, "preview command already pending".into())
+                    } else {
+                        self.toggle_preview(cx);
+                        (true, "preview pause requested".into())
+                    }
+                }
+                None => (false, "preview status isn't available yet".into()),
+            },
+            BridgeCommand::ResumePreview => match self.command_state.preview_paused() {
+                Some(false) => (false, "preview is already running".into()),
+                Some(true) => {
+                    if self.command_state.preview_pending() {
+                        (false, "preview command already pending".into())
+                    } else {
+                        self.toggle_preview(cx);
+                        (true, "preview resume requested".into())
+                    }
+                }
+                None => (false, "preview status isn't available yet".into()),
+            },
+            BridgeCommand::StartRerunStream => match self.command_state.rerun_command_target() {
+                Some((_, true)) => {
+                    self.toggle_rerun(cx);
+                    (true, "rerun stream requested".into())
+                }
+                Some(_) => (false, "rerun stream is already enabled".into()),
+                None => (false, "rerun stream is unavailable".into()),
+            },
+            BridgeCommand::StopRerunStream => match self.command_state.rerun_command_target() {
+                Some((_, false)) => {
+                    self.toggle_rerun(cx);
+                    (true, "rerun stream stop requested".into())
+                }
+                Some(_) => (false, "rerun stream is not enabled".into()),
+                None => (false, "rerun stream is unavailable".into()),
+            },
+            BridgeCommand::StartRecording => {
+                if !matches!(self.supervisor.snapshot().phase, Phase::Running)
+                    || !self.command_state.recording_can_start()
+                {
+                    (false, "recording cannot start in the current state".into())
+                } else {
+                    self.start_recording(cx);
+                    (true, "recording start requested".into())
+                }
+            }
+            BridgeCommand::StopRecording => {
+                if self.command_state.recording_phase()
+                    == Some(capture_protocol::wire::RecordingPhase::Recording)
+                    && !self.command_state.recording_pending()
+                {
+                    self.stop_recording(cx);
+                    (true, "recording stop requested".into())
+                } else {
+                    (false, "no active recording".into())
+                }
+            }
+        }
+    }
+
+    fn spawn_bridge_pump(&mut self, cx: &mut Context<'_, Self>) {
+        let queue = self.bridge_command_queue.clone();
+        cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                tick = tick.wrapping_add(1);
+                let harvest_due = tick % 3 == 0;
+                let pending: Vec<_> = std::iter::from_fn(|| queue.take_next()).collect();
+                if pending.is_empty() && !harvest_due {
+                    continue;
+                }
+                let updated = this.update(cx, |this, cx| {
+                    for queued in pending {
+                        let (accepted, message) = this.execute_bridge_command(queued.command, cx);
+                        queued.complete(accepted, message);
+                    }
+                    if harvest_due {
+                        this.harvest_agent_bridge();
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn harvest_agent_bridge(&self) {
+        let Some(bridge) = &self.agent_bridge else {
+            return;
+        };
+        let discovery = match self.camera_discovery.state() {
+            camera_discovery::CameraDiscoveryState::Unknown => {
+                Some(agent_bridge::CachedDiscovery::new(
+                    agent_bridge::BridgeDiscoveryState::Unknown,
+                    None,
+                    Vec::new(),
+                ))
+            }
+            camera_discovery::CameraDiscoveryState::Searching => {
+                Some(agent_bridge::CachedDiscovery::new(
+                    agent_bridge::BridgeDiscoveryState::Searching,
+                    None,
+                    Vec::new(),
+                ))
+            }
+            camera_discovery::CameraDiscoveryState::Detected(cameras) => {
+                Some(agent_bridge::CachedDiscovery::new(
+                    agent_bridge::BridgeDiscoveryState::Detected,
+                    None,
+                    cameras
+                        .iter()
+                        .map(|camera| agent_bridge::CachedCamera {
+                            display_name: camera.display_name.clone(),
+                            serial: camera.serial.known().map(str::to_owned),
+                            usb_speed: match camera.speed {
+                                native_camera::CameraUsbSpeed::Unknown => {
+                                    agent_bridge::BridgeUsbSpeed::Unknown
+                                }
+                                native_camera::CameraUsbSpeed::Low => {
+                                    agent_bridge::BridgeUsbSpeed::Low
+                                }
+                                native_camera::CameraUsbSpeed::Full => {
+                                    agent_bridge::BridgeUsbSpeed::Full
+                                }
+                                native_camera::CameraUsbSpeed::High => {
+                                    agent_bridge::BridgeUsbSpeed::High
+                                }
+                                native_camera::CameraUsbSpeed::Super => {
+                                    agent_bridge::BridgeUsbSpeed::Super
+                                }
+                                native_camera::CameraUsbSpeed::SuperPlus => {
+                                    agent_bridge::BridgeUsbSpeed::SuperPlus
+                                }
+                            },
+                            supported: matches!(
+                                camera.support,
+                                native_camera::CameraSupport::Supported
+                            ),
+                        })
+                        .collect(),
+                ))
+            }
+            camera_discovery::CameraDiscoveryState::NotFound => {
+                Some(agent_bridge::CachedDiscovery::new(
+                    agent_bridge::BridgeDiscoveryState::NotFound,
+                    None,
+                    Vec::new(),
+                ))
+            }
+            camera_discovery::CameraDiscoveryState::Failed(message) => {
+                Some(agent_bridge::CachedDiscovery::new(
+                    agent_bridge::BridgeDiscoveryState::Failed,
+                    Some(message.clone()),
+                    Vec::new(),
+                ))
+            }
+        };
+        let (sequence, positive, negative) = self.paint_evidence.get();
+        let paint = (sequence > 0).then(|| {
+            let frame = self
+                .supervisor
+                .snapshot()
+                .frame
+                .filter(|frame| frame.sequence == sequence);
+            match &frame {
+                Some(frame) => agent_bridge::PaintEvidence::from_preview_frame(frame),
+                None => agent_bridge::PaintEvidence::new(sequence, 0, positive, negative),
+            }
+        });
+        bridge.set_harvest(discovery, paint);
     }
 
     fn toggle_preview(&mut self, cx: &mut Context<'_, Self>) {
@@ -3575,10 +4150,13 @@ impl Render for CaptureWindow {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| preferences.output_dir().display().to_string());
+        let local_frozen_frame = self.preview_view.borrow().frozen_frame.clone();
         let preview_frame = if !active || !self.show_event_view {
             None
         } else if self.command_state.preview_paused() == Some(true) {
             self.frozen_frame.clone()
+        } else if local_frozen_frame.is_some() {
+            local_frozen_frame
         } else {
             s.frame.clone()
         };
@@ -4186,8 +4764,22 @@ impl Render for CaptureWindow {
         let preview_errors = self.preview_errors.clone();
         let preview_view = self.preview_view.clone();
         let canvas_frame = preview_frame.clone();
+        let preview_accent = p.accent;
+        let event_selection_frozen = preview_view.borrow().has_selection_freeze();
         let preview_caption = if let Some(frame) = canvas_frame.as_ref() {
-            format!("{}×{} sensor", frame.sensor_width, frame.sensor_height)
+            if event_selection_frozen {
+                format!("{}×{} sensor", frame.sensor_width, frame.sensor_height)
+            } else if preview_view.borrow().zoom <= event_view::MIN_ZOOM {
+                format!(
+                    "{}×{} sensor · drag to magnify · Shift-drag freezes",
+                    frame.sensor_width, frame.sensor_height
+                )
+            } else {
+                format!(
+                    "{}×{} sensor · Shift-drag freezes",
+                    frame.sensor_width, frame.sensor_height
+                )
+            }
         } else {
             String::new()
         };
@@ -4289,19 +4881,30 @@ impl Render for CaptureWindow {
                         && self.command_state.preview_action_available(),
                 ))
             });
-        let piezo_frame = s.piezo_frame.clone();
-        let piezo_stats = piezo_frame.as_ref().map(|frame| frame.stats);
+        let live_piezo_frame = s.piezo_frame.clone();
         let piezo_view_state = self.piezo_view.clone();
-        {
+        let piezo_frame = {
             let mut view = piezo_view_state.borrow_mut();
-            if let Some(frame) = &piezo_frame {
+            if let Some(frame) = &live_piezo_frame {
+                view.last_frame = Some(frame.clone());
+            }
+            let display = view.display_frame();
+            if let Some(frame) = &display {
                 view.frame_start_us = frame.window_start_us;
                 view.frame_end_us = frame.window_end_us;
             }
-        }
+            display
+        };
+        let piezo_stats = piezo_frame.as_ref().map(|frame| frame.stats);
         let piezo_viewport = piezo_view_state.borrow().viewport;
+        let piezo_overlay_range = piezo_view_state.borrow().overlay_range();
         let piezo_hover_text = {
-            let hover_us = piezo_view_state.borrow().pointer.hover_us();
+            let hover_us = {
+                let view = piezo_view_state.borrow();
+                view.pointer
+                    .hover_us()
+                    .or_else(|| view.selection.draft().map(|(_, current)| current))
+            };
             hover_us.and_then(|hover_us| {
                 let frame = piezo_frame.as_ref()?;
                 let bucket = frame.buckets.iter().find(|bucket| {
@@ -4334,6 +4937,18 @@ impl Render for CaptureWindow {
             }
             _ => "Unknown".to_owned(),
         };
+        let piezo_header_text = piezo_hover_text.unwrap_or_else(|| {
+            let view = piezo_view_state.borrow();
+            if view.has_selection_freeze() {
+                "Frozen · click outside to exit".to_owned()
+            } else if piezo_frame.is_some() && view.viewport.zoom() <= 1.0 {
+                "Drag to select · Shift-drag to freeze".to_owned()
+            } else if piezo_frame.is_some() {
+                "Shift-drag to freeze-select · drag to pan".to_owned()
+            } else {
+                piezo_phase_text.clone()
+            }
+        });
         let piezo_metrics = {
             let stats = piezo_stats;
             let value = |mv: f32| match stats {
@@ -4383,7 +4998,7 @@ impl Render for CaptureWindow {
                     p,
                 ))
                 .child(quiet_caption(
-                    "Pin voltage in the last 10 s. No divider applied; device clock, not aligned to the sensor clock.",
+                    "Pin voltage in the last 10 s (medians of 10 ms buckets). No divider applied; device clock, not aligned to the sensor clock.",
                     p,
                 ))
         };
@@ -4409,10 +5024,19 @@ impl Render for CaptureWindow {
                     this.centre_view = this.centre_view.toggled();
                 }
                 PiezoKeyAction::ExitFocusMode => {
-                    if !this.preview_focus_mode {
+                    let mut view = this.piezo_view.borrow_mut();
+                    if view.selection.is_drafting() {
+                        view.selection.cancel_draft();
+                        view.pointer = PiezoPointerState::Idle { hover_us: None };
+                    } else if view.has_selection_freeze() {
+                        view.clear_selection();
+                        view.pointer = PiezoPointerState::Idle { hover_us: None };
+                    } else if this.preview_focus_mode {
+                        drop(view);
+                        this.preview_focus_mode = false;
+                    } else {
                         return;
                     }
-                    this.preview_focus_mode = false;
                 }
                 PiezoKeyAction::ZoomIn => {
                     this.piezo_view.borrow_mut().zoom_at_fraction(0.5, 1.25);
@@ -4421,7 +5045,7 @@ impl Render for CaptureWindow {
                     this.piezo_view.borrow_mut().zoom_at_fraction(0.5, 0.8);
                 }
                 PiezoKeyAction::ResetView => {
-                    this.piezo_view.borrow_mut().viewport.reset();
+                    this.piezo_view.borrow_mut().reset_view();
                 }
                 PiezoKeyAction::PanLeft | PiezoKeyAction::PanRight => {
                     let mut view = this.piezo_view.borrow_mut();
@@ -4468,24 +5092,18 @@ impl Render for CaptureWindow {
             MouseButton::Left,
             cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.piezo_focus_handle.focus(window, cx);
-                this.piezo_view.borrow_mut().pointer = PiezoPointerState::Dragging {
-                    origin_x_px: f32::from(event.position.x),
-                    origin_y_px: f32::from(event.position.y),
-                };
+                this.piezo_view
+                    .borrow_mut()
+                    .begin_pointer(f32::from(event.position.x), event.modifiers.shift);
             }),
         )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
             let pos_x = f32::from(event.position.x);
-            let pos_y = f32::from(event.position.y);
             let changed = {
                 let mut view = this.piezo_view.borrow_mut();
                 match view.pointer {
-                    PiezoPointerState::Dragging { origin_x_px, .. } => {
-                        view.pan_pixels(pos_x - origin_x_px);
-                        view.pointer = PiezoPointerState::Dragging {
-                            origin_x_px: pos_x,
-                            origin_y_px: pos_y,
-                        };
+                    PiezoPointerState::Panning { .. } | PiezoPointerState::Selecting { .. } => {
+                        view.drag_to(pos_x);
                         true
                     }
                     PiezoPointerState::Idle { hover_us } => {
@@ -4502,16 +5120,18 @@ impl Render for CaptureWindow {
         }))
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|this, event: &MouseUpEvent, _, _| {
-                let mut view = this.piezo_view.borrow_mut();
-                view.pointer = PiezoPointerState::Idle {
-                    hover_us: view.time_at_x(f32::from(event.position.x)),
-                };
+            cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                this.piezo_view
+                    .borrow_mut()
+                    .end_pointer(f32::from(event.position.x));
+                cx.notify();
             }),
         )
         .on_mouse_exit(cx.listener(|this, _, _, cx| {
             let mut view = this.piezo_view.borrow_mut();
-            if view.pointer.hover_us().is_some() {
+            if matches!(view.pointer, PiezoPointerState::Idle { .. })
+                && view.pointer.hover_us().is_some()
+            {
                 view.pointer = PiezoPointerState::Idle { hover_us: None };
                 drop(view);
                 cx.notify();
@@ -4519,7 +5139,7 @@ impl Render for CaptureWindow {
         }))
         .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
             if event.click_count() >= 2 {
-                this.piezo_view.borrow_mut().viewport.reset();
+                this.piezo_view.borrow_mut().reset_view();
                 cx.notify();
             }
         }))
@@ -4550,7 +5170,7 @@ impl Render for CaptureWindow {
                         .text_size(rems(ui_design::CAPTION_TEXT_REM))
                         .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
                         .text_color(rgb(p.secondary))
-                        .child(piezo_hover_text.unwrap_or(piezo_phase_text)),
+                        .child(piezo_header_text),
                 ),
         )
         .child(
@@ -4651,6 +5271,24 @@ impl Render for CaptureWindow {
                                 gpui::BorderStyle::Solid,
                             ));
                         }
+                        if let Some((sel_start, sel_end)) = piezo_overlay_range {
+                            let x0 = x_for(sel_start);
+                            let x1 = x_for(sel_end);
+                            window.paint_quad(gpui::quad(
+                                Bounds::new(
+                                    point(
+                                        px(x0),
+                                        px(f32::from(bounds.origin.y) + PIEZO_PLOT_PAD_PX),
+                                    ),
+                                    size(px((x1 - x0).max(1.0)), px(plot_height)),
+                                ),
+                                gpui::Corners::all(px(0.)),
+                                rgb(piezo_accent).opacity(0.12),
+                                gpui::Edges::all(px(0.)),
+                                gpui::rgba(0x0000_0000),
+                                gpui::BorderStyle::Solid,
+                            ));
+                        }
                         let bucket_width =
                             plot_width * piezo_graph::BUCKET_US as f32 / visible_span;
                         let stride = if bucket_width >= 1.0 {
@@ -4698,6 +5336,24 @@ impl Render for CaptureWindow {
                         }
                         if let Ok(path) = median_line.build() {
                             window.paint_path(path, rgb(piezo_accent));
+                        }
+                        if let Some((sel_start, sel_end)) = piezo_overlay_range {
+                            for edge_us in [sel_start, sel_end] {
+                                window.paint_quad(gpui::quad(
+                                    Bounds::new(
+                                        point(
+                                            px(x_for(edge_us)),
+                                            px(f32::from(bounds.origin.y) + PIEZO_PLOT_PAD_PX),
+                                        ),
+                                        size(px(1.), px(plot_height)),
+                                    ),
+                                    gpui::Corners::all(px(0.)),
+                                    rgb(piezo_accent).opacity(0.8),
+                                    gpui::Edges::all(px(0.)),
+                                    gpui::rgba(0x0000_0000),
+                                    gpui::BorderStyle::Solid,
+                                ));
+                            }
                         }
                         for &index in &frame.onsets {
                             let Some(bucket) = frame.buckets.get(index) else {
@@ -4817,13 +5473,13 @@ impl Render for CaptureWindow {
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
                             this.preview_focus_handle.focus(window, cx);
                             let pos = (f32::from(event.position.x), f32::from(event.position.y));
-                            if this.source == Source::Replay && event.modifiers.shift {
-                                let mut view = this.preview_view.borrow_mut();
-                                view.drag_origin = None;
-                                view.roi_drag = Some((pos, pos));
+                            let drafting = this.preview_view.borrow_mut().begin_pointer(
+                                pos,
+                                event.modifiers.shift,
+                                this.source == Source::Replay,
+                            );
+                            if drafting {
                                 cx.notify();
-                            } else if this.preview_view.borrow().zoom > event_view::MIN_ZOOM {
-                                this.preview_view.borrow_mut().drag_origin = Some(pos);
                             }
                         }),
                     )
@@ -4832,33 +5488,21 @@ impl Render for CaptureWindow {
                             return;
                         }
                         let pos = (f32::from(event.position.x), f32::from(event.position.y));
-                        {
-                            let mut view = this.preview_view.borrow_mut();
-                            if let Some((_, current)) = view.roi_drag.as_mut() {
-                                *current = pos;
-                                cx.notify();
-                                return;
-                            }
-                        }
-                        let previous = this.preview_view.borrow_mut().drag_origin.replace(pos);
-                        if let Some(previous) = previous {
-                            this.pan_preview(pos.0 - previous.0, pos.1 - previous.1, cx);
+                        if this.preview_view.borrow_mut().drag_to(pos) {
+                            cx.notify();
                         }
                     }))
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            let roi_drag = this.preview_view.borrow_mut().roi_drag.take();
-                            if let Some((start, end)) = roi_drag {
-                                let roi = this.preview_view.borrow().screen_box_to_roi(start, end);
-                                if let Some(roi) = roi {
-                                    this.replay_analysis
-                                        .update(cx, |panel, cx| panel.set_spatial_roi(roi, cx));
-                                }
-                                cx.notify();
-                                return;
+                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                            let pos = (f32::from(event.position.x), f32::from(event.position.y));
+                            let frame = this.supervisor.snapshot().frame;
+                            let release =
+                                this.preview_view.borrow_mut().end_pointer(pos, frame);
+                            if let PreviewPointerRelease::RoiDraft(Some(roi)) = release {
+                                this.replay_analysis
+                                    .update(cx, |panel, cx| panel.set_spatial_roi(roi, cx));
                             }
-                            this.preview_view.borrow_mut().drag_origin = None;
                             cx.notify();
                         }),
                     )
@@ -4889,11 +5533,18 @@ impl Render for CaptureWindow {
                         };
                         match action {
                             PreviewKeyAction::ExitFocusMode => {
-                                if !this.preview_focus_mode {
+                                let handled = this
+                                    .preview_view
+                                    .borrow_mut()
+                                    .cancel_draft_or_clear_selection();
+                                if handled {
+                                    cx.notify();
+                                } else if !this.preview_focus_mode {
                                     return;
+                                } else {
+                                    this.preview_focus_mode = false;
+                                    cx.notify();
                                 }
-                                this.preview_focus_mode = false;
-                                cx.notify();
                             }
                             PreviewKeyAction::TogglePreview => this.toggle_preview(cx),
                             PreviewKeyAction::ZoomIn => this.zoom_preview(1.25, None, cx),
@@ -4964,9 +5615,15 @@ impl Render for CaptureWindow {
                                             {
                                                 let overlay_roi = {
                                                     let view = preview_view.borrow();
-                                                    view.roi_drag.and_then(|(start, end)| {
-                                                        view.screen_box_to_roi(start, end)
-                                                    })
+                                                    match view.pointer {
+                                                        PreviewPointerState::RoiDraft {
+                                                            start,
+                                                            end,
+                                                        } => {
+                                                            view.screen_box_to_roi(start, end)
+                                                        }
+                                                        _ => None,
+                                                    }
                                                 }
                                                 .or_else(|| {
                                                     replay_analysis
@@ -5006,6 +5663,49 @@ impl Render for CaptureWindow {
                                                         gpui::rgba(0xffd23c1a),
                                                         gpui::Edges::all(px(2.0)),
                                                         gpui::rgb(0xffd23c),
+                                                        gpui::BorderStyle::Solid,
+                                                    ));
+                                                }
+                                            }
+                                            let magnify_draft = {
+                                                let view = preview_view.borrow();
+                                                match view.pointer {
+                                                    PreviewPointerState::MagnifyDraft {
+                                                        start,
+                                                        end,
+                                                        ..
+                                                    } => Some((start, end)),
+                                                    _ => None,
+                                                }
+                                            };
+                                            if let Some((start, end)) = magnify_draft {
+                                                let bounds_left: f32 = bounds.origin.x.into();
+                                                let bounds_top: f32 = bounds.origin.y.into();
+                                                let bounds_right =
+                                                    bounds_left + f32::from(bounds.size.width);
+                                                let bounds_bottom =
+                                                    bounds_top + f32::from(bounds.size.height);
+                                                let x_min =
+                                                    start.0.min(end.0).clamp(bounds_left, bounds_right);
+                                                let x_max =
+                                                    start.0.max(end.0).clamp(bounds_left, bounds_right);
+                                                let y_min =
+                                                    start.1.min(end.1).clamp(bounds_top, bounds_bottom);
+                                                let y_max =
+                                                    start.1.max(end.1).clamp(bounds_top, bounds_bottom);
+                                                if x_max > x_min && y_max > y_min {
+                                                    window.paint_quad(gpui::quad(
+                                                        Bounds::new(
+                                                            point(px(x_min), px(y_min)),
+                                                            size(
+                                                                px(x_max - x_min),
+                                                                px(y_max - y_min),
+                                                            ),
+                                                        ),
+                                                        gpui::Corners::all(px(1.0)),
+                                                        rgb(preview_accent).opacity(0.15),
+                                                        gpui::Edges::all(px(2.0)),
+                                                        rgb(preview_accent),
                                                         gpui::BorderStyle::Solid,
                                                     ));
                                                 }
@@ -5080,6 +5780,24 @@ impl Render for CaptureWindow {
                         )
                         .size_full(),
                                 )
+                                .when(event_selection_frozen, |pane| {
+                                    pane.child(
+                                        div()
+                                            .absolute()
+                                            .top_2()
+                                            .left_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .bg(rgb(p.surface))
+                                            .border(rems(0.0625))
+                                            .border_color(rgb(p.accent))
+                                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                                            .text_color(rgb(p.secondary))
+                                            .child("Frozen · Esc to exit"),
+                                    )
+                                })
                                 .when(focus_mode, |pane| {
                                     pane.child(
                                         div()
@@ -5748,7 +6466,7 @@ impl Render for CaptureWindow {
         let left_rail = left_rail
             .child(
                 design_controls::pane("shell-source-pane", "Source", p)
-                    .child(rail_section_header(RailSide::Left, "SOURCE", p, cx))
+                    .child(rail_section_header("SOURCE", p))
                     .child(
                         design_controls::pane_body()
                             .gap(rems(ui_design::RAIL_SECTION_GAP_REM))
@@ -5858,7 +6576,7 @@ impl Render for CaptureWindow {
         let right_rail = right_rail
             .child(
                 design_controls::pane("shell-rerun-pane", "Rerun", p)
-                    .child(rail_section_header(RailSide::Right, "RERUN", p, cx))
+                    .child(rail_section_header("RERUN", p))
                     .child(
                         design_controls::pane_body()
                             .gap_2()
@@ -6481,9 +7199,14 @@ fn split_handle(
         RailSide::Left => "left-rail-resize",
         RailSide::Right => "right-rail-resize",
     };
+    let collapse_id = match side {
+        RailSide::Left => "left-rail-collapse",
+        RailSide::Right => "right-rail-collapse",
+    };
     div()
         .id(id)
         .debug_selector(move || id.to_string())
+        .relative()
         .flex_none()
         .flex()
         .items_center()
@@ -6551,40 +7274,36 @@ fn split_handle(
                 .h_full()
                 .bg(rgb(p.border)),
         )
+        .child(
+            div()
+                .absolute()
+                .top_3()
+                .left(rems(-0.4375))
+                .child(icon_button(
+                    collapse_id,
+                    side.collapse_label(),
+                    side.collapse_glyph(),
+                    p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.layout_state.toggle_collapsed(side, true);
+                        cx.notify();
+                    }),
+                    true,
+                )),
+        )
         .hover(|style| style.bg(rgb(p.inset)))
 }
 
-fn rail_section_header(
-    side: RailSide,
-    label: &'static str,
-    p: ui_design::Palette,
-    cx: &Context<'_, CaptureWindow>,
-) -> Div {
-    let button_id = match side {
-        RailSide::Left => "left-rail-collapse",
-        RailSide::Right => "right-rail-collapse",
-    };
+fn rail_section_header(label: &'static str, p: ui_design::Palette) -> Div {
     div()
         .w_full()
         .min_w(rems(0.0))
         .flex()
         .items_center()
-        .justify_between()
         .gap_2()
         .px_3()
         .pt_3()
         .child(section_label(label, p))
-        .child(icon_button(
-            button_id,
-            side.collapse_label(),
-            side.collapse_glyph(),
-            p,
-            cx.listener(move |this, _, _, cx| {
-                this.layout_state.toggle_collapsed(side, true);
-                cx.notify();
-            }),
-            true,
-        ))
 }
 
 fn collapsed_rail(
@@ -6931,6 +7650,10 @@ mod source_default_tests;
 mod shell_layout_tests;
 
 fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if mcp_server::invocation_requests_server(&args) {
+        std::process::exit(mcp_server::run());
+    }
     let settings_path = settings::Settings::file_path();
     let (settings_value, settings_load_warning, settings_recovery_path) =
         match settings::Settings::load_outcome_from(&settings_path) {
@@ -7328,6 +8051,12 @@ fn main() {
                                     } else {
                                         None
                                     };
+                                this.piezo_view.borrow_mut().paused_frame =
+                                    if this.command_state.preview_paused() == Some(true) {
+                                        snapshot.piezo_frame.clone()
+                                    } else {
+                                        None
+                                    };
                             }
                             if this.command_state.message().is_none()
                                 && snapshot.phase != Phase::Idle
@@ -7409,6 +8138,8 @@ fn main() {
                         piezo_view: std::rc::Rc::new(std::cell::RefCell::new(
                             PiezoViewState::default(),
                         )),
+                        agent_bridge: None,
+                        bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                         _subscriptions: vec![appearance, bounds, replay_subscription],
                     }
                 })
@@ -7437,6 +8168,8 @@ fn main() {
                         eprintln!("USB camera detection is unavailable: {error}");
                     }
                     view.start_camera_discovery(cx);
+                    view.sync_agent_bridge();
+                    view.spawn_bridge_pump(cx);
                     let native_jobs = view.replay_analysis.read(cx).native_jobs();
                     *startup_cleanup.borrow_mut() = Some(ShutdownCleanup::new(
                         view.supervisor.clone(),
@@ -7462,7 +8195,7 @@ fn main() {
 mod replay_drop_tests {
     use super::{
         CaptureWindow, Launch, LayoutState, Phase, PiezoViewState, ShutdownCoordinator,
-        ShutdownIntent, Source, Supervisor, settings, wait_for_supervisor_terminal,
+        ShutdownIntent, Source, Supervisor, agent_bridge, settings, wait_for_supervisor_terminal,
     };
     use gpui::{
         AppContext, ExternalPaths, FileDropEvent, InputEvent, TestAppContext, WindowOptions, point,
@@ -7628,6 +8361,8 @@ mod replay_drop_tests {
                                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(
                                     PiezoViewState::default(),
                                 )),
+                                agent_bridge: None,
+                                bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                                 _subscriptions: Vec::new(),
                             }
                         })
@@ -8002,6 +8737,8 @@ mod replay_drop_tests {
                 preview_focus_handle: view_cx.focus_handle(),
                 piezo_focus_handle: view_cx.focus_handle(),
                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+                agent_bridge: None,
+                bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                 _subscriptions: Vec::new(),
             }
         });
@@ -8099,6 +8836,8 @@ mod replay_drop_tests {
                 preview_focus_handle: view_cx.focus_handle(),
                 piezo_focus_handle: view_cx.focus_handle(),
                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+                agent_bridge: None,
+                bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                 _subscriptions: Vec::new(),
             }
         });
@@ -8689,7 +9428,7 @@ mod shell_activation_tests {
 mod preview_key_tests {
     use super::{
         CaptureWindow, LayoutState, Phase, PiezoViewState, ProvenanceWindowState,
-        ShutdownCoordinator, Snapshot, Source, Supervisor, app_menu, command_state,
+        ShutdownCoordinator, Snapshot, Source, Supervisor, agent_bridge, app_menu, command_state,
         inline_name_edit, replay_analysis_ui, replay_selection, settings, telemetry_ui,
     };
     use crate::capture_protocol::{self, UiCommand};
@@ -8827,6 +9566,8 @@ mod preview_key_tests {
                 preview_focus_handle: view_cx.focus_handle(),
                 piezo_focus_handle: view_cx.focus_handle(),
                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+                agent_bridge: None,
+                bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                 _subscriptions: Vec::new(),
             }
         })

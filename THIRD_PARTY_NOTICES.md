@@ -34,6 +34,7 @@ Prophesee Capture is built on open-source software. This file records the primar
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation |
 | libc | 0.2 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| RMCP (Rust MCP SDK) | 3.13.0 | Apache-2.0 | https://github.com/modelcontextprotocol/rust-sdk |
 
 GPUI is used under Zed Industries' Apache-2.0 crate license. The Zed editor as a whole has separate terms; this project uses only the GPUI crates.
 

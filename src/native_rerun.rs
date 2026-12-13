@@ -55,15 +55,75 @@ pub enum Phase {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+pub enum StreamSink {
+    Viewer,
+    #[cfg(test)]
+    Memory(Arc<Mutex<Vec<LogMsg>>>),
+}
+
+impl PartialEq for StreamSink {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Viewer, Self::Viewer) => true,
+            #[cfg(test)]
+            (Self::Memory(left), Self::Memory(right)) => Arc::ptr_eq(left, right),
+            #[cfg(test)]
+            _ => false,
+        }
+    }
+}
+
+type SessionSinks = (
+    Option<PathBuf>,
+    Option<NativeRrdSink>,
+    Option<ViewerOwner>,
+    Vec<Box<dyn LogSink>>,
+);
+
+#[derive(Clone, Debug)]
+pub enum SessionKind {
+    Streaming { sink: StreamSink },
+    Recording { path: PathBuf },
+}
+
+impl PartialEq for SessionKind {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Streaming { sink: left }, Self::Streaming { sink: right }) => left == right,
+            (Self::Recording { path: left }, Self::Recording { path: right }) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl SessionKind {
+    pub(crate) fn recording_state(&self) -> RecordingState {
+        match self {
+            Self::Streaming { .. } => RecordingState::NotRecording,
+            Self::Recording { .. } => RecordingState::Recording,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingState {
+    NotRecording,
+    Recording,
+    Finalized,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub generation: u64,
     pub phase: Phase,
+    pub session_kind: SessionKind,
+    pub recording_state: RecordingState,
     pub sampled_events: u64,
     pub skipped_batches: u64,
     pub queue_bytes: usize,
     pub error: Option<String>,
-    pub file_finalized: bool,
 }
 
 struct SessionStatus {
@@ -218,15 +278,20 @@ pub struct NativeRerun {
 
 impl NativeRerun {
     #[cfg(test)]
-    pub fn start(
-        path: Option<PathBuf>,
-        live: bool,
+    pub fn start_recording(path: PathBuf, width: u32, height: u32) -> Result<Self, String> {
+        Self::start_recording_with_wake(path, width, height, SignalConfig::DEFAULT, Arc::new(|| {}))
+    }
+
+    #[cfg(test)]
+    pub fn start_streaming_to_memory(
         width: u32,
         height: u32,
+        sink: Arc<Mutex<Vec<LogMsg>>>,
     ) -> Result<Self, String> {
-        Self::start_with_wake(
-            path,
-            live,
+        Self::start_with_kind(
+            SessionKind::Streaming {
+                sink: StreamSink::Memory(sink),
+            },
             width,
             height,
             SignalConfig::DEFAULT,
@@ -234,29 +299,54 @@ impl NativeRerun {
         )
     }
 
-    pub fn start_with_wake(
-        path: Option<PathBuf>,
-        live: bool,
+    pub fn start_streaming_with_wake(
         width: u32,
         height: u32,
         signal: SignalConfig,
         wake: SessionWake,
     ) -> Result<Self, String> {
-        if path.is_none() && !live {
-            return Err("native Rerun session requires a viewer or RRD sink".into());
-        }
+        Self::start_with_kind(
+            SessionKind::Streaming {
+                sink: StreamSink::Viewer,
+            },
+            width,
+            height,
+            signal,
+            wake,
+        )
+    }
+
+    pub fn start_recording_with_wake(
+        path: PathBuf,
+        width: u32,
+        height: u32,
+        signal: SignalConfig,
+        wake: SessionWake,
+    ) -> Result<Self, String> {
+        Self::start_with_kind(SessionKind::Recording { path }, width, height, signal, wake)
+    }
+
+    fn start_with_kind(
+        kind: SessionKind,
+        width: u32,
+        height: u32,
+        signal: SignalConfig,
+        wake: SessionWake,
+    ) -> Result<Self, String> {
         validate_geometry(width, height)?;
         let signal = signal.validate()?;
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let recording_state = kind.recording_state();
         let status = Arc::new(SessionStatus {
             snapshot: Mutex::new(Snapshot {
                 generation,
                 phase: Phase::Connecting,
+                session_kind: kind.clone(),
+                recording_state,
                 sampled_events: 0,
                 skipped_batches: 0,
                 queue_bytes: 0,
                 error: None,
-                file_finalized: false,
             }),
             changed: Condvar::new(),
             wake,
@@ -272,8 +362,7 @@ impl NativeRerun {
                     run_session(
                         worker_input.clone(),
                         worker_status.clone(),
-                        path,
-                        live,
+                        kind,
                         width,
                         height,
                         signal,
@@ -402,6 +491,9 @@ fn fail(status: &Status, error: String) {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     snapshot.phase = Phase::Failed;
+    if snapshot.recording_state == RecordingState::Recording {
+        snapshot.recording_state = RecordingState::Failed;
+    }
     snapshot.error = Some(error.chars().take(512).collect());
     status.changed.notify_all();
     drop(snapshot);
@@ -542,28 +634,37 @@ impl Drop for ViewerOwner {
 fn run_session(
     input: Arc<RerunInput>,
     status: Status,
-    path: Option<PathBuf>,
-    live: bool,
+    kind: SessionKind,
     width: u32,
     height: u32,
     signal: SignalConfig,
 ) -> Result<(), String> {
-    let reservation = path.as_deref().map(reserve_rrd).transpose()?;
-    let file_sink = path.as_deref().map(NativeRrdSink::open).transpose()?;
-    let mut viewer = if live {
-        Some(ViewerOwner::start(Arc::clone(&input), Arc::clone(&status))?)
-    } else {
-        None
-    };
-    let grpc_sink = viewer
-        .as_ref()
-        .map(|viewer| {
+    let live = matches!(kind, SessionKind::Streaming { .. });
+    let (reservation, file_sink, mut viewer, sinks): SessionSinks = match &kind {
+        SessionKind::Recording { path } => {
+            let reservation = reserve_rrd(path)?;
+            let file_sink = NativeRrdSink::open(path)?;
+            let sink: Box<dyn LogSink> = Box::new(file_sink.clone());
+            (Some(reservation), Some(file_sink), None, vec![sink])
+        }
+        SessionKind::Streaming {
+            sink: StreamSink::Viewer,
+        } => {
+            let viewer = ViewerOwner::start(Arc::clone(&input), Arc::clone(&status))?;
             let uri = format!("rerun+http://127.0.0.1:{}/proxy", viewer.port)
                 .parse::<rerun::external::re_uri::ProxyUri>()
                 .map_err(|error| format!("invalid Rerun receiver URI: {error}"))?;
-            Ok::<_, String>(GrpcSink::new(uri))
-        })
-        .transpose()?;
+            let grpc: Box<dyn LogSink> = Box::new(GrpcSink::new(uri));
+            (None, None, Some(viewer), vec![grpc])
+        }
+        #[cfg(test)]
+        SessionKind::Streaming {
+            sink: StreamSink::Memory(messages),
+        } => {
+            let sink: Box<dyn LogSink> = Box::new(MemoryRerunSink(Arc::clone(messages)));
+            (None, None, None, vec![sink])
+        }
+    };
     let builder = RecordingStreamBuilder::new("prophesee_capture")
         .with_blueprint(make_blueprint(live, signal))
         .batcher_config(ChunkBatcherConfig {
@@ -571,16 +672,6 @@ fn run_session(
             max_bytes_in_flight: RERUN_PIPELINE_BYTES,
             ..ChunkBatcherConfig::DEFAULT
         });
-    let mut sinks: Vec<Box<dyn LogSink>> = Vec::new();
-    if let Some(file) = &file_sink {
-        sinks.push(Box::new(file.clone()));
-    }
-    if let Some(grpc) = grpc_sink {
-        sinks.push(Box::new(grpc));
-    }
-    if sinks.is_empty() {
-        return Err("native Rerun has no output sink".into());
-    }
     let rec = builder
         .set_sinks(sinks)
         .map_err(|error| format!("cannot create native Rerun stream: {error}"))?;
@@ -606,7 +697,7 @@ fn run_session(
         if started.elapsed() >= SESSION_STOP_THRESHOLD {
             break;
         }
-        if let Some(path) = path.as_deref()
+        if let SessionKind::Recording { path } = &kind
             && fs::metadata(path)
                 .map_err(|error| format!("cannot inspect native RRD: {error}"))?
                 .len()
@@ -654,15 +745,15 @@ fn run_session(
     rec.flush_with_timeout(FLUSH_TIMEOUT)
         .map_err(|error| format!("native Rerun flush failed: {error}"))?;
     drop(rec);
-    if let (Some(path), Some(marker), Some(sink)) =
-        (path.as_deref(), reservation.as_deref(), file_sink)
+    if let (SessionKind::Recording { path }, Some(marker), Some(sink)) =
+        (&kind, reservation.as_deref(), file_sink)
     {
         finalize_rrd(path, marker, sink.finish())?;
         status
             .snapshot
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .file_finalized = true;
+            .recording_state = RecordingState::Finalized;
     }
     if let Some(viewer) = viewer.as_mut() {
         viewer.stop();
@@ -1570,6 +1661,26 @@ impl NativeRrdWriter {
     }
 }
 
+#[cfg(test)]
+struct MemoryRerunSink(Arc<Mutex<Vec<LogMsg>>>);
+
+#[cfg(test)]
+impl LogSink for MemoryRerunSink {
+    fn send(&self, message: LogMsg) {
+        if let Ok(mut messages) = self.0.lock() {
+            messages.push(message);
+        }
+    }
+
+    fn flush_blocking(&self, _timeout: Duration) -> Result<(), SinkFlushError> {
+        Ok(())
+    }
+
+    fn defers_finalization_to_shutdown(&self) -> bool {
+        true
+    }
+}
+
 impl LogSink for NativeRrdSink {
     fn send(&self, message: LogMsg) {
         let Ok(mut state) = self.0.lock() else {
@@ -2020,9 +2131,9 @@ mod blueprint_layout {
     fn native_blueprint_opens_paused_on_overview_events_and_bounds_each_tab() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("native-blueprint-layout.rrd");
-        let session = NativeRerun::start(Some(path.clone()), false, 8, 8).unwrap();
+        let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
         let snapshot = session.shutdown();
-        assert!(snapshot.file_finalized);
+        assert_eq!(snapshot.recording_state, RecordingState::Finalized);
         assert_eq!(snapshot.phase, Phase::Disabled);
         let layout = read_layout(&path);
         let root_path = layout.root.clone().expect("viewport root container");
@@ -2268,11 +2379,11 @@ mod blueprint_layout {
     fn native_overview_activity_image_contains_lit_event_pixels() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("native-overview-pixels.rrd");
-        let session = NativeRerun::start(Some(path.clone()), false, 8, 8).unwrap();
+        let session = NativeRerun::start_recording(path.clone(), 8, 8).unwrap();
         session.submit(super::tests::fixture_batch());
         assert!(session.wait_for_samples(3, Duration::from_secs(10)));
         let snapshot = session.shutdown();
-        assert!(snapshot.file_finalized);
+        assert_eq!(snapshot.recording_state, RecordingState::Finalized);
         let decoder = re_log_encoding::Decoder::<LogMsg>::decode_eager(std::io::BufReader::new(
             File::open(&path).unwrap(),
         ))

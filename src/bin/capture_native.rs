@@ -1483,7 +1483,9 @@ enum WorkerCommand {
     StopRecording,
     PausePreview,
     ResumePreview,
-    EnableRerun(Option<PathBuf>),
+    EnableRerun,
+    #[cfg(test)]
+    RecordRerun(PathBuf),
     DisableRerun,
     Configure(configuration::ConfigurationState),
     Reconnect(configuration::ConfigurationState),
@@ -2397,8 +2399,9 @@ fn decode_control(packet: &[u8]) -> Result<WorkerCommand, String> {
         wire::CommandKind::PausePreview => Ok(WorkerCommand::PausePreview),
         wire::CommandKind::ResumePreview => Ok(WorkerCommand::ResumePreview),
         wire::CommandKind::Shutdown => Ok(WorkerCommand::Shutdown),
-        wire::CommandKind::EnableRerun => Ok(WorkerCommand::EnableRerun(
-            (!path.is_empty()).then(|| PathBuf::from(path)),
+        wire::CommandKind::EnableRerun if path.is_empty() => Ok(WorkerCommand::EnableRerun),
+        wire::CommandKind::EnableRerun => Ok(WorkerCommand::Unsupported(
+            "Rerun stream start is view-only and must not carry a recording path".into(),
         )),
         wire::CommandKind::DisableRerun => Ok(WorkerCommand::DisableRerun),
         wire::CommandKind::StartHotPixelBaseline if command.baseline_generation() > 0 => Ok(
@@ -4510,10 +4513,57 @@ fn reset_visualization_snapshot(stats: &Arc<Mutex<StreamStats>>, bus: &OutputBus
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewerDeployment {
+    OwnedViewer,
+    #[cfg(test)]
+    Headless,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RerunStartRequest {
+    Stream,
+    #[cfg(test)]
+    Record(PathBuf),
+}
+
+impl RerunStartRequest {
+    fn session_kind(
+        &self,
+        deployment: ViewerDeployment,
+    ) -> Result<native_rerun::SessionKind, String> {
+        match (self, deployment) {
+            (Self::Stream, ViewerDeployment::OwnedViewer) => {
+                Ok(native_rerun::SessionKind::Streaming {
+                    sink: native_rerun::StreamSink::Viewer,
+                })
+            }
+            #[cfg(test)]
+            (Self::Record(path), _) => {
+                Ok(native_rerun::SessionKind::Recording { path: path.clone() })
+            }
+            #[cfg(test)]
+            (Self::Stream, ViewerDeployment::Headless) => {
+                Err("live Rerun streaming requires the owned Rerun viewer".into())
+            }
+        }
+    }
+
+    fn failure_kind(&self) -> native_rerun::SessionKind {
+        match self {
+            Self::Stream => native_rerun::SessionKind::Streaming {
+                sink: native_rerun::StreamSink::Viewer,
+            },
+            #[cfg(test)]
+            Self::Record(path) => native_rerun::SessionKind::Recording { path: path.clone() },
+        }
+    }
+}
+
 struct NativeRerunLifecycle {
-    live: bool,
+    viewer: ViewerDeployment,
     session: Option<native_rerun::NativeRerun>,
-    pending_start: Option<Option<PathBuf>>,
+    pending_start: Option<RerunStartRequest>,
     reported_failure_generation: Option<u64>,
     wake: SessionWake,
     target_fps: u16,
@@ -4522,13 +4572,13 @@ struct NativeRerunLifecycle {
 
 impl NativeRerunLifecycle {
     #[cfg(test)]
-    fn new(live: bool) -> Self {
-        Self::with_signal_config(live, SignalConfig::DEFAULT)
+    fn new(viewer: ViewerDeployment) -> Self {
+        Self::with_signal_config(viewer, SignalConfig::DEFAULT)
     }
 
-    fn with_signal_config(live: bool, signal: SignalConfig) -> Self {
+    fn with_signal_config(viewer: ViewerDeployment, signal: SignalConfig) -> Self {
         Self {
-            live,
+            viewer,
             session: None,
             pending_start: None,
             reported_failure_generation: None,
@@ -4540,19 +4590,33 @@ impl NativeRerunLifecycle {
 
     fn start(
         &mut self,
-        path: Option<PathBuf>,
+        request: RerunStartRequest,
         dimensions: (u32, u32),
         stats: &Arc<Mutex<StreamStats>>,
         bus: &OutputBus,
     ) {
-        match native_rerun::NativeRerun::start_with_wake(
-            path,
-            self.live,
-            dimensions.0,
-            dimensions.1,
-            self.signal,
-            Arc::clone(&self.wake),
-        ) {
+        let started = request
+            .session_kind(self.viewer)
+            .and_then(|kind| match kind {
+                native_rerun::SessionKind::Streaming { .. } => {
+                    native_rerun::NativeRerun::start_streaming_with_wake(
+                        dimensions.0,
+                        dimensions.1,
+                        self.signal,
+                        Arc::clone(&self.wake),
+                    )
+                }
+                native_rerun::SessionKind::Recording { path } => {
+                    native_rerun::NativeRerun::start_recording_with_wake(
+                        path,
+                        dimensions.0,
+                        dimensions.1,
+                        self.signal,
+                        Arc::clone(&self.wake),
+                    )
+                }
+            });
+        match started {
             Ok(session) => {
                 session.set_target_fps(self.target_fps);
                 update_visualization_snapshot(stats, bus, &session.snapshot());
@@ -4562,11 +4626,12 @@ impl NativeRerunLifecycle {
                 let failure = native_rerun::Snapshot {
                     generation: 0,
                     phase: native_rerun::Phase::Failed,
+                    session_kind: request.failure_kind(),
+                    recording_state: native_rerun::RecordingState::Failed,
                     sampled_events: 0,
                     skipped_batches: 0,
                     queue_bytes: 0,
                     error: Some(error.clone()),
-                    file_finalized: false,
                 };
                 update_visualization_snapshot(stats, bus, &failure);
                 publish_error(bus, "visualization", &error);
@@ -4614,10 +4679,31 @@ impl NativeRerunLifecycle {
             }
         }
         if self.session.is_none()
-            && let Some(path) = self.pending_start.take()
+            && let Some(request) = self.pending_start.take()
         {
-            self.start(path, dimensions, stats, bus);
+            self.start(request, dimensions, stats, bus);
         }
+    }
+}
+
+fn request_rerun_start(
+    lifecycle: &mut NativeRerunLifecycle,
+    request: RerunStartRequest,
+    dimensions: (u32, u32),
+    stats: &Arc<Mutex<StreamStats>>,
+    bus: &OutputBus,
+) {
+    if let Some(session) = lifecycle.session.as_ref() {
+        if matches!(
+            session.snapshot().phase,
+            native_rerun::Phase::Disabled | native_rerun::Phase::Failed
+        ) {
+            lifecycle.pending_start = Some(request);
+            session.request_shutdown();
+        }
+    } else {
+        lifecycle.pending_start = None;
+        lifecycle.start(request, dimensions, stats, bus);
     }
 }
 
@@ -4629,19 +4715,18 @@ fn handle_rerun_command(
     bus: &OutputBus,
 ) {
     match command {
-        WorkerCommand::EnableRerun(path) => {
-            if let Some(session) = lifecycle.session.as_ref() {
-                if matches!(
-                    session.snapshot().phase,
-                    native_rerun::Phase::Disabled | native_rerun::Phase::Failed
-                ) {
-                    lifecycle.pending_start = Some(path);
-                    session.request_shutdown();
-                }
-            } else {
-                lifecycle.pending_start = None;
-                lifecycle.start(path, dimensions, stats, bus);
-            }
+        WorkerCommand::EnableRerun => {
+            request_rerun_start(lifecycle, RerunStartRequest::Stream, dimensions, stats, bus);
+        }
+        #[cfg(test)]
+        WorkerCommand::RecordRerun(path) => {
+            request_rerun_start(
+                lifecycle,
+                RerunStartRequest::Record(path),
+                dimensions,
+                stats,
+                bus,
+            );
         }
         WorkerCommand::DisableRerun => {
             lifecycle.pending_start = None;
@@ -5027,7 +5112,8 @@ fn run_camera(
     let mut shutdown_requested = false;
     let mut last_diagnostic_clock_us = 0;
     let (mut piezo_reader, piezo_receiver) = PiezoReader::start();
-    let mut rerun_lifecycle = NativeRerunLifecycle::with_signal_config(true, LIVE_SIGNAL_CONFIG);
+    let mut rerun_lifecycle =
+        NativeRerunLifecycle::with_signal_config(ViewerDeployment::OwnedViewer, LIVE_SIGNAL_CONFIG);
     rerun_lifecycle.target_fps = preview_fps;
     rerun_lifecycle.wake = Arc::clone(&wake);
     let mut hot_pixel_detector: Option<HotPixelDetector> = None;
@@ -5207,8 +5293,18 @@ fn run_camera(
                                     None,
                                 );
                             }
-                            command @ (WorkerCommand::EnableRerun(_)
-                            | WorkerCommand::DisableRerun) => {
+                            command
+                            @ (WorkerCommand::EnableRerun | WorkerCommand::DisableRerun) => {
+                                handle_rerun_command(
+                                    &mut rerun_lifecycle,
+                                    command,
+                                    dimensions,
+                                    &stats,
+                                    &bus,
+                                );
+                            }
+                            #[cfg(test)]
+                            command @ WorkerCommand::RecordRerun(_) => {
                                 handle_rerun_command(
                                     &mut rerun_lifecycle,
                                     command,
@@ -6220,11 +6316,14 @@ mod tests {
         native_rerun::Snapshot {
             generation,
             phase: native_rerun::Phase::Connecting,
+            session_kind: native_rerun::SessionKind::Streaming {
+                sink: native_rerun::StreamSink::Viewer,
+            },
+            recording_state: native_rerun::RecordingState::NotRecording,
             sampled_events: 120,
             skipped_batches: 2,
             queue_bytes: 4096,
             error: None,
-            file_finalized: false,
         }
     }
 
@@ -6263,7 +6362,7 @@ mod tests {
     fn idle_native_rerun_lifecycle_publishes_nothing() {
         let stats = Arc::new(Mutex::new(StreamStats::default()));
         let bus = OutputBus::default();
-        let mut lifecycle = NativeRerunLifecycle::new(false);
+        let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
         lifecycle.poll((640, 480), &stats, &bus);
         assert_eq!(bus.diagnostics_counters().requested, 0);
     }
@@ -6898,6 +6997,28 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rerun_stream_command_is_view_only_and_rejects_a_recording_path() {
+        let stream = capture_protocol_core::encode_command(
+            capture_protocol_core::CommandKind::EnableRerun,
+            "",
+            0,
+        );
+        assert!(matches!(
+            decode_control(&stream).unwrap(),
+            WorkerCommand::EnableRerun
+        ));
+        let recording = capture_protocol_core::encode_command(
+            capture_protocol_core::CommandKind::EnableRerun,
+            "/fixture/view.rrd",
+            0,
+        );
+        assert!(matches!(
+            decode_control(&recording).unwrap(),
+            WorkerCommand::Unsupported(message) if message.contains("view-only")
+        ));
     }
 
     #[test]
