@@ -27,13 +27,16 @@ pub fn now_unix_ms() -> u64 {
 }
 
 const USBTMC_CLASS: u8 = 0xFE;
-const USBTMC_SUBCLASS: u8 = 1;
-const USBTMC_PROTOCOL: u8 = 1;
+const USBTMC_SUBCLASS: u8 = 3;
+const USBTMC_PROTOCOLS: [u8; 2] = [0, 1];
 const USBTMC_MSG_OUT: u8 = 1;
 const USBTMC_MSG_IN_REQUEST: u8 = 2;
 const USBTMC_MSG_IN: u8 = 2;
 const USBTMC_HEADER_BYTES: usize = 12;
 const USBTMC_EOM: u8 = 0x01;
+const USBTMC_TERM_CHAR_ENABLE: u8 = 0x02;
+const USBTMC_TERM_CHAR: u8 = b'\n';
+const USBTMC_IN_REQUEST_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstrumentKind {
@@ -683,31 +686,108 @@ pub fn recording_display_gate(
     if !required {
         return Ok(());
     }
-    let mut blockers: Vec<String> = Vec::new();
-    if update.wavegen_display != InstrumentDisplayState::DarkConfirmed {
-        blockers.push(format!(
-            "waveform generator display is {}",
-            display_gate_token(&update.wavegen_display)
-        ));
-    }
-    if update.scope_display != InstrumentDisplayState::BlankedConfirmed {
-        blockers.push(format!(
-            "oscilloscope channel 4 is {}",
-            display_gate_token(&update.scope_display)
-        ));
-    }
-    if blockers.is_empty() {
+    if update.wavegen_display == InstrumentDisplayState::DarkConfirmed
+        && update.scope_display == InstrumentDisplayState::BlankedConfirmed
+    {
         Ok(())
     } else {
         Err(format!(
-            "Recording is blocked until the bench displays are darkened: {}. Wait for both instruments to verify, toggle Darken bench displays off and on again to retry, or turn the setting off.",
-            blockers.join("; ")
+            "Recording blocked: bench displays not verified (wavegen {}; scope {})",
+            display_gate_token(&update.wavegen_display),
+            display_gate_token(&update.scope_display)
         ))
     }
 }
 
-pub struct UsbtmcLink {
+trait BulkTransport: Send {
+    fn write_bulk(&mut self, endpoint: u8, data: &[u8]) -> Result<usize, String>;
+
+    fn read_bulk(&mut self, endpoint: u8, buffer: &mut [u8]) -> Result<usize, String>;
+}
+
+struct RusbBulkTransport {
     handle: rusb::DeviceHandle<rusb::GlobalContext>,
+}
+
+impl BulkTransport for RusbBulkTransport {
+    fn write_bulk(&mut self, endpoint: u8, data: &[u8]) -> Result<usize, String> {
+        self.handle
+            .write_bulk(endpoint, data, QUERY_TIMEOUT)
+            .map_err(|error| format!("USBTMC bulk-out transfer failed: {error}"))
+    }
+
+    fn read_bulk(&mut self, endpoint: u8, buffer: &mut [u8]) -> Result<usize, String> {
+        self.handle
+            .read_bulk(endpoint, buffer, QUERY_TIMEOUT)
+            .map_err(|error| format!("USBTMC bulk-in transfer failed: {error}"))
+    }
+}
+
+fn build_bulk_out_packet(
+    message_id: u8,
+    b_tag: u8,
+    transfer_size: u32,
+    attributes: u8,
+    terminator: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(USBTMC_HEADER_BYTES + payload.len() + 3);
+    packet.push(message_id);
+    packet.push(b_tag);
+    packet.push(!b_tag);
+    packet.push(0);
+    packet.extend_from_slice(&transfer_size.to_le_bytes());
+    packet.push(attributes);
+    packet.push(terminator);
+    packet.push(0);
+    packet.push(0);
+    packet.extend_from_slice(payload);
+    while packet.len() % 4 != 0 {
+        packet.push(0);
+    }
+    packet
+}
+
+fn scpi_command_payload(command: &str) -> Vec<u8> {
+    let mut payload = command.as_bytes().to_vec();
+    if !matches!(payload.last(), Some(b'\n' | b'\r')) {
+        payload.push(b'\n');
+    }
+    payload
+}
+
+struct DevDepMsgInHeader {
+    transfer_size: usize,
+    eom: bool,
+}
+
+fn parse_dev_dep_msg_in_header(chunk: &[u8]) -> Result<DevDepMsgInHeader, String> {
+    if chunk.len() < USBTMC_HEADER_BYTES {
+        return Err(format!(
+            "USBTMC bulk-in transfer too short for header: {} bytes",
+            chunk.len()
+        ));
+    }
+    if chunk[0] != USBTMC_MSG_IN {
+        return Err(format!(
+            "USBTMC bulk-in message id mismatch: got {}, expected {USBTMC_MSG_IN}",
+            chunk[0]
+        ));
+    }
+    let transfer_size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+    if transfer_size > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "USBTMC bulk-in response exceeds bound: {transfer_size} > {MAX_RESPONSE_BYTES}"
+        ));
+    }
+    Ok(DevDepMsgInHeader {
+        transfer_size,
+        eom: chunk[8] & USBTMC_EOM != 0,
+    })
+}
+
+pub struct UsbtmcLink {
+    transport: Box<dyn BulkTransport>,
     bulk_in: u8,
     bulk_out: u8,
     b_tag: u8,
@@ -728,26 +808,19 @@ impl UsbtmcLink {
         payload: &[u8],
     ) -> Result<u8, String> {
         let b_tag = self.next_tag();
-        let mut packet = Vec::with_capacity(USBTMC_HEADER_BYTES + payload.len() + 3);
-        packet.push(message_id);
-        packet.push(b_tag);
-        packet.push(!b_tag);
-        packet.push(0);
-        packet.extend_from_slice(&transfer_size.to_le_bytes());
-        packet.push(attributes);
-        packet.push(terminator);
-        packet.push(0);
-        packet.push(0);
-        packet.extend_from_slice(payload);
-        while packet.len() % 4 != 0 {
-            packet.push(0);
-        }
+        let packet = build_bulk_out_packet(
+            message_id,
+            b_tag,
+            transfer_size,
+            attributes,
+            terminator,
+            payload,
+        );
         let mut offset = 0;
         while offset < packet.len() {
             let written = self
-                .handle
-                .write_bulk(self.bulk_out, &packet[offset..], QUERY_TIMEOUT)
-                .map_err(|error| format!("USBTMC bulk-out transfer failed: {error}"))?;
+                .transport
+                .write_bulk(self.bulk_out, &packet[offset..])?;
             if written == 0 {
                 return Err("USBTMC bulk-out transfer wrote no bytes".to_string());
             }
@@ -756,61 +829,59 @@ impl UsbtmcLink {
         Ok(b_tag)
     }
 
-    fn read_response(&mut self, expected_tag: u8) -> Result<String, String> {
+    fn read_response(&mut self) -> Result<String, String> {
         let mut response: Vec<u8> = Vec::new();
-        let mut expected_total: Option<usize> = None;
-        let mut first_chunk = true;
-        let mut buffer = vec![0u8; USBTMC_HEADER_BYTES + MAX_RESPONSE_BYTES];
-        while expected_total.is_none_or(|total| response.len() < total) {
-            let count = self
-                .handle
-                .read_bulk(self.bulk_in, &mut buffer, QUERY_TIMEOUT)
-                .map_err(|error| format!("USBTMC bulk-in transfer failed: {error}"))?;
+        let mut buffer = vec![0u8; USBTMC_HEADER_BYTES + USBTMC_IN_REQUEST_BYTES];
+        loop {
+            if response.len() >= MAX_RESPONSE_BYTES {
+                return Err(format!(
+                    "USBTMC bulk-in response exceeds bound: {} >= {MAX_RESPONSE_BYTES}",
+                    response.len()
+                ));
+            }
+            let request_bytes = USBTMC_IN_REQUEST_BYTES.min(MAX_RESPONSE_BYTES - response.len());
+            self.send_bulk_out(
+                USBTMC_MSG_IN_REQUEST,
+                request_bytes as u32,
+                USBTMC_TERM_CHAR_ENABLE,
+                USBTMC_TERM_CHAR,
+                &[],
+            )?;
+            let count = self.transport.read_bulk(self.bulk_in, &mut buffer)?;
             if count == 0 {
                 return Err("USBTMC bulk-in transfer returned no bytes".to_string());
             }
-            if first_chunk {
-                if count < USBTMC_HEADER_BYTES {
-                    return Err(format!(
-                        "USBTMC bulk-in transfer too short for header: {count} bytes"
-                    ));
+            let header = parse_dev_dep_msg_in_header(&buffer[..count])?;
+            if header.transfer_size > request_bytes {
+                return Err(format!(
+                    "USBTMC bulk-in segment exceeds requested size: {} > {request_bytes}",
+                    header.transfer_size
+                ));
+            }
+            let mut segment_len = 0usize;
+            let available = count - USBTMC_HEADER_BYTES;
+            let take = available.min(header.transfer_size);
+            response.extend_from_slice(&buffer[USBTMC_HEADER_BYTES..USBTMC_HEADER_BYTES + take]);
+            segment_len += take;
+            while segment_len < header.transfer_size {
+                let count = self.transport.read_bulk(self.bulk_in, &mut buffer)?;
+                if count == 0 {
+                    return Err(
+                        "USBTMC bulk-in transfer returned no bytes during segment".to_string()
+                    );
                 }
-                if buffer[0] != USBTMC_MSG_IN {
-                    return Err(format!(
-                        "USBTMC bulk-in message id mismatch: got {}, expected {USBTMC_MSG_IN}",
-                        buffer[0]
-                    ));
-                }
-                if buffer[1] != expected_tag {
-                    return Err(format!(
-                        "USBTMC bulk-in bTag mismatch: got {}, expected {expected_tag}",
-                        buffer[1]
-                    ));
-                }
-                if buffer[2] != !expected_tag {
-                    return Err("USBTMC bulk-in bTag inverse mismatch".to_string());
-                }
-                let total =
-                    u32::from_le_bytes([buffer[4], buffer[5], buffer[6], buffer[7]]) as usize;
-                if total > MAX_RESPONSE_BYTES {
-                    return Err(format!(
-                        "USBTMC bulk-in response exceeds bound: {total} > {MAX_RESPONSE_BYTES}"
-                    ));
-                }
-                expected_total = Some(total);
-                first_chunk = false;
-                if total == 0 {
-                    break;
-                }
-                let available = count - USBTMC_HEADER_BYTES;
-                let take = available.min(total);
-                response
-                    .extend_from_slice(&buffer[USBTMC_HEADER_BYTES..USBTMC_HEADER_BYTES + take]);
-            } else {
-                let total = expected_total.unwrap_or(0);
-                let remaining = total.saturating_sub(response.len());
+                let remaining = header.transfer_size - segment_len;
                 let take = count.min(remaining);
                 response.extend_from_slice(&buffer[..take]);
+                segment_len += take;
+            }
+            if header.eom {
+                break;
+            }
+            if header.transfer_size == 0 {
+                return Err(
+                    "USBTMC bulk-in segment made no progress without end-of-message".to_string(),
+                );
             }
         }
         let text = String::from_utf8_lossy(&response).trim().to_string();
@@ -823,28 +894,28 @@ impl InstrumentLink for UsbtmcLink {
         if command.is_empty() {
             return Err("empty SCPI query".to_string());
         }
+        let payload = scpi_command_payload(command);
         self.send_bulk_out(
             USBTMC_MSG_OUT,
-            command.len() as u32,
+            payload.len() as u32,
             USBTMC_EOM,
             0,
-            command.as_bytes(),
+            &payload,
         )?;
-        let b_tag =
-            self.send_bulk_out(USBTMC_MSG_IN_REQUEST, MAX_RESPONSE_BYTES as u32, 0, 0, &[])?;
-        self.read_response(b_tag)
+        self.read_response()
     }
 
     fn write(&mut self, command: &str) -> Result<(), String> {
         if command.is_empty() {
             return Err("empty SCPI command".to_string());
         }
+        let payload = scpi_command_payload(command);
         self.send_bulk_out(
             USBTMC_MSG_OUT,
-            command.len() as u32,
+            payload.len() as u32,
             USBTMC_EOM,
             0,
-            command.as_bytes(),
+            &payload,
         )?;
         Ok(())
     }
@@ -890,7 +961,7 @@ fn find_usbtmc_endpoints(device: &rusb::Device<rusb::GlobalContext>) -> Option<U
                 };
                 let is_usbtmc = interface_descriptor.class_code() == USBTMC_CLASS
                     && interface_descriptor.sub_class_code() == USBTMC_SUBCLASS
-                    && interface_descriptor.protocol_code() == USBTMC_PROTOCOL;
+                    && USBTMC_PROTOCOLS.contains(&interface_descriptor.protocol_code());
                 if is_usbtmc {
                     return Some(endpoints);
                 }
@@ -903,45 +974,89 @@ fn find_usbtmc_endpoints(device: &rusb::Device<rusb::GlobalContext>) -> Option<U
     fallback
 }
 
-fn discover_link_for(kind: InstrumentKind) -> Option<Box<dyn InstrumentLink>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiscoveredDeviceKey {
+    bus_number: u8,
+    address: u8,
+}
+
+struct DiscoveredLink {
+    link: Box<dyn InstrumentLink>,
+    device_key: Option<DiscoveredDeviceKey>,
+}
+
+fn device_key(device: &rusb::Device<rusb::GlobalContext>) -> DiscoveredDeviceKey {
+    DiscoveredDeviceKey {
+        bus_number: device.bus_number(),
+        address: device.address(),
+    }
+}
+
+fn open_claimed_usbtmc_link(device: &rusb::Device<rusb::GlobalContext>) -> Option<UsbtmcLink> {
+    let handle = device.open().ok()?;
+    let endpoints = find_usbtmc_endpoints(device)?;
+    if handle
+        .kernel_driver_active(endpoints.interface)
+        .unwrap_or(false)
+    {
+        let _ = handle.detach_kernel_driver(endpoints.interface);
+    }
+    let needs_configuration = match handle.active_configuration() {
+        Ok(active) => active != endpoints.configuration,
+        Err(_) => true,
+    };
+    if needs_configuration {
+        let _ = handle.set_active_configuration(endpoints.configuration);
+    }
+    if handle.claim_interface(endpoints.interface).is_err() {
+        return None;
+    }
+    if endpoints.setting != 0 {
+        let _ = handle.set_alternate_setting(endpoints.interface, endpoints.setting);
+    }
+    Some(UsbtmcLink {
+        transport: Box::new(RusbBulkTransport { handle }),
+        bulk_in: endpoints.bulk_in,
+        bulk_out: endpoints.bulk_out,
+        b_tag: 0,
+    })
+}
+
+fn identify_usbtmc_link(link: &mut UsbtmcLink) -> Option<InstrumentKind> {
+    let raw = link.query("*IDN?").ok()?;
+    if verify_identity_response(InstrumentKind::WaveformGenerator, &raw).is_ok() {
+        return Some(InstrumentKind::WaveformGenerator);
+    }
+    if verify_identity_response(InstrumentKind::Oscilloscope, &raw).is_ok() {
+        return Some(InstrumentKind::Oscilloscope);
+    }
+    None
+}
+
+fn discover_link_for(
+    kind: InstrumentKind,
+    excluded_device: Option<DiscoveredDeviceKey>,
+) -> Option<DiscoveredLink> {
     let devices = rusb::devices().ok()?;
     for device in devices.iter() {
+        if Some(device_key(&device)) == excluded_device {
+            continue;
+        }
         let Ok(descriptor) = device.device_descriptor() else {
             continue;
         };
         if descriptor.vendor_id() != KEYSIGHT_USB_VID {
             continue;
         }
-        let Some(endpoints) = find_usbtmc_endpoints(&device) else {
+        let key = device_key(&device);
+        let Some(mut link) = open_claimed_usbtmc_link(&device) else {
             continue;
         };
-        let Ok(handle) = device.open() else {
-            continue;
-        };
-        if handle
-            .kernel_driver_active(endpoints.interface)
-            .unwrap_or(false)
-        {
-            let _ = handle.detach_kernel_driver(endpoints.interface);
-        }
-        let _ = handle.set_active_configuration(endpoints.configuration);
-        if handle.claim_interface(endpoints.interface).is_err() {
-            continue;
-        }
-        if endpoints.setting != 0 {
-            let _ = handle.set_alternate_setting(endpoints.interface, endpoints.setting);
-        }
-        let mut link = UsbtmcLink {
-            handle,
-            bulk_in: endpoints.bulk_in,
-            bulk_out: endpoints.bulk_out,
-            b_tag: 0,
-        };
-        let Ok(raw) = link.query("*IDN?") else {
-            continue;
-        };
-        if verify_identity_response(kind, &raw).is_ok() {
-            return Some(Box::new(link));
+        if identify_usbtmc_link(&mut link) == Some(kind) {
+            return Some(DiscoveredLink {
+                link: Box::new(link),
+                device_key: Some(key),
+            });
         }
     }
     None
@@ -1267,6 +1382,7 @@ fn query_instrument(
 
 struct WorkerInstrument {
     link: Option<Box<dyn InstrumentLink>>,
+    device_key: Option<DiscoveredDeviceKey>,
     captured_waveform_intensity: Option<u64>,
     captured_labels_on: Option<bool>,
     captured_ch4_display_on: Option<bool>,
@@ -1274,15 +1390,34 @@ struct WorkerInstrument {
 }
 
 impl WorkerInstrument {
-    fn ensure_link(&mut self, kind: InstrumentKind, allow_discovery: bool) {
+    fn ensure_link(
+        &mut self,
+        kind: InstrumentKind,
+        allow_discovery: bool,
+        excluded_device: Option<DiscoveredDeviceKey>,
+    ) {
         if self.link.is_some() || !allow_discovery {
             return;
         }
-        self.link = discover_link_for(kind);
+        if let Some(discovered) = discover_link_for(kind, excluded_device) {
+            self.device_key = discovered.device_key;
+            self.link = Some(discovered.link);
+        }
     }
 
     fn present(&self) -> bool {
         self.link.is_some()
+    }
+
+    fn drop_link_after_failed_outcome(
+        &mut self,
+        display: &InstrumentDisplayState,
+        snapshot: &Option<InstrumentSnapshot>,
+    ) {
+        if matches!(display, InstrumentDisplayState::Failed { .. }) && snapshot.is_none() {
+            self.link = None;
+            self.device_key = None;
+        }
     }
 }
 
@@ -1310,6 +1445,8 @@ struct WorkerContext {
     phase: Arc<Mutex<BenchInstrumentsPhase>>,
     shared: Arc<Mutex<BenchInstrumentsUpdate>>,
     stop: Arc<AtomicBool>,
+    displays_off_in_flight: Arc<AtomicBool>,
+    displays_on_in_flight: Arc<AtomicBool>,
 }
 
 fn run_worker(context: WorkerContext) {
@@ -1322,6 +1459,8 @@ fn run_worker(context: WorkerContext) {
         phase,
         shared,
         stop,
+        displays_off_in_flight,
+        displays_on_in_flight,
     } = context;
     let mut wavegen_display = if wavegen.present() {
         InstrumentDisplayState::Unknown
@@ -1363,7 +1502,13 @@ fn run_worker(context: WorkerContext) {
         }
         match command {
             BenchInstrumentCommand::SetDisplaysOff => {
-                wavegen.ensure_link(InstrumentKind::WaveformGenerator, allow_discovery);
+                let wavegen_device_key_before = wavegen.device_key;
+                wavegen.ensure_link(
+                    InstrumentKind::WaveformGenerator,
+                    allow_discovery,
+                    scope.device_key,
+                );
+                let wavegen_excluded_for_scope = wavegen.device_key.or(wavegen_device_key_before);
                 match wavegen.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_wavegen_displays(
@@ -1371,6 +1516,7 @@ fn run_worker(context: WorkerContext) {
                             false,
                             &mut wavegen.captured_wavegen_display_on,
                         );
+                        wavegen.drop_link_after_failed_outcome(&outcome.display, &outcome.snapshot);
                         wavegen_display = outcome.display;
                         wavegen_snapshot = outcome.snapshot;
                     }
@@ -1379,7 +1525,11 @@ fn run_worker(context: WorkerContext) {
                         wavegen_snapshot = None;
                     }
                 }
-                scope.ensure_link(InstrumentKind::Oscilloscope, allow_discovery);
+                scope.ensure_link(
+                    InstrumentKind::Oscilloscope,
+                    allow_discovery,
+                    wavegen_excluded_for_scope,
+                );
                 match scope.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_scope_displays(
@@ -1389,6 +1539,7 @@ fn run_worker(context: WorkerContext) {
                             &mut scope.captured_labels_on,
                             &mut scope.captured_ch4_display_on,
                         );
+                        scope.drop_link_after_failed_outcome(&outcome.display, &outcome.snapshot);
                         scope_display = outcome.display;
                         scope_snapshot = outcome.snapshot;
                     }
@@ -1399,7 +1550,13 @@ fn run_worker(context: WorkerContext) {
                 }
             }
             BenchInstrumentCommand::SetDisplaysOn => {
-                wavegen.ensure_link(InstrumentKind::WaveformGenerator, allow_discovery);
+                let wavegen_device_key_before = wavegen.device_key;
+                wavegen.ensure_link(
+                    InstrumentKind::WaveformGenerator,
+                    allow_discovery,
+                    scope.device_key,
+                );
+                let wavegen_excluded_for_scope = wavegen.device_key.or(wavegen_device_key_before);
                 match wavegen.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_wavegen_displays(
@@ -1407,6 +1564,7 @@ fn run_worker(context: WorkerContext) {
                             true,
                             &mut wavegen.captured_wavegen_display_on,
                         );
+                        wavegen.drop_link_after_failed_outcome(&outcome.display, &outcome.snapshot);
                         wavegen_display = outcome.display;
                         wavegen_snapshot = outcome.snapshot;
                     }
@@ -1415,7 +1573,11 @@ fn run_worker(context: WorkerContext) {
                         wavegen_snapshot = None;
                     }
                 }
-                scope.ensure_link(InstrumentKind::Oscilloscope, allow_discovery);
+                scope.ensure_link(
+                    InstrumentKind::Oscilloscope,
+                    allow_discovery,
+                    wavegen_excluded_for_scope,
+                );
                 match scope.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_scope_displays(
@@ -1425,6 +1587,7 @@ fn run_worker(context: WorkerContext) {
                             &mut scope.captured_labels_on,
                             &mut scope.captured_ch4_display_on,
                         );
+                        scope.drop_link_after_failed_outcome(&outcome.display, &outcome.snapshot);
                         scope_display = outcome.display;
                         scope_snapshot = outcome.snapshot;
                     }
@@ -1435,7 +1598,13 @@ fn run_worker(context: WorkerContext) {
                 }
             }
             BenchInstrumentCommand::QueryState => {
-                wavegen.ensure_link(InstrumentKind::WaveformGenerator, allow_discovery);
+                let wavegen_device_key_before = wavegen.device_key;
+                wavegen.ensure_link(
+                    InstrumentKind::WaveformGenerator,
+                    allow_discovery,
+                    scope.device_key,
+                );
+                let wavegen_excluded_for_scope = wavegen.device_key.or(wavegen_device_key_before);
                 match wavegen.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = query_instrument(
@@ -1443,6 +1612,7 @@ fn run_worker(context: WorkerContext) {
                             InstrumentKind::WaveformGenerator,
                             &wavegen_display,
                         );
+                        wavegen.drop_link_after_failed_outcome(&outcome.display, &outcome.snapshot);
                         wavegen_display = outcome.display;
                         wavegen_snapshot = outcome.snapshot;
                     }
@@ -1451,11 +1621,16 @@ fn run_worker(context: WorkerContext) {
                         wavegen_snapshot = None;
                     }
                 }
-                scope.ensure_link(InstrumentKind::Oscilloscope, allow_discovery);
+                scope.ensure_link(
+                    InstrumentKind::Oscilloscope,
+                    allow_discovery,
+                    wavegen_excluded_for_scope,
+                );
                 match scope.link.as_deref_mut() {
                     Some(link) => {
                         let outcome =
                             query_instrument(link, InstrumentKind::Oscilloscope, &scope_display);
+                        scope.drop_link_after_failed_outcome(&outcome.display, &outcome.snapshot);
                         scope_display = outcome.display;
                         scope_snapshot = outcome.snapshot;
                     }
@@ -1479,6 +1654,15 @@ fn run_worker(context: WorkerContext) {
                     scope.captured_ch4_display_on = seeded.scope_ch4_display_on;
                 }
             }
+        }
+        match command {
+            BenchInstrumentCommand::SetDisplaysOff => {
+                displays_off_in_flight.store(false, Ordering::SeqCst);
+            }
+            BenchInstrumentCommand::SetDisplaysOn => {
+                displays_on_in_flight.store(false, Ordering::SeqCst);
+            }
+            BenchInstrumentCommand::QueryState | BenchInstrumentCommand::SeedCaptures(_) => {}
         }
         publish(
             &shared,
@@ -1507,13 +1691,30 @@ pub struct BenchInstruments {
     stop: Arc<AtomicBool>,
     commands: Option<SyncSender<BenchInstrumentCommand>>,
     worker: Option<JoinHandle<()>>,
+    displays_off_in_flight: Arc<AtomicBool>,
+    displays_on_in_flight: Arc<AtomicBool>,
+}
+
+fn display_after_send_failure(
+    current: InstrumentDisplayState,
+    message: &str,
+) -> InstrumentDisplayState {
+    match current {
+        InstrumentDisplayState::Unknown => InstrumentDisplayState::Failed {
+            message: message.to_owned(),
+        },
+        InstrumentDisplayState::Unreachable => InstrumentDisplayState::Unreachable,
+        InstrumentDisplayState::Failed { message: existing } => {
+            InstrumentDisplayState::Failed { message: existing }
+        }
+        InstrumentDisplayState::DarkConfirmed => InstrumentDisplayState::DarkConfirmed,
+        InstrumentDisplayState::BlankedConfirmed => InstrumentDisplayState::BlankedConfirmed,
+    }
 }
 
 impl BenchInstruments {
     pub fn start() -> (Self, Receiver<BenchInstrumentsUpdate>) {
-        let wavegen = discover_link_for(InstrumentKind::WaveformGenerator);
-        let scope = discover_link_for(InstrumentKind::Oscilloscope);
-        Self::new_with_links(wavegen, scope, true)
+        Self::new_with_links(None, None, true)
     }
 
     pub fn start_with_links(
@@ -1528,15 +1729,37 @@ impl BenchInstruments {
         scope_link: Option<Box<dyn InstrumentLink>>,
         allow_discovery: bool,
     ) -> (Self, Receiver<BenchInstrumentsUpdate>) {
+        Self::new_with_discovered_links(
+            wavegen_link.map(|link| DiscoveredLink {
+                link,
+                device_key: None,
+            }),
+            scope_link.map(|link| DiscoveredLink {
+                link,
+                device_key: None,
+            }),
+            allow_discovery,
+            true,
+        )
+    }
+
+    fn new_with_discovered_links(
+        wavegen_link: Option<DiscoveredLink>,
+        scope_link: Option<DiscoveredLink>,
+        allow_discovery: bool,
+        spawn_worker: bool,
+    ) -> (Self, Receiver<BenchInstrumentsUpdate>) {
         let phase = Arc::new(Mutex::new(BenchInstrumentsPhase::Absent));
         set_phase(&phase, BenchInstrumentsPhase::Connecting);
+        let wavegen_present = wavegen_link.is_some();
+        let scope_present = scope_link.is_some();
         let initial = BenchInstrumentsUpdate {
-            wavegen_display: if wavegen_link.is_some() {
+            wavegen_display: if wavegen_present {
                 InstrumentDisplayState::Unknown
             } else {
                 InstrumentDisplayState::Unreachable
             },
-            scope_display: if scope_link.is_some() {
+            scope_display: if scope_present {
                 InstrumentDisplayState::Unknown
             } else {
                 InstrumentDisplayState::Unreachable
@@ -1548,13 +1771,26 @@ impl BenchInstruments {
         };
         let state = Arc::new(Mutex::new(initial));
         let stop = Arc::new(AtomicBool::new(false));
+        let displays_off_in_flight = Arc::new(AtomicBool::new(false));
+        let displays_on_in_flight = Arc::new(AtomicBool::new(false));
         let (command_sender, command_receiver) = sync_channel(COMMAND_CHANNEL_CAPACITY);
         let (update_sender, update_receiver) = sync_channel(UPDATE_CHANNEL_CAPACITY);
         let worker_phase = Arc::clone(&phase);
         let worker_state = Arc::clone(&state);
         let worker_stop = Arc::clone(&stop);
+        let worker_displays_off_in_flight = Arc::clone(&displays_off_in_flight);
+        let worker_displays_on_in_flight = Arc::clone(&displays_on_in_flight);
+        let wavegen_device_key = wavegen_link
+            .as_ref()
+            .and_then(|discovered| discovered.device_key);
+        let wavegen_link = wavegen_link.map(|discovered| discovered.link);
+        let scope_device_key = scope_link
+            .as_ref()
+            .and_then(|discovered| discovered.device_key);
+        let scope_link = scope_link.map(|discovered| discovered.link);
         let wavegen_worker = WorkerInstrument {
             link: wavegen_link,
+            device_key: wavegen_device_key,
             captured_waveform_intensity: None,
             captured_labels_on: None,
             captured_ch4_display_on: None,
@@ -1562,26 +1798,53 @@ impl BenchInstruments {
         };
         let scope_worker = WorkerInstrument {
             link: scope_link,
+            device_key: scope_device_key,
             captured_waveform_intensity: None,
             captured_labels_on: None,
             captured_ch4_display_on: None,
             captured_wavegen_display_on: None,
         };
-        let worker = thread::Builder::new()
-            .name("native-instruments".into())
-            .spawn(move || {
-                run_worker(WorkerContext {
-                    wavegen: wavegen_worker,
-                    scope: scope_worker,
-                    allow_discovery,
-                    commands: command_receiver,
-                    updates: update_sender,
-                    phase: worker_phase,
-                    shared: worker_state,
-                    stop: worker_stop,
+        let worker = if spawn_worker {
+            thread::Builder::new()
+                .name("native-instruments".into())
+                .spawn(move || {
+                    run_worker(WorkerContext {
+                        wavegen: wavegen_worker,
+                        scope: scope_worker,
+                        allow_discovery,
+                        commands: command_receiver,
+                        updates: update_sender,
+                        phase: worker_phase,
+                        shared: worker_state,
+                        stop: worker_stop,
+                        displays_off_in_flight: worker_displays_off_in_flight,
+                        displays_on_in_flight: worker_displays_on_in_flight,
+                    })
                 })
-            })
-            .ok();
+                .ok()
+        } else {
+            None
+        };
+        if worker.is_none() {
+            let message = "bench instruments worker is not running".to_owned();
+            {
+                let mut current = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if wavegen_present {
+                    current.wavegen_display = InstrumentDisplayState::Failed {
+                        message: message.clone(),
+                    };
+                }
+                if scope_present {
+                    current.scope_display = InstrumentDisplayState::Failed {
+                        message: message.clone(),
+                    };
+                }
+                current.updated_unix_ms = now_unix_ms();
+            }
+            set_phase(&phase, BenchInstrumentsPhase::Failed { message });
+        }
         (
             Self {
                 phase,
@@ -1589,6 +1852,8 @@ impl BenchInstruments {
                 stop,
                 commands: Some(command_sender),
                 worker,
+                displays_off_in_flight,
+                displays_on_in_flight,
             },
             update_receiver,
         )
@@ -1608,17 +1873,77 @@ impl BenchInstruments {
             .clone()
     }
 
-    fn send(&self, command: BenchInstrumentCommand) -> Result<(), String> {
-        if self.worker.is_none() {
-            return Err("bench instruments worker is not running".to_string());
+    fn record_send_failure(&self, message: &str, worker_not_running: bool) {
+        {
+            let mut current = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            current.wavegen_display =
+                display_after_send_failure(current.wavegen_display.clone(), message);
+            current.scope_display =
+                display_after_send_failure(current.scope_display.clone(), message);
+            current.updated_unix_ms = now_unix_ms();
         }
-        let sender = self
-            .commands
-            .as_ref()
-            .ok_or_else(|| "bench instruments worker is stopped".to_string())?;
-        sender
-            .try_send(command)
-            .map_err(|error| format!("bench instruments command queue unavailable: {error}"))
+        if worker_not_running {
+            set_phase(
+                &self.phase,
+                BenchInstrumentsPhase::Failed {
+                    message: message.to_owned(),
+                },
+            );
+        }
+    }
+
+    fn send(&self, command: BenchInstrumentCommand) -> Result<(), String> {
+        let worker_not_running = self.worker.is_none()
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished());
+        if worker_not_running {
+            self.displays_off_in_flight.store(false, Ordering::SeqCst);
+            self.displays_on_in_flight.store(false, Ordering::SeqCst);
+            let message = "bench instruments worker is not running".to_owned();
+            self.record_send_failure(&message, true);
+            return Err(message);
+        }
+        let in_flight = match command {
+            BenchInstrumentCommand::SetDisplaysOff => Some(&self.displays_off_in_flight),
+            BenchInstrumentCommand::SetDisplaysOn => Some(&self.displays_on_in_flight),
+            BenchInstrumentCommand::QueryState | BenchInstrumentCommand::SeedCaptures(_) => None,
+        };
+        if let Some(flag) = in_flight
+            && flag.swap(true, Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        let clear_in_flight = |flag: &Option<&Arc<AtomicBool>>| {
+            if let Some(flag) = flag {
+                flag.store(false, Ordering::SeqCst);
+            }
+        };
+        let Some(sender) = self.commands.as_ref() else {
+            clear_in_flight(&in_flight);
+            let message = "bench instruments worker is stopped".to_owned();
+            self.record_send_failure(&message, true);
+            return Err(message);
+        };
+        match sender.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                clear_in_flight(&in_flight);
+                let message = format!("bench instruments command queue unavailable: {error}");
+                let display_command = matches!(
+                    command,
+                    BenchInstrumentCommand::SetDisplaysOff | BenchInstrumentCommand::SetDisplaysOn
+                );
+                if display_command {
+                    self.record_send_failure(&message, false);
+                }
+                Err(message)
+            }
+        }
     }
 
     pub fn set_displays_off(&self) -> Result<(), String> {
@@ -2178,6 +2503,165 @@ mod tests {
         instruments.shutdown();
     }
 
+    struct BlockingFirstQueryLink {
+        inner: FakeLink,
+        release: Receiver<()>,
+        blocked: bool,
+    }
+
+    impl InstrumentLink for BlockingFirstQueryLink {
+        fn query(&mut self, command: &str) -> Result<String, String> {
+            if !self.blocked {
+                self.blocked = true;
+                let _ = self.release.recv();
+            }
+            self.inner.query(command)
+        }
+
+        fn write(&mut self, command: &str) -> Result<(), String> {
+            self.inner.write(command)
+        }
+    }
+
+    #[test]
+    fn worker_spawn_failure_publishes_failed_instead_of_unknown() {
+        let (mut instruments, _updates) = BenchInstruments::new_with_discovered_links(
+            Some(DiscoveredLink {
+                link: Box::new(wavegen_link("0", "0")),
+                device_key: None,
+            }),
+            Some(DiscoveredLink {
+                link: Box::new(scope_link("0", "0.2", "0", "0")),
+                device_key: None,
+            }),
+            false,
+            false,
+        );
+        let state = instruments.state();
+        match state.wavegen_display {
+            InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("not running"), "{message}");
+            }
+            other => panic!("expected wavegen Failed, got {other:?}"),
+        }
+        match state.scope_display {
+            InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("not running"), "{message}");
+            }
+            other => panic!("expected scope Failed, got {other:?}"),
+        }
+        assert!(matches!(
+            instruments.phase(),
+            BenchInstrumentsPhase::Failed { .. }
+        ));
+        assert!(instruments.set_displays_off().is_err());
+        let after_send = instruments.state();
+        assert!(matches!(
+            after_send.wavegen_display,
+            InstrumentDisplayState::Failed { .. }
+        ));
+        assert!(matches!(
+            after_send.scope_display,
+            InstrumentDisplayState::Failed { .. }
+        ));
+        instruments.shutdown();
+
+        let (mut absent, _absent_updates) =
+            BenchInstruments::new_with_discovered_links(None, None, false, false);
+        let absent_state = absent.state();
+        assert_eq!(
+            absent_state.wavegen_display,
+            InstrumentDisplayState::Unreachable
+        );
+        assert_eq!(
+            absent_state.scope_display,
+            InstrumentDisplayState::Unreachable
+        );
+        assert!(absent.set_displays_off().is_err());
+        assert_eq!(
+            absent.state().wavegen_display,
+            InstrumentDisplayState::Unreachable
+        );
+        absent.shutdown();
+    }
+
+    #[test]
+    fn send_failure_after_worker_exit_publishes_failed_instead_of_unknown() {
+        let (mut instruments, updates) = BenchInstruments::start_with_links(
+            Some(Box::new(wavegen_link("0", "0"))),
+            Some(Box::new(scope_link("0", "0.2", "0", "0"))),
+        );
+        let initial = updates.recv().expect("initial update");
+        assert_eq!(initial.wavegen_display, InstrumentDisplayState::Unknown);
+        assert_eq!(initial.scope_display, InstrumentDisplayState::Unknown);
+        instruments.shutdown();
+        assert!(instruments.set_displays_off().is_err());
+        let state = instruments.state();
+        match state.wavegen_display {
+            InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("not running"), "{message}");
+            }
+            other => panic!("expected wavegen Failed, got {other:?}"),
+        }
+        match state.scope_display {
+            InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("not running"), "{message}");
+            }
+            other => panic!("expected scope Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn duplicate_displays_off_while_in_flight_is_suppressed_until_completion() {
+        let (release_sender, release_receiver) = sync_channel(1);
+        let inner = FakeLink::new(vec![
+            (
+                "*IDN?",
+                vec![
+                    "Keysight Technologies,33521A,MY50002254,1.0",
+                    "Keysight Technologies,33521A,MY50002254,1.0",
+                ],
+            ),
+            (
+                "FUNCtion?",
+                vec!["SINusoid", "SINusoid", "SINusoid", "SINusoid"],
+            ),
+            ("FREQuency?", vec!["0.5", "0.5", "0.5", "0.5"]),
+            ("VOLTage?", vec!["0.36", "0.36", "0.36", "0.36"]),
+            ("VOLTage:OFFSet?", vec!["0.18", "0.18", "0.18", "0.18"]),
+            ("PHASe?", vec!["0", "0", "0", "0"]),
+            ("OUTPut?", vec!["0", "0", "0", "0"]),
+            ("OUTPut:SYNC?", vec!["1", "1", "1", "1"]),
+            ("DISPlay?", vec!["1", "0", "0", "1"]),
+            (
+                "SYSTem:ERRor?",
+                vec!["+0,No error", "+0,No error", "+0,No error", "+0,No error"],
+            ),
+        ]);
+        let link = BlockingFirstQueryLink {
+            inner,
+            release: release_receiver,
+            blocked: false,
+        };
+        let (mut instruments, updates) =
+            BenchInstruments::start_with_links(Some(Box::new(link)), None);
+        let initial = updates.recv().expect("initial update");
+        assert_eq!(initial.wavegen_display, InstrumentDisplayState::Unknown);
+        assert_eq!(initial.scope_display, InstrumentDisplayState::Unreachable);
+        instruments.set_displays_off().expect("queue displays off");
+        instruments
+            .set_displays_off()
+            .expect("duplicate displays off while in flight");
+        release_sender.send(()).expect("release blocked query");
+        let dark = updates.recv().expect("dark update");
+        assert_eq!(dark.wavegen_display, InstrumentDisplayState::DarkConfirmed);
+        assert_eq!(dark.scope_display, InstrumentDisplayState::Unreachable);
+        instruments.set_displays_on().expect("queue displays on");
+        let restored = updates.recv().expect("restored update");
+        assert_eq!(restored.wavegen_display, InstrumentDisplayState::Unknown);
+        instruments.shutdown();
+    }
+
     #[test]
     fn recording_gate_opens_only_on_verified_dark_and_blanked_states() {
         let update = |wavegen_display, scope_display| BenchInstrumentsUpdate {
@@ -2214,9 +2698,9 @@ mod tests {
             ),
         )
         .expect_err("scope not blanked must block recording");
-        assert!(
-            blocked.contains("oscilloscope channel 4 is unknown"),
-            "{blocked}"
+        assert_eq!(
+            blocked,
+            "Recording blocked: bench displays not verified (wavegen dark confirmed; scope unknown)"
         );
         let failed = recording_display_gate(
             true,
@@ -2336,5 +2820,181 @@ mod tests {
         assert_eq!(intensity, Some(75));
         assert_eq!(labels, Some(true));
         assert_eq!(ch4_display, Some(true));
+    }
+
+    struct FakeBulkTransport {
+        written: Arc<Mutex<Vec<Vec<u8>>>>,
+        read_chunks: VecDeque<Vec<u8>>,
+    }
+
+    impl BulkTransport for FakeBulkTransport {
+        fn write_bulk(&mut self, _endpoint: u8, data: &[u8]) -> Result<usize, String> {
+            self.written
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(data.to_vec());
+            Ok(data.len())
+        }
+
+        fn read_bulk(&mut self, _endpoint: u8, buffer: &mut [u8]) -> Result<usize, String> {
+            let chunk = self
+                .read_chunks
+                .pop_front()
+                .ok_or_else(|| "fake bulk transport has no scripted read chunk".to_string())?;
+            if chunk.len() > buffer.len() {
+                return Err(format!(
+                    "fake bulk read chunk {} exceeds buffer {}",
+                    chunk.len(),
+                    buffer.len()
+                ));
+            }
+            buffer[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    fn fake_usbtmc_link(read_chunks: Vec<Vec<u8>>) -> (UsbtmcLink, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let link = UsbtmcLink {
+            transport: Box::new(FakeBulkTransport {
+                written: Arc::clone(&written),
+                read_chunks: read_chunks.into(),
+            }),
+            bulk_in: 0x81,
+            bulk_out: 0x02,
+            b_tag: 0,
+        };
+        (link, written)
+    }
+
+    fn dev_dep_msg_in_segment(b_tag: u8, payload: &[u8], eom: bool) -> Vec<u8> {
+        build_bulk_out_packet(
+            USBTMC_MSG_IN,
+            b_tag,
+            payload.len() as u32,
+            u8::from(eom),
+            0,
+            payload,
+        )
+    }
+
+    fn captured_written(written: &Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<Vec<u8>> {
+        written
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    #[test]
+    fn usbtmc_query_writes_lf_terminated_command_and_segment_request() {
+        let (mut link, written) = fake_usbtmc_link(vec![dev_dep_msg_in_segment(
+            2,
+            b"Keysight Technologies,33521A,MY50002254,1.0\n",
+            true,
+        )]);
+        let response = link.query("*IDN?").expect("identity response");
+        assert_eq!(response, "Keysight Technologies,33521A,MY50002254,1.0");
+        assert_eq!(
+            captured_written(&written),
+            vec![
+                vec![
+                    1, 1, 254, 0, 6, 0, 0, 0, 1, 0, 0, 0, b'*', b'I', b'D', b'N', b'?', b'\n', 0,
+                    0,
+                ],
+                vec![2, 2, 253, 0, 0, 16, 0, 0, 2, b'\n', 0, 0],
+            ]
+        );
+    }
+
+    #[test]
+    fn usbtmc_write_writes_lf_terminated_command_once() {
+        let (mut link, written) = fake_usbtmc_link(vec![]);
+        link.write("DISPlay OFF").expect("display command");
+        assert_eq!(
+            captured_written(&written),
+            vec![vec![
+                1, 1, 254, 0, 12, 0, 0, 0, 1, 0, 0, 0, b'D', b'I', b'S', b'P', b'l', b'a', b'y',
+                b' ', b'O', b'F', b'F', b'\n',
+            ]]
+        );
+
+        let (mut terminated_link, terminated_written) = fake_usbtmc_link(vec![]);
+        terminated_link
+            .write("DISPlay OFF\n")
+            .expect("display command");
+        assert_eq!(
+            captured_written(&terminated_written),
+            vec![vec![
+                1, 1, 254, 0, 12, 0, 0, 0, 1, 0, 0, 0, b'D', b'I', b'S', b'P', b'l', b'a', b'y',
+                b' ', b'O', b'F', b'F', b'\n',
+            ]]
+        );
+    }
+
+    #[test]
+    fn usbtmc_read_reassembles_segments_with_per_request_headers() {
+        let (mut link, written) = fake_usbtmc_link(vec![
+            dev_dep_msg_in_segment(2, b"Keysight Technologies,335", false),
+            dev_dep_msg_in_segment(3, b"21A,MY50002254,1.0\n", true),
+        ]);
+        let response = link.query("*IDN?").expect("identity response");
+        assert_eq!(response, "Keysight Technologies,33521A,MY50002254,1.0");
+        let written = captured_written(&written);
+        assert_eq!(written.len(), 3);
+        assert_eq!(written[1], vec![2, 2, 253, 0, 0, 16, 0, 0, 2, b'\n', 0, 0]);
+        assert_eq!(written[2], vec![2, 3, 252, 0, 0, 16, 0, 0, 2, b'\n', 0, 0]);
+    }
+
+    #[test]
+    fn usbtmc_read_reassembles_headerless_continuations_within_segment() {
+        let payload = b"Keysight Technologies,33521A,MY50002254,1.0\n";
+        let mut first = vec![USBTMC_MSG_IN, 2, 253, 0];
+        first.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        first.extend_from_slice(&[1, 0, 0, 0]);
+        first.extend_from_slice(&payload[..10]);
+        let (mut link, _written) = fake_usbtmc_link(vec![first, payload[10..].to_vec()]);
+        let response = link.query("*IDN?").expect("identity response");
+        assert_eq!(response, "Keysight Technologies,33521A,MY50002254,1.0");
+    }
+
+    #[test]
+    fn usbtmc_read_tolerates_btag_mismatch_when_framing_is_coherent() {
+        let (mut link, _written) =
+            fake_usbtmc_link(vec![dev_dep_msg_in_segment(200, b"1\n", true)]);
+        let response = link.query("DISPlay?").expect("display response");
+        assert_eq!(response, "1");
+    }
+
+    #[test]
+    fn usbtmc_read_rejects_wrong_message_id() {
+        let mut segment = dev_dep_msg_in_segment(2, b"1\n", true);
+        segment[0] = 9;
+        let (mut link, _written) = fake_usbtmc_link(vec![segment]);
+        let error = link.query("DISPlay?").expect_err("wrong message id");
+        assert!(error.contains("message id mismatch"), "{error}");
+    }
+
+    #[test]
+    fn usbtmc_read_rejects_segment_exceeding_requested_size() {
+        let segment = build_bulk_out_packet(USBTMC_MSG_IN, 2, 4097, 1, 0, b"x");
+        let (mut link, _written) = fake_usbtmc_link(vec![segment]);
+        let error = link.query("*IDN?").expect_err("oversized segment");
+        assert!(error.contains("exceeds requested size"), "{error}");
+    }
+
+    #[test]
+    fn usbtmc_read_rejects_zero_progress_segment_without_eom() {
+        let (mut link, _written) = fake_usbtmc_link(vec![dev_dep_msg_in_segment(2, b"", false)]);
+        let error = link.query("*IDN?").expect_err("zero progress segment");
+        assert!(error.contains("no progress"), "{error}");
+    }
+
+    #[test]
+    fn start_publishes_unreachable_without_waiting_for_discovery() {
+        let (mut instruments, _updates) = BenchInstruments::start();
+        let state = instruments.state();
+        assert_eq!(state.wavegen_display, InstrumentDisplayState::Unreachable);
+        assert_eq!(state.scope_display, InstrumentDisplayState::Unreachable);
+        instruments.shutdown();
     }
 }

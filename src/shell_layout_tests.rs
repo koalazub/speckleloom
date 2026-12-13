@@ -178,6 +178,9 @@ fn mount(
             preview_focus_handle: view_cx.focus_handle(),
             piezo_focus_handle: view_cx.focus_handle(),
             piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+            command_palette: None,
+            command_palette_focus: view_cx.focus_handle(),
+            pending_settings_highlight: None,
             agent_bridge: None,
             bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
             _subscriptions: Vec::new(),
@@ -957,6 +960,219 @@ fn telemetry_rail_section_follows_developer_mode(cx: &mut TestAppContext) {
     assert!(window_cx.debug_bounds("telemetry-section").is_some());
 }
 
+#[gpui::test]
+async fn recording_pane_tops_right_rail_and_bench_toggle_flips_preferences(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
+    let settings_path = settings::Settings::file_path();
+    let original_settings_file = std::fs::read(&settings_path).ok();
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let recording_pane = window_cx
+        .debug_bounds("recording-pane")
+        .expect("recording pane");
+    let rerun_pane = window_cx
+        .debug_bounds("shell-rerun-pane")
+        .expect("rerun pane");
+    assert!(
+        f32::from(recording_pane.origin.y) < f32::from(rerun_pane.origin.y),
+        "recording pane {recording_pane:?} must top rerun pane {rerun_pane:?}"
+    );
+    assert!(
+        (f32::from(recording_pane.origin.x) - f32::from(rerun_pane.origin.x)).abs() < 1.0,
+        "recording pane must share the right rail x with the rerun pane"
+    );
+
+    let record_toggle = window_cx
+        .debug_bounds("record-toggle")
+        .expect("record toggle");
+    let bench_toggle = window_cx
+        .debug_bounds("recording-bench-toggle")
+        .expect("bench toggle");
+    let choose_folder = window_cx
+        .debug_bounds("choose-folder")
+        .expect("choose folder");
+    assert!(
+        f32::from(bench_toggle.origin.y) > f32::from(record_toggle.origin.y),
+        "bench toggle {bench_toggle:?} must sit below record toggle {record_toggle:?}"
+    );
+    assert!(
+        f32::from(bench_toggle.origin.y) < f32::from(choose_folder.origin.y),
+        "bench toggle {bench_toggle:?} must sit above folder controls {choose_folder:?}"
+    );
+    assert!(!capture.read_with(window_cx, |view, _| {
+        view.preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .darken_bench_displays()
+    }));
+    assert!(!supervisor.bench_displays_required());
+
+    window_cx.simulate_click(bench_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .darken_bench_displays()
+    }));
+    assert!(supervisor.bench_displays_required());
+
+    let bench_toggle_after = window_cx
+        .debug_bounds("recording-bench-toggle")
+        .expect("bench toggle after enabling");
+    window_cx.simulate_click(bench_toggle_after.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(!capture.read_with(window_cx, |view, _| {
+        view.preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .darken_bench_displays()
+    }));
+    assert!(!supervisor.bench_displays_required());
+
+    window_cx.run_until_parked();
+    match original_settings_file {
+        Some(bytes) => {
+            std::fs::write(&settings_path, bytes).expect("restore settings file after test")
+        }
+        None => {
+            let _ = std::fs::remove_file(&settings_path);
+        }
+    }
+}
+
+#[gpui::test]
+async fn recording_bench_row_label_fits_inside_the_recording_pane_at_rail_width(
+    cx: &mut TestAppContext,
+) {
+    let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let recording_pane = window_cx
+        .debug_bounds("recording-pane")
+        .expect("recording pane");
+    let bench_toggle = window_cx
+        .debug_bounds("recording-bench-toggle")
+        .expect("bench toggle");
+    let bench_label = window_cx
+        .debug_bounds("labelled-row-label-Darken-bench-displays")
+        .expect("bench row label");
+    let pane_right = f32::from(recording_pane.origin.x) + f32::from(recording_pane.size.width);
+    let pane_bottom = f32::from(recording_pane.origin.y) + f32::from(recording_pane.size.height);
+    let label_right = f32::from(bench_label.origin.x) + f32::from(bench_label.size.width);
+    let label_bottom = f32::from(bench_label.origin.y) + f32::from(bench_label.size.height);
+    assert!(
+        f32::from(recording_pane.size.width) <= ui_design::RAIL_DEFAULT_WIDTH + 1.0,
+        "recording pane {recording_pane:?} must render at rail width"
+    );
+    assert!(
+        f32::from(bench_label.origin.x) >= f32::from(recording_pane.origin.x)
+            && f32::from(bench_label.origin.y) >= f32::from(recording_pane.origin.y)
+            && label_right <= pane_right + 1.0
+            && label_bottom <= pane_bottom + 1.0,
+        "bench row label {bench_label:?} must fit inside recording pane {recording_pane:?}"
+    );
+    assert!(
+        label_right <= f32::from(bench_toggle.origin.x) + 1.0,
+        "bench row label {bench_label:?} must end before bench toggle {bench_toggle:?}"
+    );
+    assert!(
+        f32::from(bench_label.size.width) > 0.0 && f32::from(bench_label.size.height) > 0.0,
+        "bench row label {bench_label:?} must have visible bounds"
+    );
+}
+
+#[test]
+fn recording_rejection_ending_in_a_period_renders_without_a_double_period() {
+    let mut state = crate::command_state::CommandState::default();
+    state.reject_recording("Recording is blocked until the bench displays are darkened.");
+    let message = state.message().expect("recording rejection message");
+    let rendered = super::command_error_recovery(message);
+    assert!(
+        !rendered.contains(".."),
+        "rendered rejection {rendered:?} must not contain a double period"
+    );
+    assert!(
+        rendered.contains("Recording state is unchanged. Check the save folder, then try again."),
+        "rendered rejection {rendered:?} must join sentences with single periods and spaces"
+    );
+    let rendered_direct = super::command_error_recovery("Recording failed.");
+    assert!(
+        !rendered_direct.contains(".."),
+        "rendered rejection {rendered_direct:?} must not contain a double period"
+    );
+    assert_eq!(
+        rendered_direct,
+        "Recording failed. Check the save folder, then try again."
+    );
+}
+
+#[gpui::test]
+async fn copy_diagnostics_header_button_copies_without_expanding_details(cx: &mut TestAppContext) {
+    let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1400.), px(1800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let diagnostics_pane = window_cx
+        .debug_bounds("shell-diagnostics-pane")
+        .expect("diagnostics pane");
+    let details_toggle = window_cx
+        .debug_bounds("session-details-toggle")
+        .expect("session details toggle");
+    let header_copy = window_cx
+        .debug_bounds("session-diagnostics-copy")
+        .expect("diagnostics copy in header");
+    assert!(
+        f32::from(header_copy.origin.y) >= f32::from(diagnostics_pane.origin.y)
+            && f32::from(header_copy.origin.y) < f32::from(details_toggle.origin.y) + 80.0,
+        "header copy {header_copy:?} must sit in the diagnostics header beside details toggle {details_toggle:?}"
+    );
+    assert!(
+        window_cx.debug_bounds("session-details-copy").is_none(),
+        "panel copy stays hidden while details are collapsed"
+    );
+    assert!(!capture.read_with(window_cx, |view, _| view.show_session_details));
+
+    window_cx.simulate_click(header_copy.center(), gpui::Modifiers::default());
+    let copied = window_cx.update(|_, cx| cx.read_from_clipboard());
+    let text = copied
+        .and_then(|item| item.text())
+        .expect("diagnostics copied to clipboard");
+    assert!(
+        text.contains("Source:"),
+        "copied diagnostics must name the source: {text}"
+    );
+    assert!(
+        text.contains("Phase:"),
+        "copied diagnostics must name the phase: {text}"
+    );
+
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let details_toggle = window_cx
+        .debug_bounds("session-details-toggle")
+        .expect("session details toggle after copy");
+    window_cx.simulate_click(details_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(
+        window_cx.debug_bounds("session-details-copy").is_some(),
+        "panel copy remains when details are expanded"
+    );
+}
+
 fn preview_view_fixture() -> PreviewView {
     PreviewView {
         bounds: Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(600.)))),
@@ -1098,20 +1314,24 @@ fn preview_escape_clears_committed_selection_and_reset_clears_view() {
         PreviewPointerRelease::MagnifyCommitted
     );
     assert!(view.has_selection_freeze());
-    let (zoom, pan) = (view.zoom, view.pan);
+    assert!(view.zoom > 1.0);
     assert!(view.cancel_draft_or_clear_selection());
     assert_eq!(view.selection.committed(), None);
     assert!(view.frozen_frame.is_none());
     assert_eq!(view.pointer, PreviewPointerState::Idle);
-    assert!((view.zoom - zoom).abs() < 0.01);
-    assert!((view.pan.0 - pan.0).abs() < 0.01);
-    assert!((view.pan.1 - pan.1).abs() < 0.01);
+    assert_eq!(view.zoom, 1.0);
+    assert_eq!(view.pan, (0.0, 0.0));
     assert!(!view.cancel_draft_or_clear_selection());
 
     assert_eq!(
         preview_magnify_commit(&mut view, true, frame(10)),
         PreviewPointerRelease::MagnifyCommitted
     );
+    assert!(view.frozen_frame.is_some());
+    assert!(view.cancel_draft_or_clear_selection());
+    assert!(view.frozen_frame.is_none());
+    assert_eq!(view.zoom, 1.0);
+    assert_eq!(view.pan, (0.0, 0.0));
     view.reset();
     assert_eq!(view.zoom, 1.0);
     assert_eq!(view.pan, (0.0, 0.0));
@@ -1119,4 +1339,117 @@ fn preview_escape_clears_committed_selection_and_reset_clears_view() {
     assert_eq!(view.selection.committed(), None);
     assert_eq!(view.selection.draft(), None);
     assert!(view.frozen_frame.is_none());
+}
+
+#[test]
+fn piezo_escape_restores_viewport_from_before_magnify() {
+    let mut view = PiezoViewState {
+        bounds: Some(Bounds::new(point(px(0.), px(0.)), size(px(800.), px(200.)))),
+        frame_start_us: 0,
+        frame_end_us: 10_000_000,
+        ..Default::default()
+    };
+    view.begin_pointer(200.0, false);
+    view.end_pointer(500.0);
+    assert!(view.viewport.zoom() > 1.0);
+    assert!(view.has_selection_freeze());
+    view.clear_selection();
+    assert!(view.restore_viewport_before_magnify());
+    assert_eq!(
+        view.viewport,
+        piezo_graph::PiezoViewport::Live { zoom: 1.0 }
+    );
+    assert!(!view.restore_viewport_before_magnify());
+}
+
+#[gpui::test]
+async fn command_palette_bench_search_toggles_darken_and_escape_closes(cx: &mut TestAppContext) {
+    cx.update(|app| app.bind_keys(crate::app_menu::key_bindings()));
+    let supervisor = Supervisor::new();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
+    let settings_path = settings::Settings::file_path();
+    let original_settings_file = std::fs::read(&settings_path).ok();
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert!(window_cx.debug_bounds("command-palette").is_none());
+    assert!(!capture.read_with(window_cx, |view, _| view.palette_bench_darkening()));
+    assert!(!supervisor.bench_displays_required());
+
+    press_and_release_keys(window_cx, "cmd-k");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(
+        window_cx.debug_bounds("command-palette").is_some(),
+        "cmd-k opens the command palette"
+    );
+    assert!(window_cx.debug_bounds("palette-entry-0").is_some());
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view
+            .command_palette
+            .as_ref()
+            .map(|state| state.query.clone())),
+        Some(String::new())
+    );
+
+    press_and_release_keys(window_cx, "b e n c h");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let palette_probe = capture.read_with(window_cx, |view, _| {
+        view.command_palette.as_ref().map(|state| {
+            let palette_entries = view.palette_entries_for(state);
+            (
+                state.query.clone(),
+                state
+                    .selected_entry(&palette_entries)
+                    .map(|entry| entry.action),
+            )
+        })
+    });
+    assert_eq!(
+        palette_probe,
+        Some((
+            "bench".to_owned(),
+            Some(crate::command_palette::PaletteAction::ToggleBenchDisplays)
+        ))
+    );
+    assert!(
+        window_cx.debug_bounds("palette-entry-0").is_some(),
+        "Darken bench displays entry is present for the bench query"
+    );
+    assert!(
+        window_cx.debug_bounds("palette-entry-1").is_some(),
+        "Bench settings group entry follows the Darken entry"
+    );
+
+    press_and_release_keys(window_cx, "enter");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| view.command_palette.is_none()));
+    assert!(window_cx.debug_bounds("command-palette").is_none());
+    assert!(capture.read_with(window_cx, |view, _| view.palette_bench_darkening()));
+    assert!(
+        supervisor.bench_displays_required(),
+        "activating Darken bench displays requires bench displays in the supervisor"
+    );
+
+    press_and_release_keys(window_cx, "cmd-k");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("command-palette").is_some());
+
+    press_and_release_keys(window_cx, "escape");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| view.command_palette.is_none()));
+    assert!(window_cx.debug_bounds("command-palette").is_none());
+    assert!(window_cx.debug_bounds("palette-entry-0").is_none());
+
+    window_cx.run_until_parked();
+    match original_settings_file {
+        Some(bytes) => {
+            std::fs::write(&settings_path, bytes).expect("restore settings file after test")
+        }
+        None => {
+            let _ = std::fs::remove_file(&settings_path);
+        }
+    }
 }

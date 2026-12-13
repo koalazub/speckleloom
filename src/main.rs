@@ -7,6 +7,7 @@ mod app_menu;
 mod backend_paths;
 mod camera_discovery;
 mod capture_protocol;
+mod command_palette;
 mod command_state;
 mod context_text_input;
 mod design_controls;
@@ -217,6 +218,9 @@ struct CaptureWindow {
     preview_focus_handle: FocusHandle,
     piezo_focus_handle: FocusHandle,
     piezo_view: std::rc::Rc<std::cell::RefCell<PiezoViewState>>,
+    command_palette: Option<command_palette::CommandPaletteState>,
+    command_palette_focus: FocusHandle,
+    pending_settings_highlight: Option<(&'static str, &'static str)>,
     agent_bridge: Option<agent_bridge::AgentBridge>,
     bridge_command_queue: agent_bridge::BridgeCommandQueue,
     _subscriptions: Vec<Subscription>,
@@ -300,6 +304,7 @@ impl PreviewKeyAction {
 
 struct PiezoViewState {
     viewport: piezo_graph::PiezoViewport,
+    viewport_before_magnify: Option<piezo_graph::PiezoViewport>,
     bounds: Option<Bounds<Pixels>>,
     frame_start_us: u64,
     frame_end_us: u64,
@@ -320,6 +325,7 @@ impl Default for PiezoViewState {
     fn default() -> Self {
         Self {
             viewport: piezo_graph::PiezoViewport::default(),
+            viewport_before_magnify: None,
             bounds: None,
             frame_start_us: 0,
             frame_end_us: 0,
@@ -455,6 +461,9 @@ impl PiezoViewState {
                         .then_some(range)
                 });
                 if let Some(range) = committed {
+                    if self.viewport_before_magnify.is_none() {
+                        self.viewport_before_magnify = Some(self.viewport);
+                    }
                     if freeze_on_commit {
                         self.frozen_frame = self.display_frame();
                         self.viewport.show_range(range.0, range.1);
@@ -494,9 +503,20 @@ impl PiezoViewState {
 
     fn reset_view(&mut self) {
         self.viewport.reset();
+        self.viewport_before_magnify = None;
         self.selection.clear();
         self.frozen_frame = None;
         self.pointer = PiezoPointerState::Idle { hover_us: None };
+    }
+
+    fn restore_viewport_before_magnify(&mut self) -> bool {
+        match self.viewport_before_magnify.take() {
+            Some(viewport) => {
+                self.viewport = viewport;
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -530,6 +550,7 @@ enum PreviewPointerRelease {
 struct PreviewView {
     zoom: f32,
     pan: (f32, f32),
+    viewport_before_magnify: Option<(f32, (f32, f32))>,
     pointer: PreviewPointerState,
     selection: selection::SelectionState<(f32, f32), replay_analysis_ui::SpatialROIFilter>,
     frozen_frame: Option<std::sync::Arc<process_supervisor::PreviewFrame>>,
@@ -543,6 +564,7 @@ impl Default for PreviewView {
         Self {
             zoom: 1.0,
             pan: (0.0, 0.0),
+            viewport_before_magnify: None,
             pointer: PreviewPointerState::Idle,
             selection: selection::SelectionState::Empty,
             frozen_frame: None,
@@ -557,6 +579,7 @@ impl PreviewView {
     fn reset(&mut self) {
         self.zoom = 1.0;
         self.pan = (0.0, 0.0);
+        self.viewport_before_magnify = None;
         self.pointer = PreviewPointerState::Idle;
         self.selection.clear();
         self.frozen_frame = None;
@@ -677,10 +700,26 @@ impl PreviewView {
             true
         } else if self.has_selection_freeze() {
             self.clear_selection();
+            self.restore_viewport_before_magnify();
+            self.pointer = PreviewPointerState::Idle;
+            true
+        } else if self.restore_viewport_before_magnify() {
             self.pointer = PreviewPointerState::Idle;
             true
         } else {
             false
+        }
+    }
+
+    fn restore_viewport_before_magnify(&mut self) -> bool {
+        match self.viewport_before_magnify.take() {
+            Some((zoom, pan)) => {
+                self.zoom = zoom;
+                self.pan = pan;
+                self.clamp();
+                true
+            }
+            None => false,
         }
     }
 
@@ -841,6 +880,9 @@ impl PreviewView {
             base.width * zoom * (0.5 - u_center),
             base.height * zoom * (0.5 - v_center),
         );
+        if self.viewport_before_magnify.is_none() {
+            self.viewport_before_magnify = Some((self.zoom, self.pan));
+        }
         self.zoom = zoom;
         self.pan = pan;
         true
@@ -2114,6 +2156,13 @@ impl CaptureWindow {
             let settings = shell.settings.clone();
             self.observe_settings(&settings, cx);
         }
+        if let Some((id, title)) = self.pending_settings_highlight.take() {
+            let _ = handle.update(cx, |shell, _, cx| {
+                shell
+                    .settings
+                    .update(cx, |settings, cx| settings.highlight_group(id, title, cx));
+            });
+        }
         if runtime_probe::enabled() {
             runtime_probe::notify();
         }
@@ -2204,6 +2253,228 @@ impl CaptureWindow {
             }
         })
         .detach();
+    }
+
+    fn palette_bench_darkening(&self) -> bool {
+        self.preferences
+            .lock()
+            .map(|preferences| preferences.darken_bench_displays())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().darken_bench_displays())
+    }
+
+    fn palette_entries_for(
+        &self,
+        state: &command_palette::CommandPaletteState,
+    ) -> Vec<command_palette::PaletteEntry> {
+        command_palette::entries(
+            &state.query,
+            self.palette_bench_darkening(),
+            self.command_state.recording_active() == Some(true),
+        )
+    }
+
+    fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.command_palette.is_some() {
+            self.command_palette = None;
+            let focus_handle = self.focus_handle.clone();
+            window.focus(&focus_handle, cx);
+        } else {
+            self.command_palette = Some(command_palette::CommandPaletteState::new());
+            let focus_handle = self.command_palette_focus.clone();
+            window.focus(&focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn activate_palette_entry(
+        &mut self,
+        action: command_palette::PaletteAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use command_palette::PaletteAction;
+        match action {
+            PaletteAction::OpenSettingsGroup(id, title) => {
+                self.pending_settings_highlight = Some((id, title));
+                self.show_settings(cx);
+                if let Some(handle) = self.settings_handle.live_handle(cx) {
+                    let _ = handle.update(cx, |shell, _, cx| {
+                        shell.settings.update(cx, |settings, cx| {
+                            settings.highlight_group(id, title, cx);
+                        });
+                    });
+                    self.pending_settings_highlight = None;
+                }
+            }
+            PaletteAction::ToggleBenchDisplays => self.toggle_bench_displays(cx),
+            PaletteAction::ToggleRecording => {
+                if self.command_state.recording_active() == Some(true) {
+                    self.stop_recording(cx);
+                } else {
+                    self.start_recording(cx);
+                }
+            }
+            PaletteAction::TogglePreview => self.toggle_preview(cx),
+            PaletteAction::SetCentreView(view) => {
+                self.centre_view = view;
+            }
+            PaletteAction::OpenCameraControls => self.show_camera_controls(cx),
+            PaletteAction::FitPreview => self.fit_preview(cx),
+            PaletteAction::ToggleRerun => self.toggle_rerun(cx),
+        }
+        self.command_palette = None;
+        cx.notify();
+    }
+
+    fn activate_palette_entry_at(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        let Some(state) = self.command_palette.clone() else {
+            return;
+        };
+        let palette_entries = self.palette_entries_for(&state);
+        if let Some(entry) = palette_entries.get(index) {
+            let action = entry.action;
+            self.activate_palette_entry(action, cx);
+        }
+    }
+
+    fn render_command_palette(
+        &self,
+        state: &command_palette::CommandPaletteState,
+        palette_entries: &[command_palette::PaletteEntry],
+        p: ui_design::Palette,
+        cx: &Context<'_, Self>,
+    ) -> Stateful<Div> {
+        let rows: Vec<Stateful<Div>> = palette_entries
+            .iter()
+            .take(9)
+            .enumerate()
+            .map(|(index, entry)| {
+                let selected = index == state.selected;
+                let entry_title = entry.title;
+                div()
+                    .id(gpui::ElementId::Name(
+                        format!("palette-entry-{index}").into(),
+                    ))
+                    .debug_selector(move || format!("palette-entry-{index}"))
+                    .role(Role::Button)
+                    .aria_label(entry_title.to_owned())
+                    .aria_selected(selected)
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |row| {
+                        row.bg(rgb(p.accent)).text_color(rgb(p.on_accent))
+                    })
+                    .when(!selected, |row| row.text_color(rgb(p.text)))
+                    .child(
+                        ui_design::single_line(entry_title.to_owned())
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                            .text_color(rgb(if selected { p.on_accent } else { p.secondary }))
+                            .child(entry.detail.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.activate_palette_entry_at(index, cx);
+                        let focus_handle = this.focus_handle.clone();
+                        window.focus(&focus_handle, cx);
+                    }))
+            })
+            .collect();
+        let query_text = state.query.clone();
+        let query_empty = query_text.is_empty();
+        let pane = design_controls::pane("command-palette", "Command palette", p)
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("command-palette-query")
+                    .debug_selector(|| "command-palette-query".to_owned())
+                    .role(Role::Label)
+                    .aria_label("Command palette search")
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .pt_3()
+                    .pb_2()
+                    .child(div().flex_none().text_color(rgb(p.secondary)).child("⌘K"))
+                    .when(query_empty, |row| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .text_color(rgb(p.secondary))
+                                .child("Search settings and actions"),
+                        )
+                        .child(div().flex_none().text_color(rgb(p.accent)).child("▌"))
+                    })
+                    .when(!query_empty, |row| {
+                        row.child(ui_design::single_line(query_text.clone()))
+                            .child(div().flex_none().text_color(rgb(p.accent)).child("▌"))
+                    }),
+            )
+            .child(div().px_4().child(ui_design::hairline(p)))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .children(rows)
+                    .when(palette_entries.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(p.secondary))
+                                .child("No matching commands."),
+                        )
+                    }),
+            )
+            .child(div().px_4().pb_3().child(design_controls::helper_text(
+                "↑↓ to move · Enter to run · Esc to close",
+                p,
+            )));
+        div()
+            .id("command-palette-backdrop")
+            .debug_selector(|| "command-palette-backdrop".to_owned())
+            .role(Role::Group)
+            .aria_label("Command palette")
+            .track_focus(&self.command_palette_focus)
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .left_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .p(rems(ui_design::VIEWPORT_INSET_REM))
+            .bg(rgb(p.background).opacity(0.72))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.command_palette = None;
+                let focus_handle = this.focus_handle.clone();
+                window.focus(&focus_handle, cx);
+                cx.notify();
+            }))
+            .child(div().w(rems(36.0)).flex_none().child(pane))
     }
 
     fn playback_shortcuts(&self) -> playback_shortcuts::PlaybackShortcuts {
@@ -2397,6 +2668,44 @@ impl CaptureWindow {
             .map(|preferences| preferences.darken_bench_displays())
             .unwrap_or_else(|poisoned| poisoned.into_inner().darken_bench_displays());
         self.supervisor.set_bench_displays_required(required);
+    }
+
+    fn toggle_bench_displays(&mut self, cx: &mut Context<'_, Self>) {
+        let darkened = {
+            let mut preferences = self
+                .preferences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = !preferences.darken_bench_displays();
+            match preferences.changed(settings::SettingsChanges {
+                darken_bench_displays: Some(next),
+                ..Default::default()
+            }) {
+                Ok(changed) => {
+                    *preferences = changed;
+                    next
+                }
+                Err(_) => preferences.darken_bench_displays(),
+            }
+        };
+        self.supervisor.set_bench_displays_required(darkened);
+        let shared = self.preferences.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { settings::Settings::save_shared(&shared) })
+                .await;
+            if result.is_err() {
+                let _ = this.update(cx, |this, cx| {
+                    this.status =
+                        "Couldn't save the bench display setting. Open Settings to review it."
+                            .into();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn sync_agent_bridge(&mut self) {
@@ -5104,6 +5413,9 @@ impl Render for CaptureWindow {
                         view.pointer = PiezoPointerState::Idle { hover_us: None };
                     } else if view.has_selection_freeze() {
                         view.clear_selection();
+                        view.restore_viewport_before_magnify();
+                        view.pointer = PiezoPointerState::Idle { hover_us: None };
+                    } else if view.restore_viewport_before_magnify() {
                         view.pointer = PiezoPointerState::Idle { hover_us: None };
                     } else if this.preview_focus_mode {
                         drop(view);
@@ -6083,11 +6395,33 @@ impl Render for CaptureWindow {
                 token(&bench.scope_display)
             )
         });
+        let bench_displays_selected = self
+            .preferences
+            .lock()
+            .map(|preferences| preferences.darken_bench_displays())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().darken_bench_displays());
+        let recording_bench_toggle = design_controls::labelled_row(
+            "◐",
+            p.secondary,
+            "Darken bench displays",
+            Some("Restored after recording.".to_owned()),
+            p,
+            design_controls::toggle_switch(
+                "recording-bench-toggle",
+                "Darken bench displays",
+                "Darkens the waveform generator and blanks oscilloscope channel 4 over USB; recording waits for verification.",
+                p,
+                bench_displays_selected,
+                move |this, cx| this.toggle_bench_displays(cx),
+                &*cx,
+            ),
+        );
         let recording_controls =
             design_controls::titled_pane("recording-pane", "Recording", card_title("Recording"), p)
                 .child(recording_name_row)
                 .child(record_toggle)
                 .child(calibrate_toggle.w_full())
+                .child(recording_bench_toggle)
                 .when_some(calibration_status, |card, status| {
                     card.child(quiet_caption(status, p))
                 })
@@ -6215,12 +6549,13 @@ impl Render for CaptureWindow {
         {
             detail_parts.push(s.message.clone());
         }
-        if let Some(message) = command_message.as_ref()
-            && !detail_parts
-                .iter()
-                .any(|part| part.contains(message.as_str()))
-        {
-            detail_parts.push(message.clone());
+        if let Some(message) = command_message.as_ref() {
+            let normalized_message = normalize_sentence_joins(message);
+            if !detail_parts.iter().any(|part| {
+                part.contains(message.as_str()) || part.contains(normalized_message.as_str())
+            }) {
+                detail_parts.push(normalized_message);
+            }
         }
         if let Some(detail) = preview_error_detail.as_ref()
             && !detail_parts
@@ -6437,6 +6772,21 @@ impl Render for CaptureWindow {
                     self.layout_observations.clone(),
                 )
             });
+            let diagnostics_copy = session_details_available.then(|| {
+                observe_layout(
+                    button(
+                        "session-diagnostics-copy",
+                        "Copy Diagnostics",
+                        p,
+                        false,
+                        cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)),
+                        true,
+                    ),
+                    "session-diagnostics-copy",
+                    self.layout_observations.clone(),
+                )
+            });
+            let details_actions = details_toggle.zip(diagnostics_copy);
             let details_panel =
                 (self.show_session_details && session_details_available).then(|| {
                     div()
@@ -6497,9 +6847,16 @@ impl Render for CaptureWindow {
                         .min_w(rems(0.0))
                         .child(format!("{status_symbol} {status_text}")),
                 )
-                .when_some(details_toggle, |status, details_toggle| {
-                    status.child(ui_design::action_row().child(details_toggle))
-                })
+                .when_some(
+                    details_actions,
+                    |status, (details_toggle, diagnostics_copy)| {
+                        status.child(
+                            ui_design::action_row()
+                                .child(details_toggle)
+                                .child(diagnostics_copy),
+                        )
+                    },
+                )
                 .when_some(details_panel, |status, details_panel| {
                     status.child(details_panel)
                 })
@@ -6621,9 +6978,7 @@ impl Render for CaptureWindow {
                     ),
                 )
             })
-            .when(self.source != Source::Replay, |rail| {
-                rail.child(recording_controls).child(setup)
-            })
+            .when(self.source != Source::Replay, |rail| rail.child(setup))
             .when(replay_mode, |rail| {
                 rail.child(section_label("CLIP & FILTERS", p))
                     .when_some(replay_selection_controls, |rail, section| {
@@ -6700,6 +7055,9 @@ impl Render for CaptureWindow {
             right_rail = right_rail.w_full();
         }
         let right_rail = right_rail
+            .when(self.source != Source::Replay, |rail| {
+                rail.child(recording_controls)
+            })
             .child(
                 design_controls::pane("shell-rerun-pane", "Rerun", p)
                     .child(rail_section_header("RERUN", p))
@@ -6908,13 +7266,87 @@ impl Render for CaptureWindow {
                 })
         };
 
+        let command_palette_overlay = match self.command_palette.as_ref() {
+            Some(state) => {
+                let palette_entries = self.palette_entries_for(state);
+                Some(self.render_command_palette(state, &palette_entries, p, cx))
+            }
+            None => None,
+        };
+
         div()
             .id("capture-root")
             .role(Role::Application)
             .aria_label("Prophesee Capture")
             .track_focus(&self.focus_handle)
             .tab_group()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.command_palette.is_some() {
+                    let key = event.keystroke.key.as_str();
+                    let modifiers = event.keystroke.modifiers;
+                    let typed = match event.keystroke.key_char.as_deref() {
+                        Some(text) if text.chars().count() == 1 => text.chars().next(),
+                        _ if key.chars().count() == 1 => key.chars().next(),
+                        _ if key == "space" => Some(' '),
+                        _ => None,
+                    };
+                    let mut state = this.command_palette.clone().unwrap();
+                    match key {
+                        "escape" => {
+                            this.command_palette = None;
+                            let focus_handle = this.focus_handle.clone();
+                            window.focus(&focus_handle, cx);
+                            cx.notify();
+                        }
+                        "enter" => {
+                            let palette_entries = this.palette_entries_for(&state);
+                            if let Some(entry) = state.selected_entry(&palette_entries) {
+                                let action = entry.action;
+                                this.activate_palette_entry(action, cx);
+                            } else {
+                                this.command_palette = None;
+                                cx.notify();
+                            }
+                            let focus_handle = this.focus_handle.clone();
+                            window.focus(&focus_handle, cx);
+                        }
+                        "up" => {
+                            let count = this.palette_entries_for(&state).len();
+                            state.move_selection(-1, count);
+                            this.command_palette = Some(state);
+                            cx.notify();
+                        }
+                        "down" => {
+                            let count = this.palette_entries_for(&state).len();
+                            state.move_selection(1, count);
+                            this.command_palette = Some(state);
+                            cx.notify();
+                        }
+                        "backspace" => {
+                            let mut query = state.query.clone();
+                            query.pop();
+                            state.set_query(query);
+                            this.command_palette = Some(state);
+                            cx.notify();
+                        }
+                        "tab" => {}
+                        _ if typed.is_some()
+                            && !modifiers.platform
+                            && !modifiers.control
+                            && !modifiers.alt =>
+                        {
+                            let character = typed.unwrap();
+                            let mut query = state.query.clone();
+                            query.push(character);
+                            state.set_query(query);
+                            this.command_palette = Some(state);
+                            cx.notify();
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.source != Source::Replay || event.is_held {
                     return;
                 }
@@ -6995,6 +7427,12 @@ impl Render for CaptureWindow {
             .on_drop(
                 cx.listener(|this, paths: &ExternalPaths, _, cx| {
                     this.receive_replay_drop(paths, cx)
+                }),
+            )
+            .when_some(command_palette_overlay, |root, overlay| root.child(overlay))
+            .on_action(
+                cx.listener(|this, _: &app_menu::ToggleCommandPalette, window, cx| {
+                    this.toggle_command_palette(window, cx)
                 }),
             )
             .on_action(
@@ -7171,10 +7609,42 @@ fn recording_context_summary(snapshot: &Snapshot) -> String {
     }
 }
 
+fn normalize_sentence_joins(message: &str) -> String {
+    let mut normalized = String::with_capacity(message.len());
+    let mut characters = message.trim().chars().peekable();
+    while let Some(character) = characters.next() {
+        if character != '.' {
+            normalized.push(character);
+            continue;
+        }
+        let mut following = characters.clone();
+        let mut following_is_space = false;
+        while following
+            .peek()
+            .is_some_and(|next| *next == '.' || *next == ' ')
+        {
+            following_is_space = following.next() == Some(' ');
+        }
+        if following.peek().is_some() && !following_is_space {
+            normalized.push('.');
+            continue;
+        }
+        while normalized.ends_with(' ') {
+            normalized.pop();
+        }
+        normalized.push('.');
+        characters = following;
+        if characters.peek().is_some() {
+            normalized.push(' ');
+        }
+    }
+    normalized
+}
+
 fn command_error_recovery(message: &str) -> String {
-    let message = message
-        .trim()
+    let message = normalize_sentence_joins(message)
         .trim_end_matches('.')
+        .trim_end()
         .replace("backend failure", "failed");
     let lower = message.to_ascii_lowercase();
     if lower.contains("recording") {
@@ -8378,6 +8848,9 @@ fn main() {
                         piezo_view: std::rc::Rc::new(std::cell::RefCell::new(
                             PiezoViewState::default(),
                         )),
+                        command_palette: None,
+                        command_palette_focus: cx.focus_handle(),
+                        pending_settings_highlight: None,
                         agent_bridge: None,
                         bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                         _subscriptions: vec![appearance, bounds, replay_subscription],
@@ -8602,6 +9075,9 @@ mod replay_drop_tests {
                                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(
                                     PiezoViewState::default(),
                                 )),
+                                command_palette: None,
+                                command_palette_focus: view_cx.focus_handle(),
+                                pending_settings_highlight: None,
                                 agent_bridge: None,
                                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                                 _subscriptions: Vec::new(),
@@ -8978,6 +9454,9 @@ mod replay_drop_tests {
                 preview_focus_handle: view_cx.focus_handle(),
                 piezo_focus_handle: view_cx.focus_handle(),
                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+                command_palette: None,
+                command_palette_focus: view_cx.focus_handle(),
+                pending_settings_highlight: None,
                 agent_bridge: None,
                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                 _subscriptions: Vec::new(),
@@ -9077,6 +9556,9 @@ mod replay_drop_tests {
                 preview_focus_handle: view_cx.focus_handle(),
                 piezo_focus_handle: view_cx.focus_handle(),
                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+                command_palette: None,
+                command_palette_focus: view_cx.focus_handle(),
+                pending_settings_highlight: None,
                 agent_bridge: None,
                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                 _subscriptions: Vec::new(),
@@ -9807,6 +10289,9 @@ mod preview_key_tests {
                 preview_focus_handle: view_cx.focus_handle(),
                 piezo_focus_handle: view_cx.focus_handle(),
                 piezo_view: std::rc::Rc::new(std::cell::RefCell::new(PiezoViewState::default())),
+                command_palette: None,
+                command_palette_focus: view_cx.focus_handle(),
+                pending_settings_highlight: None,
                 agent_bridge: None,
                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
                 _subscriptions: Vec::new(),

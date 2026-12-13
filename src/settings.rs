@@ -714,8 +714,8 @@ fn unescape(value: &str) -> Result<String, String> {
 }
 
 use gpui::{
-    Context, Div, FontWeight, IntoElement, Render, Role, Stateful, Window, div, prelude::*, rems,
-    rgb,
+    Context, Div, FontWeight, IntoElement, Render, Role, ScrollHandle, Stateful, Window, div,
+    prelude::*, rems, rgb,
 };
 
 use crate::design_controls::{
@@ -769,6 +769,8 @@ pub struct SettingsWindow {
     status: SettingsStatus,
     operation_generation: u64,
     focus_handle: gpui::FocusHandle,
+    highlighted_group: Option<&'static str>,
+    scroll_handle: ScrollHandle,
     shortcut_capture: ShortcutCapture,
     open_popup: SettingsPopup,
     _subscriptions: Vec<gpui::Subscription>,
@@ -936,6 +938,8 @@ impl SettingsWindow {
             status: SettingsStatus::Info("Changes save automatically.".into()),
             operation_generation: 0,
             focus_handle,
+            highlighted_group: None,
+            scroll_handle: ScrollHandle::new(),
             shortcut_capture: ShortcutCapture::Idle,
             open_popup: SettingsPopup::None,
             _subscriptions: vec![appearance, bounds],
@@ -963,6 +967,26 @@ impl SettingsWindow {
         if !self.status.is_busy() {
             self.status = SettingsStatus::Info(message);
         }
+    }
+
+    pub fn highlight_group(
+        &mut self,
+        id: &'static str,
+        title: &'static str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.highlighted_group = Some(id);
+        self.note(format!("Showing {title} settings."));
+        let group_index = SETTINGS_GROUPS
+            .iter()
+            .position(|(group_id, _)| *group_id == id)
+            .unwrap_or(0);
+        let mut index = group_index + 1;
+        if self.recovery_warning.is_some() {
+            index += 1;
+        }
+        self.scroll_handle.scroll_to_item(index);
+        cx.notify();
     }
 
     fn recover_preferences(&mut self, cx: &mut Context<'_, Self>) {
@@ -1545,6 +1569,7 @@ impl Render for SettingsWindow {
             .text_size(rems(crate::ui_design::BODY_TEXT_REM))
             .line_height(rems(crate::ui_design::BODY_LINE_HEIGHT_REM))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
             .child(
                 div()
                     .flex()
@@ -1642,6 +1667,9 @@ impl Render for SettingsWindow {
             })
             .child(
                 group_card(startup_id, startup_title, "◎", p.accent, p)
+                    .when(self.highlighted_group == Some(startup_id), |card| {
+                        card.border_color(rgb(p.accent))
+                    })
                     .child(labelled_row(
                         "▶",
                         p.accent,
@@ -1719,7 +1747,11 @@ impl Render for SettingsWindow {
                     }),
             )
             .child(
-                group_card(recordings_id, recordings_title, "▭", p.success, p).child(
+                group_card(recordings_id, recordings_title, "▭", p.success, p)
+                    .when(self.highlighted_group == Some(recordings_id), |card| {
+                        card.border_color(rgb(p.accent))
+                    })
+                    .child(
                     labelled_row(
                         "▭",
                         p.success,
@@ -1776,6 +1808,9 @@ impl Render for SettingsWindow {
             )
             .child(
                 group_card(preview_id, preview_title, "◐", p.warning, p)
+                    .when(self.highlighted_group == Some(preview_id), |card| {
+                        card.border_color(rgb(p.accent))
+                    })
                     .child(labelled_row(
                         "◐",
                         p.warning,
@@ -1924,6 +1959,9 @@ impl Render for SettingsWindow {
             )
             .child(
                 group_card(playback_id, playback_title, "⌘", p.accent, p)
+                    .when(self.highlighted_group == Some(playback_id), |card| {
+                        card.border_color(rgb(p.accent))
+                    })
                     .child(
                         div()
                             .px_4()
@@ -2028,7 +2066,11 @@ impl Render for SettingsWindow {
                     }),
             )
             .child(
-                group_card(bench_id, bench_title, "◐", p.secondary, p).child(labelled_row(
+                group_card(bench_id, bench_title, "◐", p.secondary, p)
+                    .when(self.highlighted_group == Some(bench_id), |card| {
+                        card.border_color(rgb(p.accent))
+                    })
+                    .child(labelled_row(
                     "◐",
                     p.secondary,
                     "Darken bench displays",
@@ -2049,7 +2091,11 @@ impl Render for SettingsWindow {
                 )),
             )
             .child(
-                group_card(developer_id, developer_title, "⌥", p.danger, p).child(
+                group_card(developer_id, developer_title, "⌥", p.danger, p)
+                    .when(self.highlighted_group == Some(developer_id), |card| {
+                        card.border_color(rgb(p.accent))
+                    })
+                    .child(
                     labelled_row(
                         "⌥",
                         p.danger,

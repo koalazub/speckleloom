@@ -119,6 +119,7 @@ pub(crate) fn labelled_row(
     p: Palette,
     control: impl IntoElement,
 ) -> Div {
+    let label_selector = format!("labelled-row-label-{}", label.replace(' ', "-"));
     div()
         .w_full()
         .min_w_0()
@@ -146,9 +147,13 @@ pub(crate) fn labelled_row(
                         .flex_col()
                         .gap_1()
                         .child(
-                            crate::ui_design::single_line(label.to_owned())
+                            div()
+                                .id(gpui::ElementId::Name(label_selector.clone().into()))
+                                .debug_selector(move || label_selector.clone())
+                                .min_w_0()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.text)),
+                                .text_color(rgb(p.text))
+                                .child(label),
                         )
                         .when_some(detail, |column, detail| {
                             column.child(

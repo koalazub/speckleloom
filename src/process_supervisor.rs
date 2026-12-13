@@ -2577,6 +2577,7 @@ pub struct Supervisor {
     bench_updates: Arc<Mutex<Option<Receiver<native_instruments::BenchInstrumentsUpdate>>>>,
     bench_displays_required: Arc<Mutex<bool>>,
     bench_starting: Arc<AtomicBool>,
+    bench_start_failure: Arc<Mutex<Option<String>>>,
     bench_darkened_for_recording: Arc<Mutex<bool>>,
     bench_state_path: PathBuf,
     bench_persisted_capture:
@@ -2926,6 +2927,7 @@ impl Supervisor {
             bench_updates: Arc::new(Mutex::new(None)),
             bench_displays_required: Arc::new(Mutex::new(false)),
             bench_starting: Arc::new(AtomicBool::new(false)),
+            bench_start_failure: Arc::new(Mutex::new(None)),
             bench_darkened_for_recording: Arc::new(Mutex::new(false)),
             bench_state_path: bench_display_state_path(),
             bench_persisted_capture: Arc::new(Mutex::new(None)),
@@ -2966,7 +2968,7 @@ impl Supervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match instruments.as_ref() {
                 Some(instruments) => instruments.state(),
-                None => native_instruments::BenchInstrumentsUpdate::default(),
+                None => self.bench_start_failure_update(),
             }
         };
         self.sync_persisted_bench_captures(state.captured);
@@ -2974,6 +2976,48 @@ impl Supervisor {
             self.notifications.notify();
         }
         state
+    }
+
+    fn bench_start_failure_update(&self) -> native_instruments::BenchInstrumentsUpdate {
+        let failure = self
+            .bench_start_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match failure {
+            Some(message) => native_instruments::BenchInstrumentsUpdate {
+                wavegen_display: native_instruments::InstrumentDisplayState::Failed {
+                    message: message.clone(),
+                },
+                scope_display: native_instruments::InstrumentDisplayState::Failed { message },
+                updated_unix_ms: native_instruments::now_unix_ms(),
+                ..native_instruments::BenchInstrumentsUpdate::default()
+            },
+            None => {
+                if self.bench_displays_required() || self.bench_starting.load(Ordering::SeqCst) {
+                    let message = "bench instruments are starting".to_owned();
+                    native_instruments::BenchInstrumentsUpdate {
+                        wavegen_display: native_instruments::InstrumentDisplayState::Failed {
+                            message: message.clone(),
+                        },
+                        scope_display: native_instruments::InstrumentDisplayState::Failed {
+                            message,
+                        },
+                        updated_unix_ms: native_instruments::now_unix_ms(),
+                        ..native_instruments::BenchInstrumentsUpdate::default()
+                    }
+                } else {
+                    native_instruments::BenchInstrumentsUpdate::default()
+                }
+            }
+        }
+    }
+
+    fn set_bench_start_failure(&self, failure: Option<String>) {
+        *self
+            .bench_start_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = failure;
     }
 
     fn sync_persisted_bench_captures(&self, captured: native_instruments::CapturedDisplaySettings) {
@@ -3075,11 +3119,37 @@ impl Supervisor {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some();
-        if !present
-            && !self.bench_starting.load(Ordering::SeqCst)
-            && (self.bench_displays_required() || self.bench_state_path.exists())
+        if !present {
+            if !self.bench_starting.load(Ordering::SeqCst)
+                && (self.bench_displays_required() || self.bench_state_path.exists())
+            {
+                self.ensure_bench_instruments_started();
+            }
+            return;
+        }
+        if !self.bench_displays_required() {
+            return;
+        }
+        let state = self.bench_state();
+        let needs_displays_off = matches!(
+            state.wavegen_display,
+            native_instruments::InstrumentDisplayState::Unknown
+                | native_instruments::InstrumentDisplayState::Failed { .. }
+                | native_instruments::InstrumentDisplayState::Unreachable
+        ) || matches!(
+            state.scope_display,
+            native_instruments::InstrumentDisplayState::Unknown
+                | native_instruments::InstrumentDisplayState::Failed { .. }
+                | native_instruments::InstrumentDisplayState::Unreachable
+        );
+        if needs_displays_off
+            && let Some(instruments) = self
+                .bench_instruments
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
         {
-            self.ensure_bench_instruments_started();
+            let _ = instruments.set_displays_off();
         }
     }
 
@@ -3100,6 +3170,7 @@ impl Supervisor {
         let bench_instruments = Arc::clone(&self.bench_instruments);
         let bench_displays_required = Arc::clone(&self.bench_displays_required);
         let bench_starting = Arc::clone(&self.bench_starting);
+        let bench_start_failure = Arc::clone(&self.bench_start_failure);
         let bench_state_path = self.bench_state_path.clone();
         let notifications = Arc::clone(&self.notifications);
         struct BenchStartingGuard(Arc<AtomicBool>);
@@ -3112,10 +3183,24 @@ impl Supervisor {
             .name("bench-instruments-start".to_owned())
             .spawn(move || {
                 let _starting = BenchStartingGuard(Arc::clone(&bench_starting));
-                let (instruments, receiver) = native_instruments::BenchInstruments::start();
+                let started = std::panic::catch_unwind(native_instruments::BenchInstruments::start);
+                let (instruments, receiver) = match started {
+                    Ok(started) => started,
+                    Err(_) => {
+                        *bench_start_failure
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some("bench instruments discovery failed".to_owned());
+                        notifications.notify();
+                        return;
+                    }
+                };
                 *bench_instruments
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(instruments);
+                *bench_start_failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                 let forwarder_notifications = Arc::clone(&notifications);
                 let _ = thread::Builder::new()
                     .name("bench-instruments-updates".to_owned())
@@ -3146,6 +3231,12 @@ impl Supervisor {
             });
         if spawned.is_err() {
             self.bench_starting.store(false, Ordering::SeqCst);
+            self.set_bench_start_failure(Some(
+                "bench instruments start thread could not be started".to_owned(),
+            ));
+            self.notifications.notify();
+        } else {
+            self.set_bench_start_failure(None);
         }
     }
 
@@ -3167,6 +3258,7 @@ impl Supervisor {
             .bench_displays_required
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        self.set_bench_start_failure(None);
         if let Some(instruments) = self
             .bench_instruments
             .lock()
@@ -4119,9 +4211,10 @@ impl Supervisor {
         }
         if self.bench_displays_required() {
             let bench = self.bench_state();
-            if let Err(error) = native_instruments::recording_display_gate(true, &bench) {
+            if native_instruments::recording_display_gate(true, &bench).is_err() {
                 self.ensure_bench_instruments_started();
-                return Err(error);
+                let refreshed = self.bench_state();
+                native_instruments::recording_display_gate(true, &refreshed)?;
             }
         }
         if expected_context.is_some_and(|context| snapshot.recording_context != *context) {
@@ -10996,7 +11089,10 @@ mod camera_configuration_supervisor_tests {
             .supervisor
             .start_recording("dark-gate.mcap".to_owned(), 50)
             .expect_err("unreachable bench instruments must block recording");
-        assert!(error.contains("Recording is blocked"), "{error}");
+        assert!(
+            error.contains("Recording blocked: bench displays not verified"),
+            "{error}"
+        );
         assert!(harness.receiver.try_recv().is_err());
     }
 
@@ -11122,7 +11218,10 @@ mod camera_configuration_supervisor_tests {
             .supervisor
             .start_recording("redarken.mcap".to_owned(), 50)
             .expect_err("restored displays must block until re-verified");
-        assert!(blocked.contains("Recording is blocked"), "{blocked}");
+        assert!(
+            blocked.contains("Recording blocked: bench displays not verified"),
+            "{blocked}"
+        );
         wait_for_bench_state(
             &harness.supervisor,
             native_instruments::InstrumentDisplayState::DarkConfirmed,
@@ -11132,6 +11231,174 @@ mod camera_configuration_supervisor_tests {
             .supervisor
             .start_recording("redarken.mcap".to_owned(), 50)
             .expect("re-darkened bench displays must admit recording");
+        assert!(matches!(
+            harness.receiver.try_recv(),
+            Ok(Control::StartRecording(_))
+        ));
+    }
+
+    fn scripted_wavegen_link_failing_first_off_then_succeeding() -> ScriptedInstrumentLink {
+        ScriptedInstrumentLink::new(vec![
+            ("*IDN?", vec!["Keysight Technologies,33521A,MY50002254,1.0"]),
+            (
+                "FUNCtion?",
+                vec!["SINusoid", "SINusoid", "SINusoid", "SINusoid"],
+            ),
+            ("FREQuency?", vec!["0.5", "0.5", "0.5", "0.5"]),
+            ("VOLTage?", vec!["0.36", "0.36", "0.36", "0.36"]),
+            ("VOLTage:OFFSet?", vec!["0.18", "0.18", "0.18", "0.18"]),
+            ("PHASe?", vec!["0", "0", "0", "0"]),
+            ("OUTPut?", vec!["0", "1", "1", "1"]),
+            ("OUTPut:SYNC?", vec!["1", "1", "1", "1"]),
+            ("DISPlay?", vec!["1", "0", "0", "0"]),
+            (
+                "SYSTem:ERRor?",
+                vec!["+0,No error", "+0,No error", "+0,No error", "+0,No error"],
+            ),
+        ])
+    }
+
+    fn scripted_scope_link_failing_first_off_then_succeeding() -> ScriptedInstrumentLink {
+        ScriptedInstrumentLink::new(vec![
+            (
+                "*IDN?",
+                vec!["Keysight Technologies,DSO-X 2024A,MY51290250,1.0"],
+            ),
+            (":CHANnel4:DISPlay?", vec!["1", "0", "0", "0"]),
+            (":CHANnel4:SCALe?", vec!["0.2", "0.5", "0.5", "0.5"]),
+            (":CHANnel4:COUPling?", vec!["DC", "DC", "DC", "DC"]),
+            (":TIMebase:SCALe?", vec!["0.5", "0.5", "0.5", "0.5"]),
+            (":DISPlay:INTensity:WAVeform?", vec!["75", "0", "0", "0"]),
+            (":DISPlay:LABel?", vec!["1", "0", "0", "0"]),
+        ])
+    }
+
+    fn wait_for_bench_failed(supervisor: &Supervisor) {
+        loop {
+            let bench = {
+                let instruments = supervisor
+                    .bench_instruments
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match instruments.as_ref() {
+                    Some(instruments) => instruments.state(),
+                    None => native_instruments::BenchInstrumentsUpdate::default(),
+                }
+            };
+            if matches!(
+                bench.wavegen_display,
+                native_instruments::InstrumentDisplayState::Failed { .. }
+            ) && matches!(
+                bench.scope_display,
+                native_instruments::InstrumentDisplayState::Failed { .. }
+            ) {
+                return;
+            }
+            let mut receiver = supervisor
+                .bench_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let receiver = receiver
+                .as_mut()
+                .expect("test bench updates receiver installed");
+            receiver.recv().expect("bench update event must arrive");
+        }
+    }
+
+    fn wait_for_bench_darkened(supervisor: &Supervisor) {
+        loop {
+            let bench = {
+                let instruments = supervisor
+                    .bench_instruments
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match instruments.as_ref() {
+                    Some(instruments) => instruments.state(),
+                    None => native_instruments::BenchInstrumentsUpdate::default(),
+                }
+            };
+            if bench.wavegen_display == native_instruments::InstrumentDisplayState::DarkConfirmed
+                && bench.scope_display
+                    == native_instruments::InstrumentDisplayState::BlankedConfirmed
+            {
+                return;
+            }
+            let mut receiver = supervisor
+                .bench_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let receiver = receiver
+                .as_mut()
+                .expect("test bench updates receiver installed");
+            receiver.recv().expect("bench update event must arrive");
+        }
+    }
+
+    #[test]
+    fn bench_state_surfaces_start_failure_instead_of_unknown() {
+        let supervisor = Supervisor::new();
+        supervisor.set_bench_start_failure(Some(
+            "bench instruments start thread could not be started".to_owned(),
+        ));
+        let state = supervisor.bench_state();
+        match state.wavegen_display {
+            native_instruments::InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("start thread"), "{message}");
+            }
+            other => panic!("expected wavegen Failed, got {other:?}"),
+        }
+        match state.scope_display {
+            native_instruments::InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("start thread"), "{message}");
+            }
+            other => panic!("expected scope Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_state_reports_starting_instead_of_unknown_when_required_without_handle() {
+        let supervisor = Supervisor::new();
+        *supervisor
+            .bench_displays_required
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        supervisor.bench_starting.store(true, Ordering::SeqCst);
+        let state = supervisor.bench_state();
+        match state.wavegen_display {
+            native_instruments::InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("starting"), "{message}");
+            }
+            other => panic!("expected wavegen Failed, got {other:?}"),
+        }
+        match state.scope_display {
+            native_instruments::InstrumentDisplayState::Failed { message } => {
+                assert!(message.contains("starting"), "{message}");
+            }
+            other => panic!("expected scope Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bench_sync_requeues_displays_off_after_failed_attempt() {
+        let harness = CalibratedRecordingHarness::new();
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(
+                scripted_wavegen_link_failing_first_off_then_succeeding(),
+            )),
+            Some(Box::new(
+                scripted_scope_link_failing_first_off_then_succeeding(),
+            )),
+        );
+        harness
+            .supervisor
+            .install_test_bench_instruments(instruments, updates);
+        wait_for_bench_failed(&harness.supervisor);
+        harness.supervisor.set_bench_displays_required(true);
+        wait_for_bench_darkened(&harness.supervisor);
+        harness
+            .supervisor
+            .start_recording("retry-after-failure.mcap".to_owned(), 50)
+            .expect("requeued displays off must verify and admit recording");
         assert!(matches!(
             harness.receiver.try_recv(),
             Ok(Control::StartRecording(_))

@@ -15,6 +15,7 @@ actions!(
         OpenOutputFolder,
         CloseWindow,
         CopyDiagnostics,
+        ToggleCommandPalette,
         ToggleEventView,
         TogglePreview,
         FitPreview,
@@ -198,6 +199,7 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::action("Copy Diagnostics", CopyDiagnostics),
         ]),
         Menu::new("View").items([
+            MenuItem::action("Command Palette", ToggleCommandPalette),
             MenuItem::action("Show Preview", ToggleEventView).checked(state.preview_visible()),
             MenuItem::action(state.preview_toggle_label(), TogglePreview)
                 .disabled(!state.preview_toggle_enabled()),
@@ -221,6 +223,7 @@ pub fn menus(state: &MenuState) -> Vec<Menu> {
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
+        KeyBinding::new("cmd-k", ToggleCommandPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-o", OpenRecording, None),
         KeyBinding::new("cmd-shift-c", OpenRecordingContext, None),
