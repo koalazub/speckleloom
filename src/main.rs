@@ -2058,6 +2058,7 @@ impl CaptureWindow {
                 cx.set_window_appearance(theme.appearance());
                 this.centre_view = centre_view;
                 this.sync_agent_bridge();
+                this.sync_bench_displays();
                 let snapshot = this.supervisor.snapshot();
                 this.sync_replay_panel(&snapshot, cx);
                 cx.notify();
@@ -2387,6 +2388,15 @@ impl CaptureWindow {
 
     fn preview_is_paused(&self) -> bool {
         self.command_state.preview_paused() == Some(true)
+    }
+
+    fn sync_bench_displays(&self) {
+        let required = self
+            .preferences
+            .lock()
+            .map(|preferences| preferences.darken_bench_displays())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().darken_bench_displays());
+        self.supervisor.set_bench_displays_required(required);
     }
 
     fn sync_agent_bridge(&mut self) {
@@ -5002,6 +5012,70 @@ impl Render for CaptureWindow {
                     p,
                 ))
         };
+        let event_metrics = {
+            let diagnostics = s.diagnostics.as_ref();
+            let acquisition = diagnostics.map(|diagnostics| &diagnostics.acquisition);
+            let preview = diagnostics.map(|diagnostics| &diagnostics.preview);
+            let event_rate_hz = acquisition
+                .and_then(|acquisition| acquisition.total_rate_hz)
+                .or(s.event_rate)
+                .filter(|rate_hz| rate_hz.is_finite() && *rate_hz >= 0.0);
+            let frame_sequence = preview
+                .and_then(|preview| preview.sequence)
+                .or_else(|| s.frame.as_ref().map(|frame| frame.sequence));
+            let frame_sensor_clock_us =
+                sensor_clock_us.or_else(|| s.frame.as_ref().map(|frame| frame.sensor_clock_us));
+            design_controls::pane("event-details", "Event details", p)
+                .pt_3()
+                .px_3()
+                .pb_3()
+                .gap_2()
+                .child(section_label("EVENT DETAILS", p))
+                .child(ui_design::label_value_row(
+                    "Rate",
+                    match event_rate_hz {
+                        Some(rate_hz) => format!("{rate_hz:.1} Hz"),
+                        None => "Unavailable".to_owned(),
+                    },
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Total events",
+                    display(acquisition.and_then(|acquisition| acquisition.total_events)),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Positive events",
+                    display(acquisition.and_then(|acquisition| acquisition.positive_events)),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Negative events",
+                    display(acquisition.and_then(|acquisition| acquisition.negative_events)),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Accumulation",
+                    match preview.and_then(|preview| preview.accumulation_ms) {
+                        Some(accumulation_ms) => format!("{accumulation_ms} ms"),
+                        None => "Unavailable".to_owned(),
+                    },
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Frame",
+                    display(frame_sequence),
+                    p,
+                ))
+                .child(ui_design::label_value_row(
+                    "Sensor clock",
+                    match frame_sensor_clock_us {
+                        Some(sensor_clock_us_value) => format!("{sensor_clock_us_value} µs"),
+                        None => "Unavailable".to_owned(),
+                    },
+                    p,
+                ))
+        };
         let piezo_canvas_frame = piezo_frame.clone();
         let piezo_bg = p.inset;
         let piezo_border = p.border;
@@ -5986,6 +6060,29 @@ impl Render for CaptureWindow {
             && !calibrated_active
             && !s.hot_pixel_calibration.is_current())
         .then_some("No current hot-pixel mask. Hot pixels stay unmasked in the recording.");
+        let bench_status = self.supervisor.bench_displays_required().then(|| {
+            let bench = self.supervisor.bench_state();
+            let token = |state: &native_instruments::InstrumentDisplayState| match state {
+                native_instruments::InstrumentDisplayState::Unknown => "unknown".to_owned(),
+                native_instruments::InstrumentDisplayState::Unreachable => {
+                    "unreachable over USB".to_owned()
+                }
+                native_instruments::InstrumentDisplayState::Failed { message } => {
+                    format!("failed: {message}")
+                }
+                native_instruments::InstrumentDisplayState::DarkConfirmed => {
+                    "dark confirmed".to_owned()
+                }
+                native_instruments::InstrumentDisplayState::BlankedConfirmed => {
+                    "blanked confirmed".to_owned()
+                }
+            };
+            format!(
+                "Bench displays: wavegen {}, scope {}.",
+                token(&bench.wavegen_display),
+                token(&bench.scope_display)
+            )
+        });
         let recording_controls =
             design_controls::titled_pane("recording-pane", "Recording", card_title("Recording"), p)
                 .child(recording_name_row)
@@ -5996,6 +6093,9 @@ impl Render for CaptureWindow {
                 })
                 .when_some(calibration_warning, |card, warning| {
                     card.child(quiet_caption(warning, p))
+                })
+                .when_some(bench_status, |card, status| {
+                    card.child(quiet_caption(status, p))
                 })
                 .child(
                     ui_design::action_row()
@@ -6135,6 +6235,27 @@ impl Render for CaptureWindow {
                 .any(|part| part.contains(warning.as_str()))
         {
             detail_parts.push(format!("Settings: {warning}"));
+        }
+        let recording_file_bytes = recording_file_size_bytes(
+            &s,
+            recording_phase,
+            self.command_state.recording_path().is_some(),
+        );
+        let recording_file_size_visible = matches!(
+            recording_phase,
+            Some(
+                capture_protocol::wire::RecordingPhase::Starting
+                    | capture_protocol::wire::RecordingPhase::Recording
+                    | capture_protocol::wire::RecordingPhase::Flushing
+                    | capture_protocol::wire::RecordingPhase::Completed
+                    | capture_protocol::wire::RecordingPhase::Failed
+            )
+        ) || recording_file_bytes.is_some();
+        if recording_file_size_visible {
+            detail_parts.push(format!(
+                "Recording file size: {}",
+                ui_design::format_binary_bytes(recording_file_bytes)
+            ));
         }
         let session_detail_text = detail_parts.join("\n");
         let session_details_available = !session_detail_text.is_empty() || s.diagnostics.is_some();
@@ -6552,6 +6673,11 @@ impl Render for CaptureWindow {
             "shell-left-rail",
             self.layout_observations.clone(),
         );
+        let (show_event_details, show_contact_details) = match self.centre_view {
+            CentreView::Events => (true, false),
+            CentreView::Split => (true, true),
+            CentreView::Piezo => (false, true),
+        };
         let mut right_rail = div()
             .id("shell-right-rail")
             .debug_selector(|| "shell-right-rail".to_owned())
@@ -6593,7 +6719,8 @@ impl Render for CaptureWindow {
                             }),
                     ),
             )
-            .child(piezo_metrics)
+            .when(show_event_details, |rail| rail.child(event_metrics))
+            .when(show_contact_details, |rail| rail.child(piezo_metrics))
             .when(developer_mode, |rail| {
                 rail.child(
                     design_controls::pane("telemetry-section", "Telemetry", p)
@@ -6947,6 +7074,27 @@ fn display<T: std::fmt::Display>(value: Option<T>) -> String {
     value
         .map(|value| value.to_string())
         .unwrap_or_else(|| "Unavailable".into())
+}
+
+fn recording_file_size_bytes(
+    snapshot: &Snapshot,
+    recording_phase: Option<capture_protocol::wire::RecordingPhase>,
+    has_recording_path: bool,
+) -> Option<u64> {
+    snapshot
+        .diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.recording.bytes_written)
+        .or_else(|| {
+            (matches!(
+                recording_phase,
+                Some(
+                    capture_protocol::wire::RecordingPhase::Completed
+                        | capture_protocol::wire::RecordingPhase::Failed
+                )
+            ) && has_recording_path)
+                .then_some(snapshot.output_bytes)
+        })
 }
 
 fn telemetry_details_label(showing: bool) -> &'static str {
@@ -7516,7 +7664,8 @@ fn button_toned(
 #[cfg(test)]
 mod copy_tests {
     use super::{
-        Snapshot, command_error_recovery, recording_context_summary, session_details_label,
+        Snapshot, command_error_recovery, recording_context_summary, recording_file_size_bytes,
+        session_details_label,
     };
     use crate::capture_protocol::wire::RecordingPhase;
     use crate::recording_presentation::recording_summary;
@@ -7579,6 +7728,97 @@ mod copy_tests {
         );
         assert!(command_error_recovery("Preview command rejected").contains("Restart the preview"));
         assert!(command_error_recovery("Unexpected failure").contains("Try again"));
+    }
+
+    #[test]
+    fn recording_file_size_stays_unknown_until_bytes_are_reported() {
+        fn snapshot_with_bytes(bytes: Option<u64>, output_bytes: u64) -> Snapshot {
+            Snapshot {
+                output_bytes,
+                diagnostics: Some(crate::capture_protocol::Diagnostics {
+                    acquisition: crate::capture_protocol::AcquisitionDiagnostics {
+                        sensor_clock_us: None,
+                        total_events: None,
+                        positive_events: None,
+                        negative_events: None,
+                        total_rate_hz: None,
+                        positive_rate_hz: None,
+                        negative_rate_hz: None,
+                        backlog: None,
+                        dropped_packets: None,
+                        dropped_packets_available: false,
+                        delivery_latency_ms: None,
+                        driver_status_available: false,
+                    },
+                    recording: crate::capture_protocol::RecordingDiagnostics {
+                        phase: Some(RecordingPhase::Recording),
+                        path: None,
+                        bytes_written: bytes,
+                        events_written: None,
+                        triggers_written: None,
+                        queue_bytes: None,
+                        finalized: false,
+                        error: None,
+                        outcome: crate::capture_protocol::wire::RecordingOutcome::Unknown,
+                        raw_evidence: Default::default(),
+                        derived_mcap: Default::default(),
+                    },
+                    preview: crate::capture_protocol::PreviewDiagnostics {
+                        sequence: None,
+                        fps: None,
+                        accumulation_ms: None,
+                        paused: false,
+                        skipped_batches: None,
+                        processing_ms: None,
+                        display_adjustment: None,
+                    },
+                    visualization: crate::capture_protocol::VisualizationDiagnostics {
+                        phase: None,
+                        sampled_events: None,
+                        skipped_batches: None,
+                        queue_bytes: None,
+                        error: None,
+                    },
+                    session_generation: 1,
+                    diagnostic_sequence: 1,
+                    piezo: Default::default(),
+                }),
+                ..Snapshot::default()
+            }
+        }
+
+        let unknown = Snapshot {
+            output_bytes: 999,
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            recording_file_size_bytes(&unknown, Some(RecordingPhase::Recording), true),
+            None
+        );
+        assert_eq!(
+            recording_file_size_bytes(&unknown, Some(RecordingPhase::Completed), false),
+            None
+        );
+        assert_eq!(
+            recording_file_size_bytes(&unknown, Some(RecordingPhase::Completed), true),
+            Some(999)
+        );
+        assert_eq!(
+            recording_file_size_bytes(
+                &snapshot_with_bytes(Some(0), 999),
+                Some(RecordingPhase::Recording),
+                true
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            recording_file_size_bytes(
+                &snapshot_with_bytes(Some(1_536), 999),
+                Some(RecordingPhase::Recording),
+                true
+            ),
+            Some(1_536)
+        );
     }
 }
 
@@ -8169,6 +8409,7 @@ fn main() {
                     }
                     view.start_camera_discovery(cx);
                     view.sync_agent_bridge();
+                    view.sync_bench_displays();
                     view.spawn_bridge_pump(cx);
                     let native_jobs = view.replay_analysis.read(cx).native_jobs();
                     *startup_cleanup.borrow_mut() = Some(ShutdownCleanup::new(

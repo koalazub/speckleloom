@@ -679,7 +679,7 @@ impl ServerHandler for PropheseeMcpServer {
 mod tests {
     use super::*;
     use crate::agent_bridge::{
-        BridgeAcquisitionSnapshot, BridgeAppSnapshot, BridgeCommandOutcome,
+        BridgeAcquisitionSnapshot, BridgeAppSnapshot, BridgeBenchSnapshot, BridgeCommandOutcome,
         BridgeConfigurationSnapshot, BridgeHotPixelCalibrationStatus,
         BridgeHotPixelCalibrationUnavailableReason, BridgeHotPixelLifecycle,
         BridgeHotPixelSnapshot, BridgePhase, BridgePiezoPhase, BridgePiezoSnapshot,
@@ -783,6 +783,7 @@ mod tests {
                         reason: BridgeHotPixelCalibrationUnavailableReason::NoBaseline,
                     },
                 },
+                bench: BridgeBenchSnapshot::default(),
                 discovery: None,
                 paint: None,
             },

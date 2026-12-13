@@ -11,6 +11,7 @@ members = [
     "crates/native-stream-types",
     "crates/native-camera",
     "crates/native-piezo",
+    "crates/native-instruments",
     "crates/native-preview",
     "crates/native-recording",
     "crates/native-raw-evt3",
@@ -32,6 +33,7 @@ mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"
 native-stream-types = { path = "crates/native-stream-types" }
 native-camera = { path = "crates/native-camera" }
+native-instruments = { path = "crates/native-instruments" }
 native-piezo = { path = "crates/native-piezo" }
 native-preview = { path = "crates/native-preview" }
 native-raw-evt3 = { path = "crates/native-raw-evt3" }

@@ -316,7 +316,7 @@ impl Render for TelemetryPanel {
                 [(
                     "written-size",
                     "Bytes written",
-                    format_compact_bytes(recording.and_then(|value| value.bytes_written)),
+                    ui_design::format_binary_bytes(recording.and_then(|value| value.bytes_written)),
                 )],
                 palette,
             ),
@@ -883,24 +883,6 @@ fn format_compact_count(value: Option<u64>) -> String {
 
 fn format_event_count(value: Option<u64>) -> String {
     with_unit(format_compact_count(value), "events")
-}
-
-fn format_compact_bytes(value: Option<u64>) -> String {
-    let Some(value) = value else {
-        return "Unavailable".into();
-    };
-    const UNITS: [(u64, &str); 6] = [
-        (1_000, "kB"),
-        (1_000_000, "MB"),
-        (1_000_000_000, "GB"),
-        (1_000_000_000_000, "TB"),
-        (1_000_000_000_000_000, "PB"),
-        (1_000_000_000_000_000_000, "EB"),
-    ];
-    if value < 1_000 {
-        return format!("{value} B");
-    }
-    format_compact_magnitude(value, &UNITS)
 }
 
 fn format_compact_magnitude(value: u64, units: &[(u64, &str)]) -> String {
@@ -1605,9 +1587,9 @@ mod tests {
         assert_eq!(with_unit("1".into(), "bytes"), "1 byte");
         assert_eq!(with_unit("2".into(), "bytes"), "2 bytes");
         assert_eq!(format_compact_count(Some(999_999)), "1.0 M");
-        assert_eq!(format_compact_bytes(Some(0)), "0 B");
-        assert_eq!(format_compact_bytes(Some(4096)), "4.1 kB");
-        assert_eq!(format_compact_bytes(None), "Unavailable");
+        assert_eq!(ui_design::format_binary_bytes(Some(0)), "0 B");
+        assert_eq!(ui_design::format_binary_bytes(Some(4096)), "4 KiB");
+        assert_eq!(ui_design::format_binary_bytes(None), "Unavailable");
     }
 
     #[test]

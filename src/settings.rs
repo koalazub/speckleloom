@@ -21,11 +21,12 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub const MIN_ACCUMULATION_MS: u32 = 1;
 pub const MAX_ACCUMULATION_MS: u32 = 2_000;
 pub const DEFAULT_ACCUMULATION_MS: u32 = 50;
-const SETTINGS_GROUPS: [(&str, &str); 5] = [
+const SETTINGS_GROUPS: [(&str, &str); 6] = [
     ("settings-group-startup", "Startup"),
     ("settings-group-recordings", "Recordings"),
     ("settings-group-preview", "Preview"),
     ("settings-group-playback", "Playback shortcuts"),
+    ("settings-group-bench", "Bench instruments"),
     ("settings-group-developer", "Developer"),
 ];
 
@@ -230,6 +231,7 @@ pub struct Settings {
     playback_shortcuts: PlaybackShortcuts,
     developer_mode: bool,
     default_centre_view: CentreView,
+    darken_bench_displays: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -243,6 +245,7 @@ pub struct SettingsChanges {
     pub playback_shortcuts: Option<PlaybackShortcuts>,
     pub developer_mode: Option<bool>,
     pub default_centre_view: Option<CentreView>,
+    pub darken_bench_displays: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -306,6 +309,7 @@ impl Default for Settings {
             playback_shortcuts: PlaybackShortcuts::default(),
             developer_mode: false,
             default_centre_view: CentreView::Events,
+            darken_bench_displays: false,
         }
     }
 }
@@ -360,6 +364,10 @@ impl Settings {
         self.default_centre_view
     }
 
+    pub fn darken_bench_displays(&self) -> bool {
+        self.darken_bench_displays
+    }
+
     pub fn changed(&self, changes: SettingsChanges) -> Result<Self, String> {
         let mut candidate = self.clone();
         if let Some(ms) = changes.accumulation_ms {
@@ -388,6 +396,9 @@ impl Settings {
         }
         if let Some(view) = changes.default_centre_view {
             candidate.default_centre_view = view;
+        }
+        if let Some(darken) = changes.darken_bench_displays {
+            candidate.darken_bench_displays = darken;
         }
         candidate.validate()?;
         Ok(candidate)
@@ -494,6 +505,16 @@ impl Settings {
                                 path: path.to_path_buf(),
                                 line: line_number,
                                 reason: format!("invalid developer_mode: {error}"),
+                            })?;
+                }
+                "darken_bench_displays" => {
+                    settings.darken_bench_displays =
+                        value
+                            .parse()
+                            .map_err(|error| SettingsLoadError::Malformed {
+                                path: path.to_path_buf(),
+                                line: line_number,
+                                reason: format!("invalid darken_bench_displays: {error}"),
                             })?;
                 }
                 "default_centre_view" => {
@@ -636,7 +657,7 @@ impl Settings {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create settings directory: {e}"))?;
         let mut body = format!(
-            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\n",
+            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\ndarken_bench_displays={}\n",
             escape(&self.output_dir.to_string_lossy()),
             self.accumulation_ms,
             self.fit_to_window,
@@ -644,7 +665,8 @@ impl Settings {
             self.window_size.config_value(),
             self.theme.config_value(),
             self.developer_mode,
-            self.default_centre_view.config_value()
+            self.default_centre_view.config_value(),
+            self.darken_bench_displays
         );
         for (action, bindings) in self.playback_shortcuts.config_pairs() {
             body.push_str(&format!("shortcut.{action}={bindings}\n"));
@@ -1108,6 +1130,19 @@ impl SettingsWindow {
         }
     }
 
+    fn update_darken_bench_displays(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
+        if let Err(error) = self.apply(
+            SettingsChanges {
+                darken_bench_displays: Some(enabled),
+                ..Default::default()
+            },
+            cx,
+        ) {
+            self.note(error);
+            cx.notify();
+        }
+    }
+
     fn update_developer_mode(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
         if let Err(error) = self.apply(
             SettingsChanges {
@@ -1461,11 +1496,13 @@ impl Render for SettingsWindow {
             (recordings_id, recordings_title),
             (preview_id, preview_title),
             (playback_id, playback_title),
+            (bench_id, bench_title),
             (developer_id, developer_title),
         ] = SETTINGS_GROUPS;
         let message_is_error = self.status.is_error();
         let fit_selected = value.fit_to_window;
         let developer_selected = value.developer_mode;
+        let bench_displays_selected = value.darken_bench_displays;
         let output_path = value.output_dir.display().to_string();
         let copy_path = output_path.clone();
         let output_path_label = output_path_accessibility_label(&value.output_dir);
@@ -1991,6 +2028,27 @@ impl Render for SettingsWindow {
                     }),
             )
             .child(
+                group_card(bench_id, bench_title, "◐", p.secondary, p).child(labelled_row(
+                    "◐",
+                    p.secondary,
+                    "Darken bench displays",
+                    Some(
+                        "Turns the waveform generator display off and blanks the oscilloscope channel 4 trace over USB. Recording waits until both instruments verify, and the captured display settings are restored when the recording finishes. LEDs and the scope graticule stay lit."
+                            .to_owned(),
+                    ),
+                    p,
+                    toggle_switch(
+                        "darken-bench-displays-toggle",
+                        "Darken bench displays",
+                        "Darkens the waveform generator and blanks oscilloscope channel 4 over USB; recording waits for verification.",
+                        p,
+                        bench_displays_selected,
+                        move |this, cx| this.update_darken_bench_displays(!bench_displays_selected, cx),
+                        &*cx,
+                    ),
+                )),
+            )
+            .child(
                 group_card(developer_id, developer_title, "⌥", p.danger, p).child(
                     labelled_row(
                         "⌥",
@@ -2263,6 +2321,7 @@ mod tests {
             fit_to_window: false,
             window_size: WindowSize::Compact,
             developer_mode: true,
+            darken_bench_displays: true,
             ..Default::default()
         };
         expected.save_to(&path).unwrap();

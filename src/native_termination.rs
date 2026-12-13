@@ -496,7 +496,7 @@ impl CleanupResult {
 }
 
 pub(crate) enum ShutdownStart {
-    Wait(ShutdownWait),
+    Wait(Box<ShutdownWait>),
     Deferred { generation: u64 },
     Immediate { generation: u64 },
     AlreadySettled,
@@ -584,7 +584,7 @@ impl ShutdownCleanup {
                     eprintln!("Native shutdown could not request job cancellation: {error}");
                 }
                 let completion = self.coordinator.borrow().completion_sink();
-                ShutdownStart::Wait(ShutdownWait {
+                ShutdownStart::Wait(Box::new(ShutdownWait {
                     generation,
                     timeout,
                     supervisor: self.supervisor.clone(),
@@ -592,7 +592,7 @@ impl ShutdownCleanup {
                     jobs: self.jobs.clone(),
                     job_subscription,
                     completion,
-                })
+                }))
             }
             ShutdownAdmission::Waiting { generation } => ShutdownStart::Deferred { generation },
             ShutdownAdmission::Approved => ShutdownStart::AlreadySettled,

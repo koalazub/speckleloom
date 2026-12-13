@@ -105,6 +105,37 @@ pub fn rem_size_for_width(viewport_width: f32) -> Pixels {
     px((viewport_width / 75.0).clamp(14.0, 16.0))
 }
 
+pub fn format_binary_bytes(value: Option<u64>) -> String {
+    let Some(value) = value else {
+        return "Unavailable".into();
+    };
+    if value < 1_024 {
+        return format!("{value} B");
+    }
+    const UNITS: [(u64, &str); 4] = [
+        (1 << 10, "KiB"),
+        (1 << 20, "MiB"),
+        (1 << 30, "GiB"),
+        (1 << 40, "TiB"),
+    ];
+    let mut unit_index = UNITS
+        .iter()
+        .rposition(|(threshold, _)| value >= *threshold)
+        .unwrap_or(0);
+    let mut scaled = value as f64 / UNITS[unit_index].0 as f64;
+    if scaled >= 1_023.5 && unit_index + 1 < UNITS.len() {
+        unit_index += 1;
+        scaled = value as f64 / UNITS[unit_index].0 as f64;
+    }
+    if scaled >= 100.0 {
+        format!("{scaled:.0} {}", UNITS[unit_index].1)
+    } else {
+        let text = format!("{scaled:.1}");
+        let text = text.strip_suffix(".0").unwrap_or(&text);
+        format!("{text} {}", UNITS[unit_index].1)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShellLayout {
     pub rails: bool,
@@ -951,6 +982,28 @@ mod tests {
             assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
             assert!(actions.primary.is_enabled());
         }
+    }
+
+    #[test]
+    fn binary_byte_size_scales_by_1024_with_bounded_precision() {
+        assert_eq!(format_binary_bytes(None), "Unavailable");
+        assert_eq!(format_binary_bytes(Some(0)), "0 B");
+        assert_eq!(format_binary_bytes(Some(1)), "1 B");
+        assert_eq!(format_binary_bytes(Some(1_023)), "1023 B");
+        assert_eq!(format_binary_bytes(Some(1_024)), "1 KiB");
+        assert_eq!(format_binary_bytes(Some(1_536)), "1.5 KiB");
+        assert_eq!(format_binary_bytes(Some(10_240)), "10 KiB");
+        assert_eq!(format_binary_bytes(Some(10_752)), "10.5 KiB");
+        assert_eq!(format_binary_bytes(Some(102_400)), "100 KiB");
+        assert_eq!(format_binary_bytes(Some(1_048_576)), "1 MiB");
+        assert_eq!(format_binary_bytes(Some(1_572_864)), "1.5 MiB");
+        assert_eq!(format_binary_bytes(Some((1_024 * 1_024) - 1)), "1 MiB");
+        assert_eq!(format_binary_bytes(Some(1_073_741_824)), "1 GiB");
+        assert_eq!(format_binary_bytes(Some(1_610_612_736)), "1.5 GiB");
+        assert_eq!(format_binary_bytes(Some(1_073_741_823)), "1 GiB");
+        assert_eq!(format_binary_bytes(Some(5_368_709_120)), "5 GiB");
+        assert_eq!(format_binary_bytes(Some(549_755_813_888)), "512 GiB");
+        assert_eq!(format_binary_bytes(Some(1_099_511_627_776)), "1 TiB");
     }
 
     #[test]

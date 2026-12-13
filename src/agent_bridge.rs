@@ -303,6 +303,39 @@ pub struct BridgePiezoSnapshot {
     pub latest: Option<BridgePiezoSignalStats>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeInstrumentDisplay {
+    #[default]
+    Unknown,
+    Unreachable,
+    Failed {
+        message: String,
+    },
+    DarkConfirmed,
+    BlankedConfirmed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgeBenchAttribute {
+    pub attribute_id: String,
+    pub label: String,
+    pub unit: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BridgeBenchInstrumentSnapshot {
+    pub display: BridgeInstrumentDisplay,
+    pub attributes: Option<Vec<BridgeBenchAttribute>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BridgeBenchSnapshot {
+    pub displays_required: bool,
+    pub wavegen: BridgeBenchInstrumentSnapshot,
+    pub scope: BridgeBenchInstrumentSnapshot,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgeApplyStatus {
     NotRequested,
@@ -694,6 +727,7 @@ pub struct BridgeSnapshot {
     pub recent_diagnostics: BridgeRecentDiagnostics,
     pub replay: BridgeReplaySnapshot,
     pub hot_pixel: BridgeHotPixelSnapshot,
+    pub bench: BridgeBenchSnapshot,
     pub discovery: Option<CachedDiscovery>,
     pub paint: Option<PaintEvidence>,
 }
@@ -703,6 +737,7 @@ impl BridgeSnapshot {
         snapshot: &Snapshot,
         discovery: Option<CachedDiscovery>,
         paint: Option<PaintEvidence>,
+        bench: BridgeBenchSnapshot,
     ) -> Self {
         Self {
             app: bridge_app(snapshot),
@@ -721,6 +756,7 @@ impl BridgeSnapshot {
                     .map(|ready| ready.generation.0),
             },
             hot_pixel: bridge_hot_pixel(snapshot),
+            bench,
             discovery,
             paint,
         }
@@ -1087,6 +1123,71 @@ fn bridge_piezo(snapshot: &Snapshot) -> BridgePiezoSnapshot {
         port,
         samples_received,
         latest,
+    }
+}
+
+fn bridge_instrument_display(
+    state: &native_instruments::InstrumentDisplayState,
+) -> BridgeInstrumentDisplay {
+    match state {
+        native_instruments::InstrumentDisplayState::Unknown => BridgeInstrumentDisplay::Unknown,
+        native_instruments::InstrumentDisplayState::Unreachable => {
+            BridgeInstrumentDisplay::Unreachable
+        }
+        native_instruments::InstrumentDisplayState::Failed { message } => {
+            BridgeInstrumentDisplay::Failed {
+                message: message.clone(),
+            }
+        }
+        native_instruments::InstrumentDisplayState::DarkConfirmed => {
+            BridgeInstrumentDisplay::DarkConfirmed
+        }
+        native_instruments::InstrumentDisplayState::BlankedConfirmed => {
+            BridgeInstrumentDisplay::BlankedConfirmed
+        }
+    }
+}
+
+fn bridge_bench_instrument(
+    kind: native_instruments::InstrumentKind,
+    display: &native_instruments::InstrumentDisplayState,
+    snapshot: &Option<native_instruments::InstrumentSnapshot>,
+) -> BridgeBenchInstrumentSnapshot {
+    let attributes = snapshot.as_ref().map(|snapshot| {
+        native_instruments::registry_for(kind)
+            .iter()
+            .filter_map(|definition| {
+                snapshot
+                    .get(&definition.id)
+                    .map(|value| BridgeBenchAttribute {
+                        attribute_id: definition.id.token().to_owned(),
+                        label: definition.label.to_owned(),
+                        unit: definition.unit.to_owned(),
+                        value: native_instruments::format_attribute_value(value),
+                    })
+            })
+            .collect::<Vec<_>>()
+    });
+    BridgeBenchInstrumentSnapshot {
+        display: bridge_instrument_display(display),
+        attributes,
+    }
+}
+
+fn bridge_bench(supervisor: &Supervisor) -> BridgeBenchSnapshot {
+    let update = supervisor.bench_state();
+    BridgeBenchSnapshot {
+        displays_required: supervisor.bench_displays_required(),
+        wavegen: bridge_bench_instrument(
+            native_instruments::InstrumentKind::WaveformGenerator,
+            &update.wavegen_display,
+            &update.wavegen_snapshot,
+        ),
+        scope: bridge_bench_instrument(
+            native_instruments::InstrumentKind::Oscilloscope,
+            &update.scope_display,
+            &update.scope_snapshot,
+        ),
     }
 }
 
@@ -1703,7 +1804,7 @@ fn publish_snapshot(supervisor: &Supervisor, state: &Arc<Mutex<BridgeState>>) {
         .diagnostics
         .as_ref()
         .and_then(|diagnostics| diagnostics.acquisition.sensor_clock_us);
-    let dto = BridgeSnapshot::from_snapshot(&snapshot, discovery, paint);
+    let dto = BridgeSnapshot::from_snapshot(&snapshot, discovery, paint, bridge_bench(supervisor));
     let mut envelope = BridgeSnapshotEnvelope {
         bridge_sequence,
         harvested_wall_clock_unix_ms,
@@ -2113,7 +2214,12 @@ mod tests {
 
     #[test]
     fn dto_extraction_preserves_unknowns_and_piezo_stats() {
-        let absent = BridgeSnapshot::from_snapshot(&Snapshot::default(), None, None);
+        let absent = BridgeSnapshot::from_snapshot(
+            &Snapshot::default(),
+            None,
+            None,
+            BridgeBenchSnapshot::default(),
+        );
         assert_eq!(absent.app.phase, BridgePhase::Idle);
         assert_eq!(absent.acquisition.sensor_clock_us, None);
         assert!(!absent.acquisition.dropped_packets_available);
@@ -2129,7 +2235,12 @@ mod tests {
         assert_eq!(absent.replay.generation, None);
         assert_eq!(absent.hot_pixel.latest_report, None);
 
-        let present = BridgeSnapshot::from_snapshot(&sample_snapshot(), None, None);
+        let present = BridgeSnapshot::from_snapshot(
+            &sample_snapshot(),
+            None,
+            None,
+            BridgeBenchSnapshot::default(),
+        );
         assert_eq!(present.app.phase, BridgePhase::Running);
         assert_eq!(present.acquisition.sensor_clock_us, Some(123));
         assert_eq!(

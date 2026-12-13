@@ -185,6 +185,27 @@ fn mount(
     })
 }
 
+fn displayed_recording_name(view: &CaptureWindow) -> String {
+    let snapshot = view.supervisor.snapshot();
+    let active = matches!(
+        snapshot.phase,
+        Phase::Starting | Phase::Running | Phase::Stopping
+    );
+    let recording_file = view
+        .command_state
+        .recording_path()
+        .and_then(|path| Path::new(path).file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    crate::recording_presentation::RecordingPresentation::from_state(
+        view.command_state.recording_phase(),
+        active,
+        recording_file.as_deref(),
+        view.pending_recording_path.as_deref(),
+        "Trials",
+    )
+    .name
+}
+
 #[gpui::test]
 async fn recording_replaces_the_camera_chips_and_stacks_its_status_above_actions(
     cx: &mut TestAppContext,
@@ -282,6 +303,151 @@ async fn recording_replaces_the_camera_chips_and_stacks_its_status_above_actions
 }
 
 #[gpui::test]
+async fn pending_recording_rename_updates_displayed_name_before_recording(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    let diagnostics = capture_protocol::Diagnostics {
+        acquisition: capture_protocol::AcquisitionDiagnostics {
+            sensor_clock_us: Some(2_000_000),
+            total_events: Some(1_000_000),
+            positive_events: Some(500_000),
+            negative_events: Some(500_000),
+            total_rate_hz: Some(10_000.0),
+            positive_rate_hz: Some(5_000.0),
+            negative_rate_hz: Some(5_000.0),
+            backlog: Some(0),
+            dropped_packets: Some(0),
+            dropped_packets_available: true,
+            delivery_latency_ms: Some(1.0),
+            driver_status_available: true,
+        },
+        recording: capture_protocol::RecordingDiagnostics {
+            phase: Some(capture_protocol::wire::RecordingPhase::Completed),
+            path: Some("/captures/previous.mcap".into()),
+            bytes_written: Some(1_536),
+            events_written: Some(1_000),
+            triggers_written: Some(0),
+            queue_bytes: Some(0),
+            finalized: true,
+            error: None,
+            outcome: capture_protocol::wire::RecordingOutcome::Completed,
+            raw_evidence: Default::default(),
+            derived_mcap: Default::default(),
+        },
+        preview: capture_protocol::PreviewDiagnostics {
+            sequence: Some(1),
+            fps: Some(60.0),
+            accumulation_ms: Some(50),
+            paused: false,
+            skipped_batches: Some(0),
+            processing_ms: Some(1.0),
+            display_adjustment: None,
+        },
+        visualization: capture_protocol::VisualizationDiagnostics {
+            phase: None,
+            sampled_events: Some(0),
+            skipped_batches: Some(0),
+            queue_bytes: Some(0),
+            error: None,
+        },
+        session_generation: 1,
+        diagnostic_sequence: 1,
+        piezo: Default::default(),
+    };
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics),
+        frame: Some(frame(1)),
+        output_bytes: 1_536,
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let output_dir = directory.path().to_path_buf();
+    capture.update(window_cx, |view, cx| {
+        let mut preferences = view
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(changed) = preferences.changed(crate::settings::SettingsChanges {
+            output_dir: Some(output_dir.clone()),
+            ..Default::default()
+        }) {
+            *preferences = changed;
+        }
+        let snapshot = view.supervisor.snapshot();
+        view.command_state.reconcile(&snapshot);
+        cx.notify();
+    });
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_000.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.command_state.recording_phase()),
+        Some(capture_protocol::wire::RecordingPhase::Completed)
+    );
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| displayed_recording_name(view)),
+        "previous.mcap"
+    );
+
+    window_cx.update(|window, app| {
+        capture.update(app, |view, cx| {
+            view.begin_pending_recording_name(window, cx)
+        });
+    });
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.inline_name_edit
+            .is_editing(super::inline_name_edit::InlineNameTarget::NextRecording)
+    }));
+    capture.update(window_cx, |view, cx| view.cancel_inline_name(cx));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| displayed_recording_name(view)),
+        "previous.mcap"
+    );
+    assert!(capture.read_with(window_cx, |view, _| view.pending_recording_path.is_none()));
+
+    window_cx.update(|window, app| {
+        capture.update(app, |view, cx| {
+            view.begin_pending_recording_name(window, cx)
+        });
+    });
+    capture.update(window_cx, |view, cx| {
+        view.commit_inline_name("renamed-next".into(), cx)
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.command_state.recording_phase()),
+        Some(capture_protocol::wire::RecordingPhase::Completed)
+    );
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.pending_recording_path.clone()),
+        Some(output_dir.join("renamed-next.mcap"))
+    );
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| displayed_recording_name(view)),
+        "renamed-next.mcap"
+    );
+
+    window_cx.update(|window, app| {
+        capture.update(app, |view, cx| {
+            view.begin_pending_recording_name(window, cx)
+        });
+    });
+    capture.update(window_cx, |view, cx| view.cancel_inline_name(cx));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| displayed_recording_name(view)),
+        "renamed-next.mcap"
+    );
+}
+
+#[gpui::test]
 async fn shell_stays_inside_the_minimum_window_size(cx: &mut TestAppContext) {
     let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
     let handle = window_cx.windows()[0];
@@ -301,7 +467,7 @@ async fn shell_stays_inside_the_minimum_window_size(cx: &mut TestAppContext) {
         "centre-view-events",
         "centre-view-split",
         "centre-view-piezo",
-        "piezo-metrics",
+        "event-details",
     ] {
         let bounds = window_cx
             .debug_bounds(selector)
@@ -367,6 +533,85 @@ async fn split_view_stacks_event_and_piezo_panes_without_overlap(cx: &mut TestAp
     assert!(
         f32::from(piezo_full.size.height) >= f32::from(outer_full.size.height) - 6.0,
         "contact view piezo pane fills the preview area"
+    );
+}
+
+#[gpui::test]
+async fn right_rail_sections_follow_centre_view(cx: &mut TestAppContext) {
+    let (capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.centre_view),
+        super::CentreView::Events
+    );
+    assert!(
+        window_cx.debug_bounds("event-details").is_some(),
+        "event details visible in Events centre view"
+    );
+    assert!(
+        window_cx.debug_bounds("piezo-metrics").is_none(),
+        "contact section hidden in Events centre view"
+    );
+
+    let split = window_cx
+        .debug_bounds("centre-view-split")
+        .expect("split view toggle");
+    window_cx.simulate_click(split.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.centre_view),
+        super::CentreView::Split
+    );
+    let event_details = window_cx
+        .debug_bounds("event-details")
+        .expect("event details visible in Split centre view");
+    let piezo_metrics = window_cx
+        .debug_bounds("piezo-metrics")
+        .expect("contact section visible in Split centre view");
+    assert!(
+        f32::from(event_details.origin.y) < f32::from(piezo_metrics.origin.y),
+        "event details stack above contact in Split centre view"
+    );
+
+    let contact = window_cx
+        .debug_bounds("centre-view-piezo")
+        .expect("contact view toggle");
+    window_cx.simulate_click(contact.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.centre_view),
+        super::CentreView::Piezo
+    );
+    assert!(
+        window_cx.debug_bounds("event-details").is_none(),
+        "event details hidden in Contact centre view"
+    );
+    assert!(
+        window_cx.debug_bounds("piezo-metrics").is_some(),
+        "contact section visible in Contact centre view"
+    );
+
+    let events = window_cx
+        .debug_bounds("centre-view-events")
+        .expect("events view toggle");
+    window_cx.simulate_click(events.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.centre_view),
+        super::CentreView::Events
+    );
+    assert!(
+        window_cx.debug_bounds("event-details").is_some(),
+        "event details visible again after switching back to Events at runtime"
+    );
+    assert!(
+        window_cx.debug_bounds("piezo-metrics").is_none(),
+        "contact section hidden again after switching back to Events at runtime"
     );
 }
 

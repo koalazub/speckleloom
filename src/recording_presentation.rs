@@ -34,21 +34,27 @@ impl RecordingPresentation {
             phase,
             Some(RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing)
         );
-        let name = match (phase, recording_file) {
-            (
-                Some(
-                    RecordingPhase::Starting
-                    | RecordingPhase::Recording
-                    | RecordingPhase::Flushing
-                    | RecordingPhase::Completed
-                    | RecordingPhase::Failed,
-                ),
-                Some(file),
-            ) => file.to_owned(),
-            _ => pending
-                .and_then(Path::file_name)
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Automatic name".into()),
+        let pending_name = pending
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        let recorded_name = match phase {
+            Some(
+                RecordingPhase::Starting
+                | RecordingPhase::Recording
+                | RecordingPhase::Flushing
+                | RecordingPhase::Completed
+                | RecordingPhase::Failed,
+            ) => recording_file.map(str::to_owned),
+            _ => None,
+        };
+        let name = if editable {
+            pending_name
+                .or(recorded_name)
+                .unwrap_or_else(|| "Automatic name".into())
+        } else {
+            recorded_name
+                .or(pending_name)
+                .unwrap_or_else(|| "Automatic name".into())
         };
         let context = if pending.is_some() && editable {
             "Chosen for the next recording".to_owned()
@@ -239,7 +245,36 @@ mod tests {
             None,
             "Trials",
         );
+        assert_eq!(completed.name, "saved.mcap");
         assert_eq!(completed.tone, RecordingTone::Success);
+        let completed_with_pending = RecordingPresentation::from_state(
+            Some(RecordingPhase::Completed),
+            false,
+            Some("saved.mcap"),
+            Some(Path::new("/tmp/next.mcap")),
+            "Trials",
+        );
+        assert_eq!(completed_with_pending.name, "next.mcap");
+        assert_eq!(
+            completed_with_pending.context,
+            "Chosen for the next recording"
+        );
+        let failed_with_pending = RecordingPresentation::from_state(
+            Some(RecordingPhase::Failed),
+            false,
+            Some("failed.mcap"),
+            Some(Path::new("/tmp/retry.mcap")),
+            "Trials",
+        );
+        assert_eq!(failed_with_pending.name, "retry.mcap");
+        let recording_with_pending = RecordingPresentation::from_state(
+            Some(RecordingPhase::Recording),
+            true,
+            Some("live.mcap"),
+            Some(Path::new("/tmp/next.mcap")),
+            "Trials",
+        );
+        assert_eq!(recording_with_pending.name, "live.mcap");
         let failed = RecordingPresentation::from_state(
             Some(RecordingPhase::Failed),
             false,

@@ -4294,6 +4294,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-instruments"
+version = "0.1.0"
+dependencies = [
+ "rusb",
+]
+
+[[package]]
 name = "native-piezo"
 version = "0.1.0"
 dependencies = [
@@ -5501,6 +5508,7 @@ dependencies = [
  "mcap",
  "memmap2",
  "native-camera",
+ "native-instruments",
  "native-piezo",
  "native-preview",
  "native-raw-evt3",
