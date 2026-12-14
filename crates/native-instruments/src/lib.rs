@@ -530,42 +530,256 @@ pub fn verify_identity_response(
     Ok(identity)
 }
 
+pub const IDENTITY_SNIPPET_MAX_CHARS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscoveryFailure {
+    EnumerateFailed {
+        error: String,
+    },
+    OpenFailed {
+        bus: u8,
+        address: u8,
+        error: String,
+    },
+    NoUsbtmcEndpoints {
+        bus: u8,
+        address: u8,
+    },
+    ClaimFailed {
+        bus: u8,
+        address: u8,
+        interface: u8,
+        error: String,
+    },
+    IdentifyQueryFailed {
+        bus: u8,
+        address: u8,
+        error: String,
+    },
+    IdentityMismatch {
+        bus: u8,
+        address: u8,
+        expected: String,
+        got: String,
+    },
+    DescriptorFailed {
+        bus: u8,
+        address: u8,
+        error: String,
+    },
+}
+
+impl std::fmt::Display for DiscoveryFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DiscoveryFailure::EnumerateFailed { error } => {
+                write!(formatter, "USB device enumeration failed: {error}")
+            }
+            DiscoveryFailure::OpenFailed {
+                bus,
+                address,
+                error,
+            } => {
+                write!(
+                    formatter,
+                    "open USB device on bus {bus} address {address} failed: {error}"
+                )
+            }
+            DiscoveryFailure::NoUsbtmcEndpoints { bus, address } => {
+                write!(
+                    formatter,
+                    "no USBTMC endpoints on bus {bus} address {address}"
+                )
+            }
+            DiscoveryFailure::ClaimFailed {
+                bus,
+                address,
+                interface,
+                error,
+            } => write!(
+                formatter,
+                "claim interface {interface} on bus {bus} address {address}: {error}"
+            ),
+            DiscoveryFailure::IdentifyQueryFailed {
+                bus,
+                address,
+                error,
+            } => write!(
+                formatter,
+                "identify USBTMC device on bus {bus} address {address} failed: {error}"
+            ),
+            DiscoveryFailure::IdentityMismatch {
+                bus,
+                address,
+                expected,
+                got,
+            } => write!(
+                formatter,
+                "identity mismatch on bus {bus} address {address}: expected {expected}, got {got}"
+            ),
+            DiscoveryFailure::DescriptorFailed {
+                bus,
+                address,
+                error,
+            } => {
+                write!(
+                    formatter,
+                    "read USB descriptor on bus {bus} address {address} failed: {error}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DiscoveryFailure {}
+
+impl From<DiscoveryFailure> for InstrumentError {
+    fn from(failure: DiscoveryFailure) -> Self {
+        InstrumentError::Discovery(failure)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstrumentError {
+    EmptyCommand,
+    BulkOut { context: String, source: String },
+    BulkIn { context: String, source: String },
+    MessageIdMismatch { got: u8, expected: u8 },
+    HeaderTooShort { got: usize },
+    ResponseTooLarge { declared: usize, max: usize },
+    AccumulatedResponseTooLarge { declared: usize, max: usize },
+    SegmentExceedsRequest { declared: usize, requested: usize },
+    ZeroProgressOut,
+    ZeroProgressIn,
+    ZeroProgressInSegment,
+    ZeroProgressNoEom,
+    InvalidResponse { context: String, source: String },
+    WorkerUnavailable { message: String },
+    Discovery(DiscoveryFailure),
+}
+
+impl std::fmt::Display for InstrumentError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InstrumentError::EmptyCommand => write!(formatter, "empty SCPI command"),
+            InstrumentError::BulkOut { context, source } => {
+                write!(formatter, "{context}: {source}")
+            }
+            InstrumentError::BulkIn { context, source } => {
+                write!(formatter, "{context}: {source}")
+            }
+            InstrumentError::MessageIdMismatch { got, expected } => write!(
+                formatter,
+                "USBTMC bulk-in message id mismatch: got {got}, expected {expected}"
+            ),
+            InstrumentError::HeaderTooShort { got } => write!(
+                formatter,
+                "USBTMC bulk-in transfer too short for header: {got} bytes"
+            ),
+            InstrumentError::ResponseTooLarge { declared, max } => write!(
+                formatter,
+                "USBTMC bulk-in response exceeds bound: {declared} > {max}"
+            ),
+            InstrumentError::AccumulatedResponseTooLarge { declared, max } => write!(
+                formatter,
+                "USBTMC bulk-in response exceeds bound: {declared} >= {max}"
+            ),
+            InstrumentError::SegmentExceedsRequest {
+                declared,
+                requested,
+            } => write!(
+                formatter,
+                "USBTMC bulk-in segment exceeds requested size: {declared} > {requested}"
+            ),
+            InstrumentError::ZeroProgressOut => {
+                write!(formatter, "USBTMC bulk-out transfer wrote no bytes")
+            }
+            InstrumentError::ZeroProgressIn => {
+                write!(formatter, "USBTMC bulk-in transfer returned no bytes")
+            }
+            InstrumentError::ZeroProgressInSegment => {
+                write!(
+                    formatter,
+                    "USBTMC bulk-in transfer returned no bytes during segment"
+                )
+            }
+            InstrumentError::ZeroProgressNoEom => write!(
+                formatter,
+                "USBTMC bulk-in segment made no progress without end-of-message"
+            ),
+            InstrumentError::InvalidResponse { context, source } => {
+                write!(formatter, "{context}: {source}")
+            }
+            InstrumentError::WorkerUnavailable { message } => write!(formatter, "{message}"),
+            InstrumentError::Discovery(failure) => write!(formatter, "{failure}"),
+        }
+    }
+}
+
+impl std::error::Error for InstrumentError {}
+
+fn bounded_snippet(raw: &str) -> String {
+    raw.chars().take(IDENTITY_SNIPPET_MAX_CHARS).collect()
+}
+
+fn expected_bench_identities() -> String {
+    format!(
+        "{} {} or {} {}",
+        WAVEFORM_GENERATOR_MODEL,
+        WAVEFORM_GENERATOR_SERIAL,
+        OSCILLOSCOPE_MODEL,
+        OSCILLOSCOPE_SERIAL
+    )
+}
+
 pub trait InstrumentLink: Send {
-    fn query(&mut self, command: &str) -> Result<String, String>;
-    fn write(&mut self, command: &str) -> Result<(), String>;
+    fn query(&mut self, command: &str) -> Result<String, InstrumentError>;
+    fn write(&mut self, command: &str) -> Result<(), InstrumentError>;
 }
 
 pub fn verify_link_identity(
     link: &mut dyn InstrumentLink,
     kind: InstrumentKind,
-) -> Result<InstrumentIdentity, String> {
-    let raw = link
-        .query("*IDN?")
-        .map_err(|message| format!("cannot read *IDN? from {}: {message}", kind.name()))?;
-    verify_identity_response(kind, &raw)
+) -> Result<InstrumentIdentity, InstrumentError> {
+    let raw = link.query("*IDN?")?;
+    verify_identity_response(kind, &raw).map_err(|_| {
+        InstrumentError::Discovery(DiscoveryFailure::IdentityMismatch {
+            bus: 0,
+            address: 0,
+            expected: format!("{} {}", kind.model(), kind.serial()),
+            got: bounded_snippet(&raw),
+        })
+    })
 }
 
 pub fn blanket_snapshot(
     link: &mut dyn InstrumentLink,
     kind: InstrumentKind,
-) -> Result<InstrumentSnapshot, String> {
+) -> Result<InstrumentSnapshot, InstrumentError> {
     let mut snapshot = InstrumentSnapshot::new();
     for definition in registry_for(kind) {
-        let raw = link.query(definition.query).map_err(|message| {
-            format!(
-                "cannot query {} {} on {}: {message}",
-                definition.label,
-                definition.query,
-                kind.name()
-            )
-        })?;
+        let raw = link
+            .query(definition.query)
+            .map_err(|error| InstrumentError::BulkIn {
+                context: format!(
+                    "cannot query {} {} on {}",
+                    definition.label,
+                    definition.query,
+                    kind.name()
+                ),
+                source: error.to_string(),
+            })?;
         let value = parse_attribute_value(definition, &raw).map_err(|message| {
-            format!(
-                "cannot parse {} {} on {}: {message}",
-                definition.label,
-                definition.query,
-                kind.name()
-            )
+            InstrumentError::InvalidResponse {
+                context: format!(
+                    "cannot parse {} {} on {}",
+                    definition.label,
+                    definition.query,
+                    kind.name()
+                ),
+                source: message,
+            }
         })?;
         snapshot.insert(definition.id, value);
     }
@@ -582,56 +796,6 @@ pub enum InstrumentDisplayState {
     },
     DarkConfirmed,
     BlankedConfirmed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BenchInstrumentsPhase {
-    Absent,
-    Connecting,
-    Ready,
-    Failed { message: String },
-    Stopping,
-}
-
-fn transition(
-    current: &mut BenchInstrumentsPhase,
-    next: BenchInstrumentsPhase,
-) -> Result<(), String> {
-    let allowed = matches!(
-        (&*current, &next),
-        (
-            BenchInstrumentsPhase::Absent,
-            BenchInstrumentsPhase::Connecting
-        ) | (
-            BenchInstrumentsPhase::Connecting,
-            BenchInstrumentsPhase::Ready
-        ) | (
-            BenchInstrumentsPhase::Connecting,
-            BenchInstrumentsPhase::Failed { .. }
-        ) | (
-            BenchInstrumentsPhase::Ready,
-            BenchInstrumentsPhase::Failed { .. }
-        ) | (
-            BenchInstrumentsPhase::Failed { .. },
-            BenchInstrumentsPhase::Connecting
-        ) | (_, BenchInstrumentsPhase::Stopping)
-            | (_, BenchInstrumentsPhase::Absent)
-    );
-    if allowed {
-        *current = next;
-        Ok(())
-    } else {
-        Err(format!(
-            "invalid bench instruments phase transition from {current:?} to {next:?}"
-        ))
-    }
-}
-
-fn set_phase(shared: &Arc<Mutex<BenchInstrumentsPhase>>, next: BenchInstrumentsPhase) {
-    let mut current = shared
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = transition(&mut current, next);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -700,9 +864,9 @@ pub fn recording_display_gate(
 }
 
 trait BulkTransport: Send {
-    fn write_bulk(&mut self, endpoint: u8, data: &[u8]) -> Result<usize, String>;
+    fn write_bulk(&mut self, endpoint: u8, data: &[u8]) -> Result<usize, InstrumentError>;
 
-    fn read_bulk(&mut self, endpoint: u8, buffer: &mut [u8]) -> Result<usize, String>;
+    fn read_bulk(&mut self, endpoint: u8, buffer: &mut [u8]) -> Result<usize, InstrumentError>;
 }
 
 struct RusbBulkTransport {
@@ -710,16 +874,22 @@ struct RusbBulkTransport {
 }
 
 impl BulkTransport for RusbBulkTransport {
-    fn write_bulk(&mut self, endpoint: u8, data: &[u8]) -> Result<usize, String> {
+    fn write_bulk(&mut self, endpoint: u8, data: &[u8]) -> Result<usize, InstrumentError> {
         self.handle
             .write_bulk(endpoint, data, QUERY_TIMEOUT)
-            .map_err(|error| format!("USBTMC bulk-out transfer failed: {error}"))
+            .map_err(|error| InstrumentError::BulkOut {
+                context: "USBTMC bulk-out transfer failed".to_owned(),
+                source: error.to_string(),
+            })
     }
 
-    fn read_bulk(&mut self, endpoint: u8, buffer: &mut [u8]) -> Result<usize, String> {
+    fn read_bulk(&mut self, endpoint: u8, buffer: &mut [u8]) -> Result<usize, InstrumentError> {
         self.handle
             .read_bulk(endpoint, buffer, QUERY_TIMEOUT)
-            .map_err(|error| format!("USBTMC bulk-in transfer failed: {error}"))
+            .map_err(|error| InstrumentError::BulkIn {
+                context: "USBTMC bulk-in transfer failed".to_owned(),
+                source: error.to_string(),
+            })
     }
 }
 
@@ -761,24 +931,22 @@ struct DevDepMsgInHeader {
     eom: bool,
 }
 
-fn parse_dev_dep_msg_in_header(chunk: &[u8]) -> Result<DevDepMsgInHeader, String> {
+fn parse_dev_dep_msg_in_header(chunk: &[u8]) -> Result<DevDepMsgInHeader, InstrumentError> {
     if chunk.len() < USBTMC_HEADER_BYTES {
-        return Err(format!(
-            "USBTMC bulk-in transfer too short for header: {} bytes",
-            chunk.len()
-        ));
+        return Err(InstrumentError::HeaderTooShort { got: chunk.len() });
     }
     if chunk[0] != USBTMC_MSG_IN {
-        return Err(format!(
-            "USBTMC bulk-in message id mismatch: got {}, expected {USBTMC_MSG_IN}",
-            chunk[0]
-        ));
+        return Err(InstrumentError::MessageIdMismatch {
+            got: chunk[0],
+            expected: USBTMC_MSG_IN,
+        });
     }
     let transfer_size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
     if transfer_size > MAX_RESPONSE_BYTES {
-        return Err(format!(
-            "USBTMC bulk-in response exceeds bound: {transfer_size} > {MAX_RESPONSE_BYTES}"
-        ));
+        return Err(InstrumentError::ResponseTooLarge {
+            declared: transfer_size,
+            max: MAX_RESPONSE_BYTES,
+        });
     }
     Ok(DevDepMsgInHeader {
         transfer_size,
@@ -806,7 +974,7 @@ impl UsbtmcLink {
         attributes: u8,
         terminator: u8,
         payload: &[u8],
-    ) -> Result<u8, String> {
+    ) -> Result<u8, InstrumentError> {
         let b_tag = self.next_tag();
         let packet = build_bulk_out_packet(
             message_id,
@@ -822,22 +990,22 @@ impl UsbtmcLink {
                 .transport
                 .write_bulk(self.bulk_out, &packet[offset..])?;
             if written == 0 {
-                return Err("USBTMC bulk-out transfer wrote no bytes".to_string());
+                return Err(InstrumentError::ZeroProgressOut);
             }
             offset += written;
         }
         Ok(b_tag)
     }
 
-    fn read_response(&mut self) -> Result<String, String> {
+    fn read_response(&mut self) -> Result<String, InstrumentError> {
         let mut response: Vec<u8> = Vec::new();
         let mut buffer = vec![0u8; USBTMC_HEADER_BYTES + USBTMC_IN_REQUEST_BYTES];
         loop {
             if response.len() >= MAX_RESPONSE_BYTES {
-                return Err(format!(
-                    "USBTMC bulk-in response exceeds bound: {} >= {MAX_RESPONSE_BYTES}",
-                    response.len()
-                ));
+                return Err(InstrumentError::AccumulatedResponseTooLarge {
+                    declared: response.len(),
+                    max: MAX_RESPONSE_BYTES,
+                });
             }
             let request_bytes = USBTMC_IN_REQUEST_BYTES.min(MAX_RESPONSE_BYTES - response.len());
             self.send_bulk_out(
@@ -849,14 +1017,14 @@ impl UsbtmcLink {
             )?;
             let count = self.transport.read_bulk(self.bulk_in, &mut buffer)?;
             if count == 0 {
-                return Err("USBTMC bulk-in transfer returned no bytes".to_string());
+                return Err(InstrumentError::ZeroProgressIn);
             }
             let header = parse_dev_dep_msg_in_header(&buffer[..count])?;
             if header.transfer_size > request_bytes {
-                return Err(format!(
-                    "USBTMC bulk-in segment exceeds requested size: {} > {request_bytes}",
-                    header.transfer_size
-                ));
+                return Err(InstrumentError::SegmentExceedsRequest {
+                    declared: header.transfer_size,
+                    requested: request_bytes,
+                });
             }
             let mut segment_len = 0usize;
             let available = count - USBTMC_HEADER_BYTES;
@@ -866,9 +1034,7 @@ impl UsbtmcLink {
             while segment_len < header.transfer_size {
                 let count = self.transport.read_bulk(self.bulk_in, &mut buffer)?;
                 if count == 0 {
-                    return Err(
-                        "USBTMC bulk-in transfer returned no bytes during segment".to_string()
-                    );
+                    return Err(InstrumentError::ZeroProgressInSegment);
                 }
                 let remaining = header.transfer_size - segment_len;
                 let take = count.min(remaining);
@@ -879,9 +1045,7 @@ impl UsbtmcLink {
                 break;
             }
             if header.transfer_size == 0 {
-                return Err(
-                    "USBTMC bulk-in segment made no progress without end-of-message".to_string(),
-                );
+                return Err(InstrumentError::ZeroProgressNoEom);
             }
         }
         let text = String::from_utf8_lossy(&response).trim().to_string();
@@ -890,9 +1054,9 @@ impl UsbtmcLink {
 }
 
 impl InstrumentLink for UsbtmcLink {
-    fn query(&mut self, command: &str) -> Result<String, String> {
+    fn query(&mut self, command: &str) -> Result<String, InstrumentError> {
         if command.is_empty() {
-            return Err("empty SCPI query".to_string());
+            return Err(InstrumentError::EmptyCommand);
         }
         let payload = scpi_command_payload(command);
         self.send_bulk_out(
@@ -905,9 +1069,9 @@ impl InstrumentLink for UsbtmcLink {
         self.read_response()
     }
 
-    fn write(&mut self, command: &str) -> Result<(), String> {
+    fn write(&mut self, command: &str) -> Result<(), InstrumentError> {
         if command.is_empty() {
-            return Err("empty SCPI command".to_string());
+            return Err(InstrumentError::EmptyCommand);
         }
         let payload = scpi_command_payload(command);
         self.send_bulk_out(
@@ -929,13 +1093,27 @@ struct UsbtmcEndpoints {
     bulk_out: u8,
 }
 
-fn find_usbtmc_endpoints(device: &rusb::Device<rusb::GlobalContext>) -> Option<UsbtmcEndpoints> {
-    let descriptor = device.device_descriptor().ok()?;
+fn find_usbtmc_endpoints(
+    device: &rusb::Device<rusb::GlobalContext>,
+    key: DiscoveredDeviceKey,
+) -> Result<Option<UsbtmcEndpoints>, DiscoveryFailure> {
+    let descriptor =
+        device
+            .device_descriptor()
+            .map_err(|error| DiscoveryFailure::DescriptorFailed {
+                bus: key.bus_number,
+                address: key.address,
+                error: error.to_string(),
+            })?;
     let mut fallback: Option<UsbtmcEndpoints> = None;
     for config_index in 0..descriptor.num_configurations() {
-        let Ok(config) = device.config_descriptor(config_index) else {
-            continue;
-        };
+        let config = device.config_descriptor(config_index).map_err(|error| {
+            DiscoveryFailure::DescriptorFailed {
+                bus: key.bus_number,
+                address: key.address,
+                error: format!("configuration {config_index}: {error}"),
+            }
+        })?;
         for interface in config.interfaces() {
             for interface_descriptor in interface.descriptors() {
                 let mut bulk_in: Option<u8> = None;
@@ -963,7 +1141,7 @@ fn find_usbtmc_endpoints(device: &rusb::Device<rusb::GlobalContext>) -> Option<U
                     && interface_descriptor.sub_class_code() == USBTMC_SUBCLASS
                     && USBTMC_PROTOCOLS.contains(&interface_descriptor.protocol_code());
                 if is_usbtmc {
-                    return Some(endpoints);
+                    return Ok(Some(endpoints));
                 }
                 if fallback.is_none() {
                     fallback = Some(endpoints);
@@ -971,7 +1149,7 @@ fn find_usbtmc_endpoints(device: &rusb::Device<rusb::GlobalContext>) -> Option<U
             }
         }
     }
-    fallback
+    Ok(fallback)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -992,29 +1170,77 @@ fn device_key(device: &rusb::Device<rusb::GlobalContext>) -> DiscoveredDeviceKey
     }
 }
 
-fn open_claimed_usbtmc_link(device: &rusb::Device<rusb::GlobalContext>) -> Option<UsbtmcLink> {
-    let handle = device.open().ok()?;
-    let endpoints = find_usbtmc_endpoints(device)?;
-    if handle
-        .kernel_driver_active(endpoints.interface)
-        .unwrap_or(false)
+fn open_claimed_usbtmc_link(
+    device: &rusb::Device<rusb::GlobalContext>,
+) -> Result<UsbtmcLink, DiscoveryFailure> {
+    let key = device_key(device);
+    let handle = device
+        .open()
+        .map_err(|error| DiscoveryFailure::OpenFailed {
+            bus: key.bus_number,
+            address: key.address,
+            error: error.to_string(),
+        })?;
+    let endpoints =
+        find_usbtmc_endpoints(device, key)?.ok_or(DiscoveryFailure::NoUsbtmcEndpoints {
+            bus: key.bus_number,
+            address: key.address,
+        })?;
+    let mut detach_failure: Option<String> = None;
+    if let Ok(true) = handle.kernel_driver_active(endpoints.interface)
+        && let Err(error) = handle.detach_kernel_driver(endpoints.interface)
     {
-        let _ = handle.detach_kernel_driver(endpoints.interface);
+        detach_failure = Some(format!("detach kernel driver failed: {error}"));
     }
     let needs_configuration = match handle.active_configuration() {
         Ok(active) => active != endpoints.configuration,
         Err(_) => true,
     };
-    if needs_configuration {
-        let _ = handle.set_active_configuration(endpoints.configuration);
+    let mut configuration_failure: Option<String> = None;
+    if needs_configuration
+        && let Err(error) = handle.set_active_configuration(endpoints.configuration)
+    {
+        configuration_failure = Some(format!("set active configuration failed: {error}"));
     }
-    if handle.claim_interface(endpoints.interface).is_err() {
-        return None;
+    let claim_failure = |error: String| DiscoveryFailure::ClaimFailed {
+        bus: key.bus_number,
+        address: key.address,
+        interface: endpoints.interface,
+        error,
+    };
+    let claim_error = match handle.claim_interface(endpoints.interface) {
+        Ok(()) => None,
+        Err(first_error) => match handle.set_active_configuration(endpoints.configuration) {
+            Ok(()) => match handle.claim_interface(endpoints.interface) {
+                Ok(()) => None,
+                Err(second_error) => Some(format!(
+                    "claim interface failed: {first_error}; retry after set active configuration failed: {second_error}"
+                )),
+            },
+            Err(configuration_error) => Some(format!(
+                "claim interface failed: {first_error}; retry set active configuration failed: {configuration_error}"
+            )),
+        },
+    };
+    if let Some(error) = claim_error {
+        let mut details = Vec::new();
+        if let Some(detach) = detach_failure {
+            details.push(detach);
+        }
+        if let Some(configuration) = configuration_failure {
+            details.push(configuration);
+        }
+        details.push(error);
+        return Err(claim_failure(details.join("; ")));
     }
-    if endpoints.setting != 0 {
-        let _ = handle.set_alternate_setting(endpoints.interface, endpoints.setting);
+    if endpoints.setting != 0
+        && let Err(error) = handle.set_alternate_setting(endpoints.interface, endpoints.setting)
+    {
+        return Err(claim_failure(format!(
+            "set alternate setting failed: {error}"
+        )));
     }
-    Some(UsbtmcLink {
+    Ok(UsbtmcLink {
         transport: Box::new(RusbBulkTransport { handle }),
         bulk_in: endpoints.bulk_in,
         bulk_out: endpoints.bulk_out,
@@ -1022,44 +1248,288 @@ fn open_claimed_usbtmc_link(device: &rusb::Device<rusb::GlobalContext>) -> Optio
     })
 }
 
-fn identify_usbtmc_link(link: &mut UsbtmcLink) -> Option<InstrumentKind> {
-    let raw = link.query("*IDN?").ok()?;
+fn identify_usbtmc_link(
+    link: &mut UsbtmcLink,
+    key: DiscoveredDeviceKey,
+) -> Result<InstrumentKind, DiscoveryFailure> {
+    let raw = link
+        .query("*IDN?")
+        .map_err(|error| DiscoveryFailure::IdentifyQueryFailed {
+            bus: key.bus_number,
+            address: key.address,
+            error: error.to_string(),
+        })?;
     if verify_identity_response(InstrumentKind::WaveformGenerator, &raw).is_ok() {
-        return Some(InstrumentKind::WaveformGenerator);
+        return Ok(InstrumentKind::WaveformGenerator);
     }
     if verify_identity_response(InstrumentKind::Oscilloscope, &raw).is_ok() {
-        return Some(InstrumentKind::Oscilloscope);
+        return Ok(InstrumentKind::Oscilloscope);
     }
-    None
+    Err(DiscoveryFailure::IdentityMismatch {
+        bus: key.bus_number,
+        address: key.address,
+        expected: expected_bench_identities(),
+        got: bounded_snippet(&raw),
+    })
 }
 
-fn discover_link_for(
+#[derive(Default)]
+struct DiscoveryDisplays {
+    wavegen: InstrumentDisplayState,
+    scope: InstrumentDisplayState,
+}
+
+const DISCOVERY_MESSAGE_MAX_CHARS: usize = 512;
+
+fn bounded_message(message: String) -> String {
+    if message.chars().count() <= DISCOVERY_MESSAGE_MAX_CHARS {
+        return message;
+    }
+    message.chars().take(DISCOVERY_MESSAGE_MAX_CHARS).collect()
+}
+
+fn discovery_display_for_missing(
     kind: InstrumentKind,
-    excluded_device: Option<DiscoveredDeviceKey>,
-) -> Option<DiscoveredLink> {
-    let devices = rusb::devices().ok()?;
+    allow_discovery: bool,
+    attributed_devices: usize,
+    enumeration_failure: Option<&DiscoveryFailure>,
+    failures: &[DiscoveryFailure],
+) -> InstrumentDisplayState {
+    if !allow_discovery {
+        return InstrumentDisplayState::Unreachable;
+    }
+    if let Some(failure) = enumeration_failure {
+        return InstrumentDisplayState::Failed {
+            message: bounded_message(format!("{} discovery failed: {failure}", kind.name())),
+        };
+    }
+    if attributed_devices == 0 && failures.is_empty() {
+        return InstrumentDisplayState::Unreachable;
+    }
+    if failures.is_empty() {
+        return InstrumentDisplayState::Failed {
+            message: bounded_message(format!(
+                "{} discovery failed: no matching Keysight instrument was enumerated",
+                kind.name()
+            )),
+        };
+    }
+    let joined = failures
+        .iter()
+        .map(|failure| failure.to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    InstrumentDisplayState::Failed {
+        message: bounded_message(format!("{} discovery failed: {joined}", kind.name())),
+    }
+}
+
+#[derive(Default)]
+struct DiscoveryAttributionCounts {
+    enumerated_keysight_devices: usize,
+    identified_wavegen_devices: usize,
+    identified_scope_devices: usize,
+    unattributed_failed_devices: usize,
+}
+
+fn resolve_discovery_attribution(
+    counts: DiscoveryAttributionCounts,
+    wavegen_missing: bool,
+    scope_missing: bool,
+    mut wavegen_failures: Vec<DiscoveryFailure>,
+    mut scope_failures: Vec<DiscoveryFailure>,
+    unattributed: Vec<DiscoveryFailure>,
+) -> (Vec<DiscoveryFailure>, Vec<DiscoveryFailure>) {
+    let missing_count = usize::from(wavegen_missing) + usize::from(scope_missing);
+    if missing_count == 1 {
+        let identified_as_other = if wavegen_missing {
+            counts.identified_scope_devices
+        } else {
+            counts.identified_wavegen_devices
+        };
+        if counts.enumerated_keysight_devices
+            == identified_as_other + counts.unattributed_failed_devices
+        {
+            if wavegen_missing {
+                wavegen_failures.extend(unattributed);
+            } else {
+                scope_failures.extend(unattributed);
+            }
+        }
+    }
+    (wavegen_failures, scope_failures)
+}
+
+fn assign_discovered_link(
+    kind: InstrumentKind,
+    link: Box<dyn InstrumentLink>,
+    key: DiscoveredDeviceKey,
+    wavegen: &mut Option<DiscoveredLink>,
+    scope: &mut Option<DiscoveredLink>,
+) -> Result<(), DiscoveryFailure> {
+    let slot = match kind {
+        InstrumentKind::WaveformGenerator => wavegen,
+        InstrumentKind::Oscilloscope => scope,
+    };
+    if slot.is_some() {
+        return Err(DiscoveryFailure::IdentityMismatch {
+            bus: key.bus_number,
+            address: key.address,
+            expected: format!("{} {}", kind.model(), kind.serial()),
+            got: "a second device verified as the same instrument".to_owned(),
+        });
+    }
+    *slot = Some(DiscoveredLink {
+        link,
+        device_key: Some(key),
+    });
+    Ok(())
+}
+
+fn ensure_both_links(
+    wavegen: &mut WorkerInstrument,
+    scope: &mut WorkerInstrument,
+    allow_discovery: bool,
+) -> DiscoveryDisplays {
+    let mut displays = DiscoveryDisplays::default();
+    if !allow_discovery {
+        displays.wavegen = InstrumentDisplayState::Unreachable;
+        displays.scope = InstrumentDisplayState::Unreachable;
+        return displays;
+    }
+    if wavegen.link.is_some() && scope.link.is_some() {
+        return displays;
+    }
+    let excluded: [Option<DiscoveredDeviceKey>; 2] = [wavegen.device_key, scope.device_key];
+    let devices = match rusb::devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            let failure = DiscoveryFailure::EnumerateFailed {
+                error: error.to_string(),
+            };
+            displays.wavegen = discovery_display_for_missing(
+                InstrumentKind::WaveformGenerator,
+                allow_discovery,
+                0,
+                Some(&failure),
+                &[],
+            );
+            displays.scope = discovery_display_for_missing(
+                InstrumentKind::Oscilloscope,
+                allow_discovery,
+                0,
+                Some(&failure),
+                &[],
+            );
+            return displays;
+        }
+    };
+    let mut enumerated_keysight_devices = 0usize;
+    let mut identified_wavegen_devices = 0usize;
+    let mut identified_scope_devices = 0usize;
+    let mut unattributed_failed_devices = 0usize;
+    let mut wavegen_failures: Vec<DiscoveryFailure> = Vec::new();
+    let mut scope_failures: Vec<DiscoveryFailure> = Vec::new();
+    let mut unattributed_failures: Vec<DiscoveryFailure> = Vec::new();
+    let mut discovered_wavegen: Option<DiscoveredLink> = None;
+    let mut discovered_scope: Option<DiscoveredLink> = None;
     for device in devices.iter() {
-        if Some(device_key(&device)) == excluded_device {
+        let key = device_key(&device);
+        if excluded.contains(&Some(key)) {
             continue;
         }
-        let Ok(descriptor) = device.device_descriptor() else {
-            continue;
+        let descriptor = match device.device_descriptor() {
+            Ok(descriptor) => descriptor,
+            Err(error) => {
+                unattributed_failures.push(DiscoveryFailure::DescriptorFailed {
+                    bus: key.bus_number,
+                    address: key.address,
+                    error: error.to_string(),
+                });
+                continue;
+            }
         };
         if descriptor.vendor_id() != KEYSIGHT_USB_VID {
             continue;
         }
-        let key = device_key(&device);
-        let Some(mut link) = open_claimed_usbtmc_link(&device) else {
-            continue;
+        enumerated_keysight_devices += 1;
+        let mut link = match open_claimed_usbtmc_link(&device) {
+            Ok(link) => link,
+            Err(failure) => {
+                unattributed_failed_devices += 1;
+                unattributed_failures.push(failure);
+                continue;
+            }
         };
-        if identify_usbtmc_link(&mut link) == Some(kind) {
-            return Some(DiscoveredLink {
-                link: Box::new(link),
-                device_key: Some(key),
-            });
+        let kind = match identify_usbtmc_link(&mut link, key) {
+            Ok(kind) => kind,
+            Err(failure) => {
+                unattributed_failed_devices += 1;
+                unattributed_failures.push(failure);
+                continue;
+            }
+        };
+        match kind {
+            InstrumentKind::WaveformGenerator => identified_wavegen_devices += 1,
+            InstrumentKind::Oscilloscope => identified_scope_devices += 1,
+        }
+        if let Err(failure) = assign_discovered_link(
+            kind,
+            Box::new(link),
+            key,
+            &mut discovered_wavegen,
+            &mut discovered_scope,
+        ) {
+            match kind {
+                InstrumentKind::WaveformGenerator => wavegen_failures.push(failure),
+                InstrumentKind::Oscilloscope => scope_failures.push(failure),
+            }
         }
     }
-    None
+    if wavegen.link.is_none()
+        && let Some(discovered) = discovered_wavegen
+    {
+        wavegen.device_key = discovered.device_key;
+        wavegen.link = Some(discovered.link);
+    }
+    if scope.link.is_none()
+        && let Some(discovered) = discovered_scope
+    {
+        scope.device_key = discovered.device_key;
+        scope.link = Some(discovered.link);
+    }
+    let (wavegen_failures, scope_failures) = resolve_discovery_attribution(
+        DiscoveryAttributionCounts {
+            enumerated_keysight_devices,
+            identified_wavegen_devices,
+            identified_scope_devices,
+            unattributed_failed_devices,
+        },
+        wavegen.link.is_none(),
+        scope.link.is_none(),
+        wavegen_failures,
+        scope_failures,
+        unattributed_failures,
+    );
+    if wavegen.link.is_none() {
+        displays.wavegen = discovery_display_for_missing(
+            InstrumentKind::WaveformGenerator,
+            allow_discovery,
+            identified_wavegen_devices,
+            None,
+            &wavegen_failures,
+        );
+    }
+    if scope.link.is_none() {
+        displays.scope = discovery_display_for_missing(
+            InstrumentKind::Oscilloscope,
+            allow_discovery,
+            identified_scope_devices,
+            None,
+            &scope_failures,
+        );
+    }
+    displays
 }
 
 struct OperationOutcome {
@@ -1106,10 +1576,15 @@ fn run_display_change(
     kind: InstrumentKind,
     targets: &[(AttributeId, InstrumentValue)],
 ) -> Result<(InstrumentSnapshot, InstrumentSnapshot), DisplayChangeError> {
-    verify_link_identity(link, kind)
-        .map_err(|message| display_change_error(message, None, None))?;
+    verify_link_identity(link, kind).map_err(|error| {
+        display_change_error(
+            format!("cannot read *IDN? from {}: {error}", kind.name()),
+            None,
+            None,
+        )
+    })?;
     let before = blanket_snapshot(link, kind)
-        .map_err(|message| display_change_error(message, None, None))?;
+        .map_err(|error| display_change_error(error.to_string(), None, None))?;
     let allowed_changed: BTreeSet<AttributeId> = targets.iter().map(|(id, _)| *id).collect();
     for (id, value) in targets {
         let definition = attribute_definition(*id).ok_or_else(|| {
@@ -1145,7 +1620,7 @@ fn run_display_change(
         })?;
     }
     let after = blanket_snapshot(link, kind)
-        .map_err(|message| display_change_error(message, Some(before.clone()), None))?;
+        .map_err(|error| display_change_error(error.to_string(), Some(before.clone()), None))?;
     verify_unchanged_except(&before, &after, &allowed_changed).map_err(|changed| {
         display_change_error(
             format!(
@@ -1340,12 +1815,12 @@ fn query_instrument(
     kind: InstrumentKind,
     previous_display: &InstrumentDisplayState,
 ) -> OperationOutcome {
-    if let Err(message) = verify_link_identity(link, kind) {
-        return failed_outcome(message);
+    if let Err(error) = verify_link_identity(link, kind) {
+        return failed_outcome(format!("cannot read *IDN? from {}: {error}", kind.name()));
     }
     let snapshot = match blanket_snapshot(link, kind) {
         Ok(snapshot) => snapshot,
-        Err(message) => return failed_outcome(message),
+        Err(error) => return failed_outcome(error.to_string()),
     };
     let display = match kind {
         InstrumentKind::WaveformGenerator => {
@@ -1390,21 +1865,6 @@ struct WorkerInstrument {
 }
 
 impl WorkerInstrument {
-    fn ensure_link(
-        &mut self,
-        kind: InstrumentKind,
-        allow_discovery: bool,
-        excluded_device: Option<DiscoveredDeviceKey>,
-    ) {
-        if self.link.is_some() || !allow_discovery {
-            return;
-        }
-        if let Some(discovered) = discover_link_for(kind, excluded_device) {
-            self.device_key = discovered.device_key;
-            self.link = Some(discovered.link);
-        }
-    }
-
     fn present(&self) -> bool {
         self.link.is_some()
     }
@@ -1442,7 +1902,6 @@ struct WorkerContext {
     allow_discovery: bool,
     commands: Receiver<BenchInstrumentCommand>,
     updates: SyncSender<BenchInstrumentsUpdate>,
-    phase: Arc<Mutex<BenchInstrumentsPhase>>,
     shared: Arc<Mutex<BenchInstrumentsUpdate>>,
     stop: Arc<AtomicBool>,
     displays_off_in_flight: Arc<AtomicBool>,
@@ -1456,7 +1915,6 @@ fn run_worker(context: WorkerContext) {
         allow_discovery,
         commands,
         updates,
-        phase,
         shared,
         stop,
         displays_off_in_flight,
@@ -1491,7 +1949,6 @@ fn run_worker(context: WorkerContext) {
             },
         },
     );
-    set_phase(&phase, BenchInstrumentsPhase::Ready);
     while !stop.load(Ordering::SeqCst) {
         let command = match commands.recv() {
             Ok(command) => command,
@@ -1502,13 +1959,7 @@ fn run_worker(context: WorkerContext) {
         }
         match command {
             BenchInstrumentCommand::SetDisplaysOff => {
-                let wavegen_device_key_before = wavegen.device_key;
-                wavegen.ensure_link(
-                    InstrumentKind::WaveformGenerator,
-                    allow_discovery,
-                    scope.device_key,
-                );
-                let wavegen_excluded_for_scope = wavegen.device_key.or(wavegen_device_key_before);
+                let discovery = ensure_both_links(&mut wavegen, &mut scope, allow_discovery);
                 match wavegen.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_wavegen_displays(
@@ -1521,15 +1972,10 @@ fn run_worker(context: WorkerContext) {
                         wavegen_snapshot = outcome.snapshot;
                     }
                     None => {
-                        wavegen_display = InstrumentDisplayState::Unreachable;
+                        wavegen_display = discovery.wavegen;
                         wavegen_snapshot = None;
                     }
                 }
-                scope.ensure_link(
-                    InstrumentKind::Oscilloscope,
-                    allow_discovery,
-                    wavegen_excluded_for_scope,
-                );
                 match scope.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_scope_displays(
@@ -1544,19 +1990,13 @@ fn run_worker(context: WorkerContext) {
                         scope_snapshot = outcome.snapshot;
                     }
                     None => {
-                        scope_display = InstrumentDisplayState::Unreachable;
+                        scope_display = discovery.scope;
                         scope_snapshot = None;
                     }
                 }
             }
             BenchInstrumentCommand::SetDisplaysOn => {
-                let wavegen_device_key_before = wavegen.device_key;
-                wavegen.ensure_link(
-                    InstrumentKind::WaveformGenerator,
-                    allow_discovery,
-                    scope.device_key,
-                );
-                let wavegen_excluded_for_scope = wavegen.device_key.or(wavegen_device_key_before);
+                let discovery = ensure_both_links(&mut wavegen, &mut scope, allow_discovery);
                 match wavegen.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_wavegen_displays(
@@ -1569,15 +2009,10 @@ fn run_worker(context: WorkerContext) {
                         wavegen_snapshot = outcome.snapshot;
                     }
                     None => {
-                        wavegen_display = InstrumentDisplayState::Unreachable;
+                        wavegen_display = discovery.wavegen;
                         wavegen_snapshot = None;
                     }
                 }
-                scope.ensure_link(
-                    InstrumentKind::Oscilloscope,
-                    allow_discovery,
-                    wavegen_excluded_for_scope,
-                );
                 match scope.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = apply_scope_displays(
@@ -1592,19 +2027,13 @@ fn run_worker(context: WorkerContext) {
                         scope_snapshot = outcome.snapshot;
                     }
                     None => {
-                        scope_display = InstrumentDisplayState::Unreachable;
+                        scope_display = discovery.scope;
                         scope_snapshot = None;
                     }
                 }
             }
             BenchInstrumentCommand::QueryState => {
-                let wavegen_device_key_before = wavegen.device_key;
-                wavegen.ensure_link(
-                    InstrumentKind::WaveformGenerator,
-                    allow_discovery,
-                    scope.device_key,
-                );
-                let wavegen_excluded_for_scope = wavegen.device_key.or(wavegen_device_key_before);
+                let discovery = ensure_both_links(&mut wavegen, &mut scope, allow_discovery);
                 match wavegen.link.as_deref_mut() {
                     Some(link) => {
                         let outcome = query_instrument(
@@ -1617,15 +2046,10 @@ fn run_worker(context: WorkerContext) {
                         wavegen_snapshot = outcome.snapshot;
                     }
                     None => {
-                        wavegen_display = InstrumentDisplayState::Unreachable;
+                        wavegen_display = discovery.wavegen;
                         wavegen_snapshot = None;
                     }
                 }
-                scope.ensure_link(
-                    InstrumentKind::Oscilloscope,
-                    allow_discovery,
-                    wavegen_excluded_for_scope,
-                );
                 match scope.link.as_deref_mut() {
                     Some(link) => {
                         let outcome =
@@ -1635,7 +2059,7 @@ fn run_worker(context: WorkerContext) {
                         scope_snapshot = outcome.snapshot;
                     }
                     None => {
-                        scope_display = InstrumentDisplayState::Unreachable;
+                        scope_display = discovery.scope;
                         scope_snapshot = None;
                     }
                 }
@@ -1682,11 +2106,9 @@ fn run_worker(context: WorkerContext) {
             },
         );
     }
-    set_phase(&phase, BenchInstrumentsPhase::Absent);
 }
 
 pub struct BenchInstruments {
-    phase: Arc<Mutex<BenchInstrumentsPhase>>,
     state: Arc<Mutex<BenchInstrumentsUpdate>>,
     stop: Arc<AtomicBool>,
     commands: Option<SyncSender<BenchInstrumentCommand>>,
@@ -1749,8 +2171,6 @@ impl BenchInstruments {
         allow_discovery: bool,
         spawn_worker: bool,
     ) -> (Self, Receiver<BenchInstrumentsUpdate>) {
-        let phase = Arc::new(Mutex::new(BenchInstrumentsPhase::Absent));
-        set_phase(&phase, BenchInstrumentsPhase::Connecting);
         let wavegen_present = wavegen_link.is_some();
         let scope_present = scope_link.is_some();
         let initial = BenchInstrumentsUpdate {
@@ -1775,7 +2195,6 @@ impl BenchInstruments {
         let displays_on_in_flight = Arc::new(AtomicBool::new(false));
         let (command_sender, command_receiver) = sync_channel(COMMAND_CHANNEL_CAPACITY);
         let (update_sender, update_receiver) = sync_channel(UPDATE_CHANNEL_CAPACITY);
-        let worker_phase = Arc::clone(&phase);
         let worker_state = Arc::clone(&state);
         let worker_stop = Arc::clone(&stop);
         let worker_displays_off_in_flight = Arc::clone(&displays_off_in_flight);
@@ -1814,7 +2233,6 @@ impl BenchInstruments {
                         allow_discovery,
                         commands: command_receiver,
                         updates: update_sender,
-                        phase: worker_phase,
                         shared: worker_state,
                         stop: worker_stop,
                         displays_off_in_flight: worker_displays_off_in_flight,
@@ -1843,11 +2261,9 @@ impl BenchInstruments {
                 }
                 current.updated_unix_ms = now_unix_ms();
             }
-            set_phase(&phase, BenchInstrumentsPhase::Failed { message });
         }
         (
             Self {
-                phase,
                 state,
                 stop,
                 commands: Some(command_sender),
@@ -1859,13 +2275,6 @@ impl BenchInstruments {
         )
     }
 
-    pub fn phase(&self) -> BenchInstrumentsPhase {
-        self.phase
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
     pub fn state(&self) -> BenchInstrumentsUpdate {
         self.state
             .lock()
@@ -1873,29 +2282,18 @@ impl BenchInstruments {
             .clone()
     }
 
-    fn record_send_failure(&self, message: &str, worker_not_running: bool) {
-        {
-            let mut current = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            current.wavegen_display =
-                display_after_send_failure(current.wavegen_display.clone(), message);
-            current.scope_display =
-                display_after_send_failure(current.scope_display.clone(), message);
-            current.updated_unix_ms = now_unix_ms();
-        }
-        if worker_not_running {
-            set_phase(
-                &self.phase,
-                BenchInstrumentsPhase::Failed {
-                    message: message.to_owned(),
-                },
-            );
-        }
+    fn record_send_failure(&self, message: &str) {
+        let mut current = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        current.wavegen_display =
+            display_after_send_failure(current.wavegen_display.clone(), message);
+        current.scope_display = display_after_send_failure(current.scope_display.clone(), message);
+        current.updated_unix_ms = now_unix_ms();
     }
 
-    fn send(&self, command: BenchInstrumentCommand) -> Result<(), String> {
+    fn send(&self, command: BenchInstrumentCommand) -> Result<(), InstrumentError> {
         let worker_not_running = self.worker.is_none()
             || self
                 .worker
@@ -1905,8 +2303,8 @@ impl BenchInstruments {
             self.displays_off_in_flight.store(false, Ordering::SeqCst);
             self.displays_on_in_flight.store(false, Ordering::SeqCst);
             let message = "bench instruments worker is not running".to_owned();
-            self.record_send_failure(&message, true);
-            return Err(message);
+            self.record_send_failure(&message);
+            return Err(InstrumentError::WorkerUnavailable { message });
         }
         let in_flight = match command {
             BenchInstrumentCommand::SetDisplaysOff => Some(&self.displays_off_in_flight),
@@ -1926,8 +2324,8 @@ impl BenchInstruments {
         let Some(sender) = self.commands.as_ref() else {
             clear_in_flight(&in_flight);
             let message = "bench instruments worker is stopped".to_owned();
-            self.record_send_failure(&message, true);
-            return Err(message);
+            self.record_send_failure(&message);
+            return Err(InstrumentError::WorkerUnavailable { message });
         };
         match sender.try_send(command) {
             Ok(()) => Ok(()),
@@ -1939,26 +2337,26 @@ impl BenchInstruments {
                     BenchInstrumentCommand::SetDisplaysOff | BenchInstrumentCommand::SetDisplaysOn
                 );
                 if display_command {
-                    self.record_send_failure(&message, false);
+                    self.record_send_failure(&message);
                 }
-                Err(message)
+                Err(InstrumentError::WorkerUnavailable { message })
             }
         }
     }
 
-    pub fn set_displays_off(&self) -> Result<(), String> {
+    pub fn set_displays_off(&self) -> Result<(), InstrumentError> {
         self.send(BenchInstrumentCommand::SetDisplaysOff)
     }
 
-    pub fn set_displays_on(&self) -> Result<(), String> {
+    pub fn set_displays_on(&self) -> Result<(), InstrumentError> {
         self.send(BenchInstrumentCommand::SetDisplaysOn)
     }
 
-    pub fn query_state(&self) -> Result<(), String> {
+    pub fn query_state(&self) -> Result<(), InstrumentError> {
         self.send(BenchInstrumentCommand::QueryState)
     }
 
-    pub fn seed_captures(&self, captured: CapturedDisplaySettings) -> Result<(), String> {
+    pub fn seed_captures(&self, captured: CapturedDisplaySettings) -> Result<(), InstrumentError> {
         self.send(BenchInstrumentCommand::SeedCaptures(captured))
     }
 
@@ -1968,7 +2366,6 @@ impl BenchInstruments {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        set_phase(&self.phase, BenchInstrumentsPhase::Absent);
     }
 }
 
@@ -2009,17 +2406,21 @@ mod tests {
     }
 
     impl InstrumentLink for FakeLink {
-        fn query(&mut self, command: &str) -> Result<String, String> {
+        fn query(&mut self, command: &str) -> Result<String, InstrumentError> {
             let queue = self
                 .responses
                 .get_mut(command)
-                .ok_or_else(|| format!("no scripted response for {command}"))?;
-            queue
-                .pop_front()
-                .ok_or_else(|| format!("scripted responses exhausted for {command}"))
+                .ok_or_else(|| InstrumentError::BulkIn {
+                    context: "fake instrument link query failed".to_owned(),
+                    source: format!("no scripted response for {command}"),
+                })?;
+            queue.pop_front().ok_or_else(|| InstrumentError::BulkIn {
+                context: "fake instrument link query failed".to_owned(),
+                source: format!("scripted responses exhausted for {command}"),
+            })
         }
 
-        fn write(&mut self, command: &str) -> Result<(), String> {
+        fn write(&mut self, command: &str) -> Result<(), InstrumentError> {
             self.written.push(command.to_string());
             Ok(())
         }
@@ -2377,17 +2778,6 @@ mod tests {
     }
 
     #[test]
-    fn phase_transitions_accept_valid_paths_and_reject_invalid() {
-        let mut phase = BenchInstrumentsPhase::Absent;
-        assert!(transition(&mut phase, BenchInstrumentsPhase::Ready).is_err());
-        assert!(transition(&mut phase, BenchInstrumentsPhase::Connecting).is_ok());
-        assert!(transition(&mut phase, BenchInstrumentsPhase::Ready).is_ok());
-        assert!(transition(&mut phase, BenchInstrumentsPhase::Connecting).is_err());
-        assert!(transition(&mut phase, BenchInstrumentsPhase::Absent).is_ok());
-        assert_eq!(phase, BenchInstrumentsPhase::Absent);
-    }
-
-    #[test]
     fn worker_restore_returns_scope_display_attributes_to_captured_values() {
         let scope = FakeLink::new(vec![
             (
@@ -2510,15 +2900,16 @@ mod tests {
     }
 
     impl InstrumentLink for BlockingFirstQueryLink {
-        fn query(&mut self, command: &str) -> Result<String, String> {
+        fn query(&mut self, command: &str) -> Result<String, InstrumentError> {
             if !self.blocked {
                 self.blocked = true;
-                let _ = self.release.recv();
+                let received = self.release.recv();
+                assert!(received.is_ok());
             }
             self.inner.query(command)
         }
 
-        fn write(&mut self, command: &str) -> Result<(), String> {
+        fn write(&mut self, command: &str) -> Result<(), InstrumentError> {
             self.inner.write(command)
         }
     }
@@ -2550,10 +2941,6 @@ mod tests {
             }
             other => panic!("expected scope Failed, got {other:?}"),
         }
-        assert!(matches!(
-            instruments.phase(),
-            BenchInstrumentsPhase::Failed { .. }
-        ));
         assert!(instruments.set_displays_off().is_err());
         let after_send = instruments.state();
         assert!(matches!(
@@ -2828,7 +3215,7 @@ mod tests {
     }
 
     impl BulkTransport for FakeBulkTransport {
-        fn write_bulk(&mut self, _endpoint: u8, data: &[u8]) -> Result<usize, String> {
+        fn write_bulk(&mut self, _endpoint: u8, data: &[u8]) -> Result<usize, InstrumentError> {
             self.written
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2836,17 +3223,27 @@ mod tests {
             Ok(data.len())
         }
 
-        fn read_bulk(&mut self, _endpoint: u8, buffer: &mut [u8]) -> Result<usize, String> {
+        fn read_bulk(
+            &mut self,
+            _endpoint: u8,
+            buffer: &mut [u8],
+        ) -> Result<usize, InstrumentError> {
             let chunk = self
                 .read_chunks
                 .pop_front()
-                .ok_or_else(|| "fake bulk transport has no scripted read chunk".to_string())?;
+                .ok_or_else(|| InstrumentError::BulkIn {
+                    context: "fake bulk transport read failed".to_owned(),
+                    source: "fake bulk transport has no scripted read chunk".to_owned(),
+                })?;
             if chunk.len() > buffer.len() {
-                return Err(format!(
-                    "fake bulk read chunk {} exceeds buffer {}",
-                    chunk.len(),
-                    buffer.len()
-                ));
+                return Err(InstrumentError::BulkIn {
+                    context: "fake bulk transport read failed".to_owned(),
+                    source: format!(
+                        "fake bulk read chunk {} exceeds buffer {}",
+                        chunk.len(),
+                        buffer.len()
+                    ),
+                });
             }
             buffer[..chunk.len()].copy_from_slice(&chunk);
             Ok(chunk.len())
@@ -2971,7 +3368,14 @@ mod tests {
         segment[0] = 9;
         let (mut link, _written) = fake_usbtmc_link(vec![segment]);
         let error = link.query("DISPlay?").expect_err("wrong message id");
-        assert!(error.contains("message id mismatch"), "{error}");
+        assert_eq!(
+            error,
+            InstrumentError::MessageIdMismatch {
+                got: 9,
+                expected: 2
+            }
+        );
+        assert!(error.to_string().contains("message id mismatch"), "{error}");
     }
 
     #[test]
@@ -2979,14 +3383,25 @@ mod tests {
         let segment = build_bulk_out_packet(USBTMC_MSG_IN, 2, 4097, 1, 0, b"x");
         let (mut link, _written) = fake_usbtmc_link(vec![segment]);
         let error = link.query("*IDN?").expect_err("oversized segment");
-        assert!(error.contains("exceeds requested size"), "{error}");
+        assert_eq!(
+            error,
+            InstrumentError::SegmentExceedsRequest {
+                declared: 4097,
+                requested: 4096
+            }
+        );
+        assert!(
+            error.to_string().contains("exceeds requested size"),
+            "{error}"
+        );
     }
 
     #[test]
     fn usbtmc_read_rejects_zero_progress_segment_without_eom() {
         let (mut link, _written) = fake_usbtmc_link(vec![dev_dep_msg_in_segment(2, b"", false)]);
         let error = link.query("*IDN?").expect_err("zero progress segment");
-        assert!(error.contains("no progress"), "{error}");
+        assert_eq!(error, InstrumentError::ZeroProgressNoEom);
+        assert!(error.to_string().contains("no progress"), "{error}");
     }
 
     #[test]
@@ -2996,5 +3411,465 @@ mod tests {
         assert_eq!(state.wavegen_display, InstrumentDisplayState::Unreachable);
         assert_eq!(state.scope_display, InstrumentDisplayState::Unreachable);
         instruments.shutdown();
+    }
+
+    #[test]
+    fn instrument_error_display_strings_are_exact() {
+        assert_eq!(
+            InstrumentError::EmptyCommand.to_string(),
+            "empty SCPI command"
+        );
+        assert_eq!(
+            InstrumentError::BulkOut {
+                context: "USBTMC bulk-out transfer failed".to_owned(),
+                source: "Entity not found".to_owned(),
+            }
+            .to_string(),
+            "USBTMC bulk-out transfer failed: Entity not found"
+        );
+        assert_eq!(
+            InstrumentError::BulkIn {
+                context: "USBTMC bulk-in transfer failed".to_owned(),
+                source: "No device".to_owned(),
+            }
+            .to_string(),
+            "USBTMC bulk-in transfer failed: No device"
+        );
+        assert_eq!(
+            InstrumentError::MessageIdMismatch {
+                got: 9,
+                expected: 2
+            }
+            .to_string(),
+            "USBTMC bulk-in message id mismatch: got 9, expected 2"
+        );
+        assert_eq!(
+            InstrumentError::HeaderTooShort { got: 5 }.to_string(),
+            "USBTMC bulk-in transfer too short for header: 5 bytes"
+        );
+        assert_eq!(
+            InstrumentError::ResponseTooLarge {
+                declared: 20000,
+                max: 16384
+            }
+            .to_string(),
+            "USBTMC bulk-in response exceeds bound: 20000 > 16384"
+        );
+        assert_eq!(
+            InstrumentError::SegmentExceedsRequest {
+                declared: 4097,
+                requested: 4096
+            }
+            .to_string(),
+            "USBTMC bulk-in segment exceeds requested size: 4097 > 4096"
+        );
+        assert_eq!(
+            InstrumentError::AccumulatedResponseTooLarge {
+                declared: 16384,
+                max: 16384
+            }
+            .to_string(),
+            "USBTMC bulk-in response exceeds bound: 16384 >= 16384"
+        );
+        assert_eq!(
+            InstrumentError::ZeroProgressOut.to_string(),
+            "USBTMC bulk-out transfer wrote no bytes"
+        );
+        assert_eq!(
+            InstrumentError::ZeroProgressIn.to_string(),
+            "USBTMC bulk-in transfer returned no bytes"
+        );
+        assert_eq!(
+            InstrumentError::ZeroProgressInSegment.to_string(),
+            "USBTMC bulk-in transfer returned no bytes during segment"
+        );
+        assert_eq!(
+            InstrumentError::ZeroProgressNoEom.to_string(),
+            "USBTMC bulk-in segment made no progress without end-of-message"
+        );
+        assert_eq!(
+            InstrumentError::InvalidResponse {
+                context: "cannot parse function on waveform generator".to_owned(),
+                source: "invalid numeric response".to_owned(),
+            }
+            .to_string(),
+            "cannot parse function on waveform generator: invalid numeric response"
+        );
+        assert_eq!(
+            InstrumentError::WorkerUnavailable {
+                message: "bench instruments worker is not running".to_owned()
+            }
+            .to_string(),
+            "bench instruments worker is not running"
+        );
+    }
+
+    #[test]
+    fn discovery_failure_display_strings_are_exact() {
+        assert_eq!(
+            DiscoveryFailure::EnumerateFailed {
+                error: "boom".to_owned()
+            }
+            .to_string(),
+            "USB device enumeration failed: boom"
+        );
+        assert_eq!(
+            DiscoveryFailure::OpenFailed {
+                bus: 1,
+                address: 3,
+                error: "boom".to_owned()
+            }
+            .to_string(),
+            "open USB device on bus 1 address 3 failed: boom"
+        );
+        assert_eq!(
+            DiscoveryFailure::NoUsbtmcEndpoints { bus: 1, address: 3 }.to_string(),
+            "no USBTMC endpoints on bus 1 address 3"
+        );
+        assert_eq!(
+            DiscoveryFailure::ClaimFailed {
+                bus: 1,
+                address: 3,
+                interface: 0,
+                error: "Entity not found".to_owned(),
+            }
+            .to_string(),
+            "claim interface 0 on bus 1 address 3: Entity not found"
+        );
+        assert_eq!(
+            DiscoveryFailure::IdentifyQueryFailed {
+                bus: 2,
+                address: 5,
+                error: "USBTMC bulk-in transfer failed: timeout".to_owned(),
+            }
+            .to_string(),
+            "identify USBTMC device on bus 2 address 5 failed: USBTMC bulk-in transfer failed: timeout"
+        );
+        assert_eq!(
+            DiscoveryFailure::IdentityMismatch {
+                bus: 1,
+                address: 3,
+                expected: "33521A MY50002254".to_owned(),
+                got: "other".to_owned(),
+            }
+            .to_string(),
+            "identity mismatch on bus 1 address 3: expected 33521A MY50002254, got other"
+        );
+        assert_eq!(
+            InstrumentError::Discovery(DiscoveryFailure::NoUsbtmcEndpoints { bus: 1, address: 3 })
+                .to_string(),
+            "no USBTMC endpoints on bus 1 address 3"
+        );
+        assert_eq!(
+            DiscoveryFailure::DescriptorFailed {
+                bus: 1,
+                address: 3,
+                error: "boom".to_owned()
+            }
+            .to_string(),
+            "read USB descriptor on bus 1 address 3 failed: boom"
+        );
+    }
+
+    #[test]
+    fn discovery_display_distinguishes_absent_from_present_but_failing() {
+        assert_eq!(
+            discovery_display_for_missing(InstrumentKind::WaveformGenerator, true, 0, None, &[]),
+            InstrumentDisplayState::Unreachable
+        );
+        assert_eq!(
+            discovery_display_for_missing(InstrumentKind::WaveformGenerator, false, 4, None, &[]),
+            InstrumentDisplayState::Unreachable
+        );
+        let failures = vec![DiscoveryFailure::ClaimFailed {
+            bus: 1,
+            address: 3,
+            interface: 0,
+            error: "Entity not found".to_owned(),
+        }];
+        assert_eq!(
+            discovery_display_for_missing(
+                InstrumentKind::WaveformGenerator,
+                true,
+                1,
+                None,
+                &failures,
+            ),
+            InstrumentDisplayState::Failed {
+                message: "waveform generator discovery failed: claim interface 0 on bus 1 address 3: Entity not found".to_owned(),
+            }
+        );
+        let enumeration = DiscoveryFailure::EnumerateFailed {
+            error: "boom".to_owned(),
+        };
+        assert_eq!(
+            discovery_display_for_missing(
+                InstrumentKind::Oscilloscope,
+                true,
+                0,
+                Some(&enumeration),
+                &[],
+            ),
+            InstrumentDisplayState::Failed {
+                message: "oscilloscope discovery failed: USB device enumeration failed: boom"
+                    .to_owned(),
+            }
+        );
+        assert_eq!(
+            discovery_display_for_missing(InstrumentKind::Oscilloscope, true, 1, None, &[]),
+            InstrumentDisplayState::Failed {
+                message:
+                    "oscilloscope discovery failed: no matching Keysight instrument was enumerated"
+                        .to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn discovery_attribution_keeps_keyed_wavegen_failure_off_scope() {
+        let claim_failure = DiscoveryFailure::ClaimFailed {
+            bus: 1,
+            address: 3,
+            interface: 0,
+            error: "Entity not found".to_owned(),
+        };
+        let (wavegen_failures, scope_failures) = resolve_discovery_attribution(
+            DiscoveryAttributionCounts {
+                enumerated_keysight_devices: 1,
+                identified_wavegen_devices: 1,
+                identified_scope_devices: 0,
+                unattributed_failed_devices: 0,
+            },
+            false,
+            true,
+            vec![claim_failure.clone()],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(wavegen_failures, vec![claim_failure]);
+        assert!(scope_failures.is_empty());
+        assert_eq!(
+            discovery_display_for_missing(
+                InstrumentKind::WaveformGenerator,
+                true,
+                1,
+                None,
+                &wavegen_failures,
+            ),
+            InstrumentDisplayState::Failed {
+                message: "waveform generator discovery failed: claim interface 0 on bus 1 address 3: Entity not found".to_owned(),
+            }
+        );
+        assert_eq!(
+            discovery_display_for_missing(
+                InstrumentKind::Oscilloscope,
+                true,
+                0,
+                None,
+                &scope_failures,
+            ),
+            InstrumentDisplayState::Unreachable
+        );
+    }
+
+    #[test]
+    fn discovery_attribution_attaches_unattributed_only_to_sole_missing_kind() {
+        let claim_failure = DiscoveryFailure::ClaimFailed {
+            bus: 1,
+            address: 7,
+            interface: 0,
+            error: "Entity not found".to_owned(),
+        };
+        let (wavegen_failures, scope_failures) = resolve_discovery_attribution(
+            DiscoveryAttributionCounts {
+                enumerated_keysight_devices: 1,
+                identified_wavegen_devices: 0,
+                identified_scope_devices: 0,
+                unattributed_failed_devices: 1,
+            },
+            false,
+            true,
+            Vec::new(),
+            Vec::new(),
+            vec![claim_failure.clone()],
+        );
+        assert!(wavegen_failures.is_empty());
+        assert_eq!(scope_failures, vec![claim_failure.clone()]);
+        let (wavegen_failures, scope_failures) = resolve_discovery_attribution(
+            DiscoveryAttributionCounts {
+                enumerated_keysight_devices: 1,
+                identified_wavegen_devices: 0,
+                identified_scope_devices: 0,
+                unattributed_failed_devices: 1,
+            },
+            true,
+            true,
+            Vec::new(),
+            Vec::new(),
+            vec![claim_failure],
+        );
+        assert!(wavegen_failures.is_empty());
+        assert!(scope_failures.is_empty());
+        let mismatch = DiscoveryFailure::IdentityMismatch {
+            bus: 1,
+            address: 9,
+            expected: "33521A MY50002254 or DSO-X 2024A MY51290250".to_owned(),
+            got: "other".to_owned(),
+        };
+        let (wavegen_failures, scope_failures) = resolve_discovery_attribution(
+            DiscoveryAttributionCounts {
+                enumerated_keysight_devices: 2,
+                identified_wavegen_devices: 0,
+                identified_scope_devices: 1,
+                unattributed_failed_devices: 1,
+            },
+            true,
+            false,
+            Vec::new(),
+            Vec::new(),
+            vec![mismatch.clone()],
+        );
+        assert!(scope_failures.is_empty());
+        assert_eq!(wavegen_failures, vec![mismatch]);
+    }
+
+    struct ZeroWriteTransport;
+
+    impl BulkTransport for ZeroWriteTransport {
+        fn write_bulk(&mut self, _endpoint: u8, _data: &[u8]) -> Result<usize, InstrumentError> {
+            Ok(0)
+        }
+
+        fn read_bulk(
+            &mut self,
+            _endpoint: u8,
+            _buffer: &mut [u8],
+        ) -> Result<usize, InstrumentError> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn usbtmc_zero_write_and_zero_read_report_direction() {
+        let mut write_link = UsbtmcLink {
+            transport: Box::new(ZeroWriteTransport),
+            bulk_in: 0x81,
+            bulk_out: 0x02,
+            b_tag: 0,
+        };
+        let error = write_link.query("*IDN?").expect_err("zero write");
+        assert_eq!(error, InstrumentError::ZeroProgressOut);
+        assert_eq!(error.to_string(), "USBTMC bulk-out transfer wrote no bytes");
+        let (mut read_link, _written) = fake_usbtmc_link(vec![Vec::new()]);
+        let error = read_link.query("*IDN?").expect_err("zero read");
+        assert_eq!(error, InstrumentError::ZeroProgressIn);
+        assert_eq!(
+            error.to_string(),
+            "USBTMC bulk-in transfer returned no bytes"
+        );
+    }
+
+    #[test]
+    fn identify_mismatch_bounds_snippet_to_sixty_four_chars() {
+        let raw = "X".repeat(100);
+        let (mut link, _written) = fake_usbtmc_link(vec![dev_dep_msg_in_segment(
+            2,
+            format!("{raw}\n").as_bytes(),
+            true,
+        )]);
+        let key = DiscoveredDeviceKey {
+            bus_number: 1,
+            address: 3,
+        };
+        let error = identify_usbtmc_link(&mut link, key).expect_err("unknown identity");
+        match error {
+            DiscoveryFailure::IdentityMismatch {
+                bus,
+                address,
+                expected,
+                got,
+            } => {
+                assert_eq!(bus, 1);
+                assert_eq!(address, 3);
+                assert!(expected.contains("33521A"), "{expected}");
+                assert!(expected.contains("DSO-X 2024A"), "{expected}");
+                assert_eq!(got.chars().count(), 64);
+                assert!(got.chars().all(|character| character == 'X'));
+            }
+            other => panic!("expected IdentityMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn assign_discovered_link_fills_each_slot_once_and_rejects_duplicates() {
+        let wavegen_key = DiscoveredDeviceKey {
+            bus_number: 1,
+            address: 3,
+        };
+        let scope_key = DiscoveredDeviceKey {
+            bus_number: 1,
+            address: 4,
+        };
+        let mut wavegen: Option<DiscoveredLink> = None;
+        let mut scope: Option<DiscoveredLink> = None;
+        assign_discovered_link(
+            InstrumentKind::WaveformGenerator,
+            Box::new(FakeLink::new(vec![])),
+            wavegen_key,
+            &mut wavegen,
+            &mut scope,
+        )
+        .expect("assign wavegen");
+        assign_discovered_link(
+            InstrumentKind::Oscilloscope,
+            Box::new(FakeLink::new(vec![])),
+            scope_key,
+            &mut wavegen,
+            &mut scope,
+        )
+        .expect("assign scope");
+        assert_eq!(
+            wavegen.as_ref().and_then(|link| link.device_key),
+            Some(wavegen_key)
+        );
+        assert_eq!(
+            scope.as_ref().and_then(|link| link.device_key),
+            Some(scope_key)
+        );
+        let duplicate = assign_discovered_link(
+            InstrumentKind::WaveformGenerator,
+            Box::new(FakeLink::new(vec![])),
+            DiscoveredDeviceKey {
+                bus_number: 2,
+                address: 9,
+            },
+            &mut wavegen,
+            &mut scope,
+        );
+        match duplicate {
+            Err(DiscoveryFailure::IdentityMismatch { bus, address, .. }) => {
+                assert_eq!(bus, 2);
+                assert_eq!(address, 9);
+            }
+            other => panic!("expected IdentityMismatch, got {other:?}"),
+        }
+        assert_eq!(
+            wavegen.as_ref().and_then(|link| link.device_key),
+            Some(wavegen_key)
+        );
+    }
+
+    #[test]
+    fn usbtmc_read_rejects_declared_size_above_response_bound() {
+        let segment = build_bulk_out_packet(USBTMC_MSG_IN, 2, 20000, 1, 0, b"x");
+        let (mut link, _written) = fake_usbtmc_link(vec![segment]);
+        let error = link.query("*IDN?").expect_err("declared size above bound");
+        assert_eq!(
+            error,
+            InstrumentError::ResponseTooLarge {
+                declared: 20000,
+                max: MAX_RESPONSE_BYTES
+            }
+        );
     }
 }

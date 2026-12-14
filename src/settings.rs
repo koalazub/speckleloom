@@ -232,6 +232,7 @@ pub struct Settings {
     developer_mode: bool,
     default_centre_view: CentreView,
     darken_bench_displays: bool,
+    voice_commands: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -246,6 +247,7 @@ pub struct SettingsChanges {
     pub developer_mode: Option<bool>,
     pub default_centre_view: Option<CentreView>,
     pub darken_bench_displays: Option<bool>,
+    pub voice_commands: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -310,6 +312,7 @@ impl Default for Settings {
             developer_mode: false,
             default_centre_view: CentreView::Events,
             darken_bench_displays: false,
+            voice_commands: true,
         }
     }
 }
@@ -368,6 +371,10 @@ impl Settings {
         self.darken_bench_displays
     }
 
+    pub fn voice_commands(&self) -> bool {
+        self.voice_commands
+    }
+
     pub fn changed(&self, changes: SettingsChanges) -> Result<Self, String> {
         let mut candidate = self.clone();
         if let Some(ms) = changes.accumulation_ms {
@@ -399,6 +406,9 @@ impl Settings {
         }
         if let Some(darken) = changes.darken_bench_displays {
             candidate.darken_bench_displays = darken;
+        }
+        if let Some(voice) = changes.voice_commands {
+            candidate.voice_commands = voice;
         }
         candidate.validate()?;
         Ok(candidate)
@@ -515,6 +525,16 @@ impl Settings {
                                 path: path.to_path_buf(),
                                 line: line_number,
                                 reason: format!("invalid darken_bench_displays: {error}"),
+                            })?;
+                }
+                "voice_commands" => {
+                    settings.voice_commands =
+                        value
+                            .parse()
+                            .map_err(|error| SettingsLoadError::Malformed {
+                                path: path.to_path_buf(),
+                                line: line_number,
+                                reason: format!("invalid voice_commands: {error}"),
                             })?;
                 }
                 "default_centre_view" => {
@@ -657,7 +677,7 @@ impl Settings {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create settings directory: {e}"))?;
         let mut body = format!(
-            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\ndarken_bench_displays={}\n",
+            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\ndarken_bench_displays={}\nvoice_commands={}\n",
             escape(&self.output_dir.to_string_lossy()),
             self.accumulation_ms,
             self.fit_to_window,
@@ -666,7 +686,8 @@ impl Settings {
             self.theme.config_value(),
             self.developer_mode,
             self.default_centre_view.config_value(),
-            self.darken_bench_displays
+            self.darken_bench_displays,
+            self.voice_commands
         );
         for (action, bindings) in self.playback_shortcuts.config_pairs() {
             body.push_str(&format!("shortcut.{action}={bindings}\n"));

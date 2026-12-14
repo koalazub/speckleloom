@@ -35,6 +35,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     let stored = settings::Settings::default()
         .changed(settings::SettingsChanges {
             default_source: Some(settings::DefaultSource::Replay),
+            voice_commands: Some(false),
             ..Default::default()
         })
         .unwrap();
@@ -115,6 +116,10 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             pending_settings_highlight: None,
             agent_bridge: None,
             bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
+            voice_listener: VoiceListenerLifecycle::Stopped { next_generation: 1 },
+            voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::voice_commands::VoiceListenerStatus::Stopped,
+            )),
             _subscriptions: vec![],
         }
     });

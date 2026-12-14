@@ -162,6 +162,30 @@ enum PendingLaunch {
     ConnectCamera,
 }
 
+enum VoiceListenerLifecycle {
+    Stopped {
+        next_generation: u64,
+    },
+    Running {
+        generation: u64,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        child_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+        handle: std::thread::JoinHandle<()>,
+    },
+    Stopping {
+        generation: u64,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        child_pid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+        handle: std::thread::JoinHandle<()>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceListenerTrigger {
+    Explicit,
+    Reconcile,
+}
+
 struct CaptureWindow {
     status: String,
     focus_handle: FocusHandle,
@@ -224,6 +248,8 @@ struct CaptureWindow {
     pending_settings_highlight: Option<(&'static str, &'static str)>,
     agent_bridge: Option<agent_bridge::AgentBridge>,
     bridge_command_queue: agent_bridge::BridgeCommandQueue,
+    voice_listener: VoiceListenerLifecycle,
+    voice_listener_status: std::sync::Arc<std::sync::Mutex<voice_commands::VoiceListenerStatus>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -2102,6 +2128,7 @@ impl CaptureWindow {
                 this.centre_view = centre_view;
                 this.sync_agent_bridge();
                 this.sync_bench_displays();
+                this.sync_voice_listener(VoiceListenerTrigger::Explicit);
                 let snapshot = this.supervisor.snapshot();
                 this.sync_replay_panel(&snapshot, cx);
                 cx.notify();
@@ -2709,6 +2736,169 @@ impl CaptureWindow {
         cx.notify();
     }
 
+    fn toggle_voice_commands(&mut self, cx: &mut Context<'_, Self>) {
+        {
+            let mut preferences = self
+                .preferences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let next = !preferences.voice_commands();
+            if let Ok(changed) = preferences.changed(settings::SettingsChanges {
+                voice_commands: Some(next),
+                ..Default::default()
+            }) {
+                *preferences = changed;
+            }
+        }
+        let shared = self.preferences.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { settings::Settings::save_shared(&shared) })
+                .await;
+            if result.is_err() {
+                let _ = this.update(cx, |this, cx| {
+                    this.status =
+                        "Couldn't save the voice commands setting. Open Settings to review it."
+                            .into();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        self.sync_voice_listener(VoiceListenerTrigger::Explicit);
+        cx.notify();
+    }
+
+    fn sync_voice_listener(&mut self, trigger: VoiceListenerTrigger) {
+        let enabled = self
+            .preferences
+            .lock()
+            .map(|preferences| preferences.voice_commands())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().voice_commands());
+        let lifecycle = std::mem::replace(
+            &mut self.voice_listener,
+            VoiceListenerLifecycle::Stopped { next_generation: 1 },
+        );
+        self.voice_listener = match lifecycle {
+            VoiceListenerLifecycle::Stopped { next_generation } => {
+                if enabled && trigger == VoiceListenerTrigger::Explicit {
+                    self.spawn_voice_listener(next_generation)
+                } else {
+                    VoiceListenerLifecycle::Stopped { next_generation }
+                }
+            }
+            VoiceListenerLifecycle::Running {
+                generation,
+                stop,
+                child_pid,
+                handle,
+            } => {
+                if handle.is_finished() {
+                    match trigger {
+                        VoiceListenerTrigger::Explicit if enabled => {
+                            self.spawn_voice_listener(generation + 1)
+                        }
+                        _ => VoiceListenerLifecycle::Stopped {
+                            next_generation: generation + 1,
+                        },
+                    }
+                } else if enabled {
+                    VoiceListenerLifecycle::Running {
+                        generation,
+                        stop,
+                        child_pid,
+                        handle,
+                    }
+                } else {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    voice_commands::kill_child_in_slot(&child_pid);
+                    VoiceListenerLifecycle::Stopping {
+                        generation,
+                        stop,
+                        child_pid,
+                        handle,
+                    }
+                }
+            }
+            VoiceListenerLifecycle::Stopping {
+                generation,
+                stop,
+                child_pid,
+                handle,
+            } => {
+                if handle.is_finished() {
+                    if enabled {
+                        self.spawn_voice_listener(generation + 1)
+                    } else {
+                        VoiceListenerLifecycle::Stopped {
+                            next_generation: generation + 1,
+                        }
+                    }
+                } else {
+                    VoiceListenerLifecycle::Stopping {
+                        generation,
+                        stop,
+                        child_pid,
+                        handle,
+                    }
+                }
+            }
+        };
+    }
+
+    fn spawn_voice_listener(&mut self, generation: u64) -> VoiceListenerLifecycle {
+        {
+            let mut status = self
+                .voice_listener_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *status = voice_commands::VoiceListenerStatus::Listening;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let child_pid = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let thread_stop = stop.clone();
+        let thread_child_pid = child_pid.clone();
+        let status = self.voice_listener_status.clone();
+        let queue = self.bridge_command_queue.clone();
+        let hex_binary = voice_commands::hex_binary();
+        let spawned = std::thread::Builder::new()
+            .name("voice-listener".into())
+            .spawn(move || {
+                let _ = voice_commands::listen_loop(
+                    &hex_binary,
+                    &thread_stop,
+                    &status,
+                    &thread_child_pid,
+                    move |intent| {
+                        drop(queue.enqueue(intent.bridge_command()));
+                        Ok("queued".to_owned())
+                    },
+                    |_transcript| {},
+                );
+            });
+        match spawned {
+            Ok(handle) => VoiceListenerLifecycle::Running {
+                generation,
+                stop,
+                child_pid,
+                handle,
+            },
+            Err(error) => {
+                let mut status = self
+                    .voice_listener_status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *status = voice_commands::VoiceListenerStatus::Failed(format!(
+                    "failed to start voice listener: {error}"
+                ));
+                VoiceListenerLifecycle::Stopped {
+                    next_generation: generation + 1,
+                }
+            }
+        }
+    }
+
     fn sync_agent_bridge(&mut self) {
         let socket_path = agent_bridge::socket_path_from_env().or_else(|| {
             let developer = self
@@ -2835,6 +3025,9 @@ impl CaptureWindow {
                 let updated = this.update(cx, |this, cx| {
                     for queued in pending {
                         let (accepted, message) = this.execute_bridge_command(queued.command, cx);
+                        if !accepted {
+                            this.status = message.clone();
+                        }
                         queued.complete(accepted, message);
                     }
                     if harvest_due {
@@ -4394,6 +4587,29 @@ fn setup_card(
 }
 impl Drop for CaptureWindow {
     fn drop(&mut self) {
+        let lifecycle = std::mem::replace(
+            &mut self.voice_listener,
+            VoiceListenerLifecycle::Stopped { next_generation: 1 },
+        );
+        match lifecycle {
+            VoiceListenerLifecycle::Running {
+                stop,
+                child_pid,
+                handle,
+                ..
+            }
+            | VoiceListenerLifecycle::Stopping {
+                stop,
+                child_pid,
+                handle,
+                ..
+            } => {
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                voice_commands::kill_child_in_slot(&child_pid);
+                let _ = handle.join();
+            }
+            VoiceListenerLifecycle::Stopped { .. } => {}
+        }
         native_usb::remove();
         self.prepare_shutdown();
         let supervisor = self.supervisor.clone();
@@ -4408,6 +4624,7 @@ impl Drop for CaptureWindow {
 
 impl Render for CaptureWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.sync_voice_listener(VoiceListenerTrigger::Reconcile);
         let view_id = cx.entity_id();
         let developer_mode = self
             .preferences
@@ -6417,12 +6634,47 @@ impl Render for CaptureWindow {
                 &*cx,
             ),
         );
+        let voice_commands_selected = self
+            .preferences
+            .lock()
+            .map(|preferences| preferences.voice_commands())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().voice_commands());
+        let voice_listener_status = self
+            .voice_listener_status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+        let voice_status =
+            voice_commands_selected.then(|| voice_listener_caption(&voice_listener_status));
+        let recording_voice_toggle = design_controls::labelled_row(
+            "♪",
+            p.secondary,
+            "Voice commands",
+            Some(
+                "Say “start recording” and tap Alt; dictation is consumed while on — don't run --voice-commands at the same time."
+                    .to_owned(),
+            ),
+            p,
+            design_controls::toggle_switch(
+                "recording-voice-toggle",
+                "Voice commands",
+                "Listens for Hex dictation and runs whole-utterance commands through the same gates as the Agent bridge. Dictation is consumed while on.",
+                p,
+                voice_commands_selected,
+                move |this, cx| this.toggle_voice_commands(cx),
+                &*cx,
+            ),
+        );
         let recording_controls =
             design_controls::titled_pane("recording-pane", "Recording", card_title("Recording"), p)
                 .child(recording_name_row)
                 .child(record_toggle)
                 .child(calibrate_toggle.w_full())
                 .child(recording_bench_toggle)
+                .child(recording_voice_toggle)
+                .when_some(voice_status, |card, status| {
+                    card.child(quiet_caption(status, p))
+                })
                 .when_some(calibration_status, |card, status| {
                     card.child(quiet_caption(status, p))
                 })
@@ -7642,6 +7894,22 @@ fn normalize_sentence_joins(message: &str) -> String {
     normalized
 }
 
+fn voice_listener_caption(status: &voice_commands::VoiceListenerStatus) -> String {
+    let text = match status {
+        voice_commands::VoiceListenerStatus::Stopped => "Voice: stopped.".to_owned(),
+        voice_commands::VoiceListenerStatus::Listening => "Voice: listening.".to_owned(),
+        voice_commands::VoiceListenerStatus::HexUnavailable => {
+            "Voice: Hex is not running.".to_owned()
+        }
+        voice_commands::VoiceListenerStatus::Failed(reason) => {
+            format!("Voice: failed: {reason}")
+        }
+    };
+    let normalized = normalize_sentence_joins(&text);
+    let trimmed = normalized.trim_end().trim_end_matches('.').trim_end();
+    format!("{trimmed}.")
+}
+
 fn command_error_recovery(message: &str) -> String {
     let message = normalize_sentence_joins(message)
         .trim_end_matches('.')
@@ -8857,6 +9125,10 @@ fn main() {
                         pending_settings_highlight: None,
                         agent_bridge: None,
                         bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
+                        voice_listener: VoiceListenerLifecycle::Stopped { next_generation: 1 },
+                        voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
+                            crate::voice_commands::VoiceListenerStatus::Stopped,
+                        )),
                         _subscriptions: vec![appearance, bounds, replay_subscription],
                     }
                 })
@@ -8887,6 +9159,7 @@ fn main() {
                     view.start_camera_discovery(cx);
                     view.sync_agent_bridge();
                     view.sync_bench_displays();
+                    view.sync_voice_listener(VoiceListenerTrigger::Explicit);
                     view.spawn_bridge_pump(cx);
                     let native_jobs = view.replay_analysis.read(cx).native_jobs();
                     *startup_cleanup.borrow_mut() = Some(ShutdownCleanup::new(
@@ -9084,6 +9357,12 @@ mod replay_drop_tests {
                                 pending_settings_highlight: None,
                                 agent_bridge: None,
                                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
+                                voice_listener: super::VoiceListenerLifecycle::Stopped {
+                                    next_generation: 1,
+                                },
+                                voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
+                                    crate::voice_commands::VoiceListenerStatus::Stopped,
+                                )),
                                 _subscriptions: Vec::new(),
                             }
                         })
@@ -9463,6 +9742,10 @@ mod replay_drop_tests {
                 pending_settings_highlight: None,
                 agent_bridge: None,
                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
+                voice_listener: super::VoiceListenerLifecycle::Stopped { next_generation: 1 },
+                voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::voice_commands::VoiceListenerStatus::Stopped,
+                )),
                 _subscriptions: Vec::new(),
             }
         });
@@ -9565,6 +9848,10 @@ mod replay_drop_tests {
                 pending_settings_highlight: None,
                 agent_bridge: None,
                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
+                voice_listener: super::VoiceListenerLifecycle::Stopped { next_generation: 1 },
+                voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::voice_commands::VoiceListenerStatus::Stopped,
+                )),
                 _subscriptions: Vec::new(),
             }
         });
@@ -10298,6 +10585,10 @@ mod preview_key_tests {
                 pending_settings_highlight: None,
                 agent_bridge: None,
                 bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
+                voice_listener: super::VoiceListenerLifecycle::Stopped { next_generation: 1 },
+                voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::voice_commands::VoiceListenerStatus::Stopped,
+                )),
                 _subscriptions: Vec::new(),
             }
         })

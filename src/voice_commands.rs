@@ -1,3 +1,4 @@
+use crate::agent_bridge::BridgeCommand;
 use crate::mcp_server::MCP_SERVER_FLAG;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -7,6 +8,10 @@ use std::{
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub const VOICE_COMMANDS_FLAG: &str = "--voice-commands";
@@ -22,6 +27,14 @@ pub fn invocation_requests_voice_commands(args: &[OsString]) -> bool {
         .any(|arg| arg.to_str() == Some(VOICE_COMMANDS_FLAG))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceListenerStatus {
+    Stopped,
+    Listening,
+    HexUnavailable,
+    Failed(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceIntent {
     StartRecording,
@@ -33,6 +46,17 @@ pub enum VoiceIntent {
 }
 
 impl VoiceIntent {
+    pub fn bridge_command(self) -> BridgeCommand {
+        match self {
+            Self::StartRecording => BridgeCommand::StartRecording,
+            Self::StopRecording => BridgeCommand::StopRecording,
+            Self::PausePreview => BridgeCommand::PausePreview,
+            Self::ResumePreview => BridgeCommand::ResumePreview,
+            Self::StartRerunStream => BridgeCommand::StartRerunStream,
+            Self::StopRerunStream => BridgeCommand::StopRerunStream,
+        }
+    }
+
     pub fn tool_name(self) -> &'static str {
         match self {
             Self::StartRecording => "start_recording",
@@ -74,14 +98,97 @@ pub fn run() -> i32 {
     println!(
         "While listening, dictation is consumed by commands: unmatched speech is ignored, not pasted."
     );
+    println!(
+        "Turn off Voice commands in the app's Recording pane before using this mode; dictation cannot be shared."
+    );
     println!("Ctrl+C to stop.");
     println!(
         "Commands: start recording, stop recording, pause preview, resume preview, start rerun, stop rerun."
     );
     flush_stdout();
+    let stop = AtomicBool::new(false);
+    let status = Mutex::new(VoiceListenerStatus::Stopped);
+    let child_pid = Mutex::new(None);
     let mut mcp_client: Option<McpStdioClient> = None;
+    let result = listen_loop(
+        &hex_binary,
+        &stop,
+        &status,
+        &child_pid,
+        |intent| {
+            if mcp_client.is_none() {
+                match McpStdioClient::connect(&server_binary) {
+                    Ok(client) => mcp_client = Some(client),
+                    Err(message) => {
+                        eprintln!("Command {intent:?} failed: {message}");
+                        return Err(message);
+                    }
+                }
+            }
+            let outcome = mcp_client
+                .as_mut()
+                .expect("MCP client connected")
+                .call_tool(intent.tool_name());
+            match outcome {
+                Ok(summary) => {
+                    println!("Executed {intent:?} -> {}", summary.trim());
+                    flush_stdout();
+                    Ok(summary)
+                }
+                Err(message) => {
+                    eprintln!("Command {intent:?} failed: {message}");
+                    mcp_client = None;
+                    Err(message)
+                }
+            }
+        },
+        |transcript| {
+            println!(
+                "Heard: {} (no command matched)",
+                bounded_display_transcript(transcript.trim())
+            );
+            flush_stdout();
+        },
+    );
+    if result != 0 {
+        match status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            VoiceListenerStatus::HexUnavailable => {
+                eprintln!(
+                    "Hex is not running. Start Hex (hex start), then re-run --voice-commands."
+                );
+            }
+            VoiceListenerStatus::Failed(message) => {
+                eprintln!("{message}");
+            }
+            VoiceListenerStatus::Listening | VoiceListenerStatus::Stopped => {}
+        }
+    }
+    result
+}
+
+pub fn listen_loop<F, U>(
+    hex_bin: &Path,
+    stop: &AtomicBool,
+    status: &Mutex<VoiceListenerStatus>,
+    child_pid: &Mutex<Option<u32>>,
+    mut execute: F,
+    mut report_unmatched: U,
+) -> i32
+where
+    F: FnMut(VoiceIntent) -> Result<String, String>,
+    U: FnMut(&str),
+{
     loop {
-        let mut hex_child = match Command::new(&hex_binary)
+        if stop.load(Ordering::SeqCst) {
+            set_status(status, VoiceListenerStatus::Stopped);
+            return 0;
+        }
+        set_status(status, VoiceListenerStatus::Listening);
+        let mut hex_child = match Command::new(hex_bin)
             .args(["dictation", "start", "--print"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -90,82 +197,120 @@ pub fn run() -> i32 {
         {
             Ok(child) => child,
             Err(error) => {
-                eprintln!("failed to start hex dictation: {error}");
+                set_status(
+                    status,
+                    VoiceListenerStatus::Failed(format!("failed to start hex dictation: {error}")),
+                );
                 return 1;
             }
         };
-        let Some(mut hex_stdout) = hex_child.stdout.take() else {
-            eprintln!("hex dictation stdout was not piped");
+        set_child_pid(child_pid, hex_child.id());
+        if stop.load(Ordering::SeqCst) {
             let _ = hex_child.kill();
             let _ = hex_child.wait();
+            clear_child_pid(child_pid, hex_child.id());
+            set_status(status, VoiceListenerStatus::Stopped);
+            return 0;
+        }
+        let Some(mut hex_stdout) = hex_child.stdout.take() else {
+            let _ = hex_child.kill();
+            let _ = hex_child.wait();
+            clear_child_pid(child_pid, hex_child.id());
+            set_status(
+                status,
+                VoiceListenerStatus::Failed("hex dictation stdout was not piped".into()),
+            );
             return 1;
         };
         let transcript_bytes = match read_bounded_transcript(&mut hex_stdout) {
             Ok(bytes) => bytes,
             Err(message) => {
-                eprintln!("{message}");
                 let _ = hex_child.kill();
                 let _ = hex_child.wait();
+                clear_child_pid(child_pid, hex_child.id());
+                set_status(status, VoiceListenerStatus::Failed(message));
                 return 1;
             }
         };
-        let status = match hex_child.wait() {
-            Ok(status) => status,
+        let exit_status = match hex_child.wait() {
+            Ok(exit_status) => exit_status,
             Err(error) => {
-                eprintln!("failed to wait for hex dictation: {error}");
-                return 1;
-            }
-        };
-        match status.code() {
-            Some(0) => {}
-            Some(HEX_NO_SPEECH_EXIT_CODE) => continue,
-            Some(HEX_NOT_RUNNING_EXIT_CODE) => {
-                eprintln!(
-                    "Hex is not running. Start Hex (hex start), then re-run --voice-commands."
+                clear_child_pid(child_pid, hex_child.id());
+                set_status(
+                    status,
+                    VoiceListenerStatus::Failed(format!(
+                        "failed to wait for hex dictation: {error}"
+                    )),
                 );
                 return 1;
             }
+        };
+        clear_child_pid(child_pid, hex_child.id());
+        if stop.load(Ordering::SeqCst) {
+            set_status(status, VoiceListenerStatus::Stopped);
+            return 0;
+        }
+        match exit_status.code() {
+            Some(0) => {}
+            Some(HEX_NO_SPEECH_EXIT_CODE) => continue,
+            Some(HEX_NOT_RUNNING_EXIT_CODE) => {
+                set_status(status, VoiceListenerStatus::HexUnavailable);
+                return 1;
+            }
             Some(code) => {
-                eprintln!("hex dictation exited with code {code}");
+                set_status(
+                    status,
+                    VoiceListenerStatus::Failed(format!("hex dictation exited with code {code}")),
+                );
                 return 1;
             }
             None => {
-                eprintln!("hex dictation terminated by signal");
+                set_status(
+                    status,
+                    VoiceListenerStatus::Failed("hex dictation terminated by signal".into()),
+                );
                 return 1;
             }
         }
         let transcript = String::from_utf8_lossy(&transcript_bytes).into_owned();
         let Some(intent) = VoiceIntent::from_transcript(&transcript) else {
-            println!(
-                "Heard: {} (no command matched)",
-                bounded_display_transcript(transcript.trim())
-            );
-            flush_stdout();
+            report_unmatched(&transcript);
             continue;
         };
-        if mcp_client.is_none() {
-            match McpStdioClient::connect(&server_binary) {
-                Ok(client) => mcp_client = Some(client),
-                Err(message) => {
-                    eprintln!("Command {intent:?} failed: {message}");
-                    continue;
-                }
-            }
-        }
-        let outcome = mcp_client
-            .as_mut()
-            .expect("MCP client connected")
-            .call_tool(intent.tool_name());
-        match outcome {
-            Ok(summary) => {
-                println!("Executed {intent:?} -> {}", summary.trim());
-                flush_stdout();
-            }
-            Err(message) => {
-                eprintln!("Command {intent:?} failed: {message}");
-                mcp_client = None;
-            }
-        }
+        let _ = execute(intent);
+    }
+}
+
+fn set_status(status: &Mutex<VoiceListenerStatus>, value: VoiceListenerStatus) {
+    let mut guard = status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = value;
+}
+
+pub(crate) fn kill_child_in_slot(child_pid: &Mutex<Option<u32>>) {
+    let pid = child_pid
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .filter(|pid| *pid > 1);
+    if let Some(pid) = pid {
+        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
+
+fn set_child_pid(child_pid: &Mutex<Option<u32>>, pid: u32) {
+    let mut guard = child_pid
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(pid);
+}
+
+fn clear_child_pid(child_pid: &Mutex<Option<u32>>, pid: u32) {
+    let mut guard = child_pid
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *guard == Some(pid) {
+        *guard = None;
     }
 }
 
@@ -173,7 +318,7 @@ fn flush_stdout() {
     let _ = std::io::stdout().flush();
 }
 
-fn hex_binary() -> PathBuf {
+pub(crate) fn hex_binary() -> PathBuf {
     env::var_os("PROPHESEE_VOICE_HEX")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -518,6 +663,82 @@ mod tests {
         for (intent, tool_name) in expected {
             assert_eq!(intent.tool_name(), tool_name, "{intent:?}");
         }
+    }
+
+    #[test]
+    fn intent_maps_to_every_bridge_command_variant() {
+        let expected = [
+            (
+                VoiceIntent::StartRecording,
+                crate::agent_bridge::BridgeCommand::StartRecording,
+            ),
+            (
+                VoiceIntent::StopRecording,
+                crate::agent_bridge::BridgeCommand::StopRecording,
+            ),
+            (
+                VoiceIntent::PausePreview,
+                crate::agent_bridge::BridgeCommand::PausePreview,
+            ),
+            (
+                VoiceIntent::ResumePreview,
+                crate::agent_bridge::BridgeCommand::ResumePreview,
+            ),
+            (
+                VoiceIntent::StartRerunStream,
+                crate::agent_bridge::BridgeCommand::StartRerunStream,
+            ),
+            (
+                VoiceIntent::StopRerunStream,
+                crate::agent_bridge::BridgeCommand::StopRerunStream,
+            ),
+        ];
+        for (intent, command) in expected {
+            assert_eq!(intent.bridge_command(), command, "{intent:?}");
+        }
+    }
+
+    #[test]
+    fn voice_commands_setting_defaults_on_and_round_trips_through_persistence() {
+        use crate::settings::{Settings, SettingsChanges};
+        assert!(Settings::default().voice_commands());
+        let path =
+            std::env::temp_dir().join(format!("gpui-voice-settings-{}.conf", std::process::id()));
+        let stored = Settings::default()
+            .changed(SettingsChanges {
+                voice_commands: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!stored.voice_commands());
+        stored.save_to(&path).unwrap();
+        let loaded = Settings::load_from(&path).expect("persisted voice setting");
+        assert!(!loaded.voice_commands());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn listen_loop_stopped_before_first_cycle_never_spawns_hex() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let stop = AtomicBool::new(true);
+        let status = Mutex::new(VoiceListenerStatus::Stopped);
+        let result = listen_loop(
+            Path::new("/nonexistent/prophesee-voice-test-hex"),
+            &stop,
+            &status,
+            &Mutex::new(None),
+            |_| Ok("queued".to_owned()),
+            |_| {},
+        );
+        assert_eq!(result, 0);
+        assert!(stop.load(Ordering::SeqCst));
+        assert_eq!(
+            *status.lock().expect("voice listener status"),
+            VoiceListenerStatus::Stopped
+        );
     }
 
     #[test]

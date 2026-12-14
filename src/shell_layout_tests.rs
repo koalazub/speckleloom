@@ -183,6 +183,10 @@ fn mount(
             pending_settings_highlight: None,
             agent_bridge: None,
             bridge_command_queue: agent_bridge::BridgeCommandQueue::new(),
+            voice_listener: VoiceListenerLifecycle::Stopped { next_generation: 1 },
+            voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::voice_commands::VoiceListenerStatus::Stopped,
+            )),
             _subscriptions: Vec::new(),
         }
     })

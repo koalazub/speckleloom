@@ -2563,6 +2563,406 @@ impl Default for Snapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchDesired {
+    Off,
+    On,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchRecordingPhase {
+    Standby,
+    DarkenedForRecording,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistedCapture {
+    NotYetSynced,
+    Empty,
+    Present(native_instruments::CapturedDisplaySettings),
+}
+
+impl PersistedCapture {
+    fn from_captures(captured: native_instruments::CapturedDisplaySettings) -> Self {
+        if captured.any() {
+            PersistedCapture::Present(captured)
+        } else {
+            PersistedCapture::Empty
+        }
+    }
+
+    fn captures(self) -> native_instruments::CapturedDisplaySettings {
+        match self {
+            PersistedCapture::Present(captured) => captured,
+            PersistedCapture::NotYetSynced | PersistedCapture::Empty => {
+                native_instruments::CapturedDisplaySettings::default()
+            }
+        }
+    }
+
+    fn is_present(self) -> bool {
+        matches!(self, PersistedCapture::Present(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchEffect {
+    SpawnStart,
+    SetDisplaysOff,
+    SetDisplaysOn,
+    SeedCaptures(native_instruments::CapturedDisplaySettings),
+    ReconcileDisplaysOff,
+    ReconcileDisplaysOn,
+    PersistCaptures(native_instruments::CapturedDisplaySettings),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct BenchTransitionEffects {
+    steps: Vec<BenchEffect>,
+}
+
+impl BenchTransitionEffects {
+    fn none() -> Self {
+        BenchTransitionEffects::default()
+    }
+
+    fn one(effect: BenchEffect) -> Self {
+        BenchTransitionEffects {
+            steps: vec![effect],
+        }
+    }
+
+    fn many(steps: Vec<BenchEffect>) -> Self {
+        BenchTransitionEffects { steps }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BenchTransitionError {
+    state: &'static str,
+    event: &'static str,
+}
+
+impl Display for BenchTransitionError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "invalid bench lifecycle transition: {} while {}",
+            self.event, self.state
+        )
+    }
+}
+
+impl std::error::Error for BenchTransitionError {}
+
+enum BenchEvent {
+    SetDesired(BenchDesired),
+    StartSpawned,
+    StartInstalled(native_instruments::BenchInstruments),
+    StartFailed(String),
+    RecordingStarted,
+    RecordingFinished,
+    RecordingFinishedUndarkened,
+    CapturesChanged(native_instruments::CapturedDisplaySettings),
+    PersistedWriteCompleted(native_instruments::CapturedDisplaySettings),
+    PersistWriteFailed(String),
+    CommandFailed(String),
+    CommandCompleted,
+}
+
+impl BenchEvent {
+    fn name(&self) -> &'static str {
+        match self {
+            BenchEvent::SetDesired(BenchDesired::Off) => "set-desired-off",
+            BenchEvent::SetDesired(BenchDesired::On) => "set-desired-on",
+            BenchEvent::StartSpawned => "start-spawned",
+            BenchEvent::StartInstalled(_) => "start-installed",
+            BenchEvent::StartFailed(_) => "start-failed",
+            BenchEvent::RecordingStarted => "recording-started",
+            BenchEvent::RecordingFinished => "recording-finished",
+            BenchEvent::RecordingFinishedUndarkened => "recording-finished-undarkened",
+            BenchEvent::CapturesChanged(_) => "captures-changed",
+            BenchEvent::PersistedWriteCompleted(_) => "persisted-write-completed",
+            BenchEvent::PersistWriteFailed(_) => "persist-write-failed",
+            BenchEvent::CommandFailed(_) => "command-failed",
+            BenchEvent::CommandCompleted => "command-completed",
+        }
+    }
+}
+
+enum BenchLifecycle {
+    Stopped {
+        persisted: PersistedCapture,
+    },
+    Starting {
+        desired: BenchDesired,
+        persisted: PersistedCapture,
+    },
+    Active {
+        handle: native_instruments::BenchInstruments,
+        desired: BenchDesired,
+        recording: BenchRecordingPhase,
+        persisted: PersistedCapture,
+        last_failure: Option<String>,
+    },
+    Failed {
+        message: String,
+        desired: BenchDesired,
+        persisted: PersistedCapture,
+    },
+}
+
+impl BenchLifecycle {
+    fn desired(&self) -> BenchDesired {
+        match self {
+            BenchLifecycle::Stopped { .. } => BenchDesired::Off,
+            BenchLifecycle::Starting { desired, .. }
+            | BenchLifecycle::Active { desired, .. }
+            | BenchLifecycle::Failed { desired, .. } => *desired,
+        }
+    }
+
+    fn persisted(&self) -> PersistedCapture {
+        match self {
+            BenchLifecycle::Stopped { persisted }
+            | BenchLifecycle::Starting { persisted, .. }
+            | BenchLifecycle::Active { persisted, .. }
+            | BenchLifecycle::Failed { persisted, .. } => *persisted,
+        }
+    }
+
+    fn state_name(&self) -> &'static str {
+        match self {
+            BenchLifecycle::Stopped { .. } => "stopped",
+            BenchLifecycle::Starting { .. } => "starting",
+            BenchLifecycle::Active { .. } => "active",
+            BenchLifecycle::Failed { .. } => "failed",
+        }
+    }
+
+    fn transition(
+        &mut self,
+        event: BenchEvent,
+    ) -> Result<BenchTransitionEffects, BenchTransitionError> {
+        let state_name = self.state_name();
+        let event_name = event.name();
+        let invalid = || BenchTransitionError {
+            state: state_name,
+            event: event_name,
+        };
+        match event {
+            BenchEvent::SetDesired(desired) => match self {
+                BenchLifecycle::Stopped { persisted } => {
+                    let persisted = *persisted;
+                    match desired {
+                        BenchDesired::On => {
+                            *self = BenchLifecycle::Starting {
+                                desired: BenchDesired::On,
+                                persisted,
+                            };
+                            Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
+                        }
+                        BenchDesired::Off => {
+                            if persisted.is_present() {
+                                *self = BenchLifecycle::Starting {
+                                    desired: BenchDesired::Off,
+                                    persisted,
+                                };
+                                Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
+                            } else {
+                                Ok(BenchTransitionEffects::none())
+                            }
+                        }
+                    }
+                }
+                BenchLifecycle::Starting {
+                    desired: current, ..
+                } => {
+                    *current = desired;
+                    Ok(BenchTransitionEffects::none())
+                }
+                BenchLifecycle::Active {
+                    desired: current,
+                    last_failure,
+                    ..
+                } => {
+                    let previous = *current;
+                    *current = desired;
+                    *last_failure = None;
+                    Ok(BenchTransitionEffects::one(match (previous, desired) {
+                        (BenchDesired::Off, BenchDesired::On) => BenchEffect::SetDisplaysOff,
+                        (BenchDesired::On, BenchDesired::On) => BenchEffect::ReconcileDisplaysOff,
+                        (BenchDesired::On, BenchDesired::Off) => BenchEffect::SetDisplaysOn,
+                        (BenchDesired::Off, BenchDesired::Off) => BenchEffect::ReconcileDisplaysOn,
+                    }))
+                }
+                BenchLifecycle::Failed { .. } => {
+                    let persisted = self.persisted();
+                    match desired {
+                        BenchDesired::On => {
+                            *self = BenchLifecycle::Starting {
+                                desired: BenchDesired::On,
+                                persisted,
+                            };
+                            Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
+                        }
+                        BenchDesired::Off => {
+                            *self = BenchLifecycle::Stopped { persisted };
+                            Ok(BenchTransitionEffects::none())
+                        }
+                    }
+                }
+            },
+            BenchEvent::StartSpawned => match self {
+                BenchLifecycle::Starting { .. } => Ok(BenchTransitionEffects::none()),
+                _ => Err(invalid()),
+            },
+            BenchEvent::StartInstalled(handle) => match self {
+                BenchLifecycle::Starting { desired, persisted } => {
+                    let desired = *desired;
+                    let persisted = *persisted;
+                    let mut steps = Vec::new();
+                    if let PersistedCapture::Present(captured) = persisted {
+                        steps.push(BenchEffect::SeedCaptures(captured));
+                    }
+                    match desired {
+                        BenchDesired::On => steps.push(BenchEffect::SetDisplaysOff),
+                        BenchDesired::Off => {
+                            if persisted.is_present() {
+                                steps.push(BenchEffect::SetDisplaysOn);
+                            }
+                        }
+                    }
+                    *self = BenchLifecycle::Active {
+                        handle,
+                        desired,
+                        recording: BenchRecordingPhase::Standby,
+                        persisted,
+                        last_failure: None,
+                    };
+                    Ok(BenchTransitionEffects::many(steps))
+                }
+                _ => Err(invalid()),
+            },
+            BenchEvent::StartFailed(message) => match self {
+                BenchLifecycle::Starting { desired, persisted } => {
+                    let desired = *desired;
+                    let persisted = *persisted;
+                    *self = BenchLifecycle::Failed {
+                        message,
+                        desired,
+                        persisted,
+                    };
+                    Ok(BenchTransitionEffects::none())
+                }
+                BenchLifecycle::Failed {
+                    message: current, ..
+                } => {
+                    *current = message;
+                    Ok(BenchTransitionEffects::none())
+                }
+                _ => Err(invalid()),
+            },
+            BenchEvent::RecordingStarted => match self {
+                BenchLifecycle::Active {
+                    desired, recording, ..
+                } if *desired == BenchDesired::On && *recording == BenchRecordingPhase::Standby => {
+                    *recording = BenchRecordingPhase::DarkenedForRecording;
+                    Ok(BenchTransitionEffects::none())
+                }
+                _ => Err(invalid()),
+            },
+            BenchEvent::RecordingFinished => match self {
+                BenchLifecycle::Active {
+                    desired, recording, ..
+                } if *recording == BenchRecordingPhase::DarkenedForRecording => {
+                    let desired = *desired;
+                    *recording = BenchRecordingPhase::Standby;
+                    Ok(if desired == BenchDesired::On {
+                        BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
+                    } else {
+                        BenchTransitionEffects::none()
+                    })
+                }
+                _ => Err(invalid()),
+            },
+            BenchEvent::RecordingFinishedUndarkened => match self {
+                BenchLifecycle::Active {
+                    desired, recording, ..
+                } if *desired == BenchDesired::On && *recording == BenchRecordingPhase::Standby => {
+                    Ok(BenchTransitionEffects::one(BenchEffect::SetDisplaysOn))
+                }
+                _ => Err(invalid()),
+            },
+            BenchEvent::CapturesChanged(captured) => {
+                let persisted = self.persisted();
+                match persisted {
+                    PersistedCapture::Present(previous) if previous == captured => {
+                        Ok(BenchTransitionEffects::none())
+                    }
+                    PersistedCapture::Empty if !captured.any() => {
+                        Ok(BenchTransitionEffects::none())
+                    }
+                    _ => Ok(BenchTransitionEffects::one(BenchEffect::PersistCaptures(
+                        captured,
+                    ))),
+                }
+            }
+            BenchEvent::PersistedWriteCompleted(captured) => {
+                let next = PersistedCapture::from_captures(captured);
+                match self {
+                    BenchLifecycle::Stopped { persisted }
+                    | BenchLifecycle::Starting { persisted, .. }
+                    | BenchLifecycle::Active { persisted, .. }
+                    | BenchLifecycle::Failed { persisted, .. } => {
+                        *persisted = next;
+                    }
+                }
+                Ok(BenchTransitionEffects::none())
+            }
+            BenchEvent::PersistWriteFailed(message) | BenchEvent::CommandFailed(message) => {
+                match self {
+                    BenchLifecycle::Active { last_failure, .. } => {
+                        *last_failure = Some(message);
+                        Ok(BenchTransitionEffects::none())
+                    }
+                    BenchLifecycle::Starting { desired, persisted } => {
+                        let desired = *desired;
+                        let persisted = *persisted;
+                        *self = BenchLifecycle::Failed {
+                            message,
+                            desired,
+                            persisted,
+                        };
+                        Ok(BenchTransitionEffects::none())
+                    }
+                    BenchLifecycle::Stopped { persisted } => {
+                        let persisted = *persisted;
+                        *self = BenchLifecycle::Failed {
+                            message,
+                            desired: BenchDesired::Off,
+                            persisted,
+                        };
+                        Ok(BenchTransitionEffects::none())
+                    }
+                    BenchLifecycle::Failed {
+                        message: current, ..
+                    } => {
+                        *current = message;
+                        Ok(BenchTransitionEffects::none())
+                    }
+                }
+            }
+            BenchEvent::CommandCompleted => {
+                if let BenchLifecycle::Active { last_failure, .. } = self {
+                    *last_failure = None;
+                }
+                Ok(BenchTransitionEffects::none())
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Supervisor {
     inner: Arc<Mutex<Snapshot>>,
@@ -2573,15 +2973,9 @@ pub struct Supervisor {
     replay_request_state: Arc<Mutex<ReplayRequestState>>,
     calibrated_recording: Arc<Mutex<CalibratedRecordingState>>,
     calibrated_recording_advancing: Arc<AtomicBool>,
-    bench_instruments: Arc<Mutex<Option<native_instruments::BenchInstruments>>>,
+    bench_lifecycle: Arc<Mutex<BenchLifecycle>>,
     bench_updates: Arc<Mutex<Option<Receiver<native_instruments::BenchInstrumentsUpdate>>>>,
-    bench_displays_required: Arc<Mutex<bool>>,
-    bench_starting: Arc<AtomicBool>,
-    bench_start_failure: Arc<Mutex<Option<String>>>,
-    bench_darkened_for_recording: Arc<Mutex<bool>>,
     bench_state_path: PathBuf,
-    bench_persisted_capture:
-        Arc<Mutex<Option<Option<native_instruments::CapturedDisplaySettings>>>>,
 }
 
 #[derive(Default)]
@@ -2914,6 +3308,15 @@ pub struct Launch {
 
 impl Supervisor {
     pub fn new() -> Self {
+        let bench_state_path = bench_display_state_path();
+        let seeded = read_bench_captures(&bench_state_path);
+        let persisted = if seeded.any() {
+            PersistedCapture::Present(seeded)
+        } else if bench_state_path.exists() {
+            PersistedCapture::Empty
+        } else {
+            PersistedCapture::NotYetSynced
+        };
         Self {
             inner: Arc::new(Mutex::new(Snapshot::default())),
             control: Arc::new(Mutex::new(None)),
@@ -2923,14 +3326,9 @@ impl Supervisor {
             replay_request_state: Arc::new(Mutex::new(ReplayRequestState::default())),
             calibrated_recording: Arc::new(Mutex::new(CalibratedRecordingState::default())),
             calibrated_recording_advancing: Arc::new(AtomicBool::new(false)),
-            bench_instruments: Arc::new(Mutex::new(None)),
+            bench_lifecycle: Arc::new(Mutex::new(BenchLifecycle::Stopped { persisted })),
             bench_updates: Arc::new(Mutex::new(None)),
-            bench_displays_required: Arc::new(Mutex::new(false)),
-            bench_starting: Arc::new(AtomicBool::new(false)),
-            bench_start_failure: Arc::new(Mutex::new(None)),
-            bench_darkened_for_recording: Arc::new(Mutex::new(false)),
-            bench_state_path: bench_display_state_path(),
-            bench_persisted_capture: Arc::new(Mutex::new(None)),
+            bench_state_path,
         }
     }
 
@@ -2946,10 +3344,23 @@ impl Supervisor {
     }
 
     pub fn bench_displays_required(&self) -> bool {
-        *self
-            .bench_displays_required
+        let lifecycle = self
+            .bench_lifecycle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifecycle.desired() == BenchDesired::On
+    }
+
+    fn bench_shared(&self) -> BenchSharedArcs {
+        BenchSharedArcs {
+            lifecycle: Arc::clone(&self.bench_lifecycle),
+            state_path: self.bench_state_path.clone(),
+        }
+    }
+
+    fn bench_record_event(&self, event: BenchEvent) {
+        self.bench_shared()
+            .record_bench_event(event, &self.notifications);
     }
 
     pub fn bench_state(&self) -> native_instruments::BenchInstrumentsUpdate {
@@ -2962,282 +3373,100 @@ impl Supervisor {
             }
         }
         let state = {
-            let instruments = self
-                .bench_instruments
+            let lifecycle = self
+                .bench_lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match instruments.as_ref() {
-                Some(instruments) => instruments.state(),
-                None => self.bench_start_failure_update(),
+            match &*lifecycle {
+                BenchLifecycle::Active {
+                    handle,
+                    last_failure,
+                    ..
+                } => {
+                    let mut state = handle.state();
+                    if let Some(message) = last_failure {
+                        if state.wavegen_display
+                            == native_instruments::InstrumentDisplayState::Unknown
+                        {
+                            state.wavegen_display =
+                                native_instruments::InstrumentDisplayState::Failed {
+                                    message: message.clone(),
+                                };
+                        }
+                        if state.scope_display
+                            == native_instruments::InstrumentDisplayState::Unknown
+                        {
+                            state.scope_display =
+                                native_instruments::InstrumentDisplayState::Failed {
+                                    message: message.clone(),
+                                };
+                        }
+                    }
+                    state
+                }
+                BenchLifecycle::Starting { persisted, .. } => Self::bench_failed_update(
+                    "bench instruments are starting",
+                    persisted.captures(),
+                ),
+                BenchLifecycle::Failed {
+                    message, persisted, ..
+                } => Self::bench_failed_update(message, persisted.captures()),
+                BenchLifecycle::Stopped { persisted } => {
+                    native_instruments::BenchInstrumentsUpdate {
+                        captured: persisted.captures(),
+                        ..native_instruments::BenchInstrumentsUpdate::default()
+                    }
+                }
             }
         };
-        self.sync_persisted_bench_captures(state.captured);
         if received_update {
             self.notifications.notify();
         }
         state
     }
 
-    fn bench_start_failure_update(&self) -> native_instruments::BenchInstrumentsUpdate {
-        let failure = self
-            .bench_start_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        match failure {
-            Some(message) => native_instruments::BenchInstrumentsUpdate {
-                wavegen_display: native_instruments::InstrumentDisplayState::Failed {
-                    message: message.clone(),
-                },
-                scope_display: native_instruments::InstrumentDisplayState::Failed { message },
-                updated_unix_ms: native_instruments::now_unix_ms(),
-                ..native_instruments::BenchInstrumentsUpdate::default()
+    fn bench_failed_update(
+        message: &str,
+        captured: native_instruments::CapturedDisplaySettings,
+    ) -> native_instruments::BenchInstrumentsUpdate {
+        native_instruments::BenchInstrumentsUpdate {
+            wavegen_display: native_instruments::InstrumentDisplayState::Failed {
+                message: message.to_owned(),
             },
-            None => {
-                if self.bench_displays_required() || self.bench_starting.load(Ordering::SeqCst) {
-                    let message = "bench instruments are starting".to_owned();
-                    native_instruments::BenchInstrumentsUpdate {
-                        wavegen_display: native_instruments::InstrumentDisplayState::Failed {
-                            message: message.clone(),
-                        },
-                        scope_display: native_instruments::InstrumentDisplayState::Failed {
-                            message,
-                        },
-                        updated_unix_ms: native_instruments::now_unix_ms(),
-                        ..native_instruments::BenchInstrumentsUpdate::default()
-                    }
-                } else {
-                    native_instruments::BenchInstrumentsUpdate::default()
-                }
-            }
+            scope_display: native_instruments::InstrumentDisplayState::Failed {
+                message: message.to_owned(),
+            },
+            updated_unix_ms: native_instruments::now_unix_ms(),
+            captured,
+            ..native_instruments::BenchInstrumentsUpdate::default()
         }
     }
 
-    fn set_bench_start_failure(&self, failure: Option<String>) {
-        *self
-            .bench_start_failure
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = failure;
-    }
-
+    #[cfg(test)]
     fn sync_persisted_bench_captures(&self, captured: native_instruments::CapturedDisplaySettings) {
-        {
-            let mut marker = self
-                .bench_persisted_capture
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match marker.as_ref() {
-                None => {
-                    *marker = Some(Some(captured));
-                    return;
-                }
-                Some(previous) if *previous == Some(captured) => return,
-                _ => {}
-            }
-        }
-        let result = if captured.any() {
-            write_bench_captures(&self.bench_state_path, &captured)
-        } else {
-            match std::fs::remove_file(&self.bench_state_path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            }
-        };
-        if result.is_ok() {
-            *self
-                .bench_persisted_capture
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Some(captured));
-        }
+        self.bench_record_event(BenchEvent::CapturesChanged(captured));
     }
 
     pub fn set_bench_displays_required(&self, required: bool) {
-        let unchanged = {
-            let mut flag = self
-                .bench_displays_required
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *flag == required {
-                true
-            } else {
-                *flag = required;
-                false
-            }
+        let before = self.bench_displays_required();
+        let desired = if required {
+            BenchDesired::On
+        } else {
+            BenchDesired::Off
         };
-        if unchanged {
-            if required {
-                self.reconcile_bench_start();
-            } else {
-                let state = self.bench_state();
-                let still_darkened = state.wavegen_display
-                    == native_instruments::InstrumentDisplayState::DarkConfirmed
-                    || state.scope_display
-                        == native_instruments::InstrumentDisplayState::BlankedConfirmed;
-                if still_darkened
-                    && let Some(instruments) = self
-                        .bench_instruments
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .as_ref()
-                {
-                    let _ = instruments.set_displays_on();
-                } else if !still_darkened {
-                    self.reconcile_bench_start();
-                }
-            }
-            return;
+        self.bench_record_event(BenchEvent::SetDesired(desired));
+        if self.bench_displays_required() != before {
+            self.notifications.notify();
         }
-        if required {
-            self.ensure_bench_instruments_started();
-        } else if let Some(instruments) = self
-            .bench_instruments
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-        {
-            let _ = instruments.set_displays_on();
-        }
-        self.notifications.notify();
     }
 
     #[cfg(test)]
     pub(crate) fn restore_bench_displays_after_recording(&self) {
-        restore_bench_displays(
-            &WorkerBenchArcs {
-                instruments: Arc::clone(&self.bench_instruments),
-                required: Arc::clone(&self.bench_displays_required),
-                darkened_for_recording: Arc::clone(&self.bench_darkened_for_recording),
-            },
-            &self.notifications,
-        );
-    }
-
-    fn reconcile_bench_start(&self) {
-        let present = self
-            .bench_instruments
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
-        if !present {
-            if !self.bench_starting.load(Ordering::SeqCst)
-                && (self.bench_displays_required() || self.bench_state_path.exists())
-            {
-                self.ensure_bench_instruments_started();
-            }
-            return;
-        }
-        if !self.bench_displays_required() {
-            return;
-        }
-        let state = self.bench_state();
-        let needs_displays_off = matches!(
-            state.wavegen_display,
-            native_instruments::InstrumentDisplayState::Unknown
-                | native_instruments::InstrumentDisplayState::Failed { .. }
-                | native_instruments::InstrumentDisplayState::Unreachable
-        ) || matches!(
-            state.scope_display,
-            native_instruments::InstrumentDisplayState::Unknown
-                | native_instruments::InstrumentDisplayState::Failed { .. }
-                | native_instruments::InstrumentDisplayState::Unreachable
-        );
-        if needs_displays_off
-            && let Some(instruments) = self
-                .bench_instruments
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-        {
-            let _ = instruments.set_displays_off();
-        }
+        restore_bench_displays(&self.bench_shared(), &self.notifications);
     }
 
     fn ensure_bench_instruments_started(&self) {
-        {
-            let instruments = self
-                .bench_instruments
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(instruments) = instruments.as_ref() {
-                let _ = instruments.set_displays_off();
-                return;
-            }
-        }
-        if self.bench_starting.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let bench_instruments = Arc::clone(&self.bench_instruments);
-        let bench_displays_required = Arc::clone(&self.bench_displays_required);
-        let bench_starting = Arc::clone(&self.bench_starting);
-        let bench_start_failure = Arc::clone(&self.bench_start_failure);
-        let bench_state_path = self.bench_state_path.clone();
-        let notifications = Arc::clone(&self.notifications);
-        struct BenchStartingGuard(Arc<AtomicBool>);
-        impl Drop for BenchStartingGuard {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-        let spawned = thread::Builder::new()
-            .name("bench-instruments-start".to_owned())
-            .spawn(move || {
-                let _starting = BenchStartingGuard(Arc::clone(&bench_starting));
-                let started = std::panic::catch_unwind(native_instruments::BenchInstruments::start);
-                let (instruments, receiver) = match started {
-                    Ok(started) => started,
-                    Err(_) => {
-                        *bench_start_failure
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                            Some("bench instruments discovery failed".to_owned());
-                        notifications.notify();
-                        return;
-                    }
-                };
-                *bench_instruments
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(instruments);
-                *bench_start_failure
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                let forwarder_notifications = Arc::clone(&notifications);
-                let _ = thread::Builder::new()
-                    .name("bench-instruments-updates".to_owned())
-                    .spawn(move || {
-                        while receiver.recv().is_ok() {
-                            forwarder_notifications.notify();
-                        }
-                    });
-                let required = *bench_displays_required
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let seeded = read_bench_captures(&bench_state_path);
-                if let Some(instruments) = bench_instruments
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .as_ref()
-                {
-                    if seeded.any() {
-                        let _ = instruments.seed_captures(seeded);
-                    }
-                    if required {
-                        let _ = instruments.set_displays_off();
-                    } else if seeded.any() {
-                        let _ = instruments.set_displays_on();
-                    }
-                }
-                notifications.notify();
-            });
-        if spawned.is_err() {
-            self.bench_starting.store(false, Ordering::SeqCst);
-            self.set_bench_start_failure(Some(
-                "bench instruments start thread could not be started".to_owned(),
-            ));
-            self.notifications.notify();
-        } else {
-            self.set_bench_start_failure(None);
-        }
+        self.bench_record_event(BenchEvent::SetDesired(BenchDesired::On));
     }
 
     #[cfg(test)]
@@ -3246,27 +3475,20 @@ impl Supervisor {
         instruments: native_instruments::BenchInstruments,
         receiver: Receiver<native_instruments::BenchInstrumentsUpdate>,
     ) {
-        *self
-            .bench_instruments
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(instruments);
+        let shared = self.bench_shared();
+        match shared.apply(BenchEvent::SetDesired(BenchDesired::On)) {
+            Ok(_) => {}
+            Err(error) => panic!("test bench install desired transition failed: {error}"),
+        }
+        let effects = match shared.apply(BenchEvent::StartInstalled(instruments)) {
+            Ok(effects) => effects,
+            Err(error) => panic!("test bench install transition failed: {error}"),
+        };
         *self
             .bench_updates
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(receiver);
-        *self
-            .bench_displays_required
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
-        self.set_bench_start_failure(None);
-        if let Some(instruments) = self
-            .bench_instruments
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-        {
-            let _ = instruments.set_displays_off();
-        }
+        shared.execute(effects, &self.notifications);
     }
 
     #[cfg(test)]
@@ -3349,11 +3571,7 @@ impl Supervisor {
             .event_latch
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&event_latch));
-        let bench = WorkerBenchArcs {
-            instruments: Arc::clone(&self.bench_instruments),
-            required: Arc::clone(&self.bench_displays_required),
-            darkened_for_recording: Arc::clone(&self.bench_darkened_for_recording),
-        };
+        let bench = self.bench_shared();
         let worker = thread::Builder::new()
             .name("capture-supervisor".into())
             .spawn(move || {
@@ -4252,10 +4470,7 @@ impl Supervisor {
         snapshot.recording_context_locked = true;
         drop(snapshot);
         if self.bench_displays_required() {
-            *self
-                .bench_darkened_for_recording
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            self.bench_record_event(BenchEvent::RecordingStarted);
         }
         self.notifications.notify();
         self.signal_worker(WakeReason::Control);
@@ -4392,13 +4607,24 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        if let Some(instruments) = self
-            .bench_instruments
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-        {
-            let _ = instruments.set_displays_on();
+        let send_result = {
+            let lifecycle = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*lifecycle {
+                BenchLifecycle::Active { handle, .. } => handle.set_displays_on(),
+                _ => Ok(()),
+            }
+        };
+        match send_result {
+            Ok(()) => {}
+            Err(error) => {
+                self.bench_shared().record_bench_event(
+                    BenchEvent::CommandFailed(error.to_string()),
+                    &self.notifications,
+                );
+            }
         }
         let active = matches!(
             self.inner
@@ -5180,46 +5406,282 @@ fn write_bench_captures(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let temp = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        BENCH_CAPTURE_TEMP_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+    ));
     std::fs::write(&temp, body)?;
     std::fs::rename(&temp, path)
 }
 
-struct WorkerBenchArcs {
-    instruments: Arc<Mutex<Option<native_instruments::BenchInstruments>>>,
-    required: Arc<Mutex<bool>>,
-    darkened_for_recording: Arc<Mutex<bool>>,
+static BENCH_CAPTURE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+enum BenchHandleCommand {
+    SetOff,
+    SetOn,
+    Seed(native_instruments::CapturedDisplaySettings),
 }
 
-fn restore_bench_displays(bench: &WorkerBenchArcs, notifications: &NotificationRegistry) {
-    let was_darkened_for_recording = {
-        let mut flag = bench
-            .darkened_for_recording
+#[derive(Clone)]
+struct BenchSharedArcs {
+    lifecycle: Arc<Mutex<BenchLifecycle>>,
+    state_path: PathBuf,
+}
+
+impl BenchSharedArcs {
+    fn apply(&self, event: BenchEvent) -> Result<BenchTransitionEffects, BenchTransitionError> {
+        let mut lifecycle = self
+            .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::replace(&mut *flag, false)
-    };
-    let required = *bench
-        .required
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !required {
-        return;
+        lifecycle.transition(event)
     }
-    let guard = bench
-        .instruments
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(instruments) = guard.as_ref() else {
-        return;
+
+    fn apply_and_execute(
+        &self,
+        event: BenchEvent,
+        notifications: &Arc<NotificationRegistry>,
+    ) -> Result<(), BenchTransitionError> {
+        let effects = self.apply(event)?;
+        self.execute(effects, notifications);
+        Ok(())
+    }
+
+    fn record_bench_event(&self, event: BenchEvent, notifications: &Arc<NotificationRegistry>) {
+        if let Err(error) = self.apply_and_execute(event, notifications)
+            && let Ok(()) = self.apply_and_execute(
+                BenchEvent::CommandFailed(format!("bench lifecycle transition failed: {error}")),
+                notifications,
+            )
+        {}
+    }
+
+    fn execute(&self, effects: BenchTransitionEffects, notifications: &Arc<NotificationRegistry>) {
+        for step in effects.steps {
+            self.execute_step(step, notifications);
+        }
+    }
+
+    fn execute_step(&self, step: BenchEffect, notifications: &Arc<NotificationRegistry>) {
+        match step {
+            BenchEffect::SpawnStart => self.execute_spawn_start(notifications),
+            BenchEffect::SetDisplaysOff => {
+                self.execute_handle_command(BenchHandleCommand::SetOff, notifications)
+            }
+            BenchEffect::SetDisplaysOn => {
+                self.execute_handle_command(BenchHandleCommand::SetOn, notifications)
+            }
+            BenchEffect::SeedCaptures(captured) => {
+                self.execute_handle_command(BenchHandleCommand::Seed(captured), notifications)
+            }
+            BenchEffect::ReconcileDisplaysOff => {
+                let needs_off = {
+                    let lifecycle = self
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match &*lifecycle {
+                        BenchLifecycle::Active { handle, .. } => {
+                            let state = handle.state();
+                            Self::display_needs_off(&state.wavegen_display)
+                                || Self::display_needs_off(&state.scope_display)
+                        }
+                        _ => false,
+                    }
+                };
+                if needs_off {
+                    self.execute_handle_command(BenchHandleCommand::SetOff, notifications);
+                } else {
+                    self.record_bench_event(BenchEvent::CommandCompleted, notifications);
+                }
+            }
+            BenchEffect::ReconcileDisplaysOn => {
+                let confirmed_darkened = {
+                    let lifecycle = self
+                        .lifecycle
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match &*lifecycle {
+                        BenchLifecycle::Active { handle, .. } => {
+                            let state = handle.state();
+                            state.wavegen_display
+                                == native_instruments::InstrumentDisplayState::DarkConfirmed
+                                || state.scope_display
+                                    == native_instruments::InstrumentDisplayState::BlankedConfirmed
+                        }
+                        _ => false,
+                    }
+                };
+                if confirmed_darkened {
+                    self.execute_handle_command(BenchHandleCommand::SetOn, notifications);
+                } else {
+                    self.record_bench_event(BenchEvent::CommandCompleted, notifications);
+                }
+            }
+            BenchEffect::PersistCaptures(captured) => {
+                let result = if captured.any() {
+                    write_bench_captures(&self.state_path, &captured)
+                } else {
+                    match std::fs::remove_file(&self.state_path) {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                };
+                match result {
+                    Ok(()) => {
+                        self.record_bench_event(
+                            BenchEvent::PersistedWriteCompleted(captured),
+                            notifications,
+                        );
+                    }
+                    Err(error) => {
+                        self.record_bench_event(
+                            BenchEvent::PersistWriteFailed(format!(
+                                "could not persist bench display captures: {error}"
+                            )),
+                            notifications,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn display_needs_off(state: &native_instruments::InstrumentDisplayState) -> bool {
+        matches!(
+            state,
+            native_instruments::InstrumentDisplayState::Unknown
+                | native_instruments::InstrumentDisplayState::Failed { .. }
+                | native_instruments::InstrumentDisplayState::Unreachable
+        )
+    }
+
+    fn execute_handle_command(
+        &self,
+        command: BenchHandleCommand,
+        notifications: &Arc<NotificationRegistry>,
+    ) {
+        let result = {
+            let lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*lifecycle {
+                BenchLifecycle::Active {
+                    handle, recording, ..
+                } => match command {
+                    BenchHandleCommand::SetOff => handle.set_displays_off(),
+                    BenchHandleCommand::SetOn => {
+                        if *recording == BenchRecordingPhase::DarkenedForRecording {
+                            Ok(())
+                        } else {
+                            handle.set_displays_on()
+                        }
+                    }
+                    BenchHandleCommand::Seed(captured) => handle.seed_captures(captured),
+                },
+                _ => Err(native_instruments::InstrumentError::WorkerUnavailable {
+                    message: "bench instruments are not active".to_owned(),
+                }),
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.record_bench_event(BenchEvent::CommandCompleted, notifications);
+            }
+            Err(error) => {
+                self.record_bench_event(
+                    BenchEvent::CommandFailed(error.to_string()),
+                    notifications,
+                );
+            }
+        }
+    }
+
+    fn execute_spawn_start(&self, notifications: &Arc<NotificationRegistry>) {
+        let shared = self.clone();
+        let thread_notifications = Arc::clone(notifications);
+        let spawned = thread::Builder::new()
+            .name("bench-instruments-start".to_owned())
+            .spawn(move || {
+                match shared.apply(BenchEvent::StartSpawned) {
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+                let started = std::panic::catch_unwind(native_instruments::BenchInstruments::start);
+                match started {
+                    Ok((handle, receiver)) => {
+                        match shared.apply(BenchEvent::StartInstalled(handle)) {
+                            Ok(effects) => {
+                                let forwarder_notifications = Arc::clone(&thread_notifications);
+                                let forwarder_shared = shared.clone();
+                                let forwarded = thread::Builder::new()
+                                    .name("bench-instruments-updates".to_owned())
+                                    .spawn(move || {
+                                        while let Ok(update) = receiver.recv() {
+                                            forwarder_shared.record_bench_event(
+                                                BenchEvent::CapturesChanged(update.captured),
+                                                &forwarder_notifications,
+                                            );
+                                            forwarder_notifications.notify();
+                                        }
+                                    });
+                                shared.execute(effects, &thread_notifications);
+                                if forwarded.is_err() {
+                                    shared.record_bench_event(
+                                        BenchEvent::CommandFailed(
+                                            "bench instruments update forwarder could not be started"
+                                                .to_owned(),
+                                    ),
+                                        &thread_notifications,
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                shared.record_bench_event(
+                                    BenchEvent::CommandFailed(error.to_string()),
+                                    &thread_notifications,
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        shared.record_bench_event(
+                            BenchEvent::StartFailed(
+                                "bench instruments discovery failed".to_owned(),
+                            ),
+                            &thread_notifications,
+                        );
+                    }
+                }
+                thread_notifications.notify();
+            });
+        if spawned.is_err() {
+            self.record_bench_event(
+                BenchEvent::StartFailed(
+                    "bench instruments start thread could not be started".to_owned(),
+                ),
+                notifications,
+            );
+            notifications.notify();
+        }
+    }
+}
+
+fn restore_bench_displays(bench: &BenchSharedArcs, notifications: &Arc<NotificationRegistry>) {
+    let finished = bench.apply(BenchEvent::RecordingFinished);
+    let effects = match finished {
+        Ok(effects) => effects,
+        Err(_) => match bench.apply(BenchEvent::RecordingFinishedUndarkened) {
+            Ok(effects) => effects,
+            Err(_) => return,
+        },
     };
-    let state = instruments.state();
-    let confirmed = state.wavegen_display
-        == native_instruments::InstrumentDisplayState::DarkConfirmed
-        || state.scope_display == native_instruments::InstrumentDisplayState::BlankedConfirmed;
-    if was_darkened_for_recording || confirmed {
-        let _ = instruments.set_displays_on();
-        drop(guard);
+    let sent_on = effects.steps.contains(&BenchEffect::SetDisplaysOn);
+    bench.execute(effects, notifications);
+    if sent_on {
         notifications.notify();
     }
 }
@@ -5231,7 +5693,7 @@ fn run_worker(
     notifications: Arc<NotificationRegistry>,
     latch: Arc<EventLatch>,
     replay_analysis_events: Arc<Mutex<VecDeque<ReplayAnalysisEvent>>>,
-    bench: WorkerBenchArcs,
+    bench: BenchSharedArcs,
 ) {
     use std::os::unix::process::CommandExt;
 
@@ -11026,20 +11488,22 @@ mod camera_configuration_supervisor_tests {
     }
 
     impl native_instruments::InstrumentLink for ScriptedInstrumentLink {
-        fn query(&mut self, command: &str) -> Result<String, String> {
+        fn query(&mut self, command: &str) -> Result<String, native_instruments::InstrumentError> {
             if let Some(queue) = self.responses.get_mut(command)
                 && let Some(value) = queue.pop_front()
             {
                 self.last_values.insert(command.to_string(), value.clone());
                 return Ok(value);
             }
-            self.last_values
-                .get(command)
-                .cloned()
-                .ok_or_else(|| format!("no scripted response for {command}"))
+            self.last_values.get(command).cloned().ok_or_else(|| {
+                native_instruments::InstrumentError::BulkIn {
+                    context: "fake instrument link query failed".to_owned(),
+                    source: format!("no scripted response for {command}"),
+                }
+            })
         }
 
-        fn write(&mut self, _command: &str) -> Result<(), String> {
+        fn write(&mut self, _command: &str) -> Result<(), native_instruments::InstrumentError> {
             Ok(())
         }
     }
@@ -11128,13 +11592,13 @@ mod camera_configuration_supervisor_tests {
     ) {
         loop {
             let bench = {
-                let instruments = supervisor
-                    .bench_instruments
+                let lifecycle = supervisor
+                    .bench_lifecycle
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match instruments.as_ref() {
-                    Some(instruments) => instruments.state(),
-                    None => native_instruments::BenchInstrumentsUpdate::default(),
+                match &*lifecycle {
+                    BenchLifecycle::Active { handle, .. } => handle.state(),
+                    _ => native_instruments::BenchInstrumentsUpdate::default(),
                 }
             };
             if bench.wavegen_display == wavegen && bench.scope_display == scope {
@@ -11276,13 +11740,13 @@ mod camera_configuration_supervisor_tests {
     fn wait_for_bench_failed(supervisor: &Supervisor) {
         loop {
             let bench = {
-                let instruments = supervisor
-                    .bench_instruments
+                let lifecycle = supervisor
+                    .bench_lifecycle
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match instruments.as_ref() {
-                    Some(instruments) => instruments.state(),
-                    None => native_instruments::BenchInstrumentsUpdate::default(),
+                match &*lifecycle {
+                    BenchLifecycle::Active { handle, .. } => handle.state(),
+                    _ => native_instruments::BenchInstrumentsUpdate::default(),
                 }
             };
             if matches!(
@@ -11308,13 +11772,13 @@ mod camera_configuration_supervisor_tests {
     fn wait_for_bench_darkened(supervisor: &Supervisor) {
         loop {
             let bench = {
-                let instruments = supervisor
-                    .bench_instruments
+                let lifecycle = supervisor
+                    .bench_lifecycle
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                match instruments.as_ref() {
-                    Some(instruments) => instruments.state(),
-                    None => native_instruments::BenchInstrumentsUpdate::default(),
+                match &*lifecycle {
+                    BenchLifecycle::Active { handle, .. } => handle.state(),
+                    _ => native_instruments::BenchInstrumentsUpdate::default(),
                 }
             };
             if bench.wavegen_display == native_instruments::InstrumentDisplayState::DarkConfirmed
@@ -11337,9 +11801,14 @@ mod camera_configuration_supervisor_tests {
     #[test]
     fn bench_state_surfaces_start_failure_instead_of_unknown() {
         let supervisor = Supervisor::new();
-        supervisor.set_bench_start_failure(Some(
-            "bench instruments start thread could not be started".to_owned(),
-        ));
+        *supervisor
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Failed {
+            message: "bench instruments start thread could not be started".to_owned(),
+            desired: BenchDesired::On,
+            persisted: PersistedCapture::Empty,
+        };
         let state = supervisor.bench_state();
         match state.wavegen_display {
             native_instruments::InstrumentDisplayState::Failed { message } => {
@@ -11359,10 +11828,12 @@ mod camera_configuration_supervisor_tests {
     fn bench_state_reports_starting_instead_of_unknown_when_required_without_handle() {
         let supervisor = Supervisor::new();
         *supervisor
-            .bench_displays_required
+            .bench_lifecycle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
-        supervisor.bench_starting.store(true, Ordering::SeqCst);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Starting {
+            desired: BenchDesired::On,
+            persisted: PersistedCapture::Empty,
+        };
         let state = supervisor.bench_state();
         match state.wavegen_display {
             native_instruments::InstrumentDisplayState::Failed { message } => {
@@ -11403,5 +11874,535 @@ mod camera_configuration_supervisor_tests {
             harness.receiver.try_recv(),
             Ok(Control::StartRecording(_))
         ));
+    }
+
+    fn spare_bench_handle() -> native_instruments::BenchInstruments {
+        native_instruments::BenchInstruments::start_with_links(None, None).0
+    }
+
+    fn sample_captured_displays() -> native_instruments::CapturedDisplaySettings {
+        native_instruments::CapturedDisplaySettings {
+            wavegen_display_on: Some(true),
+            scope_waveform_intensity: Some(75),
+            scope_labels_on: Some(true),
+            scope_ch4_display_on: Some(true),
+        }
+    }
+
+    #[test]
+    fn bench_lifecycle_transition_table_accepts_valid_and_rejects_invalid() {
+        let captured = sample_captured_displays();
+        let mut lifecycle = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::Empty,
+        };
+        assert_eq!(lifecycle.desired(), BenchDesired::Off);
+        let invalid = lifecycle
+            .transition(BenchEvent::RecordingStarted)
+            .expect_err("recording started while stopped");
+        assert_eq!(
+            invalid.to_string(),
+            "invalid bench lifecycle transition: recording-started while stopped"
+        );
+        assert!(lifecycle.transition(BenchEvent::StartSpawned).is_err());
+        assert!(
+            lifecycle
+                .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+                .is_err()
+        );
+        assert!(lifecycle.transition(BenchEvent::RecordingFinished).is_err());
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::Off))
+                .expect("stopped stays stopped without persisted captures"),
+            BenchTransitionEffects::none()
+        );
+        assert!(matches!(lifecycle, BenchLifecycle::Stopped { .. }));
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::On))
+                .expect("stopped starts when desired on"),
+            BenchTransitionEffects::one(BenchEffect::SpawnStart)
+        );
+        assert!(matches!(
+            lifecycle,
+            BenchLifecycle::Starting {
+                desired: BenchDesired::On,
+                ..
+            }
+        ));
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::Off))
+                .expect("starting desired flips off"),
+            BenchTransitionEffects::none()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::On))
+                .expect("starting desired flips on"),
+            BenchTransitionEffects::none()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+                .expect("starting installs handle"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOff)
+        );
+        match &lifecycle {
+            BenchLifecycle::Active {
+                desired, recording, ..
+            } => {
+                assert_eq!(*desired, BenchDesired::On);
+                assert_eq!(*recording, BenchRecordingPhase::Standby);
+            }
+            other => panic!("expected Active, got {}", other.state_name()),
+        }
+        assert!(
+            lifecycle
+                .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+                .is_err()
+        );
+        assert!(lifecycle.transition(BenchEvent::RecordingFinished).is_err());
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::RecordingStarted)
+                .expect("recording starts while active and desired on"),
+            BenchTransitionEffects::none()
+        );
+        assert!(lifecycle.transition(BenchEvent::RecordingStarted).is_err());
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::RecordingFinished)
+                .expect("recording finishes"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::On))
+                .expect("unchanged desired on reconciles displays off"),
+            BenchTransitionEffects::one(BenchEffect::ReconcileDisplaysOff)
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::Off))
+                .expect("desired off turns displays on"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::Off))
+                .expect("unchanged desired off reconciles displays on"),
+            BenchTransitionEffects::one(BenchEffect::ReconcileDisplaysOn)
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::On))
+                .expect("desired on turns displays off"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOff)
+        );
+        assert!(matches!(
+            lifecycle,
+            BenchLifecycle::Active {
+                desired: BenchDesired::On,
+                ..
+            }
+        ));
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::CapturesChanged(captured))
+                .expect("first captures sync persists"),
+            BenchTransitionEffects::one(BenchEffect::PersistCaptures(captured))
+        );
+        assert_eq!(lifecycle.persisted(), PersistedCapture::Empty);
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::PersistedWriteCompleted(captured))
+                .expect("persisted write completes"),
+            BenchTransitionEffects::none()
+        );
+        assert_eq!(lifecycle.persisted(), PersistedCapture::Present(captured));
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::CapturesChanged(captured))
+                .expect("unchanged captures do not persist again"),
+            BenchTransitionEffects::none()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::CapturesChanged(
+                    native_instruments::CapturedDisplaySettings::default()
+                ))
+                .expect("cleared captures persist"),
+            BenchTransitionEffects::one(BenchEffect::PersistCaptures(
+                native_instruments::CapturedDisplaySettings::default()
+            ))
+        );
+        let mut unsynced = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::NotYetSynced,
+        };
+        assert_eq!(
+            unsynced
+                .transition(BenchEvent::CapturesChanged(captured))
+                .expect("first sync of unsynced captures persists"),
+            BenchTransitionEffects::one(BenchEffect::PersistCaptures(captured))
+        );
+        assert_eq!(unsynced.persisted(), PersistedCapture::NotYetSynced);
+    }
+
+    #[test]
+    fn bench_lifecycle_install_seeds_persisted_captures_and_failed_retries() {
+        let captured = sample_captured_displays();
+        let mut lifecycle = BenchLifecycle::Starting {
+            desired: BenchDesired::Off,
+            persisted: PersistedCapture::Present(captured),
+        };
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+                .expect("install with seeded captures"),
+            BenchTransitionEffects::many(vec![
+                BenchEffect::SeedCaptures(captured),
+                BenchEffect::SetDisplaysOn,
+            ])
+        );
+        let mut stopped = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::Present(captured),
+        };
+        assert_eq!(
+            stopped
+                .transition(BenchEvent::SetDesired(BenchDesired::Off))
+                .expect("persisted captures start recovery"),
+            BenchTransitionEffects::one(BenchEffect::SpawnStart)
+        );
+        assert!(matches!(
+            stopped,
+            BenchLifecycle::Starting {
+                desired: BenchDesired::Off,
+                ..
+            }
+        ));
+        assert_eq!(
+            stopped
+                .transition(BenchEvent::StartFailed("boom".to_owned()))
+                .expect("start failure recorded"),
+            BenchTransitionEffects::none()
+        );
+        match &stopped {
+            BenchLifecycle::Failed {
+                message, desired, ..
+            } => {
+                assert_eq!(message, "boom");
+                assert_eq!(*desired, BenchDesired::Off);
+            }
+            other => panic!("expected Failed, got {}", other.state_name()),
+        }
+        assert_eq!(
+            stopped
+                .transition(BenchEvent::SetDesired(BenchDesired::On))
+                .expect("failed retries when desired on"),
+            BenchTransitionEffects::one(BenchEffect::SpawnStart)
+        );
+        assert!(matches!(
+            stopped,
+            BenchLifecycle::Starting {
+                desired: BenchDesired::On,
+                ..
+            }
+        ));
+        assert!(stopped.transition(BenchEvent::RecordingStarted).is_err());
+    }
+
+    #[test]
+    fn first_persisted_sync_writes_bench_capture_file() {
+        let mut supervisor = Supervisor::new();
+        let unique = std::env::temp_dir().join(format!(
+            "prophesee-bench-captures-sync-test-{}.state",
+            std::process::id()
+        ));
+        match std::fs::remove_file(&unique) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove stale bench capture file: {error}"),
+        }
+        supervisor.bench_state_path = unique.clone();
+        *supervisor
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::Empty,
+        };
+        let captured = sample_captured_displays();
+        supervisor.sync_persisted_bench_captures(captured);
+        let contents =
+            std::fs::read_to_string(&unique).expect("first sync must write capture file");
+        assert!(contents.contains("wavegen_display_on=true"), "{contents}");
+        assert!(
+            contents.contains("scope_waveform_intensity=75"),
+            "{contents}"
+        );
+        assert!(contents.contains("scope_labels_on=true"), "{contents}");
+        assert!(contents.contains("scope_ch4_display_on=true"), "{contents}");
+        {
+            let lifecycle = supervisor
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(lifecycle.persisted(), PersistedCapture::Present(captured));
+        }
+        match std::fs::remove_file(&unique) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove bench capture file: {error}"),
+        }
+    }
+
+    #[test]
+    fn captures_matching_seeded_persisted_capture_leave_file_unchanged() {
+        let mut supervisor = Supervisor::new();
+        let unique = std::env::temp_dir().join(format!(
+            "prophesee-bench-captures-seeded-test-{}.state",
+            std::process::id()
+        ));
+        let captured = sample_captured_displays();
+        write_bench_captures(&unique, &captured).expect("write seeded bench captures");
+        let before = std::fs::read_to_string(&unique).expect("read seeded bench captures");
+        supervisor.bench_state_path = unique.clone();
+        *supervisor
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::from_captures(read_bench_captures(&unique)),
+        };
+        supervisor.sync_persisted_bench_captures(captured);
+        let after = std::fs::read_to_string(&unique).expect("read bench captures after sync");
+        assert_eq!(before, after);
+        match std::fs::remove_file(&unique) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove bench capture file: {error}"),
+        }
+    }
+
+    #[test]
+    fn first_persisted_sync_from_not_yet_synced_writes_bench_capture_file() {
+        let mut supervisor = Supervisor::new();
+        let unique = std::env::temp_dir().join(format!(
+            "prophesee-bench-captures-unsynced-test-{}.state",
+            std::process::id()
+        ));
+        match std::fs::remove_file(&unique) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove stale bench capture file: {error}"),
+        }
+        supervisor.bench_state_path = unique.clone();
+        *supervisor
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::NotYetSynced,
+        };
+        let captured = sample_captured_displays();
+        supervisor.sync_persisted_bench_captures(captured);
+        let contents =
+            std::fs::read_to_string(&unique).expect("first unsynced sync must write capture file");
+        assert!(contents.contains("wavegen_display_on=true"), "{contents}");
+        assert!(
+            contents.contains("scope_waveform_intensity=75"),
+            "{contents}"
+        );
+        {
+            let lifecycle = supervisor
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(lifecycle.persisted(), PersistedCapture::Present(captured));
+        }
+        match std::fs::remove_file(&unique) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove bench capture file: {error}"),
+        }
+    }
+
+    #[test]
+    fn bench_lifecycle_lenient_completions_absorbed_in_every_state() {
+        let captured = sample_captured_displays();
+        let mut stopped = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::Empty,
+        };
+        assert_eq!(
+            stopped
+                .transition(BenchEvent::CommandCompleted)
+                .expect("command completed absorbed while stopped"),
+            BenchTransitionEffects::none()
+        );
+        assert!(matches!(stopped, BenchLifecycle::Stopped { .. }));
+        assert_eq!(
+            stopped
+                .transition(BenchEvent::PersistedWriteCompleted(captured))
+                .expect("persisted write completed while stopped"),
+            BenchTransitionEffects::none()
+        );
+        assert_eq!(stopped.persisted(), PersistedCapture::Present(captured));
+        assert_eq!(
+            stopped
+                .transition(BenchEvent::CommandFailed("boom".to_owned()))
+                .expect("command failed while stopped records failure"),
+            BenchTransitionEffects::none()
+        );
+        match &stopped {
+            BenchLifecycle::Failed {
+                message,
+                desired,
+                persisted,
+            } => {
+                assert_eq!(message, "boom");
+                assert_eq!(*desired, BenchDesired::Off);
+                assert_eq!(*persisted, PersistedCapture::Present(captured));
+            }
+            other => panic!("expected Failed, got {}", other.state_name()),
+        }
+        let mut starting = BenchLifecycle::Starting {
+            desired: BenchDesired::On,
+            persisted: PersistedCapture::Empty,
+        };
+        assert_eq!(
+            starting
+                .transition(BenchEvent::CommandCompleted)
+                .expect("command completed absorbed while starting"),
+            BenchTransitionEffects::none()
+        );
+        assert!(matches!(
+            starting,
+            BenchLifecycle::Starting {
+                desired: BenchDesired::On,
+                ..
+            }
+        ));
+        assert_eq!(
+            starting
+                .transition(BenchEvent::PersistWriteFailed("io".to_owned()))
+                .expect("persist failure while starting records failure"),
+            BenchTransitionEffects::none()
+        );
+        match &starting {
+            BenchLifecycle::Failed {
+                message, desired, ..
+            } => {
+                assert_eq!(message, "io");
+                assert_eq!(*desired, BenchDesired::On);
+            }
+            other => panic!("expected Failed, got {}", other.state_name()),
+        }
+        let mut failed = BenchLifecycle::Failed {
+            message: "first".to_owned(),
+            desired: BenchDesired::On,
+            persisted: PersistedCapture::Empty,
+        };
+        assert_eq!(
+            failed
+                .transition(BenchEvent::CommandCompleted)
+                .expect("command completed absorbed while failed"),
+            BenchTransitionEffects::none()
+        );
+        match &failed {
+            BenchLifecycle::Failed { message, .. } => assert_eq!(message, "first"),
+            other => panic!("expected Failed, got {}", other.state_name()),
+        }
+        assert_eq!(
+            failed
+                .transition(BenchEvent::CommandFailed("second".to_owned()))
+                .expect("command failed while failed refreshes message"),
+            BenchTransitionEffects::none()
+        );
+        match &failed {
+            BenchLifecycle::Failed { message, .. } => assert_eq!(message, "second"),
+            other => panic!("expected Failed, got {}", other.state_name()),
+        }
+        assert_eq!(
+            failed
+                .transition(BenchEvent::PersistedWriteCompleted(captured))
+                .expect("persisted write completed while failed"),
+            BenchTransitionEffects::none()
+        );
+        assert_eq!(failed.persisted(), PersistedCapture::Present(captured));
+    }
+
+    #[test]
+    fn bench_lifecycle_recording_finished_undarkened_cases() {
+        let mut lifecycle = BenchLifecycle::Starting {
+            desired: BenchDesired::On,
+            persisted: PersistedCapture::Empty,
+        };
+        lifecycle
+            .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+            .expect("install handle");
+        assert!(lifecycle.transition(BenchEvent::RecordingFinished).is_err());
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::RecordingFinishedUndarkened)
+                .expect("undarkened restore while active desired on standby"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
+        );
+        match &lifecycle {
+            BenchLifecycle::Active { recording, .. } => {
+                assert_eq!(*recording, BenchRecordingPhase::Standby);
+            }
+            other => panic!("expected Active, got {}", other.state_name()),
+        }
+        lifecycle
+            .transition(BenchEvent::RecordingStarted)
+            .expect("recording starts");
+        assert!(
+            lifecycle
+                .transition(BenchEvent::RecordingFinishedUndarkened)
+                .is_err()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::RecordingFinished)
+                .expect("recording finishes"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
+        );
+        lifecycle
+            .transition(BenchEvent::SetDesired(BenchDesired::Off))
+            .expect("desired off");
+        assert!(
+            lifecycle
+                .transition(BenchEvent::RecordingFinishedUndarkened)
+                .is_err()
+        );
+        let mut stopped = BenchLifecycle::Stopped {
+            persisted: PersistedCapture::Empty,
+        };
+        assert!(
+            stopped
+                .transition(BenchEvent::RecordingFinishedUndarkened)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn restoring_bench_displays_without_recording_turns_displays_back_on() {
+        let harness = CalibratedRecordingHarness::new();
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(scripted_wavegen_link())),
+            Some(Box::new(scripted_scope_link())),
+        );
+        harness
+            .supervisor
+            .install_test_bench_instruments(instruments, updates);
+        wait_for_bench_state(
+            &harness.supervisor,
+            native_instruments::InstrumentDisplayState::DarkConfirmed,
+            native_instruments::InstrumentDisplayState::BlankedConfirmed,
+        );
+        harness.supervisor.restore_bench_displays_after_recording();
+        wait_for_bench_state(
+            &harness.supervisor,
+            native_instruments::InstrumentDisplayState::Unknown,
+            native_instruments::InstrumentDisplayState::Unknown,
+        );
     }
 }
