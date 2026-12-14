@@ -41,6 +41,7 @@ mod shell_layout;
 mod telemetry_ui;
 mod ui_design;
 mod unix_lifecycle;
+mod voice_commands;
 use capture_protocol::Source;
 use context_text_input::{ContextTextInput, ContextTextInputEvent};
 use inline_name_edit::{InlineNameEditState, InlineNameSession, InlineNameTarget};
@@ -8363,6 +8364,9 @@ fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if mcp_server::invocation_requests_server(&args) {
         std::process::exit(mcp_server::run());
+    }
+    if voice_commands::invocation_requests_voice_commands(&args) {
+        std::process::exit(voice_commands::run());
     }
     let settings_path = settings::Settings::file_path();
     let (settings_value, settings_load_warning, settings_recovery_path) =
