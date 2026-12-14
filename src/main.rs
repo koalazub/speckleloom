@@ -6651,7 +6651,7 @@ impl Render for CaptureWindow {
             p.secondary,
             "Voice commands",
             Some(
-                "Say “start recording” and tap Alt; dictation is consumed while on — don't run --voice-commands at the same time."
+                "Say “start recording”. Tap Alt to finish. Dictation is consumed while on. Do not run --voice-commands at the same time."
                     .to_owned(),
             ),
             p,

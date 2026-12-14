@@ -99,7 +99,7 @@ pub fn run() -> i32 {
         "While listening, dictation is consumed by commands: unmatched speech is ignored, not pasted."
     );
     println!(
-        "Turn off Voice commands in the app's Recording pane before using this mode; dictation cannot be shared."
+        "Turn off Voice commands in the Recording pane first. Dictation cannot be shared by two listeners."
     );
     println!("Ctrl+C to stop.");
     println!(
