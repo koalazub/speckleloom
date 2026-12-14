@@ -701,6 +701,13 @@ impl NativeReplayReader {
                             crate::FRAME_TOPIC => {
                                 validate_frame_payload(&data, self.catalog.geometry)?
                             }
+                            crate::PIEZO_TOPIC => {
+                                native_stream_types::decode_piezo_batch(&data).map_err(|error| {
+                                    NativeReplayError::InvalidSource(format!(
+                                        "replay chunk {ordinal} piezo payload is invalid: {error}"
+                                    ))
+                                })?;
+                            }
                             other => {
                                 return Err(NativeReplayError::InvalidSource(format!(
                                     "replay chunk {ordinal} has unsupported channel {other}"
@@ -767,6 +774,8 @@ impl NativeReplayReader {
             Some(crate::RATE_TOPIC)
         } else if self.catalog.frame_channel_id == Some(channel_id) {
             Some(crate::FRAME_TOPIC)
+        } else if self.catalog.piezo_channel_id == Some(channel_id) {
+            Some(crate::PIEZO_TOPIC)
         } else {
             None
         }

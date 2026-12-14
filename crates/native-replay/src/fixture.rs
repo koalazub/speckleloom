@@ -8,12 +8,13 @@ use std::{
 
 use mcap::records::{MessageHeader, Metadata};
 use mcap::{Attachment, Compression, WriteOptions, Writer};
-use native_stream_types::MAX_NATIVE_BATCH_EVENTS;
+use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, PiezoBatch, PiezoSample, encode_piezo_batch};
 
 use crate::{
     EVENT_SCHEMA, EVENT_SCHEMA_NAME, EVENT_TOPIC, FRAME_SCHEMA, FRAME_SCHEMA_NAME, FRAME_TOPIC,
     MAX_DEVICE_ATTACHMENT_BYTES, MESSAGE_ENCODING, NativeReplayError, NativeReplayResult,
-    RATE_SCHEMA, RATE_SCHEMA_NAME, RATE_TOPIC, TRIGGER_SCHEMA, TRIGGER_SCHEMA_NAME, TRIGGER_TOPIC,
+    PIEZO_SCHEMA, PIEZO_SCHEMA_NAME, PIEZO_TOPIC, RATE_SCHEMA, RATE_SCHEMA_NAME, RATE_TOPIC,
+    TRIGGER_SCHEMA, TRIGGER_SCHEMA_NAME, TRIGGER_TOPIC,
 };
 
 const LOG_TIME_BASE_NS: u64 = 1_700_000_000_000_000_000;
@@ -103,10 +104,27 @@ pub struct FixtureReport {
     pub triggers: u64,
     pub event_messages: u64,
     pub trigger_messages: u64,
+    pub piezo_messages: u64,
     pub bytes: u64,
 }
 
 pub fn write_fixture(path: &Path, config: &FixtureConfig) -> NativeReplayResult<FixtureReport> {
+    write_fixture_inner(path, config, 0)
+}
+
+pub fn write_fixture_with_piezo_messages(
+    path: &Path,
+    config: &FixtureConfig,
+    piezo_messages: u64,
+) -> NativeReplayResult<FixtureReport> {
+    write_fixture_inner(path, config, piezo_messages)
+}
+
+fn write_fixture_inner(
+    path: &Path,
+    config: &FixtureConfig,
+    piezo_messages: u64,
+) -> NativeReplayResult<FixtureReport> {
     config.validate()?;
     let options = WriteOptions::new()
         .profile("")
@@ -133,6 +151,7 @@ pub fn write_fixture(path: &Path, config: &FixtureConfig) -> NativeReplayResult<
         writer.add_schema(TRIGGER_SCHEMA_NAME, MESSAGE_ENCODING, TRIGGER_SCHEMA)?;
     let rate_schema = writer.add_schema(RATE_SCHEMA_NAME, MESSAGE_ENCODING, RATE_SCHEMA)?;
     let frame_schema = writer.add_schema(FRAME_SCHEMA_NAME, MESSAGE_ENCODING, FRAME_SCHEMA)?;
+    let piezo_schema = writer.add_schema(PIEZO_SCHEMA_NAME, MESSAGE_ENCODING, PIEZO_SCHEMA)?;
     let event_channel = writer.add_channel(
         event_schema,
         EVENT_TOPIC,
@@ -150,6 +169,12 @@ pub fn write_fixture(path: &Path, config: &FixtureConfig) -> NativeReplayResult<
     let _frame_channel = writer.add_channel(
         frame_schema,
         FRAME_TOPIC,
+        MESSAGE_ENCODING,
+        &BTreeMap::new(),
+    )?;
+    let piezo_channel = writer.add_channel(
+        piezo_schema,
+        PIEZO_TOPIC,
         MESSAGE_ENCODING,
         &BTreeMap::new(),
     )?;
@@ -179,6 +204,8 @@ pub fn write_fixture(path: &Path, config: &FixtureConfig) -> NativeReplayResult<
     let mut triggers_written = 0_u64;
     let mut event_messages = 0_u64;
     let mut trigger_messages = 0_u64;
+    let mut piezo_sequence = 0_u32;
+    let mut piezo_written = 0_u64;
     let mut next_trigger_us = config.start_us;
     let mut batch_start_us = config.start_us;
     while events_written < config.events {
@@ -220,6 +247,28 @@ pub fn write_fixture(path: &Path, config: &FixtureConfig) -> NativeReplayResult<
         )?;
         events_written += count as u64;
         event_messages += 1;
+        if piezo_written < piezo_messages {
+            let payload = encode_piezo_batch(&PiezoBatch {
+                samples: vec![PiezoSample {
+                    device_us: batch_start_us,
+                    raw: 2048,
+                    host_mono_ns: batch_start_us.saturating_mul(1_000),
+                }],
+            })
+            .map_err(|error| {
+                NativeReplayError::InvalidOption(format!(
+                    "fixture piezo payload is invalid: {error}"
+                ))
+            })?;
+            write_message(
+                &mut writer,
+                piezo_channel,
+                &mut piezo_sequence,
+                batch_start_us,
+                &payload,
+            )?;
+            piezo_written += 1;
+        }
         batch_start_us = batch_end_us + 1;
     }
     let mut run_stats = BTreeMap::new();
@@ -240,6 +289,7 @@ pub fn write_fixture(path: &Path, config: &FixtureConfig) -> NativeReplayResult<
         triggers: triggers_written,
         event_messages,
         trigger_messages,
+        piezo_messages: piezo_written,
         bytes,
     })
 }

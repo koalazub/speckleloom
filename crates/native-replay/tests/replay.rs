@@ -6,7 +6,7 @@ use std::{
 
 use native_replay::{
     NativeReplayReader, ReplayIndexPhase, ReplayOptions, SeekStrategy,
-    fixture::{FixtureConfig, write_fixture},
+    fixture::{FixtureConfig, write_fixture, write_fixture_with_piezo_messages},
 };
 use native_stream_types::NativeBatch;
 
@@ -638,6 +638,40 @@ fn piezo_samples_scan_returns_only_piezo_channel_samples() {
     assert_eq!(
         read_piezo_samples(&path).expect("scan piezo samples"),
         expected
+    );
+}
+
+#[test]
+fn reads_recording_with_piezo_channel() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("with-piezo.mcap");
+    let report = write_fixture_with_piezo_messages(
+        &path,
+        &FixtureConfig {
+            events: 5_000,
+            events_per_message: 500,
+            trigger_interval_us: 700,
+            start_us: 10_000,
+            width: 320,
+            height: 240,
+            chunk_size_bytes: 16 * 1024,
+            indexed: true,
+            message_indexes: true,
+            device_attachment: None,
+        },
+        8,
+    )
+    .expect("fixture");
+    assert_eq!(report.piezo_messages, 8);
+    let mut reader = NativeReplayReader::open(&path).expect("open");
+    let counters =
+        native_replay::read_all_batches(&mut reader, |_| Ok(())).expect("read all batches");
+    assert_eq!(counters.events, report.events);
+    assert_eq!(
+        native_replay::read_piezo_samples(&path)
+            .expect("scan piezo samples")
+            .len(),
+        8
     );
 }
 
