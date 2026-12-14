@@ -187,6 +187,7 @@ fn mount(
             voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::voice_commands::VoiceListenerStatus::Stopped,
             )),
+            voice_window_gate: crate::voice_commands::new_voice_window_gate(false),
             _subscriptions: Vec::new(),
         }
     })

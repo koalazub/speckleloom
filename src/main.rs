@@ -250,6 +250,7 @@ struct CaptureWindow {
     bridge_command_queue: agent_bridge::BridgeCommandQueue,
     voice_listener: VoiceListenerLifecycle,
     voice_listener_status: std::sync::Arc<std::sync::Mutex<voice_commands::VoiceListenerStatus>>,
+    voice_window_gate: voice_commands::VoiceWindowGate,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -2812,6 +2813,7 @@ impl CaptureWindow {
                     }
                 } else {
                     stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                    voice_commands::wake_voice_listener(&self.voice_window_gate);
                     voice_commands::kill_child_in_slot(&child_pid);
                     VoiceListenerLifecycle::Stopping {
                         generation,
@@ -2859,6 +2861,7 @@ impl CaptureWindow {
         let child_pid = std::sync::Arc::new(std::sync::Mutex::new(None));
         let thread_stop = stop.clone();
         let thread_child_pid = child_pid.clone();
+        let thread_gate = self.voice_window_gate.clone();
         let status = self.voice_listener_status.clone();
         let queue = self.bridge_command_queue.clone();
         let hex_binary = voice_commands::hex_binary();
@@ -2869,6 +2872,7 @@ impl CaptureWindow {
                     &hex_binary,
                     &thread_stop,
                     &status,
+                    &thread_gate,
                     &thread_child_pid,
                     move |intent| {
                         drop(queue.enqueue(intent.bridge_command()));
@@ -4605,6 +4609,7 @@ impl Drop for CaptureWindow {
                 ..
             } => {
                 stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                voice_commands::wake_voice_listener(&self.voice_window_gate);
                 voice_commands::kill_child_in_slot(&child_pid);
                 let _ = handle.join();
             }
@@ -4624,6 +4629,7 @@ impl Drop for CaptureWindow {
 
 impl Render for CaptureWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        voice_commands::set_voice_window_active(&self.voice_window_gate, window.is_window_active());
         self.sync_voice_listener(VoiceListenerTrigger::Reconcile);
         let view_id = cx.entity_id();
         let developer_mode = self
@@ -6651,14 +6657,14 @@ impl Render for CaptureWindow {
             p.secondary,
             "Voice commands",
             Some(
-                "Say “start recording”. Tap Alt to finish. Dictation is consumed while on. Do not run --voice-commands at the same time."
+                "Say “start recording”. Tap Alt to finish. Dictation is consumed while on. It pauses while Capture is in the background. Do not run --voice-commands at the same time."
                     .to_owned(),
             ),
             p,
             design_controls::toggle_switch(
                 "recording-voice-toggle",
                 "Voice commands",
-                "Listens for Hex dictation and runs whole-utterance commands through the same gates as the Agent bridge. Dictation is consumed while on.",
+                "Listens for Hex dictation and runs whole-utterance commands through the same gates as the Agent bridge. Dictation is consumed while on. It pauses while Capture is in the background.",
                 p,
                 voice_commands_selected,
                 move |this, cx| this.toggle_voice_commands(cx),
@@ -7898,6 +7904,9 @@ fn voice_listener_caption(status: &voice_commands::VoiceListenerStatus) -> Strin
     let text = match status {
         voice_commands::VoiceListenerStatus::Stopped => "Voice: stopped.".to_owned(),
         voice_commands::VoiceListenerStatus::Listening => "Voice: listening.".to_owned(),
+        voice_commands::VoiceListenerStatus::Paused => {
+            "Voice: paused. Capture is not the active window.".to_owned()
+        }
         voice_commands::VoiceListenerStatus::HexUnavailable => {
             "Voice: Hex is not running.".to_owned()
         }
@@ -9129,6 +9138,7 @@ fn main() {
                         voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
                             crate::voice_commands::VoiceListenerStatus::Stopped,
                         )),
+                        voice_window_gate: voice_commands::new_voice_window_gate(false),
                         _subscriptions: vec![appearance, bounds, replay_subscription],
                     }
                 })
@@ -9363,6 +9373,9 @@ mod replay_drop_tests {
                                 voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
                                     crate::voice_commands::VoiceListenerStatus::Stopped,
                                 )),
+                                voice_window_gate: crate::voice_commands::new_voice_window_gate(
+                                    false,
+                                ),
                                 _subscriptions: Vec::new(),
                             }
                         })
@@ -9746,6 +9759,7 @@ mod replay_drop_tests {
                 voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::voice_commands::VoiceListenerStatus::Stopped,
                 )),
+                voice_window_gate: crate::voice_commands::new_voice_window_gate(false),
                 _subscriptions: Vec::new(),
             }
         });
@@ -9852,6 +9866,7 @@ mod replay_drop_tests {
                 voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::voice_commands::VoiceListenerStatus::Stopped,
                 )),
+                voice_window_gate: crate::voice_commands::new_voice_window_gate(false),
                 _subscriptions: Vec::new(),
             }
         });
@@ -10589,6 +10604,7 @@ mod preview_key_tests {
                 voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::voice_commands::VoiceListenerStatus::Stopped,
                 )),
+                voice_window_gate: crate::voice_commands::new_voice_window_gate(false),
                 _subscriptions: Vec::new(),
             }
         })

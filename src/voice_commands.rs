@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -31,8 +31,75 @@ pub fn invocation_requests_voice_commands(args: &[OsString]) -> bool {
 pub enum VoiceListenerStatus {
     Stopped,
     Listening,
+    Paused,
     HexUnavailable,
     Failed(String),
+}
+
+pub type VoiceWindowGate = Arc<(Mutex<bool>, Condvar)>;
+
+pub fn new_voice_window_gate(active: bool) -> VoiceWindowGate {
+    Arc::new((Mutex::new(active), Condvar::new()))
+}
+
+pub fn set_voice_window_active(gate: &VoiceWindowGate, active: bool) {
+    let mut guard = gate
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if *guard != active {
+        *guard = active;
+        gate.1.notify_all();
+    }
+}
+
+pub fn wake_voice_listener(gate: &VoiceWindowGate) {
+    gate.1.notify_all();
+}
+
+fn voice_window_is_active(gate: &VoiceWindowGate) -> bool {
+    *gate
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn wait_for_voice_window(
+    gate: &VoiceWindowGate,
+    stop: &AtomicBool,
+    status: &Mutex<VoiceListenerStatus>,
+) -> bool {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        let guard = gate
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return true;
+        }
+        drop(guard);
+        set_status(status, VoiceListenerStatus::Paused);
+        let mut guard = gate
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard {
+            return true;
+        }
+        guard = gate
+            .1
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if stop.load(Ordering::SeqCst) {
+            return false;
+        }
+        if *guard {
+            return true;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,10 +177,12 @@ pub fn run() -> i32 {
     let status = Mutex::new(VoiceListenerStatus::Stopped);
     let child_pid = Mutex::new(None);
     let mut mcp_client: Option<McpStdioClient> = None;
+    let window_gate = new_voice_window_gate(true);
     let result = listen_loop(
         &hex_binary,
         &stop,
         &status,
+        &window_gate,
         &child_pid,
         |intent| {
             if mcp_client.is_none() {
@@ -164,7 +233,9 @@ pub fn run() -> i32 {
             VoiceListenerStatus::Failed(message) => {
                 eprintln!("{message}");
             }
-            VoiceListenerStatus::Listening | VoiceListenerStatus::Stopped => {}
+            VoiceListenerStatus::Listening
+            | VoiceListenerStatus::Stopped
+            | VoiceListenerStatus::Paused => {}
         }
     }
     result
@@ -174,6 +245,7 @@ pub fn listen_loop<F, U>(
     hex_bin: &Path,
     stop: &AtomicBool,
     status: &Mutex<VoiceListenerStatus>,
+    window_gate: &VoiceWindowGate,
     child_pid: &Mutex<Option<u32>>,
     mut execute: F,
     mut report_unmatched: U,
@@ -187,14 +259,12 @@ where
             set_status(status, VoiceListenerStatus::Stopped);
             return 0;
         }
+        if !wait_for_voice_window(window_gate, stop, status) {
+            set_status(status, VoiceListenerStatus::Stopped);
+            return 0;
+        }
         set_status(status, VoiceListenerStatus::Listening);
-        let mut hex_child = match Command::new(hex_bin)
-            .args(["dictation", "start", "--print"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-        {
+        let mut hex_child = match spawn_hex_child(hex_bin) {
             Ok(child) => child,
             Err(error) => {
                 set_status(
@@ -272,6 +342,9 @@ where
                 return 1;
             }
         }
+        if !voice_window_is_active(window_gate) {
+            continue;
+        }
         let transcript = String::from_utf8_lossy(&transcript_bytes).into_owned();
         let Some(intent) = VoiceIntent::from_transcript(&transcript) else {
             report_unmatched(&transcript);
@@ -288,13 +361,36 @@ fn set_status(status: &Mutex<VoiceListenerStatus>, value: VoiceListenerStatus) {
     *guard = value;
 }
 
+fn spawn_hex_child(hex_bin: &Path) -> std::io::Result<Child> {
+    let mut command = Command::new(hex_bin);
+    command
+        .args(["dictation", "start", "--print"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    spawn_in_child_process_group(&mut command)
+}
+
+fn spawn_in_child_process_group(command: &mut Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
 pub(crate) fn kill_child_in_slot(child_pid: &Mutex<Option<u32>>) {
     let pid = child_pid
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .filter(|pid| *pid > 1);
     if let Some(pid) = pid {
-        let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     }
 }
 
@@ -729,6 +825,7 @@ mod tests {
             Path::new("/nonexistent/prophesee-voice-test-hex"),
             &stop,
             &status,
+            &new_voice_window_gate(true),
             &Mutex::new(None),
             |_| Ok("queued".to_owned()),
             |_| {},
@@ -739,6 +836,37 @@ mod tests {
             *status.lock().expect("voice listener status"),
             VoiceListenerStatus::Stopped
         );
+    }
+
+    #[test]
+    fn voice_window_gate_wait_stops_when_stop_is_set_and_gate_wakes() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+        let gate = new_voice_window_gate(false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(Mutex::new(VoiceListenerStatus::Stopped));
+        let thread_gate = gate.clone();
+        let thread_stop = stop.clone();
+        let thread_status = status.clone();
+        let handle = std::thread::spawn(move || {
+            wait_for_voice_window(&thread_gate, &thread_stop, &thread_status)
+        });
+        stop.store(true, Ordering::SeqCst);
+        wake_voice_listener(&gate);
+        assert!(!handle.join().expect("gate wait thread"));
+    }
+
+    #[test]
+    fn kill_child_in_slot_kills_the_child_process_group() {
+        let mut command = std::process::Command::new("/bin/sleep");
+        command.arg("30");
+        let mut child = spawn_in_child_process_group(&mut command).expect("spawn sleep");
+        let slot = Mutex::new(Some(child.id()));
+        kill_child_in_slot(&slot);
+        let status = child.wait().expect("wait for sleep");
+        assert!(!status.success());
     }
 
     #[test]

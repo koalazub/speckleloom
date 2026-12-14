@@ -120,6 +120,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             voice_listener_status: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::voice_commands::VoiceListenerStatus::Stopped,
             )),
+            voice_window_gate: crate::voice_commands::new_voice_window_gate(false),
             _subscriptions: vec![],
         }
     });
