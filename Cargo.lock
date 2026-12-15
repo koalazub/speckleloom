@@ -85,6 +85,7 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -4298,6 +4299,7 @@ name = "native-instruments"
 version = "0.1.0"
 dependencies = [
  "rusb",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4383,8 +4385,6 @@ dependencies = [
 [[package]]
 name = "neuromorphic-drivers"
 version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "842fafc5222dbec49ae15f9d7b11f29e7c8e496e0db226e041d150283a6b3718"
 dependencies = [
  "bincode",
  "libc",
@@ -5515,7 +5515,6 @@ dependencies = [
  "native-recording",
  "native-replay",
  "native-stream-types",
- "pathfinder_simd",
  "prophesee-events",
  "re_chunk",
  "re_log_encoding",
@@ -7987,7 +7986,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.52.0",

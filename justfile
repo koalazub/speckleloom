@@ -39,7 +39,7 @@ swift-build: swift-application-control-build swift-appkit-build
 swift-test: swift-application-control-test swift-appkit-test
 
 rust-lock:
-    cargo update --offline --package prophesee-gpui --package prophesee-events --package native-piezo
+    cargo update --offline --package prophesee-gpui --package prophesee-events --package native-piezo --package native-instruments --package neuromorphic-drivers
 
 rust-lock-refresh:
     cargo update --package prophesee-gpui --package prophesee-events --package gpui --package gpui_platform --package native-piezo
@@ -51,16 +51,19 @@ rust-clippy-package package:
     cargo clippy -p {{ package }} --all-targets --locked -- -D elided_lifetimes_in_paths -D dead_code -D unused -A unused_extern_crates
 
 rust-test-package package:
-    cargo nextest run -p {{ package }} --locked --no-fail-fast
+    cargo nextest run -p {{ package }} {{ if package == "prophesee-gpui" { "--features prophesee-gpui/test-support" } else { "" } }} --locked --no-fail-fast
 
 piezo-probe seconds="5":
     cargo run -p native-piezo --example probe --locked -- {{ seconds }}
 
+bench-probe:
+    cargo run -p prophesee-gpui --bin prophesee-gpui --locked -- --bench-probe
+
 rust-test-target package target:
-    cargo nextest run -p {{ package }} --locked --no-fail-fast --test {{ target }}
+    cargo nextest run -p {{ package }} {{ if package == "prophesee-gpui" { "--features prophesee-gpui/test-support" } else { "" } }} --locked --no-fail-fast --test {{ target }}
 
 rust-test-bin package bin:
-    cargo nextest run -p {{ package }} --locked --no-fail-fast --bin {{ bin }}
+    cargo nextest run -p {{ package }} {{ if package == "prophesee-gpui" { "--features prophesee-gpui/test-support" } else { "" } }} --locked --no-fail-fast --bin {{ bin }}
 
 toolchain-versions:
     rustc --version
@@ -221,7 +224,7 @@ replay-protocol-benchmark events="1000000" seeks="64" window_ms="2000" fps="120"
     with-env { REPLAY_BENCH_EVENTS: "{{events}}", REPLAY_BENCH_SEEKS: "{{seeks}}", REPLAY_BENCH_WINDOW_MS: "{{window_ms}}", REPLAY_BENCH_FPS: "{{fps}}" } { cargo test --release --locked --test capture_replay_bench -- --ignored --nocapture --test-threads=1 }
 
 camera-test:
-    cargo test --locked --features hardware-tests --test native_camera_live -- --nocapture
+    cargo test --locked --test native_camera_live -- --ignored --nocapture
 
 camera-discover:
     cargo nextest run -p prophesee-gpui --locked --run-ignored only -E 'test(live_catalog_discovers_the_connected_camera)' --no-fail-fast --no-capture

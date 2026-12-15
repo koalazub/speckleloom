@@ -78,7 +78,7 @@ RRD writers explicitly finish their encoder and validate the bounded footer/chec
 
 ## Replay and inspection
 
-`crates/native-replay/src/reader.rs` limits record reads and decompression. `src/bin/capture_replay.rs` validates schemas, geometry, provenance, completion and chronological event/trigger merging. `crates/native-replay/src/index.rs` builds the bounded sensor-time index and retains a bounded decoded-chunk cache. `src/bin/capture_replay.rs` and `src/replay_worker_protocol.rs` own playback, seek requests, temporal-filter reset and derived display work. These modules share source identity and marker checks.
+`crates/native-replay/src/reader/` limits record reads and decompression. `crates/native-replay/src/source.rs` and `src/bin/capture_replay/` validate schemas, geometry, provenance, completion and chronological event/trigger merging. `crates/native-replay/src/index.rs` builds the bounded sensor-time index and retains a bounded decoded-chunk cache. `src/bin/capture_replay/` and `src/replay_worker_protocol.rs` own playback, seek requests, temporal-filter reset and derived display work. These modules share source identity and marker checks.
 
 Indexed admission validates the data-section CRC before exposing readiness. A zero CRC is explicitly treated as absent. Valid unchunked or mixed layouts raise a typed unsupported-layout result after validation; ordinary replay uses the bounded sequential reader, while indexed analysis reports the unsupported layout. Corruption never selects a weaker fallback. Sensor-time searches use uint64 keys and handle the exclusive `2**64` endpoint without floating-point conversion.
 

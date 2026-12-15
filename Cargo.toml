@@ -18,6 +18,7 @@ members = [
     "crates/native-replay",
     "crates/prophesee-events",
     "crates/event-filters",
+    "crates/neuromorphic-drivers",
 ]
 resolver = "3"
 
@@ -39,7 +40,6 @@ native-preview = { path = "crates/native-preview" }
 native-raw-evt3 = { path = "crates/native-raw-evt3" }
 native-recording = { path = "crates/native-recording" }
 native-replay = { path = "crates/native-replay" }
-pathfinder_simd = { version = "=0.5.7", features = ["pf-no-simd"] }
 prophesee-events = { path = "crates/prophesee-events" }
 rmcp = { version = "=3.13.0", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
 serde = { version = "=1.0.229", features = ["derive"] }
@@ -58,7 +58,6 @@ re_log_encoding = { version = "=0.43.2", default-features = false, features = ["
 re_log_types = "=0.43.2"
 
 [features]
-hardware-tests = []
 test-support = []
 
 [[bin]]
@@ -66,8 +65,14 @@ name = "test_child"
 path = "tests/support/test_child.rs"
 required-features = ["test-support"]
 
+[[bin]]
+name = "supervisor_fixture"
+path = "tests/support/supervisor_fixture.rs"
+required-features = ["test-support"]
+
 [patch.crates-io]
 block = { path = "crates/block" }
+neuromorphic-drivers = { path = "crates/neuromorphic-drivers" }
 
 [profile.dev]
 opt-level = 2
@@ -78,8 +83,3 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
-
-[[test]]
-name = "native_camera_live"
-path = "tests/native_camera_live.rs"
-required-features = ["hardware-tests"]
