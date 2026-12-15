@@ -2527,6 +2527,7 @@ pub struct Snapshot {
     pub recorded_context: Option<RecordingContext>,
     pub recorded_context_path: Option<String>,
     pub piezo_frame: Option<Arc<crate::piezo_graph::PiezoSignalFrame>>,
+    pub recording_preparation: RecordingPreparationSnapshot,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -2559,6 +2560,568 @@ impl Default for Snapshot {
             recorded_context: None,
             recorded_context_path: None,
             piezo_frame: None,
+            recording_preparation: RecordingPreparationSnapshot::Idle,
+        }
+    }
+}
+
+pub const CALIBRATION_PREPARATION_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DISPLAY_DARKEN_TIMEOUT: Duration = Duration::from_secs(15);
+pub const BENCH_ARM_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn validate_bench_preset_for_targets(
+    targets: native_instruments::BenchInstrumentTargets,
+    preset: &native_instruments::BenchPreset,
+) -> Result<(), String> {
+    if targets.includes_wavegen() {
+        preset.wavegen.validate()?;
+    }
+    if targets.includes_scope() {
+        preset.scope.validate()?;
+    }
+    Ok(())
+}
+
+fn bench_preset_matches_for_targets(
+    targets: native_instruments::BenchInstrumentTargets,
+    left: &native_instruments::BenchPreset,
+    right: &native_instruments::BenchPreset,
+) -> bool {
+    let wavegen_match = !targets.includes_wavegen()
+        || native_instruments::BenchPreset {
+            wavegen: left.wavegen,
+            scope: native_instruments::ScopePreset::default(),
+        }
+        .approx_eq(&native_instruments::BenchPreset {
+            wavegen: right.wavegen,
+            scope: native_instruments::ScopePreset::default(),
+        });
+    let scope_match = !targets.includes_scope()
+        || native_instruments::BenchPreset {
+            wavegen: native_instruments::WavegenPreset::default(),
+            scope: left.scope,
+        }
+        .approx_eq(&native_instruments::BenchPreset {
+            wavegen: native_instruments::WavegenPreset::default(),
+            scope: right.scope,
+        });
+    wavegen_match && scope_match
+}
+
+fn bench_preset_summary(
+    targets: native_instruments::BenchInstrumentTargets,
+    preset: &native_instruments::BenchPreset,
+) -> String {
+    match targets {
+        native_instruments::BenchInstrumentTargets::None => "No bench instruments".to_owned(),
+        native_instruments::BenchInstrumentTargets::WavegenOnly => preset.wavegen.summary(),
+        native_instruments::BenchInstrumentTargets::ScopeOnly => preset.scope.summary(),
+        native_instruments::BenchInstrumentTargets::Both => {
+            format!("{} · {}", preset.wavegen.summary(), preset.scope.summary())
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordingPreparationContext {
+    pub destination: String,
+    pub accumulation_ms: u32,
+    pub recording_context: RecordingContext,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecordingPreparationPlan {
+    pub calibrate_hot_pixels: bool,
+    pub darken_displays: bool,
+    pub instrument_targets: native_instruments::BenchInstrumentTargets,
+    pub preset: native_instruments::BenchPreset,
+}
+
+impl RecordingPreparationPlan {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_bench_preset_for_targets(self.instrument_targets, &self.preset)
+    }
+
+    pub fn requires_async_preparation(&self) -> bool {
+        self.calibrate_hot_pixels || self.darken_displays || !self.instrument_targets.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingPreparationStage {
+    Idle,
+    CalibratingHotPixels,
+    DarkeningDisplays,
+    ArmingBench,
+    Failed,
+    Cancelled,
+}
+
+impl RecordingPreparationStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::CalibratingHotPixels => "Calibrating hot pixels",
+            Self::DarkeningDisplays => "Darkening bench displays",
+            Self::ArmingBench => "Arming bench instruments",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::CalibratingHotPixels | Self::DarkeningDisplays | Self::ArmingBench
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RecordingPreparationSnapshot {
+    #[default]
+    Idle,
+    CalibratingHotPixels {
+        destination: String,
+    },
+    DarkeningDisplays {
+        destination: String,
+    },
+    ArmingBench {
+        destination: String,
+        targets: native_instruments::BenchInstrumentTargets,
+        preset_summary: String,
+    },
+    Failed {
+        stage: RecordingPreparationStage,
+        message: String,
+    },
+    Cancelled {
+        stage: RecordingPreparationStage,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingPreparationOutcome {
+    Started,
+    Failed,
+}
+
+fn prepared_start_result(snapshot: RecordingPreparationSnapshot) -> Result<(), String> {
+    match snapshot {
+        RecordingPreparationSnapshot::Failed { message, .. }
+        | RecordingPreparationSnapshot::Cancelled { message, .. } => Err(message),
+        RecordingPreparationSnapshot::Idle
+        | RecordingPreparationSnapshot::CalibratingHotPixels { .. }
+        | RecordingPreparationSnapshot::DarkeningDisplays { .. }
+        | RecordingPreparationSnapshot::ArmingBench { .. } => Ok(()),
+    }
+}
+
+impl RecordingPreparationSnapshot {
+    pub fn stage(&self) -> RecordingPreparationStage {
+        match self {
+            Self::Idle => RecordingPreparationStage::Idle,
+            Self::CalibratingHotPixels { .. } => RecordingPreparationStage::CalibratingHotPixels,
+            Self::DarkeningDisplays { .. } => RecordingPreparationStage::DarkeningDisplays,
+            Self::ArmingBench { .. } => RecordingPreparationStage::ArmingBench,
+            Self::Failed { .. } => RecordingPreparationStage::Failed,
+            Self::Cancelled { .. } => RecordingPreparationStage::Cancelled,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.stage().is_active()
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Failed { message, .. } | Self::Cancelled { message, .. } => Some(message),
+            Self::Idle
+            | Self::CalibratingHotPixels { .. }
+            | Self::DarkeningDisplays { .. }
+            | Self::ArmingBench { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchArmToken {
+    AwaitingSubmission { request_id: u64 },
+    Submitted { request_id: u64, generation: u64 },
+}
+
+impl BenchArmToken {
+    fn is_valid(self) -> bool {
+        match self {
+            Self::AwaitingSubmission { request_id } => request_id > 0,
+            Self::Submitted {
+                request_id,
+                generation,
+            } => request_id > 0 && generation > 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordingPreparationTransitionError {
+    from: RecordingPreparationStage,
+    event: &'static str,
+}
+
+impl Display for RecordingPreparationTransitionError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "invalid recording preparation transition: {} while {:?}",
+            self.event, self.from
+        )
+    }
+}
+
+impl std::error::Error for RecordingPreparationTransitionError {}
+
+enum RecordingPreparationEvent {
+    StartCalibrating {
+        context: RecordingPreparationContext,
+        plan: RecordingPreparationPlan,
+        calibration_started_at: Instant,
+        deadline: Instant,
+    },
+    StartDarkening {
+        context: RecordingPreparationContext,
+        plan: RecordingPreparationPlan,
+        deadline: Instant,
+    },
+    StartArming {
+        context: RecordingPreparationContext,
+        plan: RecordingPreparationPlan,
+        generation: BenchArmToken,
+        deadline: Instant,
+    },
+    AdvanceToDarkening {
+        deadline: Instant,
+    },
+    AdvanceToArming {
+        generation: BenchArmToken,
+        deadline: Instant,
+    },
+    RecordArmGeneration {
+        request_id: u64,
+        generation: u64,
+    },
+    Complete,
+    Fail {
+        message: String,
+    },
+    Cancel {
+        message: String,
+    },
+    Reset,
+}
+
+impl RecordingPreparationEvent {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::StartCalibrating { .. } => "start-calibrating",
+            Self::StartDarkening { .. } => "start-darkening",
+            Self::StartArming { .. } => "start-arming",
+            Self::AdvanceToDarkening { .. } => "advance-to-darkening",
+            Self::AdvanceToArming { .. } => "advance-to-arming",
+            Self::RecordArmGeneration { .. } => "record-arm-generation",
+            Self::Complete => "complete",
+            Self::Fail { .. } => "fail",
+            Self::Cancel { .. } => "cancel",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+enum RecordingPreparation {
+    #[default]
+    Idle,
+    CalibratingHotPixels {
+        context: RecordingPreparationContext,
+        plan: RecordingPreparationPlan,
+        calibration_started_at: Instant,
+        deadline: Instant,
+    },
+    DarkeningDisplays {
+        context: RecordingPreparationContext,
+        plan: RecordingPreparationPlan,
+        deadline: Instant,
+    },
+    ArmingBench {
+        context: RecordingPreparationContext,
+        plan: RecordingPreparationPlan,
+        generation: BenchArmToken,
+        deadline: Instant,
+    },
+    Failed {
+        stage: RecordingPreparationStage,
+        message: String,
+    },
+    Cancelled {
+        stage: RecordingPreparationStage,
+        message: String,
+    },
+}
+
+impl RecordingPreparation {
+    fn stage(&self) -> RecordingPreparationStage {
+        match self {
+            Self::Idle => RecordingPreparationStage::Idle,
+            Self::CalibratingHotPixels { .. } => RecordingPreparationStage::CalibratingHotPixels,
+            Self::DarkeningDisplays { .. } => RecordingPreparationStage::DarkeningDisplays,
+            Self::ArmingBench { .. } => RecordingPreparationStage::ArmingBench,
+            Self::Failed { .. } => RecordingPreparationStage::Failed,
+            Self::Cancelled { .. } => RecordingPreparationStage::Cancelled,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.stage().is_active()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::CalibratingHotPixels { deadline, .. }
+            | Self::DarkeningDisplays { deadline, .. }
+            | Self::ArmingBench { deadline, .. } => Some(*deadline),
+            Self::Idle | Self::Failed { .. } | Self::Cancelled { .. } => None,
+        }
+    }
+
+    fn snapshot(&self) -> RecordingPreparationSnapshot {
+        match self {
+            Self::Idle => RecordingPreparationSnapshot::Idle,
+            Self::CalibratingHotPixels { context, .. } => {
+                RecordingPreparationSnapshot::CalibratingHotPixels {
+                    destination: context.destination.clone(),
+                }
+            }
+            Self::DarkeningDisplays { context, .. } => {
+                RecordingPreparationSnapshot::DarkeningDisplays {
+                    destination: context.destination.clone(),
+                }
+            }
+            Self::ArmingBench { context, plan, .. } => RecordingPreparationSnapshot::ArmingBench {
+                destination: context.destination.clone(),
+                targets: plan.instrument_targets,
+                preset_summary: bench_preset_summary(plan.instrument_targets, &plan.preset),
+            },
+            Self::Failed { stage, message } => RecordingPreparationSnapshot::Failed {
+                stage: *stage,
+                message: message.clone(),
+            },
+            Self::Cancelled { stage, message } => RecordingPreparationSnapshot::Cancelled {
+                stage: *stage,
+                message: message.clone(),
+            },
+        }
+    }
+
+    fn transition(
+        &mut self,
+        event: RecordingPreparationEvent,
+    ) -> Result<(), RecordingPreparationTransitionError> {
+        let from = self.stage();
+        let event_name = event.name();
+        let invalid = || RecordingPreparationTransitionError {
+            from,
+            event: event_name,
+        };
+        match event {
+            RecordingPreparationEvent::StartCalibrating {
+                context,
+                plan,
+                calibration_started_at,
+                deadline,
+            } => {
+                if self.is_active()
+                    || !plan.calibrate_hot_pixels
+                    || plan.validate().is_err()
+                    || deadline < calibration_started_at
+                {
+                    return Err(invalid());
+                }
+                *self = Self::CalibratingHotPixels {
+                    context,
+                    plan,
+                    calibration_started_at,
+                    deadline,
+                };
+                Ok(())
+            }
+            RecordingPreparationEvent::StartDarkening {
+                context,
+                plan,
+                deadline,
+            } => {
+                if self.is_active() || !plan.darken_displays || plan.validate().is_err() {
+                    return Err(invalid());
+                }
+                *self = Self::DarkeningDisplays {
+                    context,
+                    plan,
+                    deadline,
+                };
+                Ok(())
+            }
+            RecordingPreparationEvent::StartArming {
+                context,
+                plan,
+                generation,
+                deadline,
+            } => {
+                if self.is_active()
+                    || plan.darken_displays
+                    || plan.instrument_targets.is_empty()
+                    || !generation.is_valid()
+                    || plan.validate().is_err()
+                {
+                    return Err(invalid());
+                }
+                *self = Self::ArmingBench {
+                    context,
+                    plan,
+                    generation,
+                    deadline,
+                };
+                Ok(())
+            }
+            RecordingPreparationEvent::AdvanceToDarkening { deadline } => {
+                let current = std::mem::take(self);
+                match current {
+                    Self::CalibratingHotPixels { context, plan, .. } if plan.darken_displays => {
+                        *self = Self::DarkeningDisplays {
+                            context,
+                            plan,
+                            deadline,
+                        };
+                        Ok(())
+                    }
+                    other => {
+                        *self = other;
+                        Err(invalid())
+                    }
+                }
+            }
+            RecordingPreparationEvent::AdvanceToArming {
+                generation,
+                deadline,
+            } => {
+                if !generation.is_valid() {
+                    return Err(invalid());
+                }
+                let current = std::mem::take(self);
+                match current {
+                    Self::CalibratingHotPixels { context, plan, .. }
+                        if !plan.darken_displays && !plan.instrument_targets.is_empty() =>
+                    {
+                        *self = Self::ArmingBench {
+                            context,
+                            plan,
+                            generation,
+                            deadline,
+                        };
+                        Ok(())
+                    }
+                    Self::DarkeningDisplays { context, plan, .. }
+                        if !plan.instrument_targets.is_empty() =>
+                    {
+                        *self = Self::ArmingBench {
+                            context,
+                            plan,
+                            generation,
+                            deadline,
+                        };
+                        Ok(())
+                    }
+                    other => {
+                        *self = other;
+                        Err(invalid())
+                    }
+                }
+            }
+            RecordingPreparationEvent::RecordArmGeneration {
+                request_id,
+                generation,
+            } => {
+                if request_id == 0 || generation == 0 {
+                    return Err(invalid());
+                }
+                match self {
+                    Self::ArmingBench {
+                        generation: token, ..
+                    } => {
+                        if matches!(
+                            *token,
+                            BenchArmToken::AwaitingSubmission {
+                                request_id: pending
+                            } if pending == request_id
+                        ) {
+                            *token = BenchArmToken::Submitted {
+                                request_id,
+                                generation,
+                            };
+                            Ok(())
+                        } else {
+                            Err(invalid())
+                        }
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            RecordingPreparationEvent::Complete => match self {
+                Self::CalibratingHotPixels { plan, .. }
+                    if !plan.darken_displays && plan.instrument_targets.is_empty() =>
+                {
+                    *self = Self::Idle;
+                    Ok(())
+                }
+                Self::DarkeningDisplays { plan, .. } if plan.instrument_targets.is_empty() => {
+                    *self = Self::Idle;
+                    Ok(())
+                }
+                Self::ArmingBench {
+                    generation: BenchArmToken::Submitted { .. },
+                    ..
+                } => {
+                    *self = Self::Idle;
+                    Ok(())
+                }
+                _ => Err(invalid()),
+            },
+            RecordingPreparationEvent::Fail { message } => {
+                if !self.is_active() {
+                    return Err(invalid());
+                }
+                *self = Self::Failed {
+                    stage: from,
+                    message,
+                };
+                Ok(())
+            }
+            RecordingPreparationEvent::Cancel { message } => {
+                if !self.is_active() {
+                    return Err(invalid());
+                }
+                *self = Self::Cancelled {
+                    stage: from,
+                    message,
+                };
+                Ok(())
+            }
+            RecordingPreparationEvent::Reset => {
+                if self.is_active() {
+                    return Err(invalid());
+                }
+                *self = Self::Idle;
+                Ok(())
+            }
         }
     }
 }
@@ -2567,6 +3130,170 @@ impl Default for Snapshot {
 enum BenchDesired {
     Off,
     On,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BenchSetupDesired {
+    Off {
+        preset: native_instruments::BenchPreset,
+    },
+    Stage {
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    },
+    Arm {
+        request_id: u64,
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    },
+}
+
+impl Default for BenchSetupDesired {
+    fn default() -> Self {
+        Self::Off {
+            preset: native_instruments::BenchPreset::default(),
+        }
+    }
+}
+
+impl BenchSetupDesired {
+    fn targets(self) -> native_instruments::BenchInstrumentTargets {
+        match self {
+            Self::Off { .. } => native_instruments::BenchInstrumentTargets::None,
+            Self::Stage { targets, .. } | Self::Arm { targets, .. } => targets,
+        }
+    }
+
+    fn preset(self) -> native_instruments::BenchPreset {
+        match self {
+            Self::Off { preset } | Self::Stage { preset, .. } | Self::Arm { preset, .. } => preset,
+        }
+    }
+
+    fn is_enabled(self) -> bool {
+        !self.targets().is_empty()
+    }
+
+    fn validate(self) -> Result<(), String> {
+        match self {
+            Self::Off { .. } => Ok(()),
+            Self::Stage { targets, preset } => {
+                if targets.is_empty() {
+                    return Err("bench stage setup requires at least one target".to_owned());
+                }
+                validate_bench_preset_for_targets(targets, &preset)
+            }
+            Self::Arm {
+                request_id,
+                targets,
+                preset,
+            } => {
+                if request_id == 0 {
+                    return Err("bench arm request id must be nonzero".to_owned());
+                }
+                if targets.is_empty() {
+                    return Err("bench arm setup requires at least one target".to_owned());
+                }
+                validate_bench_preset_for_targets(targets, &preset)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum BenchArmSubmission {
+    #[default]
+    Idle,
+    Pending {
+        request_id: u64,
+    },
+    Submitted {
+        request_id: u64,
+        generation: u64,
+    },
+    Failed {
+        request_id: u64,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum BenchStageSubmission {
+    #[default]
+    Idle,
+    Submitted {
+        generation: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DisplayReconcileState {
+    Idle,
+    Armed,
+    Attempted {
+        wavegen: native_instruments::InstrumentDisplayState,
+        scope: native_instruments::InstrumentDisplayState,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BenchUpdateWatermark {
+    enqueued_updates: u64,
+    observed_updates: u64,
+    displays_off_target: Option<u64>,
+    displays_on_target: Option<u64>,
+}
+
+impl BenchUpdateWatermark {
+    fn new() -> Self {
+        Self {
+            enqueued_updates: 1,
+            observed_updates: 0,
+            displays_off_target: None,
+            displays_on_target: None,
+        }
+    }
+
+    fn note_other_command(&mut self) {
+        self.enqueued_updates = self.enqueued_updates.max(self.observed_updates) + 1;
+    }
+
+    fn note_displays_off(&mut self) {
+        if self.displays_off_target.is_none() {
+            self.enqueued_updates = self.enqueued_updates.max(self.observed_updates) + 1;
+            self.displays_off_target = Some(self.enqueued_updates);
+        }
+    }
+
+    fn note_displays_on(&mut self) {
+        if self.displays_on_target.is_none() {
+            self.enqueued_updates = self.enqueued_updates.max(self.observed_updates) + 1;
+            self.displays_on_target = Some(self.enqueued_updates);
+        }
+    }
+
+    fn observe_update(&mut self) {
+        self.observed_updates += 1;
+        if self.observed_updates > self.enqueued_updates {
+            self.enqueued_updates = self.observed_updates;
+        }
+        if self
+            .displays_off_target
+            .is_some_and(|target| self.observed_updates >= target)
+        {
+            self.displays_off_target = None;
+        }
+        if self
+            .displays_on_target
+            .is_some_and(|target| self.observed_updates >= target)
+        {
+            self.displays_on_target = None;
+        }
+    }
+
+    fn is_displays_off_settled(&self) -> bool {
+        self.displays_off_target.is_none()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2605,18 +3332,28 @@ impl PersistedCapture {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum BenchEffect {
     SpawnStart,
     SetDisplaysOff,
     SetDisplaysOn,
+    QueryState,
     SeedCaptures(native_instruments::CapturedDisplaySettings),
     ReconcileDisplaysOff,
     ReconcileDisplaysOn,
     PersistCaptures(native_instruments::CapturedDisplaySettings),
+    StageSetup {
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    },
+    ArmForRecording {
+        request_id: u64,
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct BenchTransitionEffects {
     steps: Vec<BenchEffect>,
 }
@@ -2657,6 +3394,12 @@ impl std::error::Error for BenchTransitionError {}
 
 enum BenchEvent {
     SetDesired(BenchDesired),
+    SetSetup(BenchSetupDesired),
+    ArmSubmitted { request_id: u64, generation: u64 },
+    ArmFailed { request_id: u64, message: String },
+    StageSubmitted { generation: u64 },
+    RecheckState,
+    UpdateObserved,
     StartSpawned,
     StartInstalled(native_instruments::BenchInstruments),
     StartFailed(String),
@@ -2675,6 +3418,14 @@ impl BenchEvent {
         match self {
             BenchEvent::SetDesired(BenchDesired::Off) => "set-desired-off",
             BenchEvent::SetDesired(BenchDesired::On) => "set-desired-on",
+            BenchEvent::SetSetup(BenchSetupDesired::Off { .. }) => "set-setup-off",
+            BenchEvent::SetSetup(BenchSetupDesired::Stage { .. }) => "set-setup-stage",
+            BenchEvent::SetSetup(BenchSetupDesired::Arm { .. }) => "set-setup-arm",
+            BenchEvent::ArmSubmitted { .. } => "arm-submitted",
+            BenchEvent::ArmFailed { .. } => "arm-failed",
+            BenchEvent::StageSubmitted { .. } => "stage-submitted",
+            BenchEvent::RecheckState => "recheck-state",
+            BenchEvent::UpdateObserved => "update-observed",
             BenchEvent::StartSpawned => "start-spawned",
             BenchEvent::StartInstalled(_) => "start-installed",
             BenchEvent::StartFailed(_) => "start-failed",
@@ -2693,26 +3444,43 @@ impl BenchEvent {
 enum BenchLifecycle {
     Stopped {
         persisted: PersistedCapture,
+        setup_preset: native_instruments::BenchPreset,
     },
     Starting {
         desired: BenchDesired,
+        setup: BenchSetupDesired,
+        arm_submission: BenchArmSubmission,
         persisted: PersistedCapture,
     },
     Active {
         handle: native_instruments::BenchInstruments,
         desired: BenchDesired,
+        setup: BenchSetupDesired,
+        arm_submission: BenchArmSubmission,
+        stage_submission: BenchStageSubmission,
+        display_reconcile: DisplayReconcileState,
         recording: BenchRecordingPhase,
         persisted: PersistedCapture,
         last_failure: Option<String>,
+        watermark: BenchUpdateWatermark,
     },
     Failed {
         message: String,
         desired: BenchDesired,
+        setup: BenchSetupDesired,
+        arm_submission: BenchArmSubmission,
         persisted: PersistedCapture,
     },
 }
 
 impl BenchLifecycle {
+    fn stopped(persisted: PersistedCapture) -> Self {
+        BenchLifecycle::Stopped {
+            persisted,
+            setup_preset: native_instruments::BenchPreset::default(),
+        }
+    }
+
     fn desired(&self) -> BenchDesired {
         match self {
             BenchLifecycle::Stopped { .. } => BenchDesired::Off,
@@ -2722,9 +3490,20 @@ impl BenchLifecycle {
         }
     }
 
+    fn setup(&self) -> BenchSetupDesired {
+        match self {
+            BenchLifecycle::Stopped { setup_preset, .. } => BenchSetupDesired::Off {
+                preset: *setup_preset,
+            },
+            BenchLifecycle::Starting { setup, .. }
+            | BenchLifecycle::Active { setup, .. }
+            | BenchLifecycle::Failed { setup, .. } => *setup,
+        }
+    }
+
     fn persisted(&self) -> PersistedCapture {
         match self {
-            BenchLifecycle::Stopped { persisted }
+            BenchLifecycle::Stopped { persisted, .. }
             | BenchLifecycle::Starting { persisted, .. }
             | BenchLifecycle::Active { persisted, .. }
             | BenchLifecycle::Failed { persisted, .. } => *persisted,
@@ -2752,12 +3531,20 @@ impl BenchLifecycle {
         };
         match event {
             BenchEvent::SetDesired(desired) => match self {
-                BenchLifecycle::Stopped { persisted } => {
+                BenchLifecycle::Stopped {
+                    persisted,
+                    setup_preset,
+                } => {
                     let persisted = *persisted;
+                    let setup_preset = *setup_preset;
                     match desired {
                         BenchDesired::On => {
                             *self = BenchLifecycle::Starting {
                                 desired: BenchDesired::On,
+                                setup: BenchSetupDesired::Off {
+                                    preset: setup_preset,
+                                },
+                                arm_submission: BenchArmSubmission::Idle,
                                 persisted,
                             };
                             Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
@@ -2766,6 +3553,10 @@ impl BenchLifecycle {
                             if persisted.is_present() {
                                 *self = BenchLifecycle::Starting {
                                     desired: BenchDesired::Off,
+                                    setup: BenchSetupDesired::Off {
+                                        preset: setup_preset,
+                                    },
+                                    arm_submission: BenchArmSubmission::Idle,
                                     persisted,
                                 };
                                 Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
@@ -2783,12 +3574,17 @@ impl BenchLifecycle {
                 }
                 BenchLifecycle::Active {
                     desired: current,
-                    last_failure,
+                    display_reconcile,
                     ..
                 } => {
                     let previous = *current;
                     *current = desired;
-                    *last_failure = None;
+                    *display_reconcile = match (previous, desired) {
+                        (BenchDesired::Off, BenchDesired::On)
+                        | (BenchDesired::On, BenchDesired::On) => DisplayReconcileState::Armed,
+                        (BenchDesired::On, BenchDesired::Off)
+                        | (BenchDesired::Off, BenchDesired::Off) => DisplayReconcileState::Idle,
+                    };
                     Ok(BenchTransitionEffects::one(match (previous, desired) {
                         (BenchDesired::Off, BenchDesired::On) => BenchEffect::SetDisplaysOff,
                         (BenchDesired::On, BenchDesired::On) => BenchEffect::ReconcileDisplaysOff,
@@ -2796,34 +3592,414 @@ impl BenchLifecycle {
                         (BenchDesired::Off, BenchDesired::Off) => BenchEffect::ReconcileDisplaysOn,
                     }))
                 }
-                BenchLifecycle::Failed { .. } => {
-                    let persisted = self.persisted();
+                BenchLifecycle::Failed {
+                    desired: current,
+                    setup,
+                    persisted,
+                    ..
+                } => {
+                    let setup = *setup;
+                    let persisted = *persisted;
                     match desired {
                         BenchDesired::On => {
+                            let arm_submission = match setup {
+                                BenchSetupDesired::Arm { request_id, .. } => {
+                                    BenchArmSubmission::Pending { request_id }
+                                }
+                                BenchSetupDesired::Off { .. } | BenchSetupDesired::Stage { .. } => {
+                                    BenchArmSubmission::Idle
+                                }
+                            };
                             *self = BenchLifecycle::Starting {
                                 desired: BenchDesired::On,
+                                setup,
+                                arm_submission,
                                 persisted,
                             };
                             Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
                         }
                         BenchDesired::Off => {
-                            *self = BenchLifecycle::Stopped { persisted };
+                            if !setup.is_enabled() {
+                                *self = BenchLifecycle::Stopped {
+                                    persisted,
+                                    setup_preset: setup.preset(),
+                                };
+                            } else {
+                                *current = BenchDesired::Off;
+                            }
                             Ok(BenchTransitionEffects::none())
                         }
                     }
                 }
             },
+            BenchEvent::SetSetup(new_setup) => {
+                if new_setup.validate().is_err() {
+                    return Err(invalid());
+                }
+                match self {
+                    BenchLifecycle::Stopped {
+                        persisted,
+                        setup_preset,
+                    } => {
+                        let persisted = *persisted;
+                        match new_setup {
+                            BenchSetupDesired::Off { preset } => {
+                                *setup_preset = preset;
+                                Ok(BenchTransitionEffects::none())
+                            }
+                            BenchSetupDesired::Stage { targets, preset } => {
+                                *self = BenchLifecycle::Starting {
+                                    desired: BenchDesired::Off,
+                                    setup: BenchSetupDesired::Stage { targets, preset },
+                                    arm_submission: BenchArmSubmission::Idle,
+                                    persisted,
+                                };
+                                Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
+                            }
+                            BenchSetupDesired::Arm {
+                                request_id,
+                                targets,
+                                preset,
+                            } => {
+                                *self = BenchLifecycle::Starting {
+                                    desired: BenchDesired::Off,
+                                    setup: BenchSetupDesired::Arm {
+                                        request_id,
+                                        targets,
+                                        preset,
+                                    },
+                                    arm_submission: BenchArmSubmission::Pending { request_id },
+                                    persisted,
+                                };
+                                Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
+                            }
+                        }
+                    }
+                    BenchLifecycle::Starting {
+                        setup,
+                        arm_submission,
+                        ..
+                    } => {
+                        *setup = new_setup;
+                        *arm_submission = match new_setup {
+                            BenchSetupDesired::Arm { request_id, .. } => {
+                                BenchArmSubmission::Pending { request_id }
+                            }
+                            BenchSetupDesired::Off { .. } | BenchSetupDesired::Stage { .. } => {
+                                BenchArmSubmission::Idle
+                            }
+                        };
+                        Ok(BenchTransitionEffects::none())
+                    }
+                    BenchLifecycle::Active {
+                        desired,
+                        setup,
+                        arm_submission,
+                        stage_submission,
+                        display_reconcile,
+                        recording,
+                        last_failure,
+                        ..
+                    } => {
+                        let desired = *desired;
+                        if *recording == BenchRecordingPhase::DarkenedForRecording {
+                            match new_setup {
+                                BenchSetupDesired::Off { preset } => {
+                                    *setup = BenchSetupDesired::Off { preset };
+                                    *arm_submission = BenchArmSubmission::Idle;
+                                    *stage_submission = BenchStageSubmission::Idle;
+                                    *display_reconcile = DisplayReconcileState::Idle;
+                                    Ok(BenchTransitionEffects::none())
+                                }
+                                BenchSetupDesired::Stage { .. } | BenchSetupDesired::Arm { .. } => {
+                                    Err(invalid())
+                                }
+                            }
+                        } else {
+                            match new_setup {
+                                BenchSetupDesired::Off { preset } => {
+                                    *setup = BenchSetupDesired::Off { preset };
+                                    *arm_submission = BenchArmSubmission::Idle;
+                                    *stage_submission = BenchStageSubmission::Idle;
+                                    *display_reconcile = DisplayReconcileState::Idle;
+                                    Ok(BenchTransitionEffects::none())
+                                }
+                                BenchSetupDesired::Stage { targets, preset } => {
+                                    *setup = BenchSetupDesired::Stage { targets, preset };
+                                    *arm_submission = BenchArmSubmission::Idle;
+                                    *stage_submission = BenchStageSubmission::Idle;
+                                    *display_reconcile = if desired == BenchDesired::On {
+                                        DisplayReconcileState::Armed
+                                    } else {
+                                        DisplayReconcileState::Idle
+                                    };
+                                    *last_failure = None;
+                                    Ok(BenchTransitionEffects::one(BenchEffect::StageSetup {
+                                        targets,
+                                        preset,
+                                    }))
+                                }
+                                BenchSetupDesired::Arm {
+                                    request_id,
+                                    targets,
+                                    preset,
+                                } => {
+                                    *setup = BenchSetupDesired::Arm {
+                                        request_id,
+                                        targets,
+                                        preset,
+                                    };
+                                    *arm_submission = BenchArmSubmission::Pending { request_id };
+                                    *stage_submission = BenchStageSubmission::Idle;
+                                    *display_reconcile = if desired == BenchDesired::On {
+                                        DisplayReconcileState::Armed
+                                    } else {
+                                        DisplayReconcileState::Idle
+                                    };
+                                    *last_failure = None;
+                                    Ok(BenchTransitionEffects::one(BenchEffect::ArmForRecording {
+                                        request_id,
+                                        targets,
+                                        preset,
+                                    }))
+                                }
+                            }
+                        }
+                    }
+                    BenchLifecycle::Failed {
+                        desired,
+                        setup,
+                        arm_submission,
+                        persisted,
+                        ..
+                    } => {
+                        let desired = *desired;
+                        let persisted = *persisted;
+                        match new_setup {
+                            BenchSetupDesired::Off { preset } => {
+                                if desired == BenchDesired::Off {
+                                    *self = BenchLifecycle::Stopped {
+                                        persisted,
+                                        setup_preset: preset,
+                                    };
+                                } else {
+                                    *setup = BenchSetupDesired::Off { preset };
+                                    *arm_submission = BenchArmSubmission::Idle;
+                                }
+                                Ok(BenchTransitionEffects::none())
+                            }
+                            BenchSetupDesired::Stage { targets, preset } => {
+                                *self = BenchLifecycle::Starting {
+                                    desired,
+                                    setup: BenchSetupDesired::Stage { targets, preset },
+                                    arm_submission: BenchArmSubmission::Idle,
+                                    persisted,
+                                };
+                                Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
+                            }
+                            BenchSetupDesired::Arm {
+                                request_id,
+                                targets,
+                                preset,
+                            } => {
+                                *self = BenchLifecycle::Starting {
+                                    desired,
+                                    setup: BenchSetupDesired::Arm {
+                                        request_id,
+                                        targets,
+                                        preset,
+                                    },
+                                    arm_submission: BenchArmSubmission::Pending { request_id },
+                                    persisted,
+                                };
+                                Ok(BenchTransitionEffects::one(BenchEffect::SpawnStart))
+                            }
+                        }
+                    }
+                }
+            }
+            BenchEvent::ArmSubmitted {
+                request_id,
+                generation,
+            } => {
+                if request_id == 0 || generation == 0 {
+                    return Err(invalid());
+                }
+                match self {
+                    BenchLifecycle::Active {
+                        arm_submission,
+                        last_failure,
+                        ..
+                    } => {
+                        if matches!(
+                            arm_submission,
+                            BenchArmSubmission::Pending {
+                                request_id: pending
+                            } if *pending == request_id
+                        ) {
+                            *arm_submission = BenchArmSubmission::Submitted {
+                                request_id,
+                                generation,
+                            };
+                            *last_failure = None;
+                            Ok(BenchTransitionEffects::none())
+                        } else {
+                            Err(invalid())
+                        }
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            BenchEvent::ArmFailed {
+                request_id,
+                message,
+            } => {
+                if request_id == 0 {
+                    return Err(invalid());
+                }
+                match self {
+                    BenchLifecycle::Active {
+                        arm_submission,
+                        last_failure,
+                        ..
+                    } => {
+                        if matches!(
+                            arm_submission,
+                            BenchArmSubmission::Pending {
+                                request_id: pending
+                            } if *pending == request_id
+                        ) {
+                            *arm_submission = BenchArmSubmission::Failed {
+                                request_id,
+                                message: message.clone(),
+                            };
+                            *last_failure = Some(message);
+                            Ok(BenchTransitionEffects::none())
+                        } else {
+                            Err(invalid())
+                        }
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            BenchEvent::StageSubmitted { generation } => {
+                if generation == 0 {
+                    return Err(invalid());
+                }
+                match self {
+                    BenchLifecycle::Active {
+                        stage_submission, ..
+                    } => {
+                        *stage_submission = BenchStageSubmission::Submitted { generation };
+                        Ok(BenchTransitionEffects::none())
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            BenchEvent::RecheckState => match self {
+                BenchLifecycle::Active {
+                    desired,
+                    display_reconcile,
+                    ..
+                } => {
+                    *display_reconcile = if *desired == BenchDesired::On {
+                        DisplayReconcileState::Armed
+                    } else {
+                        DisplayReconcileState::Idle
+                    };
+                    Ok(BenchTransitionEffects::one(BenchEffect::QueryState))
+                }
+                _ => Err(invalid()),
+            },
+            BenchEvent::UpdateObserved => {
+                if let BenchLifecycle::Active {
+                    handle,
+                    desired,
+                    stage_submission,
+                    display_reconcile,
+                    watermark,
+                    ..
+                } = self
+                {
+                    watermark.observe_update();
+                    let state = handle.state();
+                    if let BenchStageSubmission::Submitted { generation } = *stage_submission
+                        && state.setup_generation >= generation
+                    {
+                        *stage_submission = BenchStageSubmission::Idle;
+                    }
+                    let confirmed = state.wavegen_display
+                        == native_instruments::InstrumentDisplayState::DarkConfirmed
+                        && state.scope_display
+                            == native_instruments::InstrumentDisplayState::BlankedConfirmed;
+                    if confirmed {
+                        *display_reconcile = DisplayReconcileState::Idle;
+                    } else if *desired == BenchDesired::On
+                        && (BenchSharedArcs::display_needs_off(&state.wavegen_display)
+                            || BenchSharedArcs::display_needs_off(&state.scope_display))
+                    {
+                        let should_reconcile = match &*display_reconcile {
+                            DisplayReconcileState::Armed => true,
+                            DisplayReconcileState::Attempted { wavegen, scope } => {
+                                *wavegen != state.wavegen_display || *scope != state.scope_display
+                            }
+                            DisplayReconcileState::Idle => false,
+                        };
+                        if should_reconcile {
+                            *display_reconcile = DisplayReconcileState::Attempted {
+                                wavegen: state.wavegen_display.clone(),
+                                scope: state.scope_display.clone(),
+                            };
+                            return Ok(BenchTransitionEffects::one(
+                                BenchEffect::ReconcileDisplaysOff,
+                            ));
+                        }
+                    }
+                }
+                Ok(BenchTransitionEffects::none())
+            }
             BenchEvent::StartSpawned => match self {
                 BenchLifecycle::Starting { .. } => Ok(BenchTransitionEffects::none()),
                 _ => Err(invalid()),
             },
             BenchEvent::StartInstalled(handle) => match self {
-                BenchLifecycle::Starting { desired, persisted } => {
+                BenchLifecycle::Starting {
+                    desired,
+                    setup,
+                    persisted,
+                    ..
+                } => {
                     let desired = *desired;
+                    let setup = *setup;
                     let persisted = *persisted;
+                    let arm_submission = match setup {
+                        BenchSetupDesired::Arm { request_id, .. } => {
+                            BenchArmSubmission::Pending { request_id }
+                        }
+                        BenchSetupDesired::Off { .. } | BenchSetupDesired::Stage { .. } => {
+                            BenchArmSubmission::Idle
+                        }
+                    };
                     let mut steps = Vec::new();
                     if let PersistedCapture::Present(captured) = persisted {
                         steps.push(BenchEffect::SeedCaptures(captured));
+                    }
+                    match setup {
+                        BenchSetupDesired::Off { .. } => {}
+                        BenchSetupDesired::Stage { targets, preset } => {
+                            steps.push(BenchEffect::StageSetup { targets, preset });
+                        }
+                        BenchSetupDesired::Arm {
+                            request_id,
+                            targets,
+                            preset,
+                        } => {
+                            steps.push(BenchEffect::ArmForRecording {
+                                request_id,
+                                targets,
+                                preset,
+                            });
+                        }
                     }
                     match desired {
                         BenchDesired::On => steps.push(BenchEffect::SetDisplaysOff),
@@ -2836,28 +4012,63 @@ impl BenchLifecycle {
                     *self = BenchLifecycle::Active {
                         handle,
                         desired,
+                        setup,
+                        arm_submission,
+                        stage_submission: BenchStageSubmission::Idle,
+                        display_reconcile: if desired == BenchDesired::On {
+                            DisplayReconcileState::Armed
+                        } else {
+                            DisplayReconcileState::Idle
+                        },
                         recording: BenchRecordingPhase::Standby,
                         persisted,
                         last_failure: None,
+                        watermark: BenchUpdateWatermark::new(),
                     };
                     Ok(BenchTransitionEffects::many(steps))
                 }
                 _ => Err(invalid()),
             },
             BenchEvent::StartFailed(message) => match self {
-                BenchLifecycle::Starting { desired, persisted } => {
+                BenchLifecycle::Starting {
+                    desired,
+                    setup,
+                    persisted,
+                    ..
+                } => {
                     let desired = *desired;
+                    let setup = *setup;
                     let persisted = *persisted;
+                    let arm_submission = match setup {
+                        BenchSetupDesired::Arm { request_id, .. } => BenchArmSubmission::Failed {
+                            request_id,
+                            message: message.clone(),
+                        },
+                        BenchSetupDesired::Off { .. } | BenchSetupDesired::Stage { .. } => {
+                            BenchArmSubmission::Idle
+                        }
+                    };
                     *self = BenchLifecycle::Failed {
                         message,
                         desired,
+                        setup,
+                        arm_submission,
                         persisted,
                     };
                     Ok(BenchTransitionEffects::none())
                 }
                 BenchLifecycle::Failed {
-                    message: current, ..
+                    message: current,
+                    setup,
+                    arm_submission,
+                    ..
                 } => {
+                    if let BenchSetupDesired::Arm { request_id, .. } = *setup {
+                        *arm_submission = BenchArmSubmission::Failed {
+                            request_id,
+                            message: message.clone(),
+                        };
+                    }
                     *current = message;
                     Ok(BenchTransitionEffects::none())
                 }
@@ -2874,22 +4085,24 @@ impl BenchLifecycle {
             },
             BenchEvent::RecordingFinished => match self {
                 BenchLifecycle::Active {
-                    desired, recording, ..
+                    recording,
+                    display_reconcile,
+                    ..
                 } if *recording == BenchRecordingPhase::DarkenedForRecording => {
-                    let desired = *desired;
                     *recording = BenchRecordingPhase::Standby;
-                    Ok(if desired == BenchDesired::On {
-                        BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
-                    } else {
-                        BenchTransitionEffects::none()
-                    })
+                    *display_reconcile = DisplayReconcileState::Idle;
+                    Ok(BenchTransitionEffects::one(BenchEffect::SetDisplaysOn))
                 }
                 _ => Err(invalid()),
             },
             BenchEvent::RecordingFinishedUndarkened => match self {
                 BenchLifecycle::Active {
-                    desired, recording, ..
+                    desired,
+                    recording,
+                    display_reconcile,
+                    ..
                 } if *desired == BenchDesired::On && *recording == BenchRecordingPhase::Standby => {
+                    *display_reconcile = DisplayReconcileState::Idle;
                     Ok(BenchTransitionEffects::one(BenchEffect::SetDisplaysOn))
                 }
                 _ => Err(invalid()),
@@ -2911,7 +4124,7 @@ impl BenchLifecycle {
             BenchEvent::PersistedWriteCompleted(captured) => {
                 let next = PersistedCapture::from_captures(captured);
                 match self {
-                    BenchLifecycle::Stopped { persisted }
+                    BenchLifecycle::Stopped { persisted, .. }
                     | BenchLifecycle::Starting { persisted, .. }
                     | BenchLifecycle::Active { persisted, .. }
                     | BenchLifecycle::Failed { persisted, .. } => {
@@ -2922,32 +4135,75 @@ impl BenchLifecycle {
             }
             BenchEvent::PersistWriteFailed(message) | BenchEvent::CommandFailed(message) => {
                 match self {
-                    BenchLifecycle::Active { last_failure, .. } => {
+                    BenchLifecycle::Active {
+                        last_failure,
+                        stage_submission,
+                        ..
+                    } => {
                         *last_failure = Some(message);
+                        if matches!(*stage_submission, BenchStageSubmission::Submitted { .. }) {
+                            *stage_submission = BenchStageSubmission::Idle;
+                        }
                         Ok(BenchTransitionEffects::none())
                     }
-                    BenchLifecycle::Starting { desired, persisted } => {
+                    BenchLifecycle::Starting {
+                        desired,
+                        setup,
+                        persisted,
+                        ..
+                    } => {
                         let desired = *desired;
+                        let setup = *setup;
                         let persisted = *persisted;
+                        let arm_submission = match setup {
+                            BenchSetupDesired::Arm { request_id, .. } => {
+                                BenchArmSubmission::Failed {
+                                    request_id,
+                                    message: message.clone(),
+                                }
+                            }
+                            BenchSetupDesired::Off { .. } | BenchSetupDesired::Stage { .. } => {
+                                BenchArmSubmission::Idle
+                            }
+                        };
                         *self = BenchLifecycle::Failed {
                             message,
                             desired,
+                            setup,
+                            arm_submission,
                             persisted,
                         };
                         Ok(BenchTransitionEffects::none())
                     }
-                    BenchLifecycle::Stopped { persisted } => {
+                    BenchLifecycle::Stopped {
+                        persisted,
+                        setup_preset,
+                    } => {
                         let persisted = *persisted;
+                        let setup_preset = *setup_preset;
                         *self = BenchLifecycle::Failed {
                             message,
                             desired: BenchDesired::Off,
+                            setup: BenchSetupDesired::Off {
+                                preset: setup_preset,
+                            },
+                            arm_submission: BenchArmSubmission::Idle,
                             persisted,
                         };
                         Ok(BenchTransitionEffects::none())
                     }
                     BenchLifecycle::Failed {
-                        message: current, ..
+                        message: current,
+                        setup,
+                        arm_submission,
+                        ..
                     } => {
+                        if let BenchSetupDesired::Arm { request_id, .. } = *setup {
+                            *arm_submission = BenchArmSubmission::Failed {
+                                request_id,
+                                message: message.clone(),
+                            };
+                        }
                         *current = message;
                         Ok(BenchTransitionEffects::none())
                     }
@@ -2963,6 +4219,15 @@ impl BenchLifecycle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PendingBenchSetup {
+    None,
+    Desired {
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    },
+}
+
 #[derive(Clone)]
 pub struct Supervisor {
     inner: Arc<Mutex<Snapshot>>,
@@ -2973,9 +4238,15 @@ pub struct Supervisor {
     replay_request_state: Arc<Mutex<ReplayRequestState>>,
     calibrated_recording: Arc<Mutex<CalibratedRecordingState>>,
     calibrated_recording_advancing: Arc<AtomicBool>,
+    recording_preparation: Arc<Mutex<RecordingPreparation>>,
+    recording_preparation_advancing: Arc<AtomicBool>,
+    next_bench_arm_request_id: Arc<AtomicU64>,
     bench_lifecycle: Arc<Mutex<BenchLifecycle>>,
     bench_updates: Arc<Mutex<Option<Receiver<native_instruments::BenchInstrumentsUpdate>>>>,
     bench_state_path: PathBuf,
+    pending_bench_setup: Arc<Mutex<PendingBenchSetup>>,
+    #[cfg(test)]
+    bench_spawn_suppressed: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -3326,10 +4597,21 @@ impl Supervisor {
             replay_request_state: Arc::new(Mutex::new(ReplayRequestState::default())),
             calibrated_recording: Arc::new(Mutex::new(CalibratedRecordingState::default())),
             calibrated_recording_advancing: Arc::new(AtomicBool::new(false)),
-            bench_lifecycle: Arc::new(Mutex::new(BenchLifecycle::Stopped { persisted })),
+            recording_preparation: Arc::new(Mutex::new(RecordingPreparation::default())),
+            recording_preparation_advancing: Arc::new(AtomicBool::new(false)),
+            next_bench_arm_request_id: Arc::new(AtomicU64::new(1)),
+            bench_lifecycle: Arc::new(Mutex::new(BenchLifecycle::stopped(persisted))),
             bench_updates: Arc::new(Mutex::new(None)),
             bench_state_path,
+            pending_bench_setup: Arc::new(Mutex::new(PendingBenchSetup::None)),
+            #[cfg(test)]
+            bench_spawn_suppressed: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn suppress_bench_spawn_for_test(&self) {
+        self.bench_spawn_suppressed.store(true, Ordering::SeqCst);
     }
 
     pub fn subscribe(&self) -> SnapshotSubscription {
@@ -3337,10 +4619,14 @@ impl Supervisor {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.inner
+        self.flush_pending_bench_setup();
+        let mut snapshot = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .clone();
+        snapshot.recording_preparation = self.recording_preparation();
+        snapshot
     }
 
     pub fn bench_displays_required(&self) -> bool {
@@ -3351,10 +4637,401 @@ impl Supervisor {
         lifecycle.desired() == BenchDesired::On
     }
 
+    pub fn bench_setup_targets(&self) -> native_instruments::BenchInstrumentTargets {
+        let lifecycle = self
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifecycle.setup().targets()
+    }
+
+    pub fn bench_setup_preset(&self) -> native_instruments::BenchPreset {
+        let lifecycle = self
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifecycle.setup().preset()
+    }
+
+    fn current_bench_arm_generation(&self) -> Option<u64> {
+        let lifecycle = self
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*lifecycle {
+            BenchLifecycle::Active {
+                setup: BenchSetupDesired::Arm { request_id, .. },
+                arm_submission:
+                    BenchArmSubmission::Submitted {
+                        request_id: submitted_request_id,
+                        generation,
+                    },
+                ..
+            } if request_id == submitted_request_id => Some(*generation),
+            BenchLifecycle::Stopped { .. }
+            | BenchLifecycle::Starting { .. }
+            | BenchLifecycle::Failed { .. }
+            | BenchLifecycle::Active { .. } => None,
+        }
+    }
+
+    pub fn bench_auto_setup_enabled(&self) -> bool {
+        !self.bench_setup_targets().is_empty()
+    }
+
+    pub fn set_bench_auto_setup(
+        &self,
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    ) {
+        if !targets.is_empty() && validate_bench_preset_for_targets(targets, &preset).is_err() {
+            return;
+        }
+        let snapshot = self.snapshot();
+        if is_recording_in_progress(&snapshot) || self.is_recording_preparation_active() {
+            *self
+                .pending_bench_setup
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                PendingBenchSetup::Desired { targets, preset };
+            return;
+        }
+        *self
+            .pending_bench_setup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PendingBenchSetup::None;
+        self.apply_bench_auto_setup(targets, preset);
+    }
+
+    fn apply_bench_auto_setup(
+        &self,
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    ) {
+        let before_targets = self.bench_setup_targets();
+        let before_preset = self.bench_setup_preset();
+        if targets.is_empty() {
+            let before_state = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state_name();
+            self.fence_pending_arm_for_off();
+            self.bench_record_event(BenchEvent::SetSetup(BenchSetupDesired::Off { preset }));
+            let after_state = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state_name();
+            if before_state != after_state
+                || self.bench_setup_targets() != before_targets
+                || self.bench_setup_preset() != before_preset
+            {
+                self.notifications.notify();
+            }
+            return;
+        }
+        if validate_bench_preset_for_targets(targets, &preset).is_err() {
+            return;
+        }
+        let (already_satisfied, active_desired_on, active_displays_need_off) = {
+            let lifecycle = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*lifecycle {
+                BenchLifecycle::Starting { setup, .. } => (
+                    setup.targets() == targets
+                        && bench_preset_matches_for_targets(targets, &setup.preset(), &preset),
+                    false,
+                    false,
+                ),
+                BenchLifecycle::Active {
+                    handle,
+                    desired,
+                    setup,
+                    recording,
+                    ..
+                } => {
+                    let state = handle.state();
+                    let displays_need_off =
+                        BenchSharedArcs::display_needs_off(&state.wavegen_display)
+                            || BenchSharedArcs::display_needs_off(&state.scope_display);
+                    let satisfied = if *recording == BenchRecordingPhase::DarkenedForRecording {
+                        true
+                    } else if setup.targets() == targets
+                        && bench_preset_matches_for_targets(targets, &setup.preset(), &preset)
+                    {
+                        let wavegen_failed = targets.includes_wavegen()
+                            && matches!(
+                                state.wavegen_setup,
+                                native_instruments::InstrumentSetupState::Unreachable
+                                    | native_instruments::InstrumentSetupState::Failed { .. }
+                            );
+                        let scope_failed = targets.includes_scope()
+                            && matches!(
+                                state.scope_setup,
+                                native_instruments::InstrumentSetupState::Unreachable
+                                    | native_instruments::InstrumentSetupState::Failed { .. }
+                            );
+                        !wavegen_failed && !scope_failed
+                    } else {
+                        false
+                    };
+                    (satisfied, *desired == BenchDesired::On, displays_need_off)
+                }
+                BenchLifecycle::Stopped { .. } | BenchLifecycle::Failed { .. } => {
+                    (false, false, false)
+                }
+            }
+        };
+        if !already_satisfied {
+            self.bench_record_event(BenchEvent::SetSetup(BenchSetupDesired::Stage {
+                targets,
+                preset,
+            }));
+        }
+        let reconcile_displays =
+            active_desired_on && (!already_satisfied || active_displays_need_off);
+        if reconcile_displays {
+            self.bench_record_event(BenchEvent::SetDesired(BenchDesired::On));
+        }
+        if !already_satisfied
+            || reconcile_displays
+            || self.bench_setup_targets() != before_targets
+            || self.bench_setup_preset() != before_preset
+        {
+            self.notifications.notify();
+        }
+    }
+
+    fn fence_pending_arm_for_off(&self) {
+        let failure = {
+            let mut lifecycle = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &mut *lifecycle {
+                BenchLifecycle::Active {
+                    handle,
+                    setup,
+                    arm_submission,
+                    recording: BenchRecordingPhase::Standby,
+                    watermark,
+                    ..
+                } => {
+                    let BenchSetupDesired::Arm {
+                        targets, preset, ..
+                    } = *setup
+                    else {
+                        return;
+                    };
+                    if !matches!(
+                        arm_submission,
+                        BenchArmSubmission::Pending { .. } | BenchArmSubmission::Submitted { .. }
+                    ) {
+                        return;
+                    }
+                    handle.cancel_all_pending_arms();
+                    let state = handle.state();
+                    let wavegen_armed = targets.includes_wavegen()
+                        && matches!(
+                            state.wavegen_setup,
+                            native_instruments::InstrumentSetupState::Armed { .. }
+                        );
+                    if !targets.includes_wavegen() || wavegen_armed {
+                        None
+                    } else {
+                        match handle.stage_setup(targets, preset) {
+                            Ok(_) => {
+                                watermark.note_other_command();
+                                None
+                            }
+                            Err(error) => Some(error.to_string()),
+                        }
+                    }
+                }
+                _ => None,
+            }
+        };
+        if let Some(message) = failure {
+            self.bench_record_event(BenchEvent::CommandFailed(message));
+        }
+    }
+
+    fn pending_bench_setup_is_off(&self) -> bool {
+        matches!(
+            *self
+                .pending_bench_setup
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            PendingBenchSetup::Desired { targets, .. } if targets.is_empty()
+        )
+    }
+
+    fn flush_pending_bench_setup(&self) {
+        if self.is_recording_preparation_active() {
+            return;
+        }
+        {
+            let snapshot = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if is_recording_in_progress(&snapshot) {
+                return;
+            }
+        }
+        let pending = {
+            let mut guard = self
+                .pending_bench_setup
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::replace(&mut *guard, PendingBenchSetup::None)
+        };
+        if let PendingBenchSetup::Desired { targets, preset } = pending {
+            self.apply_bench_auto_setup(targets, preset);
+        }
+    }
+
+    pub fn retry_bench_setup(&self) {
+        enum BenchRetryAction {
+            EnterSetup,
+            RetryStage,
+            RefreshState,
+            Leave,
+        }
+        if self.is_recording_preparation_active() {
+            return;
+        }
+        let snapshot = self.snapshot();
+        if is_recording_in_progress(&snapshot) {
+            let active = {
+                let lifecycle = self
+                    .bench_lifecycle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                matches!(&*lifecycle, BenchLifecycle::Active { .. })
+            };
+            if active {
+                self.bench_record_event(BenchEvent::RecheckState);
+                self.notifications.notify();
+            }
+            return;
+        }
+        self.flush_pending_bench_setup();
+        let targets = self.bench_setup_targets();
+        let preset = self.bench_setup_preset();
+        if targets.is_empty() {
+            let before_state = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state_name();
+            self.bench_record_event(BenchEvent::SetSetup(BenchSetupDesired::Off { preset }));
+            let after_state = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .state_name();
+            let refresh_displays = {
+                let lifecycle = self
+                    .bench_lifecycle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                matches!(
+                    &*lifecycle,
+                    BenchLifecycle::Active {
+                        desired: BenchDesired::On,
+                        ..
+                    }
+                )
+            };
+            if refresh_displays {
+                self.bench_record_event(BenchEvent::RecheckState);
+            }
+            if refresh_displays
+                || after_state != before_state
+                || self.bench_setup_targets() != targets
+                || self.bench_setup_preset() != preset
+            {
+                self.notifications.notify();
+            }
+            return;
+        }
+        let action = {
+            let lifecycle = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*lifecycle {
+                BenchLifecycle::Failed { .. } => BenchRetryAction::EnterSetup,
+                BenchLifecycle::Stopped { .. }
+                | BenchLifecycle::Starting { .. }
+                | BenchLifecycle::Active {
+                    stage_submission: BenchStageSubmission::Submitted { .. },
+                    ..
+                } => BenchRetryAction::Leave,
+                BenchLifecycle::Active {
+                    recording: BenchRecordingPhase::DarkenedForRecording,
+                    ..
+                } => BenchRetryAction::RefreshState,
+                BenchLifecycle::Active {
+                    handle,
+                    setup,
+                    recording: BenchRecordingPhase::Standby,
+                    ..
+                } => {
+                    let state = handle.state();
+                    let setup_matches = setup.targets() == targets
+                        && bench_preset_matches_for_targets(targets, &setup.preset(), &preset);
+                    let applied_matches = state.setup_generation > 0
+                        && state.applied_targets == targets
+                        && state.applied_preset.as_ref().is_some_and(|applied| {
+                            bench_preset_matches_for_targets(targets, applied, &preset)
+                        });
+                    let wavegen_healthy = !targets.includes_wavegen()
+                        || matches!(
+                            state.wavegen_setup,
+                            native_instruments::InstrumentSetupState::Staged { .. }
+                                | native_instruments::InstrumentSetupState::Armed { .. }
+                        );
+                    let scope_healthy = !targets.includes_scope()
+                        || matches!(
+                            state.scope_setup,
+                            native_instruments::InstrumentSetupState::Staged { .. }
+                                | native_instruments::InstrumentSetupState::Armed { .. }
+                        );
+                    if setup_matches && applied_matches && wavegen_healthy && scope_healthy {
+                        BenchRetryAction::RefreshState
+                    } else {
+                        BenchRetryAction::RetryStage
+                    }
+                }
+            }
+        };
+        match action {
+            BenchRetryAction::Leave => {}
+            BenchRetryAction::EnterSetup | BenchRetryAction::RetryStage => {
+                self.bench_record_event(BenchEvent::SetSetup(BenchSetupDesired::Stage {
+                    targets,
+                    preset,
+                }));
+                self.notifications.notify();
+            }
+            BenchRetryAction::RefreshState => {
+                self.bench_record_event(BenchEvent::RecheckState);
+                self.notifications.notify();
+            }
+        }
+    }
+
     fn bench_shared(&self) -> BenchSharedArcs {
         BenchSharedArcs {
             lifecycle: Arc::clone(&self.bench_lifecycle),
             state_path: self.bench_state_path.clone(),
+            #[cfg(test)]
+            spawn_suppressed: Arc::clone(&self.bench_spawn_suppressed),
         }
     }
 
@@ -3364,13 +5041,17 @@ impl Supervisor {
     }
 
     pub fn bench_state(&self) -> native_instruments::BenchInstrumentsUpdate {
-        let mut received_update = false;
+        self.flush_pending_bench_setup();
+        let mut received_updates = 0_u64;
         if let Ok(mut receiver) = self.bench_updates.try_lock()
             && let Some(receiver) = receiver.as_mut()
         {
             while receiver.try_recv().is_ok() {
-                received_update = true;
+                received_updates += 1;
             }
+        }
+        for _ in 0..received_updates {
+            self.bench_record_event(BenchEvent::UpdateObserved);
         }
         let state = {
             let lifecycle = self
@@ -3385,33 +5066,26 @@ impl Supervisor {
                 } => {
                     let mut state = handle.state();
                     if let Some(message) = last_failure {
-                        if state.wavegen_display
-                            == native_instruments::InstrumentDisplayState::Unknown
-                        {
-                            state.wavegen_display =
-                                native_instruments::InstrumentDisplayState::Failed {
-                                    message: message.clone(),
-                                };
-                        }
-                        if state.scope_display
-                            == native_instruments::InstrumentDisplayState::Unknown
-                        {
-                            state.scope_display =
-                                native_instruments::InstrumentDisplayState::Failed {
-                                    message: message.clone(),
-                                };
-                        }
+                        state.wavegen_display =
+                            native_instruments::InstrumentDisplayState::Failed {
+                                message: message.clone(),
+                            };
+                        state.scope_display = native_instruments::InstrumentDisplayState::Failed {
+                            message: message.clone(),
+                        };
                     }
                     state
                 }
-                BenchLifecycle::Starting { persisted, .. } => Self::bench_failed_update(
-                    "bench instruments are starting",
-                    persisted.captures(),
-                ),
+                BenchLifecycle::Starting { persisted, .. } => {
+                    Self::bench_starting_update(persisted.captures())
+                }
                 BenchLifecycle::Failed {
-                    message, persisted, ..
-                } => Self::bench_failed_update(message, persisted.captures()),
-                BenchLifecycle::Stopped { persisted } => {
+                    message,
+                    setup,
+                    persisted,
+                    ..
+                } => Self::bench_failed_update(message, persisted.captures(), setup.targets()),
+                BenchLifecycle::Stopped { persisted, .. } => {
                     native_instruments::BenchInstrumentsUpdate {
                         captured: persisted.captures(),
                         ..native_instruments::BenchInstrumentsUpdate::default()
@@ -3419,15 +5093,26 @@ impl Supervisor {
                 }
             }
         };
-        if received_update {
+        if received_updates > 0 {
             self.notifications.notify();
         }
         state
     }
 
+    fn bench_starting_update(
+        captured: native_instruments::CapturedDisplaySettings,
+    ) -> native_instruments::BenchInstrumentsUpdate {
+        native_instruments::BenchInstrumentsUpdate {
+            captured,
+            updated_unix_ms: native_instruments::now_unix_ms(),
+            ..native_instruments::BenchInstrumentsUpdate::default()
+        }
+    }
+
     fn bench_failed_update(
         message: &str,
         captured: native_instruments::CapturedDisplaySettings,
+        setup_targets: native_instruments::BenchInstrumentTargets,
     ) -> native_instruments::BenchInstrumentsUpdate {
         native_instruments::BenchInstrumentsUpdate {
             wavegen_display: native_instruments::InstrumentDisplayState::Failed {
@@ -3435,6 +5120,20 @@ impl Supervisor {
             },
             scope_display: native_instruments::InstrumentDisplayState::Failed {
                 message: message.to_owned(),
+            },
+            wavegen_setup: if setup_targets.includes_wavegen() {
+                native_instruments::InstrumentSetupState::Failed {
+                    message: message.to_owned(),
+                }
+            } else {
+                native_instruments::InstrumentSetupState::Idle
+            },
+            scope_setup: if setup_targets.includes_scope() {
+                native_instruments::InstrumentSetupState::Failed {
+                    message: message.to_owned(),
+                }
+            } else {
+                native_instruments::InstrumentSetupState::Idle
             },
             updated_unix_ms: native_instruments::now_unix_ms(),
             captured,
@@ -3448,6 +5147,7 @@ impl Supervisor {
     }
 
     pub fn set_bench_displays_required(&self, required: bool) {
+        self.flush_pending_bench_setup();
         let before = self.bench_displays_required();
         let desired = if required {
             BenchDesired::On
@@ -3557,6 +5257,8 @@ impl Supervisor {
             .calibrated_recording
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = CalibratedRecordingState::default();
+        let _ = self.cancel_recording_preparation_with_message("Capture restarted.".into());
+        let _ = self.transition_recording_preparation(RecordingPreparationEvent::Reset);
         self.notifications.notify();
         let inner = Arc::clone(&self.inner);
         let (control, control_rx) = mpsc::sync_channel(8);
@@ -3925,6 +5627,29 @@ impl Supervisor {
         verify_post_mask: bool,
         start_recording: bool,
     ) -> Result<(), String> {
+        if self.is_recording_preparation_active() {
+            return Err(
+                "Recording preparation is active. Let it start the recording or cancel it first."
+                    .into(),
+            );
+        }
+        self.start_calibrated_recording_inner(
+            destination,
+            accumulation_ms,
+            selection,
+            verify_post_mask,
+            start_recording,
+        )
+    }
+
+    fn start_calibrated_recording_inner(
+        &self,
+        destination: String,
+        accumulation_ms: u32,
+        selection: HotPixelMaskSelection,
+        verify_post_mask: bool,
+        start_recording: bool,
+    ) -> Result<(), String> {
         if destination.is_empty()
             || destination.len() > 4096
             || destination.chars().any(char::is_control)
@@ -4230,6 +5955,7 @@ impl Supervisor {
                     destination,
                     accumulation_ms,
                     Some(&plan.recording_context),
+                    None,
                 ) {
                     Ok(()) => {
                         let transition = self.update_calibrated_recording(|state| {
@@ -4324,8 +6050,808 @@ impl Supervisor {
         }
     }
 
+    pub fn recording_preparation(&self) -> RecordingPreparationSnapshot {
+        self.recording_preparation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot()
+    }
+
+    pub fn is_recording_preparation_active(&self) -> bool {
+        self.recording_preparation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_active()
+    }
+
+    pub fn recording_preparation_deadline(&self) -> Option<Instant> {
+        self.recording_preparation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .deadline()
+    }
+
+    pub fn start_prepared_recording(
+        &self,
+        context: RecordingPreparationContext,
+        plan: RecordingPreparationPlan,
+    ) -> Result<(), String> {
+        self.flush_pending_bench_setup();
+        plan.validate()?;
+        if context.destination.is_empty()
+            || context.destination.len() > 4096
+            || context.destination.chars().any(char::is_control)
+        {
+            return Err(
+                "recording destination requires nonempty text of at most 4096 bytes without control characters"
+                    .into(),
+            );
+        }
+        if context.accumulation_ms > 10_000 {
+            return Err("recording accumulation exceeds 10000 ms".into());
+        }
+        context.recording_context.validate()?;
+        if self.is_recording_preparation_active() {
+            return Err("Recording preparation is already active.".into());
+        }
+        if self.calibrated_recording().is_active() {
+            return Err("Calibrate and Record is already active.".into());
+        }
+        let snapshot = self.snapshot();
+        source_ready_for_recording(&snapshot)?;
+        if recording_locked(&snapshot) {
+            return Err("Recording state is unavailable or already active.".into());
+        }
+        if snapshot.pending_configuration_request.is_some() || snapshot.pending_camera_reopen {
+            return Err("Wait for the camera settings request before starting a recording.".into());
+        }
+        if snapshot.recording_context != context.recording_context {
+            return Err(
+                "The recording context changed before recording preparation could start.".into(),
+            );
+        }
+        let recorded_path = snapshot
+            .diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.recording.path.as_deref());
+        if recording_destination_matches(recorded_path, Some(context.destination.as_str())) {
+            return Err("Choose a new recording destination; this path was already used.".into());
+        }
+        if self
+            .control
+            .lock()
+            .map_err(|_| "capture control is busy".to_owned())?
+            .is_none()
+        {
+            return Err("capture is not active".into());
+        }
+        let needs_calibration =
+            plan.calibrate_hot_pixels && !snapshot.hot_pixel_calibration.is_current();
+        if needs_calibration {
+            if snapshot.source != Some(capture_protocol::Source::Camera) {
+                return Err(
+                    "Hot-pixel calibration requires a ready, running camera preview.".into(),
+                );
+            }
+            if snapshot.hot_pixel.is_running() {
+                return Err(
+                    "Stop the active hot-pixel baseline before starting prepared recording.".into(),
+                );
+            }
+            let capabilities = snapshot
+                .device_capabilities
+                .as_ref()
+                .ok_or_else(|| "camera capabilities are unavailable for calibration".to_owned())?;
+            hot_pixel_active_profile(capabilities.hot_pixel_profile).map_err(|error| {
+                format!("Hot-pixel calibration requires an active mask profile: {error}")
+            })?;
+            let has_session = snapshot
+                .configuration_state
+                .as_ref()
+                .is_some_and(|state| state.session_generation > 0);
+            if !has_session {
+                return Err("the active camera session is unavailable".into());
+            }
+            let now = Instant::now();
+            {
+                let mut preparation = self
+                    .recording_preparation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                preparation
+                    .transition(RecordingPreparationEvent::StartCalibrating {
+                        context: context.clone(),
+                        plan,
+                        calibration_started_at: now,
+                        deadline: now + CALIBRATION_PREPARATION_TIMEOUT,
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
+            self.notifications.notify();
+            if let Err(error) = self.start_calibrated_recording_inner(
+                context.destination,
+                context.accumulation_ms,
+                HotPixelMaskSelection::Detected,
+                true,
+                false,
+            ) {
+                self.fail_recording_preparation(error.clone());
+                return Err(error);
+            }
+            return prepared_start_result(self.advance_recording_preparation());
+        }
+        if plan.darken_displays {
+            let deadline = Instant::now() + DISPLAY_DARKEN_TIMEOUT;
+            {
+                let mut preparation = self
+                    .recording_preparation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                preparation
+                    .transition(RecordingPreparationEvent::StartDarkening {
+                        context,
+                        plan,
+                        deadline,
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
+            self.notifications.notify();
+            let bench = self.bench_state();
+            if native_instruments::recording_display_gate(true, &bench).is_err()
+                || !self.bench_displays_required()
+            {
+                self.bench_record_event(BenchEvent::SetDesired(BenchDesired::On));
+            }
+            return prepared_start_result(self.advance_recording_preparation());
+        }
+        if !plan.instrument_targets.is_empty() {
+            let request_id = self
+                .next_bench_arm_request_id
+                .fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + BENCH_ARM_TIMEOUT;
+            {
+                let mut preparation = self
+                    .recording_preparation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                preparation
+                    .transition(RecordingPreparationEvent::StartArming {
+                        context,
+                        plan,
+                        generation: BenchArmToken::AwaitingSubmission { request_id },
+                        deadline,
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
+            self.notifications.notify();
+            self.bench_record_event(BenchEvent::SetSetup(BenchSetupDesired::Arm {
+                request_id,
+                targets: plan.instrument_targets,
+                preset: plan.preset,
+            }));
+            return prepared_start_result(self.advance_recording_preparation());
+        }
+        if plan.calibrate_hot_pixels && !snapshot.hot_pixel_calibration.is_current() {
+            return Err("Hot-pixel calibration is not current.".into());
+        }
+        self.start_recording_with_expected_context(
+            context.destination,
+            context.accumulation_ms,
+            Some(&context.recording_context),
+            None,
+        )
+    }
+
+    pub fn advance_recording_preparation(&self) -> RecordingPreparationSnapshot {
+        if self
+            .recording_preparation_advancing
+            .swap(true, Ordering::AcqRel)
+        {
+            return self.recording_preparation();
+        }
+        let snapshot = {
+            let _guard = CalibratedAdvanceGuard(&self.recording_preparation_advancing);
+            self.advance_recording_preparation_inner()
+        };
+        if !snapshot.is_active() {
+            self.flush_pending_bench_setup();
+        }
+        snapshot
+    }
+
+    fn advance_recording_preparation_inner(&self) -> RecordingPreparationSnapshot {
+        loop {
+            let state = self
+                .recording_preparation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            match state {
+                RecordingPreparation::Idle
+                | RecordingPreparation::Failed { .. }
+                | RecordingPreparation::Cancelled { .. } => return state.snapshot(),
+                RecordingPreparation::CalibratingHotPixels {
+                    context,
+                    plan,
+                    calibration_started_at,
+                    deadline,
+                } => {
+                    let snapshot = self.snapshot();
+                    if let Err(reason) = source_ready_for_recording(&snapshot) {
+                        self.cancel_calibrated_recording(
+                            CalibratedRecordingCancellationReason::SourceNotReady,
+                        );
+                        return self.fail_recording_preparation(reason);
+                    }
+                    if snapshot.recording_context != context.recording_context {
+                        self.cancel_calibrated_recording(
+                            CalibratedRecordingCancellationReason::OperatorRequested,
+                        );
+                        return self.fail_recording_preparation(
+                            "Recording context changed during hot-pixel calibration.".into(),
+                        );
+                    }
+                    let now = Instant::now();
+                    if now >= deadline
+                        || now.saturating_duration_since(calibration_started_at)
+                            >= CALIBRATION_PREPARATION_TIMEOUT
+                    {
+                        self.cancel_calibrated_recording(
+                            CalibratedRecordingCancellationReason::OperatorRequested,
+                        );
+                        return self.fail_recording_preparation(
+                            "Timed out waiting for hot-pixel calibration to complete.".into(),
+                        );
+                    }
+                    match self.advance_calibrated_recording() {
+                        CalibratedRecordingAdvance::Waiting
+                        | CalibratedRecordingAdvance::Transitioned(_) => {
+                            return self.recording_preparation();
+                        }
+                        CalibratedRecordingAdvance::Failed(failure) => {
+                            return self.fail_recording_preparation(failure.to_string());
+                        }
+                        CalibratedRecordingAdvance::Cancelled(cancellation) => {
+                            return self.cancel_recording_preparation_internal(cancellation.copy());
+                        }
+                        CalibratedRecordingAdvance::Inactive => {
+                            return self.fail_recording_preparation(
+                                "Hot-pixel calibration became inactive before completing.".into(),
+                            );
+                        }
+                        CalibratedRecordingAdvance::Completed => {
+                            let snapshot = self.snapshot();
+                            if let Err(reason) = source_ready_for_recording(&snapshot) {
+                                return self.fail_recording_preparation(reason);
+                            }
+                            if snapshot.recording_context != context.recording_context {
+                                return self.fail_recording_preparation(
+                                    "Recording context changed during hot-pixel calibration."
+                                        .into(),
+                                );
+                            }
+                            if !snapshot.hot_pixel_calibration.is_current() {
+                                return self.fail_recording_preparation(
+                                    "Hot-pixel calibration completed without current verification."
+                                        .into(),
+                                );
+                            }
+                            if plan.darken_displays {
+                                let next_deadline = Instant::now() + DISPLAY_DARKEN_TIMEOUT;
+                                if self
+                                    .transition_recording_preparation(
+                                        RecordingPreparationEvent::AdvanceToDarkening {
+                                            deadline: next_deadline,
+                                        },
+                                    )
+                                    .is_err()
+                                {
+                                    return self.recording_preparation();
+                                }
+                                let bench = self.bench_state();
+                                if native_instruments::recording_display_gate(true, &bench).is_err()
+                                    || !self.bench_displays_required()
+                                {
+                                    self.bench_record_event(BenchEvent::SetDesired(
+                                        BenchDesired::On,
+                                    ));
+                                }
+                                continue;
+                            }
+                            if !plan.instrument_targets.is_empty() {
+                                if recording_locked(&snapshot)
+                                    || snapshot.pending_configuration_request.is_some()
+                                    || snapshot.pending_camera_reopen
+                                {
+                                    return self.fail_recording_preparation(
+                                        "Capture became unavailable before arming bench instruments."
+                                            .into(),
+                                    );
+                                }
+                                let request_id = self
+                                    .next_bench_arm_request_id
+                                    .fetch_add(1, Ordering::SeqCst);
+                                let next_deadline = Instant::now() + BENCH_ARM_TIMEOUT;
+                                if self
+                                    .transition_recording_preparation(
+                                        RecordingPreparationEvent::AdvanceToArming {
+                                            generation: BenchArmToken::AwaitingSubmission {
+                                                request_id,
+                                            },
+                                            deadline: next_deadline,
+                                        },
+                                    )
+                                    .is_err()
+                                {
+                                    return self.recording_preparation();
+                                }
+                                self.bench_record_event(BenchEvent::SetSetup(
+                                    BenchSetupDesired::Arm {
+                                        request_id,
+                                        targets: plan.instrument_targets,
+                                        preset: plan.preset,
+                                    },
+                                ));
+                                continue;
+                            }
+                            match self.finalize_recording_preparation(&context, &plan, None) {
+                                RecordingPreparationOutcome::Started
+                                | RecordingPreparationOutcome::Failed => {}
+                            }
+                            return self.recording_preparation();
+                        }
+                    }
+                }
+                RecordingPreparation::DarkeningDisplays {
+                    context,
+                    plan,
+                    deadline,
+                } => {
+                    let snapshot = self.snapshot();
+                    if let Err(reason) = source_ready_for_recording(&snapshot) {
+                        return self.fail_recording_preparation(reason);
+                    }
+                    if snapshot.recording_context != context.recording_context {
+                        return self.fail_recording_preparation(
+                            "Recording context changed while darkening bench displays.".into(),
+                        );
+                    }
+                    if plan.calibrate_hot_pixels && !snapshot.hot_pixel_calibration.is_current() {
+                        return self.fail_recording_preparation(
+                            "Hot-pixel calibration is no longer current.".into(),
+                        );
+                    }
+                    let bench = self.bench_state();
+                    let settled = {
+                        let lifecycle = self
+                            .bench_lifecycle
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match &*lifecycle {
+                            BenchLifecycle::Failed { message, .. } => {
+                                let message = message.clone();
+                                drop(lifecycle);
+                                return self.fail_recording_preparation(message);
+                            }
+                            BenchLifecycle::Stopped { .. } => {
+                                drop(lifecycle);
+                                return self.fail_recording_preparation(
+                                    "Bench instruments stopped before displays were verified dark."
+                                        .into(),
+                                );
+                            }
+                            BenchLifecycle::Starting { .. } => {
+                                drop(lifecycle);
+                                if Instant::now() >= deadline {
+                                    return self.fail_recording_preparation(
+                                        "Timed out waiting for bench displays to verify dark over USB."
+                                            .into(),
+                                    );
+                                }
+                                return self.recording_preparation();
+                            }
+                            BenchLifecycle::Active { watermark, .. } => {
+                                watermark.is_displays_off_settled()
+                            }
+                        }
+                    };
+                    match native_instruments::recording_display_gate(true, &bench) {
+                        Ok(()) => {
+                            if !self.bench_displays_required() {
+                                self.bench_record_event(BenchEvent::SetDesired(BenchDesired::On));
+                            }
+                            if !plan.instrument_targets.is_empty() {
+                                if recording_locked(&snapshot)
+                                    || snapshot.pending_configuration_request.is_some()
+                                    || snapshot.pending_camera_reopen
+                                {
+                                    return self.fail_recording_preparation(
+                                        "Capture became unavailable before arming bench instruments."
+                                            .into(),
+                                    );
+                                }
+                                let request_id = self
+                                    .next_bench_arm_request_id
+                                    .fetch_add(1, Ordering::SeqCst);
+                                let next_deadline = Instant::now() + BENCH_ARM_TIMEOUT;
+                                if self
+                                    .transition_recording_preparation(
+                                        RecordingPreparationEvent::AdvanceToArming {
+                                            generation: BenchArmToken::AwaitingSubmission {
+                                                request_id,
+                                            },
+                                            deadline: next_deadline,
+                                        },
+                                    )
+                                    .is_err()
+                                {
+                                    return self.recording_preparation();
+                                }
+                                self.bench_record_event(BenchEvent::SetSetup(
+                                    BenchSetupDesired::Arm {
+                                        request_id,
+                                        targets: plan.instrument_targets,
+                                        preset: plan.preset,
+                                    },
+                                ));
+                                continue;
+                            }
+                            match self.finalize_recording_preparation(&context, &plan, None) {
+                                RecordingPreparationOutcome::Started
+                                | RecordingPreparationOutcome::Failed => {}
+                            }
+                            return self.recording_preparation();
+                        }
+                        Err(display_error) => {
+                            let terminal_display_failure = matches!(
+                                bench.wavegen_display,
+                                native_instruments::InstrumentDisplayState::Unreachable
+                                    | native_instruments::InstrumentDisplayState::Failed { .. }
+                            ) || matches!(
+                                bench.scope_display,
+                                native_instruments::InstrumentDisplayState::Unreachable
+                                    | native_instruments::InstrumentDisplayState::Failed { .. }
+                            );
+                            if settled && terminal_display_failure {
+                                return self.fail_recording_preparation(display_error);
+                            }
+                            if Instant::now() >= deadline {
+                                return self.fail_recording_preparation(
+                                    "Timed out waiting for bench displays to verify dark over USB."
+                                        .into(),
+                                );
+                            }
+                            return self.recording_preparation();
+                        }
+                    }
+                }
+                RecordingPreparation::ArmingBench {
+                    context,
+                    plan,
+                    generation,
+                    deadline,
+                } => {
+                    let snapshot = self.snapshot();
+                    if let Err(reason) = source_ready_for_recording(&snapshot) {
+                        return self.fail_recording_preparation(reason);
+                    }
+                    if snapshot.recording_context != context.recording_context {
+                        return self.fail_recording_preparation(
+                            "Recording context changed while arming bench instruments.".into(),
+                        );
+                    }
+                    if plan.calibrate_hot_pixels && !snapshot.hot_pixel_calibration.is_current() {
+                        return self.fail_recording_preparation(
+                            "Hot-pixel calibration is no longer current.".into(),
+                        );
+                    }
+                    let bench = self.bench_state();
+                    if plan.darken_displays
+                        && let Err(display_error) =
+                            native_instruments::recording_display_gate(true, &bench)
+                    {
+                        return self.fail_recording_preparation(display_error);
+                    }
+                    let expected_generation = match self.resolve_bench_arm_generation(generation) {
+                        BenchArmLookup::Pending => {
+                            if Instant::now() >= deadline {
+                                return self.fail_recording_preparation(
+                                    "Timed out waiting for bench instruments to arm over USB."
+                                        .into(),
+                                );
+                            }
+                            return self.recording_preparation();
+                        }
+                        BenchArmLookup::Assigned {
+                            request_id,
+                            generation: assigned,
+                        } => {
+                            if matches!(generation, BenchArmToken::AwaitingSubmission { .. })
+                                && self
+                                    .transition_recording_preparation(
+                                        RecordingPreparationEvent::RecordArmGeneration {
+                                            request_id,
+                                            generation: assigned,
+                                        },
+                                    )
+                                    .is_err()
+                            {
+                                return self.recording_preparation();
+                            }
+                            assigned
+                        }
+                        BenchArmLookup::Failed(message) => {
+                            return self.fail_recording_preparation(message);
+                        }
+                    };
+                    if bench.setup_generation < expected_generation {
+                        if Instant::now() >= deadline {
+                            return self.fail_recording_preparation(
+                                "Timed out waiting for bench instruments to verify over USB."
+                                    .into(),
+                            );
+                        }
+                        return self.recording_preparation();
+                    }
+                    if let Err(setup_error) = native_instruments::recording_setup_gate(
+                        plan.instrument_targets,
+                        expected_generation,
+                        &plan.preset,
+                        &bench,
+                    ) {
+                        return self.fail_recording_preparation(setup_error);
+                    }
+                    match self.finalize_recording_preparation(
+                        &context,
+                        &plan,
+                        Some(expected_generation),
+                    ) {
+                        RecordingPreparationOutcome::Started
+                        | RecordingPreparationOutcome::Failed => {}
+                    }
+                    return self.recording_preparation();
+                }
+            }
+        }
+    }
+
+    pub fn cancel_recording_preparation(&self) -> Result<(), String> {
+        self.cancel_recording_preparation_with_message("Recording preparation cancelled.".into())
+    }
+
+    fn cancel_recording_preparation_with_message(&self, message: String) -> Result<(), String> {
+        let (was_calibrating, arming_plan) = {
+            let mut preparation = self
+                .recording_preparation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_calibrating =
+                preparation.stage() == RecordingPreparationStage::CalibratingHotPixels;
+            let arming_plan = match &*preparation {
+                RecordingPreparation::ArmingBench { plan, .. } => Some(*plan),
+                RecordingPreparation::Idle
+                | RecordingPreparation::CalibratingHotPixels { .. }
+                | RecordingPreparation::DarkeningDisplays { .. }
+                | RecordingPreparation::Failed { .. }
+                | RecordingPreparation::Cancelled { .. } => None,
+            };
+            preparation
+                .transition(RecordingPreparationEvent::Cancel { message })
+                .map_err(|error| error.to_string())?;
+            (was_calibrating, arming_plan)
+        };
+        if was_calibrating {
+            self.cancel_calibrated_recording(
+                CalibratedRecordingCancellationReason::OperatorRequested,
+            );
+        }
+        if let Some(plan) = arming_plan {
+            self.fence_preparation_arm(plan);
+        }
+        self.flush_pending_bench_setup();
+        self.notifications.notify();
+        Ok(())
+    }
+
+    fn fence_preparation_arm(&self, plan: RecordingPreparationPlan) {
+        if plan.instrument_targets.is_empty() || self.pending_bench_setup_is_off() {
+            return;
+        }
+        let stage_off = {
+            let lifecycle = self
+                .bench_lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*lifecycle {
+                BenchLifecycle::Active {
+                    handle,
+                    recording: BenchRecordingPhase::Standby,
+                    ..
+                } => {
+                    handle.cancel_all_pending_arms();
+                    true
+                }
+                BenchLifecycle::Starting { .. } => true,
+                BenchLifecycle::Stopped { .. }
+                | BenchLifecycle::Failed { .. }
+                | BenchLifecycle::Active {
+                    recording: BenchRecordingPhase::DarkenedForRecording,
+                    ..
+                } => false,
+            }
+        };
+        if stage_off {
+            self.bench_record_event(BenchEvent::SetSetup(BenchSetupDesired::Stage {
+                targets: plan.instrument_targets,
+                preset: plan.preset,
+            }));
+            self.notifications.notify();
+        }
+    }
+
+    fn cancel_recording_preparation_internal(
+        &self,
+        message: String,
+    ) -> RecordingPreparationSnapshot {
+        let _ = self.cancel_recording_preparation_with_message(message);
+        self.recording_preparation()
+    }
+
+    fn transition_recording_preparation(
+        &self,
+        event: RecordingPreparationEvent,
+    ) -> Result<(), RecordingPreparationTransitionError> {
+        let result = {
+            let mut preparation = self
+                .recording_preparation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            preparation.transition(event)
+        };
+        if result.is_ok() {
+            self.notifications.notify();
+        }
+        result
+    }
+
+    fn fail_recording_preparation(&self, message: String) -> RecordingPreparationSnapshot {
+        let arming_plan = {
+            let preparation = self
+                .recording_preparation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*preparation {
+                RecordingPreparation::ArmingBench { plan, .. } => Some(*plan),
+                RecordingPreparation::Idle
+                | RecordingPreparation::CalibratingHotPixels { .. }
+                | RecordingPreparation::DarkeningDisplays { .. }
+                | RecordingPreparation::Failed { .. }
+                | RecordingPreparation::Cancelled { .. } => None,
+            }
+        };
+        let _ = self.transition_recording_preparation(RecordingPreparationEvent::Fail { message });
+        if let Some(plan) = arming_plan {
+            self.fence_preparation_arm(plan);
+        }
+        self.flush_pending_bench_setup();
+        self.recording_preparation()
+    }
+
+    fn resolve_bench_arm_generation(&self, token: BenchArmToken) -> BenchArmLookup {
+        let lifecycle = self
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*lifecycle {
+            BenchLifecycle::Failed { message, .. } => BenchArmLookup::Failed(message.clone()),
+            BenchLifecycle::Stopped { .. } => BenchArmLookup::Failed(
+                "Bench instruments stopped before arming completed.".to_owned(),
+            ),
+            BenchLifecycle::Starting { arm_submission, .. }
+            | BenchLifecycle::Active { arm_submission, .. } => match token {
+                BenchArmToken::Submitted {
+                    request_id,
+                    generation,
+                } => BenchArmLookup::Assigned {
+                    request_id,
+                    generation,
+                },
+                BenchArmToken::AwaitingSubmission { request_id } => match arm_submission {
+                    BenchArmSubmission::Pending { request_id: active } if *active == request_id => {
+                        BenchArmLookup::Pending
+                    }
+                    BenchArmSubmission::Submitted {
+                        request_id: active,
+                        generation,
+                    } if *active == request_id => BenchArmLookup::Assigned {
+                        request_id,
+                        generation: *generation,
+                    },
+                    BenchArmSubmission::Failed {
+                        request_id: active,
+                        message,
+                    } if *active == request_id => BenchArmLookup::Failed(message.clone()),
+                    _ => BenchArmLookup::Failed(
+                        "Bench arm request was superseded before verification completed."
+                            .to_owned(),
+                    ),
+                },
+            },
+        }
+    }
+
+    fn fail_prepared_recording(&self, message: String) -> RecordingPreparationOutcome {
+        let _ = self.fail_recording_preparation(message);
+        RecordingPreparationOutcome::Failed
+    }
+
+    fn finalize_recording_preparation(
+        &self,
+        context: &RecordingPreparationContext,
+        plan: &RecordingPreparationPlan,
+        expected_generation: Option<u64>,
+    ) -> RecordingPreparationOutcome {
+        let snapshot = self.snapshot();
+        if let Err(reason) = source_ready_for_recording(&snapshot) {
+            return self.fail_prepared_recording(reason);
+        }
+        if recording_locked(&snapshot) {
+            return self.fail_prepared_recording(
+                "Recording state is unavailable or already active.".into(),
+            );
+        }
+        if snapshot.pending_configuration_request.is_some() || snapshot.pending_camera_reopen {
+            return self.fail_prepared_recording(
+                "Wait for the camera settings request before starting a recording.".into(),
+            );
+        }
+        if snapshot.recording_context != context.recording_context {
+            return self.fail_prepared_recording(
+                "Recording context changed before recording could start.".into(),
+            );
+        }
+        if plan.calibrate_hot_pixels && !snapshot.hot_pixel_calibration.is_current() {
+            return self
+                .fail_prepared_recording("Hot-pixel calibration is no longer current.".into());
+        }
+        let bench = self.bench_state();
+        if plan.darken_displays
+            && let Err(display_error) = native_instruments::recording_display_gate(true, &bench)
+        {
+            return self.fail_prepared_recording(display_error);
+        }
+        if !plan.instrument_targets.is_empty() {
+            let Some(generation) = expected_generation else {
+                return self.fail_prepared_recording(
+                    "Bench setup verification generation is missing.".into(),
+                );
+            };
+            if let Err(setup_error) = native_instruments::recording_setup_gate(
+                plan.instrument_targets,
+                generation,
+                &plan.preset,
+                &bench,
+            ) {
+                return self.fail_prepared_recording(setup_error);
+            }
+        }
+        match self.start_recording_with_expected_context(
+            context.destination.clone(),
+            context.accumulation_ms,
+            Some(&context.recording_context),
+            expected_generation,
+        ) {
+            Ok(()) => {
+                let _ = self.transition_recording_preparation(RecordingPreparationEvent::Complete);
+                RecordingPreparationOutcome::Started
+            }
+            Err(error) => self.fail_prepared_recording(error),
+        }
+    }
+
     pub fn stop(&self) {
         self.cancel_calibrated_recording(CalibratedRecordingCancellationReason::SourceNotReady);
+        let _ = self.cancel_recording_preparation_with_message("Capture stopped.".into());
         self.cancel_hot_pixel_baseline(HotPixelBaselineCancellationReason::SourceNotReady);
         let mut shutdown = true;
         if let Some(tx) = self
@@ -4392,6 +6918,12 @@ impl Supervisor {
     }
 
     pub fn start_recording(&self, path: String, accumulation_ms: u32) -> Result<(), String> {
+        if self.is_recording_preparation_active() {
+            return Err(
+                "Recording preparation is active. Let it start the recording or cancel it first."
+                    .into(),
+            );
+        }
         let calibrated_recording = self
             .calibrated_recording
             .lock()
@@ -4402,7 +6934,7 @@ impl Supervisor {
                     .into(),
             );
         }
-        self.start_recording_with_expected_context(path, accumulation_ms, None)
+        self.start_recording_with_expected_context(path, accumulation_ms, None, None)
     }
 
     fn start_recording_with_expected_context(
@@ -4410,7 +6942,9 @@ impl Supervisor {
         path: String,
         accumulation_ms: u32,
         expected_context: Option<&RecordingContext>,
+        expected_bench_generation: Option<u64>,
     ) -> Result<(), String> {
+        self.flush_pending_bench_setup();
         let mut snapshot = self.inner.lock().map_err(|_| "snapshot mutex poisoned")?;
         if snapshot.phase != Phase::Running
             || !matches!(
@@ -4434,6 +6968,39 @@ impl Supervisor {
                 let refreshed = self.bench_state();
                 native_instruments::recording_display_gate(true, &refreshed)?;
             }
+        }
+        let setup_targets = self.bench_setup_targets();
+        if !setup_targets.is_empty() {
+            let setup_preset = self.bench_setup_preset();
+            let bench = self.bench_state();
+            let expected_generation = match expected_bench_generation {
+                Some(generation) => generation,
+                None => match self.current_bench_arm_generation() {
+                    Some(generation) => generation,
+                    None => {
+                        let mut blocked = bench.clone();
+                        blocked.setup_generation = 0;
+                        return match native_instruments::recording_setup_gate(
+                            setup_targets,
+                            1,
+                            &setup_preset,
+                            &blocked,
+                        ) {
+                            Err(error) => Err(error),
+                            Ok(()) => Err(
+                                "Recording is blocked because the bench setup is not verified."
+                                    .into(),
+                            ),
+                        };
+                    }
+                },
+            };
+            native_instruments::recording_setup_gate(
+                setup_targets,
+                expected_generation,
+                &setup_preset,
+                &bench,
+            )?;
         }
         if expected_context.is_some_and(|context| snapshot.recording_context != *context) {
             return Err(
@@ -4608,12 +7175,20 @@ impl Supervisor {
 impl Drop for Supervisor {
     fn drop(&mut self) {
         let send_result = {
-            let lifecycle = self
+            let mut lifecycle = self
                 .bench_lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &*lifecycle {
-                BenchLifecycle::Active { handle, .. } => handle.set_displays_on(),
+            match &mut *lifecycle {
+                BenchLifecycle::Active {
+                    handle, watermark, ..
+                } => {
+                    let outcome = handle.set_displays_on();
+                    if outcome.is_ok() {
+                        watermark.note_displays_on();
+                    }
+                    outcome.map(|_| ())
+                }
                 _ => Ok(()),
             }
         };
@@ -4707,6 +7282,41 @@ fn recording_destination_matches(recorded: Option<&str>, requested: Option<&str>
         return false;
     };
     recorded == requested || recorded == raw_evidence_path(requested)
+}
+
+fn source_ready_for_recording(snapshot: &Snapshot) -> Result<(), String> {
+    if snapshot.phase != Phase::Running
+        || !matches!(
+            snapshot.source,
+            Some(capture_protocol::Source::Camera | capture_protocol::Source::Synthetic)
+        )
+        || (snapshot.source == Some(capture_protocol::Source::Camera) && !snapshot.camera_ready)
+    {
+        return Err("Recording requires an active camera or synthetic source.".into());
+    }
+    Ok(())
+}
+
+fn is_recording_in_progress(snapshot: &Snapshot) -> bool {
+    if snapshot.recording_context_locked {
+        return true;
+    }
+    if !matches!(snapshot.phase, Phase::Running | Phase::Stopping) {
+        return false;
+    }
+    let Some(phase) = snapshot
+        .diagnostics
+        .as_ref()
+        .and_then(|diagnostics| diagnostics.recording.phase)
+    else {
+        return false;
+    };
+    matches!(
+        phase,
+        capture_protocol::wire::RecordingPhase::Starting
+            | capture_protocol::wire::RecordingPhase::Recording
+            | capture_protocol::wire::RecordingPhase::Flushing
+    )
 }
 
 fn recording_locked(snapshot: &Snapshot) -> bool {
@@ -5417,16 +8027,56 @@ fn write_bench_captures(
 
 static BENCH_CAPTURE_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+enum BenchArmLookup {
+    Pending,
+    Assigned { request_id: u64, generation: u64 },
+    Failed(String),
+}
+
 enum BenchHandleCommand {
     SetOff,
     SetOn,
+    QueryState,
     Seed(native_instruments::CapturedDisplaySettings),
+    StageSetup {
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+    },
+}
+
+enum WorkerUpdatePosition {
+    Initial,
+    Subsequent,
+}
+
+struct WorkerCaptureForwarder {
+    position: WorkerUpdatePosition,
+}
+
+impl WorkerCaptureForwarder {
+    fn new() -> Self {
+        Self {
+            position: WorkerUpdatePosition::Initial,
+        }
+    }
+
+    fn accepts_captures(&mut self) -> bool {
+        match self.position {
+            WorkerUpdatePosition::Initial => {
+                self.position = WorkerUpdatePosition::Subsequent;
+                false
+            }
+            WorkerUpdatePosition::Subsequent => true,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct BenchSharedArcs {
     lifecycle: Arc<Mutex<BenchLifecycle>>,
     state_path: PathBuf,
+    #[cfg(test)]
+    spawn_suppressed: Arc<AtomicBool>,
 }
 
 impl BenchSharedArcs {
@@ -5472,9 +8122,21 @@ impl BenchSharedArcs {
             BenchEffect::SetDisplaysOn => {
                 self.execute_handle_command(BenchHandleCommand::SetOn, notifications)
             }
+            BenchEffect::QueryState => {
+                self.execute_handle_command(BenchHandleCommand::QueryState, notifications)
+            }
             BenchEffect::SeedCaptures(captured) => {
                 self.execute_handle_command(BenchHandleCommand::Seed(captured), notifications)
             }
+            BenchEffect::StageSetup { targets, preset } => self.execute_handle_command(
+                BenchHandleCommand::StageSetup { targets, preset },
+                notifications,
+            ),
+            BenchEffect::ArmForRecording {
+                request_id,
+                targets,
+                preset,
+            } => self.execute_arm_for_recording(request_id, targets, preset, notifications),
             BenchEffect::ReconcileDisplaysOff => {
                 let needs_off = {
                     let lifecycle = self
@@ -5564,23 +8226,60 @@ impl BenchSharedArcs {
         notifications: &Arc<NotificationRegistry>,
     ) {
         let result = {
-            let lifecycle = self
+            let mut lifecycle = self
                 .lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &*lifecycle {
+            match &mut *lifecycle {
                 BenchLifecycle::Active {
-                    handle, recording, ..
+                    handle,
+                    recording,
+                    watermark,
+                    ..
                 } => match command {
-                    BenchHandleCommand::SetOff => handle.set_displays_off(),
+                    BenchHandleCommand::SetOff => {
+                        let outcome = handle.set_displays_off();
+                        if outcome.is_ok() {
+                            watermark.note_displays_off();
+                        }
+                        outcome.map(|_| None)
+                    }
                     BenchHandleCommand::SetOn => {
                         if *recording == BenchRecordingPhase::DarkenedForRecording {
-                            Ok(())
+                            Ok(None)
                         } else {
-                            handle.set_displays_on()
+                            let outcome = handle.set_displays_on();
+                            if outcome.is_ok() {
+                                watermark.note_displays_on();
+                            }
+                            outcome.map(|_| None)
                         }
                     }
-                    BenchHandleCommand::Seed(captured) => handle.seed_captures(captured),
+                    BenchHandleCommand::QueryState => {
+                        let outcome = handle.query_state();
+                        if outcome.is_ok() {
+                            watermark.note_other_command();
+                        }
+                        outcome.map(|_| None)
+                    }
+                    BenchHandleCommand::Seed(captured) => {
+                        let outcome = handle.seed_captures(captured);
+                        if outcome.is_ok() {
+                            watermark.note_other_command();
+                        }
+                        outcome.map(|_| None)
+                    }
+                    BenchHandleCommand::StageSetup { targets, preset } => {
+                        if *recording == BenchRecordingPhase::DarkenedForRecording {
+                            Ok(None)
+                        } else {
+                            let outcome = handle.stage_setup(targets, preset);
+                            if outcome.is_ok() {
+                                watermark.note_other_command();
+                            }
+                            outcome.map(Some)
+                        }
+                    }
                 },
                 _ => Err(native_instruments::InstrumentError::WorkerUnavailable {
                     message: "bench instruments are not active".to_owned(),
@@ -5588,7 +8287,13 @@ impl BenchSharedArcs {
             }
         };
         match result {
-            Ok(()) => {
+            Ok(stage_generation) => {
+                if let Some(generation) = stage_generation {
+                    self.record_bench_event(
+                        BenchEvent::StageSubmitted { generation },
+                        notifications,
+                    );
+                }
                 self.record_bench_event(BenchEvent::CommandCompleted, notifications);
             }
             Err(error) => {
@@ -5600,7 +8305,78 @@ impl BenchSharedArcs {
         }
     }
 
+    fn execute_arm_for_recording(
+        &self,
+        request_id: u64,
+        targets: native_instruments::BenchInstrumentTargets,
+        preset: native_instruments::BenchPreset,
+        notifications: &Arc<NotificationRegistry>,
+    ) {
+        let outcome = {
+            let mut lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let result = match &mut *lifecycle {
+                BenchLifecycle::Active {
+                    handle,
+                    arm_submission,
+                    recording,
+                    watermark,
+                    ..
+                } => {
+                    if !matches!(
+                        arm_submission,
+                        BenchArmSubmission::Pending {
+                            request_id: pending
+                        } if *pending == request_id
+                    ) {
+                        return;
+                    }
+                    if *recording == BenchRecordingPhase::DarkenedForRecording {
+                        Err(native_instruments::InstrumentError::WorkerUnavailable {
+                            message: "cannot arm bench instruments while recording is active"
+                                .to_owned(),
+                        })
+                    } else {
+                        let outcome = handle.arm_for_recording(targets, preset);
+                        if outcome.is_ok() {
+                            watermark.note_other_command();
+                        }
+                        outcome
+                    }
+                }
+                _ => Err(native_instruments::InstrumentError::WorkerUnavailable {
+                    message: "bench instruments are not active".to_owned(),
+                }),
+            };
+            match result {
+                Ok(generation) => lifecycle.transition(BenchEvent::ArmSubmitted {
+                    request_id,
+                    generation,
+                }),
+                Err(error) => lifecycle.transition(BenchEvent::ArmFailed {
+                    request_id,
+                    message: error.to_string(),
+                }),
+            }
+        };
+        if let Err(error) = outcome {
+            self.record_bench_event(
+                BenchEvent::CommandFailed(format!("bench arm transition failed: {error}")),
+                notifications,
+            );
+        }
+        notifications.notify();
+    }
+
     fn execute_spawn_start(&self, notifications: &Arc<NotificationRegistry>) {
+        #[cfg(test)]
+        if self.spawn_suppressed.load(Ordering::SeqCst) {
+            let _ = self.apply(BenchEvent::StartSpawned);
+            notifications.notify();
+            return;
+        }
         let shared = self.clone();
         let thread_notifications = Arc::clone(notifications);
         let spawned = thread::Builder::new()
@@ -5620,11 +8396,18 @@ impl BenchSharedArcs {
                                 let forwarded = thread::Builder::new()
                                     .name("bench-instruments-updates".to_owned())
                                     .spawn(move || {
+                                        let mut capture_gate = WorkerCaptureForwarder::new();
                                         while let Ok(update) = receiver.recv() {
                                             forwarder_shared.record_bench_event(
-                                                BenchEvent::CapturesChanged(update.captured),
+                                                BenchEvent::UpdateObserved,
                                                 &forwarder_notifications,
                                             );
+                                            if capture_gate.accepts_captures() {
+                                                forwarder_shared.record_bench_event(
+                                                    BenchEvent::CapturesChanged(update.captured),
+                                                    &forwarder_notifications,
+                                                );
+                                            }
                                             forwarder_notifications.notify();
                                         }
                                     });
@@ -11554,7 +14337,7 @@ mod camera_configuration_supervisor_tests {
             .start_recording("dark-gate.mcap".to_owned(), 50)
             .expect_err("unreachable bench instruments must block recording");
         assert!(
-            error.contains("Recording blocked: bench displays not verified"),
+            error.contains("Recording is blocked because the bench displays are not verified."),
             "{error}"
         );
         assert!(harness.receiver.try_recv().is_err());
@@ -11615,14 +14398,17 @@ mod camera_configuration_supervisor_tests {
                     "bench instrument failed while waiting for {wavegen:?}/{scope:?}: {bench:?}"
                 );
             }
-            let mut receiver = supervisor
+            let mut guard = supervisor
                 .bench_updates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let receiver = receiver
+            guard
                 .as_mut()
-                .expect("test bench updates receiver installed");
-            receiver.recv().expect("bench update event must arrive");
+                .expect("test bench updates receiver installed")
+                .recv()
+                .expect("bench update event must arrive");
+            drop(guard);
+            supervisor.bench_record_event(BenchEvent::UpdateObserved);
         }
     }
 
@@ -11683,7 +14469,7 @@ mod camera_configuration_supervisor_tests {
             .start_recording("redarken.mcap".to_owned(), 50)
             .expect_err("restored displays must block until re-verified");
         assert!(
-            blocked.contains("Recording blocked: bench displays not verified"),
+            blocked.contains("Recording is blocked because the bench displays are not verified."),
             "{blocked}"
         );
         wait_for_bench_state(
@@ -11758,14 +14544,59 @@ mod camera_configuration_supervisor_tests {
             ) {
                 return;
             }
-            let mut receiver = supervisor
+            let mut guard = supervisor
                 .bench_updates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let receiver = receiver
+            guard
                 .as_mut()
-                .expect("test bench updates receiver installed");
-            receiver.recv().expect("bench update event must arrive");
+                .expect("test bench updates receiver installed")
+                .recv()
+                .expect("bench update event must arrive");
+            drop(guard);
+            supervisor.bench_record_event(BenchEvent::UpdateObserved);
+        }
+    }
+
+    fn wait_for_bench_setup_generation(
+        supervisor: &Supervisor,
+        minimum: u64,
+    ) -> native_instruments::BenchInstrumentsUpdate {
+        loop {
+            let state = supervisor.bench_state();
+            if state.setup_generation >= minimum
+                && !matches!(
+                    state.wavegen_setup,
+                    native_instruments::InstrumentSetupState::Failed { .. }
+                )
+                && !matches!(
+                    state.scope_setup,
+                    native_instruments::InstrumentSetupState::Failed { .. }
+                )
+            {
+                return state;
+            }
+            assert!(
+                !matches!(
+                    state.wavegen_setup,
+                    native_instruments::InstrumentSetupState::Failed { .. }
+                ) && !matches!(
+                    state.scope_setup,
+                    native_instruments::InstrumentSetupState::Failed { .. }
+                ),
+                "bench setup failed while waiting for generation {minimum}: {state:?}"
+            );
+            let mut guard = supervisor
+                .bench_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .as_mut()
+                .expect("test bench updates receiver installed")
+                .recv()
+                .expect("bench update event must arrive");
+            drop(guard);
+            supervisor.bench_record_event(BenchEvent::UpdateObserved);
         }
     }
 
@@ -11787,14 +14618,17 @@ mod camera_configuration_supervisor_tests {
             {
                 return;
             }
-            let mut receiver = supervisor
+            let mut guard = supervisor
                 .bench_updates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let receiver = receiver
+            guard
                 .as_mut()
-                .expect("test bench updates receiver installed");
-            receiver.recv().expect("bench update event must arrive");
+                .expect("test bench updates receiver installed")
+                .recv()
+                .expect("bench update event must arrive");
+            drop(guard);
+            supervisor.bench_record_event(BenchEvent::UpdateObserved);
         }
     }
 
@@ -11807,6 +14641,8 @@ mod camera_configuration_supervisor_tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Failed {
             message: "bench instruments start thread could not be started".to_owned(),
             desired: BenchDesired::On,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
             persisted: PersistedCapture::Empty,
         };
         let state = supervisor.bench_state();
@@ -11825,28 +14661,72 @@ mod camera_configuration_supervisor_tests {
     }
 
     #[test]
-    fn bench_state_reports_starting_instead_of_unknown_when_required_without_handle() {
+    fn bench_state_represents_starting_without_fabricating_failures_and_gates_fail_closed() {
         let supervisor = Supervisor::new();
         *supervisor
             .bench_lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Starting {
             desired: BenchDesired::On,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
             persisted: PersistedCapture::Empty,
         };
         let state = supervisor.bench_state();
-        match state.wavegen_display {
-            native_instruments::InstrumentDisplayState::Failed { message } => {
-                assert!(message.contains("starting"), "{message}");
-            }
-            other => panic!("expected wavegen Failed, got {other:?}"),
-        }
-        match state.scope_display {
-            native_instruments::InstrumentDisplayState::Failed { message } => {
-                assert!(message.contains("starting"), "{message}");
-            }
-            other => panic!("expected scope Failed, got {other:?}"),
-        }
+        assert_eq!(
+            state.wavegen_display,
+            native_instruments::InstrumentDisplayState::Unknown
+        );
+        assert_eq!(
+            state.scope_display,
+            native_instruments::InstrumentDisplayState::Unknown
+        );
+        assert_eq!(
+            state.wavegen_setup,
+            native_instruments::InstrumentSetupState::Idle
+        );
+        assert_eq!(
+            state.scope_setup,
+            native_instruments::InstrumentSetupState::Idle
+        );
+        let display_error =
+            native_instruments::recording_display_gate(true, &state).expect_err("starting");
+        assert!(
+            display_error.contains("Waveform generator: unknown."),
+            "{display_error}"
+        );
+        assert!(
+            display_error.contains("Oscilloscope: unknown."),
+            "{display_error}"
+        );
+        let preset = native_instruments::BenchPreset::default();
+        let setup_error = native_instruments::recording_setup_gate(
+            native_instruments::BenchInstrumentTargets::Both,
+            1,
+            &preset,
+            &state,
+        )
+        .expect_err("starting");
+        assert!(
+            setup_error.contains("Recording is blocked"),
+            "{setup_error}"
+        );
+
+        let mut mixed = state.clone();
+        mixed.wavegen_display = native_instruments::InstrumentDisplayState::Failed {
+            message: "claim failed".to_owned(),
+        };
+        mixed.scope_display = native_instruments::InstrumentDisplayState::Unreachable;
+        let mixed_error =
+            native_instruments::recording_display_gate(true, &mixed).expect_err("mixed states");
+        assert!(
+            mixed_error.contains("Waveform generator: failed: claim failed."),
+            "{mixed_error}"
+        );
+        assert!(
+            mixed_error.contains("Oscilloscope: not found on USB."),
+            "{mixed_error}"
+        );
     }
 
     #[test]
@@ -11892,9 +14772,7 @@ mod camera_configuration_supervisor_tests {
     #[test]
     fn bench_lifecycle_transition_table_accepts_valid_and_rejects_invalid() {
         let captured = sample_captured_displays();
-        let mut lifecycle = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::Empty,
-        };
+        let mut lifecycle = BenchLifecycle::stopped(PersistedCapture::Empty);
         assert_eq!(lifecycle.desired(), BenchDesired::Off);
         let invalid = lifecycle
             .transition(BenchEvent::RecordingStarted)
@@ -12037,9 +14915,7 @@ mod camera_configuration_supervisor_tests {
                 native_instruments::CapturedDisplaySettings::default()
             ))
         );
-        let mut unsynced = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::NotYetSynced,
-        };
+        let mut unsynced = BenchLifecycle::stopped(PersistedCapture::NotYetSynced);
         assert_eq!(
             unsynced
                 .transition(BenchEvent::CapturesChanged(captured))
@@ -12054,6 +14930,8 @@ mod camera_configuration_supervisor_tests {
         let captured = sample_captured_displays();
         let mut lifecycle = BenchLifecycle::Starting {
             desired: BenchDesired::Off,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
             persisted: PersistedCapture::Present(captured),
         };
         assert_eq!(
@@ -12065,9 +14943,7 @@ mod camera_configuration_supervisor_tests {
                 BenchEffect::SetDisplaysOn,
             ])
         );
-        let mut stopped = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::Present(captured),
-        };
+        let mut stopped = BenchLifecycle::stopped(PersistedCapture::Present(captured));
         assert_eq!(
             stopped
                 .transition(BenchEvent::SetDesired(BenchDesired::Off))
@@ -12128,9 +15004,8 @@ mod camera_configuration_supervisor_tests {
         *supervisor
             .bench_lifecycle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::Empty,
-        };
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            BenchLifecycle::stopped(PersistedCapture::Empty);
         let captured = sample_captured_displays();
         supervisor.sync_persisted_bench_captures(captured);
         let contents =
@@ -12170,9 +15045,9 @@ mod camera_configuration_supervisor_tests {
         *supervisor
             .bench_lifecycle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::from_captures(read_bench_captures(&unique)),
-        };
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::stopped(
+            PersistedCapture::from_captures(read_bench_captures(&unique)),
+        );
         supervisor.sync_persisted_bench_captures(captured);
         let after = std::fs::read_to_string(&unique).expect("read bench captures after sync");
         assert_eq!(before, after);
@@ -12199,9 +15074,8 @@ mod camera_configuration_supervisor_tests {
         *supervisor
             .bench_lifecycle
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::NotYetSynced,
-        };
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            BenchLifecycle::stopped(PersistedCapture::NotYetSynced);
         let captured = sample_captured_displays();
         supervisor.sync_persisted_bench_captures(captured);
         let contents =
@@ -12228,9 +15102,7 @@ mod camera_configuration_supervisor_tests {
     #[test]
     fn bench_lifecycle_lenient_completions_absorbed_in_every_state() {
         let captured = sample_captured_displays();
-        let mut stopped = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::Empty,
-        };
+        let mut stopped = BenchLifecycle::stopped(PersistedCapture::Empty);
         assert_eq!(
             stopped
                 .transition(BenchEvent::CommandCompleted)
@@ -12256,6 +15128,7 @@ mod camera_configuration_supervisor_tests {
                 message,
                 desired,
                 persisted,
+                ..
             } => {
                 assert_eq!(message, "boom");
                 assert_eq!(*desired, BenchDesired::Off);
@@ -12265,6 +15138,8 @@ mod camera_configuration_supervisor_tests {
         }
         let mut starting = BenchLifecycle::Starting {
             desired: BenchDesired::On,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
             persisted: PersistedCapture::Empty,
         };
         assert_eq!(
@@ -12298,6 +15173,8 @@ mod camera_configuration_supervisor_tests {
         let mut failed = BenchLifecycle::Failed {
             message: "first".to_owned(),
             desired: BenchDesired::On,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
             persisted: PersistedCapture::Empty,
         };
         assert_eq!(
@@ -12333,6 +15210,8 @@ mod camera_configuration_supervisor_tests {
     fn bench_lifecycle_recording_finished_undarkened_cases() {
         let mut lifecycle = BenchLifecycle::Starting {
             desired: BenchDesired::On,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
             persisted: PersistedCapture::Empty,
         };
         lifecycle
@@ -12373,9 +15252,7 @@ mod camera_configuration_supervisor_tests {
                 .transition(BenchEvent::RecordingFinishedUndarkened)
                 .is_err()
         );
-        let mut stopped = BenchLifecycle::Stopped {
-            persisted: PersistedCapture::Empty,
-        };
+        let mut stopped = BenchLifecycle::stopped(PersistedCapture::Empty);
         assert!(
             stopped
                 .transition(BenchEvent::RecordingFinishedUndarkened)
@@ -12404,5 +15281,1953 @@ mod camera_configuration_supervisor_tests {
             native_instruments::InstrumentDisplayState::Unknown,
             native_instruments::InstrumentDisplayState::Unknown,
         );
+    }
+
+    struct StatefulWavegenLink {
+        writes: Arc<Mutex<Vec<String>>>,
+        function: String,
+        frequency: String,
+        voltage: String,
+        offset: String,
+        phase: String,
+        output_on: bool,
+        sync_on: bool,
+        display_on: bool,
+        fail_display_off: bool,
+    }
+
+    impl StatefulWavegenLink {
+        fn new(writes: Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                writes,
+                function: "SINusoid".to_owned(),
+                frequency: "0.5".to_owned(),
+                voltage: "0.36".to_owned(),
+                offset: "0.18".to_owned(),
+                phase: "0".to_owned(),
+                output_on: false,
+                sync_on: false,
+                display_on: true,
+                fail_display_off: false,
+            }
+        }
+    }
+
+    impl native_instruments::InstrumentLink for StatefulWavegenLink {
+        fn query(&mut self, command: &str) -> Result<String, native_instruments::InstrumentError> {
+            match command {
+                "*IDN?" => Ok("Keysight Technologies,33521A,MY50002254,1.0".to_owned()),
+                "FUNCtion?" => Ok(self.function.clone()),
+                "FREQuency?" => Ok(self.frequency.clone()),
+                "VOLTage?" => Ok(self.voltage.clone()),
+                "VOLTage:OFFSet?" => Ok(self.offset.clone()),
+                "PHASe?" => Ok(self.phase.clone()),
+                "OUTPut?" => Ok(if self.output_on { "1" } else { "0" }.to_owned()),
+                "OUTPut:SYNC?" => Ok(if self.sync_on { "1" } else { "0" }.to_owned()),
+                "DISPlay?" => Ok(if self.display_on { "1" } else { "0" }.to_owned()),
+                "SYSTem:ERRor?" => Ok("+0,No error".to_owned()),
+                other => Err(native_instruments::InstrumentError::BulkIn {
+                    context: "unexpected wavegen query".to_owned(),
+                    source: other.to_owned(),
+                }),
+            }
+        }
+
+        fn write(&mut self, command: &str) -> Result<(), native_instruments::InstrumentError> {
+            self.writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(command.to_owned());
+            if command == "*CLS" {
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("DISPlay ") {
+                if value == "OFF" && self.fail_display_off {
+                    return Err(native_instruments::InstrumentError::BulkOut {
+                        context: "injected wavegen display failure".to_owned(),
+                        source: "display command rejected".to_owned(),
+                    });
+                }
+                self.display_on = value.eq_ignore_ascii_case("ON") || value == "1";
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("FUNCtion ") {
+                self.function = value.to_owned();
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("FREQuency ") {
+                self.frequency = value.to_owned();
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("VOLTage:OFFSet ") {
+                self.offset = value.to_owned();
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("VOLTage ") {
+                self.voltage = value.to_owned();
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("PHASe ") {
+                self.phase = value.to_owned();
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("OUTPut:SYNC ") {
+                self.sync_on = value.eq_ignore_ascii_case("ON") || value == "1";
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix("OUTPut ") {
+                self.output_on = value.eq_ignore_ascii_case("ON") || value == "1";
+                return Ok(());
+            }
+            Ok(())
+        }
+    }
+
+    struct StatefulScopeLink {
+        writes: Arc<Mutex<Vec<String>>>,
+        ch4_display_on: bool,
+        ch4_scale: String,
+        ch4_coupling: String,
+        timebase_scale: String,
+        waveform_intensity: u64,
+        labels_on: bool,
+        fail_display_off: bool,
+        fail_scale_readback: bool,
+    }
+
+    impl StatefulScopeLink {
+        fn new(writes: Arc<Mutex<Vec<String>>>) -> Self {
+            Self {
+                writes,
+                ch4_display_on: true,
+                ch4_scale: "0.2".to_owned(),
+                ch4_coupling: "DC".to_owned(),
+                timebase_scale: "0.5".to_owned(),
+                waveform_intensity: 75,
+                labels_on: true,
+                fail_display_off: false,
+                fail_scale_readback: false,
+            }
+        }
+    }
+
+    impl native_instruments::InstrumentLink for StatefulScopeLink {
+        fn query(&mut self, command: &str) -> Result<String, native_instruments::InstrumentError> {
+            match command {
+                "*IDN?" => Ok("Keysight Technologies,DSO-X 2024A,MY51290250,1.0".to_owned()),
+                ":CHANnel4:DISPlay?" => Ok(if self.ch4_display_on { "1" } else { "0" }.to_owned()),
+                ":CHANnel4:SCALe?" => {
+                    if self.fail_scale_readback {
+                        Ok("9.9".to_owned())
+                    } else {
+                        Ok(self.ch4_scale.clone())
+                    }
+                }
+                ":CHANnel4:COUPling?" => Ok(self.ch4_coupling.clone()),
+                ":TIMebase:SCALe?" => Ok(self.timebase_scale.clone()),
+                ":DISPlay:INTensity:WAVeform?" => Ok(self.waveform_intensity.to_string()),
+                ":DISPlay:LABel?" => Ok(if self.labels_on { "1" } else { "0" }.to_owned()),
+                other => Err(native_instruments::InstrumentError::BulkIn {
+                    context: "unexpected scope query".to_owned(),
+                    source: other.to_owned(),
+                }),
+            }
+        }
+
+        fn write(&mut self, command: &str) -> Result<(), native_instruments::InstrumentError> {
+            self.writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(command.to_owned());
+            if let Some(value) = command.strip_prefix(":DISPlay:INTensity:WAVeform ") {
+                if value == "0" && self.fail_display_off {
+                    return Err(native_instruments::InstrumentError::BulkOut {
+                        context: "injected scope display failure".to_owned(),
+                        source: "intensity command rejected".to_owned(),
+                    });
+                }
+                self.waveform_intensity = value.parse().unwrap_or(self.waveform_intensity);
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix(":DISPlay:LABel ") {
+                self.labels_on = value.eq_ignore_ascii_case("ON") || value == "1";
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix(":CHANnel4:DISPlay ") {
+                self.ch4_display_on = value.eq_ignore_ascii_case("ON") || value == "1";
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix(":CHANnel4:SCALe ") {
+                self.ch4_scale = value.to_owned();
+                return Ok(());
+            }
+            if let Some(value) = command.strip_prefix(":TIMebase:SCALe ") {
+                self.timebase_scale = value.to_owned();
+                return Ok(());
+            }
+            Ok(())
+        }
+    }
+
+    fn install_test_bench_standby(
+        supervisor: &Supervisor,
+        instruments: native_instruments::BenchInstruments,
+        receiver: Receiver<native_instruments::BenchInstrumentsUpdate>,
+    ) {
+        *supervisor
+            .bench_lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Active {
+            handle: instruments,
+            desired: BenchDesired::Off,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
+            stage_submission: BenchStageSubmission::Idle,
+            display_reconcile: DisplayReconcileState::Idle,
+            recording: BenchRecordingPhase::Standby,
+            persisted: PersistedCapture::Empty,
+            last_failure: None,
+            watermark: BenchUpdateWatermark::new(),
+        };
+        *supervisor
+            .bench_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(receiver);
+    }
+
+    fn wait_for_preparation_settled(supervisor: &Supervisor) -> RecordingPreparationSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = supervisor.advance_recording_preparation();
+            if !state.is_active() {
+                return state;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for preparation to settle; stuck in {state:?}"
+            );
+            let mut receiver = supervisor
+                .bench_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(rx) = receiver.as_mut() {
+                let received = rx.recv_timeout(Duration::from_millis(50)).is_ok();
+                drop(receiver);
+                if received {
+                    supervisor.bench_record_event(BenchEvent::UpdateObserved);
+                }
+            } else {
+                drop(receiver);
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    fn preparation_context(
+        harness: &CalibratedRecordingHarness,
+        destination: &str,
+    ) -> RecordingPreparationContext {
+        RecordingPreparationContext {
+            destination: destination.to_owned(),
+            accumulation_ms: 50,
+            recording_context: harness.context.clone(),
+        }
+    }
+
+    #[test]
+    fn bench_lifecycle_setup_transitions_accept_valid_and_reject_invalid() {
+        let preset = native_instruments::BenchPreset::default();
+        let mut invalid_preset = preset;
+        invalid_preset.wavegen.amplitude_vpp = 0.0;
+        let mut lifecycle = BenchLifecycle::stopped(PersistedCapture::Empty);
+        assert!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Stage {
+                    targets: native_instruments::BenchInstrumentTargets::None,
+                    preset,
+                }))
+                .is_err()
+        );
+        assert!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Stage {
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset: invalid_preset,
+                }))
+                .is_err()
+        );
+        assert!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Arm {
+                    request_id: 0,
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                }))
+                .is_err()
+        );
+        assert!(
+            lifecycle
+                .transition(BenchEvent::ArmSubmitted {
+                    request_id: 1,
+                    generation: 1,
+                })
+                .is_err()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Stage {
+                    targets: native_instruments::BenchInstrumentTargets::ScopeOnly,
+                    preset: invalid_preset,
+                }))
+                .expect("scope-only setup ignores disabled invalid wavegen fields"),
+            BenchTransitionEffects::one(BenchEffect::SpawnStart)
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetDesired(BenchDesired::On))
+                .expect("enable displays while starting"),
+            BenchTransitionEffects::none()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Arm {
+                    request_id: 3,
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                }))
+                .expect("update starting setup to arm"),
+            BenchTransitionEffects::none()
+        );
+        let installed = lifecycle
+            .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+            .expect("install with arm and displays on");
+        assert_eq!(
+            installed,
+            BenchTransitionEffects::many(vec![
+                BenchEffect::ArmForRecording {
+                    request_id: 3,
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                },
+                BenchEffect::SetDisplaysOff,
+            ])
+        );
+        assert!(
+            lifecycle
+                .transition(BenchEvent::ArmSubmitted {
+                    request_id: 99,
+                    generation: 1,
+                })
+                .is_err()
+        );
+        assert!(
+            lifecycle
+                .transition(BenchEvent::ArmSubmitted {
+                    request_id: 3,
+                    generation: 0,
+                })
+                .is_err()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::ArmSubmitted {
+                    request_id: 3,
+                    generation: 7,
+                })
+                .expect("matching arm submission accepted"),
+            BenchTransitionEffects::none()
+        );
+        assert!(
+            lifecycle
+                .transition(BenchEvent::ArmSubmitted {
+                    request_id: 3,
+                    generation: 7,
+                })
+                .is_err()
+        );
+        lifecycle
+            .transition(BenchEvent::RecordingStarted)
+            .expect("recording starts");
+        assert!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Stage {
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                }))
+                .is_err()
+        );
+        assert!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Arm {
+                    request_id: 4,
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                }))
+                .is_err()
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::RecordingFinished)
+                .expect("recording finishes without staging or disarming"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
+        );
+        assert_eq!(
+            lifecycle.setup(),
+            BenchSetupDesired::Arm {
+                request_id: 3,
+                targets: native_instruments::BenchInstrumentTargets::Both,
+                preset,
+            }
+        );
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::SetSetup(BenchSetupDesired::Off { preset }))
+                .expect("turning setup off never emits hardware writes"),
+            BenchTransitionEffects::none()
+        );
+    }
+
+    #[test]
+    fn recording_preparation_transition_table_enforces_safety_order() {
+        let context = RecordingPreparationContext {
+            destination: "trial.mcap".to_owned(),
+            accumulation_ms: 50,
+            recording_context: calibrated_recording_context(),
+        };
+        let full_plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: true,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(15);
+        let mut prep = RecordingPreparation::Idle;
+        assert!(
+            prep.transition(RecordingPreparationEvent::Complete)
+                .is_err()
+        );
+        assert!(
+            prep.transition(RecordingPreparationEvent::Cancel {
+                message: "nope".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            prep.transition(RecordingPreparationEvent::Fail {
+                message: "nope".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            prep.transition(RecordingPreparationEvent::StartArming {
+                context: context.clone(),
+                plan: full_plan,
+                generation: BenchArmToken::AwaitingSubmission { request_id: 1 },
+                deadline,
+            })
+            .is_err()
+        );
+        prep.transition(RecordingPreparationEvent::StartCalibrating {
+            context: context.clone(),
+            plan: full_plan,
+            calibration_started_at: now,
+            deadline,
+        })
+        .expect("idle -> calibrating");
+        assert!(
+            prep.transition(RecordingPreparationEvent::AdvanceToArming {
+                generation: BenchArmToken::AwaitingSubmission { request_id: 1 },
+                deadline,
+            })
+            .is_err()
+        );
+        assert!(
+            prep.transition(RecordingPreparationEvent::Complete)
+                .is_err()
+        );
+        assert!(prep.transition(RecordingPreparationEvent::Reset).is_err());
+        prep.transition(RecordingPreparationEvent::AdvanceToDarkening { deadline })
+            .expect("calibrating -> darkening");
+        assert!(
+            prep.transition(RecordingPreparationEvent::Complete)
+                .is_err()
+        );
+        prep.transition(RecordingPreparationEvent::AdvanceToArming {
+            generation: BenchArmToken::AwaitingSubmission { request_id: 1 },
+            deadline,
+        })
+        .expect("darkening -> arming");
+        assert!(
+            prep.transition(RecordingPreparationEvent::Complete)
+                .is_err()
+        );
+        assert!(
+            prep.transition(RecordingPreparationEvent::RecordArmGeneration {
+                request_id: 2,
+                generation: 1,
+            })
+            .is_err()
+        );
+        prep.transition(RecordingPreparationEvent::RecordArmGeneration {
+            request_id: 1,
+            generation: 5,
+        })
+        .expect("record arm generation");
+        prep.transition(RecordingPreparationEvent::Complete)
+            .expect("arming -> idle");
+        assert_eq!(prep.stage(), RecordingPreparationStage::Idle);
+    }
+
+    #[test]
+    fn prepared_recording_camera_not_ready_aborts_with_zero_instrument_writes() {
+        let harness = CalibratedRecordingHarness::new();
+        {
+            let mut snapshot = harness.supervisor.inner.lock().unwrap();
+            snapshot.camera_ready = false;
+        }
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        let error = harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "no-cam.mcap"), plan)
+            .expect_err("unready camera must fail immediately");
+        assert!(error.contains("active camera"), "{error}");
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+        assert!(harness.receiver.try_recv().is_err());
+        assert_eq!(
+            harness.supervisor.recording_preparation(),
+            RecordingPreparationSnapshot::Idle
+        );
+    }
+
+    #[test]
+    fn prepared_recording_calibration_failure_aborts_before_darkening_or_wavegen_arming() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: true,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "cal-fail.mcap"), plan)
+            .expect("calibration stage starts");
+        assert_eq!(
+            harness.supervisor.recording_preparation().stage(),
+            RecordingPreparationStage::CalibratingHotPixels
+        );
+        assert!(matches!(
+            harness.receiver.try_recv(),
+            Ok(Control::HotPixelBaseline(_, _))
+        ));
+        harness.accept_report(1, &[]);
+        let settled = harness.supervisor.advance_recording_preparation();
+        assert!(matches!(
+            settled,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::CalibratingHotPixels,
+                ..
+            }
+        ));
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn prepared_recording_display_failure_aborts_before_wavegen_arming() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let mut scope_link = StatefulScopeLink::new(Arc::clone(&scope_writes));
+        scope_link.fail_display_off = true;
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(scope_link)),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        let _ = harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "disp-fail.mcap"), plan);
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert!(matches!(
+            settled,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::DarkeningDisplays,
+                ..
+            }
+        ));
+        let writes = wavegen_writes.lock().unwrap().clone();
+        assert!(
+            !writes.iter().any(|cmd| cmd.starts_with("OUTPut")
+                || cmd.starts_with("FUNCtion")
+                || cmd.starts_with("VOLTage")
+                || cmd.starts_with("FREQuency")),
+            "wavegen must never be configured or energized when display darkening fails: {writes:?}"
+        );
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn prepared_recording_scope_missing_with_both_aborts_without_activating_wavegen() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            None,
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        let _ = harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "scope-miss.mcap"), plan);
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert!(matches!(
+            settled,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::ArmingBench,
+                ..
+            }
+        ));
+        assert!(
+            wavegen_writes.lock().unwrap().is_empty(),
+            "missing scope under Both must cause zero wavegen writes: {:?}",
+            wavegen_writes.lock().unwrap()
+        );
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn prepared_recording_scope_readback_failure_with_both_aborts_without_activating_wavegen() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let mut scope_link = StatefulScopeLink::new(Arc::clone(&scope_writes));
+        scope_link.fail_scale_readback = true;
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(scope_link)),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        let _ = harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "scope-bad.mcap"), plan);
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert!(matches!(
+            settled,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::ArmingBench,
+                ..
+            }
+        ));
+        assert!(
+            wavegen_writes.lock().unwrap().is_empty(),
+            "failed scope verification under Both must cause zero wavegen writes: {:?}",
+            wavegen_writes.lock().unwrap()
+        );
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn prepared_recording_independent_targets_work_without_disabled_sections() {
+        let mut wavegen_only_preset = native_instruments::BenchPreset::default();
+        wavegen_only_preset.scope.ch4_scale_v_per_div = -1.0;
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            None,
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::WavegenOnly,
+            preset: wavegen_only_preset,
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "wg-only.mcap"), plan)
+            .expect("WavegenOnly must not require scope or valid scope preset");
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert_eq!(settled, RecordingPreparationSnapshot::Idle);
+        assert!(matches!(
+            harness.receiver.try_recv(),
+            Ok(Control::StartRecording(_))
+        ));
+        assert!(
+            wavegen_writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| cmd == "OUTPut ON")
+        );
+
+        let mut scope_only_preset = native_instruments::BenchPreset::default();
+        scope_only_preset.wavegen.amplitude_vpp = 0.0;
+        let harness = CalibratedRecordingHarness::new();
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            None,
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::ScopeOnly,
+            preset: scope_only_preset,
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "scope-only.mcap"), plan)
+            .expect("ScopeOnly must not require wavegen or valid wavegen preset");
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert_eq!(settled, RecordingPreparationSnapshot::Idle);
+        assert!(matches!(
+            harness.receiver.try_recv(),
+            Ok(Control::StartRecording(_))
+        ));
+        assert!(
+            scope_writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cmd| cmd.starts_with(":CHANnel4:SCALe "))
+        );
+
+        let harness = CalibratedRecordingHarness::new();
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::None,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "none-only.mcap"), plan)
+            .expect("None target starts recording immediately");
+        assert_eq!(
+            harness.supervisor.recording_preparation(),
+            RecordingPreparationSnapshot::Idle
+        );
+        assert!(matches!(
+            harness.receiver.try_recv(),
+            Ok(Control::StartRecording(_))
+        ));
+    }
+
+    #[test]
+    fn prepared_recording_darkens_arms_starts_and_stop_keeps_wavegen_output_on() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset,
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "full-flow.mcap"), plan)
+            .expect("prepared recording starts");
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert_eq!(settled, RecordingPreparationSnapshot::Idle);
+        assert!(matches!(
+            harness.receiver.try_recv(),
+            Ok(Control::StartRecording(_))
+        ));
+        let writes_before_restore = wavegen_writes.lock().unwrap().clone();
+        let display_off_pos = writes_before_restore
+            .iter()
+            .position(|cmd| cmd == "DISPlay OFF")
+            .expect("wavegen display must darken");
+        let output_on_pos = writes_before_restore
+            .iter()
+            .position(|cmd| cmd == "OUTPut ON")
+            .expect("wavegen must arm");
+        assert!(
+            display_off_pos < output_on_pos,
+            "displays must darken strictly before wavegen arms: {writes_before_restore:?}"
+        );
+        let writes_count_at_start = writes_before_restore.len();
+        harness.supervisor.restore_bench_displays_after_recording();
+        wait_for_bench_state(
+            &harness.supervisor,
+            native_instruments::InstrumentDisplayState::Unknown,
+            native_instruments::InstrumentDisplayState::Unknown,
+        );
+        let post_restore_writes = wavegen_writes.lock().unwrap()[writes_count_at_start..].to_vec();
+        assert!(
+            post_restore_writes.iter().any(|cmd| cmd == "DISPlay ON"),
+            "displays must restore after recording: {post_restore_writes:?}"
+        );
+        assert!(
+            !post_restore_writes.iter().any(|cmd| cmd == "OUTPut OFF"),
+            "stop recording must keep wavegen output ON: {post_restore_writes:?}"
+        );
+        assert!(matches!(
+            harness.supervisor.bench_state().wavegen_setup,
+            native_instruments::InstrumentSetupState::Armed { .. }
+        ));
+        {
+            let mut snapshot = harness.supervisor.inner.lock().unwrap();
+            snapshot.recording_context_locked = false;
+        }
+        let writes_before_retry = wavegen_writes.lock().unwrap().len();
+        harness.supervisor.retry_bench_setup();
+        wait_for_bench_state(
+            &harness.supervisor,
+            native_instruments::InstrumentDisplayState::DarkConfirmed,
+            native_instruments::InstrumentDisplayState::BlankedConfirmed,
+        );
+        let retry_writes = wavegen_writes.lock().unwrap()[writes_before_retry..].to_vec();
+        assert!(
+            !retry_writes.iter().any(|cmd| cmd.starts_with("OUTPut")
+                || cmd.starts_with("FUNCtion")
+                || cmd.starts_with("VOLTage")
+                || cmd.starts_with("FREQuency")),
+            "USB recheck after stop must not disarm output: {retry_writes:?}"
+        );
+        let writes_before_reconcile = wavegen_writes.lock().unwrap().len();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+        wait_for_bench_state(
+            &harness.supervisor,
+            native_instruments::InstrumentDisplayState::DarkConfirmed,
+            native_instruments::InstrumentDisplayState::BlankedConfirmed,
+        );
+        let reconcile_writes = wavegen_writes.lock().unwrap()[writes_before_reconcile..].to_vec();
+        assert!(
+            !reconcile_writes.iter().any(|cmd| cmd.starts_with("OUTPut")
+                || cmd.starts_with("FUNCtion")
+                || cmd.starts_with("VOLTage")
+                || cmd.starts_with("FREQuency")),
+            "re-calling set_bench_auto_setup while armed must only reconcile displays and keep output on: {reconcile_writes:?}"
+        );
+        assert!(matches!(
+            harness.supervisor.bench_state().wavegen_setup,
+            native_instruments::InstrumentSetupState::Armed { .. }
+        ));
+    }
+
+    #[test]
+    fn prepared_recording_cancellation_timeout_and_concurrent_start_rejection() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        assert!(harness.supervisor.cancel_recording_preparation().is_err());
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: true,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "cancel-me.mcap"), plan)
+            .expect("start calibrating");
+        let rejected = harness
+            .supervisor
+            .start_recording("manual.mcap".to_owned(), 50)
+            .expect_err("manual start_recording must reject during active preparation");
+        assert!(
+            rejected.contains("Recording preparation is active"),
+            "{rejected}"
+        );
+        harness
+            .supervisor
+            .cancel_recording_preparation()
+            .expect("cancel active preparation");
+        assert!(matches!(
+            harness.supervisor.recording_preparation(),
+            RecordingPreparationSnapshot::Cancelled {
+                stage: RecordingPreparationStage::CalibratingHotPixels,
+                ..
+            }
+        ));
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+
+        let harness = CalibratedRecordingHarness::new();
+        *harness.supervisor.recording_preparation.lock().unwrap() =
+            RecordingPreparation::DarkeningDisplays {
+                context: preparation_context(&harness, "timeout-dark.mcap"),
+                plan: RecordingPreparationPlan {
+                    calibrate_hot_pixels: false,
+                    darken_displays: true,
+                    instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset: native_instruments::BenchPreset::default(),
+                },
+                deadline: Instant::now() - Duration::from_secs(1),
+            };
+        *harness.supervisor.bench_lifecycle.lock().unwrap() = BenchLifecycle::Starting {
+            desired: BenchDesired::On,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
+            persisted: PersistedCapture::Empty,
+        };
+        let timed_out = harness.supervisor.advance_recording_preparation();
+        assert!(matches!(
+            timed_out,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::DarkeningDisplays,
+                ..
+            }
+        ));
+        assert!(harness.receiver.try_recv().is_err());
+
+        let harness = CalibratedRecordingHarness::new();
+        *harness.supervisor.recording_preparation.lock().unwrap() =
+            RecordingPreparation::ArmingBench {
+                context: preparation_context(&harness, "timeout-arm.mcap"),
+                plan: RecordingPreparationPlan {
+                    calibrate_hot_pixels: false,
+                    darken_displays: false,
+                    instrument_targets: native_instruments::BenchInstrumentTargets::WavegenOnly,
+                    preset: native_instruments::BenchPreset::default(),
+                },
+                generation: BenchArmToken::AwaitingSubmission { request_id: 1 },
+                deadline: Instant::now() - Duration::from_secs(1),
+            };
+        *harness.supervisor.bench_lifecycle.lock().unwrap() = BenchLifecycle::Starting {
+            desired: BenchDesired::Off,
+            setup: BenchSetupDesired::Arm {
+                request_id: 1,
+                targets: native_instruments::BenchInstrumentTargets::WavegenOnly,
+                preset: native_instruments::BenchPreset::default(),
+            },
+            arm_submission: BenchArmSubmission::Pending { request_id: 1 },
+            persisted: PersistedCapture::Empty,
+        };
+        let timed_out = harness.supervisor.advance_recording_preparation();
+        assert!(matches!(
+            timed_out,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::ArmingBench,
+                ..
+            }
+        ));
+        assert!(harness.receiver.try_recv().is_err());
+
+        let harness = CalibratedRecordingHarness::new();
+        *harness.supervisor.recording_preparation.lock().unwrap() =
+            RecordingPreparation::DarkeningDisplays {
+                context: preparation_context(&harness, "stop-me.mcap"),
+                plan: RecordingPreparationPlan {
+                    calibrate_hot_pixels: false,
+                    darken_displays: true,
+                    instrument_targets: native_instruments::BenchInstrumentTargets::None,
+                    preset: native_instruments::BenchPreset::default(),
+                },
+                deadline: Instant::now() + Duration::from_secs(15),
+            };
+        harness.supervisor.stop();
+        assert!(matches!(
+            harness.supervisor.recording_preparation(),
+            RecordingPreparationSnapshot::Cancelled {
+                stage: RecordingPreparationStage::DarkeningDisplays,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_off() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+        assert_eq!(
+            harness.supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::Both
+        );
+        assert!(harness.supervisor.bench_auto_setup_enabled());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while harness.supervisor.bench_state().setup_generation < 1 {
+            assert!(Instant::now() < deadline, "stage setup timed out");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let state = harness.supervisor.bench_state();
+        assert_eq!(
+            state.applied_targets,
+            native_instruments::BenchInstrumentTargets::Both
+        );
+        assert!(matches!(
+            state.wavegen_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        ));
+        assert!(matches!(
+            state.scope_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        ));
+        let writes_before_off = wavegen_writes.lock().unwrap().len();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::None, preset);
+        assert_eq!(
+            harness.supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::None
+        );
+        assert!(!harness.supervisor.bench_auto_setup_enabled());
+        thread::sleep(Duration::from_millis(20));
+        assert_eq!(wavegen_writes.lock().unwrap().len(), writes_before_off);
+    }
+
+    #[test]
+    fn prepared_recording_unreachable_displays_abort_before_wavegen_arming() {
+        let harness = CalibratedRecordingHarness::new();
+        let (instruments, updates) =
+            native_instruments::BenchInstruments::start_with_links(None, None);
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        let _ = harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "unreach-disp.mcap"), plan);
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert!(matches!(
+            settled,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::DarkeningDisplays,
+                ..
+            }
+        ));
+        assert_eq!(harness.supervisor.bench_state().setup_generation, 0);
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn prepared_recording_orders_calibration_then_darkening_then_arming_then_recording() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: true,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "three-stage.mcap"), plan)
+            .expect("full three-stage preparation starts");
+        assert_eq!(
+            harness.supervisor.snapshot().recording_preparation.stage(),
+            RecordingPreparationStage::CalibratingHotPixels
+        );
+        next_hot_pixel_control(
+            &harness.receiver,
+            capture_protocol::wire::CommandKind::StartHotPixelBaseline,
+        );
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+
+        harness.accept_completed_baseline();
+        assert_eq!(
+            harness.supervisor.advance_recording_preparation().stage(),
+            RecordingPreparationStage::CalibratingHotPixels
+        );
+        let _apply = next_configuration_control(&harness.receiver);
+        harness.acknowledge_mask_apply();
+        assert_eq!(
+            harness.supervisor.advance_recording_preparation().stage(),
+            RecordingPreparationStage::CalibratingHotPixels
+        );
+        let _reopen = next_configuration_control(&harness.receiver);
+        harness.acknowledge_reopen();
+        assert_eq!(
+            harness.supervisor.advance_recording_preparation().stage(),
+            RecordingPreparationStage::CalibratingHotPixels
+        );
+        let verification_generation = next_hot_pixel_control(
+            &harness.receiver,
+            capture_protocol::wire::CommandKind::StartHotPixelBaseline,
+        );
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+
+        harness.accept_report(verification_generation, &[]);
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert_eq!(settled, RecordingPreparationSnapshot::Idle);
+        assert!(
+            harness
+                .supervisor
+                .snapshot()
+                .hot_pixel_calibration
+                .is_current()
+        );
+        let (destination, accumulation_ms, context) = next_recording_start(&harness.receiver);
+        assert_eq!(destination, "three-stage.mcap");
+        assert_eq!(accumulation_ms, 50);
+        assert_eq!(context, harness.context);
+        let writes = wavegen_writes.lock().unwrap().clone();
+        let display_off_pos = writes
+            .iter()
+            .position(|cmd| cmd == "DISPlay OFF")
+            .expect("displays must darken");
+        let output_on_pos = writes
+            .iter()
+            .position(|cmd| cmd == "OUTPut ON")
+            .expect("wavegen must arm");
+        assert!(display_off_pos < output_on_pos, "{writes:?}");
+    }
+
+    #[test]
+    fn prepared_recording_context_change_mid_calibration_aborts_before_bench_writes() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: true,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "ctx-change.mcap"), plan)
+            .expect("calibration starts");
+        let _baseline = next_hot_pixel_control(
+            &harness.receiver,
+            capture_protocol::wire::CommandKind::StartHotPixelBaseline,
+        );
+        let mut altered = harness.context.clone();
+        altered.skin_sample =
+            recording_context::ContextValue::Known("mutated during calibration".to_owned());
+        harness
+            .supervisor
+            .update_recording_context(altered)
+            .expect("context update while idle");
+        let settled = harness.supervisor.advance_recording_preparation();
+        assert!(matches!(
+            settled,
+            RecordingPreparationSnapshot::Failed {
+                stage: RecordingPreparationStage::CalibratingHotPixels,
+                ..
+            }
+        ));
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+        while let Ok(control) = harness.receiver.try_recv() {
+            assert!(
+                !matches!(control, Control::StartRecording(_)),
+                "must never start recording after context mutation"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_worker_update_does_not_forward_empty_captures_over_seeded_state() {
+        let mut forwarder = WorkerCaptureForwarder::new();
+        assert!(!forwarder.accepts_captures());
+        assert!(forwarder.accepts_captures());
+        assert!(forwarder.accepts_captures());
+        let captured = sample_captured_displays();
+        let mut lifecycle = BenchLifecycle::Starting {
+            desired: BenchDesired::Off,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
+            persisted: PersistedCapture::Present(captured),
+        };
+        lifecycle
+            .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+            .expect("install with seeded captures");
+        assert_eq!(lifecycle.persisted(), PersistedCapture::Present(captured));
+    }
+
+    #[test]
+    fn retry_bench_setup_without_targets_keeps_stopped_state() {
+        let supervisor = Supervisor::new();
+        let preset = native_instruments::BenchPreset::default();
+        {
+            let mut lifecycle = supervisor.bench_lifecycle.lock().unwrap();
+            *lifecycle = BenchLifecycle::Stopped {
+                persisted: PersistedCapture::Empty,
+                setup_preset: preset,
+            };
+        }
+        supervisor.retry_bench_setup();
+        {
+            let lifecycle = supervisor.bench_lifecycle.lock().unwrap();
+            assert!(matches!(&*lifecycle, BenchLifecycle::Stopped { .. }));
+        }
+        assert_eq!(
+            supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::None
+        );
+        assert_eq!(supervisor.bench_setup_preset(), preset);
+    }
+
+    #[test]
+    fn retry_bench_setup_from_failed_reenters_stage_setup() {
+        let supervisor = Supervisor::new();
+        supervisor.suppress_bench_spawn_for_test();
+        let preset = native_instruments::BenchPreset::default();
+        {
+            let mut lifecycle = supervisor.bench_lifecycle.lock().unwrap();
+            *lifecycle = BenchLifecycle::Failed {
+                message: "bench instruments start failed".to_owned(),
+                desired: BenchDesired::Off,
+                setup: BenchSetupDesired::Stage {
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                },
+                arm_submission: BenchArmSubmission::Idle,
+                persisted: PersistedCapture::Empty,
+            };
+        }
+        supervisor.retry_bench_setup();
+        assert_eq!(
+            supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::Both
+        );
+        assert!(supervisor.bench_setup_preset().approx_eq(&preset));
+        {
+            let lifecycle = supervisor.bench_lifecycle.lock().unwrap();
+            assert!(
+                matches!(
+                    &*lifecycle,
+                    BenchLifecycle::Starting {
+                        setup: BenchSetupDesired::Stage {
+                            targets: native_instruments::BenchInstrumentTargets::Both,
+                            ..
+                        },
+                        ..
+                    }
+                ),
+                "retry must spawn stage setup through the existing starting transition"
+            );
+            assert_eq!(
+                lifecycle.setup(),
+                BenchSetupDesired::Stage {
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn retry_bench_setup_active_nonrecording_restages_with_output_off() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+        let staged = wait_for_bench_setup_generation(&harness.supervisor, 1);
+        assert_eq!(
+            staged.applied_targets,
+            native_instruments::BenchInstrumentTargets::Both
+        );
+        assert!(matches!(
+            staged.wavegen_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        ));
+        let generation_before = staged.setup_generation;
+        let mut changed_preset = preset;
+        changed_preset.wavegen.amplitude_vpp = 0.5;
+        {
+            let mut lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            let BenchLifecycle::Active { setup, .. } = &mut *lifecycle else {
+                panic!("active bench lifecycle");
+            };
+            *setup = BenchSetupDesired::Stage {
+                targets: native_instruments::BenchInstrumentTargets::Both,
+                preset: changed_preset,
+            };
+        }
+        let writes_before = wavegen_writes.lock().unwrap().len();
+        harness.supervisor.retry_bench_setup();
+        let retried = wait_for_bench_setup_generation(&harness.supervisor, generation_before + 1);
+        assert!(
+            retried.setup_generation > generation_before,
+            "retry must issue a fresh stage generation"
+        );
+        assert!(matches!(
+            retried.wavegen_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        ));
+        assert!(matches!(
+            retried.scope_setup,
+            native_instruments::InstrumentSetupState::Staged { .. }
+        ));
+        let retry_writes = wavegen_writes.lock().unwrap()[writes_before..].to_vec();
+        assert!(
+            retry_writes.iter().any(|command| command == "OUTPut OFF"),
+            "retry must re-stage with output off: {retry_writes:?}"
+        );
+        assert!(
+            !retry_writes.iter().any(|command| command == "OUTPut ON"),
+            "retry must not activate the waveform generator: {retry_writes:?}"
+        );
+    }
+
+    #[test]
+    fn retry_bench_setup_leaves_starting_and_darkened_recording_untouched() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let preset = native_instruments::BenchPreset::default();
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        {
+            let mut lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            *lifecycle = BenchLifecycle::Starting {
+                desired: BenchDesired::Off,
+                setup: BenchSetupDesired::Stage {
+                    targets: native_instruments::BenchInstrumentTargets::Both,
+                    preset,
+                },
+                arm_submission: BenchArmSubmission::Idle,
+                persisted: PersistedCapture::Empty,
+            };
+        }
+        harness.supervisor.retry_bench_setup();
+        {
+            let lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            assert!(matches!(
+                &*lifecycle,
+                BenchLifecycle::Starting {
+                    setup: BenchSetupDesired::Stage {
+                        targets: native_instruments::BenchInstrumentTargets::Both,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        {
+            let mut lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            let BenchLifecycle::Active {
+                desired,
+                setup,
+                arm_submission,
+                recording,
+                ..
+            } = &mut *lifecycle
+            else {
+                panic!("installed active lifecycle");
+            };
+            *desired = BenchDesired::On;
+            *setup = BenchSetupDesired::Stage {
+                targets: native_instruments::BenchInstrumentTargets::Both,
+                preset,
+            };
+            *arm_submission = BenchArmSubmission::Idle;
+            *recording = BenchRecordingPhase::DarkenedForRecording;
+        }
+        harness.supervisor.retry_bench_setup();
+        {
+            let lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            assert!(matches!(
+                &*lifecycle,
+                BenchLifecycle::Active {
+                    recording: BenchRecordingPhase::DarkenedForRecording,
+                    setup: BenchSetupDesired::Stage {
+                        targets: native_instruments::BenchInstrumentTargets::Both,
+                        ..
+                    },
+                    ..
+                }
+            ));
+        }
+        wait_for_bench_state(
+            &harness.supervisor,
+            native_instruments::InstrumentDisplayState::DarkConfirmed,
+            native_instruments::InstrumentDisplayState::BlankedConfirmed,
+        );
+        let state = harness.supervisor.bench_state();
+        assert_eq!(state.setup_generation, 0);
+        let display_writes = wavegen_writes.lock().unwrap().clone();
+        assert!(
+            !display_writes
+                .iter()
+                .any(|command| command.starts_with("OUTPut")
+                    || command.starts_with("FUNCtion")
+                    || command.starts_with("VOLTage")
+                    || command.starts_with("FREQuency")),
+            "recording display refresh must not reconfigure or disarm output: {display_writes:?}"
+        );
+    }
+
+    #[test]
+    fn manual_recording_blocks_until_bench_setup_is_armed_for_the_expected_preset() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+        wait_for_bench_setup_generation(&harness.supervisor, 1);
+        let error = harness
+            .supervisor
+            .start_recording("setup-gate.mcap".to_owned(), 50)
+            .expect_err("staged but unarmed setup must block recording");
+        assert!(
+            error.contains("Recording is blocked because the bench setup is not verified."),
+            "{error}"
+        );
+        assert!(error.contains("Waveform generator: staged."), "{error}");
+        assert!(error.contains("Oscilloscope: staged."), "{error}");
+        assert!(!error.contains(';'), "{error}");
+        assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn cancelling_arming_preparation_replaces_pending_arm_with_stage_setup() {
+        let harness = CalibratedRecordingHarness::new();
+        let preset = native_instruments::BenchPreset::default();
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset,
+        };
+        *harness.supervisor.recording_preparation.lock().unwrap() =
+            RecordingPreparation::ArmingBench {
+                context: preparation_context(&harness, "cancel-arm.mcap"),
+                plan,
+                generation: BenchArmToken::AwaitingSubmission { request_id: 9 },
+                deadline: Instant::now() + Duration::from_secs(15),
+            };
+        *harness.supervisor.bench_lifecycle.lock().unwrap() = BenchLifecycle::Starting {
+            desired: BenchDesired::Off,
+            setup: BenchSetupDesired::Arm {
+                request_id: 9,
+                targets: native_instruments::BenchInstrumentTargets::Both,
+                preset,
+            },
+            arm_submission: BenchArmSubmission::Pending { request_id: 9 },
+            persisted: PersistedCapture::Empty,
+        };
+        harness
+            .supervisor
+            .cancel_recording_preparation()
+            .expect("cancel arming preparation");
+        assert!(matches!(
+            harness.supervisor.recording_preparation(),
+            RecordingPreparationSnapshot::Cancelled {
+                stage: RecordingPreparationStage::ArmingBench,
+                ..
+            }
+        ));
+        {
+            let lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            assert!(matches!(
+                &*lifecycle,
+                BenchLifecycle::Starting {
+                    setup: BenchSetupDesired::Stage {
+                        targets: native_instruments::BenchInstrumentTargets::Both,
+                        ..
+                    },
+                    arm_submission: BenchArmSubmission::Idle,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn stopping_recording_after_turning_display_requirement_off_still_restores_displays() {
+        let mut lifecycle = BenchLifecycle::Starting {
+            desired: BenchDesired::On,
+            setup: BenchSetupDesired::default(),
+            arm_submission: BenchArmSubmission::Idle,
+            persisted: PersistedCapture::Empty,
+        };
+        lifecycle
+            .transition(BenchEvent::StartInstalled(spare_bench_handle()))
+            .expect("install active bench");
+        lifecycle
+            .transition(BenchEvent::RecordingStarted)
+            .expect("recording darkens displays");
+        lifecycle
+            .transition(BenchEvent::SetDesired(BenchDesired::Off))
+            .expect("desired flips off during recording");
+        assert_eq!(
+            lifecycle
+                .transition(BenchEvent::RecordingFinished)
+                .expect("recording finish restores darkened displays"),
+            BenchTransitionEffects::one(BenchEffect::SetDisplaysOn)
+        );
+        match lifecycle {
+            BenchLifecycle::Active {
+                desired, recording, ..
+            } => {
+                assert_eq!(desired, BenchDesired::Off);
+                assert_eq!(recording, BenchRecordingPhase::Standby);
+            }
+            other => panic!("expected Active, got {}", other.state_name()),
+        }
+    }
+
+    fn wait_for_next_bench_update(
+        supervisor: &Supervisor,
+    ) -> native_instruments::BenchInstrumentsUpdate {
+        let update = {
+            let mut guard = supervisor
+                .bench_updates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .as_mut()
+                .expect("test bench updates receiver installed")
+                .recv_timeout(Duration::from_secs(2))
+                .expect("bench update event must arrive")
+        };
+        supervisor.bench_record_event(BenchEvent::UpdateObserved);
+        update
+    }
+
+    #[test]
+    fn retry_bench_setup_healthy_after_stop_queries_without_disarming_output() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset,
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "healthy-stop.mcap"), plan)
+            .expect("prepared recording starts");
+        let settled = wait_for_preparation_settled(&harness.supervisor);
+        assert_eq!(settled, RecordingPreparationSnapshot::Idle);
+        let (destination, _, _) = next_recording_start(&harness.receiver);
+        assert_eq!(destination, "healthy-stop.mcap");
+        assert!(
+            wavegen_writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| command == "OUTPut ON")
+        );
+        harness
+            .supervisor
+            .inner
+            .lock()
+            .unwrap()
+            .recording_context_locked = false;
+        let _ = harness.supervisor.bench_state();
+        let writes_before = wavegen_writes.lock().unwrap().len();
+        harness.supervisor.retry_bench_setup();
+        let queried = wait_for_next_bench_update(&harness.supervisor);
+        assert!(matches!(
+            queried.wavegen_setup,
+            native_instruments::InstrumentSetupState::Armed { .. }
+        ));
+        let post_retry_writes = wavegen_writes.lock().unwrap()[writes_before..].to_vec();
+        assert!(
+            post_retry_writes.is_empty(),
+            "healthy USB recheck must only query state: {post_retry_writes:?}"
+        );
+        assert_eq!(
+            harness.supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::Both
+        );
+    }
+
+    #[test]
+    fn retry_bench_setup_coalesces_pending_stage_submission() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        {
+            let mut lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            let BenchLifecycle::Active {
+                setup,
+                stage_submission,
+                ..
+            } = &mut *lifecycle
+            else {
+                panic!("active bench lifecycle");
+            };
+            *setup = BenchSetupDesired::Stage {
+                targets: native_instruments::BenchInstrumentTargets::Both,
+                preset,
+            };
+            *stage_submission = BenchStageSubmission::Submitted { generation: 9 };
+        }
+        harness.supervisor.retry_bench_setup();
+        assert!(wavegen_writes.lock().unwrap().is_empty());
+        assert!(scope_writes.lock().unwrap().is_empty());
+        assert_eq!(harness.supervisor.bench_state().setup_generation, 0);
+    }
+
+    #[test]
+    fn set_bench_auto_setup_off_during_preparation_defers_until_cancellation() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+        wait_for_bench_setup_generation(&harness.supervisor, 1);
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: true,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset,
+        };
+        harness
+            .supervisor
+            .start_prepared_recording(preparation_context(&harness, "deferred-off.mcap"), plan)
+            .expect("calibration preparation starts");
+        let _baseline = next_hot_pixel_control(
+            &harness.receiver,
+            capture_protocol::wire::CommandKind::StartHotPixelBaseline,
+        );
+        harness.supervisor.set_bench_auto_setup(
+            native_instruments::BenchInstrumentTargets::ScopeOnly,
+            preset,
+        );
+        assert_eq!(
+            harness.supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::Both,
+            "nonempty setup changes must also defer during active preparation"
+        );
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::None, preset);
+        assert_eq!(
+            harness.supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::Both,
+            "setup must not mutate underneath active preparation"
+        );
+        harness
+            .supervisor
+            .cancel_recording_preparation()
+            .expect("cancel calibration preparation");
+        assert_eq!(
+            harness.supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::None
+        );
+        assert!(!harness.supervisor.bench_auto_setup_enabled());
+        assert_eq!(harness.supervisor.bench_setup_preset(), preset);
+        harness
+            .supervisor
+            .start_recording("deferred-off.mcap".to_owned(), 50)
+            .expect("deferred off must not block later recording");
+        let mut started = false;
+        while let Ok(control) = harness.receiver.try_recv() {
+            if matches!(control, Control::StartRecording(_)) {
+                started = true;
+            }
+        }
+        assert!(started);
+    }
+
+    #[test]
+    fn set_bench_auto_setup_off_fences_pending_arm_before_clearing_setup() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        let preset = native_instruments::BenchPreset::default();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+        wait_for_bench_setup_generation(&harness.supervisor, 1);
+        {
+            let mut lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            let BenchLifecycle::Active {
+                setup,
+                arm_submission,
+                ..
+            } = &mut *lifecycle
+            else {
+                panic!("active bench lifecycle");
+            };
+            *setup = BenchSetupDesired::Arm {
+                request_id: 77,
+                targets: native_instruments::BenchInstrumentTargets::Both,
+                preset,
+            };
+            *arm_submission = BenchArmSubmission::Submitted {
+                request_id: 77,
+                generation: 1,
+            };
+        }
+        let writes_before = wavegen_writes.lock().unwrap().len();
+        harness
+            .supervisor
+            .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::None, preset);
+        assert_eq!(
+            harness.supervisor.bench_setup_targets(),
+            native_instruments::BenchInstrumentTargets::None
+        );
+        let _ = wait_for_bench_setup_generation(&harness.supervisor, 2);
+        let fence_writes = wavegen_writes.lock().unwrap()[writes_before..].to_vec();
+        assert!(
+            fence_writes.iter().any(|command| command == "OUTPut OFF"),
+            "pending arm fence must stage outputs off: {fence_writes:?}"
+        );
+        assert!(
+            !fence_writes.iter().any(|command| command == "OUTPut ON"),
+            "fence must never activate output: {fence_writes:?}"
+        );
+        harness
+            .supervisor
+            .start_recording("off-after-fence.mcap".to_owned(), 50)
+            .expect("cleared setup must not block recording");
+    }
+
+    #[test]
+    fn bench_state_surfaces_command_failure_when_displays_are_confirmed_dark() {
+        let harness = CalibratedRecordingHarness::new();
+        let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+        let scope_writes = Arc::new(Mutex::new(Vec::new()));
+        let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+            Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+                &wavegen_writes,
+            )))),
+            Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+        );
+        install_test_bench_standby(&harness.supervisor, instruments, updates);
+        harness.supervisor.set_bench_displays_required(true);
+        wait_for_bench_state(
+            &harness.supervisor,
+            native_instruments::InstrumentDisplayState::DarkConfirmed,
+            native_instruments::InstrumentDisplayState::BlankedConfirmed,
+        );
+        {
+            let mut lifecycle = harness.supervisor.bench_lifecycle.lock().unwrap();
+            let BenchLifecycle::Active { last_failure, .. } = &mut *lifecycle else {
+                panic!("active bench lifecycle");
+            };
+            *last_failure = Some("bench stage command failed".to_owned());
+        }
+        let failed = harness.supervisor.bench_state();
+        match failed.wavegen_display {
+            native_instruments::InstrumentDisplayState::Failed { message } => {
+                assert_eq!(message, "bench stage command failed");
+            }
+            other => panic!("expected wavegen Failed, got {other:?}"),
+        }
+        match failed.scope_display {
+            native_instruments::InstrumentDisplayState::Failed { message } => {
+                assert_eq!(message, "bench stage command failed");
+            }
+            other => panic!("expected scope Failed, got {other:?}"),
+        }
+        harness.supervisor.set_bench_displays_required(true);
+        let recovered = harness.supervisor.bench_state();
+        assert_eq!(
+            recovered.wavegen_display,
+            native_instruments::InstrumentDisplayState::DarkConfirmed
+        );
+        assert_eq!(
+            recovered.scope_display,
+            native_instruments::InstrumentDisplayState::BlankedConfirmed
+        );
+    }
+
+    #[test]
+    fn prepared_start_result_rejects_cancelled_or_failed_terminals() {
+        assert!(prepared_start_result(RecordingPreparationSnapshot::Idle).is_ok());
+        assert!(
+            prepared_start_result(RecordingPreparationSnapshot::ArmingBench {
+                destination: "trial.mcap".to_owned(),
+                targets: native_instruments::BenchInstrumentTargets::Both,
+                preset_summary: "preset".to_owned(),
+            })
+            .is_ok()
+        );
+        for (snapshot, message) in [
+            (
+                RecordingPreparationSnapshot::Failed {
+                    stage: RecordingPreparationStage::CalibratingHotPixels,
+                    message: "calibration failed".to_owned(),
+                },
+                "calibration failed",
+            ),
+            (
+                RecordingPreparationSnapshot::Cancelled {
+                    stage: RecordingPreparationStage::CalibratingHotPixels,
+                    message: "cancelled during calibration".to_owned(),
+                },
+                "cancelled during calibration",
+            ),
+            (
+                RecordingPreparationSnapshot::Cancelled {
+                    stage: RecordingPreparationStage::DarkeningDisplays,
+                    message: "cancelled during darkening".to_owned(),
+                },
+                "cancelled during darkening",
+            ),
+            (
+                RecordingPreparationSnapshot::Cancelled {
+                    stage: RecordingPreparationStage::ArmingBench,
+                    message: "cancelled during arming".to_owned(),
+                },
+                "cancelled during arming",
+            ),
+        ] {
+            assert_eq!(prepared_start_result(snapshot), Err(message.to_owned()));
+        }
     }
 }

@@ -37,11 +37,11 @@ struct PresetDraftCheckpoint {
 const BIAS_FIELDS: [(wire::AttributeId, &str); 12] = [
     (wire::AttributeId::BiasFo, "fo"),
     (wire::AttributeId::BiasHpf, "hpf"),
-    (wire::AttributeId::BiasDiffOn, "ON threshold bias · diff_on"),
+    (wire::AttributeId::BiasDiffOn, "ON threshold bias (diff_on)"),
     (wire::AttributeId::BiasDiff, "diff"),
     (
         wire::AttributeId::BiasDiffOff,
-        "OFF threshold bias · diff_off",
+        "OFF threshold bias (diff_off)",
     ),
     (wire::AttributeId::BiasInv, "inv"),
     (wire::AttributeId::BiasRefr, "refr"),
@@ -686,7 +686,7 @@ impl DeviceControlsController {
             self.session.fail(
                 pending,
                 snapshot.configuration_error.clone().unwrap_or_else(|| {
-                    "Camera session ended before the configuration submission was confirmed; the last acknowledged configuration is retained.".into()
+                    "Camera session ended before the configuration submission was confirmed. The last acknowledged configuration is retained.".into()
                 }),
             );
         }
@@ -709,9 +709,9 @@ impl DeviceControlsController {
         }
         let interrupted = self.session.interrupt(
             snapshot.configuration_error.clone().unwrap_or_else(|| {
-                "Camera disconnected before the configuration submission was confirmed; the last acknowledged configuration is retained.".into()
+                "Camera disconnected before the configuration submission was confirmed. The last acknowledged configuration is retained.".into()
             }),
-            "Camera session ended while a submitted configuration remained unverified; the last acknowledged configuration is retained.".into(),
+            "Camera session ended while a submitted configuration remained unverified. The last acknowledged configuration is retained.".into(),
         );
         if !interrupted && let Some(error) = snapshot.configuration_error.as_ref() {
             self.session.set_error(error.clone());
@@ -951,7 +951,7 @@ impl DeviceControlsController {
             return Err("BiasDiff is a shared threshold reference and stays read-only in this control surface.".into());
         }
         if !(0..=i16::from(u8::MAX)).contains(&value) {
-            return Err("Raw driver bias registers are unsigned 8-bit values; enter 0–255.".into());
+            return Err("Raw driver bias registers are unsigned 8-bit values. Enter 0–255.".into());
         }
         let (minimum, maximum) = bias_bounds(capabilities, id).ok_or_else(|| {
             "This bias is read-only until matching native-driver documentation supplies safe bounds.".to_string()
@@ -997,7 +997,7 @@ impl DeviceControlsController {
             .is_some_and(|state| self.generation() == Some(state.session_generation))
         {
             return Err(
-                "Camera configuration generation is stale; wait for the fresh session state."
+                "Camera configuration generation is stale. Wait for the fresh session state."
                     .into(),
             );
         }
@@ -1188,7 +1188,7 @@ impl DeviceControlsController {
             .map_err(|error| format!("Driver defaults are invalid: {error:?}"))?;
         if candidate == previous {
             return Err(
-                "No supported descriptor defaults are available; unqualified biases and open-time settings are excluded.".into(),
+                "No supported descriptor defaults are available. Unqualified biases and open-time settings are excluded.".into(),
             );
         }
         self.session.set_draft(candidate);
@@ -1245,7 +1245,7 @@ impl DeviceControlsController {
             .ok_or_else(|| "Camera configuration is not available.".to_string())?;
         if self.generation() != Some(state.session_generation) {
             return Err(
-                "Camera configuration generation changed; wait for the fresh session state.".into(),
+                "Camera configuration generation changed. Wait for the fresh session state.".into(),
             );
         }
         let requested = self
@@ -1265,7 +1265,7 @@ impl DeviceControlsController {
         }
         let comparison = retry_baseline.as_ref().unwrap_or(&state.requested);
         if requested == *comparison {
-            return Err("Open-time changes require Reconnect Camera; there are no live sensor changes to apply.".into());
+            return Err("Open-time changes require Reconnect Camera. There are no live sensor changes to apply.".into());
         }
         state.requested = requested;
         configuration::validate_configuration_state(
@@ -1317,7 +1317,7 @@ impl DeviceControlsController {
             .ok_or_else(|| "Camera configuration is not available.".to_string())?;
         if self.generation() != Some(state.session_generation) {
             return Err(
-                "Camera configuration generation is stale; wait for the fresh session state."
+                "Camera configuration generation is stale. Wait for the fresh session state."
                     .into(),
             );
         }
@@ -1325,7 +1325,7 @@ impl DeviceControlsController {
             .requested_live_configuration(snapshot)
             .ok_or_else(|| "Camera configuration is not available.".to_string())?;
         if live_requested != state.requested {
-            return Err("Apply live sensor changes first; the open-time draft remains staged for reconnect.".into());
+            return Err("Apply live sensor changes first. The open-time draft remains staged for reconnect.".into());
         }
         let capabilities = snapshot
             .device_capabilities
@@ -1376,7 +1376,7 @@ impl ConfigurationControls<configuration::VisualizationSettings> {
                 snapshot.configuration_error.clone().unwrap_or_else(|| {
                     "Capture session ended before the display request status was confirmed.".into()
                 }),
-                "Capture session ended while a submitted display request remained unverified; the last acknowledged settings are retained.".into(),
+                "Capture session ended while a submitted display request remained unverified. The last acknowledged settings are retained.".into(),
             );
             if !interrupted && let Some(error) = snapshot.configuration_error.as_ref() {
                 self.session.set_error(error.clone());
@@ -1499,7 +1499,7 @@ impl ConfigurationControls<configuration::VisualizationSettings> {
             self.session.fail(
                 pending,
                 snapshot.configuration_error.clone().unwrap_or_else(|| {
-                    "Capture session ended before the display request status was confirmed; the last acknowledged settings are retained.".into()
+                    "Capture session ended before the display request status was confirmed. The last acknowledged settings are retained.".into()
                 }),
             );
         }
@@ -1693,18 +1693,18 @@ fn descriptor_control_status(
         return "Unsupported: the device did not publish this attribute".into();
     };
     if descriptor.change_mode == wire::ChangeMode::ReopenRequired {
-        return "Requires reopening the camera; read-only in this session".into();
+        return "Requires reopening the camera. Read-only in this session.".into();
     }
     if !descriptor.writable || descriptor.change_mode == wire::ChangeMode::ReadOnly {
         return "Read-only per device capability descriptor".into();
     }
     if descriptor.change_mode == wire::ChangeMode::Unknown {
-        return "Change mode unknown; editing disabled".into();
+        return "Change mode unknown. Editing disabled.".into();
     }
     if !sensor_writes_allowed {
         return "Locked until a live camera is active and recording is confirmed idle".into();
     }
-    "Live update advertised; edits remain a draft until submitted.".into()
+    "Live update advertised. Edits remain a draft until submitted.".into()
 }
 
 fn bias_control_status(
@@ -1714,29 +1714,29 @@ fn bias_control_status(
     sensor_writes_allowed: bool,
 ) -> String {
     if id == wire::AttributeId::BiasDiff {
-        return "Shared threshold reference; not editable in this control surface".into();
+        return "Shared threshold reference. Not editable in this control surface.".into();
     }
     let Some(descriptor) = descriptor else {
         return descriptor_control_status(None, sensor_writes_allowed);
     };
     let access = descriptor_control_status(Some(descriptor), sensor_writes_allowed);
-    if access != "Live update advertised; edits remain a draft until submitted." {
+    if access != "Live update advertised. Edits remain a draft until submitted." {
         return access;
     }
     if descriptor.bounds.knowledge != wire::ConstraintKnowledge::Known {
-        return "Device-reported safe bounds unknown; read-only".into();
+        return "Device-reported safe bounds unknown. Read-only.".into();
     }
     if descriptor.bounds.provenance != wire::ConstraintProvenance::DriverDocumentation
         || descriptor.bounds.minimum_provenance != wire::ConstraintProvenance::DriverDocumentation
         || descriptor.bounds.maximum_provenance != wire::ConstraintProvenance::DriverDocumentation
     {
-        return "No verified native-driver safe bounds; read-only".into();
+        return "No verified native-driver safe bounds. Read-only.".into();
     }
     let Some((minimum, maximum)) = bounds else {
-        return "Reported bounds do not fit the raw unsigned 8-bit register; read-only".into();
+        return "Reported bounds do not fit the raw unsigned 8-bit register. Read-only.".into();
     };
     format!(
-        "Verified native-driver range {minimum}–{maximum} raw register codes; not calibrated contrast"
+        "Verified native-driver range {minimum}–{maximum} raw register codes. Not calibrated contrast."
     )
 }
 
@@ -1891,23 +1891,23 @@ fn format_bias_draft(value: Option<i16>) -> String {
 fn bias_semantics(id: wire::AttributeId) -> &'static str {
     match id {
         wire::AttributeId::BiasDiffOn => {
-            "ON contrast-threshold bias; raw code is not a contrast percentage."
+            "ON contrast-threshold bias. Raw code is not a contrast percentage."
         }
         wire::AttributeId::BiasDiffOff => {
-            "OFF contrast-threshold bias; raw code is not a contrast percentage."
+            "OFF contrast-threshold bias. Raw code is not a contrast percentage."
         }
-        wire::AttributeId::BiasFo => "Low-pass bandwidth bias; direction depends on sensor model.",
+        wire::AttributeId::BiasFo => "Low-pass bandwidth bias. Direction depends on sensor model.",
         wire::AttributeId::BiasHpf => {
-            "High-pass response bias; units and tuning direction are model-specific."
+            "High-pass response bias. Units and tuning direction are model-specific."
         }
         wire::AttributeId::BiasRefr => {
-            "Refractory/dead-time register; the raw code is not microseconds."
+            "Refractory/dead-time register. The raw code is not microseconds."
         }
         wire::AttributeId::BiasDiff => {
-            "Shared threshold reference; SDK guidance recommends leaving it unchanged."
+            "Shared threshold reference. SDK guidance recommends leaving it unchanged."
         }
         _ if is_bias_attribute(id) => {
-            "Raw driver register name; a user-facing meaning is not verified."
+            "Raw driver register name. A user-facing meaning is not verified."
         }
         _ => "Unsupported bias attribute.",
     }
@@ -1927,7 +1927,7 @@ fn parse_mask_words(text: &str, expected_length: usize) -> Result<Vec<u64>, Stri
         .collect::<Result<Vec<_>, _>>()?;
     if words.len() != expected_length {
         return Err(format!(
-            "Mask requires exactly {expected_length} words; received {}.",
+            "Mask requires exactly {expected_length} words. Received {}.",
             words.len()
         ));
     }
@@ -2035,12 +2035,12 @@ fn format_descriptor_default(descriptor: &AttributeCapabilityDescriptor) -> Stri
         "None (descriptor says default is absent)".into()
     } else if let Some(value) = descriptor.default_value.as_ref() {
         format!(
-            "{value:?} · {}",
+            "{value:?}, {}",
             default_provenance_label(descriptor.default_provenance)
         )
     } else {
         format!(
-            "No value supplied · {}",
+            "No value supplied, {}",
             default_provenance_label(descriptor.default_provenance)
         )
     }
@@ -2130,7 +2130,7 @@ fn hot_pixel_profile_for_report(
             }
             if report.pixel_mask.len() != profile.mask.word_count {
                 return Err(format!(
-                    "the report carries {} mask words; the active profile requires {}",
+                    "the report carries {} mask words. The active profile requires {}",
                     report.pixel_mask.len(),
                     profile.mask.word_count
                 ));
@@ -2138,7 +2138,7 @@ fn hot_pixel_profile_for_report(
             Ok(profile)
         }
         HotPixelProfileState::Legacy => Err(
-            "the report carries legacy profile data without a pixel-mask profile; this build will not infer sensor geometry".into(),
+            "the report carries legacy profile data without a pixel-mask profile. This build will not infer sensor geometry.".into(),
         ),
         HotPixelProfileState::Unsupported { mask, .. } => Err(format!(
             "this camera reports that pixel masks are unsupported ({} × {} geometry reported)",
@@ -2157,7 +2157,7 @@ fn hot_pixel_profile_for_snapshot(snapshot: &Snapshot) -> Result<HotPixelProfile
 fn hot_pixel_capability_profile(snapshot: &Snapshot) -> Result<HotPixelProfile, String> {
     let Some(capabilities) = snapshot.device_capabilities.as_ref() else {
         return Err(
-            "camera descriptors with a hot-pixel profile are unavailable; geometry cannot be inferred"
+            "camera descriptors with a hot-pixel profile are unavailable. Geometry cannot be inferred"
                 .into(),
         );
     };
@@ -2174,7 +2174,7 @@ fn hot_pixel_capability_profile(snapshot: &Snapshot) -> Result<HotPixelProfile, 
             Ok(profile)
         }
         HotPixelProfileState::Legacy => Err(
-            "the camera did not report a hot-pixel mask profile; legacy descriptors cannot be used to infer a sensor".into(),
+            "the camera did not report a hot-pixel mask profile. Legacy descriptors cannot be used to infer a sensor.".into(),
         ),
         HotPixelProfileState::Unsupported { mask, .. } => Err(format!(
             "this camera reports that pixel masks are unsupported ({} × {} geometry reported)",
@@ -2201,7 +2201,7 @@ fn hot_pixel_encoding_copy(profile: PixelMaskProfile) -> String {
 
 fn hot_pixel_profile_summary(profile: HotPixelProfile) -> String {
     format!(
-        "{} × {} sensor · {}-entry {}-word mask · {} bits per code · {} · {} × median threshold · {:.0} s baseline window",
+        "{} × {} sensor. {}-entry {}-word mask. {} bits per code. {}. {} × median threshold. {:.0} s baseline window.",
         profile.mask.sensor_width,
         profile.mask.sensor_height,
         profile.mask.maximum_entries,
@@ -2333,7 +2333,7 @@ fn hot_pixel_report_assessment(
                     "The camera has no active baseline for generation {}.",
                     report.generation
                 ),
-                recovery: "Run Check Hot Pixels again; a stale window cannot be finished.",
+                recovery: "Run Check Hot Pixels again. A stale window cannot be finished.",
             }
         }
         wire::HotPixelBaselineStatus::RejectedNotIdle => HotPixelReportAssessment::Rejected {
@@ -2400,7 +2400,7 @@ fn hot_pixel_degenerate_baseline_reason(
         || report.sensor_height != profile.mask.sensor_height
     {
         return Some(format!(
-            "The mask is defined for the {} × {} sensor profile; this report is {} × {}.",
+            "The mask is defined for the {} × {} sensor profile. This report is {} × {}.",
             profile.mask.sensor_width,
             profile.mask.sensor_height,
             report.sensor_width,
@@ -2436,7 +2436,7 @@ fn hot_pixel_start_reason(snapshot: &Snapshot) -> Option<String> {
         });
     }
     if snapshot.phase == Phase::Error {
-        return Some("The camera session failed; start a new preview.".into());
+        return Some("The camera session failed. Start a new preview.".into());
     }
     if !snapshot.camera_ready || snapshot.phase == Phase::Starting {
         return Some("Waiting for the camera to finish connecting.".into());
@@ -2452,7 +2452,7 @@ fn hot_pixel_start_reason(snapshot: &Snapshot) -> Option<String> {
     }
     if snapshot.pending_configuration_request.is_some() {
         return Some(
-            "Wait for the pending camera configuration request before starting a baseline; the sensor must stay fixed while measuring."
+            "Wait for the pending camera configuration request before starting a baseline. The sensor must stay fixed while measuring."
                 .into(),
         );
     }
@@ -2467,7 +2467,7 @@ fn hot_pixel_start_reason(snapshot: &Snapshot) -> Option<String> {
             Some("Wait for recording to start or be rejected before checking hot pixels.".into())
         }
         Some(wire::RecordingPhase::Recording) => {
-            Some("Stop recording before checking hot pixels; a baseline must run while recording is idle.".into())
+            Some("Stop recording before checking hot pixels. A baseline must run while recording is idle.".into())
         }
         Some(wire::RecordingPhase::Flushing) => {
             Some("Wait for the recording to finish saving before checking hot pixels.".into())
@@ -2479,7 +2479,7 @@ fn hot_pixel_start_reason(snapshot: &Snapshot) -> Option<String> {
             Some("Start a new preview after the recording error before checking hot pixels.".into())
         }
         Some(_) => Some(
-            "Recording state is unknown; wait until it is confirmed idle before checking hot pixels."
+            "Recording state is unknown. Wait until it is confirmed idle before checking hot pixels."
                 .into(),
         ),
         None => Some("Wait for recording to be confirmed idle before checking hot pixels.".into()),
@@ -2503,7 +2503,7 @@ fn hot_pixel_cancellation_copy(cancellation: HotPixelBaselineCancellation) -> St
         }
     };
     format!(
-        "Baseline generation {} was cancelled because {reason}. No sensor setting changed; run Check Hot Pixels again once the camera is ready.",
+        "Baseline generation {} was cancelled because {reason}. No sensor setting changed. Run Check Hot Pixels again once the camera is ready.",
         cancellation.generation
     )
 }
@@ -2527,14 +2527,14 @@ fn hot_pixel_apply_reason(
                 report_generation,
                 requested_generation,
             } => format!(
-                "The report is stale (generation {report_generation}, requested {requested_generation}); run Check Hot Pixels again."
+                "The report is stale (generation {report_generation}, requested {requested_generation}). Run Check Hot Pixels again."
             ),
             HotPixelReportAssessment::Cancelled { .. } => {
-                "A cancelled baseline has no completed candidate window; run Check Hot Pixels again."
+                "A cancelled baseline has no completed candidate window. Run Check Hot Pixels again."
                     .into()
             }
             HotPixelReportAssessment::Rejected { status, .. } => {
-                format!("The camera rejected this baseline ({status}); no mask can be applied from it.")
+                format!("The camera rejected this baseline ({status}). No mask can be applied from it.")
             }
             HotPixelReportAssessment::Blocked { reason, .. } => {
                 format!("The completed baseline is not usable for a mask: {reason}")
@@ -2550,7 +2550,7 @@ fn hot_pixel_apply_reason(
                         |profile| profile.detection.median_multiplier.to_string(),
                     );
                 format!(
-                    "No pixel exceeded {median_multiplier} × the median in this window; there are no slots to apply."
+                    "No pixel exceeded {median_multiplier} × the median in this window. There are no slots to apply."
                 )
             }
             HotPixelReportAssessment::Selectable => unreachable!(),
@@ -2558,7 +2558,7 @@ fn hot_pixel_apply_reason(
     }
     if selection.is_empty() {
         return Some(
-            "Select at least one candidate pixel; no slots are selected by default.".into(),
+            "Select at least one candidate pixel. No slots are selected by default.".into(),
         );
     }
     if !review.is_confirmed() {
@@ -2597,7 +2597,7 @@ fn hot_pixel_apply_reason(
     comparison.pixel_mask = acknowledged.pixel_mask.clone();
     if comparison != *acknowledged {
         return Some(
-            "Apply or revert other staged sensor changes before applying a hot-pixel mask; this apply submits the complete configuration."
+            "Apply or revert other staged sensor changes before applying a hot-pixel mask. This apply submits the complete configuration."
                 .into(),
         );
     }
@@ -2709,30 +2709,31 @@ fn hot_pixel_summary_text(
     let profile_copy = match report.profile {
         HotPixelProfileState::Active(profile) => hot_pixel_profile_summary(profile),
         HotPixelProfileState::Legacy => {
-            "legacy report without a pixel-mask profile; selection and apply are unavailable".into()
+            "legacy report without a pixel-mask profile. Selection and apply are unavailable."
+                .into()
         }
         HotPixelProfileState::Unsupported { mask, .. } => format!(
-            "unsupported pixel masks for the reported {} × {} geometry; selection and apply are unavailable",
+            "unsupported pixel masks for the reported {} × {} geometry. Selection and apply are unavailable.",
             mask.sensor_width, mask.sensor_height
         ),
     };
     let mut lines = vec![
         format!("Hot-pixel baseline generation {}", report.generation),
-        format!("Status: {:?}; assessment: {:?}", report.status, assessment),
+        format!("Status: {:?}. Assessment: {:?}", report.status, assessment),
         format!("Mask profile: {profile_copy}"),
         format!(
-            "Window: {:.6} s ({} µs, sensor clock); sampled events: {}",
+            "Window: {:.6} s ({} µs, sensor clock). Sampled events: {}",
             report.window_duration_us as f64 / 1.0e6,
             format_hot_pixel_count(report.window_duration_us),
             format_hot_pixel_count(report.sampled_event_count)
         ),
         format!(
-            "Median pixel rate: {}; threshold ({median_multiplier} median): {}",
+            "Median pixel rate: {}. Threshold ({median_multiplier} median): {}",
             format_hot_pixel_rate(report.median_rate_hz),
             format_hot_pixel_rate(report.threshold_rate_hz)
         ),
         format!(
-            "Candidates captured: {}; beyond {candidate_limit} candidate slots: {}",
+            "Candidates captured: {}. Beyond {candidate_limit} candidate slots: {}",
             format_hot_pixel_count(u64::from(report.candidate_count)),
             format_hot_pixel_count(u64::from(report.overflow_count))
         ),
@@ -2745,7 +2746,7 @@ fn hot_pixel_summary_text(
             0.0
         };
         lines.push(format!(
-            "Dominant pixel: ({}, {}) · {} events · {} · {:.1} × median · {:.3}% of sampled events",
+            "Dominant pixel: ({}, {}), {} events, {}, {:.1} × median, {:.3}% of sampled events",
             dominant.x,
             dominant.y,
             format_hot_pixel_count(dominant.event_count),
@@ -3126,7 +3127,7 @@ impl HotPixelBaselineWorkflow {
                     });
                 }
                 None => {
-                    self.message = "The camera session ended while the hot-pixel baseline was running; no report can be applied. Start preview and run Check Hot Pixels again.".into();
+                    self.message = "The camera session ended while the hot-pixel baseline was running. No report can be applied. Start preview and run Check Hot Pixels again.".into();
                 }
             }
             self.deadline
@@ -3136,7 +3137,7 @@ impl HotPixelBaselineWorkflow {
         if !hot_pixel_idle(snapshot) && !snapshot.hot_pixel.stop_requested() {
             match supervisor.stop_hot_pixel_baseline() {
                 Ok(_) => {
-                    self.message = "Recording is no longer idle, so the hot-pixel baseline was stopped. No sensor setting changed; run the check again once recording is idle.".into();
+                    self.message = "Recording is no longer idle, so the hot-pixel baseline was stopped. No sensor setting changed. Run the check again once recording is idle.".into();
                 }
                 Err(error) => self.message = error,
             }
@@ -3163,7 +3164,7 @@ impl HotPixelBaselineWorkflow {
                 self.selection.clear();
                 self.review.reset();
                 self.message = format!(
-                    "Baseline generation {generation} started. Measuring for up to {:.0} s with preview live; no recording file is created. Cover the aperture for a dark defect run and keep biases fixed.",
+                    "Baseline generation {generation} started. Measuring for up to {:.0} s with preview live. No recording file is created. Cover the aperture for a dark defect run and keep biases fixed.",
                     window.as_secs_f64()
                 );
                 self.arm_deadline(generation, window, cx);
@@ -3177,7 +3178,7 @@ impl HotPixelBaselineWorkflow {
         match supervisor.stop_hot_pixel_baseline() {
             Ok(generation) => {
                 self.message = format!(
-                    "Stop requested for baseline generation {generation}; waiting for the final report. Preview and recording stay independent."
+                    "Stop requested for baseline generation {generation}. Waiting for the final report. Preview and recording stay independent."
                 );
                 self.deadline
                     .disarm_purpose(HotPixelDeadlinePurpose::ManualBaseline);
@@ -3231,7 +3232,7 @@ impl HotPixelBaselineWorkflow {
                     },
                 );
                 self.message = format!(
-                    "{window_copy}; finalizing the report. Preview and recording stay independent."
+                    "{window_copy}. Finalizing the report. Preview and recording stay independent."
                 );
             }
             Err(error) => self.message = error,
@@ -3266,7 +3267,7 @@ impl HotPixelBaselineWorkflow {
         let words = hot_pixel_mask_words(&selected, profile)?;
         if words.len() != profile.mask.word_count {
             return Err(format!(
-                "The hot-pixel mask must contain exactly {} words; packed {}.",
+                "The hot-pixel mask must contain exactly {} words. Packed {}.",
                 profile.mask.word_count,
                 words.len()
             ));
@@ -3298,7 +3299,7 @@ impl HotPixelBaselineWorkflow {
             Ok(request) => {
                 self.review.reset();
                 Ok(format!(
-                    "Submitted request {} with {} selected hot-pixel slot(s) through the camera configuration request. The session calibration is awaiting a post-mask verification report; a driver-call return is not hardware verification.",
+                    "Submitted request {} with {} selected hot-pixel slot(s) through the camera configuration request. The session calibration is awaiting a post-mask verification report. A driver-call return is not hardware verification.",
                     request.request_id,
                     selected.len()
                 ))
@@ -3444,7 +3445,7 @@ impl DeviceControlsWindow {
         };
         self.edit_pristine = true;
         self.focus_handle.focus(window, cx);
-        self.message = "Type a value; press Return to validate and keep it in the draft. Paste is available beside the active editor.".into();
+        self.message = "Type a value. Press Return to validate and keep it in the draft. Paste is available beside the active editor.".into();
         cx.notify();
     }
 
@@ -3569,7 +3570,7 @@ impl DeviceControlsWindow {
             if self.edit_buffer.len().saturating_add(text.len()) <= 512 {
                 self.edit_buffer.push_str(&text);
                 self.message =
-                    "Pasted into the active draft editor; press Return to validate.".into();
+                    "Pasted into the active draft editor. Press Return to validate.".into();
             } else {
                 self.message = "Editor limit is 512 bytes.".into();
             }
@@ -3713,7 +3714,7 @@ impl DeviceControlsWindow {
         };
         match result {
             Ok(()) => {
-                self.message = "Draft updated. Apply submits the full configuration; a driver-call return does not prove application or readback.".into();
+                self.message = "Draft updated. Apply submits the full configuration. A driver-call return does not prove application or readback.".into();
                 self.edit_target = None;
                 self.edit_is_expert_raw_threshold = false;
             }
@@ -3733,7 +3734,7 @@ impl DeviceControlsWindow {
         {
             self.message = error;
         } else {
-            self.message = "Draft updated; not applied to the camera.".into();
+            self.message = "Draft updated. Not applied to the camera.".into();
         }
         cx.notify();
     }
@@ -3743,7 +3744,7 @@ impl DeviceControlsWindow {
         match self.controller.apply(&self.supervisor, &snapshot) {
             Ok(request) => {
                 self.message = format!(
-                    "Live sensor changes submitted as request {}; waiting for the matching driver-call return. Open-time settings remain staged. Application and device readback are not verified.",
+                    "Live sensor changes submitted as request {}. Waiting for the matching driver-call return. Open-time settings remain staged. Application and device readback are not verified.",
                     request.request_id
                 )
             }
@@ -3756,7 +3757,7 @@ impl DeviceControlsWindow {
         let snapshot = self.supervisor.snapshot();
         match self.controller.apply_reopen(&self.supervisor, &snapshot) {
             Ok(()) => {
-                self.message = "Reconnecting the same camera with the requested settings. Waiting for a fresh session; sensor readback remains unavailable.".into()
+                self.message = "Reconnecting the same camera with the requested settings. Waiting for a fresh session. Sensor readback remains unavailable.".into()
             }
             Err(error) => self.message = error,
         }
@@ -4010,12 +4011,12 @@ fn sensor_write_lock_reason(snapshot: &Snapshot) -> Option<String> {
     }
     if snapshot.hot_pixel.is_running() {
         return Some(
-            "A hot-pixel baseline is measuring; wait for its report before changing sensor settings."
+            "A hot-pixel baseline is measuring. Wait for its report before changing sensor settings."
                 .into(),
         );
     }
     if snapshot.pending_camera_reopen {
-        return Some("The camera is reconnecting; wait for the new session.".into());
+        return Some("The camera is reconnecting. Wait for the new session.".into());
     }
     match snapshot.source {
         Some(crate::capture_protocol::Source::Replay) => {
@@ -4028,7 +4029,7 @@ fn sensor_write_lock_reason(snapshot: &Snapshot) -> Option<String> {
         None => return Some("Start a camera preview to change sensor settings.".into()),
     }
     if snapshot.phase == Phase::Error {
-        return Some("The camera session failed; start a new preview.".into());
+        return Some("The camera session failed. Start a new preview.".into());
     }
     if !snapshot.camera_ready || snapshot.phase == Phase::Starting {
         return Some("Waiting for the camera to finish connecting.".into());
@@ -4073,7 +4074,7 @@ fn sensor_action_availability(
         let reason = if let Some(reason) = lock_reason.as_ref() {
             reason.clone()
         } else if snapshot.pending_camera_reopen {
-            "The camera is reconnecting; wait for the new session.".into()
+            "The camera is reconnecting. Wait for the new session.".into()
         } else if pending {
             "Waiting for the camera to confirm the last change.".into()
         } else if awaiting_result {
@@ -4094,7 +4095,7 @@ fn sensor_action_availability(
             .zip(snapshot.configuration_state.as_ref())
             .is_some_and(|(requested, state)| requested == state.requested)
         {
-            "Only open-time settings changed; use Reconnect Camera.".into()
+            "Only open-time settings changed. Use Reconnect Camera.".into()
         } else {
             "Live apply is unavailable for this draft.".into()
         };
@@ -4112,7 +4113,7 @@ fn sensor_action_availability(
         } else if pending {
             "Waiting for the camera to confirm the last change.".into()
         } else if snapshot.pending_camera_reopen {
-            "The camera is reconnecting; wait for the new session.".into()
+            "The camera is reconnecting. Wait for the new session.".into()
         } else if controller.applied().is_none() {
             "No confirmed settings to restore.".into()
         } else if !controller.dirty() {
@@ -4182,13 +4183,13 @@ fn sensor_footer_state(snapshot: &Snapshot, controller: &DeviceControlsControlle
     if controller.pending_for_ui(snapshot).is_some() {
         "Waiting for camera confirmation."
     } else if controller.submitted_request().is_some() {
-        "Submitted; unverified."
+        "Submitted. Unverified."
     } else if controller.failed_request().is_some() {
-        "Request failed; draft retained."
+        "Request failed. Draft retained."
     } else if controller.dirty() {
-        "Draft changes; not applied."
+        "Draft changes. Not applied."
     } else if snapshot.configuration_state.is_some() {
-        "Acknowledged; readback unverified."
+        "Acknowledged. Readback unverified."
     } else {
         "No camera configuration."
     }
@@ -4464,7 +4465,7 @@ impl DeviceControlsWindow {
         let selected_count = self.hot_pixel.selection.len();
         let apply_reason = if calibrated_active {
             Some(
-                "Calibrate and Record owns the camera configuration request; Apply Selected Mask stays unavailable."
+                "Calibrate and Record owns the camera configuration request. Apply Selected Mask stays unavailable."
                     .to_string(),
             )
         } else {
@@ -4482,10 +4483,10 @@ impl DeviceControlsWindow {
         let calibration_copy = hot_pixel_calibration_status_copy(calibration.status());
         let calibration_color = hot_pixel_calibration_status_color(calibration.status(), palette);
         let title = profile.map_or_else(
-            || "Hot-pixel check · mask profile unavailable".to_owned(),
+            || "Hot-pixel check: mask profile unavailable".to_owned(),
             |profile| {
                 format!(
-                    "Hot-pixel check · {} × {} · {}-slot {}-word mask",
+                    "Hot-pixel check: {} × {}, {}-slot {}-word mask",
                     profile.mask.sensor_width,
                     profile.mask.sensor_height,
                     profile.mask.maximum_entries,
@@ -4496,7 +4497,7 @@ impl DeviceControlsWindow {
         let mut card = card(title, palette)
             .debug_selector(|| "dc-hot-pixel-card".into())
             .child(caption_text(
-                "Counts events per pixel over a bounded idle window and ranks candidates. It never changes the sensor or auto-fills the mask; preview, recording and Rerun stay independent.",
+                "Counts events per pixel over a bounded idle window and ranks candidates. It never changes the sensor or auto-fills the mask. Preview, recording and Rerun stay independent.",
                 palette,
             ));
         if let Some(profile) = profile {
@@ -4638,7 +4639,7 @@ impl DeviceControlsWindow {
                 None => format!("applied in session {}", record.applied_session_generation),
             };
             let verification_copy = match calibration.current_post_mask_report() {
-                Some(report) => format!("generation {} · current", report.generation),
+                Some(report) => format!("generation {} (current)", report.generation),
                 None => "Unavailable: no post-mask report".to_owned(),
             };
             card = card
@@ -4646,7 +4647,7 @@ impl DeviceControlsWindow {
                     "Calibration request",
                     "dc-hot-pixel-calibration-request",
                     format!(
-                        "request #{} · {} selected slot(s)",
+                        "request #{}, {} selected slot(s)",
                         record.configuration_request_id,
                         record.selected_slots.len()
                     ),
@@ -4693,7 +4694,7 @@ impl DeviceControlsWindow {
                         "Window",
                         "dc-hot-pixel-window",
                         format!(
-                            "{:.3} s · {} µs (sensor clock)",
+                            "{:.3} s, {} µs (sensor clock)",
                             report.window_duration_us as f64 / 1.0e6,
                             format_hot_pixel_count(report.window_duration_us)
                         ),
@@ -4762,7 +4763,7 @@ impl DeviceControlsWindow {
                             "Dominant pixel",
                             "dc-hot-pixel-dominant",
                             format!(
-                                "({}, {}) · {} events · {} · {:.1} × median",
+                                "({}, {}), {} events, {}, {:.1} × median",
                                 dominant.x,
                                 dominant.y,
                                 format_hot_pixel_count(dominant.event_count),
@@ -4785,7 +4786,7 @@ impl DeviceControlsWindow {
                     );
                     card = card.child(caption_with_color(
                         format!(
-                            "{} qualifying pixels were beyond the {} captured candidate slots. A mask cannot cover them; the report is not a complete defect list.",
+                            "{} qualifying pixels were beyond the {} captured candidate slots. A mask cannot cover them. The report is not a complete defect list.",
                             format_hot_pixel_count(u64::from(report.overflow_count)),
                             candidate_limit
                         ),
@@ -4798,7 +4799,7 @@ impl DeviceControlsWindow {
                 card = card
                     .child(section_label("Ranked candidates", palette))
                     .child(caption_text(
-                        "Select individual pixels only after review. Ordering is by descending event count; unused mask slots stay zero.",
+                        "Select individual pixels only after review. Ordering is by descending event count. Unused mask slots stay zero.",
                         palette,
                     ));
                 let mut candidates = div()
@@ -4826,7 +4827,7 @@ impl DeviceControlsWindow {
                         candidate.event_count as f64 / report.sampled_event_count as f64 * 100.0
                     };
                     let label = format!(
-                        "#{} · ({}, {}) · {} events · {} · {:.1} × median · {:.3}% share",
+                        "#{} ({}, {}), {} events, {}, {:.1} × median, {:.3}% share",
                         index + 1,
                         candidate.x,
                         candidate.y,
@@ -4901,10 +4902,10 @@ impl DeviceControlsWindow {
                             "The native updater decodes row-major slot codes with a row flip;"
                         }
                         Some(PixelMaskEncoding::PackedCoordinateList) => {
-                            "The active profile uses packed coordinate codes; verify their orientation with a known pixel;"
+                            "The active profile uses packed coordinate codes. Verify their orientation with a known pixel."
                         }
                         Some(PixelMaskEncoding::Bitmap) => {
-                            "The active profile uses a bitmap mask; verify its orientation with a known pixel;"
+                            "The active profile uses a bitmap mask. Verify its orientation with a known pixel."
                         }
                         Some(PixelMaskEncoding::Unsupported) | None => {
                             "No supported slot encoding is available;"
@@ -5011,7 +5012,7 @@ impl Render for DeviceControlsWindow {
             let target = EditTarget::Bias(id);
             let editing = self.edit_target == Some(target);
             let status = if raw_threshold_edit {
-                "Expert raw code 0–255; not a sensor-safe range.".to_string()
+                "Expert raw code 0–255. Not a sensor-safe range.".to_string()
             } else {
                 bias_control_status(id, descriptor(id), bounds, writable)
             };
@@ -5188,7 +5189,7 @@ impl Render for DeviceControlsWindow {
                                 .flex_basis(gpui::rems(11.))
                                 .flex_shrink(1.)
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(format!("{label} · {} words", mask_length(target))),
+                                .child(format!("{label}: {} words", mask_length(target))),
                         )
                         .child(
                             div()
@@ -5254,7 +5255,7 @@ impl Render for DeviceControlsWindow {
                 .child(actions)
                 .when(editing, |row| {
                     row.child(caption_text(
-                        "Type comma-separated u64 words; Enter validates, Esc cancels.",
+                        "Type comma-separated u64 words. Enter validates. Esc cancels.",
                         palette,
                     ))
                 })
@@ -5314,7 +5315,7 @@ impl Render for DeviceControlsWindow {
         let mut bias_group = card("Live sensor settings", palette)
             .debug_selector(|| "dc-group-live".into())
             .child(caption_text(
-                "Raw register codes; diff_on and diff_off are the normal edit path.",
+                "Raw register codes. diff_on and diff_off are the normal edit path.",
                 palette,
             ))
             .child(section_label("Thresholds", palette));
@@ -5333,7 +5334,7 @@ impl Render for DeviceControlsWindow {
                     if !this.show_expert_raw_thresholds && this.edit_is_expert_raw_threshold {
                         this.edit_target = None;
                         this.edit_is_expert_raw_threshold = false;
-                        this.message = "Expert raw threshold editor closed; the uncommitted value was discarded.".into();
+                        this.message = "Expert raw threshold editor closed. The uncommitted value was discarded.".into();
                     }
                     cx.notify();
                 }),
@@ -5341,7 +5342,7 @@ impl Render for DeviceControlsWindow {
             ));
             if self.show_expert_raw_thresholds {
                 bias_group = bias_group.child(caption_text(
-                    "Raw code 0–255; not a sensor-safe range.",
+                    "Raw code 0–255. Not a sensor-safe range.",
                     palette,
                 ));
             }
@@ -5371,7 +5372,7 @@ impl Render for DeviceControlsWindow {
         ));
         if self.show_advanced_biases {
             bias_group = bias_group.child(caption_text(
-                "Advanced registers stay read-only; no verified meaning or safe range.",
+                "Advanced registers stay read-only. No verified meaning or safe range.",
                 palette,
             ));
             for row in advanced_bias_rows {
@@ -5398,7 +5399,7 @@ impl Render for DeviceControlsWindow {
             .child(switches);
         if self.show_sensor_rationale {
             bias_group = bias_group.child(caption_text(
-                "The pinned native driver stores thresholds as unsigned raw register codes, not calibrated contrast. Driver-documented bounds are the normal edit path; expert raw entry is opt-in and numeric only. A driver-call return is submitted, not verified applied or read back.",
+                "The pinned native driver stores thresholds as unsigned raw register codes, not calibrated contrast. Driver-documented bounds are the normal edit path. Expert raw entry is opt-in and numeric only. A driver-call return is submitted, not verified applied or read back.",
                 palette,
             ));
         }
@@ -5406,7 +5407,7 @@ impl Render for DeviceControlsWindow {
         let masks_group = card("Sensor masks", palette)
             .debug_selector(|| "dc-group-masks".into())
             .child(caption_text(
-                "Bit-word vectors, not a rectangle ROI; scroll, copy, or edit comma-separated u64 words.",
+                "Bit-word vectors, not a rectangle ROI. Scroll, copy or edit comma-separated u64 words.",
                 palette,
             ))
             .child(mask_row(
@@ -5463,7 +5464,7 @@ impl Render for DeviceControlsWindow {
         let mut open_time = card("Open-time settings and reconnect", palette)
             .debug_selector(|| "dc-group-open-time".into())
             .child(caption_text(
-                "Reconnect applies these settings to the same camera; recording must be stopped.",
+                "Reconnect applies these settings to the same camera. Recording must be stopped.",
                 palette,
             ));
         if let Some(message) = reopen_availability.as_ref() {
@@ -5479,7 +5480,7 @@ impl Render for DeviceControlsWindow {
             let trigger_enabled = can_edit_open_time && trigger_supported;
             let trigger_target = !value.enable_external_trigger;
             let trigger_status = if trigger_enabled {
-                "Open-time only; applies after Reconnect Camera.".to_string()
+                "Open-time only. Applies after Reconnect Camera.".to_string()
             } else if !trigger_supported {
                 "External trigger input is unavailable for this descriptor set.".to_string()
             } else {
@@ -5547,7 +5548,7 @@ impl Render for DeviceControlsWindow {
                 );
             }
             let clock_status = if clock_enabled {
-                "Requested clock source; applies after Reconnect Camera.".to_string()
+                "Requested clock source. Applies after Reconnect Camera.".to_string()
             } else if !clock_supported {
                 "Clock source is unavailable for this descriptor set.".to_string()
             } else {
@@ -5646,14 +5647,14 @@ impl Render for DeviceControlsWindow {
                     .clone()
                     .unwrap_or_else(|| "Event rate control is unavailable.".into())
             } else if value.rate_limiter.is_none() {
-                "No event rate limit is set; edit a period or limit to enable it.".to_string()
+                "No event rate limit is set. Edit a period or limit to enable it.".to_string()
             } else {
-                "Period 1–200 µs; the event limit fits a 22-bit register.".to_string()
+                "Period 1–200 µs. The event limit fits a 22-bit register.".to_string()
             };
             open_time = open_time.child(caption_text(rate_note, palette));
             if editing_period || editing_maximum {
                 open_time = open_time.child(caption_text(
-                    "Type digits; Enter validates, Esc cancels.",
+                    "Type digits. Enter validates. Esc cancels.",
                     palette,
                 ));
             }
@@ -5719,7 +5720,7 @@ impl Render for DeviceControlsWindow {
                     "Sensor",
                     "dc-diagnostic-sensor",
                     format!(
-                        "{}×{} · schema {}",
+                        "{}×{} schema {}",
                         capabilities.width,
                         capabilities.height,
                         capabilities.configuration_schema_version
@@ -5760,7 +5761,7 @@ impl Render for DeviceControlsWindow {
                         diagnostics = diagnostics.child(readable_value_box(
                             format!("dc-descriptor-{}", id.0),
                             format!(
-                                "{} · readable={} · live value unavailable",
+                                "{}, readable={}, live value unavailable",
                                 attribute.field_path, attribute.readable
                             ),
                             palette,
@@ -5782,7 +5783,7 @@ impl Render for DeviceControlsWindow {
                             .child(readable_value_box(
                                 format!("dc-transport-{}", id.0),
                                 format!(
-                                    "ID {} · {} · host shadow {}",
+                                    "ID {}, {}, host shadow {}",
                                     attribute.id.0, attribute.field_path, active
                                 ),
                                 palette,
@@ -5790,7 +5791,7 @@ impl Render for DeviceControlsWindow {
                             ))
                             .child(caption_text(
                                 format!(
-                                    "Unit {:?} · {:?} · default {}",
+                                    "Unit {:?}, {:?}, default {}",
                                     attribute.unit,
                                     attribute.change_mode,
                                     format_descriptor_default(attribute)
@@ -5847,7 +5848,7 @@ impl Render for DeviceControlsWindow {
         let mut display_group = card("Preview display", palette)
             .debug_selector(|| "dc-group-display".into())
             .child(caption_text(
-                "Preview display settings; sensor readings and recordings stay unchanged.",
+                "Preview display settings. Sensor readings and recordings stay unchanged.",
                 palette,
             ));
         if let Some(settings) = display.as_ref() {
@@ -5887,7 +5888,7 @@ impl Render for DeviceControlsWindow {
                     palette,
                     cx.listener(move |this, _, _, cx| {
                         this.display_controller.stage(|draft| draft.display_mode = mode);
-                        this.message = format!("{label} display mode staged; use Apply Display to request it from the worker.");
+                        this.message = format!("{label} display mode staged. Use Apply Display to request it from the worker.");
                         cx.notify();
                     }),
                     display_available && display_pending.is_none(),
@@ -5910,21 +5911,21 @@ impl Render for DeviceControlsWindow {
                     wire::DisplayPreset::Balanced,
                     "Balanced",
                     "display-preset-balanced",
-                    "5–500 ms · 5k events",
+                    "5–500 ms, 5k events",
                     50,
                 ),
                 (
                     wire::DisplayPreset::Detail,
                     "Detail",
                     "display-preset-detail",
-                    "5–250 ms · 2.5k events",
+                    "5–250 ms, 2.5k events",
                     25,
                 ),
                 (
                     wire::DisplayPreset::Context,
                     "Context",
                     "display-preset-context",
-                    "10–1,000 ms · 7.5k events",
+                    "10–1,000 ms, 7.5k events",
                     100,
                 ),
             ] {
@@ -5932,14 +5933,14 @@ impl Render for DeviceControlsWindow {
                 preset_choices = preset_choices.child(
                     action_button(
                         id,
-                        format!("{} {label} · {policy}", if selected { "✓" } else { "○" }),
+                        format!("{} {label} ({policy})", if selected { "✓" } else { "○" }),
                         palette,
                         cx.listener(move |this, _, _, cx| {
                             this.display_controller.stage(|draft| {
                                 draft.display_preset = preset;
                                 draft.accumulation_ms = window_ms;
                             });
-                            this.message = format!("{label} display policy staged; use Apply Display to request it from the worker.");
+                            this.message = format!("{label} display policy staged. Use Apply Display to request it from the worker.");
                             cx.notify();
                         }),
                         display_available && display_pending.is_none(),
@@ -5965,7 +5966,7 @@ impl Render for DeviceControlsWindow {
                             cx.listener(|this, _, _, cx| {
                                 let snapshot = this.supervisor.snapshot();
                                 match this.display_controller.apply(&this.supervisor, &snapshot) {
-                                    Ok(()) => this.message = "Display settings submitted; waiting for the matching driver-call return. Application and device readback remain unverified.".into(),
+                                    Ok(()) => this.message = "Display settings submitted. Waiting for the matching driver-call return. Application and device readback remain unverified.".into(),
                                     Err(error) => this.display_controller.set_error(error),
                                 }
                                 cx.notify();
@@ -6019,7 +6020,7 @@ impl Render for DeviceControlsWindow {
             .map(|caps| {
                 let configuration = default_configuration_from_descriptors(caps);
                 format!(
-                    "Masks X/Y/pixel {} / {} / {} words; output {}; biases unchanged.",
+                    "Masks X/Y/pixel {} / {} / {} words. Output {}. Biases unchanged.",
                     configuration.x_mask.len(),
                     configuration.y_mask.len(),
                     configuration.pixel_mask.len(),
@@ -6044,7 +6045,7 @@ impl Render for DeviceControlsWindow {
             card("Presets and defaults", palette)
                 .debug_selector(|| "dc-group-presets".into())
                 .child(caption_text(
-                    "Save, load, or stage a draft; nothing reaches the camera until you apply.",
+                    "Save, load or stage a draft. Nothing reaches the camera until you apply.",
                     palette,
                 ))
                 .child(
@@ -6226,7 +6227,7 @@ impl Render for DeviceControlsWindow {
                     }))
                     .child(lock_reason.as_ref().map_or_else(
                         || {
-                            "Sensor writes available; recording must be stopped to change them."
+                            "Sensor writes available. Recording must be stopped to change them."
                                 .to_string()
                         },
                         |reason| format!("Sensor writes locked: {reason}"),
@@ -6355,6 +6356,11 @@ impl Render for DeviceControlsWindow {
             )
             .child(footer)
             .on_key_down(cx.listener(|this, event, window, cx| this.on_key_down(event, window, cx)))
+            .on_action(
+                cx.listener(|_, _: &crate::app_menu::CloseWindow, window, _| {
+                    window.remove_window();
+                }),
+            )
     }
 }
 
@@ -8559,7 +8565,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             format_descriptor_default(default),
-            "UInt64(32768) · host transport default"
+            "UInt64(32768), host transport default"
         );
     }
 
@@ -9505,7 +9511,7 @@ mod tests {
         assert_eq!(
             controller.error(),
             Some(
-                "Camera session ended while a submitted configuration remained unverified; the last acknowledged configuration is retained."
+                "Camera session ended while a submitted configuration remained unverified. The last acknowledged configuration is retained."
             )
         );
         assert_eq!(controller.applied(), Some(&acknowledged));
@@ -9516,7 +9522,7 @@ mod tests {
         assert_eq!(
             controller.error(),
             Some(
-                "Camera session ended while a submitted configuration remained unverified; the last acknowledged configuration is retained."
+                "Camera session ended while a submitted configuration remained unverified. The last acknowledged configuration is retained."
             )
         );
     }

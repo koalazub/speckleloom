@@ -1,6 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement, Role, Stateful, div, rems, rgb,
+    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, IntoElement, Role, SharedString,
+    Stateful, div, rems, rgb,
 };
 
 use crate::ui_design::Palette;
@@ -109,6 +110,149 @@ pub(crate) fn helper_text(text: impl Into<gpui::SharedString>, p: Palette) -> Di
         .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
         .text_color(rgb(p.secondary))
         .child(text.into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AlertTone {
+    Warning,
+    Danger,
+}
+
+impl AlertTone {
+    pub(crate) fn color(self, p: Palette) -> u32 {
+        match self {
+            Self::Warning => p.warning,
+            Self::Danger => p.danger,
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Warning => "!",
+            Self::Danger => "×",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AlertState {
+    pub tone: AlertTone,
+    pub title: SharedString,
+    pub message: SharedString,
+    pub detail: Option<SharedString>,
+}
+
+impl AlertState {
+    pub(crate) fn new(
+        tone: AlertTone,
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            tone,
+            title: title.into(),
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    pub(crate) fn warning(
+        title: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+    ) -> Self {
+        Self::new(AlertTone::Warning, title, message)
+    }
+
+    pub(crate) fn danger(title: impl Into<SharedString>, message: impl Into<SharedString>) -> Self {
+        Self::new(AlertTone::Danger, title, message)
+    }
+
+    pub(crate) fn with_detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+}
+
+pub(crate) fn alert(
+    id: &'static str,
+    state: AlertState,
+    p: Palette,
+    body: Vec<AnyElement>,
+    actions: Vec<AnyElement>,
+) -> Stateful<Div> {
+    let AlertState {
+        tone,
+        title,
+        message,
+        detail,
+    } = state;
+    let color = tone.color(p);
+    let spoken_description = match (message.is_empty(), detail.as_ref()) {
+        (false, Some(detail)) if detail != &message => format!("{message} {detail}"),
+        (false, _) => message.to_string(),
+        (true, Some(detail)) => detail.to_string(),
+        (true, None) => title.to_string(),
+    };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .role(Role::Alert)
+        .aria_label(title.clone())
+        .aria_description(spoken_description)
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .border(rems(0.0625))
+        .border_color(rgb(color))
+        .bg(rgb(color).opacity(0.12))
+        .text_color(rgb(p.text))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(crate::ui_design::icon_tile(tone.glyph(), color))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_normal()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.text))
+                        .child(title),
+                ),
+        )
+        .when(!message.is_empty(), |alert| {
+            alert.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_color(rgb(p.text))
+                    .child(message),
+            )
+        })
+        .when_some(detail, |alert, detail| {
+            alert.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                    .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
+                    .text_color(rgb(p.secondary))
+                    .child(detail),
+            )
+        })
+        .children(body)
+        .when(!actions.is_empty(), |alert| {
+            alert.child(crate::ui_design::action_row().children(actions))
+        })
 }
 
 pub(crate) fn labelled_row(
@@ -460,22 +604,36 @@ pub(crate) fn action_button<V: 'static>(
     action: impl Fn(&mut V, &mut Context<'_, V>) + 'static,
     cx: &Context<'_, V>,
 ) -> Stateful<Div> {
+    action_button_enabled(spec, true, p, action, cx)
+}
+
+pub(crate) fn action_button_enabled<V: 'static>(
+    spec: ActionButtonSpec,
+    enabled: bool,
+    p: Palette,
+    action: impl Fn(&mut V, &mut Context<'_, V>) + 'static,
+    cx: &Context<'_, V>,
+) -> Stateful<Div> {
     let ActionButtonSpec {
         id,
         label,
         description,
         emphasis,
     } = spec;
-    let click = cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx));
+    let click = cx.listener(move |this, _: &ClickEvent, _, cx| {
+        if enabled {
+            action(this, cx);
+        }
+    });
     div()
         .id(id)
         .debug_selector(move || id.to_owned())
         .tab_index(0)
-        .tab_stop(true)
+        .tab_stop(enabled)
         .role(Role::Button)
         .aria_label(label)
         .aria_description(description)
-        .aria_keyshortcuts("Enter Space")
+        .when(enabled, |button| button.aria_keyshortcuts("Enter Space"))
         .focus_visible(|style| style.border_color(rgb(p.accent)))
         .flex()
         .items_center()
@@ -483,11 +641,14 @@ pub(crate) fn action_button<V: 'static>(
         .px_3()
         .rounded_md()
         .border(rems(0.0625))
-        .border_color(rgb(p.border))
-        .bg(rgb(p.surface))
-        .text_color(rgb(p.text))
-        .hover(|style| style.bg(rgb(p.inset)))
-        .cursor_pointer()
+        .border_color(rgb(if enabled { p.border } else { p.disabled }))
+        .bg(rgb(if enabled { p.surface } else { p.disabled }))
+        .text_color(rgb(if enabled { p.text } else { p.disabled_text }))
+        .when(enabled, |button| {
+            button
+                .hover(|style| style.bg(rgb(p.inset)))
+                .cursor_pointer()
+        })
         .child(label)
         .on_click(click)
 }

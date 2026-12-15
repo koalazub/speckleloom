@@ -1195,10 +1195,10 @@ impl RecordingContextWindow {
         let (summary, reason) = draft_value_display(field, value);
         let state_line = match (&reason, value.state) {
             (Some(reason), ValueState::Supplied) => {
-                format!("{} · {summary} · {reason}", value.state.label())
+                format!("{}: {summary}. {reason}", value.state.label())
             }
-            (Some(reason), _) => format!("{} — {reason}", value.state.label()),
-            (None, _) => format!("{} · {summary}", value.state.label()),
+            (Some(reason), _) => format!("{}. {reason}", value.state.label()),
+            (None, _) => format!("{}: {summary}", value.state.label()),
         };
         let mut card = div()
             .id(format!("context-field-{}", field.key()))
@@ -2018,6 +2018,11 @@ impl Render for RecordingContextWindow {
                         )
                     }),
             )
+            .on_action(
+                cx.listener(|this, _: &crate::app_menu::CloseWindow, window, cx| {
+                    this.request_close(window, cx);
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "tab" => {
@@ -2627,7 +2632,7 @@ fn count_label(count: u64, singular: &str, plural: &str) -> String {
 fn record_counts(validation: &ValidationEvidence) -> String {
     match (validation.event_count, validation.trigger_count) {
         (Some(events), Some(triggers)) => format!(
-            "{} · {}",
+            "{} and {}",
             count_label(events, "event", "events"),
             count_label(triggers, "trigger edge", "trigger edges")
         ),
@@ -2668,7 +2673,7 @@ fn file_section(provenance: &RecordingProvenance) -> EvidenceSection {
     EvidenceSection::new(
         SectionId::File,
         "Recording file",
-        format!("{name}. Read-only inspection; nothing here changes the file."),
+        format!("{name}. Read-only inspection. Nothing here changes the file."),
     )
     .row(EvidenceRow::technical(
         "Path",
@@ -2948,7 +2953,7 @@ fn validation_section(validation: &ValidationEvidence) -> EvidenceSection {
             .row(EvidenceRow::new(
                 "Device",
                 format!(
-                    "{} {} · {}",
+                    "{} {} ({})",
                     capabilities.driver_name,
                     capabilities.driver_version,
                     device_model_label(capabilities.model)
@@ -3082,7 +3087,6 @@ pub fn open_editor_task(
     supervisor: Supervisor,
     cx: &mut App,
 ) -> Task<gpui::Result<WindowHandle<RecordingContextWindow>>> {
-    crate::context_text_input::init(cx);
     crate::gpui_task::open_window_task(
         cx,
         window_options("Recording context", cx),
@@ -3985,7 +3989,7 @@ mod tests {
         assert!(clipboard.contains(path.to_str().unwrap()));
         assert!(clipboard.contains("recorded sample"));
         assert!(clipboard.contains("not scientific validation"));
-        assert!(clipboard.contains("128 events · 16 trigger edges"));
+        assert!(clipboard.contains("128 events and 16 trigger edges"));
         assert!(!clipboard.contains("ApplicationShadow"));
         assert!(window_cx.debug_bounds("context-save").is_none());
     }
@@ -4042,7 +4046,7 @@ mod tests {
         });
         let copied = view.read_with(window_cx, |view, _| view.copy_text());
         assert!(copied.contains("sample with a very long identity 試料"));
-        assert!(copied.contains("Not applicable —") || copied.contains("Not applicable"));
+        assert!(copied.contains("Not applicable"));
         assert!(copied.contains("ON threshold (diff_on): Requested 77"));
         assert!(copied.contains("Applied (not recorded)"));
         assert!(copied.contains("Current (not recorded)"));

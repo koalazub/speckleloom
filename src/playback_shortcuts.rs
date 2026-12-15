@@ -219,7 +219,7 @@ impl PlaybackShortcuts {
 
     pub fn describe(&self) -> String {
         format!(
-            "{} toggles playback; {} and {} seek 5 seconds; {} and {} seek 10 seconds; {} and {} step events; {} and {} jump to the ends; {} sets In, {} sets Out, {} clears the range and {} toggles loop playback. Shortcuts are configurable in Settings.",
+            "{} toggles playback. {} and {} seek 5 seconds. {} and {} seek 10 seconds. {} and {} step events. {} and {} jump to the ends. {} sets In. {} sets Out. {} clears the range. {} toggles loop playback. Shortcuts are configurable in Settings.",
             self.display_bindings(PlaybackAction::TogglePlayback),
             self.display_bindings(PlaybackAction::SeekBackward),
             self.display_bindings(PlaybackAction::SeekForward),

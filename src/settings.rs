@@ -8,8 +8,16 @@ use std::{
     },
 };
 
-use gpui::{PathPromptOptions, WindowAppearance};
+use gpui::{Entity, PathPromptOptions, WindowAppearance};
+use native_instruments::{
+    BenchInstrumentTargets, BenchPreset, DEFAULT_WAVEGEN_AMPLITUDE_VPP,
+    DEFAULT_WAVEGEN_FREQUENCY_HZ, MAX_SCOPE_CH4_SCALE_V_PER_DIV, MAX_SCOPE_TIMEBASE_S_PER_DIV,
+    MAX_WAVEGEN_DC_OFFSET_V, MAX_WAVEGEN_FREQUENCY_HZ, MAX_WAVEGEN_VPP_INTO_50OHM,
+    MIN_SCOPE_CH4_SCALE_V_PER_DIV, MIN_SCOPE_TIMEBASE_S_PER_DIV, MIN_WAVEGEN_FREQUENCY_HZ,
+    MIN_WAVEGEN_VPP_INTO_50OHM, ScopePreset, WaveformFunction, WavegenPreset, format_scpi_number,
+};
 
+use crate::context_text_input::{ContextTextInput, ContextTextInputEvent};
 use crate::playback_shortcuts::{
     PLAYBACK_ACTIONS, PlaybackAction, PlaybackShortcuts, binding_label, is_modifier_key,
     keystroke_binding,
@@ -118,6 +126,14 @@ impl DefaultSource {
         }
     }
 
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "camera" => Some(Self::Camera),
+            "replay" => Some(Self::Replay),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
@@ -205,9 +221,9 @@ impl CentreView {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Events => "Show the event preview full pane.",
+            Self::Events => "Show events only.",
             Self::Split => "Show events above the piezo contact graph.",
-            Self::Piezo => "Show the piezo contact timing graph full pane.",
+            Self::Piezo => "Show the piezo contact graph only.",
         }
     }
 
@@ -220,7 +236,7 @@ impl CentreView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     output_dir: PathBuf,
     accumulation_ms: u32,
@@ -233,6 +249,12 @@ pub struct Settings {
     default_centre_view: CentreView,
     darken_bench_displays: bool,
     voice_commands: bool,
+    auto_setup_bench: bool,
+    auto_setup_camera_connect: bool,
+    auto_setup_hot_pixel_calibration: bool,
+    auto_setup_wavegen: bool,
+    auto_setup_scope: bool,
+    bench_preset: BenchPreset,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -248,6 +270,12 @@ pub struct SettingsChanges {
     pub default_centre_view: Option<CentreView>,
     pub darken_bench_displays: Option<bool>,
     pub voice_commands: Option<bool>,
+    pub auto_setup_bench: Option<bool>,
+    pub auto_setup_camera_connect: Option<bool>,
+    pub auto_setup_hot_pixel_calibration: Option<bool>,
+    pub auto_setup_wavegen: Option<bool>,
+    pub auto_setup_scope: Option<bool>,
+    pub bench_preset: Option<BenchPreset>,
 }
 
 #[derive(Debug)]
@@ -313,7 +341,120 @@ impl Default for Settings {
             default_centre_view: CentreView::Events,
             darken_bench_displays: false,
             voice_commands: true,
+            auto_setup_bench: false,
+            auto_setup_camera_connect: true,
+            auto_setup_hot_pixel_calibration: true,
+            auto_setup_wavegen: true,
+            auto_setup_scope: true,
+            bench_preset: BenchPreset::default(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsConfigKey<'a> {
+    OutputDir,
+    AccumulationMs,
+    FitToWindow,
+    DefaultSource,
+    WindowSize,
+    Theme,
+    DeveloperMode,
+    DarkenBenchDisplays,
+    VoiceCommands,
+    DefaultCentreView,
+    AutoSetupBench,
+    AutoSetupCameraConnect,
+    AutoSetupHotPixelCalibration,
+    AutoSetupWavegen,
+    AutoSetupScope,
+    BenchWavegenWaveform,
+    BenchWavegenFrequencyHz,
+    BenchWavegenAmplitudeVpp,
+    BenchWavegenOffsetV,
+    BenchWavegenPhaseDeg,
+    BenchWavegenSync,
+    BenchScopeCh4ScaleVPerDiv,
+    BenchScopeTimebaseScaleSPerDiv,
+    Shortcut(&'a str),
+    Unknown,
+}
+
+impl<'a> SettingsConfigKey<'a> {
+    fn parse(raw: &'a str) -> Self {
+        match raw {
+            "output_dir" => Self::OutputDir,
+            "accumulation_ms" => Self::AccumulationMs,
+            "fit_to_window" => Self::FitToWindow,
+            "default_source" => Self::DefaultSource,
+            "window_size" => Self::WindowSize,
+            "theme" => Self::Theme,
+            "developer_mode" => Self::DeveloperMode,
+            "darken_bench_displays" => Self::DarkenBenchDisplays,
+            "voice_commands" => Self::VoiceCommands,
+            "default_centre_view" => Self::DefaultCentreView,
+            "auto_setup_bench" => Self::AutoSetupBench,
+            "auto_setup_camera_connect" => Self::AutoSetupCameraConnect,
+            "auto_setup_hot_pixel_calibration" => Self::AutoSetupHotPixelCalibration,
+            "auto_setup_wavegen" => Self::AutoSetupWavegen,
+            "auto_setup_scope" => Self::AutoSetupScope,
+            "bench_wavegen_waveform" => Self::BenchWavegenWaveform,
+            "bench_wavegen_frequency_hz" => Self::BenchWavegenFrequencyHz,
+            "bench_wavegen_amplitude_vpp" => Self::BenchWavegenAmplitudeVpp,
+            "bench_wavegen_offset_v" => Self::BenchWavegenOffsetV,
+            "bench_wavegen_phase_deg" => Self::BenchWavegenPhaseDeg,
+            "bench_wavegen_sync" => Self::BenchWavegenSync,
+            "bench_scope_ch4_scale_v_per_div" => Self::BenchScopeCh4ScaleVPerDiv,
+            "bench_scope_timebase_scale_s_per_div" => Self::BenchScopeTimebaseScaleSPerDiv,
+            _ => match raw.strip_prefix("shortcut.") {
+                Some(action) => Self::Shortcut(action),
+                None => Self::Unknown,
+            },
+        }
+    }
+}
+
+fn parse_config_bool(
+    key: &str,
+    value: &str,
+    path: &std::path::Path,
+    line: usize,
+) -> Result<bool, SettingsLoadError> {
+    value.parse().map_err(|error| SettingsLoadError::Malformed {
+        path: path.to_path_buf(),
+        line,
+        reason: format!("invalid {key}: {error}"),
+    })
+}
+
+fn parse_config_f64(
+    key: &str,
+    value: &str,
+    path: &std::path::Path,
+    line: usize,
+) -> Result<f64, SettingsLoadError> {
+    let parsed: f64 = value
+        .parse()
+        .map_err(|error| SettingsLoadError::Malformed {
+            path: path.to_path_buf(),
+            line,
+            reason: format!("invalid {key}: {error}"),
+        })?;
+    if !parsed.is_finite() {
+        return Err(SettingsLoadError::Malformed {
+            path: path.to_path_buf(),
+            line,
+            reason: format!("invalid {key}: must be a finite number"),
+        });
+    }
+    Ok(parsed)
+}
+
+fn format_config_f64(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{value}")
     }
 }
 
@@ -328,6 +469,7 @@ impl Settings {
             return Err("Output destination cannot be empty.".into());
         }
         self.playback_shortcuts.validate()?;
+        self.bench_preset.validate()?;
         Ok(())
     }
 
@@ -375,6 +517,52 @@ impl Settings {
         self.voice_commands
     }
 
+    pub fn auto_setup_bench(&self) -> bool {
+        self.auto_setup_bench
+    }
+
+    pub fn auto_setup_camera_connect(&self) -> bool {
+        self.auto_setup_camera_connect
+    }
+
+    pub fn auto_setup_hot_pixel_calibration(&self) -> bool {
+        self.auto_setup_hot_pixel_calibration
+    }
+
+    pub fn auto_setup_wavegen(&self) -> bool {
+        self.auto_setup_wavegen
+    }
+
+    pub fn auto_setup_scope(&self) -> bool {
+        self.auto_setup_scope
+    }
+
+    pub fn bench_preset(&self) -> BenchPreset {
+        self.bench_preset
+    }
+
+    pub fn active_bench_targets(&self) -> BenchInstrumentTargets {
+        if !self.auto_setup_bench {
+            BenchInstrumentTargets::None
+        } else {
+            BenchInstrumentTargets::from_sections(self.auto_setup_wavegen, self.auto_setup_scope)
+        }
+    }
+
+    pub fn should_auto_connect_camera(&self) -> bool {
+        self.auto_setup_camera_connect
+    }
+
+    pub fn should_auto_calibrate_hot_pixels(&self) -> bool {
+        self.auto_setup_bench && self.auto_setup_hot_pixel_calibration
+    }
+
+    pub fn recording_preparation_enabled(&self) -> bool {
+        self.should_auto_calibrate_hot_pixels()
+            || self.darken_bench_displays
+            || !self.active_bench_targets().is_empty()
+    }
+
     pub fn changed(&self, changes: SettingsChanges) -> Result<Self, String> {
         let mut candidate = self.clone();
         if let Some(ms) = changes.accumulation_ms {
@@ -409,6 +597,24 @@ impl Settings {
         }
         if let Some(voice) = changes.voice_commands {
             candidate.voice_commands = voice;
+        }
+        if let Some(auto_setup) = changes.auto_setup_bench {
+            candidate.auto_setup_bench = auto_setup;
+        }
+        if let Some(camera_connect) = changes.auto_setup_camera_connect {
+            candidate.auto_setup_camera_connect = camera_connect;
+        }
+        if let Some(calibration) = changes.auto_setup_hot_pixel_calibration {
+            candidate.auto_setup_hot_pixel_calibration = calibration;
+        }
+        if let Some(wavegen) = changes.auto_setup_wavegen {
+            candidate.auto_setup_wavegen = wavegen;
+        }
+        if let Some(scope) = changes.auto_setup_scope {
+            candidate.auto_setup_scope = scope;
+        }
+        if let Some(preset) = changes.bench_preset {
+            candidate.bench_preset = preset;
         }
         candidate.validate()?;
         Ok(candidate)
@@ -447,8 +653,8 @@ impl Settings {
                         line: line_number,
                         reason: "expected key=value".into(),
                     })?;
-            match key {
-                "output_dir" => {
+            match SettingsConfigKey::parse(key) {
+                SettingsConfigKey::OutputDir => {
                     settings.output_dir = PathBuf::from(unescape(value).map_err(|reason| {
                         SettingsLoadError::Malformed {
                             path: path.to_path_buf(),
@@ -457,7 +663,7 @@ impl Settings {
                         }
                     })?)
                 }
-                "accumulation_ms" => {
+                SettingsConfigKey::AccumulationMs => {
                     settings.accumulation_ms =
                         value
                             .parse()
@@ -467,30 +673,19 @@ impl Settings {
                                 reason: format!("invalid accumulation_ms: {error}"),
                             })?
                 }
-                "fit_to_window" => {
-                    settings.fit_to_window =
-                        value
-                            .parse()
-                            .map_err(|error| SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason: format!("invalid fit_to_window: {error}"),
-                            })?
+                SettingsConfigKey::FitToWindow => {
+                    settings.fit_to_window = parse_config_bool(key, value, path, line_number)?;
                 }
-                "default_source" => {
-                    settings.default_source = match value {
-                        "camera" => DefaultSource::Camera,
-                        "replay" => DefaultSource::Replay,
-                        _ => {
-                            return Err(SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason: "default_source must be camera or replay".into(),
-                            });
+                SettingsConfigKey::DefaultSource => {
+                    settings.default_source = DefaultSource::parse(value).ok_or_else(|| {
+                        SettingsLoadError::Malformed {
+                            path: path.to_path_buf(),
+                            line: line_number,
+                            reason: "default_source must be camera or replay".into(),
                         }
-                    };
+                    })?;
                 }
-                "window_size" => {
+                SettingsConfigKey::WindowSize => {
                     settings.window_size =
                         WindowSize::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
                             path: path.to_path_buf(),
@@ -499,7 +694,7 @@ impl Settings {
                                 .into(),
                         })?;
                 }
-                "theme" => {
+                SettingsConfigKey::Theme => {
                     settings.theme =
                         ThemeMode::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
                             path: path.to_path_buf(),
@@ -507,37 +702,17 @@ impl Settings {
                             reason: "theme must be dark, light or system".into(),
                         })?;
                 }
-                "developer_mode" => {
-                    settings.developer_mode =
-                        value
-                            .parse()
-                            .map_err(|error| SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason: format!("invalid developer_mode: {error}"),
-                            })?;
+                SettingsConfigKey::DeveloperMode => {
+                    settings.developer_mode = parse_config_bool(key, value, path, line_number)?;
                 }
-                "darken_bench_displays" => {
+                SettingsConfigKey::DarkenBenchDisplays => {
                     settings.darken_bench_displays =
-                        value
-                            .parse()
-                            .map_err(|error| SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason: format!("invalid darken_bench_displays: {error}"),
-                            })?;
+                        parse_config_bool(key, value, path, line_number)?;
                 }
-                "voice_commands" => {
-                    settings.voice_commands =
-                        value
-                            .parse()
-                            .map_err(|error| SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason: format!("invalid voice_commands: {error}"),
-                            })?;
+                SettingsConfigKey::VoiceCommands => {
+                    settings.voice_commands = parse_config_bool(key, value, path, line_number)?;
                 }
-                "default_centre_view" => {
+                SettingsConfigKey::DefaultCentreView => {
                     settings.default_centre_view =
                         CentreView::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
                             path: path.to_path_buf(),
@@ -545,13 +720,69 @@ impl Settings {
                             reason: "default_centre_view must be events, split or piezo".into(),
                         })?;
                 }
-                key if key.starts_with("shortcut.") => {
-                    let action = PlaybackAction::from_config_key(&key["shortcut.".len()..])
+                SettingsConfigKey::AutoSetupBench => {
+                    settings.auto_setup_bench = parse_config_bool(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::AutoSetupCameraConnect => {
+                    settings.auto_setup_camera_connect =
+                        parse_config_bool(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::AutoSetupHotPixelCalibration => {
+                    settings.auto_setup_hot_pixel_calibration =
+                        parse_config_bool(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::AutoSetupWavegen => {
+                    settings.auto_setup_wavegen = parse_config_bool(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::AutoSetupScope => {
+                    settings.auto_setup_scope = parse_config_bool(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::BenchWavegenWaveform => {
+                    settings.bench_preset.wavegen.waveform = WaveformFunction::parse(value)
                         .ok_or_else(|| SettingsLoadError::Malformed {
                             path: path.to_path_buf(),
                             line: line_number,
-                            reason: format!("unknown playback shortcut {key}"),
+                            reason:
+                                "bench_wavegen_waveform must be sine, square, ramp, pulse, noise or dc"
+                                    .into(),
                         })?;
+                }
+                SettingsConfigKey::BenchWavegenFrequencyHz => {
+                    settings.bench_preset.wavegen.frequency_hz =
+                        parse_config_f64(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::BenchWavegenAmplitudeVpp => {
+                    settings.bench_preset.wavegen.amplitude_vpp =
+                        parse_config_f64(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::BenchWavegenOffsetV => {
+                    settings.bench_preset.wavegen.offset_v =
+                        parse_config_f64(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::BenchWavegenPhaseDeg => {
+                    settings.bench_preset.wavegen.phase_deg =
+                        parse_config_f64(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::BenchWavegenSync => {
+                    settings.bench_preset.wavegen.sync =
+                        parse_config_bool(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::BenchScopeCh4ScaleVPerDiv => {
+                    settings.bench_preset.scope.ch4_scale_v_per_div =
+                        parse_config_f64(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::BenchScopeTimebaseScaleSPerDiv => {
+                    settings.bench_preset.scope.timebase_scale_s_per_div =
+                        parse_config_f64(key, value, path, line_number)?;
+                }
+                SettingsConfigKey::Shortcut(action_key) => {
+                    let action = PlaybackAction::from_config_key(action_key).ok_or_else(|| {
+                        SettingsLoadError::Malformed {
+                            path: path.to_path_buf(),
+                            line: line_number,
+                            reason: format!("unknown playback shortcut {key}"),
+                        }
+                    })?;
                     let bindings = value
                         .split(';')
                         .filter(|binding| !binding.trim().is_empty())
@@ -566,7 +797,7 @@ impl Settings {
                             reason,
                         })?;
                 }
-                _ => {}
+                SettingsConfigKey::Unknown => {}
             }
         }
         settings
@@ -578,11 +809,10 @@ impl Settings {
         Ok(Some(settings))
     }
 
-    pub fn save_shared(shared: &Arc<Mutex<Self>>) -> Result<(), String> {
-        Self::save_shared_to(shared, &Self::file_path())
-    }
-
-    fn save_shared_to(shared: &Arc<Mutex<Self>>, path: &std::path::Path) -> Result<(), String> {
+    pub(crate) fn save_shared_to(
+        shared: &Arc<Mutex<Self>>,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
         let _guard = SAVE_LOCK
             .get_or_init(|| Mutex::new(()))
             .lock()
@@ -677,7 +907,7 @@ impl Settings {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create settings directory: {e}"))?;
         let mut body = format!(
-            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\ndarken_bench_displays={}\nvoice_commands={}\n",
+            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\ndarken_bench_displays={}\nvoice_commands={}\nauto_setup_bench={}\nauto_setup_camera_connect={}\nauto_setup_hot_pixel_calibration={}\nauto_setup_wavegen={}\nauto_setup_scope={}\nbench_wavegen_waveform={}\nbench_wavegen_frequency_hz={}\nbench_wavegen_amplitude_vpp={}\nbench_wavegen_offset_v={}\nbench_wavegen_phase_deg={}\nbench_wavegen_sync={}\nbench_scope_ch4_scale_v_per_div={}\nbench_scope_timebase_scale_s_per_div={}\n",
             escape(&self.output_dir.to_string_lossy()),
             self.accumulation_ms,
             self.fit_to_window,
@@ -687,7 +917,20 @@ impl Settings {
             self.developer_mode,
             self.default_centre_view.config_value(),
             self.darken_bench_displays,
-            self.voice_commands
+            self.voice_commands,
+            self.auto_setup_bench,
+            self.auto_setup_camera_connect,
+            self.auto_setup_hot_pixel_calibration,
+            self.auto_setup_wavegen,
+            self.auto_setup_scope,
+            self.bench_preset.wavegen.waveform.config_value(),
+            format_config_f64(self.bench_preset.wavegen.frequency_hz),
+            format_config_f64(self.bench_preset.wavegen.amplitude_vpp),
+            format_config_f64(self.bench_preset.wavegen.offset_v),
+            format_config_f64(self.bench_preset.wavegen.phase_deg),
+            self.bench_preset.wavegen.sync,
+            format_config_f64(self.bench_preset.scope.ch4_scale_v_per_div),
+            format_config_f64(self.bench_preset.scope.timebase_scale_s_per_div),
         );
         for (action, bindings) in self.playback_shortcuts.config_pairs() {
             body.push_str(&format!("shortcut.{action}={bindings}\n"));
@@ -781,6 +1024,275 @@ enum SettingsPopup {
     Accumulation,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsKey {
+    Escape,
+    Tab { shift: bool },
+    Other,
+}
+
+impl SettingsKey {
+    fn from_keystroke(keystroke: &gpui::Keystroke) -> Self {
+        match keystroke.key.as_str() {
+            "escape" => Self::Escape,
+            "tab" => Self::Tab {
+                shift: keystroke.modifiers.shift,
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchToggle {
+    AutoSetupBench,
+    AutoConnectCamera,
+    AutoCalibrateHotPixels,
+    AutoSetupWavegen,
+    AutoSetupScope,
+    DarkenBenchDisplays,
+}
+
+impl BenchToggle {
+    fn changes(self, enabled: bool) -> SettingsChanges {
+        match self {
+            Self::AutoSetupBench => SettingsChanges {
+                auto_setup_bench: Some(enabled),
+                ..Default::default()
+            },
+            Self::AutoConnectCamera => SettingsChanges {
+                auto_setup_camera_connect: Some(enabled),
+                ..Default::default()
+            },
+            Self::AutoCalibrateHotPixels => SettingsChanges {
+                auto_setup_hot_pixel_calibration: Some(enabled),
+                ..Default::default()
+            },
+            Self::AutoSetupWavegen => SettingsChanges {
+                auto_setup_wavegen: Some(enabled),
+                ..Default::default()
+            },
+            Self::AutoSetupScope => SettingsChanges {
+                auto_setup_scope: Some(enabled),
+                ..Default::default()
+            },
+            Self::DarkenBenchDisplays => SettingsChanges {
+                darken_bench_displays: Some(enabled),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BenchNumericField {
+    FrequencyHz,
+    AmplitudeVpp,
+    OffsetV,
+    PhaseDeg,
+    Ch4ScaleVPerDiv,
+    TimebaseScaleSPerDiv,
+}
+
+impl BenchNumericField {
+    const ALL: [Self; 6] = [
+        Self::FrequencyHz,
+        Self::AmplitudeVpp,
+        Self::OffsetV,
+        Self::PhaseDeg,
+        Self::Ch4ScaleVPerDiv,
+        Self::TimebaseScaleSPerDiv,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::FrequencyHz => 0,
+            Self::AmplitudeVpp => 1,
+            Self::OffsetV => 2,
+            Self::PhaseDeg => 3,
+            Self::Ch4ScaleVPerDiv => 4,
+            Self::TimebaseScaleSPerDiv => 5,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::FrequencyHz => "bench-wavegen-frequency-input",
+            Self::AmplitudeVpp => "bench-wavegen-amplitude-input",
+            Self::OffsetV => "bench-wavegen-offset-input",
+            Self::PhaseDeg => "bench-wavegen-phase-input",
+            Self::Ch4ScaleVPerDiv => "bench-scope-ch4-scale-input",
+            Self::TimebaseScaleSPerDiv => "bench-scope-timebase-input",
+        }
+    }
+
+    fn input_label(self) -> &'static str {
+        match self {
+            Self::FrequencyHz => "Wavegen frequency Hz",
+            Self::AmplitudeVpp => "Wavegen amplitude Vpp",
+            Self::OffsetV => "Wavegen offset V",
+            Self::PhaseDeg => "Wavegen phase deg",
+            Self::Ch4ScaleVPerDiv => "Oscilloscope CH4 scale V/div",
+            Self::TimebaseScaleSPerDiv => "Oscilloscope timebase s/div",
+        }
+    }
+
+    fn row_label(self) -> &'static str {
+        match self {
+            Self::FrequencyHz => "Wavegen frequency (Hz)",
+            Self::AmplitudeVpp => "Wavegen amplitude (Vpp)",
+            Self::OffsetV => "Wavegen offset (V)",
+            Self::PhaseDeg => "Wavegen phase (deg)",
+            Self::Ch4ScaleVPerDiv => "Oscilloscope CH4 scale (V/div)",
+            Self::TimebaseScaleSPerDiv => "Oscilloscope timebase (s/div)",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::FrequencyHz => "∿",
+            Self::AmplitudeVpp => "↕",
+            Self::OffsetV => "±",
+            Self::PhaseDeg => "∠",
+            Self::Ch4ScaleVPerDiv => "▥",
+            Self::TimebaseScaleSPerDiv => "◷",
+        }
+    }
+
+    fn tint(self, p: crate::ui_design::Palette) -> u32 {
+        match self {
+            Self::FrequencyHz => p.accent,
+            Self::AmplitudeVpp | Self::OffsetV => p.warning,
+            Self::PhaseDeg => p.secondary,
+            Self::Ch4ScaleVPerDiv | Self::TimebaseScaleSPerDiv => p.success,
+        }
+    }
+
+    fn detail(self, waveform: WaveformFunction) -> String {
+        match self {
+            Self::FrequencyHz => {
+                if self.is_read_only(waveform) {
+                    "Unused in DC mode".to_owned()
+                } else {
+                    "Hz (default 0.5)".to_owned()
+                }
+            }
+            Self::AmplitudeVpp => {
+                if self.is_read_only(waveform) {
+                    "Unused in DC mode".to_owned()
+                } else {
+                    "0.001–10 Vpp into 50 Ω (default 0.36)".to_owned()
+                }
+            }
+            Self::OffsetV => "±5 V into 50 Ω (default 0.18)".to_owned(),
+            Self::PhaseDeg => {
+                if self.is_read_only(waveform) {
+                    "Unused in this mode".to_owned()
+                } else {
+                    "-360° to 360° (default 0)".to_owned()
+                }
+            }
+            Self::Ch4ScaleVPerDiv => "V/div (default 0.2)".to_owned(),
+            Self::TimebaseScaleSPerDiv => "s/div (default 0.5)".to_owned(),
+        }
+    }
+
+    fn is_read_only(self, waveform: WaveformFunction) -> bool {
+        match self {
+            Self::FrequencyHz | Self::AmplitudeVpp => !waveform.uses_frequency_and_amplitude(),
+            Self::PhaseDeg => !waveform.supports_phase(),
+            Self::OffsetV | Self::Ch4ScaleVPerDiv | Self::TimebaseScaleSPerDiv => false,
+        }
+    }
+
+    fn value_from(self, preset: &BenchPreset) -> f64 {
+        match self {
+            Self::FrequencyHz => preset.wavegen.frequency_hz,
+            Self::AmplitudeVpp => preset.wavegen.amplitude_vpp,
+            Self::OffsetV => preset.wavegen.offset_v,
+            Self::PhaseDeg => preset.wavegen.phase_deg,
+            Self::Ch4ScaleVPerDiv => preset.scope.ch4_scale_v_per_div,
+            Self::TimebaseScaleSPerDiv => preset.scope.timebase_scale_s_per_div,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BenchPresetNotice {
+    None,
+    Info(String),
+    Error(String),
+}
+
+impl BenchPresetNotice {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Info(message) | Self::Error(message) => Some(message),
+        }
+    }
+
+    fn is_error(&self) -> bool {
+        matches!(self, Self::Error(_))
+    }
+}
+
+fn parse_bench_input_f64(field: BenchNumericField, raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let parsed = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("{} must be a finite number.", field.input_label()))?;
+    if !parsed.is_finite() {
+        return Err(format!("{} must be a finite number.", field.input_label()));
+    }
+    Ok(parsed)
+}
+
+fn invalid_bench_fields(preset: &BenchPreset) -> Vec<BenchNumericField> {
+    let mut fields = Vec::new();
+    let wavegen = preset.wavegen;
+    if !wavegen.phase_deg.is_finite() || !(-360.0..=360.0).contains(&wavegen.phase_deg) {
+        fields.push(BenchNumericField::PhaseDeg);
+    }
+    if wavegen.waveform == WaveformFunction::Dc {
+        if !wavegen.offset_v.is_finite() || wavegen.offset_v.abs() > MAX_WAVEGEN_DC_OFFSET_V + 1e-9
+        {
+            fields.push(BenchNumericField::OffsetV);
+        }
+    } else {
+        if !wavegen.frequency_hz.is_finite()
+            || wavegen.frequency_hz < MIN_WAVEGEN_FREQUENCY_HZ
+            || wavegen.frequency_hz > MAX_WAVEGEN_FREQUENCY_HZ
+        {
+            fields.push(BenchNumericField::FrequencyHz);
+        }
+        if !wavegen.amplitude_vpp.is_finite() || wavegen.amplitude_vpp < MIN_WAVEGEN_VPP_INTO_50OHM
+        {
+            fields.push(BenchNumericField::AmplitudeVpp);
+        }
+        let limit = MAX_WAVEGEN_VPP_INTO_50OHM - 2.0 * wavegen.offset_v.abs();
+        if !wavegen.offset_v.is_finite() || wavegen.amplitude_vpp > limit + 1e-9 {
+            if !fields.contains(&BenchNumericField::AmplitudeVpp) {
+                fields.push(BenchNumericField::AmplitudeVpp);
+            }
+            fields.push(BenchNumericField::OffsetV);
+        }
+    }
+    if !preset.scope.ch4_scale_v_per_div.is_finite()
+        || preset.scope.ch4_scale_v_per_div < MIN_SCOPE_CH4_SCALE_V_PER_DIV
+        || preset.scope.ch4_scale_v_per_div > MAX_SCOPE_CH4_SCALE_V_PER_DIV
+    {
+        fields.push(BenchNumericField::Ch4ScaleVPerDiv);
+    }
+    if !preset.scope.timebase_scale_s_per_div.is_finite()
+        || preset.scope.timebase_scale_s_per_div < MIN_SCOPE_TIMEBASE_S_PER_DIV
+        || preset.scope.timebase_scale_s_per_div > MAX_SCOPE_TIMEBASE_S_PER_DIV
+    {
+        fields.push(BenchNumericField::TimebaseScaleSPerDiv);
+    }
+    fields
+}
+
 pub struct SettingsWindow {
     shared: Arc<Mutex<Settings>>,
     file_path: PathBuf,
@@ -794,6 +1306,14 @@ pub struct SettingsWindow {
     scroll_handle: ScrollHandle,
     shortcut_capture: ShortcutCapture,
     open_popup: SettingsPopup,
+    bench_frequency_input: Entity<ContextTextInput>,
+    bench_amplitude_input: Entity<ContextTextInput>,
+    bench_offset_input: Entity<ContextTextInput>,
+    bench_phase_input: Entity<ContextTextInput>,
+    bench_ch4_scale_input: Entity<ContextTextInput>,
+    bench_timebase_input: Entity<ContextTextInput>,
+    bench_preset_notice: BenchPresetNotice,
+    bench_input_subscriptions: [gpui::Subscription; 6],
     _subscriptions: Vec<gpui::Subscription>,
 }
 
@@ -950,6 +1470,47 @@ impl SettingsWindow {
         let (recovery_path, recovery_warning) = recovery
             .map(|(path, warning)| (Some(path), Some(warning)))
             .unwrap_or((None, None));
+        let initial_preset = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .bench_preset();
+        let waveform = initial_preset.wavegen.waveform;
+        let (bench_frequency_input, frequency_sub) = Self::build_bench_input(
+            BenchNumericField::FrequencyHz,
+            initial_preset.wavegen.frequency_hz,
+            waveform,
+            cx,
+        );
+        let (bench_amplitude_input, amplitude_sub) = Self::build_bench_input(
+            BenchNumericField::AmplitudeVpp,
+            initial_preset.wavegen.amplitude_vpp,
+            waveform,
+            cx,
+        );
+        let (bench_offset_input, offset_sub) = Self::build_bench_input(
+            BenchNumericField::OffsetV,
+            initial_preset.wavegen.offset_v,
+            waveform,
+            cx,
+        );
+        let (bench_phase_input, phase_sub) = Self::build_bench_input(
+            BenchNumericField::PhaseDeg,
+            initial_preset.wavegen.phase_deg,
+            waveform,
+            cx,
+        );
+        let (bench_ch4_scale_input, ch4_scale_sub) = Self::build_bench_input(
+            BenchNumericField::Ch4ScaleVPerDiv,
+            initial_preset.scope.ch4_scale_v_per_div,
+            waveform,
+            cx,
+        );
+        let (bench_timebase_input, timebase_sub) = Self::build_bench_input(
+            BenchNumericField::TimebaseScaleSPerDiv,
+            initial_preset.scope.timebase_scale_s_per_div,
+            waveform,
+            cx,
+        );
         Self {
             shared,
             file_path,
@@ -963,7 +1524,118 @@ impl SettingsWindow {
             scroll_handle: ScrollHandle::new(),
             shortcut_capture: ShortcutCapture::Idle,
             open_popup: SettingsPopup::None,
+            bench_frequency_input,
+            bench_amplitude_input,
+            bench_offset_input,
+            bench_phase_input,
+            bench_ch4_scale_input,
+            bench_timebase_input,
+            bench_preset_notice: BenchPresetNotice::None,
+            bench_input_subscriptions: [
+                frequency_sub,
+                amplitude_sub,
+                offset_sub,
+                phase_sub,
+                ch4_scale_sub,
+                timebase_sub,
+            ],
             _subscriptions: vec![appearance, bounds],
+        }
+    }
+
+    fn build_bench_input(
+        field: BenchNumericField,
+        value: f64,
+        waveform: WaveformFunction,
+        cx: &mut Context<'_, Self>,
+    ) -> (Entity<ContextTextInput>, gpui::Subscription) {
+        let read_only = field.is_read_only(waveform);
+        let input = cx.new(|cx| {
+            let mut field_input =
+                ContextTextInput::new(field.input_label(), format_scpi_number(value), cx);
+            field_input.set_read_only(read_only, cx);
+            field_input
+        });
+        let subscription =
+            cx.subscribe(
+                &input,
+                |this, _, event: &ContextTextInputEvent, cx| match event {
+                    ContextTextInputEvent::Submit(_) => this.apply_bench_preset_inputs(cx),
+                    ContextTextInputEvent::Cancel => this.revert_bench_preset_inputs(cx),
+                },
+            );
+        (input, subscription)
+    }
+
+    fn current_bench_preset(&self) -> BenchPreset {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .bench_preset()
+    }
+
+    fn bench_input(&self, field: BenchNumericField) -> &Entity<ContextTextInput> {
+        match field {
+            BenchNumericField::FrequencyHz => &self.bench_frequency_input,
+            BenchNumericField::AmplitudeVpp => &self.bench_amplitude_input,
+            BenchNumericField::OffsetV => &self.bench_offset_input,
+            BenchNumericField::PhaseDeg => &self.bench_phase_input,
+            BenchNumericField::Ch4ScaleVPerDiv => &self.bench_ch4_scale_input,
+            BenchNumericField::TimebaseScaleSPerDiv => &self.bench_timebase_input,
+        }
+    }
+
+    fn set_bench_input(
+        &mut self,
+        field: BenchNumericField,
+        input: Entity<ContextTextInput>,
+        subscription: gpui::Subscription,
+    ) {
+        match field {
+            BenchNumericField::FrequencyHz => self.bench_frequency_input = input,
+            BenchNumericField::AmplitudeVpp => self.bench_amplitude_input = input,
+            BenchNumericField::OffsetV => self.bench_offset_input = input,
+            BenchNumericField::PhaseDeg => self.bench_phase_input = input,
+            BenchNumericField::Ch4ScaleVPerDiv => self.bench_ch4_scale_input = input,
+            BenchNumericField::TimebaseScaleSPerDiv => self.bench_timebase_input = input,
+        }
+        self.bench_input_subscriptions[field.index()] = subscription;
+    }
+
+    fn update_bench_input_read_only(&self, waveform: WaveformFunction, cx: &mut Context<'_, Self>) {
+        for field in BenchNumericField::ALL {
+            let read_only = field.is_read_only(waveform);
+            self.bench_input(field).update(cx, |input, cx| {
+                input.set_read_only(read_only, cx);
+                if read_only {
+                    input.set_error(None, cx);
+                }
+            });
+        }
+    }
+
+    fn sync_bench_inputs_from_preset(&mut self, preset: BenchPreset, cx: &mut Context<'_, Self>) {
+        let waveform = preset.wavegen.waveform;
+        let mut changed = false;
+        for field in BenchNumericField::ALL {
+            let value = field.value_from(&preset);
+            let expected = format_scpi_number(value);
+            let read_only = field.is_read_only(waveform);
+            let needs_rebuild = self.bench_input(field).read(cx).text() != expected;
+            if needs_rebuild {
+                changed = true;
+                let (replacement, subscription) =
+                    Self::build_bench_input(field, value, waveform, cx);
+                self.set_bench_input(field, replacement, subscription);
+            } else {
+                self.bench_input(field).update(cx, |input, cx| {
+                    input.set_read_only(read_only, cx);
+                    input.set_error(None, cx);
+                });
+            }
+        }
+        if changed {
+            cx.notify();
         }
     }
 
@@ -1175,16 +1847,201 @@ impl SettingsWindow {
         }
     }
 
-    fn update_darken_bench_displays(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(
+    fn update_bench_toggle(
+        &mut self,
+        toggle: BenchToggle,
+        enabled: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Err(error) = self.apply(toggle.changes(enabled), cx) {
+            self.note(error);
+            cx.notify();
+        }
+    }
+
+    fn update_bench_waveform(&mut self, waveform: WaveformFunction, cx: &mut Context<'_, Self>) {
+        let mut candidate = self.current_bench_preset();
+        let mut adjusted_values = false;
+        candidate.wavegen.waveform = waveform;
+        if waveform.uses_frequency_and_amplitude() {
+            if !candidate.wavegen.frequency_hz.is_finite()
+                || candidate.wavegen.frequency_hz < MIN_WAVEGEN_FREQUENCY_HZ
+                || candidate.wavegen.frequency_hz > MAX_WAVEGEN_FREQUENCY_HZ
+            {
+                candidate.wavegen.frequency_hz = DEFAULT_WAVEGEN_FREQUENCY_HZ;
+                adjusted_values = true;
+            }
+            if !candidate.wavegen.amplitude_vpp.is_finite()
+                || candidate.wavegen.amplitude_vpp < MIN_WAVEGEN_VPP_INTO_50OHM
+            {
+                candidate.wavegen.amplitude_vpp = DEFAULT_WAVEGEN_AMPLITUDE_VPP;
+                adjusted_values = true;
+            }
+        }
+        if let Err(error) = candidate.validate() {
+            self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
+            self.note(error);
+            cx.notify();
+            return;
+        }
+        match self.apply(
             SettingsChanges {
-                darken_bench_displays: Some(enabled),
+                bench_preset: Some(candidate),
                 ..Default::default()
             },
             cx,
         ) {
+            Ok(()) => {
+                if adjusted_values {
+                    self.sync_bench_inputs_from_preset(candidate, cx);
+                } else {
+                    self.update_bench_input_read_only(waveform, cx);
+                }
+                self.bench_preset_notice = BenchPresetNotice::None;
+                cx.notify();
+            }
+            Err(error) => {
+                self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
+                self.note(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_bench_wavegen_sync(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
+        let mut candidate = self.current_bench_preset();
+        candidate.wavegen.sync = enabled;
+        match self.apply(
+            SettingsChanges {
+                bench_preset: Some(candidate),
+                ..Default::default()
+            },
+            cx,
+        ) {
+            Ok(()) => {
+                self.bench_preset_notice = BenchPresetNotice::None;
+                cx.notify();
+            }
+            Err(error) => {
+                self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
+                self.note(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn apply_bench_preset_inputs(&mut self, cx: &mut Context<'_, Self>) {
+        let saved = self.current_bench_preset();
+        let waveform = saved.wavegen.waveform;
+        for field in BenchNumericField::ALL {
+            self.bench_input(field).update(cx, |input, cx| {
+                input.set_error(None, cx);
+            });
+        }
+        let mut parsed = [0.0; 6];
+        let mut first_error: Option<String> = None;
+        for field in BenchNumericField::ALL {
+            if field.is_read_only(waveform) {
+                parsed[field.index()] = field.value_from(&saved);
+                continue;
+            }
+            let text = self.bench_input(field).read(cx).text().to_owned();
+            match parse_bench_input_f64(field, &text) {
+                Ok(value) => parsed[field.index()] = value,
+                Err(error) => {
+                    self.bench_input(field).update(cx, |input, cx| {
+                        input.set_error(Some(error.clone()), cx);
+                    });
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
             self.note(error);
             cx.notify();
+            return;
+        }
+        let candidate = BenchPreset {
+            wavegen: WavegenPreset {
+                waveform,
+                frequency_hz: parsed[BenchNumericField::FrequencyHz.index()],
+                amplitude_vpp: parsed[BenchNumericField::AmplitudeVpp.index()],
+                offset_v: parsed[BenchNumericField::OffsetV.index()],
+                phase_deg: parsed[BenchNumericField::PhaseDeg.index()],
+                sync: saved.wavegen.sync,
+            },
+            scope: ScopePreset {
+                ch4_scale_v_per_div: parsed[BenchNumericField::Ch4ScaleVPerDiv.index()],
+                timebase_scale_s_per_div: parsed[BenchNumericField::TimebaseScaleSPerDiv.index()],
+            },
+        };
+        if let Err(error) = candidate.validate() {
+            for field in invalid_bench_fields(&candidate) {
+                if !field.is_read_only(waveform) {
+                    self.bench_input(field).update(cx, |input, cx| {
+                        input.set_error(Some(error.clone()), cx);
+                    });
+                }
+            }
+            self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
+            self.note(error);
+            cx.notify();
+            return;
+        }
+        match self.apply(
+            SettingsChanges {
+                bench_preset: Some(candidate),
+                ..Default::default()
+            },
+            cx,
+        ) {
+            Ok(()) => {
+                self.sync_bench_inputs_from_preset(candidate, cx);
+                self.bench_preset_notice = BenchPresetNotice::Info(format!(
+                    "Bench preset applied. Wavegen {}. Scope {}.",
+                    candidate.wavegen.summary(),
+                    candidate.scope.summary()
+                ));
+                cx.notify();
+            }
+            Err(error) => {
+                self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
+                self.note(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn revert_bench_preset_inputs(&mut self, cx: &mut Context<'_, Self>) {
+        let saved = self.current_bench_preset();
+        self.sync_bench_inputs_from_preset(saved, cx);
+        self.bench_preset_notice = BenchPresetNotice::Info("Bench preset edits cancelled.".into());
+        cx.notify();
+    }
+
+    fn reset_bench_preset(&mut self, cx: &mut Context<'_, Self>) {
+        let default_preset = BenchPreset::default();
+        match self.apply(
+            SettingsChanges {
+                bench_preset: Some(default_preset),
+                ..Default::default()
+            },
+            cx,
+        ) {
+            Ok(()) => {
+                self.sync_bench_inputs_from_preset(default_preset, cx);
+                self.bench_preset_notice =
+                    BenchPresetNotice::Info("Bench preset reset to defaults.".into());
+                cx.notify();
+            }
+            Err(error) => {
+                self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
+                self.note(error);
+                cx.notify();
+            }
         }
     }
 
@@ -1230,10 +2087,7 @@ impl SettingsWindow {
     ) {
         self.shortcut_capture = ShortcutCapture::Listening {
             action,
-            message: format!(
-                "Press the new shortcut for {}. Escape cancels.",
-                action.label()
-            ),
+            message: format!("Press keys for {}. Esc cancels.", action.label()),
         };
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -1325,33 +2179,65 @@ fn recovery_details_label(expanded: bool) -> &'static str {
 const FOLDER_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-folder",
     label: "Change…",
-    description: "Choose a different folder for new recordings.",
+    description: "Choose the folder for new recordings.",
     emphasis: ActionEmphasis::Secondary,
 };
 const COPY_PATH_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-copy-destination",
     label: "Copy Path",
-    description: "Copies the full recording folder path to the clipboard.",
+    description: "Copy the recording folder path.",
     emphasis: ActionEmphasis::Secondary,
 };
 const RECOVER_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-recover-preferences",
     label: "Back Up and Reset",
-    description: "Copies the damaged settings file aside, then writes default settings.",
+    description: "Back up the damaged file and reset.",
     emphasis: ActionEmphasis::Primary,
 };
 const RECOVERY_DETAILS_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-recovery-details-toggle",
     label: "Show Error Details",
-    description: "Shows or hides the unreadable settings file detail.",
+    description: "Show the settings file error.",
     emphasis: ActionEmphasis::Secondary,
 };
 const RESET_SHORTCUTS_ACTION: ActionButtonSpec = ActionButtonSpec {
     id: "settings-reset-shortcuts",
     label: "Reset Shortcuts",
-    description: "Restores the YouTube-style playback shortcuts.",
+    description: "Restore the default playback shortcuts.",
     emphasis: ActionEmphasis::Secondary,
 };
+const APPLY_BENCH_PRESET_ACTION: ActionButtonSpec = ActionButtonSpec {
+    id: "settings-apply-bench-preset",
+    label: "Apply Bench Preset",
+    description: "Save the bench preset.",
+    emphasis: ActionEmphasis::Primary,
+};
+const RESET_BENCH_PRESET_ACTION: ActionButtonSpec = ActionButtonSpec {
+    id: "settings-reset-bench-preset",
+    label: "Reset to Bench Default",
+    description: "Restore the bench default preset.",
+    emphasis: ActionEmphasis::Secondary,
+};
+
+const WAVEFORM_FUNCTION_CHOICES: [(WaveformFunction, &str); 6] = [
+    (WaveformFunction::Sine, "bench-wavegen-fn-sine"),
+    (WaveformFunction::Square, "bench-wavegen-fn-square"),
+    (WaveformFunction::Ramp, "bench-wavegen-fn-ramp"),
+    (WaveformFunction::Pulse, "bench-wavegen-fn-pulse"),
+    (WaveformFunction::Noise, "bench-wavegen-fn-noise"),
+    (WaveformFunction::Dc, "bench-wavegen-fn-dc"),
+];
+
+fn waveform_function_description(waveform: WaveformFunction) -> &'static str {
+    match waveform {
+        WaveformFunction::Sine => "Smooth periodic waveform.",
+        WaveformFunction::Square => "Two-level rectangular waveform.",
+        WaveformFunction::Ramp => "Linearly rising waveform.",
+        WaveformFunction::Pulse => "Narrow pulse waveform.",
+        WaveformFunction::Noise => "Gaussian random noise.",
+        WaveformFunction::Dc => "Constant DC offset.",
+    }
+}
 
 const ACCUMULATION_CHOICES: [(u32, &str); 7] = [
     (1, "accum-1"),
@@ -1389,7 +2275,7 @@ fn accumulation_label(ms: u32) -> String {
 
 fn accumulation_description(ms: u32) -> String {
     if ms == DEFAULT_ACCUMULATION_MS {
-        format!("{ms} ms of events stay visible. Default event accumulation.")
+        format!("{ms} ms of events stay visible (default).")
     } else {
         format!("{ms} ms of events stay visible.")
     }
@@ -1425,19 +2311,9 @@ fn default_source_description(source: DefaultSource) -> &'static str {
 
 fn window_size_description(size: WindowSize) -> String {
     match size.preset_dimensions() {
-        Some((width, height)) => {
-            format!("Opens at {width:.0} × {height:.0} points, clamped to fit smaller displays.")
-        }
+        Some((width, height)) => format!("Opens at {width:.0} × {height:.0} points."),
         None => "Fills the visible screen.".to_owned(),
     }
-}
-
-fn window_size_helper_text() -> String {
-    format!(
-        "{} fills the visible screen. Smaller displays clamp to fit. {} is the default.",
-        WindowSize::MatchDisplay.label(),
-        WindowSize::default().label()
-    )
 }
 
 fn theme_description(theme: ThemeMode) -> &'static str {
@@ -1453,7 +2329,7 @@ fn output_path_accessibility_label(path: &std::path::Path) -> String {
 }
 
 fn output_path_description() -> &'static str {
-    "New recordings go here. Long paths are shortened on screen; Copy Path keeps the full path."
+    "Folder for new recordings"
 }
 
 fn shortcut_keycaps(
@@ -1547,11 +2423,20 @@ impl Render for SettingsWindow {
         let message_is_error = self.status.is_error();
         let fit_selected = value.fit_to_window;
         let developer_selected = value.developer_mode;
+        let auto_setup_bench_selected = value.auto_setup_bench;
+        let auto_setup_camera_selected = value.auto_setup_camera_connect;
+        let auto_setup_calibration_selected = value.auto_setup_hot_pixel_calibration;
+        let auto_setup_wavegen_selected = value.auto_setup_wavegen;
+        let auto_setup_scope_selected = value.auto_setup_scope;
         let bench_displays_selected = value.darken_bench_displays;
+        let bench_preset = value.bench_preset;
+        let bench_wavegen_sync_selected = bench_preset.wavegen.sync;
+        let bench_notice = self.bench_preset_notice.text().map(str::to_owned);
+        let bench_notice_is_error = self.bench_preset_notice.is_error();
         let output_path = value.output_dir.display().to_string();
         let copy_path = output_path.clone();
         let output_path_label = output_path_accessibility_label(&value.output_dir);
-        let window_size_helper = window_size_helper_text();
+        let window_size_helper = window_size_description(value.window_size);
         div()
             .id("settings-root")
             .debug_selector(|| "settings-root".to_owned())
@@ -1564,19 +2449,21 @@ impl Render for SettingsWindow {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape" && this.open_popup != SettingsPopup::None {
-                    this.open_popup = SettingsPopup::None;
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "tab" {
-                    if event.keystroke.modifiers.shift {
-                        window.focus_prev(cx);
-                    } else {
-                        window.focus_next(cx);
+                match SettingsKey::from_keystroke(&event.keystroke) {
+                    SettingsKey::Escape if this.open_popup != SettingsPopup::None => {
+                        this.open_popup = SettingsPopup::None;
+                        cx.notify();
+                        cx.stop_propagation();
                     }
-                    cx.stop_propagation();
+                    SettingsKey::Tab { shift } => {
+                        if shift {
+                            window.focus_prev(cx);
+                        } else {
+                            window.focus_next(cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    SettingsKey::Escape | SettingsKey::Other => {}
                 }
             }))
             .size_full()
@@ -1592,21 +2479,17 @@ impl Render for SettingsWindow {
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id("settings-title")
-                            .role(Role::Heading)
-                            .aria_level(1)
-                            .aria_label("Settings")
-                            .text_size(rems(crate::ui_design::TITLE_TEXT_REM))
-                            .line_height(rems(crate::ui_design::TITLE_LINE_HEIGHT_REM))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
-                    ),
+                div().flex().flex_col().gap_1().child(
+                    div()
+                        .id("settings-title")
+                        .role(Role::Heading)
+                        .aria_level(1)
+                        .aria_label("Settings")
+                        .text_size(rems(crate::ui_design::TITLE_TEXT_REM))
+                        .line_height(rems(crate::ui_design::TITLE_LINE_HEIGHT_REM))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Settings"),
+                ),
             )
             .when_some(self.recovery_warning.clone(), |root, warning| {
                 root.child(
@@ -1631,7 +2514,7 @@ impl Render for SettingsWindow {
                                 .child("Settings need attention"),
                         )
                         .child(helper_text(
-                            "The settings file couldn't be read. Back it up and reset to defaults to continue.",
+                            "Back up and reset to replace the damaged file.",
                             p,
                         ))
                         .child(
@@ -1652,6 +2535,11 @@ impl Render for SettingsWindow {
                                             label: recovery_details_label(
                                                 self.show_recovery_details,
                                             ),
+                                            description: if self.show_recovery_details {
+                                                "Hide the settings file error."
+                                            } else {
+                                                "Show the settings file error."
+                                            },
                                             ..RECOVERY_DETAILS_ACTION
                                         },
                                         p,
@@ -1677,9 +2565,7 @@ impl Render for SettingsWindow {
                                     .overflow_y_scroll()
                                     .font_family(crate::ui_design::METRIC_FONT_FAMILY)
                                     .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-                                    .line_height(rems(
-                                        crate::ui_design::CAPTION_LINE_HEIGHT_REM,
-                                    ))
+                                    .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
                                     .text_color(rgb(p.secondary))
                                     .child(warning),
                             )
@@ -1772,8 +2658,7 @@ impl Render for SettingsWindow {
                     .when(self.highlighted_group == Some(recordings_id), |card| {
                         card.border_color(rgb(p.accent))
                     })
-                    .child(
-                    labelled_row(
+                    .child(labelled_row(
                         "▭",
                         p.success,
                         "Save recordings to",
@@ -1803,13 +2688,9 @@ impl Render for SettingsWindow {
                                 },
                                 &*cx,
                             )),
-                    ),
-                )
-                .child(
-                    div()
-                        .px_4()
-                        .pb_4()
-                        .child(
+                    ))
+                    .child(
+                        div().px_4().pb_4().child(
                             div()
                                 .id("settings-output-path")
                                 .debug_selector(|| "settings-output-path".to_owned())
@@ -1825,7 +2706,7 @@ impl Render for SettingsWindow {
                                 .text_color(rgb(p.secondary))
                                 .child(output_path),
                         ),
-                ),
+                    ),
             )
             .child(
                 group_card(preview_id, preview_title, "◐", p.warning, p)
@@ -1863,20 +2744,12 @@ impl Render for SettingsWindow {
                         "◷",
                         p.accent,
                         "Event accumulation",
-                        Some(format!(
-                            "{} ms of events stay visible{}",
-                            value.accumulation_ms,
-                            if value.accumulation_ms == DEFAULT_ACCUMULATION_MS {
-                                " · Default"
-                            } else {
-                                ""
-                            }
-                        )),
+                        Some(accumulation_description(value.accumulation_ms)),
                         p,
                         popup_menu_button(
                             "accumulation-menu",
                             accumulation_label(value.accumulation_ms),
-                            "Longer windows keep more events visible.".to_owned(),
+                            "Show events over a longer window.".to_owned(),
                             self.open_popup == SettingsPopup::Accumulation,
                             p,
                             |this, cx| this.toggle_popup(SettingsPopup::Accumulation, cx),
@@ -1935,15 +2808,12 @@ impl Render for SettingsWindow {
                         "▣",
                         p.success,
                         "Fit preview to window",
-                        Some(
-                            "Scales the preview to the available area. The recording keeps its original size."
-                                .to_owned(),
-                        ),
+                        Some("Keep the whole preview visible".to_owned()),
                         p,
                         toggle_switch(
                             "fit-toggle",
                             "Fit preview to window",
-                            "Scales the preview to the available area.",
+                            "Keep the whole preview visible",
                             p,
                             fit_selected,
                             |this, cx| this.toggle_fit(cx),
@@ -1983,15 +2853,10 @@ impl Render for SettingsWindow {
                     .when(self.highlighted_group == Some(playback_id), |card| {
                         card.border_color(rgb(p.accent))
                     })
-                    .child(
-                        div()
-                            .px_4()
-                            .pb_2()
-                            .child(helper_text(
-                                "Click a shortcut, then press the new combination. Escape cancels.",
-                                p,
-                            )),
-                    )
+                    .child(div().px_4().pb_2().child(helper_text(
+                        "Click a shortcut, then press keys. Esc cancels.",
+                        p,
+                    )))
                     .child(
                         div()
                             .id("settings-shortcuts-grid")
@@ -2006,10 +2871,7 @@ impl Render for SettingsWindow {
                             .gap_2()
                             .children(PLAYBACK_ACTIONS.map(|action| {
                                 let capturing = self.shortcut_capture.is_listening_for(action);
-                                let bindings = value
-                                    .playback_shortcuts
-                                    .bindings(action)
-                                    .to_vec();
+                                let bindings = value.playback_shortcuts.bindings(action).to_vec();
                                 div()
                                     .id(gpui::ElementId::Name(
                                         format!("settings-shortcut-row-{}", action.config_key())
@@ -2028,11 +2890,7 @@ impl Render for SettingsWindow {
                                     .py_2()
                                     .rounded_md()
                                     .border(rems(0.0625))
-                                    .border_color(rgb(if capturing {
-                                        p.accent
-                                    } else {
-                                        p.border
-                                    }))
+                                    .border_color(rgb(if capturing { p.accent } else { p.border }))
                                     .bg(rgb(p.inset))
                                     .child(
                                         crate::ui_design::single_line(action.label())
@@ -2043,36 +2901,27 @@ impl Render for SettingsWindow {
                                     .child(shortcut_keycaps(action, capturing, &bindings, p, &*cx))
                             })),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .px_4()
-                            .pb_3()
-                            .child(action_button(
-                                RESET_SHORTCUTS_ACTION,
-                                p,
-                                |this, cx| {
-                                    this.shortcut_capture = ShortcutCapture::Idle;
-                                    if this.update_playback_shortcuts(Default::default(), cx) {
-                                        this.shortcut_capture =
-                                            ShortcutCapture::Notice("Shortcuts reset.".into());
-                                        cx.notify();
-                                    }
-                                },
-                                &*cx,
-                            )),
-                    )
-                    .when_some(self.shortcut_capture.message().map(str::to_owned), |card, message| {
-                        card.child(
-                            div()
-                                .px_4()
-                                .pb_4()
-                                .child(
+                    .child(div().flex().px_4().pb_3().child(action_button(
+                        RESET_SHORTCUTS_ACTION,
+                        p,
+                        |this, cx| {
+                            this.shortcut_capture = ShortcutCapture::Idle;
+                            if this.update_playback_shortcuts(Default::default(), cx) {
+                                this.shortcut_capture =
+                                    ShortcutCapture::Notice("Shortcuts reset.".into());
+                                cx.notify();
+                            }
+                        },
+                        &*cx,
+                    )))
+                    .when_some(
+                        self.shortcut_capture.message().map(str::to_owned),
+                        |card, message| {
+                            card.child(
+                                div().px_4().pb_4().child(
                                     div()
                                         .id("settings-shortcut-status")
-                                        .debug_selector(|| {
-                                            "settings-shortcut-status".to_owned()
-                                        })
+                                        .debug_selector(|| "settings-shortcut-status".to_owned())
                                         .role(Role::Status)
                                         .w_full()
                                         .min_w_0()
@@ -2083,60 +2932,284 @@ impl Render for SettingsWindow {
                                         .text_color(rgb(p.secondary))
                                         .child(message),
                                 ),
-                        )
-                    }),
+                            )
+                        },
+                    ),
             )
-            .child(
-                group_card(bench_id, bench_title, "◐", p.secondary, p)
+            .child({
+                let mut bench_card = group_card(bench_id, bench_title, "◐", p.secondary, p)
                     .when(self.highlighted_group == Some(bench_id), |card| {
                         card.border_color(rgb(p.accent))
                     })
                     .child(labelled_row(
-                    "◐",
-                    p.secondary,
-                    "Darken bench displays",
-                    Some(
-                        "Turns the waveform generator display off and blanks the oscilloscope channel 4 trace over USB. Recording waits until both instruments verify, and the captured display settings are restored when the recording finishes. LEDs and the scope graticule stay lit."
-                            .to_owned(),
-                    ),
-                    p,
-                    toggle_switch(
-                        "darken-bench-displays-toggle",
-                        "Darken bench displays",
-                        "Darkens the waveform generator and blanks oscilloscope channel 4 over USB; recording waits for verification.",
+                        "◈",
+                        p.accent,
+                        "Auto-setup bench",
+                        Some("Stage on launch, arm on record".to_owned()),
                         p,
-                        bench_displays_selected,
-                        move |this, cx| this.update_darken_bench_displays(!bench_displays_selected, cx),
-                        &*cx,
-                    ),
-                )),
-            )
+                        toggle_switch(
+                            "auto-setup-bench-toggle",
+                            "Auto-setup bench",
+                            "Stage bench on launch and arm on record",
+                            p,
+                            auto_setup_bench_selected,
+                            move |this, cx| {
+                                this.update_bench_toggle(
+                                    BenchToggle::AutoSetupBench,
+                                    !auto_setup_bench_selected,
+                                    cx,
+                                )
+                            },
+                            &*cx,
+                        ),
+                    ))
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "◎",
+                        p.accent,
+                        "Auto-connect EVK4 on launch",
+                        None,
+                        p,
+                        toggle_switch(
+                            "auto-setup-camera-toggle",
+                            "Auto-connect EVK4 on launch",
+                            "Start preview at launch",
+                            p,
+                            auto_setup_camera_selected,
+                            move |this, cx| {
+                                this.update_bench_toggle(
+                                    BenchToggle::AutoConnectCamera,
+                                    !auto_setup_camera_selected,
+                                    cx,
+                                )
+                            },
+                            &*cx,
+                        ),
+                    ))
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "✦",
+                        p.warning,
+                        "Pre-calibrate hot pixels",
+                        Some("On connect and before recording".to_owned()),
+                        p,
+                        toggle_switch(
+                            "auto-setup-calibration-toggle",
+                            "Pre-calibrate hot pixels",
+                            "Calibrate hot pixels on connect and before recording",
+                            p,
+                            auto_setup_calibration_selected,
+                            move |this, cx| {
+                                this.update_bench_toggle(
+                                    BenchToggle::AutoCalibrateHotPixels,
+                                    !auto_setup_calibration_selected,
+                                    cx,
+                                )
+                            },
+                            &*cx,
+                        ),
+                    ))
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "∿",
+                        p.accent,
+                        "Configure 33521A wavegen",
+                        Some("Stage output off, arm on record".to_owned()),
+                        p,
+                        toggle_switch(
+                            "auto-setup-wavegen-toggle",
+                            "Configure 33521A wavegen",
+                            "Stage output off and arm on record",
+                            p,
+                            auto_setup_wavegen_selected,
+                            move |this, cx| {
+                                this.update_bench_toggle(
+                                    BenchToggle::AutoSetupWavegen,
+                                    !auto_setup_wavegen_selected,
+                                    cx,
+                                )
+                            },
+                            &*cx,
+                        ),
+                    ))
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "▥",
+                        p.success,
+                        "Configure DSO-X 2024A scope",
+                        Some("Apply CH4 scale and timebase".to_owned()),
+                        p,
+                        toggle_switch(
+                            "auto-setup-scope-toggle",
+                            "Configure DSO-X 2024A scope",
+                            "Apply CH4 scale and timebase",
+                            p,
+                            auto_setup_scope_selected,
+                            move |this, cx| {
+                                this.update_bench_toggle(
+                                    BenchToggle::AutoSetupScope,
+                                    !auto_setup_scope_selected,
+                                    cx,
+                                )
+                            },
+                            &*cx,
+                        ),
+                    ))
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "◐",
+                        p.secondary,
+                        "Darken bench displays",
+                        Some("Blank bench screens while recording".to_owned()),
+                        p,
+                        toggle_switch(
+                            "darken-bench-displays-toggle",
+                            "Darken bench displays",
+                            "Blank bench screens while recording",
+                            p,
+                            bench_displays_selected,
+                            move |this, cx| {
+                                this.update_bench_toggle(
+                                    BenchToggle::DarkenBenchDisplays,
+                                    !bench_displays_selected,
+                                    cx,
+                                )
+                            },
+                            &*cx,
+                        ),
+                    ))
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "∿",
+                        p.accent,
+                        "Waveform function",
+                        Some(
+                            waveform_function_description(bench_preset.wavegen.waveform).to_owned(),
+                        ),
+                        p,
+                        segmented_control(
+                            "bench-wavegen-function-group",
+                            "Waveform function",
+                            p,
+                            WAVEFORM_FUNCTION_CHOICES
+                                .into_iter()
+                                .map(|(waveform, id)| {
+                                    segmented_choice(
+                                        id,
+                                        waveform.label().to_owned(),
+                                        waveform_function_description(waveform).to_owned(),
+                                        p,
+                                        bench_preset.wavegen.waveform == waveform,
+                                        move |this, cx| this.update_bench_waveform(waveform, cx),
+                                        &*cx,
+                                    )
+                                    .px_2()
+                                })
+                                .collect(),
+                        )
+                        .flex_wrap(),
+                    ))
+                    .child(row_divider(p))
+                    .child(labelled_row(
+                        "⇄",
+                        p.success,
+                        "Wavegen sync output",
+                        Some("Enable sync when output arms".to_owned()),
+                        p,
+                        toggle_switch(
+                            "bench-wavegen-sync-toggle",
+                            "Wavegen sync output",
+                            "Enable sync when output arms",
+                            p,
+                            bench_wavegen_sync_selected,
+                            move |this, cx| {
+                                this.update_bench_wavegen_sync(!bench_wavegen_sync_selected, cx)
+                            },
+                            &*cx,
+                        ),
+                    ));
+                for field in BenchNumericField::ALL {
+                    let input = self.bench_input(field).clone();
+                    let field_id = field.id();
+                    bench_card = bench_card.child(row_divider(p)).child(labelled_row(
+                        field.icon(),
+                        field.tint(p),
+                        field.row_label(),
+                        Some(field.detail(bench_preset.wavegen.waveform)),
+                        p,
+                        div()
+                            .id(field_id)
+                            .debug_selector(move || field_id.to_owned())
+                            .w(rems(crate::ui_design::BENCH_INPUT_WIDTH_REM))
+                            .flex_none()
+                            .child(input),
+                    ));
+                }
+                bench_card
+                    .when_some(bench_notice, |card, notice| {
+                        card.child(
+                            div()
+                                .id("settings-bench-preset-notice")
+                                .debug_selector(|| "settings-bench-preset-notice".to_owned())
+                                .role(Role::Status)
+                                .w_full()
+                                .min_w_0()
+                                .px_4()
+                                .pb_2()
+                                .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(if bench_notice_is_error {
+                                    p.danger
+                                } else {
+                                    p.secondary
+                                }))
+                                .child(notice),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_4()
+                            .pb_4()
+                            .pt_2()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(action_button(
+                                APPLY_BENCH_PRESET_ACTION,
+                                p,
+                                |this, cx| this.apply_bench_preset_inputs(cx),
+                                &*cx,
+                            ))
+                            .child(action_button(
+                                RESET_BENCH_PRESET_ACTION,
+                                p,
+                                |this, cx| this.reset_bench_preset(cx),
+                                &*cx,
+                            )),
+                    )
+            })
             .child(
                 group_card(developer_id, developer_title, "⌥", p.danger, p)
                     .when(self.highlighted_group == Some(developer_id), |card| {
                         card.border_color(rgb(p.accent))
                     })
-                    .child(
-                    labelled_row(
+                    .child(labelled_row(
                         "⌥",
                         p.danger,
                         "Development metrics",
-                        Some(
-                            "Telemetry, measurement and raw counters in the capture window."
-                                .to_owned(),
-                        ),
+                        Some("Show telemetry and raw counters".to_owned()),
                         p,
                         toggle_switch(
                             "developer-mode-toggle",
                             "Development metrics",
-                            "Reveals telemetry and diagnostic measurements.",
+                            "Show telemetry and raw counters",
                             p,
                             developer_selected,
                             move |this, cx| this.update_developer_mode(!developer_selected, cx),
                             &*cx,
                         ),
-                    ),
-                ),
+                    )),
             )
             .child(
                 div()
@@ -2147,13 +3220,16 @@ impl Render for SettingsWindow {
                     .min_w_0()
                     .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
                     .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-                    .text_color(rgb(if message_is_error { p.danger } else { p.secondary }))
+                    .text_color(rgb(if message_is_error {
+                        p.danger
+                    } else {
+                        p.secondary
+                    }))
                     .child(self.status.text()),
             )
     }
 }
 
-#[cfg(test)]
 #[cfg(test)]
 #[path = "settings_source_tests.rs"]
 mod source_tests;
@@ -2374,7 +3450,7 @@ mod tests {
             );
         } else {
             eprintln!(
-                "Filesystem did not enforce unreadable settings permissions; permission-only assertions skipped."
+                "Filesystem did not enforce unreadable settings permissions, skipping permission-only assertions."
             );
         }
     }
@@ -2592,6 +3668,330 @@ mod tests {
         assert_eq!(
             WindowSize::Compact.dimensions(small_display),
             (1_024.0, 700.0)
+        );
+    }
+
+    #[test]
+    fn older_preferences_default_to_auto_setup_off_and_verified_bench_preset() {
+        let directory = TestDirectory::new();
+        let path = directory.path("older-bench.conf");
+        fs::write(
+            &path,
+            "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\ndarken_bench_displays=true\n",
+        )
+        .unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert!(!loaded.auto_setup_bench());
+        assert!(loaded.auto_setup_camera_connect());
+        assert!(loaded.auto_setup_hot_pixel_calibration());
+        assert!(loaded.auto_setup_wavegen());
+        assert!(loaded.auto_setup_scope());
+        assert_eq!(loaded.bench_preset(), BenchPreset::default());
+        assert!(loaded.darken_bench_displays());
+        assert_eq!(loaded.active_bench_targets(), BenchInstrumentTargets::None);
+        assert!(loaded.should_auto_connect_camera());
+        assert!(!loaded.should_auto_calibrate_hot_pixels());
+        assert!(loaded.recording_preparation_enabled());
+    }
+
+    #[test]
+    fn bench_preset_and_auto_setup_round_trip_through_settings_file() {
+        let directory = TestDirectory::new();
+        let path = directory.path("bench-roundtrip.conf");
+        let custom = Settings {
+            auto_setup_bench: true,
+            auto_setup_camera_connect: false,
+            auto_setup_hot_pixel_calibration: false,
+            auto_setup_wavegen: true,
+            auto_setup_scope: false,
+            bench_preset: BenchPreset {
+                wavegen: WavegenPreset {
+                    waveform: WaveformFunction::Square,
+                    frequency_hz: 1.25,
+                    amplitude_vpp: 1.5,
+                    offset_v: -0.25,
+                    phase_deg: 45.0,
+                    sync: false,
+                },
+                scope: ScopePreset {
+                    ch4_scale_v_per_div: 0.5,
+                    timebase_scale_s_per_div: 0.1,
+                },
+            },
+            ..Default::default()
+        };
+        custom.save_to(&path).unwrap();
+        let reloaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(reloaded, custom);
+        assert!(reloaded.auto_setup_bench());
+        assert!(!reloaded.auto_setup_camera_connect());
+        assert!(!reloaded.auto_setup_hot_pixel_calibration());
+        assert!(reloaded.auto_setup_wavegen());
+        assert!(!reloaded.auto_setup_scope());
+        assert_eq!(reloaded.bench_preset(), custom.bench_preset());
+        assert_eq!(
+            reloaded.active_bench_targets(),
+            BenchInstrumentTargets::WavegenOnly
+        );
+
+        let dc_settings = custom
+            .changed(SettingsChanges {
+                bench_preset: Some(BenchPreset {
+                    wavegen: WavegenPreset {
+                        waveform: WaveformFunction::Dc,
+                        offset_v: 4.5,
+                        ..custom.bench_preset().wavegen
+                    },
+                    scope: custom.bench_preset().scope,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        dc_settings.save_to(&path).unwrap();
+        assert_eq!(
+            Settings::load_outcome_from(&path).unwrap(),
+            Some(dc_settings)
+        );
+        assert!(
+            custom
+                .changed(SettingsChanges {
+                    bench_preset: Some(BenchPreset {
+                        wavegen: WavegenPreset {
+                            waveform: WaveformFunction::Dc,
+                            offset_v: 5.5,
+                            ..custom.bench_preset().wavegen
+                        },
+                        scope: custom.bench_preset().scope,
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn active_bench_targets_and_preparation_helpers_respect_master_and_sections() {
+        let defaults = Settings::default();
+        assert_eq!(
+            defaults.active_bench_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(defaults.should_auto_connect_camera());
+        assert!(!defaults.should_auto_calibrate_hot_pixels());
+        assert!(!defaults.recording_preparation_enabled());
+
+        let master_on_all = defaults
+            .changed(SettingsChanges {
+                auto_setup_bench: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            master_on_all.active_bench_targets(),
+            BenchInstrumentTargets::Both
+        );
+        assert!(master_on_all.should_auto_calibrate_hot_pixels());
+        assert!(master_on_all.recording_preparation_enabled());
+
+        let wavegen_only = master_on_all
+            .changed(SettingsChanges {
+                auto_setup_scope: Some(false),
+                auto_setup_hot_pixel_calibration: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            wavegen_only.active_bench_targets(),
+            BenchInstrumentTargets::WavegenOnly
+        );
+        assert!(!wavegen_only.should_auto_calibrate_hot_pixels());
+        assert!(wavegen_only.recording_preparation_enabled());
+
+        let scope_only = master_on_all
+            .changed(SettingsChanges {
+                auto_setup_wavegen: Some(false),
+                auto_setup_scope: Some(true),
+                auto_setup_hot_pixel_calibration: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            scope_only.active_bench_targets(),
+            BenchInstrumentTargets::ScopeOnly
+        );
+        assert!(scope_only.recording_preparation_enabled());
+
+        let neither_instrument = master_on_all
+            .changed(SettingsChanges {
+                auto_setup_wavegen: Some(false),
+                auto_setup_scope: Some(false),
+                auto_setup_hot_pixel_calibration: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            neither_instrument.active_bench_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(!neither_instrument.recording_preparation_enabled());
+
+        let calibration_only = neither_instrument
+            .changed(SettingsChanges {
+                auto_setup_hot_pixel_calibration: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            calibration_only.active_bench_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(calibration_only.should_auto_calibrate_hot_pixels());
+        assert!(calibration_only.recording_preparation_enabled());
+
+        let master_off_with_sections_on = defaults
+            .changed(SettingsChanges {
+                auto_setup_bench: Some(false),
+                auto_setup_wavegen: Some(true),
+                auto_setup_scope: Some(true),
+                auto_setup_hot_pixel_calibration: Some(true),
+                auto_setup_camera_connect: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            master_off_with_sections_on.active_bench_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(!master_off_with_sections_on.should_auto_connect_camera());
+        assert!(!master_off_with_sections_on.should_auto_calibrate_hot_pixels());
+        assert!(!master_off_with_sections_on.recording_preparation_enabled());
+
+        let darken_only = defaults
+            .changed(SettingsChanges {
+                darken_bench_displays: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            darken_only.active_bench_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(darken_only.recording_preparation_enabled());
+    }
+
+    #[test]
+    fn malformed_bench_keys_return_malformed_without_overwriting() {
+        let directory = TestDirectory::new();
+        let cases = [
+            "auto_setup_bench=maybe",
+            "auto_setup_camera_connect=yes",
+            "auto_setup_hot_pixel_calibration=on",
+            "auto_setup_wavegen=2",
+            "auto_setup_scope=off",
+            "bench_wavegen_waveform=triangle",
+            "bench_wavegen_frequency_hz=abc",
+            "bench_wavegen_amplitude_vpp=NaN",
+            "bench_wavegen_offset_v=inf",
+            "bench_wavegen_phase_deg=none",
+            "bench_wavegen_sync=1",
+            "bench_scope_ch4_scale_v_per_div=fast",
+            "bench_scope_timebase_scale_s_per_div=",
+        ];
+        for (index, bad_line) in cases.into_iter().enumerate() {
+            let path = directory.path(&format!("malformed-bench-{index}.conf"));
+            let original = format!(
+                "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\n{bad_line}\n"
+            );
+            fs::write(&path, &original).unwrap();
+            assert!(
+                matches!(
+                    Settings::load_outcome_from(&path),
+                    Err(SettingsLoadError::Malformed { line: 4, .. })
+                ),
+                "expected Malformed for {bad_line}"
+            );
+            assert!(Settings::default().save_to(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn invalid_bench_preset_combinations_return_invalid() {
+        let directory = TestDirectory::new();
+        let cases = [
+            "bench_wavegen_waveform=sine\nbench_wavegen_amplitude_vpp=6.5\nbench_wavegen_offset_v=2.0\n",
+            "bench_wavegen_waveform=dc\nbench_wavegen_offset_v=5.5\n",
+            "bench_wavegen_frequency_hz=0\n",
+            "bench_wavegen_frequency_hz=1e-9\n",
+            "bench_wavegen_frequency_hz=35000000\n",
+            "bench_wavegen_phase_deg=400\n",
+            "bench_scope_ch4_scale_v_per_div=0\n",
+            "bench_scope_ch4_scale_v_per_div=0.0005\n",
+            "bench_scope_ch4_scale_v_per_div=15\n",
+            "bench_scope_timebase_scale_s_per_div=-0.5\n",
+            "bench_scope_timebase_scale_s_per_div=1e-10\n",
+            "bench_scope_timebase_scale_s_per_div=100\n",
+        ];
+        for (index, invalid_lines) in cases.into_iter().enumerate() {
+            let path = directory.path(&format!("invalid-bench-{index}.conf"));
+            let original = format!(
+                "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\n{invalid_lines}"
+            );
+            fs::write(&path, &original).unwrap();
+            assert!(
+                matches!(
+                    Settings::load_outcome_from(&path),
+                    Err(SettingsLoadError::Invalid { .. })
+                ),
+                "expected Invalid for {invalid_lines:?}"
+            );
+            assert!(Settings::default().save_to(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        let baseline = Settings::default();
+        let overflow = BenchPreset {
+            wavegen: WavegenPreset {
+                amplitude_vpp: 7.0,
+                offset_v: 2.0,
+                ..WavegenPreset::default()
+            },
+            scope: ScopePreset::default(),
+        };
+        assert!(
+            baseline
+                .changed(SettingsChanges {
+                    bench_preset: Some(overflow),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert_eq!(
+            invalid_bench_fields(&BenchPreset {
+                wavegen: WavegenPreset {
+                    waveform: WaveformFunction::Dc,
+                    offset_v: 5.5,
+                    ..WavegenPreset::default()
+                },
+                scope: ScopePreset::default(),
+            }),
+            vec![BenchNumericField::OffsetV]
+        );
+        assert_eq!(
+            invalid_bench_fields(&BenchPreset {
+                wavegen: WavegenPreset {
+                    frequency_hz: 35_000_000.0,
+                    ..WavegenPreset::default()
+                },
+                scope: ScopePreset {
+                    ch4_scale_v_per_div: 15.0,
+                    timebase_scale_s_per_div: 100.0,
+                },
+            }),
+            vec![
+                BenchNumericField::FrequencyHz,
+                BenchNumericField::Ch4ScaleVPerDiv,
+                BenchNumericField::TimebaseScaleSPerDiv,
+            ]
         );
     }
 }

@@ -100,6 +100,7 @@ pub const RAIL_SECTION_GAP_REM: f32 = RAIL_SECTION_GAP / 16.0;
 pub const TIMELINE_TRACK_HEIGHT_REM: f32 = TIMELINE_TRACK_HEIGHT / 16.0;
 pub const REPLAY_PLAY_CONTROL_WIDTH_REM: f32 = REPLAY_PLAY_CONTROL_WIDTH / 16.0;
 pub const FILTER_CHAIN_MAX_HEIGHT_REM: f32 = FILTER_CHAIN_MAX_HEIGHT / 16.0;
+pub const BENCH_INPUT_WIDTH_REM: f32 = 8.5;
 
 pub fn rem_size_for_width(viewport_width: f32) -> Pixels {
     px((viewport_width / 75.0).clamp(14.0, 16.0))
@@ -372,10 +373,10 @@ impl CameraConnectionState {
     pub fn description(self) -> &'static str {
         match self {
             Self::Disconnected => "Start the preview to see live events.",
-            Self::Connecting => "Opening the camera. Wait for the preview to start.",
-            Self::Connected => "Preview frames update as events arrive.",
-            Self::Disconnecting => "Releasing the camera. This takes a moment.",
-            Self::Failed => "Check the details, then try the camera again.",
+            Self::Connecting => "Camera startup can take a few seconds.",
+            Self::Connected => "Live events update in the preview.",
+            Self::Disconnecting => "Releasing the camera.",
+            Self::Failed => "Check Diagnostics, then retry.",
         }
     }
 
@@ -621,7 +622,7 @@ pub fn primary_action_label(source: Source, active: bool, stopping: bool) -> &'s
 
 pub fn source_description(source: Source) -> &'static str {
     match source {
-        Source::Camera => "Preview a connected event camera. Recording stays separate.",
+        Source::Camera => "Preview a connected event camera without recording.",
         Source::Synthetic => "Preview generated test events without a camera.",
         Source::Replay => "Open an MCAP or raw EVT3 recording.",
     }

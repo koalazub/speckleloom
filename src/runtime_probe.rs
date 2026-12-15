@@ -477,7 +477,7 @@ pub fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                                     view.supervisor.command(command, String::new(), accumulation_ms)?;
                                 },
                                 "start_camera" => view.start_camera(cx),
-                                "start_recording" => view.start_recording(cx),
+                                "start_recording" => view.start_recording(cx).map(|_| ())?,
                                 "stop_recording" => view.stop_recording(cx),
                                 "stop_save" => view.stop(cx),
                                 "pause_preview" if !view.preview_is_paused() => view.toggle_preview(cx),

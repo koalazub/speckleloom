@@ -69,6 +69,8 @@ The agent shell already starts inside the pinned Nix/project environment at the 
 
 Verification runs at the granularity of the work: focused checks while a child task is active, one full gate when an epic's children are complete and integrated. Record the operation, result and evidence location on the owning bead. Confirm tool capabilities from the tools themselves rather than assuming flags.
 
+Use `ast-grep` for structural code navigation, search and cross-references, and prefer it over `rg` for everything except exact literal text, logs and languages ast-grep cannot parse. Run `ast-grep --lang <lang> -p '<pattern>' --json=stream` and parse the JSON; its line numbers are 0-based, so add 1 when citing `file:line`. Use `ast-grep outline --json=stream <path>` for symbol maps where outline rules exist. Validate a new pattern on one known file or with `--debug-query=ast` before trusting a zero-match result, because malformed patterns can warn, match nothing and still exit 0. Do not use `sg`, which is not installed.
+
 Delegate independent tracks to subagents in parallel instead of serializing them, with disjoint file ownership per delegate. Have substantial changes audited by an independent subagent before reinstalling, and fix audit findings in the same change unless explicitly deferred on the bead.
 
 Build success, a PID, upstream frame counters and canvas callbacks do not prove visible event pixels. Parent acceptance requires screenshots of the new installed app and Rerun with actual EVK4 data, a preview-only no-file check, recording readback, replay, pause/resume, clean shutdown and signature verification after execution. A locked screen blocks visual acceptance. Keep software tests, live-device evidence and research claims distinct.

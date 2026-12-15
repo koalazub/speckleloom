@@ -96,6 +96,16 @@ fn sequenced_discovery(results: Vec<Vec<DiscoveredCamera>>) -> CameraDiscovery {
     }))
 }
 
+fn temp_settings_path() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    std::env::temp_dir().join(format!(
+        "prophesee-shell-settings-{}-{}.conf",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 fn press_and_release_keys(window_cx: &mut gpui::VisualTestContext, keys: &'static str) {
     for key in keys.split_whitespace() {
         let keystroke = gpui::Keystroke::parse(key).unwrap();
@@ -127,6 +137,7 @@ fn mount(
             device: "Not checked".into(),
             device_available: false,
             preferences,
+            preferences_path: temp_settings_path(),
             settings_load_warning: None,
             settings_recovery_path: None,
             settings_handle: crate::gpui_task::WindowSlot::default(),
@@ -159,6 +170,8 @@ fn mount(
             camera_usb_event_pending: false,
             calibrated_recording_deadline: None,
             calibrated_recording_deadline_generation: None,
+            recording_preparation_deadline: None,
+            auto_calibration: AutoCalibrationLifecycle::default(),
             idle_sleep_guard: None,
             idle_sleep_task: None,
             layout_observations: None,
@@ -667,7 +680,7 @@ async fn rail_collapse_controls_live_in_the_splitters(cx: &mut TestAppContext) {
 async fn mounted_camera_error_exposes_keyboard_details_and_retry(cx: &mut TestAppContext) {
     let supervisor = Supervisor::new();
     let detail = format!(
-        "could not open a supported event camera; fixture detail {}",
+        "could not open a supported event camera. Fixture detail {}",
         "USB lookup".repeat(80)
     );
     let diagnostic =
@@ -970,9 +983,8 @@ async fn recording_pane_tops_right_rail_and_bench_toggle_flips_preferences(
     cx: &mut TestAppContext,
 ) {
     let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
-    let settings_path = settings::Settings::file_path();
-    let original_settings_file = std::fs::read(&settings_path).ok();
     let handle = window_cx.windows()[0];
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
@@ -1041,16 +1053,6 @@ async fn recording_pane_tops_right_rail_and_bench_toggle_flips_preferences(
             .darken_bench_displays()
     }));
     assert!(!supervisor.bench_displays_required());
-
-    window_cx.run_until_parked();
-    match original_settings_file {
-        Some(bytes) => {
-            std::fs::write(&settings_path, bytes).expect("restore settings file after test")
-        }
-        None => {
-            let _ = std::fs::remove_file(&settings_path);
-        }
-    }
 }
 
 #[gpui::test]
@@ -1100,27 +1102,31 @@ async fn recording_bench_row_label_fits_inside_the_recording_pane_at_rail_width(
 
 #[test]
 fn recording_rejection_ending_in_a_period_renders_without_a_double_period() {
+    use crate::command_state::{CommandProblem, NoticeSeverity, NoticeTopic};
     let mut state = crate::command_state::CommandState::default();
     state.reject_recording("Recording is blocked until the bench displays are darkened.");
-    let message = state.message().expect("recording rejection message");
-    let rendered = super::command_error_recovery(message);
+    let problem = state.problem().expect("recording rejection problem");
+    let alert = super::command_problem_alert(&problem);
     assert!(
-        !rendered.contains(".."),
-        "rendered rejection {rendered:?} must not contain a double period"
-    );
-    assert!(
-        rendered.contains("Recording state is unchanged. Check the save folder, then try again."),
-        "rendered rejection {rendered:?} must join sentences with single periods and spaces"
-    );
-    let rendered_direct = super::command_error_recovery("Recording failed.");
-    assert!(
-        !rendered_direct.contains(".."),
-        "rendered rejection {rendered_direct:?} must not contain a double period"
+        !alert.message.contains(".."),
+        "rendered rejection {:?} must not contain a double period",
+        alert.message
     );
     assert_eq!(
-        rendered_direct,
-        "Recording failed. Check the save folder, then try again."
+        alert.message.as_ref(),
+        "Recording is blocked until the bench displays are darkened."
     );
+    let direct = super::command_problem_alert(&CommandProblem {
+        severity: NoticeSeverity::Failure,
+        topic: NoticeTopic::Recording,
+        message: "Recording failed.".into(),
+    });
+    assert!(
+        !direct.message.contains(".."),
+        "rendered rejection {:?} must not contain a double period",
+        direct.message
+    );
+    assert_eq!(direct.message.as_ref(), "Recording failed.");
 }
 
 #[gpui::test]
@@ -1371,9 +1377,8 @@ fn piezo_escape_restores_viewport_from_before_magnify() {
 async fn command_palette_bench_search_toggles_darken_and_escape_closes(cx: &mut TestAppContext) {
     cx.update(|app| app.bind_keys(crate::app_menu::key_bindings()));
     let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
-    let settings_path = settings::Settings::file_path();
-    let original_settings_file = std::fs::read(&settings_path).ok();
     let handle = window_cx.windows()[0];
     window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
@@ -1447,14 +1452,259 @@ async fn command_palette_bench_search_toggles_darken_and_escape_closes(cx: &mut 
     assert!(capture.read_with(window_cx, |view, _| view.command_palette.is_none()));
     assert!(window_cx.debug_bounds("command-palette").is_none());
     assert!(window_cx.debug_bounds("palette-entry-0").is_none());
+}
 
+#[gpui::test]
+async fn recording_auto_setup_toggle_flips_sections_syncs_supervisor_and_fits_rail_width(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
     window_cx.run_until_parked();
-    match original_settings_file {
-        Some(bytes) => {
-            std::fs::write(&settings_path, bytes).expect("restore settings file after test")
-        }
-        None => {
-            let _ = std::fs::remove_file(&settings_path);
-        }
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::None
+    );
+    assert!(
+        window_cx
+            .debug_bounds("recording-auto-wavegen-toggle")
+            .is_none()
+    );
+
+    let auto_setup_toggle = window_cx
+        .debug_bounds("recording-auto-setup-toggle")
+        .expect("auto setup toggle");
+    window_cx.simulate_click(auto_setup_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    let recording_pane = window_cx
+        .debug_bounds("recording-pane")
+        .expect("recording pane");
+    let pane_right = f32::from(recording_pane.origin.x) + f32::from(recording_pane.size.width);
+    assert!(
+        f32::from(recording_pane.size.width) <= ui_design::RAIL_DEFAULT_WIDTH + 1.0,
+        "recording pane {recording_pane:?} must stay within rail width"
+    );
+    for selector in [
+        "labelled-row-label-Auto-setup-bench",
+        "labelled-row-label-Auto-connect-EVK4",
+        "labelled-row-label-Pre-calibrate-pixels",
+        "labelled-row-label-Wavegen-33521A",
+        "labelled-row-label-Scope-DSO-X-2024A",
+    ] {
+        let label = window_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("expected debug bounds for {selector}"));
+        let label_right = f32::from(label.origin.x) + f32::from(label.size.width);
+        assert!(
+            f32::from(label.origin.x) >= f32::from(recording_pane.origin.x)
+                && label_right <= pane_right,
+            "row label {selector} {label:?} must stay inside recording pane {recording_pane:?}"
+        );
     }
+
+    let scope_toggle = window_cx
+        .debug_bounds("recording-auto-scope-toggle")
+        .expect("scope toggle");
+    window_cx.simulate_click(scope_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::WavegenOnly
+    );
+
+    let wavegen_toggle = window_cx
+        .debug_bounds("recording-auto-wavegen-toggle")
+        .expect("wavegen toggle");
+    window_cx.simulate_click(wavegen_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::None
+    );
+
+    let master_after = window_cx
+        .debug_bounds("recording-auto-setup-toggle")
+        .expect("master toggle after enabling");
+    window_cx.simulate_click(master_after.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(!capture.read_with(window_cx, |view, _| view.palette_auto_setup_bench()));
+    assert!(
+        window_cx
+            .debug_bounds("recording-auto-wavegen-toggle")
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn camera_auto_connect_section_toggle_gates_startup_auto_connect(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    let discovery = fake_discovery(vec![fixture_camera(
+        "Prophesee EVK4 HD",
+        Some("00050123"),
+        true,
+    )]);
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), discovery);
+    capture.update(window_cx, |view, _| {
+        let mut prefs = view
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *prefs = prefs
+            .changed(settings::SettingsChanges {
+                auto_setup_camera_connect: Some(false),
+                ..Default::default()
+            })
+            .expect("disable auto connect");
+    });
+    capture.update(window_cx, |view, cx| {
+        view.start_camera_discovery(cx);
+    });
+    window_cx.run_until_parked();
+
+    assert_eq!(
+        supervisor.snapshot().phase,
+        Phase::Idle,
+        "camera must not auto-start on launch when auto_setup_camera_connect is false"
+    );
+    assert!(
+        capture.read_with(window_cx, |view, _| {
+            matches!(
+                view.camera_discovery.state(),
+                crate::camera_discovery::CameraDiscoveryState::Detected(cameras) if cameras.len() == 1
+            )
+        }),
+        "discovery still surfaces the detected EVK4 for manual connection"
+    );
+}
+
+#[gpui::test]
+async fn command_palette_auto_setup_bench_toggles_master_setting(cx: &mut TestAppContext) {
+    cx.update(|app| app.bind_keys(crate::app_menu::key_bindings()));
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert!(!capture.read_with(window_cx, |view, _| view.palette_auto_setup_bench()));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::None
+    );
+
+    press_and_release_keys(window_cx, "cmd-k");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    press_and_release_keys(window_cx, "a u t o");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let selected_action = capture.read_with(window_cx, |view, _| {
+        view.command_palette.as_ref().and_then(|state| {
+            let entries = view.palette_entries_for(state);
+            state.selected_entry(&entries).map(|entry| entry.action)
+        })
+    });
+    assert_eq!(
+        selected_action,
+        Some(crate::command_palette::PaletteAction::ToggleAutoSetupBench)
+    );
+
+    press_and_release_keys(window_cx, "enter");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| view.palette_auto_setup_bench()));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+}
+
+#[gpui::test]
+async fn recording_rejection_renders_prominent_diagnostics_and_recording_alerts(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    capture.update(window_cx, |view, cx| {
+        view.command_state
+            .reject_recording("Recording is blocked until the bench displays are darkened.");
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert!(
+        window_cx.debug_bounds("diagnostics-alert").is_some(),
+        "Diagnostics must show a prominent alert for a recording rejection"
+    );
+    assert!(
+        window_cx
+            .debug_bounds("diagnostics-command-alert")
+            .is_some(),
+        "command rejection must use the shared alert primitive"
+    );
+    assert!(
+        window_cx.debug_bounds("recording-warning-alert").is_some(),
+        "Recording pane must show a visible warning indicator"
+    );
+}
+
+#[gpui::test]
+async fn recheck_usb_button_retries_bench_instruments_without_sticky_status(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
+    capture.update(window_cx, |view, _| {
+        let mut preferences = view
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *preferences = preferences
+            .changed(settings::SettingsChanges {
+                auto_setup_bench: Some(true),
+                auto_setup_wavegen: Some(true),
+                auto_setup_scope: Some(true),
+                ..Default::default()
+            })
+            .expect("enable bench auto setup");
+        view.sync_bench_setup();
+        view.status = "Bench fixture".into();
+    });
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let recheck = window_cx
+        .debug_bounds("recheck-usb-bench")
+        .expect("Recheck USB button");
+    window_cx.simulate_click(recheck.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.status.clone()),
+        "Bench fixture"
+    );
+    assert!(window_cx.debug_bounds("recording-warning-alert").is_none());
 }

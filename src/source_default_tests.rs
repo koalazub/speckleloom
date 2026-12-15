@@ -60,6 +60,10 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             device: "Not checked".into(),
             device_available: false,
             preferences: window_preferences.clone(),
+            preferences_path: std::env::temp_dir().join(format!(
+                "prophesee-source-default-{}.conf",
+                std::process::id()
+            )),
             settings_load_warning: None,
             settings_recovery_path: None,
             settings_handle: crate::gpui_task::WindowSlot::default(),
@@ -92,6 +96,8 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             camera_usb_event_pending: false,
             calibrated_recording_deadline: None,
             calibrated_recording_deadline_generation: None,
+            recording_preparation_deadline: None,
+            auto_calibration: AutoCalibrationLifecycle::default(),
             idle_sleep_guard: None,
             idle_sleep_task: None,
             layout_observations: None,

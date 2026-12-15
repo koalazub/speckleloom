@@ -24,7 +24,8 @@ use crate::capture_protocol::{
 use crate::process_supervisor::{
     CompletionReason, HotPixelBaselineCancellationReason, HotPixelBaselineLifecycle,
     HotPixelCalibrationInvalidationReason, HotPixelCalibrationStatus,
-    HotPixelCalibrationUnavailableReason, Phase, Snapshot, Supervisor,
+    HotPixelCalibrationUnavailableReason, Phase, RecordingPreparationSnapshot,
+    RecordingPreparationStage, Snapshot, Supervisor,
 };
 use crate::session_diagnostics::{DiagnosticKind, DiagnosticSeverity};
 
@@ -303,6 +304,92 @@ pub struct BridgePiezoSnapshot {
     pub latest: Option<BridgePiezoSignalStats>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeBenchInstrumentTargets {
+    #[default]
+    None,
+    WavegenOnly,
+    ScopeOnly,
+    Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeWaveformFunction {
+    Sine,
+    Square,
+    Ramp,
+    Pulse,
+    Noise,
+    Dc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgeBenchPreset {
+    pub waveform: BridgeWaveformFunction,
+    pub frequency_hz: f64,
+    pub amplitude_vpp: f64,
+    pub offset_v: f64,
+    pub phase_deg: f64,
+    pub sync: bool,
+    pub scope_ch4_scale_v_per_div: f64,
+    pub scope_timebase_scale_s_per_div: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeInstrumentSetup {
+    #[default]
+    Idle,
+    Staged {
+        applied_unix_ms: u64,
+    },
+    Armed {
+        applied_unix_ms: u64,
+    },
+    Unreachable,
+    Failed {
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeRecordingPreparationStage {
+    #[default]
+    Idle,
+    CalibratingHotPixels,
+    DarkeningDisplays,
+    ArmingBench,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BridgeRecordingPreparation {
+    #[default]
+    Idle,
+    CalibratingHotPixels {
+        destination: String,
+    },
+    DarkeningDisplays {
+        destination: String,
+    },
+    ArmingBench {
+        destination: String,
+        targets: BridgeBenchInstrumentTargets,
+        preset_summary: String,
+    },
+    Failed {
+        stage: BridgeRecordingPreparationStage,
+        message: String,
+    },
+    Cancelled {
+        stage: BridgeRecordingPreparationStage,
+        message: String,
+    },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgeInstrumentDisplay {
     #[default]
@@ -326,12 +413,22 @@ pub struct BridgeBenchAttribute {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BridgeBenchInstrumentSnapshot {
     pub display: BridgeInstrumentDisplay,
+    pub setup: BridgeInstrumentSetup,
     pub attributes: Option<Vec<BridgeBenchAttribute>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BridgeBenchSnapshot {
     pub displays_required: bool,
+    pub auto_setup_enabled: bool,
+    pub configured_targets: BridgeBenchInstrumentTargets,
+    pub applied_targets: BridgeBenchInstrumentTargets,
+    pub wavegen_setup: BridgeInstrumentSetup,
+    pub scope_setup: BridgeInstrumentSetup,
+    pub setup_generation: u64,
+    pub applied_preset: Option<BridgeBenchPreset>,
+    pub preparation_stage: BridgeRecordingPreparationStage,
+    pub recording_preparation: BridgeRecordingPreparation,
     pub wavegen: BridgeBenchInstrumentSnapshot,
     pub scope: BridgeBenchInstrumentSnapshot,
 }
@@ -1126,6 +1223,127 @@ fn bridge_piezo(snapshot: &Snapshot) -> BridgePiezoSnapshot {
     }
 }
 
+fn bridge_bench_targets(
+    targets: native_instruments::BenchInstrumentTargets,
+) -> BridgeBenchInstrumentTargets {
+    match targets {
+        native_instruments::BenchInstrumentTargets::None => BridgeBenchInstrumentTargets::None,
+        native_instruments::BenchInstrumentTargets::WavegenOnly => {
+            BridgeBenchInstrumentTargets::WavegenOnly
+        }
+        native_instruments::BenchInstrumentTargets::ScopeOnly => {
+            BridgeBenchInstrumentTargets::ScopeOnly
+        }
+        native_instruments::BenchInstrumentTargets::Both => BridgeBenchInstrumentTargets::Both,
+    }
+}
+
+fn bridge_waveform_function(
+    waveform: native_instruments::WaveformFunction,
+) -> BridgeWaveformFunction {
+    match waveform {
+        native_instruments::WaveformFunction::Sine => BridgeWaveformFunction::Sine,
+        native_instruments::WaveformFunction::Square => BridgeWaveformFunction::Square,
+        native_instruments::WaveformFunction::Ramp => BridgeWaveformFunction::Ramp,
+        native_instruments::WaveformFunction::Pulse => BridgeWaveformFunction::Pulse,
+        native_instruments::WaveformFunction::Noise => BridgeWaveformFunction::Noise,
+        native_instruments::WaveformFunction::Dc => BridgeWaveformFunction::Dc,
+    }
+}
+
+fn bridge_bench_preset(preset: &native_instruments::BenchPreset) -> BridgeBenchPreset {
+    BridgeBenchPreset {
+        waveform: bridge_waveform_function(preset.wavegen.waveform),
+        frequency_hz: preset.wavegen.frequency_hz,
+        amplitude_vpp: preset.wavegen.amplitude_vpp,
+        offset_v: preset.wavegen.offset_v,
+        phase_deg: preset.wavegen.phase_deg,
+        sync: preset.wavegen.sync,
+        scope_ch4_scale_v_per_div: preset.scope.ch4_scale_v_per_div,
+        scope_timebase_scale_s_per_div: preset.scope.timebase_scale_s_per_div,
+    }
+}
+
+fn bridge_instrument_setup(
+    state: &native_instruments::InstrumentSetupState,
+) -> BridgeInstrumentSetup {
+    match state {
+        native_instruments::InstrumentSetupState::Idle => BridgeInstrumentSetup::Idle,
+        native_instruments::InstrumentSetupState::Staged { applied_unix_ms } => {
+            BridgeInstrumentSetup::Staged {
+                applied_unix_ms: *applied_unix_ms,
+            }
+        }
+        native_instruments::InstrumentSetupState::Armed { applied_unix_ms } => {
+            BridgeInstrumentSetup::Armed {
+                applied_unix_ms: *applied_unix_ms,
+            }
+        }
+        native_instruments::InstrumentSetupState::Unreachable => BridgeInstrumentSetup::Unreachable,
+        native_instruments::InstrumentSetupState::Failed { message } => {
+            BridgeInstrumentSetup::Failed {
+                message: message.clone(),
+            }
+        }
+    }
+}
+
+fn bridge_recording_preparation_stage(
+    stage: RecordingPreparationStage,
+) -> BridgeRecordingPreparationStage {
+    match stage {
+        RecordingPreparationStage::Idle => BridgeRecordingPreparationStage::Idle,
+        RecordingPreparationStage::CalibratingHotPixels => {
+            BridgeRecordingPreparationStage::CalibratingHotPixels
+        }
+        RecordingPreparationStage::DarkeningDisplays => {
+            BridgeRecordingPreparationStage::DarkeningDisplays
+        }
+        RecordingPreparationStage::ArmingBench => BridgeRecordingPreparationStage::ArmingBench,
+        RecordingPreparationStage::Failed => BridgeRecordingPreparationStage::Failed,
+        RecordingPreparationStage::Cancelled => BridgeRecordingPreparationStage::Cancelled,
+    }
+}
+
+fn bridge_recording_preparation(
+    preparation: &RecordingPreparationSnapshot,
+) -> BridgeRecordingPreparation {
+    match preparation {
+        RecordingPreparationSnapshot::Idle => BridgeRecordingPreparation::Idle,
+        RecordingPreparationSnapshot::CalibratingHotPixels { destination } => {
+            BridgeRecordingPreparation::CalibratingHotPixels {
+                destination: destination.clone(),
+            }
+        }
+        RecordingPreparationSnapshot::DarkeningDisplays { destination } => {
+            BridgeRecordingPreparation::DarkeningDisplays {
+                destination: destination.clone(),
+            }
+        }
+        RecordingPreparationSnapshot::ArmingBench {
+            destination,
+            targets,
+            preset_summary,
+        } => BridgeRecordingPreparation::ArmingBench {
+            destination: destination.clone(),
+            targets: bridge_bench_targets(*targets),
+            preset_summary: preset_summary.clone(),
+        },
+        RecordingPreparationSnapshot::Failed { stage, message } => {
+            BridgeRecordingPreparation::Failed {
+                stage: bridge_recording_preparation_stage(*stage),
+                message: message.clone(),
+            }
+        }
+        RecordingPreparationSnapshot::Cancelled { stage, message } => {
+            BridgeRecordingPreparation::Cancelled {
+                stage: bridge_recording_preparation_stage(*stage),
+                message: message.clone(),
+            }
+        }
+    }
+}
+
 fn bridge_instrument_display(
     state: &native_instruments::InstrumentDisplayState,
 ) -> BridgeInstrumentDisplay {
@@ -1151,6 +1369,7 @@ fn bridge_instrument_display(
 fn bridge_bench_instrument(
     kind: native_instruments::InstrumentKind,
     display: &native_instruments::InstrumentDisplayState,
+    setup: &native_instruments::InstrumentSetupState,
     snapshot: &Option<native_instruments::InstrumentSnapshot>,
 ) -> BridgeBenchInstrumentSnapshot {
     let attributes = snapshot.as_ref().map(|snapshot| {
@@ -1170,22 +1389,37 @@ fn bridge_bench_instrument(
     });
     BridgeBenchInstrumentSnapshot {
         display: bridge_instrument_display(display),
+        setup: bridge_instrument_setup(setup),
         attributes,
     }
 }
 
 fn bridge_bench(supervisor: &Supervisor) -> BridgeBenchSnapshot {
     let update = supervisor.bench_state();
+    let preparation = supervisor.recording_preparation();
+    let wavegen_setup = bridge_instrument_setup(&update.wavegen_setup);
+    let scope_setup = bridge_instrument_setup(&update.scope_setup);
     BridgeBenchSnapshot {
         displays_required: supervisor.bench_displays_required(),
+        auto_setup_enabled: supervisor.bench_auto_setup_enabled(),
+        configured_targets: bridge_bench_targets(supervisor.bench_setup_targets()),
+        applied_targets: bridge_bench_targets(update.applied_targets),
+        wavegen_setup,
+        scope_setup,
+        setup_generation: update.setup_generation,
+        applied_preset: update.applied_preset.as_ref().map(bridge_bench_preset),
+        preparation_stage: bridge_recording_preparation_stage(preparation.stage()),
+        recording_preparation: bridge_recording_preparation(&preparation),
         wavegen: bridge_bench_instrument(
             native_instruments::InstrumentKind::WaveformGenerator,
             &update.wavegen_display,
+            &update.wavegen_setup,
             &update.wavegen_snapshot,
         ),
         scope: bridge_bench_instrument(
             native_instruments::InstrumentKind::Oscilloscope,
             &update.scope_display,
+            &update.scope_setup,
             &update.scope_snapshot,
         ),
     }
@@ -2406,5 +2640,70 @@ mod tests {
         drop(stream);
         drop(bridge);
         assert!(!socket_path.exists());
+    }
+
+    #[test]
+    fn bench_snapshot_serializes_setup_targets_and_darkening_stage() {
+        let bench = BridgeBenchSnapshot {
+            displays_required: true,
+            auto_setup_enabled: true,
+            configured_targets: BridgeBenchInstrumentTargets::Both,
+            applied_targets: BridgeBenchInstrumentTargets::ScopeOnly,
+            wavegen_setup: BridgeInstrumentSetup::Armed {
+                applied_unix_ms: 1234,
+            },
+            scope_setup: BridgeInstrumentSetup::Staged {
+                applied_unix_ms: 1234,
+            },
+            setup_generation: 3,
+            applied_preset: Some(bridge_bench_preset(
+                &native_instruments::BenchPreset::default(),
+            )),
+            preparation_stage: BridgeRecordingPreparationStage::DarkeningDisplays,
+            recording_preparation: BridgeRecordingPreparation::DarkeningDisplays {
+                destination: "trial.mcap".to_owned(),
+            },
+            wavegen: BridgeBenchInstrumentSnapshot {
+                display: BridgeInstrumentDisplay::DarkConfirmed,
+                setup: BridgeInstrumentSetup::Armed {
+                    applied_unix_ms: 1234,
+                },
+                attributes: None,
+            },
+            scope: BridgeBenchInstrumentSnapshot {
+                display: BridgeInstrumentDisplay::BlankedConfirmed,
+                setup: BridgeInstrumentSetup::Staged {
+                    applied_unix_ms: 1234,
+                },
+                attributes: None,
+            },
+        };
+        let encoded = serde_json::to_string(&bench).expect("serialize bench snapshot");
+        assert!(
+            encoded.contains("\"preparation_stage\":\"darkening_displays\""),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("\"configured_targets\":\"both\""),
+            "{encoded}"
+        );
+        assert!(
+            encoded.contains("\"applied_targets\":\"scope_only\""),
+            "{encoded}"
+        );
+        let decoded: BridgeBenchSnapshot =
+            serde_json::from_str(&encoded).expect("deserialize bench snapshot");
+        assert_eq!(decoded, bench);
+        let default_bench = BridgeBenchSnapshot::default();
+        assert_eq!(
+            default_bench.configured_targets,
+            BridgeBenchInstrumentTargets::None
+        );
+        assert_eq!(
+            default_bench.preparation_stage,
+            BridgeRecordingPreparationStage::Idle
+        );
+        assert_eq!(default_bench.wavegen_setup, BridgeInstrumentSetup::Idle);
+        assert_eq!(default_bench.scope_setup, BridgeInstrumentSetup::Idle);
     }
 }

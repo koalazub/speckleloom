@@ -73,39 +73,82 @@ impl ControlDeliveryFailure {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum NoticeSeverity {
+pub enum NoticeSeverity {
     #[default]
     Progress,
     Warning,
     Failure,
 }
 
+impl NoticeSeverity {
+    pub fn is_problem(self) -> bool {
+        matches!(self, Self::Warning | Self::Failure)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeTopic {
+    Preview,
+    Recording,
+    Rerun,
+    Session,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandProblem {
+    pub severity: NoticeSeverity,
+    pub topic: NoticeTopic,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CriticalError {
+    topic: NoticeTopic,
+    message: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CommandNotice {
     text: String,
+    alert: String,
     severity: NoticeSeverity,
+    topic: NoticeTopic,
 }
 
 impl CommandNotice {
-    fn progress(text: impl Into<String>) -> Self {
+    fn progress(topic: NoticeTopic, text: impl Into<String>) -> Self {
+        let text = text.into();
         Self {
-            text: text.into(),
+            alert: text.clone(),
+            text,
             severity: NoticeSeverity::Progress,
+            topic,
         }
     }
 
-    fn warning(text: impl Into<String>) -> Self {
+    fn warning(topic: NoticeTopic, text: impl Into<String>) -> Self {
+        let text = text.into();
         Self {
-            text: text.into(),
+            alert: text.clone(),
+            text,
             severity: NoticeSeverity::Warning,
+            topic,
         }
     }
 
-    fn failure(text: impl Into<String>) -> Self {
+    fn failure(topic: NoticeTopic, text: impl Into<String>) -> Self {
+        let text = text.into();
         Self {
-            text: text.into(),
+            alert: text.clone(),
+            text,
             severity: NoticeSeverity::Failure,
+            topic,
         }
+    }
+
+    fn with_alert(mut self, alert: impl Into<String>) -> Self {
+        self.alert = alert.into();
+        self
     }
 }
 
@@ -308,29 +351,38 @@ impl RecordingCommand {
             } if matched(&path, after_sequence) => match report.phase {
                 RecordingPhase::Recording => (
                     Self::Reported(report),
-                    Some(CommandNotice::progress(format!("Recording to {path}."))),
+                    Some(CommandNotice::progress(
+                        NoticeTopic::Recording,
+                        format!("Recording to {path}."),
+                    )),
                 ),
                 RecordingPhase::Failed if report.outcome == RecordingOutcome::Rejected => {
-                    let notice = CommandNotice::failure(format!(
-                        "Could not start recording at {path}: {}",
-                        error.unwrap_or("the worker rejected the request without details")
-                    ));
+                    let reason = error.unwrap_or("the worker rejected the request without details");
+                    let notice = CommandNotice::failure(
+                        NoticeTopic::Recording,
+                        format!("Could not start recording at {path}: {reason}"),
+                    )
+                    .with_alert(reason);
                     (Self::Reported(report), Some(notice))
                 }
                 RecordingPhase::Failed => {
-                    let notice = CommandNotice::failure(format!(
-                        "Could not start recording at {path}: {}",
-                        error.unwrap_or("the worker reported failure without details")
-                    ));
+                    let reason = error.unwrap_or("the worker reported failure without details");
+                    let notice = CommandNotice::failure(
+                        NoticeTopic::Recording,
+                        format!("Could not start recording at {path}: {reason}"),
+                    )
+                    .with_alert(reason);
                     (Self::Reported(report), Some(notice))
                 }
                 RecordingPhase::Idle
                     if !finalized && error.is_some_and(|error| !error.trim().is_empty()) =>
                 {
-                    let notice = CommandNotice::failure(format!(
-                        "Could not start recording at {path}: {}",
-                        error.expect("explicit recording start rejection")
-                    ));
+                    let reason = error.expect("explicit recording start rejection");
+                    let notice = CommandNotice::failure(
+                        NoticeTopic::Recording,
+                        format!("Could not start recording at {path}: {reason}"),
+                    )
+                    .with_alert(reason);
                     (Self::Reported(report), Some(notice))
                 }
                 _ => (
@@ -367,13 +419,18 @@ impl RecordingCommand {
                 {
                     (
                         Self::Reported(report),
-                        Some(CommandNotice::progress(format!("Recording saved: {path}"))),
+                        Some(CommandNotice::progress(
+                            NoticeTopic::Recording,
+                            format!("Recording saved: {path}"),
+                        )),
                     )
                 } else if report.phase == RecordingPhase::Failed {
-                    let notice = CommandNotice::failure(format!(
-                        "Could not save recording at {path}: {}",
-                        error.unwrap_or("the worker reported failure without details")
-                    ));
+                    let reason = error.unwrap_or("the worker reported failure without details");
+                    let notice = CommandNotice::failure(
+                        NoticeTopic::Recording,
+                        format!("Could not save recording at {path}: {reason}"),
+                    )
+                    .with_alert(reason);
                     (Self::Reported(report), Some(notice))
                 } else {
                     (
@@ -476,13 +533,10 @@ impl RerunCommand {
         error: Option<&str>,
     ) -> (Self, Option<CommandNotice>, Option<String>) {
         let failed = |phase: VisualizationPhase| {
-            let notice = CommandNotice::failure(
-                error
-                    .map(|error| format!("Rerun failed: {error}"))
-                    .unwrap_or_else(|| {
-                        "Rerun failed; worker diagnostics did not provide details.".into()
-                    }),
-            );
+            let reason = error.unwrap_or("worker diagnostics did not provide details");
+            let notice =
+                CommandNotice::failure(NoticeTopic::Rerun, format!("Rerun failed: {reason}"))
+                    .with_alert(format!("Rerun failed: {reason}"));
             let critical = error.map(|error| format!("Rerun backend failure: {error}"));
             (Self::Reported(phase), Some(notice), critical)
         };
@@ -495,13 +549,15 @@ impl RerunCommand {
                 VisualizationPhase::Connecting => (
                     Self::Reported(phase),
                     Some(CommandNotice::progress(
-                        "Rerun request accepted; viewer connection is unconfirmed.",
+                        NoticeTopic::Rerun,
+                        "Rerun request accepted. Viewer connection is unconfirmed.",
                     )),
                     None,
                 ),
                 VisualizationPhase::Connected => (
                     Self::Reported(phase),
                     Some(CommandNotice::progress(
+                        NoticeTopic::Rerun,
                         "Rerun connection confirmed by visualization diagnostics.",
                     )),
                     None,
@@ -525,6 +581,7 @@ impl RerunCommand {
                 VisualizationPhase::Disabled => (
                     Self::Reported(phase),
                     Some(CommandNotice::progress(
+                        NoticeTopic::Rerun,
                         "Rerun disabled by worker diagnostics.",
                     )),
                     None,
@@ -872,7 +929,7 @@ impl WorkerSession {
 pub struct CommandState {
     session: WorkerSession,
     notice: Option<CommandNotice>,
-    critical_error: Option<String>,
+    critical_error: Option<CriticalError>,
 }
 
 fn raw_evidence_path(recording_path: &str) -> String {
@@ -956,16 +1013,41 @@ impl CommandState {
 
     pub fn message(&self) -> Option<&str> {
         self.critical_error
-            .as_deref()
+            .as_ref()
+            .map(|error| error.message.as_str())
             .or(self.notice.as_ref().map(|notice| notice.text.as_str()))
     }
 
+    #[cfg(test)]
+    pub fn notice_severity(&self) -> Option<NoticeSeverity> {
+        self.critical_error
+            .as_ref()
+            .map(|_| NoticeSeverity::Failure)
+            .or_else(|| self.notice.as_ref().map(|notice| notice.severity))
+    }
+
+    pub fn problem(&self) -> Option<CommandProblem> {
+        if let Some(critical) = &self.critical_error {
+            return Some(CommandProblem {
+                severity: NoticeSeverity::Failure,
+                topic: critical.topic,
+                message: critical.message.clone(),
+            });
+        }
+        let notice = self.notice.as_ref()?;
+        if !notice.severity.is_problem() {
+            return None;
+        }
+        Some(CommandProblem {
+            severity: notice.severity,
+            topic: notice.topic,
+            message: notice.alert.clone(),
+        })
+    }
+
+    #[cfg(test)]
     pub fn has_error(&self) -> bool {
-        self.critical_error.is_some()
-            || self
-                .notice
-                .as_ref()
-                .is_some_and(|notice| notice.severity == NoticeSeverity::Failure)
+        self.notice_severity() == Some(NoticeSeverity::Failure)
     }
 
     pub fn preview_label(&self) -> &'static str {
@@ -1057,11 +1139,14 @@ impl CommandState {
             }
         };
         *preview = preview.request(paused, sequence)?;
-        self.notice = Some(CommandNotice::progress(if paused {
-            "Pausing preview; waiting for confirmation."
-        } else {
-            "Resuming preview; waiting for confirmation."
-        }));
+        self.notice = Some(CommandNotice::progress(
+            NoticeTopic::Preview,
+            if paused {
+                "Pausing preview. Waiting for confirmation."
+            } else {
+                "Resuming preview. Waiting for confirmation."
+            },
+        ));
         Ok(())
     }
 
@@ -1069,9 +1154,13 @@ impl CommandState {
         if let Some(preview) = self.session.preview_mut() {
             *preview = preview.reject();
         }
-        self.notice = Some(CommandNotice::failure(format!(
-            "Preview command rejected: {error}. Preview state is unchanged."
-        )));
+        self.notice = Some(
+            CommandNotice::failure(
+                NoticeTopic::Preview,
+                format!("Preview command rejected: {error}. Preview state is unchanged."),
+            )
+            .with_alert(error),
+        );
     }
 
     pub fn request_recording_start(&mut self, path: String) -> Result<(), CommandTransitionError> {
@@ -1087,7 +1176,8 @@ impl CommandState {
         };
         *recording = recording.request_start(path, sequence)?;
         self.notice = Some(CommandNotice::progress(
-            "Starting recording; waiting for confirmation.",
+            NoticeTopic::Recording,
+            "Starting recording. Waiting for confirmation.",
         ));
         Ok(())
     }
@@ -1105,7 +1195,8 @@ impl CommandState {
         };
         *recording = recording.request_stop(path, sequence)?;
         self.notice = Some(CommandNotice::progress(
-            "Saving recording; waiting for confirmation.",
+            NoticeTopic::Recording,
+            "Saving recording. Waiting for confirmation.",
         ));
         Ok(())
     }
@@ -1114,9 +1205,13 @@ impl CommandState {
         if let Some(recording) = self.session.recording_mut() {
             *recording = recording.reject();
         }
-        self.notice = Some(CommandNotice::failure(format!(
-            "Recording command rejected: {error}. Recording state is unchanged."
-        )));
+        self.notice = Some(
+            CommandNotice::failure(
+                NoticeTopic::Recording,
+                format!("Recording command rejected: {error}. Recording state is unchanged."),
+            )
+            .with_alert(error),
+        );
     }
 
     pub fn request_rerun(&mut self, connected: bool) -> Result<(), CommandTransitionError> {
@@ -1131,11 +1226,14 @@ impl CommandState {
             }
         };
         *rerun = rerun.request(connected, sequence)?;
-        self.notice = Some(CommandNotice::progress(if connected {
-            "Rerun request queued; viewer connection is unconfirmed."
-        } else {
-            "Rerun cancellation queued; waiting for disable diagnostics."
-        }));
+        self.notice = Some(CommandNotice::progress(
+            NoticeTopic::Rerun,
+            if connected {
+                "Rerun request queued. Viewer connection is unconfirmed."
+            } else {
+                "Rerun cancellation queued. Waiting for disable diagnostics."
+            },
+        ));
         Ok(())
     }
 
@@ -1143,13 +1241,25 @@ impl CommandState {
         if let Some(rerun) = self.session.rerun_mut() {
             *rerun = rerun.reject();
         }
-        self.notice = Some(CommandNotice::failure(format!(
-            "Rerun command rejected: {error}. Rerun state is unchanged."
-        )));
+        self.notice = Some(
+            CommandNotice::failure(
+                NoticeTopic::Rerun,
+                format!("Rerun command rejected: {error}. Rerun state is unchanged."),
+            )
+            .with_alert(error),
+        );
     }
 
     pub fn observe_control_delivery_failure(&mut self, failure: &ControlDeliveryFailure) {
         use capture_protocol::UiCommand;
+        let topic = match failure.command {
+            UiCommand::PausePreview | UiCommand::ResumePreview => NoticeTopic::Preview,
+            UiCommand::StartRecording | UiCommand::StopRecording => NoticeTopic::Recording,
+            UiCommand::EnableRerun | UiCommand::DisableRerun => NoticeTopic::Rerun,
+            UiCommand::Shutdown
+            | UiCommand::StartHotPixelBaseline
+            | UiCommand::StopHotPixelBaseline => NoticeTopic::Session,
+        };
         let pending = match failure.command {
             UiCommand::PausePreview | UiCommand::ResumePreview => self.session.cancel_preview(),
             UiCommand::StartRecording | UiCommand::StopRecording => self.session.cancel_recording(),
@@ -1158,16 +1268,28 @@ impl CommandState {
             | UiCommand::StartHotPixelBaseline
             | UiCommand::StopHotPixelBaseline => false,
         };
-        self.latch_critical(&format!(
-            "{} command failed: {}",
-            failure.command.label(),
-            failure.cause
-        ));
+        self.latch_critical(
+            topic,
+            &format!(
+                "{} command failed: {}",
+                failure.command.label(),
+                failure.cause
+            ),
+        );
         if pending {
-            self.notice = Some(CommandNotice::failure(format!(
-                "{} delivery failed; applied state is unknown.",
-                failure.command.label()
-            )));
+            self.notice = Some(
+                CommandNotice::failure(
+                    topic,
+                    format!(
+                        "{} delivery failed. Applied state is unknown.",
+                        failure.command.label()
+                    ),
+                )
+                .with_alert(format!(
+                    "{} command could not be delivered.",
+                    failure.command.label()
+                )),
+            );
         }
     }
 
@@ -1185,7 +1307,7 @@ impl CommandState {
             return;
         }
         if snapshot.session_errors.is_empty() && snapshot.phase == Phase::Error {
-            self.latch_critical(&snapshot.message);
+            self.latch_critical(NoticeTopic::Session, &snapshot.message);
         }
         if let Some(failure) = failure {
             self.observe_control_delivery_failure(failure);
@@ -1225,11 +1347,14 @@ impl CommandState {
                 preview.confirmed(diagnostics.preview.paused, diagnostics.diagnostic_sequence);
             *preview = next;
             if acknowledged {
-                self.notice = Some(CommandNotice::progress(if diagnostics.preview.paused {
-                    "Preview paused."
-                } else {
-                    "Preview resumed."
-                }));
+                self.notice = Some(CommandNotice::progress(
+                    NoticeTopic::Preview,
+                    if diagnostics.preview.paused {
+                        "Preview paused."
+                    } else {
+                        "Preview resumed."
+                    },
+                ));
             }
         }
 
@@ -1247,16 +1372,17 @@ impl CommandState {
                 self.notice = Some(notice);
             }
             if let Some(critical) = critical {
-                self.latch_critical(&critical);
+                self.latch_critical(NoticeTopic::Rerun, &critical);
             }
         }
         if let Some(error) = recording_diagnostics.error.as_deref() {
             if recording_diagnostics.phase == Some(RecordingPhase::Completed)
                 && recording_diagnostics.outcome == RecordingOutcome::Completed
             {
-                self.notice = Some(CommandNotice::warning(format!(
-                    "Raw EVT3 recording saved; derived MCAP unavailable: {error}"
-                )));
+                self.notice = Some(CommandNotice::warning(
+                    NoticeTopic::Recording,
+                    format!("Raw EVT3 recording saved. Derived MCAP unavailable: {error}"),
+                ));
             } else {
                 let category = if recording_diagnostics.phase == Some(RecordingPhase::Idle)
                     || (recording_diagnostics.phase == Some(RecordingPhase::Failed)
@@ -1266,7 +1392,7 @@ impl CommandState {
                 } else {
                     "Recording backend failure"
                 };
-                self.latch_critical(&format!("{category}: {error}"));
+                self.latch_critical(NoticeTopic::Recording, &format!("{category}: {error}"));
             }
         }
         self.resolve_pending_on_terminal(snapshot);
@@ -1359,26 +1485,35 @@ impl CommandState {
         let (next_rerun, rerun_pending) = rerun.cancel_pending();
         *rerun = next_rerun;
         if preview_pending || recording_pending || rerun_pending {
-            self.notice = Some(CommandNotice::failure(format!(
+            let message = format!(
                 "Worker session ended before command state was confirmed: {}",
                 snapshot.message
-            )));
-            self.latch_critical(&snapshot.message);
+            );
+            self.notice = Some(CommandNotice::failure(
+                NoticeTopic::Session,
+                message.clone(),
+            ));
+            self.latch_critical(NoticeTopic::Session, &snapshot.message);
         }
     }
 
-    fn latch_critical(&mut self, message: &str) {
+    fn latch_critical(&mut self, topic: NoticeTopic, message: &str) {
         let message = message.trim();
         if message.is_empty() {
             return;
         }
         match self.critical_error.as_mut() {
-            Some(current) if !current.contains(message) => {
-                current.push_str(" · ");
-                current.push_str(message);
+            Some(current) if !current.message.contains(message) => {
+                current.message.push_str(". ");
+                current.message.push_str(message);
             }
             Some(_) => {}
-            None => self.critical_error = Some(message.to_owned()),
+            None => {
+                self.critical_error = Some(CriticalError {
+                    topic,
+                    message: message.to_owned(),
+                });
+            }
         }
     }
 }
@@ -2359,5 +2494,41 @@ mod tests {
         state.reconcile(&snapshot(65, RecordingPhase::Idle, false));
         assert_eq!(state.source_generation(), Some(66));
         assert_eq!(state.recording_active(), Some(true));
+    }
+
+    #[test]
+    fn command_problems_expose_typed_severity_and_topic() {
+        use super::{NoticeSeverity, NoticeTopic};
+        let mut state = CommandState::default();
+        assert_eq!(state.notice_severity(), None);
+        assert!(state.problem().is_none());
+
+        state.reject_recording("Recording is blocked until the bench displays are darkened.");
+        let problem = state.problem().expect("recording rejection problem");
+        assert_eq!(problem.severity, NoticeSeverity::Failure);
+        assert_eq!(problem.topic, NoticeTopic::Recording);
+        assert_eq!(
+            problem.message,
+            "Recording is blocked until the bench displays are darkened."
+        );
+        assert_eq!(state.notice_severity(), Some(NoticeSeverity::Failure));
+        assert!(state.has_error());
+
+        let mut preview = CommandState::default();
+        preview.reconcile(&snapshot(
+            69,
+            capture_protocol::wire::RecordingPhase::Idle,
+            false,
+        ));
+        preview
+            .request_recording_start("/scratch/trial.mcap".into())
+            .unwrap();
+        assert_eq!(preview.notice_severity(), Some(NoticeSeverity::Progress));
+        assert!(preview.problem().is_none());
+        preview.reject_preview("worker busy");
+        let problem = preview.problem().expect("preview rejection problem");
+        assert_eq!(problem.severity, NoticeSeverity::Failure);
+        assert_eq!(problem.topic, NoticeTopic::Preview);
+        assert_eq!(problem.message, "worker busy");
     }
 }

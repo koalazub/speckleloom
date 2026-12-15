@@ -789,7 +789,7 @@ impl Render for ContextTextInput {
                 if self.read_only {
                     "Read-only".into()
                 } else {
-                    "Text entry. Command-A selects all; Command-V pastes; Option-Delete removes a word."
+                    "Text entry. Command-A selects all. Command-V pastes. Option-Delete removes a word."
                         .into()
                 }
             }))

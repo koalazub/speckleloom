@@ -95,6 +95,11 @@ impl Render for AboutWindow {
             .role(gpui::Role::Group)
             .aria_label("About Prophesee Capture")
             .on_key_down(cx.listener(|this, event, window, _| this.close_on_escape(event, window)))
+            .on_action(
+                cx.listener(|_, _: &crate::app_menu::CloseWindow, window, _| {
+                    window.remove_window();
+                }),
+            )
             .size_full()
             .p_6()
             .flex()
