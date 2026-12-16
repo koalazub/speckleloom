@@ -1393,6 +1393,28 @@ fn envelope_payload_and_packet_boundaries_are_enforced_consistently() {
 }
 
 #[test]
+fn shared_bounded_envelope_decode_enforces_packet_limit_and_verifier_options() {
+    use capture_protocol_core::{MAX_ENVELOPE_PACKET_BYTES, decode_envelope_with_options};
+    let fixture = encode_command(CommandKind::Shutdown, "", 0).unwrap();
+    let defaults = flatbuffers::VerifierOptions::default();
+    let decoded =
+        decode_envelope_with_options(&fixture, MAX_ENVELOPE_PACKET_BYTES, &defaults).unwrap();
+    assert_eq!(decoded.version(), capture_protocol_core::PROTOCOL_VERSION);
+    assert_eq!(
+        decode_envelope_with_options(&fixture, fixture.len() - 1, &defaults).err(),
+        Some(ProtocolError::TooLarge)
+    );
+    let bounded_tables = flatbuffers::VerifierOptions {
+        max_tables: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        decode_envelope_with_options(&fixture, MAX_ENVELOPE_PACKET_BYTES, &bounded_tables),
+        Err(ProtocolError::InvalidFlatbuffer(_))
+    ));
+}
+
+#[test]
 fn configuration_state_decode_rejects_unknown_wire_enums_at_the_boundary() {
     fn packet(clock: wire::raw::ClockValue) -> Vec<u8> {
         let mut builder = FlatBufferBuilder::new();

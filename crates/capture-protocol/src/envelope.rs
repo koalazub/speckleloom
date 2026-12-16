@@ -134,15 +134,22 @@ pub(crate) fn decode_envelope_bounded(
     bytes: &[u8],
     max_packet_bytes: usize,
 ) -> Result<wire::Envelope<'_>, ProtocolError> {
+    decode_envelope_with_options(bytes, max_packet_bytes, &VerifierOptions::default())
+}
+
+pub fn decode_envelope_with_options<'a>(
+    bytes: &'a [u8],
+    max_packet_bytes: usize,
+    options: &VerifierOptions,
+) -> Result<wire::Envelope<'a>, ProtocolError> {
     validate_packet_size_bounded(bytes, max_packet_bytes)?;
     if !flatbuffers::buffer_has_identifier(bytes, ENVELOPE_IDENTIFIER, true) {
         return Err(ProtocolError::InvalidFlatbuffer(
             "file identifier is not PCAP".into(),
         ));
     }
-    let envelope =
-        wire::size_prefixed_root_as_envelope_with_opts(&VerifierOptions::default(), bytes)
-            .map_err(|error| ProtocolError::InvalidFlatbuffer(error.to_string()))?;
+    let envelope = wire::size_prefixed_root_as_envelope_with_opts(options, bytes)
+        .map_err(|error| ProtocolError::InvalidFlatbuffer(error.to_string()))?;
     if envelope.version() != PROTOCOL_VERSION {
         return Err(ProtocolError::UnsupportedVersion(envelope.version()));
     }
@@ -198,12 +205,10 @@ fn validate_packet_size_bounded(
     if packet.len() > max_packet_bytes.min(MAX_ENVELOPE_PACKET_BYTES) {
         return Err(ProtocolError::TooLarge);
     }
-    let prefix = [
-        packet[0],
-        packet[1],
-        packet[2],
-        packet[ENVELOPE_PREFIX_BYTES - 1],
-    ];
+    let prefix: [u8; ENVELOPE_PREFIX_BYTES] = packet
+        .get(..ENVELOPE_PREFIX_BYTES)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or(ProtocolError::InvalidLength)?;
     let declared = declared_packet_length(prefix)?;
     if declared != packet.len() - ENVELOPE_PREFIX_BYTES {
         return Err(ProtocolError::LengthMismatch);

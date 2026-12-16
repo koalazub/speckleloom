@@ -26,7 +26,8 @@ pub(crate) const MAX_DEFINITION_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_RECORDING_CONFIGURATION_FIELDS: usize = 32;
 pub(crate) const MAX_RECORDING_CONFIGURATION_TEXT_BYTES: usize = 4096;
 pub(crate) const MAX_RECORDING_CONFIGURATION_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES: usize =
+    capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES;
 pub(crate) const MAX_COMPLETION_ERROR_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_CHANNELS: usize = u16::MAX as usize;
 pub(crate) const MAX_SCHEMAS: usize = u16::MAX as usize;

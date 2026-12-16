@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use capture_protocol_core::{ENVELOPE_PREFIX_BYTES, declared_packet_length};
+
 use crate::unix_lifecycle::{
     Event, EventFflags, EventFilter, EventFlags, Kqueue as Queue, NonBlocking, ProcessGroupId,
     descriptor_ident, prepare_child_command, read_descriptor, set_nonblocking,
@@ -24,7 +26,6 @@ const VIEWER_KILL_AT: Duration = Duration::from_secs(3);
 const VIEWER_STOP_GRACE: Duration = Duration::from_millis(500);
 const CONTROL_DELIVERY_BUDGET: Duration = Duration::from_millis(250);
 const BROKER_FD: &str = "PROPHESEE_CLEANUP_BROKER_FD";
-const MAX_PACKET: usize = 4 * 1024 * 1024 + 4;
 const REQUEST_BYTES: usize = 16;
 static RESET_SIGNALS: [Signal; 3] = [Signal::Interrupt, Signal::Terminate, Signal::User1];
 
@@ -292,15 +293,6 @@ impl StopViewerReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrokerCodecError {
     UnknownOperation(u64),
-}
-
-fn fixed_u32(bytes: &[u8]) -> Result<u32, io::Error> {
-    let mut array = [0; 4];
-    let source = bytes
-        .get(..4)
-        .ok_or_else(|| io::Error::other("capture control header is truncated"))?;
-    array.copy_from_slice(source);
-    Ok(u32::from_le_bytes(array))
 }
 
 struct Signals(Vec<InstalledSignal>);
@@ -887,18 +879,19 @@ impl Owner {
         if self.stdin == StdinState::Closed || self.pending.is_some() {
             return Ok(());
         }
-        let required = if self.control_input.len() < 4 {
-            4
+        let required = if self.control_input.len() < ENVELOPE_PREFIX_BYTES {
+            ENVELOPE_PREFIX_BYTES
         } else {
-            let declared = fixed_u32(&self.control_input)?;
-            usize::try_from(declared)
-                .ok()
-                .and_then(|value| value.checked_add(4))
-                .ok_or_else(|| io::Error::other("invalid capture control packet length"))?
+            let prefix: [u8; ENVELOPE_PREFIX_BYTES] = self
+                .control_input
+                .get(..ENVELOPE_PREFIX_BYTES)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(|| io::Error::other("capture control header is truncated"))?;
+            let declared = declared_packet_length(prefix).map_err(|error| {
+                io::Error::other(format!("invalid capture control packet length: {error}"))
+            })?;
+            declared + ENVELOPE_PREFIX_BYTES
         };
-        if required > MAX_PACKET || self.control_input.len() >= 4 && required < 12 {
-            return Err(io::Error::other("invalid capture control packet length"));
-        }
         let mut buffer = [0; 8192];
         let amount = (required - self.control_input.len()).min(buffer.len());
         let count = match read_descriptor(libc::STDIN_FILENO, &mut buffer[..amount]) {
@@ -921,7 +914,7 @@ impl Owner {
             return Ok(());
         }
         self.control_input.extend_from_slice(&buffer[..count]);
-        if self.control_input.len() == required && required > 4 {
+        if self.control_input.len() == required && required > ENVELOPE_PREFIX_BYTES {
             if is_shutdown(&self.control_input) {
                 self.phase.stop(Instant::now());
             }

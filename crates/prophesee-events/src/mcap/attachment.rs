@@ -1,45 +1,45 @@
+use capture_protocol_core::{ProtocolError, decode_envelope_with_options};
+use flatbuffers::VerifierOptions;
+
 use crate::wire;
 
 use super::super::DeviceGeometry;
 use super::MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES;
 
+fn attachment_error(name: &str, error: ProtocolError) -> String {
+    match error {
+        ProtocolError::InvalidLength => {
+            format!("MCAP {name} size prefix is outside the attachment packet bounds")
+        }
+        ProtocolError::LengthMismatch => {
+            format!("MCAP {name} size prefix does not match its attachment length")
+        }
+        ProtocolError::TooLarge => format!(
+            "MCAP {name} attachment exceeds the {MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES} byte envelope packet bounds"
+        ),
+        ProtocolError::InvalidFlatbuffer(detail) => {
+            format!("invalid MCAP {name} FlatBuffer: {detail}")
+        }
+        ProtocolError::UnsupportedVersion(version) => {
+            format!("unsupported MCAP {name} protocol version {version}")
+        }
+        ProtocolError::TruncatedPrefix => format!("MCAP {name} size prefix is truncated"),
+        other => format!("invalid MCAP {name} envelope: {other}"),
+    }
+}
+
 pub(crate) fn attachment_envelope<'a>(
     data: &'a [u8],
     name: &str,
 ) -> Result<wire::Envelope<'a>, String> {
-    if data.len() < 12 || data.len() > MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES {
-        return Err(format!(
-            "MCAP {name} attachment is outside the 4 MiB packet bounds"
-        ));
-    }
-    let declared = u32::from_le_bytes(
-        data[..4]
-            .try_into()
-            .map_err(|_| format!("MCAP {name} size prefix is truncated"))?,
-    ) as usize;
-    if declared != data.len() - 4 {
-        return Err(format!(
-            "MCAP {name} size prefix does not match its attachment length"
-        ));
-    }
-    if !flatbuffers::buffer_has_identifier(data, "PCAP", true) {
-        return Err(format!("MCAP {name} file identifier is not PCAP"));
-    }
-    let options = flatbuffers::VerifierOptions {
+    let options = VerifierOptions {
         max_depth: 32,
         max_tables: 16_384,
         max_apparent_size: 4 * MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES,
         ..Default::default()
     };
-    let envelope = wire::size_prefixed_root_as_envelope_with_opts(&options, data)
-        .map_err(|error| format!("invalid MCAP {name} FlatBuffer: {error}"))?;
-    if envelope.version() != 1 {
-        return Err(format!(
-            "unsupported MCAP {name} protocol version {}",
-            envelope.version()
-        ));
-    }
-    Ok(envelope)
+    decode_envelope_with_options(data, MAX_RECORDING_CONFIGURATION_ATTACHMENT_BYTES, &options)
+        .map_err(|error| attachment_error(name, error))
 }
 
 pub(crate) fn decode_device_geometry(data: &[u8]) -> Result<DeviceGeometry, String> {
