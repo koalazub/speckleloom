@@ -15,18 +15,30 @@ pub(crate) fn estimated_allocated_bytes(
     height: u32,
     bucket_count: usize,
 ) -> Option<usize> {
-    let cells = (width as usize).checked_mul(height as usize)?;
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    let cells = width.checked_mul(height)?;
     let histogram_entries = cells.checked_mul(bucket_count)?;
     let histogram_bytes = histogram_entries.checked_mul(size_of::<u32>())?;
     let event_bytes = MAX_NATIVE_BATCH_EVENTS.checked_mul(size_of::<MetalEvent>())?;
-    let x_bytes = (sensor_width as usize).checked_mul(size_of::<u32>())?;
-    let y_bytes = (sensor_height as usize).checked_mul(size_of::<u32>())?;
+    let sensor_width = usize::try_from(sensor_width).ok()?;
+    let sensor_height = usize::try_from(sensor_height).ok()?;
+    let x_bytes = sensor_width.checked_mul(size_of::<u32>())?;
+    let y_bytes = sensor_height.checked_mul(size_of::<u32>())?;
     histogram_bytes
         .checked_mul(2)?
         .checked_add(event_bytes)?
         .checked_add(x_bytes)?
         .checked_add(y_bytes)?
         .checked_add(cells)
+}
+
+fn mapping_length_error<E>(_error: E) -> MetalError {
+    MetalError::MappingLengthMismatch
+}
+
+fn cell_count_out_of_range_error<E>(_error: E) -> MetalError {
+    MetalError::CellCountOutOfRange
 }
 
 pub(crate) struct MetalAccumulatorConfiguration<'a> {
@@ -65,11 +77,15 @@ impl MetalAccumulator {
             y_offsets,
             memory_limit_bytes,
         } = configuration;
-        if x_cells.len() != sensor_width as usize || y_offsets.len() != sensor_height as usize {
+        let sensor_width = usize::try_from(sensor_width).map_err(mapping_length_error)?;
+        let sensor_height = usize::try_from(sensor_height).map_err(mapping_length_error)?;
+        if x_cells.len() != sensor_width || y_offsets.len() != sensor_height {
             return Err(MetalError::MappingLengthMismatch);
         }
-        let cells = (width as usize)
-            .checked_mul(height as usize)
+        let width = usize::try_from(width).map_err(cell_count_out_of_range_error)?;
+        let height = usize::try_from(height).map_err(cell_count_out_of_range_error)?;
+        let cells = width
+            .checked_mul(height)
             .ok_or(MetalError::CellCountOverflow)?;
         let cells_u32 = u32::try_from(cells).map_err(|_| MetalError::CellCountOutOfRange)?;
         let bucket_count_u32 =
@@ -154,7 +170,8 @@ impl MetalAccumulator {
     }
 
     pub(crate) fn render(&self, pixels: &mut [u8]) -> Result<(), MetalError> {
-        if pixels.len() != self.buffers.cells() as usize {
+        let cells = usize::try_from(self.buffers.cells()).map_err(cell_count_out_of_range_error)?;
+        if pixels.len() != cells {
             return Err(MetalError::FrameSizeMismatch);
         }
         let parameters = PreviewParameters {
@@ -183,5 +200,74 @@ impl MetalAccumulator {
     #[cfg(test)]
     pub(crate) fn read_counts(&self) -> Result<(Vec<u32>, Vec<u32>), MetalError> {
         self.buffers.read_counts()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{AccumulationWindow, BucketAdvance};
+
+    #[test]
+    fn estimated_allocation_rejects_dimension_overflow() {
+        assert_eq!(
+            estimated_allocated_bytes(u32::MAX, u32::MAX, u32::MAX, u32::MAX, usize::MAX),
+            None
+        );
+        assert!(
+            estimated_allocated_bytes(1_280, 720, 1_280, 720, 10).is_some_and(|bytes| bytes > 0)
+        );
+    }
+
+    #[test]
+    fn accumulator_rejects_event_overflow_before_launching_and_recovers_on_begin() {
+        let mut accumulator = MetalAccumulator::new(MetalAccumulatorConfiguration {
+            sensor_width: 1,
+            sensor_height: 1,
+            width: 1,
+            height: 1,
+            bucket_count: 1,
+            x_cells: &[0],
+            y_offsets: &[0],
+            memory_limit_bytes: 16 * 1024 * 1024,
+        })
+        .expect("Metal accumulator");
+        accumulator.begin(AccumulationWindow {
+            bucket_us: 1_000,
+            bucket_count: 1,
+            window_start_us: 0,
+        });
+        accumulator.event_count = accumulator.event_capacity;
+        accumulator
+            .push_event(NativeEvent {
+                t_us: 1,
+                x: 0,
+                y: 0,
+                on: true,
+            })
+            .unwrap();
+        assert!(accumulator.event_overflow);
+        assert_eq!(
+            accumulator.finish(BucketAdvance {
+                clear_count: 0,
+                clear_all: false,
+                clear_start_slot: 0,
+            }),
+            Err(MetalError::EventBatchTooLarge)
+        );
+        accumulator.begin(AccumulationWindow {
+            bucket_us: 1_000,
+            bucket_count: 1,
+            window_start_us: 0,
+        });
+        assert!(
+            accumulator
+                .finish(BucketAdvance {
+                    clear_count: 0,
+                    clear_all: false,
+                    clear_start_slot: 0,
+                })
+                .is_ok()
+        );
     }
 }

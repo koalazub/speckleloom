@@ -38,6 +38,8 @@ pub enum MetalError {
     MemoryLimitExceeded,
     AllocationFailed,
     AllocationUndersized,
+    BufferAlignmentInvalid,
+    BufferNotCpuAccessible,
     ClearFailed,
     EventBatchTooLarge,
     EventIndexOutOfRange,
@@ -88,6 +90,11 @@ impl Display for MetalError {
             Self::AllocationFailed => formatter.write_str("Metal preview buffer allocation failed"),
             Self::AllocationUndersized => {
                 formatter.write_str("Metal preview buffer allocation is undersized")
+            }
+            Self::BufferAlignmentInvalid => formatter
+                .write_str("Metal preview buffer alignment does not match the element layout"),
+            Self::BufferNotCpuAccessible => {
+                formatter.write_str("Metal preview buffer is not shared with the CPU")
             }
             Self::ClearFailed => {
                 formatter.write_str("Metal preview histograms could not be cleared")
