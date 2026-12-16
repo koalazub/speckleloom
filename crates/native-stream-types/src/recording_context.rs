@@ -1,4 +1,8 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt::{Display, Formatter},
+};
 
 pub const CONTEXT_SCHEMA_VERSION: u16 = 1;
 pub const MAX_CONTEXT_TEXT_BYTES: usize = 512;
@@ -6,6 +10,118 @@ pub const MAX_CONTEXT_FIELDS: usize = 26;
 pub const CONTEXT_METADATA_NAME: &str = "recording_context";
 pub const CONTEXT_METADATA_PREFIX: &str = "recording_context.";
 pub const CONTEXT_QUALIFICATION: &str = "operator_declaration_not_validation";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingContextError {
+    InvalidEnumValue {
+        enum_name: &'static str,
+        value: String,
+    },
+    InvalidEnumDiscriminant {
+        enum_name: &'static str,
+        value: u8,
+    },
+    InvalidTextField {
+        field: &'static str,
+    },
+    InvalidSha256,
+    InvalidQuantityMagnitude {
+        field: &'static str,
+    },
+    IncompatibleUnit {
+        field: &'static str,
+        unit: &'static str,
+    },
+    NegativeContactTiming,
+    MissingCalibrationReference,
+    InvalidFieldCount {
+        expected: usize,
+    },
+    MissingField {
+        field: String,
+    },
+    UnsupportedSchema,
+    InvalidTextFieldState {
+        field: &'static str,
+    },
+    InvalidQuantityState {
+        field: &'static str,
+    },
+    InvalidNumber {
+        field: &'static str,
+    },
+    MetadataExceedsBounds,
+    DuplicateField {
+        field: String,
+    },
+}
+
+impl Display for RecordingContextError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidEnumValue { enum_name, value } => {
+                write!(formatter, "invalid {enum_name} value {value:?}")
+            }
+            Self::InvalidEnumDiscriminant { enum_name, value } => {
+                write!(formatter, "invalid {enum_name} enum {value}")
+            }
+            Self::InvalidTextField { field } => write!(
+                formatter,
+                "recording context {field} requires nonempty text without control characters, at most {MAX_CONTEXT_TEXT_BYTES} UTF-8 bytes"
+            ),
+            Self::InvalidSha256 => formatter.write_str(
+                "recording context profile_sha256 requires 64 lowercase hexadecimal characters",
+            ),
+            Self::InvalidQuantityMagnitude { field } => write!(
+                formatter,
+                "recording context {field} must be finite with magnitude at most 1e12"
+            ),
+            Self::IncompatibleUnit { field, unit } => write!(
+                formatter,
+                "recording context {field} has incompatible unit {unit}"
+            ),
+            Self::NegativeContactTiming => {
+                formatter.write_str("recording context contact_timing cannot be negative")
+            }
+            Self::MissingCalibrationReference => formatter.write_str(
+                "recording context calibration_reference is required for operator_declared_calibrated",
+            ),
+            Self::InvalidFieldCount { expected } => write!(
+                formatter,
+                "recording context requires exactly {expected} schema fields"
+            ),
+            Self::MissingField { field } => {
+                write!(formatter, "recording context is missing {field}")
+            }
+            Self::UnsupportedSchema => {
+                formatter.write_str("unsupported recording context schema or qualification")
+            }
+            Self::InvalidTextFieldState { field } => {
+                write!(formatter, "recording context {field} has invalid state/value")
+            }
+            Self::InvalidQuantityState { field } => {
+                write!(formatter, "recording context {field} has invalid state/value/unit")
+            }
+            Self::InvalidNumber { field } => {
+                write!(formatter, "recording context {field} is not a number")
+            }
+            Self::MetadataExceedsBounds => {
+                formatter.write_str("recording context metadata exceeds bounded schema")
+            }
+            Self::DuplicateField { field } => {
+                write!(formatter, "duplicate recording context field {field}")
+            }
+        }
+    }
+}
+
+impl Error for RecordingContextError {}
+
+impl From<RecordingContextError> for String {
+    fn from(error: RecordingContextError) -> Self {
+        error.to_string()
+    }
+}
 
 macro_rules! context_enum {
     ($name:ident { $first:ident = $first_id:literal => $first_text:literal, $($variant:ident = $id:literal => $text:literal),* $(,)? }) => {
@@ -25,23 +141,29 @@ macro_rules! context_enum {
                 }
             }
 
-            pub fn parse(value: &str) -> Result<Self, String> {
+            pub fn parse(value: &str) -> Result<Self, RecordingContextError> {
                 match value {
                     $first_text => Ok(Self::$first),
                     $($text => Ok(Self::$variant),)*
-                    _ => Err(format!("invalid {} value {value:?}", stringify!($name))),
+                    _ => Err(RecordingContextError::InvalidEnumValue {
+                        enum_name: stringify!($name),
+                        value: value.to_owned(),
+                    }),
                 }
             }
         }
 
         impl TryFrom<u8> for $name {
-            type Error = String;
+            type Error = RecordingContextError;
 
-            fn try_from(value: u8) -> Result<Self, String> {
+            fn try_from(value: u8) -> Result<Self, RecordingContextError> {
                 match value {
                     $first_id => Ok(Self::$first),
                     $($id => Ok(Self::$variant),)*
-                    _ => Err(format!("invalid {} enum {value}", stringify!($name))),
+                    _ => Err(RecordingContextError::InvalidEnumDiscriminant {
+                        enum_name: stringify!($name),
+                        value,
+                    }),
                 }
             }
         }
@@ -110,6 +232,140 @@ pub struct ContextQuantity {
     pub unit: ContextUnit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextField {
+    SkinSample,
+    CalibrationReference,
+    ReferenceChannel,
+    RigIdentity,
+    ProfileIdentity,
+    ProfileSha256,
+}
+
+impl TextField {
+    const ALL: [Self; 6] = [
+        Self::SkinSample,
+        Self::CalibrationReference,
+        Self::ReferenceChannel,
+        Self::RigIdentity,
+        Self::ProfileIdentity,
+        Self::ProfileSha256,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::SkinSample => "skin_sample",
+            Self::CalibrationReference => "calibration_reference",
+            Self::ReferenceChannel => "reference_channel",
+            Self::RigIdentity => "rig_identity",
+            Self::ProfileIdentity => "profile_identity",
+            Self::ProfileSha256 => "profile_sha256",
+        }
+    }
+
+    fn value(self, context: &RecordingContext) -> &ContextValue<String> {
+        match self {
+            Self::SkinSample => &context.skin_sample,
+            Self::CalibrationReference => &context.calibration_reference,
+            Self::ReferenceChannel => &context.reference_channel,
+            Self::RigIdentity => &context.rig_identity,
+            Self::ProfileIdentity => &context.profile_identity,
+            Self::ProfileSha256 => &context.profile_sha256,
+        }
+    }
+
+    fn assign(self, context: &mut RecordingContext, value: ContextValue<String>) {
+        match self {
+            Self::SkinSample => context.skin_sample = value,
+            Self::CalibrationReference => context.calibration_reference = value,
+            Self::ReferenceChannel => context.reference_channel = value,
+            Self::RigIdentity => context.rig_identity = value,
+            Self::ProfileIdentity => context.profile_identity = value,
+            Self::ProfileSha256 => context.profile_sha256 = value,
+        }
+    }
+
+    const fn is_sha256(self) -> bool {
+        matches!(self, Self::ProfileSha256)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuantityField {
+    DriftRate,
+    ContactForce,
+    ContactTiming,
+}
+
+impl QuantityField {
+    const ALL: [Self; 3] = [Self::DriftRate, Self::ContactForce, Self::ContactTiming];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::DriftRate => "drift_rate",
+            Self::ContactForce => "contact_force",
+            Self::ContactTiming => "contact_timing",
+        }
+    }
+
+    fn value(self, context: &RecordingContext) -> &ContextValue<ContextQuantity> {
+        match self {
+            Self::DriftRate => &context.drift_rate,
+            Self::ContactForce => &context.contact_force,
+            Self::ContactTiming => &context.contact_timing,
+        }
+    }
+
+    fn assign(self, context: &mut RecordingContext, value: ContextValue<ContextQuantity>) {
+        match self {
+            Self::DriftRate => context.drift_rate = value,
+            Self::ContactForce => context.contact_force = value,
+            Self::ContactTiming => context.contact_timing = value,
+        }
+    }
+
+    const fn accepts_unit(self, unit: ContextUnit) -> bool {
+        match self {
+            Self::DriftRate => matches!(
+                unit,
+                ContextUnit::MicrometersPerSecond
+                    | ContextUnit::MillimetersPerSecond
+                    | ContextUnit::NewtonsPerSecond
+            ),
+            Self::ContactForce => matches!(
+                unit,
+                ContextUnit::Newtons | ContextUnit::Millinewtons | ContextUnit::RawCounts
+            ),
+            Self::ContactTiming => matches!(
+                unit,
+                ContextUnit::Seconds | ContextUnit::Milliseconds | ContextUnit::Microseconds
+            ),
+        }
+    }
+
+    const fn requires_non_negative(self) -> bool {
+        matches!(self, Self::ContactTiming)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataValueState {
+    Unknown,
+    NotApplicable,
+    Known,
+}
+
+impl MetadataValueState {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "unknown" => Some(Self::Unknown),
+            "not_applicable" => Some(Self::NotApplicable),
+            "known" => Some(Self::Known),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecordingContext {
     pub intent: RecordingIntent,
@@ -127,87 +383,53 @@ pub struct RecordingContext {
 }
 
 impl RecordingContext {
-    fn text_fields(&self) -> [(&'static str, &ContextValue<String>); 6] {
-        [
-            ("skin_sample", &self.skin_sample),
-            ("calibration_reference", &self.calibration_reference),
-            ("reference_channel", &self.reference_channel),
-            ("rig_identity", &self.rig_identity),
-            ("profile_identity", &self.profile_identity),
-            ("profile_sha256", &self.profile_sha256),
-        ]
-    }
-
-    fn quantity_fields(&self) -> [(&'static str, &ContextValue<ContextQuantity>); 3] {
-        [
-            ("drift_rate", &self.drift_rate),
-            ("contact_force", &self.contact_force),
-            ("contact_timing", &self.contact_timing),
-        ]
-    }
-
     pub fn validate(&self) -> Result<(), String> {
-        for (field, value) in self.text_fields() {
-            if let ContextValue::Known(value) = value {
+        self.validate_checked().map_err(String::from)
+    }
+
+    pub fn validate_checked(&self) -> Result<(), RecordingContextError> {
+        for field in TextField::ALL {
+            if let ContextValue::Known(value) = field.value(self) {
                 if value.trim().is_empty()
                     || value.len() > MAX_CONTEXT_TEXT_BYTES
                     || value.chars().any(char::is_control)
                 {
-                    return Err(format!(
-                        "recording context {field} requires nonempty text without control characters, at most {MAX_CONTEXT_TEXT_BYTES} UTF-8 bytes"
-                    ));
+                    return Err(RecordingContextError::InvalidTextField {
+                        field: field.name(),
+                    });
                 }
-                if field == "profile_sha256"
+                if field.is_sha256()
                     && (value.len() != 64
                         || !value
                             .bytes()
                             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
                 {
-                    return Err("recording context profile_sha256 requires 64 lowercase hexadecimal characters".into());
+                    return Err(RecordingContextError::InvalidSha256);
                 }
             }
         }
-        for (field, value) in self.quantity_fields() {
-            if let ContextValue::Known(quantity) = value {
+        for field in QuantityField::ALL {
+            if let ContextValue::Known(quantity) = field.value(self) {
                 if !quantity.value.is_finite() || quantity.value.abs() > 1e12 {
-                    return Err(format!(
-                        "recording context {field} must be finite with magnitude at most 1e12"
-                    ));
+                    return Err(RecordingContextError::InvalidQuantityMagnitude {
+                        field: field.name(),
+                    });
                 }
-                let valid_unit = match field {
-                    "drift_rate" => matches!(
-                        quantity.unit,
-                        ContextUnit::MicrometersPerSecond
-                            | ContextUnit::MillimetersPerSecond
-                            | ContextUnit::NewtonsPerSecond
-                    ),
-                    "contact_force" => matches!(
-                        quantity.unit,
-                        ContextUnit::Newtons | ContextUnit::Millinewtons | ContextUnit::RawCounts
-                    ),
-                    "contact_timing" => matches!(
-                        quantity.unit,
-                        ContextUnit::Seconds
-                            | ContextUnit::Milliseconds
-                            | ContextUnit::Microseconds
-                    ),
-                    _ => false,
-                };
-                if !valid_unit {
-                    return Err(format!(
-                        "recording context {field} has incompatible unit {}",
-                        quantity.unit.as_str()
-                    ));
+                if !field.accepts_unit(quantity.unit) {
+                    return Err(RecordingContextError::IncompatibleUnit {
+                        field: field.name(),
+                        unit: quantity.unit.as_str(),
+                    });
                 }
-                if field == "contact_timing" && quantity.value < 0.0 {
-                    return Err("recording context contact_timing cannot be negative".into());
+                if field.requires_non_negative() && quantity.value < 0.0 {
+                    return Err(RecordingContextError::NegativeContactTiming);
                 }
             }
         }
         if self.calibration_status == CalibrationStatus::OperatorDeclaredCalibrated
             && !matches!(self.calibration_reference, ContextValue::Known(_))
         {
-            return Err("recording context calibration_reference is required for operator_declared_calibrated".into());
+            return Err(RecordingContextError::MissingCalibrationReference);
         }
         Ok(())
     }
@@ -217,14 +439,14 @@ impl RecordingContext {
         if self.loading_mode == LoadingMode::Unknown {
             missing.push("loading_mode");
         }
-        for (field, value) in self.text_fields() {
-            if value.is_unknown() {
-                missing.push(field);
+        for field in TextField::ALL {
+            if field.value(self).is_unknown() {
+                missing.push(field.name());
             }
         }
-        for (field, value) in self.quantity_fields() {
-            if value.is_unknown() {
-                missing.push(field);
+        for field in QuantityField::ALL {
+            if field.value(self).is_unknown() {
+                missing.push(field.name());
             }
         }
         if self.calibration_status == CalibrationStatus::Unknown {
@@ -233,8 +455,8 @@ impl RecordingContext {
         missing
     }
 
-    pub fn metadata(&self) -> Result<BTreeMap<String, String>, String> {
-        self.validate()?;
+    pub fn metadata(&self) -> Result<BTreeMap<String, String>, RecordingContextError> {
+        self.validate_checked()?;
         let mut metadata = BTreeMap::from([
             ("schema_version".into(), CONTEXT_SCHEMA_VERSION.to_string()),
             ("qualification".into(), CONTEXT_QUALIFICATION.into()),
@@ -245,98 +467,125 @@ impl RecordingContext {
                 self.calibration_status.as_str().into(),
             ),
         ]);
-        for (field, value) in self.text_fields() {
-            metadata.insert(format!("{field}.state"), value.state_name().into());
+        for field in TextField::ALL {
+            let value = field.value(self);
+            let name = field.name();
+            metadata.insert(format!("{name}.state"), value.state_name().into());
             metadata.insert(
-                format!("{field}.value"),
+                format!("{name}.value"),
                 match value {
                     ContextValue::Known(value) => value.clone(),
                     _ => String::new(),
                 },
             );
         }
-        for (field, value) in self.quantity_fields() {
-            metadata.insert(format!("{field}.state"), value.state_name().into());
+        for field in QuantityField::ALL {
+            let value = field.value(self);
+            let name = field.name();
+            metadata.insert(format!("{name}.state"), value.state_name().into());
             let (number, unit) = match value {
                 ContextValue::Known(value) => (value.value.to_string(), value.unit.as_str()),
                 _ => (String::new(), "unspecified"),
             };
-            metadata.insert(format!("{field}.value"), number);
-            metadata.insert(format!("{field}.unit"), unit.into());
+            metadata.insert(format!("{name}.value"), number);
+            metadata.insert(format!("{name}.unit"), unit.into());
         }
         Ok(metadata)
     }
 
     pub fn from_metadata(metadata: &BTreeMap<String, String>) -> Result<Self, String> {
+        Self::from_metadata_checked(metadata).map_err(String::from)
+    }
+
+    pub fn from_metadata_checked(
+        metadata: &BTreeMap<String, String>,
+    ) -> Result<Self, RecordingContextError> {
         if metadata.len() != MAX_CONTEXT_FIELDS
             || metadata
                 .iter()
                 .any(|(key, value)| key.len() > 64 || value.len() > MAX_CONTEXT_TEXT_BYTES)
         {
-            return Err(format!(
-                "recording context requires exactly {MAX_CONTEXT_FIELDS} schema fields"
-            ));
+            return Err(RecordingContextError::InvalidFieldCount {
+                expected: MAX_CONTEXT_FIELDS,
+            });
         }
         let get = |field: &str| {
-            metadata
-                .get(field)
-                .map(String::as_str)
-                .ok_or_else(|| format!("recording context is missing {field}"))
+            metadata.get(field).map(String::as_str).ok_or_else(|| {
+                RecordingContextError::MissingField {
+                    field: field.to_owned(),
+                }
+            })
         };
         if get("schema_version")? != "1" || get("qualification")? != CONTEXT_QUALIFICATION {
-            return Err("unsupported recording context schema or qualification".into());
+            return Err(RecordingContextError::UnsupportedSchema);
         }
-        let text = |field: &str| -> Result<ContextValue<String>, String> {
-            let value = get(&format!("{field}.value"))?;
-            match get(&format!("{field}.state"))? {
-                "unknown" if value.is_empty() => Ok(ContextValue::Unknown),
-                "not_applicable" if value.is_empty() => Ok(ContextValue::NotApplicable),
-                "known" => Ok(ContextValue::Known(value.into())),
-                _ => Err(format!("recording context {field} has invalid state/value")),
-            }
-        };
-        let quantity = |field: &str| -> Result<ContextValue<ContextQuantity>, String> {
-            let value = get(&format!("{field}.value"))?;
-            let unit = ContextUnit::parse(get(&format!("{field}.unit"))?)?;
-            match get(&format!("{field}.state"))? {
-                "unknown" if value.is_empty() && unit == ContextUnit::Unspecified => {
-                    Ok(ContextValue::Unknown)
-                }
-                "not_applicable" if value.is_empty() && unit == ContextUnit::Unspecified => {
-                    Ok(ContextValue::NotApplicable)
-                }
-                "known" => Ok(ContextValue::Known(ContextQuantity {
-                    value: value
-                        .parse::<f64>()
-                        .map_err(|_| format!("recording context {field} is not a number"))?,
-                    unit,
-                })),
-                _ => Err(format!(
-                    "recording context {field} has invalid state/value/unit"
-                )),
-            }
-        };
-        let context = Self {
+        let mut context = Self {
             intent: RecordingIntent::parse(get("intent")?)?,
             loading_mode: LoadingMode::parse(get("loading_mode")?)?,
             calibration_status: CalibrationStatus::parse(get("calibration_status")?)?,
-            skin_sample: text("skin_sample")?,
-            calibration_reference: text("calibration_reference")?,
-            reference_channel: text("reference_channel")?,
-            rig_identity: text("rig_identity")?,
-            profile_identity: text("profile_identity")?,
-            profile_sha256: text("profile_sha256")?,
-            drift_rate: quantity("drift_rate")?,
-            contact_force: quantity("contact_force")?,
-            contact_timing: quantity("contact_timing")?,
+            ..Self::default()
         };
-        context.validate()?;
+        for field in TextField::ALL {
+            let state_key = format!("{}.state", field.name());
+            let value_key = format!("{}.value", field.name());
+            let value = get(&value_key)?;
+            let value = match MetadataValueState::parse(get(&state_key)?) {
+                Some(MetadataValueState::Unknown) if value.is_empty() => ContextValue::Unknown,
+                Some(MetadataValueState::NotApplicable) if value.is_empty() => {
+                    ContextValue::NotApplicable
+                }
+                Some(MetadataValueState::Known) => ContextValue::Known(value.into()),
+                _ => {
+                    return Err(RecordingContextError::InvalidTextFieldState {
+                        field: field.name(),
+                    });
+                }
+            };
+            field.assign(&mut context, value);
+        }
+        for field in QuantityField::ALL {
+            let state_key = format!("{}.state", field.name());
+            let value_key = format!("{}.value", field.name());
+            let unit_key = format!("{}.unit", field.name());
+            let value = get(&value_key)?;
+            let unit = ContextUnit::parse(get(&unit_key)?)?;
+            let value = match MetadataValueState::parse(get(&state_key)?) {
+                Some(MetadataValueState::Unknown)
+                    if value.is_empty() && unit == ContextUnit::Unspecified =>
+                {
+                    ContextValue::Unknown
+                }
+                Some(MetadataValueState::NotApplicable)
+                    if value.is_empty() && unit == ContextUnit::Unspecified =>
+                {
+                    ContextValue::NotApplicable
+                }
+                Some(MetadataValueState::Known) => ContextValue::Known(ContextQuantity {
+                    value: value.parse::<f64>().map_err(|_| {
+                        RecordingContextError::InvalidNumber {
+                            field: field.name(),
+                        }
+                    })?,
+                    unit,
+                }),
+                _ => {
+                    return Err(RecordingContextError::InvalidQuantityState {
+                        field: field.name(),
+                    });
+                }
+            };
+            field.assign(&mut context, value);
+        }
+        context.validate_checked()?;
         Ok(context)
     }
 }
 
 impl crate::NativeRecordingConfiguration {
-    pub fn set_recording_context(&mut self, context: &RecordingContext) -> Result<(), String> {
+    pub fn set_recording_context(
+        &mut self,
+        context: &RecordingContext,
+    ) -> Result<(), RecordingContextError> {
         let metadata = context.metadata()?;
         self.metadata
             .retain(|(key, _)| !key.starts_with(CONTEXT_METADATA_PREFIX));
@@ -348,7 +597,7 @@ impl crate::NativeRecordingConfiguration {
         Ok(())
     }
 
-    pub fn recording_context(&self) -> Result<RecordingContext, String> {
+    pub fn recording_context(&self) -> Result<RecordingContext, RecordingContextError> {
         let mut metadata = BTreeMap::new();
         for (key, value) in &self.metadata {
             if let Some(key) = key.strip_prefix(CONTEXT_METADATA_PREFIX) {
@@ -356,17 +605,19 @@ impl crate::NativeRecordingConfiguration {
                     || value.len() > MAX_CONTEXT_TEXT_BYTES
                     || metadata.len() >= MAX_CONTEXT_FIELDS
                 {
-                    return Err("recording context metadata exceeds bounded schema".into());
+                    return Err(RecordingContextError::MetadataExceedsBounds);
                 }
                 if metadata.insert(key.to_owned(), value.clone()).is_some() {
-                    return Err(format!("duplicate recording context field {key}"));
+                    return Err(RecordingContextError::DuplicateField {
+                        field: key.to_owned(),
+                    });
                 }
             }
         }
         if metadata.is_empty() {
             Ok(RecordingContext::default())
         } else {
-            RecordingContext::from_metadata(&metadata)
+            RecordingContext::from_metadata_checked(&metadata)
         }
     }
 }

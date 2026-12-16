@@ -441,6 +441,39 @@ pub struct HotPixelProfile {
     pub detection: HotPixelDetectionProfile,
 }
 
+impl HotPixelProfile {
+    pub fn validate(self) -> Result<(), HotPixelProfileError> {
+        self.mask.validate().map_err(HotPixelProfileError::Mask)?;
+        self.detection
+            .validate()
+            .map_err(HotPixelProfileError::Detection)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotPixelProfileError {
+    Mask(PixelMaskProfileError),
+    Detection(HotPixelDetectionProfileError),
+}
+
+impl Display for HotPixelProfileError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mask(error) => write!(formatter, "{error}"),
+            Self::Detection(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl Error for HotPixelProfileError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Mask(error) => Some(error),
+            Self::Detection(error) => Some(error),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelMaskProfileError {
     UnsupportedEncoding,

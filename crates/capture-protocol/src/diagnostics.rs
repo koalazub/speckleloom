@@ -1,6 +1,55 @@
 use crate::{ProtocolError, wire};
 
-#[derive(Clone, Debug, PartialEq)]
+pub const MAX_REPRESENTATIVE_WINDOW_BUCKETS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability<T> {
+    Available(T),
+    Unavailable,
+}
+
+impl<T: Copy> Availability<T> {
+    pub fn from_option(value: Option<T>) -> Self {
+        match value {
+            Some(value) => Self::Available(value),
+            None => Self::Unavailable,
+        }
+    }
+
+    pub fn option(self) -> Option<T> {
+        match self {
+            Self::Available(value) => Some(value),
+            Self::Unavailable => None,
+        }
+    }
+
+    pub fn is_available(self) -> bool {
+        matches!(self, Self::Available(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepresentativeEventWindowBucketDiagnostics {
+    pub start_us: u64,
+    pub total_events: u64,
+    pub positive_events: u64,
+    pub negative_events: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RepresentativeEventWindowDiagnostics {
+    pub bucket_duration_us: u64,
+    pub window_duration_us: u64,
+    pub total_events: u64,
+    pub positive_events: u64,
+    pub negative_events: u64,
+    pub total_rate_hz: f64,
+    pub positive_rate_hz: f64,
+    pub negative_rate_hz: f64,
+    pub buckets: Vec<RepresentativeEventWindowBucketDiagnostics>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AcquisitionDiagnostics {
     pub sensor_clock_us: Option<u64>,
     pub total_events: Option<u64>,
@@ -14,6 +63,7 @@ pub struct AcquisitionDiagnostics {
     pub dropped_packets_available: bool,
     pub delivery_latency_ms: Option<f64>,
     pub driver_status_available: bool,
+    pub representative_window: Option<RepresentativeEventWindowDiagnostics>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -135,7 +185,10 @@ impl RecordingDiagnostics {
 
 pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, ProtocolError> {
     let acquisition = item.acquisition();
-    let driver_health = acquisition.filter(|value| value.driver_status_available());
+    let driver =
+        Availability::from_option(acquisition.filter(|value| value.driver_status_available()));
+    let dropped =
+        Availability::from_option(acquisition.filter(|value| value.dropped_packets_available()));
     let recording = item.recording();
     let raw_evidence = recording.and_then(|value| value.raw_evidence());
     let derived_mcap = recording.and_then(|value| value.derived_mcap());
@@ -150,19 +203,15 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
             total_rate_hz: acquisition.map(|value| value.total_rate_hz()),
             positive_rate_hz: acquisition.map(|value| value.positive_rate_hz()),
             negative_rate_hz: acquisition.map(|value| value.negative_rate_hz()),
-            backlog: driver_health
-                .filter(|value| value.driver_status_available())
-                .map(|value| value.backlog()),
-            dropped_packets: acquisition
-                .filter(|value| value.dropped_packets_available())
-                .map(|value| value.dropped_packets()),
-            dropped_packets_available: acquisition
-                .is_some_and(|value| value.dropped_packets_available()),
-            delivery_latency_ms: driver_health
-                .filter(|value| value.driver_status_available())
-                .map(|value| value.delivery_latency_ms()),
-            driver_status_available: driver_health
-                .is_some_and(|value| value.driver_status_available()),
+            backlog: driver.option().map(|value| value.backlog()),
+            dropped_packets: dropped.option().map(|value| value.dropped_packets()),
+            dropped_packets_available: dropped.is_available(),
+            delivery_latency_ms: driver.option().map(|value| value.delivery_latency_ms()),
+            driver_status_available: driver.is_available(),
+            representative_window: acquisition
+                .and_then(|value| value.representative_window())
+                .map(decode_representative_window)
+                .transpose()?,
         },
         recording: RecordingDiagnostics {
             phase: recording.map(|value| value.phase()),
@@ -230,6 +279,94 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
         },
         session_generation: item.session_generation(),
         diagnostic_sequence: item.diagnostic_sequence(),
+    })
+}
+
+fn decode_representative_window(
+    value: wire::RepresentativeEventWindow<'_>,
+) -> Result<RepresentativeEventWindowDiagnostics, ProtocolError> {
+    let bucket_duration_us = value.bucket_duration_us();
+    let window_duration_us = value.window_duration_us();
+    let total_rate_hz = value.total_rate_hz();
+    let positive_rate_hz = value.positive_rate_hz();
+    let negative_rate_hz = value.negative_rate_hz();
+    if [total_rate_hz, positive_rate_hz, negative_rate_hz]
+        .into_iter()
+        .any(|rate| !rate.is_finite() || rate < 0.0)
+    {
+        return Err(ProtocolError::InvalidAcquisitionWindow);
+    }
+    let wire_buckets = value.buckets();
+    let bucket_count = wire_buckets.map_or(0, |buckets| buckets.len());
+    if bucket_count > MAX_REPRESENTATIVE_WINDOW_BUCKETS {
+        return Err(ProtocolError::InvalidAcquisitionWindow);
+    }
+    let mut buckets = Vec::with_capacity(bucket_count);
+    let mut total_events = 0_u64;
+    let mut positive_events = 0_u64;
+    let mut negative_events = 0_u64;
+    let mut previous_start_us = None;
+    if let Some(wire_buckets) = wire_buckets {
+        for bucket in wire_buckets.iter() {
+            let start_us = bucket.start_us();
+            let bucket_total = bucket.total_events();
+            let bucket_positive = bucket.positive_events();
+            let bucket_negative = bucket.negative_events();
+            if bucket_positive.checked_add(bucket_negative) != Some(bucket_total) {
+                return Err(ProtocolError::InvalidAcquisitionWindow);
+            }
+            if previous_start_us.is_some_and(|previous| start_us <= previous) {
+                return Err(ProtocolError::InvalidAcquisitionWindow);
+            }
+            previous_start_us = Some(start_us);
+            total_events = total_events
+                .checked_add(bucket_total)
+                .ok_or(ProtocolError::InvalidAcquisitionWindow)?;
+            positive_events = positive_events
+                .checked_add(bucket_positive)
+                .ok_or(ProtocolError::InvalidAcquisitionWindow)?;
+            negative_events = negative_events
+                .checked_add(bucket_negative)
+                .ok_or(ProtocolError::InvalidAcquisitionWindow)?;
+            buckets.push(RepresentativeEventWindowBucketDiagnostics {
+                start_us,
+                total_events: bucket_total,
+                positive_events: bucket_positive,
+                negative_events: bucket_negative,
+            });
+        }
+    }
+    if total_events != value.total_events()
+        || positive_events != value.positive_events()
+        || negative_events != value.negative_events()
+    {
+        return Err(ProtocolError::InvalidAcquisitionWindow);
+    }
+    if bucket_count == 0 {
+        if bucket_duration_us != 0 || window_duration_us != 0 || total_events != 0 {
+            return Err(ProtocolError::InvalidAcquisitionWindow);
+        }
+    } else {
+        if bucket_duration_us == 0 {
+            return Err(ProtocolError::InvalidAcquisitionWindow);
+        }
+        let maximum_span = bucket_duration_us
+            .checked_mul(bucket_count as u64)
+            .ok_or(ProtocolError::InvalidAcquisitionWindow)?;
+        if window_duration_us > maximum_span {
+            return Err(ProtocolError::InvalidAcquisitionWindow);
+        }
+    }
+    Ok(RepresentativeEventWindowDiagnostics {
+        bucket_duration_us,
+        window_duration_us,
+        total_events,
+        positive_events,
+        negative_events,
+        total_rate_hz,
+        positive_rate_hz,
+        negative_rate_hz,
+        buckets,
     })
 }
 

@@ -8,6 +8,10 @@ publish = false
 name = "capture_protocol_core"
 path = "src/lib.rs"
 
+[features]
+default = ["raw-wire"]
+raw-wire = []
+
 [dependencies]
 flatbuffers = "=25.12.19"
 native-stream-types = { path = "../native-stream-types" }

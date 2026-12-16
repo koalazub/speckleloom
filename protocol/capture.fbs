@@ -7,7 +7,7 @@ enum RawEvidencePhase:ubyte { Idle, Recording, Finalizing, Complete, Failed }
 enum DerivedMcapPhase:ubyte { Idle, Live, LiveUnavailable, DerivingFromRaw, Complete, Unavailable }
 enum VisualizationPhase:ubyte { Disabled, Connecting, Connected, Failed }
 enum PiezoPhase:ubyte { Absent, Connecting, Streaming, Failed }
-enum CommandKind:ubyte { StartRecording, StopRecording, PausePreview, ResumePreview, Shutdown, EnableRerun, DisableRerun, StartHotPixelBaseline, StopHotPixelBaseline }
+enum CommandKind:ubyte { StartRecording, StopRecording, PausePreview, ResumePreview, Shutdown, EnableRerun, DisableRerun, StartHotPixelBaseline, StopHotPixelBaseline, ReconnectPiezo }
 enum DeviceModel:ubyte { Unknown, PropheseeEvk4, PropheseeEvk3Hd }
 enum ClockValue:ubyte { Internal, InternalWithOutputEnabled, External }
 enum ConnectionKind:ubyte { Unknown, UsbUnknown, UsbLow, UsbFull, UsbHigh, UsbSuper, UsbSuperPlus, Ethernet }
@@ -255,6 +255,25 @@ table SessionReady {
   sensor_clock_us:ulong;
 }
 
+table AcquisitionWindowBucket {
+  start_us:ulong;
+  total_events:ulong;
+  positive_events:ulong;
+  negative_events:ulong;
+}
+
+table RepresentativeEventWindow {
+  bucket_duration_us:ulong;
+  window_duration_us:ulong;
+  total_events:ulong;
+  positive_events:ulong;
+  negative_events:ulong;
+  total_rate_hz:double;
+  positive_rate_hz:double;
+  negative_rate_hz:double;
+  buckets:[AcquisitionWindowBucket];
+}
+
 table AcquisitionDiagnostics {
   sensor_clock_us:ulong;
   total_events:ulong;
@@ -268,6 +287,7 @@ table AcquisitionDiagnostics {
   delivery_latency_ms:double;
   driver_status_available:bool;
   dropped_packets_available:bool = false;
+  representative_window:RepresentativeEventWindow;
 }
 
 table RawEvidenceDiagnostics {

@@ -40,10 +40,23 @@ pub struct DeviceIdentity {
     pub serial: String,
 }
 
+impl DeviceIdentity {
+    pub fn model_or_unknown(&self) -> Option<&str> {
+        (!self.model.is_empty()).then_some(self.model.as_str())
+    }
+
+    pub fn serial_or_unknown(&self) -> Option<&str> {
+        (!self.serial.is_empty()).then_some(self.serial.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceStatus {
     Connected(DeviceIdentity),
-    Disconnected(DeviceIdentity),
+    Disconnected {
+        identity: DeviceIdentity,
+        error: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,49 +91,21 @@ pub enum CommonMessage {
     },
     DeviceCapabilities(configuration::Evk4DeviceCapabilities),
     ConfigurationState(Box<configuration::ConfigurationState>),
-    Command(crate::Command),
+    Command(crate::commands::Command),
     Piezo(Box<native_stream_types::PiezoBatch>),
-}
-
-pub const MAX_PIEZO_BATCH_SAMPLES: usize = 65_536;
-
-pub fn decode_piezo_batch(
-    batch: wire::PiezoBatch<'_>,
-) -> Result<native_stream_types::PiezoBatch, ProtocolError> {
-    let samples = batch.samples().ok_or(ProtocolError::InvalidPiezoBatch)?;
-    if samples.len() > MAX_PIEZO_BATCH_SAMPLES {
-        return Err(ProtocolError::InvalidPiezoBatch);
-    }
-    let mut decoded = Vec::with_capacity(samples.len());
-    let mut previous: Option<native_stream_types::PiezoSample> = None;
-    for sample in samples.iter() {
-        let current = native_stream_types::PiezoSample {
-            device_us: sample.device_us(),
-            raw: sample.raw(),
-            host_mono_ns: sample.host_mono_ns(),
-        };
-        if previous.is_some_and(|prior| {
-            current.device_us < prior.device_us || current.host_mono_ns < prior.host_mono_ns
-        }) {
-            return Err(ProtocolError::InvalidPiezoBatch);
-        }
-        previous = Some(current);
-        decoded.push(current);
-    }
-    Ok(native_stream_types::PiezoBatch { samples: decoded })
 }
 
 pub fn decode_device_identity(device: wire::Device<'_>) -> DeviceIdentity {
     DeviceIdentity {
-        model: device.name().unwrap_or("Unknown model").to_owned(),
-        serial: device.serial().unwrap_or("Unknown serial").to_owned(),
+        model: device.name().unwrap_or_default().to_owned(),
+        serial: device.serial().unwrap_or_default().to_owned(),
     }
 }
 
 pub fn decode_device_descriptor(device: wire::Device<'_>) -> crate::DeviceDescriptor {
     crate::DeviceDescriptor {
-        name: device.name().unwrap_or("Unknown model").to_owned(),
-        serial: device.serial().unwrap_or("Unknown serial").to_owned(),
+        name: device.name().unwrap_or_default().to_owned(),
+        serial: device.serial().unwrap_or_default().to_owned(),
         width: device.width(),
         height: device.height(),
         error: device
@@ -137,9 +122,12 @@ pub fn decode_device_list(list: wire::DeviceList<'_>) -> Vec<DeviceStatus> {
                 .iter()
                 .map(|item| {
                     let identity = decode_device_identity(item);
-                    match item.error() {
-                        Some(error) if !error.is_empty() => DeviceStatus::Disconnected(identity),
-                        _ => DeviceStatus::Connected(identity),
+                    match item.error().filter(|error| !error.is_empty()) {
+                        Some(error) => DeviceStatus::Disconnected {
+                            identity,
+                            error: Some(error.to_owned()),
+                        },
+                        None => DeviceStatus::Connected(identity),
                     }
                 })
                 .collect()

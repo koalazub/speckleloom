@@ -52,6 +52,30 @@ fn diagnostics_report() -> DiagnosticsReport {
             dropped_packets_available: true,
             delivery_latency_ms: 1.5,
             driver_status_available: true,
+            representative_window: Some(capture_protocol_core::RepresentativeEventWindowReport {
+                bucket_duration_us: 200_000,
+                window_duration_us: 400_000,
+                total_events: 42,
+                positive_events: 30,
+                negative_events: 12,
+                total_rate_hz: 105_000.0,
+                positive_rate_hz: 75_000.0,
+                negative_rate_hz: 30_000.0,
+                buckets: vec![
+                    capture_protocol_core::RepresentativeEventWindowBucketReport {
+                        start_us: 200_000,
+                        total_events: 20,
+                        positive_events: 14,
+                        negative_events: 6,
+                    },
+                    capture_protocol_core::RepresentativeEventWindowBucketReport {
+                        start_us: 400_000,
+                        total_events: 22,
+                        positive_events: 16,
+                        negative_events: 6,
+                    },
+                ],
+            }),
         },
         recording: RecordingReport {
             phase: wire::RecordingPhase::Recording,
@@ -154,12 +178,13 @@ fn common_envelopes_round_trip_with_typed_fields() {
                 model: "Prophesee EVK4".to_owned(),
                 serial: "camera-serial".to_owned(),
             }),
-            capture_protocol_core::DeviceStatus::Disconnected(
-                capture_protocol_core::DeviceIdentity {
+            capture_protocol_core::DeviceStatus::Disconnected {
+                identity: capture_protocol_core::DeviceIdentity {
                     model: "Prophesee EVK4".to_owned(),
                     serial: "offline-serial".to_owned(),
-                }
-            ),
+                },
+                error: Some("open failed".to_owned()),
+            },
         ]
     );
 
@@ -243,13 +268,51 @@ fn command_kinds_and_labels_cover_every_wire_kind() {
         assert_eq!(kind.wire_kind(), wire_kind);
         assert_eq!(CommandKind::from_wire(wire_kind), Some(kind));
         assert_eq!(kind.label(), label);
-        let packet = encode_command(kind, "", 0);
+        let packet = match kind {
+            CommandKind::StartRecording => encode_command(kind, "/tmp/run.mcap", 50),
+            CommandKind::StartHotPixelBaseline | CommandKind::StopHotPixelBaseline => {
+                encode_hot_pixel_baseline_command(kind, 7).unwrap()
+            }
+            _ => encode_command(kind, "", 0),
+        };
         let CommonMessage::Command(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
             panic!("command expected");
         };
         assert_eq!(decoded.semantic_kind(), Some(kind));
+        let spec = capture_protocol_core::CommandSpec::try_from(&decoded).unwrap();
+        assert_eq!(spec.kind(), kind);
     }
     assert_eq!(CommandKind::from_wire(wire::CommandKind(250)), None);
+}
+
+#[test]
+fn closed_command_spec_rejects_invalid_wire_combinations() {
+    let mut builder = FlatBufferBuilder::new();
+    let command = wire::Command::create(
+        &mut builder,
+        &wire::CommandArgs {
+            kind: wire::CommandKind(250),
+            ..Default::default()
+        },
+    );
+    builder.finish(command, None);
+    let command = flatbuffers::root::<wire::Command<'_>>(builder.finished_data()).unwrap();
+    assert_eq!(
+        capture_protocol_core::CommandSpec::try_from(command),
+        Err(ProtocolError::InvalidCommand)
+    );
+    let invalid_path = encode_command(CommandKind::Shutdown, "/unexpected", 0);
+    let envelope = capture_protocol_core::decode_envelope(&invalid_path).unwrap();
+    assert_eq!(
+        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()),
+        Err(ProtocolError::InvalidCommand)
+    );
+    let zero_generation = encode_command(CommandKind::StartHotPixelBaseline, "", 0);
+    let envelope = capture_protocol_core::decode_envelope(&zero_generation).unwrap();
+    assert_eq!(
+        capture_protocol_core::decode_command(envelope.payload_as_command().unwrap()),
+        Err(ProtocolError::InvalidCommand)
+    );
 }
 
 #[test]
@@ -266,6 +329,19 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     assert_eq!(decoded.acquisition.dropped_packets, Some(3));
     assert!(decoded.acquisition.dropped_packets_available);
     assert_eq!(decoded.acquisition.delivery_latency_ms, Some(1.5));
+    let window = decoded
+        .acquisition
+        .representative_window
+        .expect("representative event window");
+    assert_eq!(window.bucket_duration_us, 200_000);
+    assert_eq!(window.window_duration_us, 400_000);
+    assert_eq!(window.total_events, 42);
+    assert_eq!(window.positive_events, 30);
+    assert_eq!(window.negative_events, 12);
+    assert_eq!(window.total_rate_hz, 105_000.0);
+    assert_eq!(window.buckets.len(), 2);
+    assert_eq!(window.buckets[0].start_us, 200_000);
+    assert_eq!(window.buckets[1].positive_events, 16);
     assert_eq!(
         decoded.recording.phase,
         Some(wire::RecordingPhase::Recording)
@@ -339,6 +415,7 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     let mut unavailable = diagnostics_report();
     unavailable.acquisition.driver_status_available = false;
     unavailable.acquisition.dropped_packets_available = false;
+    unavailable.acquisition.representative_window = None;
     unavailable.preview.display_adjustment = None;
     let packet = encode_diagnostics(&unavailable);
     let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
@@ -348,7 +425,64 @@ fn diagnostics_round_trip_preserves_availability_and_display_adjustment() {
     assert_eq!(decoded.acquisition.backlog, None);
     assert_eq!(decoded.acquisition.delivery_latency_ms, None);
     assert_eq!(decoded.acquisition.dropped_packets, None);
+    assert_eq!(decoded.acquisition.representative_window, None);
     assert_eq!(decoded.preview.display_adjustment, None);
+}
+
+#[test]
+fn legacy_diagnostics_without_representative_window_decode_as_unknown() {
+    let mut builder = FlatBufferBuilder::new();
+    let acquisition = wire::AcquisitionDiagnostics::create(
+        &mut builder,
+        &wire::AcquisitionDiagnosticsArgs {
+            sensor_clock_us: 50,
+            total_events: 9,
+            positive_events: 5,
+            negative_events: 4,
+            total_rate_hz: 90.0,
+            positive_rate_hz: 50.0,
+            negative_rate_hz: 40.0,
+            ..Default::default()
+        },
+    );
+    let diagnostics = wire::Diagnostics::create(
+        &mut builder,
+        &wire::DiagnosticsArgs {
+            acquisition: Some(acquisition),
+            ..Default::default()
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 1,
+            payload_type: wire::Payload::Diagnostics,
+            payload: Some(diagnostics.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    let packet = builder.finished_data().to_vec();
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+        panic!("diagnostics expected");
+    };
+    assert_eq!(decoded.acquisition.total_events, Some(9));
+    assert_eq!(decoded.acquisition.representative_window, None);
+}
+
+#[test]
+fn inconsistent_representative_window_counts_are_rejected() {
+    let mut report = diagnostics_report();
+    let window = report
+        .acquisition
+        .representative_window
+        .as_mut()
+        .expect("window fixture");
+    window.buckets[0].positive_events = 15;
+    let packet = encode_diagnostics(&report);
+    assert_eq!(
+        decode_size_prefixed(&packet, &mut 0),
+        Err(ProtocolError::InvalidAcquisitionWindow)
+    );
 }
 
 #[test]

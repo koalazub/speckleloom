@@ -1,7 +1,13 @@
-use std::io::{self, Read};
+use std::{
+    error::Error,
+    fmt::{Display, Formatter},
+    io::{self, Read},
+};
 
 use flatbuffers::{FlatBufferBuilder, VerifierOptions, WIPOffset};
 
+use crate::configuration::ConfigurationError;
+use crate::recording_context::RecordingContextCodecError;
 use crate::wire;
 
 pub const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
@@ -25,8 +31,11 @@ pub enum ProtocolError {
         previous: u64,
         received: u64,
     },
-    Configuration(String),
+    Configuration(ConfigurationError),
+    InvalidRecordingContext(RecordingContextCodecError),
+    InvalidCommand,
     InvalidDisplayAdjustment,
+    InvalidAcquisitionWindow,
     InvalidHotPixelCommand,
     InvalidHotPixelReport,
     InvalidPiezoBatch,
@@ -36,19 +45,87 @@ pub enum ProtocolError {
     },
 }
 
-impl std::fmt::Display for ProtocolError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{self:?}")
+impl Display for ProtocolError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProtocolError::TruncatedPrefix => formatter.write_str(
+                "The capture protocol message ended before its length prefix. Restart capture and retry.",
+            ),
+            ProtocolError::InvalidLength => formatter.write_str(
+                "The capture protocol message has an invalid length. Restart capture and retry.",
+            ),
+            ProtocolError::TooLarge => formatter.write_str(
+                "The capture protocol message exceeds the 4 MiB limit. Restart capture and retry.",
+            ),
+            ProtocolError::LengthMismatch => formatter.write_str(
+                "The capture protocol message length does not match its payload. Restart capture and retry.",
+            ),
+            ProtocolError::InvalidFlatbuffer(_) => formatter.write_str(
+                "The capture protocol message payload is invalid. Restart capture and retry.",
+            ),
+            ProtocolError::UnsupportedVersion(version) => write!(
+                formatter,
+                "Capture protocol version {version} is not supported. This app requires version {PROTOCOL_VERSION}; update or restart the app and worker together."
+            ),
+            ProtocolError::UnsupportedPayload(_) => formatter.write_str(
+                "The capture message type is not supported. Update or restart the app and worker together.",
+            ),
+            ProtocolError::UnknownUnion => formatter.write_str(
+                "The capture message does not identify a supported payload. Update or restart the app and worker together.",
+            ),
+            ProtocolError::InvalidFrameDimensions => formatter.write_str(
+                "The preview frame dimensions are invalid. Restart preview and retry.",
+            ),
+            ProtocolError::InvalidFramePixels => formatter.write_str(
+                "The preview frame contains an invalid pixel count. Restart preview and retry.",
+            ),
+            ProtocolError::InvalidSequence { previous, received } => write!(
+                formatter,
+                "Capture message sequence skipped from {previous} to {received}. Restart capture and retry."
+            ),
+            ProtocolError::Configuration(detail) => detail.fmt(formatter),
+            ProtocolError::InvalidRecordingContext(detail) => detail.fmt(formatter),
+            ProtocolError::InvalidCommand => formatter.write_str(
+                "The capture protocol command does not match its command kind. Restart capture and retry.",
+            ),
+            ProtocolError::InvalidDisplayAdjustment => formatter.write_str(
+                "The preview display adjustment is invalid. Restart preview and retry.",
+            ),
+            ProtocolError::InvalidAcquisitionWindow => formatter.write_str(
+                "The representative event window is invalid. Restart capture and retry.",
+            ),
+            ProtocolError::InvalidHotPixelCommand => formatter.write_str(
+                "The hot-pixel baseline command is invalid. Restart capture and retry.",
+            ),
+            ProtocolError::InvalidHotPixelReport => formatter.write_str(
+                "The hot-pixel baseline report is invalid. Retry the baseline; if it persists, restart capture.",
+            ),
+            ProtocolError::InvalidPiezoBatch => formatter.write_str(
+                "The piezo sample batch is invalid. Check the piezo USB cable, then choose Reconnect Piezo.",
+            ),
+            ProtocolError::Extension { message, .. } => formatter.write_str(message),
+        }
     }
 }
 
-impl std::error::Error for ProtocolError {}
+impl Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Configuration(error) => Some(error),
+            Self::InvalidRecordingContext(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
-pub fn decode_envelope(bytes: &[u8]) -> Result<wire::Envelope<'_>, ProtocolError> {
+pub(crate) fn decode_envelope_bounded(
+    bytes: &[u8],
+    max_packet_bytes: usize,
+) -> Result<wire::Envelope<'_>, ProtocolError> {
     if bytes.len() < 12 {
         return Err(ProtocolError::InvalidLength);
     }
-    if bytes.len() > MAX_ENVELOPE_PACKET_BYTES {
+    if bytes.len() > max_packet_bytes {
         return Err(ProtocolError::TooLarge);
     }
     let declared = u32::from_le_bytes(
@@ -74,23 +151,52 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<wire::Envelope<'_>, ProtocolError
     Ok(envelope)
 }
 
-pub fn read_packet<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+pub fn decode_envelope(bytes: &[u8]) -> Result<wire::Envelope<'_>, ProtocolError> {
+    decode_envelope_bounded(bytes, MAX_ENVELOPE_PACKET_BYTES)
+}
+
+pub(crate) enum PrefixFrame {
+    Eof,
+    Partial,
+    Complete([u8; std::mem::size_of::<u32>()]),
+}
+
+pub(crate) fn read_prefix<R: Read>(reader: &mut R) -> io::Result<PrefixFrame> {
     let mut prefix = [0_u8; std::mem::size_of::<u32>()];
     let mut got = 0;
     while got < prefix.len() {
         match reader.read(&mut prefix[got..])? {
-            0 if got == 0 => return Ok(None),
-            0 => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated packet prefix",
-                ));
-            }
+            0 if got == 0 => return Ok(PrefixFrame::Eof),
+            0 => return Ok(PrefixFrame::Partial),
             count => got += count,
         }
     }
+    Ok(PrefixFrame::Complete(prefix))
+}
+
+pub(crate) fn validate_prefix_length(length: usize) -> Result<(), ProtocolError> {
+    if length < 8 {
+        return Err(ProtocolError::InvalidLength);
+    }
+    if length > MAX_ENVELOPE_BYTES {
+        return Err(ProtocolError::TooLarge);
+    }
+    Ok(())
+}
+
+pub fn read_packet<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+    let prefix = match read_prefix(reader)? {
+        PrefixFrame::Eof => return Ok(None),
+        PrefixFrame::Partial => {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated packet prefix",
+            ));
+        }
+        PrefixFrame::Complete(prefix) => prefix,
+    };
     let length = u32::from_le_bytes(prefix) as usize;
-    if !(8..=MAX_ENVELOPE_BYTES).contains(&length) {
+    if validate_prefix_length(length).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "packet length is outside protocol bounds",
@@ -102,169 +208,16 @@ pub fn read_packet<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-pub fn read_message<R: Read>(
-    reader: &mut R,
-    last_sequence: &mut u64,
-) -> io::Result<Option<Result<crate::CommonMessage, ProtocolError>>> {
-    read_message_ext(reader, last_sequence, unsupported_extension)
-}
-
-pub fn read_message_ext<M, R: Read>(
-    reader: &mut R,
-    last_sequence: &mut u64,
-    extension: impl FnOnce(wire::Payload, &wire::Envelope<'_>) -> Result<M, ProtocolError>,
-) -> io::Result<Option<Result<M, ProtocolError>>>
-where
-    M: From<crate::CommonMessage>,
-{
-    let mut prefix = [0_u8; std::mem::size_of::<u32>()];
-    let mut got = 0;
-    while got < prefix.len() {
-        match reader.read(&mut prefix[got..])? {
-            0 if got == 0 => return Ok(None),
-            0 => return Ok(Some(Err(ProtocolError::TruncatedPrefix))),
-            count => got += count,
-        }
-    }
-    let length = u32::from_le_bytes(prefix) as usize;
-    if length < 8 {
-        return Ok(Some(Err(ProtocolError::InvalidLength)));
-    }
-    if length > MAX_ENVELOPE_BYTES {
-        return Ok(Some(Err(ProtocolError::TooLarge)));
-    }
-    let mut bytes = vec![0; length + prefix.len()];
-    bytes[..prefix.len()].copy_from_slice(&prefix);
-    if reader.read_exact(&mut bytes[prefix.len()..]).is_err() {
-        return Ok(Some(Err(ProtocolError::LengthMismatch)));
-    }
-    Ok(Some(decode_size_prefixed_ext(
-        &bytes,
-        last_sequence,
-        extension,
-    )))
-}
-
-pub fn decode_size_prefixed(
-    bytes: &[u8],
-    last_sequence: &mut u64,
-) -> Result<crate::CommonMessage, ProtocolError> {
-    decode_size_prefixed_ext(bytes, last_sequence, unsupported_extension)
-}
-
-pub fn decode_size_prefixed_ext<M>(
-    bytes: &[u8],
-    last_sequence: &mut u64,
-    extension: impl FnOnce(wire::Payload, &wire::Envelope<'_>) -> Result<M, ProtocolError>,
-) -> Result<M, ProtocolError>
-where
-    M: From<crate::CommonMessage>,
-{
-    let envelope = decode_envelope(bytes)?;
-    decode_message_ext(&envelope, bytes, last_sequence, extension)
-}
-
-pub fn decode_message_ext<M>(
-    envelope: &wire::Envelope<'_>,
-    bytes: &[u8],
-    last_sequence: &mut u64,
-    extension: impl FnOnce(wire::Payload, &wire::Envelope<'_>) -> Result<M, ProtocolError>,
-) -> Result<M, ProtocolError>
-where
-    M: From<crate::CommonMessage>,
-{
-    let payload_type = envelope.payload_type();
-    let message = match payload_type {
-        wire::Payload::DeviceList => crate::CommonMessage::Devices(crate::decode_device_list(
-            envelope
-                .payload_as_device_list()
-                .ok_or(ProtocolError::UnknownUnion)?,
-        )),
-        wire::Payload::SessionReady => {
-            let ready = envelope
-                .payload_as_session_ready()
-                .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Ready {
-                source: crate::source_from_wire(ready.source())?,
-                device: ready.device().map(crate::decode_device_descriptor),
-                sensor_clock_us: ready.sensor_clock_us(),
-            }
-        }
-        wire::Payload::Diagnostics => {
-            let diagnostics = envelope
-                .payload_as_diagnostics()
-                .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Diagnostics(Box::new(crate::decode_diagnostics(diagnostics)?))
-        }
-        wire::Payload::Frame => {
-            let frame = envelope
-                .payload_as_frame()
-                .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Frame(crate::decode_frame(frame, last_sequence)?)
-        }
-        wire::Payload::SessionError => {
-            let error = envelope
-                .payload_as_session_error()
-                .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Error {
-                category: error.category().unwrap_or("Unknown error").to_owned(),
-                message: error.message().unwrap_or("No details supplied").to_owned(),
-            }
-        }
-        wire::Payload::SessionFinished => {
-            let finished = envelope
-                .payload_as_session_finished()
-                .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Finished {
-                total_events: finished.total_events(),
-                elapsed_seconds: finished.elapsed_seconds(),
-                error: finished
-                    .error()
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned),
-            }
-        }
-        wire::Payload::DeviceCapabilities => crate::CommonMessage::DeviceCapabilities(
-            crate::configuration::decode_device_capabilities(bytes)
-                .map_err(|error| ProtocolError::Configuration(format!("{error:?}")))?,
-        ),
-        wire::Payload::ConfigurationState => crate::CommonMessage::ConfigurationState(Box::new(
-            crate::configuration::decode_configuration_state(bytes, None, None, None)
-                .map_err(|error| ProtocolError::Configuration(format!("{error:?}")))?,
-        )),
-        wire::Payload::Command => {
-            let command = envelope
-                .payload_as_command()
-                .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Command(crate::decode_command(command)?)
-        }
-        wire::Payload::PiezoBatch => {
-            let batch = envelope
-                .payload_as_piezo_batch()
-                .ok_or(ProtocolError::UnknownUnion)?;
-            crate::CommonMessage::Piezo(Box::new(crate::decode_piezo_batch(batch)?))
-        }
-        _ => return extension(payload_type, envelope),
-    };
-    Ok(M::from(message))
-}
-
-fn unsupported_extension<M>(
-    payload_type: wire::Payload,
-    _envelope: &wire::Envelope<'_>,
-) -> Result<M, ProtocolError> {
-    Err(ProtocolError::UnsupportedPayload(payload_type))
-}
-
 fn finish_envelope(
     builder: &mut FlatBufferBuilder<'_>,
+    version: u16,
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
 ) {
     let envelope = wire::Envelope::create(
         builder,
         &wire::EnvelopeArgs {
-            version: PROTOCOL_VERSION,
+            version,
             payload_type,
             payload: Some(payload),
         },
@@ -277,7 +230,7 @@ pub fn encode_packet(
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
 ) -> Vec<u8> {
-    finish_envelope(builder, payload_type, payload);
+    finish_envelope(builder, PROTOCOL_VERSION, payload_type, payload);
     builder.finished_data().to_vec()
 }
 
@@ -286,9 +239,34 @@ pub fn encode_packet_bounded(
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
 ) -> Result<Vec<u8>, ProtocolError> {
-    finish_envelope(builder, payload_type, payload);
+    encode_packet_with_limit(builder, payload_type, payload, MAX_ENVELOPE_PACKET_BYTES)
+}
+
+pub(crate) fn encode_packet_with_limit(
+    builder: &mut FlatBufferBuilder<'_>,
+    payload_type: wire::Payload,
+    payload: WIPOffset<flatbuffers::UnionWIPOffset>,
+    max_packet_bytes: usize,
+) -> Result<Vec<u8>, ProtocolError> {
+    encode_packet_versioned_with_limit(
+        builder,
+        PROTOCOL_VERSION,
+        payload_type,
+        payload,
+        max_packet_bytes,
+    )
+}
+
+pub(crate) fn encode_packet_versioned_with_limit(
+    builder: &mut FlatBufferBuilder<'_>,
+    version: u16,
+    payload_type: wire::Payload,
+    payload: WIPOffset<flatbuffers::UnionWIPOffset>,
+    max_packet_bytes: usize,
+) -> Result<Vec<u8>, ProtocolError> {
+    finish_envelope(builder, version, payload_type, payload);
     let packet = builder.finished_data();
-    if packet.len() > MAX_ENVELOPE_PACKET_BYTES {
+    if packet.len() > max_packet_bytes {
         return Err(ProtocolError::TooLarge);
     }
     Ok(packet.to_vec())

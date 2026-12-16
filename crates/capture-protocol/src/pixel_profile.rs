@@ -150,10 +150,12 @@ fn encoding_kind(encoding: PixelMaskEncoding) -> (wire::PixelMaskEncodingKind, u
     }
 }
 
-fn validate_profile_state_for_encoding(
+pub(crate) fn validate_profile_state(
     state: HotPixelProfileState,
+    allow_legacy: bool,
 ) -> Result<(), PixelProfileError> {
     match state {
+        HotPixelProfileState::Legacy if allow_legacy => Ok(()),
         HotPixelProfileState::Legacy => Err(PixelProfileError::LegacyStateCannotBeEncoded),
         HotPixelProfileState::Active(profile) => {
             profile
@@ -178,6 +180,12 @@ fn validate_profile_state_for_encoding(
             Ok(())
         }
     }
+}
+
+pub(crate) fn validate_encoded_profile_state(
+    state: HotPixelProfileState,
+) -> Result<(), PixelProfileError> {
+    validate_profile_state(state, false)
 }
 
 fn build_mask_profile<'a>(
@@ -244,7 +252,7 @@ pub(crate) fn build_profile_tables<'a>(
     ),
     PixelProfileError,
 > {
-    validate_profile_state_for_encoding(state)?;
+    validate_encoded_profile_state(state)?;
     let (mask, detection) = match state {
         HotPixelProfileState::Legacy => return Err(PixelProfileError::LegacyStateCannotBeEncoded),
         HotPixelProfileState::Unsupported { mask, detection } => (mask, detection),

@@ -36,7 +36,7 @@ pub const FRAME_CHANNEL: ChannelSpec = ChannelSpec {
 pub const PIEZO_CHANNEL: ChannelSpec = ChannelSpec {
     topic: "/piezo/samples",
     schema_name: "speckle.piezo.v1",
-    schema: b"PZO1:t_start_device_us:u64,host_start_mono_ns:u64,count:u32;dt_us:u32,raw:u16,host_dt_us:u32",
+    schema: b"PZO1:count:u32,t_start_device_us:u64,host_start_mono_ns:u64;dt_us:u32,raw:u16,pad:u16,host_dt_us:u32",
 };
 
 pub const CHANNELS: [ChannelSpec; 5] = [

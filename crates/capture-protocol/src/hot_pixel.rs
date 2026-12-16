@@ -1,8 +1,11 @@
+use std::num::NonZeroU64;
+
 use flatbuffers::FlatBufferBuilder;
 use native_stream_types::PixelMaskEncoding;
 
+use crate::commands::{CommandKind, CommandSpec};
 use crate::pixel_profile::{self, HotPixelProfileState};
-use crate::{CommandKind, ProtocolError, wire};
+use crate::{ProtocolError, envelope, wire};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HotPixelCandidateReport {
@@ -35,29 +38,13 @@ pub fn encode_hot_pixel_baseline_command(
     kind: CommandKind,
     generation: u64,
 ) -> Result<Vec<u8>, ProtocolError> {
-    if !matches!(
-        kind,
-        CommandKind::StartHotPixelBaseline | CommandKind::StopHotPixelBaseline
-    ) || generation == 0
-    {
-        return Err(ProtocolError::InvalidHotPixelCommand);
-    }
-    let mut builder = FlatBufferBuilder::new();
-    let command = wire::Command::create(
-        &mut builder,
-        &wire::CommandArgs {
-            kind: kind.wire_kind(),
-            path: None,
-            accumulation_ms: 0,
-            recording_context: None,
-            baseline_generation: generation,
-        },
-    );
-    Ok(crate::encode_packet(
-        &mut builder,
-        wire::Payload::Command,
-        command.as_union_value(),
-    ))
+    let generation = NonZeroU64::new(generation).ok_or(ProtocolError::InvalidHotPixelCommand)?;
+    let spec = match kind {
+        CommandKind::StartHotPixelBaseline => CommandSpec::StartHotPixelBaseline { generation },
+        CommandKind::StopHotPixelBaseline => CommandSpec::StopHotPixelBaseline { generation },
+        _ => return Err(ProtocolError::InvalidHotPixelCommand),
+    };
+    crate::commands::encode_command_spec(&spec).map_err(|_| ProtocolError::InvalidHotPixelCommand)
 }
 
 pub fn encode_hot_pixel_baseline_report(
@@ -106,7 +93,7 @@ pub fn encode_hot_pixel_baseline_report(
             detection_profile: Some(detection_profile),
         },
     );
-    crate::encode_packet_bounded(
+    envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::HotPixelBaselineReport,
         value.as_union_value(),
@@ -116,7 +103,7 @@ pub fn encode_hot_pixel_baseline_report(
 pub fn decode_hot_pixel_baseline_report(
     bytes: &[u8],
 ) -> Result<HotPixelBaselineReport, ProtocolError> {
-    let envelope = crate::decode_envelope(bytes)?;
+    let envelope = envelope::decode_envelope(bytes)?;
     if envelope.payload_type() != wire::Payload::HotPixelBaselineReport {
         return Err(ProtocolError::UnsupportedPayload(envelope.payload_type()));
     }
@@ -130,15 +117,15 @@ pub fn decode_hot_pixel_baseline_report(
     let candidates = value
         .candidates()
         .ok_or(ProtocolError::InvalidHotPixelReport)?;
-    let mut decoded = Vec::with_capacity(candidates.len());
-    for candidate in candidates.iter() {
-        decoded.push(HotPixelCandidateReport {
+    let decoded = candidates
+        .iter()
+        .map(|candidate| HotPixelCandidateReport {
             x: candidate.x(),
             y: candidate.y(),
             event_count: candidate.event_count(),
             rate_hz: candidate.rate_hz(),
-        });
-    }
+        })
+        .collect::<Vec<_>>();
     let profile =
         pixel_profile::decode_profile_state(value.mask_profile(), value.detection_profile())
             .map_err(|_| ProtocolError::InvalidHotPixelReport)?;
@@ -190,12 +177,13 @@ fn validate_hot_pixel_report(report: &HotPixelBaselineReport) -> Result<(), Prot
     if report.window_duration_us == 0 && !report.candidates.is_empty() {
         return Err(ProtocolError::InvalidHotPixelReport);
     }
+    pixel_profile::validate_profile_state(report.profile, true)
+        .map_err(|_| ProtocolError::InvalidHotPixelReport)?;
     match report.profile {
         HotPixelProfileState::Legacy => {}
-        HotPixelProfileState::Unsupported { mask, detection } => {
+        HotPixelProfileState::Unsupported { mask, .. } => {
             if mask.support().is_supported()
                 || !matches!(mask.encoding, PixelMaskEncoding::Unsupported)
-                || detection.validate().is_err()
                 || !report.pixel_mask.is_empty()
                 || !report.candidates.is_empty()
                 || report.candidate_count != 0
@@ -205,9 +193,7 @@ fn validate_hot_pixel_report(report: &HotPixelBaselineReport) -> Result<(), Prot
             }
         }
         HotPixelProfileState::Active(profile) => {
-            if profile.mask.validate().is_err()
-                || profile.detection.validate().is_err()
-                || profile.mask.sensor_width != report.sensor_width
+            if profile.mask.sensor_width != report.sensor_width
                 || profile.mask.sensor_height != report.sensor_height
                 || pixel_profile::validate_mask_entries(profile.mask, &report.pixel_mask).is_err()
                 || report.candidates.len() > profile.detection.candidate_limit

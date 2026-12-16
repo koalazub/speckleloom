@@ -1,43 +1,90 @@
-use crate::wire;
+use std::{
+    error::Error,
+    fmt::{Display, Formatter},
+};
+
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
+use crate::wire;
+
 pub use native_stream_types::recording_context::*;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingContextCodecError {
+    InvalidDestination,
+    AccumulationTooLarge,
+    Context(RecordingContextError),
+    UnsupportedSchemaVersion,
+    InvalidTextValue,
+    InvalidQuantityValue,
+    ContextOnNonStartCommand,
+}
+
+impl Display for RecordingContextCodecError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidDestination => formatter.write_str(
+                "recording destination requires nonempty text of at most 4096 bytes without control characters",
+            ),
+            Self::AccumulationTooLarge => {
+                formatter.write_str("recording accumulation exceeds 10000 ms")
+            }
+            Self::Context(error) => error.fmt(formatter),
+            Self::UnsupportedSchemaVersion => {
+                formatter.write_str("unsupported recording context schema version")
+            }
+            Self::InvalidTextValue => formatter.write_str(
+                "recording context text has invalid state/value or exceeds 512 bytes",
+            ),
+            Self::InvalidQuantityValue => {
+                formatter.write_str("recording context quantity has invalid state/value/unit")
+            }
+            Self::ContextOnNonStartCommand => {
+                formatter.write_str("recording context is only valid on StartRecording")
+            }
+        }
+    }
+}
+
+impl Error for RecordingContextCodecError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Context(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<RecordingContextError> for RecordingContextCodecError {
+    fn from(error: RecordingContextError) -> Self {
+        Self::Context(error)
+    }
+}
+
+impl From<RecordingContextCodecError> for String {
+    fn from(error: RecordingContextCodecError) -> Self {
+        error.to_string()
+    }
+}
 
 pub fn encode_start_recording(
     path: &str,
     accumulation_ms: u32,
     context: &RecordingContext,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, RecordingContextCodecError> {
     if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
-        return Err("recording destination requires nonempty text of at most 4096 bytes without control characters".into());
+        return Err(RecordingContextCodecError::InvalidDestination);
     }
     if accumulation_ms > 10_000 {
-        return Err("recording accumulation exceeds 10000 ms".into());
+        return Err(RecordingContextCodecError::AccumulationTooLarge);
     }
-    context.validate()?;
-    let mut builder = FlatBufferBuilder::new();
-    let path = builder.create_string(path);
-    let context = encode_context(&mut builder, context);
-    let command = wire::Command::create(
-        &mut builder,
-        &wire::CommandArgs {
-            kind: wire::CommandKind::StartRecording,
-            path: Some(path),
-            accumulation_ms,
-            recording_context: Some(context),
-            baseline_generation: 0,
-        },
-    );
-    let envelope = wire::Envelope::create(
-        &mut builder,
-        &wire::EnvelopeArgs {
-            version: 1,
-            payload_type: wire::Payload::Command,
-            payload: Some(command.as_union_value()),
-        },
-    );
-    builder.finish_size_prefixed(envelope, Some("PCAP"));
-    Ok(builder.finished_data().to_vec())
+    crate::commands::encode_wire_command(
+        wire::CommandKind::StartRecording,
+        Some(path),
+        accumulation_ms,
+        Some(context),
+        0,
+    )
 }
 
 fn encode_text<'a>(
@@ -79,10 +126,13 @@ fn encode_quantity<'a>(
     wire::ContextQuantity::create(builder, &wire::ContextQuantityArgs { state, value, unit })
 }
 
-fn encode_context<'a>(
+pub(crate) fn encode_context<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     context: &RecordingContext,
-) -> WIPOffset<wire::RecordingContext<'a>> {
+) -> Result<WIPOffset<wire::RecordingContext<'a>>, RecordingContextCodecError> {
+    context
+        .validate_checked()
+        .map_err(RecordingContextCodecError::Context)?;
     let skin_sample = encode_text(builder, &context.skin_sample);
     let calibration_reference = encode_text(builder, &context.calibration_reference);
     let reference_channel = encode_text(builder, &context.reference_channel);
@@ -92,7 +142,7 @@ fn encode_context<'a>(
     let drift_rate = encode_quantity(builder, &context.drift_rate);
     let contact_force = encode_quantity(builder, &context.contact_force);
     let contact_timing = encode_quantity(builder, &context.contact_timing);
-    wire::RecordingContext::create(
+    Ok(wire::RecordingContext::create(
         builder,
         &wire::RecordingContextArgs {
             schema_version: CONTEXT_SCHEMA_VERSION,
@@ -109,10 +159,12 @@ fn encode_context<'a>(
             contact_force: Some(contact_force),
             contact_timing: Some(contact_timing),
         },
-    )
+    ))
 }
 
-fn decode_text(text: wire::ContextText<'_>) -> Result<ContextValue<String>, String> {
+fn decode_text(
+    text: wire::ContextText<'_>,
+) -> Result<ContextValue<String>, RecordingContextCodecError> {
     let value = text.value().unwrap_or_default();
     match text.state() {
         wire::ContextValueState::Unknown if value.is_empty() => Ok(ContextValue::Unknown),
@@ -122,14 +174,15 @@ fn decode_text(text: wire::ContextText<'_>) -> Result<ContextValue<String>, Stri
         wire::ContextValueState::Known if value.len() <= MAX_CONTEXT_TEXT_BYTES => {
             Ok(ContextValue::Known(value.into()))
         }
-        _ => Err("recording context text has invalid state/value or exceeds 512 bytes".into()),
+        _ => Err(RecordingContextCodecError::InvalidTextValue),
     }
 }
 
 fn decode_quantity(
     quantity: wire::ContextQuantity<'_>,
-) -> Result<ContextValue<ContextQuantity>, String> {
-    let unit = ContextUnit::try_from(quantity.unit().0)?;
+) -> Result<ContextValue<ContextQuantity>, RecordingContextCodecError> {
+    let unit =
+        ContextUnit::try_from(quantity.unit().0).map_err(RecordingContextCodecError::Context)?;
     match quantity.state() {
         wire::ContextValueState::Unknown
             if quantity.value() == 0.0 && unit == ContextUnit::Unspecified =>
@@ -145,18 +198,23 @@ fn decode_quantity(
             value: quantity.value(),
             unit,
         })),
-        _ => Err("recording context quantity has invalid state/value/unit".into()),
+        _ => Err(RecordingContextCodecError::InvalidQuantityValue),
     }
 }
 
-pub fn decode_context(context: wire::RecordingContext<'_>) -> Result<RecordingContext, String> {
+pub fn decode_context(
+    context: wire::RecordingContext<'_>,
+) -> Result<RecordingContext, RecordingContextCodecError> {
     if context.schema_version() != CONTEXT_SCHEMA_VERSION {
-        return Err("unsupported recording context schema version".into());
+        return Err(RecordingContextCodecError::UnsupportedSchemaVersion);
     }
     let decoded = RecordingContext {
-        intent: RecordingIntent::try_from(context.intent().0)?,
-        loading_mode: LoadingMode::try_from(context.loading_mode().0)?,
-        calibration_status: CalibrationStatus::try_from(context.calibration_status().0)?,
+        intent: RecordingIntent::try_from(context.intent().0)
+            .map_err(RecordingContextCodecError::Context)?,
+        loading_mode: LoadingMode::try_from(context.loading_mode().0)
+            .map_err(RecordingContextCodecError::Context)?,
+        calibration_status: CalibrationStatus::try_from(context.calibration_status().0)
+            .map_err(RecordingContextCodecError::Context)?,
         skin_sample: decode_text(context.skin_sample())?,
         calibration_reference: decode_text(context.calibration_reference())?,
         reference_channel: decode_text(context.reference_channel())?,
@@ -167,18 +225,26 @@ pub fn decode_context(context: wire::RecordingContext<'_>) -> Result<RecordingCo
         contact_force: decode_quantity(context.contact_force())?,
         contact_timing: decode_quantity(context.contact_timing())?,
     };
-    decoded.validate()?;
+    decoded
+        .validate_checked()
+        .map_err(RecordingContextCodecError::Context)?;
     Ok(decoded)
 }
 
-pub fn command_context(command: wire::Command<'_>) -> Result<RecordingContext, String> {
+pub fn command_context_typed(
+    command: wire::Command<'_>,
+) -> Result<RecordingContext, RecordingContextCodecError> {
     match command.recording_context() {
         Some(context) if command.kind() == wire::CommandKind::StartRecording => {
             decode_context(context)
         }
-        Some(_) => Err("recording context is only valid on StartRecording".into()),
+        Some(_) => Err(RecordingContextCodecError::ContextOnNonStartCommand),
         None => Ok(RecordingContext::default()),
     }
+}
+
+pub fn command_context(command: wire::Command<'_>) -> Result<RecordingContext, String> {
+    command_context_typed(command).map_err(String::from)
 }
 
 #[cfg(test)]
