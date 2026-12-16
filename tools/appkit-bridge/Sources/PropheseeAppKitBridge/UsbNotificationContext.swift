@@ -22,7 +22,18 @@ final class UsbNotificationContext: Sendable {
     }
 
     func receive(_ iterator: io_iterator_t) {
-        drainUsbNotificationIterator(iterator)
+        _ = drainUsbNotificationIterator(iterator)
+        deliver()
+    }
+
+    func announceExistingDevices(count: Int) {
+        guard count > 0 else {
+            return
+        }
+        deliver()
+    }
+
+    private func deliver() {
         guard isActive else {
             return
         }
@@ -52,10 +63,14 @@ func usbNotificationCallback(
     context.receive(iterator)
 }
 
-func drainUsbNotificationIterator(_ iterator: io_iterator_t) {
+@discardableResult
+func drainUsbNotificationIterator(_ iterator: io_iterator_t) -> Int {
+    var count = 0
     var service = IOIteratorNext(iterator)
     while service != 0 {
+        count += 1
         _ = IOObjectRelease(service)
         service = IOIteratorNext(iterator)
     }
+    return count
 }

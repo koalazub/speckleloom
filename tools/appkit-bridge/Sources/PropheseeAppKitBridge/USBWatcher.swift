@@ -64,7 +64,7 @@ final class UsbWatcher {
             transitionToStopped()
             throw UsbWatcherInstallationError.notification
         }
-        drainUsbNotificationIterator(attachIterator)
+        let existingAttached = drainUsbNotificationIterator(attachIterator)
         guard install(
             notification: Self.detachNotification,
             context: detachContext,
@@ -73,7 +73,8 @@ final class UsbWatcher {
             transitionToStopped()
             throw UsbWatcherInstallationError.notification
         }
-        drainUsbNotificationIterator(detachIterator)
+        _ = drainUsbNotificationIterator(detachIterator)
+        attachContext.announceExistingDevices(count: existingAttached)
     }
 
     isolated deinit {
