@@ -4,9 +4,10 @@ use crate::configuration::bias::{
     BiasBoundsTable, BiasDescriptorBounds, BiasField, decode_biases, encode_biases,
 };
 use crate::configuration::capabilities::{
-    build_attribute, capability_default_matches, capability_profile_supported,
-    decode_capability_value_expected, evk3_hd_device_capabilities, evk4_device_capabilities,
-    validate_absent_bounds_tags, validate_device_capabilities,
+    DEVICE_CAPABILITY_ATTRIBUTE_COUNT, DEVICE_CAPABILITY_FEATURE_COUNT, build_attribute,
+    capability_default_matches, capability_profile_supported, decode_capability_value_expected,
+    evk3_hd_device_capabilities, evk4_device_capabilities, validate_absent_bounds_tags,
+    validate_device_capabilities,
 };
 use crate::configuration::model::{
     CONFIGURATION_SCHEMA_VERSION, CapabilityBounds, CapabilityValue, CapabilityValueKind,
@@ -563,7 +564,7 @@ pub fn decode_device_capabilities(
     let raw_attributes = table
         .attributes()
         .ok_or(ConfigurationError::InvalidField("missing attributes"))?;
-    if raw_attributes.len() != 43 {
+    if raw_attributes.len() != DEVICE_CAPABILITY_ATTRIBUTE_COUNT {
         return Err(ConfigurationError::InvalidField("attribute count"));
     }
     for item in raw_attributes.iter() {
@@ -783,7 +784,7 @@ pub fn decode_device_capabilities(
     let raw_features = table
         .features()
         .ok_or(ConfigurationError::InvalidField("missing features"))?;
-    if raw_features.len() != 3 {
+    if raw_features.len() != DEVICE_CAPABILITY_FEATURE_COUNT {
         return Err(ConfigurationError::InvalidField("feature count"));
     }
     let mut received_features = raw_features

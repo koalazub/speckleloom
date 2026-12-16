@@ -416,6 +416,20 @@ macro_rules! register {
             }
 
             impl Error {
+                pub fn usb_class(&self) -> Option<usb::ErrorClass> {
+                    match self {
+                        Self::Usb(error) => Some(error.class()),
+                        $(
+                            Self::[<$module:camel>]($module::Error::Usb(error)) => {
+                                Some(error.class())
+                            }
+                        )+
+                        _ => None,
+                    }
+                }
+            }
+
+            impl Error {
                 pub fn unpack(self) -> Self {
                     match self {
                         $(

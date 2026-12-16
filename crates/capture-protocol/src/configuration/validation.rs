@@ -1,66 +1,287 @@
-use native_stream_types::EVK4_PIXEL_MASK_PROFILE;
+use std::fmt::{Display, Formatter};
 
 use crate::configuration::bias::{BiasBoundsTable, BiasField};
 use crate::configuration::capabilities::capability_profile_supported;
 use crate::configuration::model::{
     CONFIGURATION_SCHEMA_VERSION, ConfigurationError, ConfigurationState,
-    DeviceSensorConfiguration, Evk4DeviceCapabilities, FieldError, FieldProblem, TransportOptions,
+    DeviceSensorConfiguration, Evk4DeviceCapabilities, FieldError, FieldIdentity, FieldProblem,
+    TransportOptions,
 };
-use crate::pixel_profile;
+use crate::configuration::profile::{EVK4_SENSOR_CONFIGURATION_PROFILE, SensorMaskField};
+use crate::pixel_profile::{self, PixelMaskEntryError};
+use crate::wire;
 
-fn validate_pixel_mask(mask: &[u64]) -> Result<(), ConfigurationError> {
-    if mask.len() != EVK4_PIXEL_MASK_PROFILE.word_count {
-        return Err(ConfigurationError::InvalidMaskLength("pixel_mask"));
-    }
-    pixel_profile::validate_mask_entries(EVK4_PIXEL_MASK_PROFILE, mask)
-        .map_err(|_| ConfigurationError::BoundsViolation("pixel_mask.entry"))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SensorConfigurationValidationError {
+    BiasOutOfBounds {
+        field: BiasField,
+        minimum: i16,
+        maximum: i16,
+        actual: i16,
+    },
+    InvalidMaskLength {
+        mask: SensorMaskField,
+        expected: usize,
+        actual: usize,
+    },
+    MaskTrailingBits {
+        mask: SensorMaskField,
+        last_word: u64,
+        allowed_mask: u64,
+    },
+    PixelMaskProfileInvalid,
+    PixelMaskEntryUnreadable {
+        offset: usize,
+    },
+    PixelMaskEntryBeyondGeometry {
+        offset: usize,
+        code: u64,
+    },
+    PixelMaskEntryInvalid {
+        offset: usize,
+    },
+    RateLimiterPeriodOutOfBounds {
+        reference_period_us: u16,
+        minimum: u16,
+        maximum: u16,
+    },
+    RateLimiterEventCountOutOfBounds {
+        maximum_events_per_period: u32,
+        maximum: u32,
+    },
+    UnsupportedClock {
+        clock: wire::ClockValue,
+    },
 }
 
-pub fn validate_sensor_configuration(
+impl Display for SensorConfigurationValidationError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BiasOutOfBounds {
+                field,
+                minimum,
+                maximum,
+                actual,
+            } => write!(
+                formatter,
+                "{} must be between {minimum} and {maximum} (received {actual})",
+                field.path()
+            ),
+            Self::InvalidMaskLength {
+                mask,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "{mask} must contain {expected} words (received {actual})"
+            ),
+            Self::MaskTrailingBits {
+                mask,
+                last_word,
+                allowed_mask,
+            } => write!(
+                formatter,
+                "{mask} last word {last_word:#x} sets bits outside {allowed_mask:#x}"
+            ),
+            Self::PixelMaskProfileInvalid => {
+                formatter.write_str("pixel mask profile is invalid for the sensor geometry")
+            }
+            Self::PixelMaskEntryUnreadable { offset } => {
+                write!(formatter, "pixel mask entry {offset} is unreadable")
+            }
+            Self::PixelMaskEntryBeyondGeometry { offset, code } => write!(
+                formatter,
+                "pixel mask entry {offset} encodes index {code} outside the sensor geometry"
+            ),
+            Self::PixelMaskEntryInvalid { offset } => {
+                write!(formatter, "pixel mask entry {offset} is invalid")
+            }
+            Self::RateLimiterPeriodOutOfBounds {
+                reference_period_us,
+                minimum,
+                maximum,
+            } => write!(
+                formatter,
+                "rate limiter reference period {reference_period_us} is outside {minimum}..={maximum} microseconds"
+            ),
+            Self::RateLimiterEventCountOutOfBounds {
+                maximum_events_per_period,
+                maximum,
+            } => write!(
+                formatter,
+                "rate limiter event count {maximum_events_per_period} exceeds {maximum}"
+            ),
+            Self::UnsupportedClock { clock } => {
+                write!(formatter, "clock value {clock:?} is not supported")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SensorConfigurationValidationError {}
+
+impl From<SensorConfigurationValidationError> for ConfigurationError {
+    fn from(error: SensorConfigurationValidationError) -> Self {
+        match error {
+            SensorConfigurationValidationError::BiasOutOfBounds {
+                field,
+                minimum,
+                maximum,
+                actual,
+            } => ConfigurationError::Field(FieldError::new(
+                FieldIdentity::Bias(field),
+                FieldProblem::OutOfBounds {
+                    minimum,
+                    maximum,
+                    actual,
+                },
+            )),
+            SensorConfigurationValidationError::InvalidMaskLength { mask, .. } => {
+                ConfigurationError::InvalidMaskLength(mask.name())
+            }
+            SensorConfigurationValidationError::MaskTrailingBits { mask, .. } => {
+                ConfigurationError::BoundsViolation(match mask {
+                    SensorMaskField::X => "x_mask.sensor_geometry",
+                    SensorMaskField::Y => "y_mask.sensor_geometry",
+                    SensorMaskField::Pixel => "pixel_mask.sensor_geometry",
+                })
+            }
+            SensorConfigurationValidationError::PixelMaskProfileInvalid => {
+                ConfigurationError::BoundsViolation("pixel_mask.entry")
+            }
+            SensorConfigurationValidationError::PixelMaskEntryUnreadable { offset } => {
+                ConfigurationError::PixelMaskEntryUnreadable { offset }
+            }
+            SensorConfigurationValidationError::PixelMaskEntryBeyondGeometry { .. } => {
+                ConfigurationError::BoundsViolation("pixel_mask.entry")
+            }
+            SensorConfigurationValidationError::PixelMaskEntryInvalid { offset } => {
+                ConfigurationError::PixelMaskEntryInvalid { offset }
+            }
+            SensorConfigurationValidationError::RateLimiterPeriodOutOfBounds { .. } => {
+                ConfigurationError::BoundsViolation("rate_limiter.reference_period_us")
+            }
+            SensorConfigurationValidationError::RateLimiterEventCountOutOfBounds { .. } => {
+                ConfigurationError::BoundsViolation("rate_limiter.maximum_events_per_period")
+            }
+            SensorConfigurationValidationError::UnsupportedClock { .. } => {
+                ConfigurationError::InvalidField("clock value")
+            }
+        }
+    }
+}
+
+fn pixel_mask_error(error: PixelMaskEntryError) -> SensorConfigurationValidationError {
+    match error {
+        PixelMaskEntryError::WordCount { expected, actual } => {
+            SensorConfigurationValidationError::InvalidMaskLength {
+                mask: SensorMaskField::Pixel,
+                expected,
+                actual,
+            }
+        }
+        PixelMaskEntryError::UnsupportedSupport | PixelMaskEntryError::InvalidProfile => {
+            SensorConfigurationValidationError::PixelMaskProfileInvalid
+        }
+        PixelMaskEntryError::UnreadableEntry { slot } => {
+            SensorConfigurationValidationError::PixelMaskEntryUnreadable { offset: slot }
+        }
+        PixelMaskEntryError::EntryBeyondGeometry { slot, code } => {
+            SensorConfigurationValidationError::PixelMaskEntryBeyondGeometry { offset: slot, code }
+        }
+        PixelMaskEntryError::BitmapTailOccupied { slot } => {
+            SensorConfigurationValidationError::PixelMaskEntryInvalid { offset: slot }
+        }
+    }
+}
+
+pub fn validate_sensor_configuration_detailed(
     config: &DeviceSensorConfiguration,
     bias_bounds: Option<&BiasBoundsTable>,
-) -> Result<(), ConfigurationError> {
+) -> Result<(), SensorConfigurationValidationError> {
+    let profile = EVK4_SENSOR_CONFIGURATION_PROFILE;
     for field in BiasField::ALL {
         let Some(bounds) = bias_bounds.and_then(|table| table.get(field)) else {
             continue;
         };
         let actual = field.value(&config.biases);
         if !bounds.contains(actual) {
-            return Err(ConfigurationError::Field(FieldError::new(
-                crate::configuration::model::FieldIdentity::Bias(field),
-                FieldProblem::OutOfBounds {
-                    minimum: bounds.minimum(),
-                    maximum: bounds.maximum(),
-                    actual,
+            return Err(SensorConfigurationValidationError::BiasOutOfBounds {
+                field,
+                minimum: bounds.minimum(),
+                maximum: bounds.maximum(),
+                actual,
+            });
+        }
+    }
+    for mask in SensorMaskField::ALL {
+        let words = mask.words(config);
+        if let Some(mask_profile) = profile.linear_mask_profile(mask) {
+            if let Err(error) = mask_profile.validate_words(words) {
+                return Err(match error {
+                    native_stream_types::SensorMaskError::WordCount { expected, actual } => {
+                        SensorConfigurationValidationError::InvalidMaskLength {
+                            mask,
+                            expected,
+                            actual,
+                        }
+                    }
+                    native_stream_types::SensorMaskError::TrailingBitsOccupied {
+                        last_word,
+                        allowed_mask,
+                    } => SensorConfigurationValidationError::MaskTrailingBits {
+                        mask,
+                        last_word,
+                        allowed_mask,
+                    },
+                });
+            }
+            continue;
+        }
+        let pixel_profile = profile.pixel_mask_profile();
+        if words.len() != pixel_profile.word_count {
+            return Err(SensorConfigurationValidationError::InvalidMaskLength {
+                mask,
+                expected: pixel_profile.word_count,
+                actual: words.len(),
+            });
+        }
+        if let Err(error) = pixel_profile::validate_mask_entries(pixel_profile, words) {
+            return Err(pixel_mask_error(error));
+        }
+    }
+    if let Some(rate_limiter) = &config.rate_limiter {
+        if !profile.reference_period_in_range(rate_limiter.reference_period_us) {
+            return Err(
+                SensorConfigurationValidationError::RateLimiterPeriodOutOfBounds {
+                    reference_period_us: rate_limiter.reference_period_us,
+                    minimum: profile.min_rate_limiter_period_us(),
+                    maximum: profile.max_rate_limiter_period_us(),
                 },
-            )));
+            );
+        }
+        if !profile.maximum_events_in_range(rate_limiter.maximum_events_per_period) {
+            return Err(
+                SensorConfigurationValidationError::RateLimiterEventCountOutOfBounds {
+                    maximum_events_per_period: rate_limiter.maximum_events_per_period,
+                    maximum: profile.max_rate_limiter_events(),
+                },
+            );
         }
     }
-    for (name, mask, expected) in [
-        ("x_mask", &config.x_mask, 20),
-        ("y_mask", &config.y_mask, 12),
-    ] {
-        if mask.len() != expected {
-            return Err(ConfigurationError::InvalidMaskLength(name));
-        }
-    }
-    if config.pixel_mask.len() != EVK4_PIXEL_MASK_PROFILE.word_count {
-        return Err(ConfigurationError::InvalidMaskLength("pixel_mask"));
-    }
-    if config.y_mask[11] >> 16 != 0 {
-        return Err(ConfigurationError::BoundsViolation(
-            "y_mask.sensor_geometry",
-        ));
-    }
-    validate_pixel_mask(&config.pixel_mask)?;
-    if let Some(limiter) = &config.rate_limiter
-        && !(1..=200).contains(&limiter.reference_period_us)
-    {
-        return Err(ConfigurationError::BoundsViolation(
-            "rate_limiter.reference_period_us",
-        ));
+    if !profile.supports_clock(config.clock) {
+        return Err(SensorConfigurationValidationError::UnsupportedClock {
+            clock: config.clock,
+        });
     }
     Ok(())
+}
+
+pub fn validate_sensor_configuration(
+    config: &DeviceSensorConfiguration,
+    bias_bounds: Option<&BiasBoundsTable>,
+) -> Result<(), ConfigurationError> {
+    validate_sensor_configuration_detailed(config, bias_bounds).map_err(ConfigurationError::from)
 }
 
 pub fn validate_reopen_sensor_configuration(
@@ -120,24 +341,10 @@ pub fn validate_reopen_sensor_configuration(
         changed = true;
     }
 
-    if !matches!(
-        after.clock,
-        crate::wire::ClockValue::Internal
-            | crate::wire::ClockValue::InternalWithOutputEnabled
-            | crate::wire::ClockValue::External
-    ) {
+    if !EVK4_SENSOR_CONFIGURATION_PROFILE.supports_clock(after.clock) {
         return Err(ConfigurationError::InvalidField("clock value"));
     }
     validate_sensor_configuration(after, None)?;
-    if after
-        .rate_limiter
-        .as_ref()
-        .is_some_and(|limiter| limiter.maximum_events_per_period > ((1u32 << 22) - 1))
-    {
-        return Err(ConfigurationError::BoundsViolation(
-            "rate_limiter.maximum_events_per_period",
-        ));
-    }
     Ok(changed)
 }
 

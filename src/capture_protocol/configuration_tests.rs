@@ -38,7 +38,7 @@ fn fixture() -> ConfigurationState {
         clock: wire::ClockValue::External,
         rate_limiter: Some(RateLimiter {
             reference_period_us: 200,
-            maximum_events_per_period: 4_000_000_000,
+            maximum_events_per_period: 4_000_000,
         }),
         ..DeviceSensorConfiguration::default()
     };
@@ -252,6 +252,20 @@ fn evk4_pixel_mask_validation_matches_driver_geometry_at_all_64_entries() {
         validate_sensor_configuration(&invalid_last, None),
         Err(ConfigurationError::BoundsViolation("pixel_mask.entry"))
     );
+    assert!(matches!(
+        validate_sensor_configuration_detailed(&invalid_last, None),
+        Err(SensorConfigurationValidationError::PixelMaskEntryBeyondGeometry { .. })
+    ));
+    assert_eq!(
+        SensorConfigurationValidationError::PixelMaskEntryUnreadable { offset: 3 }.to_string(),
+        "pixel mask entry 3 is unreadable"
+    );
+    assert_eq!(
+        ConfigurationError::from(
+            SensorConfigurationValidationError::PixelMaskEntryUnreadable { offset: 3 }
+        ),
+        ConfigurationError::PixelMaskEntryUnreadable { offset: 3 }
+    );
 }
 
 #[test]
@@ -410,7 +424,11 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
             .iter()
             .map(|item| item.id.raw_value())
             .collect::<Vec<_>>(),
-        (1..=43).collect::<Vec<_>>()
+        wire::AttributeId::ALL
+            .iter()
+            .filter(|id| **id != wire::AttributeId::Unknown)
+            .map(|id| id.raw_value())
+            .collect::<Vec<_>>()
     );
     assert_eq!(
         attribute(&descriptor, wire::AttributeId::BiasPr)

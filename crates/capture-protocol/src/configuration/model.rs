@@ -4,6 +4,7 @@ use std::{
 };
 
 use super::bias::BiasField;
+use super::profile::{EVK4_SENSOR_CONFIGURATION_PROFILE, SensorMaskField};
 use crate::pixel_profile::HotPixelProfileState;
 use crate::wire;
 
@@ -49,9 +50,13 @@ impl Default for DeviceSensorConfiguration {
     fn default() -> Self {
         Self {
             biases: Biases::default(),
-            x_mask: vec![0; 20],
-            y_mask: vec![0; 12],
-            pixel_mask: vec![0; native_stream_types::EVK4_PIXEL_MASK_PROFILE.word_count],
+            x_mask: vec![0; EVK4_SENSOR_CONFIGURATION_PROFILE.mask_word_count(SensorMaskField::X)],
+            y_mask: vec![0; EVK4_SENSOR_CONFIGURATION_PROFILE.mask_word_count(SensorMaskField::Y)],
+            pixel_mask: vec![
+                0;
+                EVK4_SENSOR_CONFIGURATION_PROFILE
+                    .mask_word_count(SensorMaskField::Pixel)
+            ],
             mask_intersection_only: false,
             enable_external_trigger: true,
             clock: wire::ClockValue::Internal,
@@ -552,6 +557,8 @@ pub enum ConfigurationError {
     InvalidRequestId,
     InvalidAcknowledgement,
     InvalidMaskLength(&'static str),
+    PixelMaskEntryUnreadable { offset: usize },
+    PixelMaskEntryInvalid { offset: usize },
     WrongPayloadType,
     TooLarge,
     InvalidLength,
@@ -597,6 +604,14 @@ impl Display for ConfigurationError {
             ConfigurationError::InvalidMaskLength(name) => write!(
                 formatter,
                 "The {name} mask has an unexpected length for this sensor. Resample the mask for the sensor geometry, then apply again."
+            ),
+            ConfigurationError::PixelMaskEntryUnreadable { offset } => write!(
+                formatter,
+                "The pixel mask entry at slot {offset} could not be read for this sensor. Resample the mask for the sensor geometry, then apply again."
+            ),
+            ConfigurationError::PixelMaskEntryInvalid { offset } => write!(
+                formatter,
+                "The pixel mask entry at slot {offset} is invalid for this sensor. Resample the mask for the sensor geometry, then apply again."
             ),
             ConfigurationError::WrongPayloadType => formatter.write_str(
                 "The camera sent an unexpected configuration payload. Reconnect the camera, then retry.",

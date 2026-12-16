@@ -53,10 +53,6 @@ pub(crate) enum PixelProfileError {
     BaselineWindowOverflow,
     LegacyStateCannotBeEncoded,
     UnsupportedMaskState,
-    MaskWordCount,
-    UnreadableMaskEntry,
-    MaskEntryOutsideGeometry,
-    BitmapTailEntryOccupied,
 }
 
 pub(crate) fn decode_profile_state(
@@ -266,40 +262,53 @@ pub(crate) fn build_profile_tables<'a>(
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelMaskEntryError {
+    WordCount { expected: usize, actual: usize },
+    UnsupportedSupport,
+    InvalidProfile,
+    UnreadableEntry { slot: usize },
+    EntryBeyondGeometry { slot: usize, code: u64 },
+    BitmapTailOccupied { slot: usize },
+}
+
 pub(crate) fn validate_mask_entries(
     profile: PixelMaskProfile,
     mask: &[u64],
-) -> Result<(), PixelProfileError> {
+) -> Result<(), PixelMaskEntryError> {
     if mask.len() != profile.word_count {
-        return Err(PixelProfileError::MaskWordCount);
+        return Err(PixelMaskEntryError::WordCount {
+            expected: profile.word_count,
+            actual: mask.len(),
+        });
     }
     if !profile.support().is_supported() {
-        return Err(PixelProfileError::UnsupportedMaskState);
+        return Err(PixelMaskEntryError::UnsupportedSupport);
     }
     let Ok(geometry) = profile.sensor_geometry() else {
-        return Err(PixelProfileError::InvalidMaskProfile);
+        return Err(PixelMaskEntryError::InvalidProfile);
     };
     let pixels = geometry.pixel_count();
     for slot in 0..profile.maximum_entries {
         let code = profile
             .read_entry(mask, slot)
-            .ok_or(PixelProfileError::UnreadableMaskEntry)?;
+            .ok_or(PixelMaskEntryError::UnreadableEntry { slot })?;
         match profile.encoding {
             PixelMaskEncoding::Bitmap => {
                 if (slot as u64) < pixels {
                     continue;
                 }
                 if code != 0 {
-                    return Err(PixelProfileError::BitmapTailEntryOccupied);
+                    return Err(PixelMaskEntryError::BitmapTailOccupied { slot });
                 }
             }
             PixelMaskEncoding::RowMajorCode { .. } | PixelMaskEncoding::PackedCoordinateList => {
                 if code != 0 && profile.pixel_from_code(code).is_none() {
-                    return Err(PixelProfileError::MaskEntryOutsideGeometry);
+                    return Err(PixelMaskEntryError::EntryBeyondGeometry { slot, code });
                 }
             }
             PixelMaskEncoding::Unsupported => {
-                return Err(PixelProfileError::UnsupportedMaskState);
+                return Err(PixelMaskEntryError::UnsupportedSupport);
             }
         }
     }

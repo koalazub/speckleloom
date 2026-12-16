@@ -1,11 +1,19 @@
 pub use native_stream_types::{
     EVK4_HOT_PIXEL_DETECTION_PROFILE, EVK4_HOT_PIXEL_PROFILE, EVK4_PIXEL_MASK_PROFILE,
-    HotPixelDetectionProfile, HotPixelDetectionProfileError, HotPixelProfile, PixelMaskEncoding,
-    PixelMaskProfile, PixelMaskProfileError, PixelMaskSupport,
+    EVK4_PIXEL_MASK_WORDS, EVK4_X_MASK_WORDS, EVK4_Y_MASK_WORDS, HotPixelDetectionProfile,
+    HotPixelDetectionProfileError, HotPixelProfile, PixelMaskEncoding, PixelMaskProfile,
+    PixelMaskProfileError, PixelMaskSupport,
 };
 mod catalog;
 mod configuration;
-use capture_protocol_core::configuration::BiasField;
+use capture_protocol_core::{
+    configuration::{
+        BiasField, Biases, DeviceSensorConfiguration, RateLimiter,
+        SensorConfigurationValidationError, SensorMaskField,
+        validate_sensor_configuration_detailed,
+    },
+    wire,
+};
 pub use catalog::*;
 use configuration::{
     ConfigurationSession, ValidatedConfigurationTicket, ValidatedSensorConfiguration,
@@ -600,28 +608,19 @@ impl CameraOpenError {
     }
 }
 
+#[cfg(test)]
 fn classify_libusb_error(error: neuromorphic_drivers::rusb::Error) -> CameraOpenErrorKind {
-    use neuromorphic_drivers::rusb::Error as RusbError;
-    match error {
-        RusbError::Access => CameraOpenErrorKind::PermissionDenied,
-        RusbError::Busy => CameraOpenErrorKind::Busy,
-        RusbError::NoDevice | RusbError::NotFound => CameraOpenErrorKind::Unavailable,
-        _ => CameraOpenErrorKind::Communication,
-    }
+    camera_open_error_kind(neuromorphic_drivers::usb::classify_rusb_error(error))
 }
 
-fn classify_usb_error(error: &neuromorphic_drivers::usb::Error) -> CameraOpenErrorKind {
-    use neuromorphic_drivers::usb::Error as UsbError;
-    match error {
-        UsbError::Device | UsbError::Serial(_) | UsbError::BusNumberAndAddressNotFound { .. } => {
-            CameraOpenErrorKind::Unavailable
-        }
-        UsbError::Busy => CameraOpenErrorKind::Busy,
-        UsbError::BusNumberAndAddressUnsupportedDevice { .. }
-        | UsbError::BusNumberAndAddressUnexpectedIds { .. } => CameraOpenErrorKind::Unsupported,
-        UsbError::Rusb(error) => classify_libusb_error(*error),
-        UsbError::BusNumberAndAddressAccessError { error, .. } => classify_libusb_error(*error),
-        _ => CameraOpenErrorKind::Communication,
+fn camera_open_error_kind(class: neuromorphic_drivers::usb::ErrorClass) -> CameraOpenErrorKind {
+    use neuromorphic_drivers::usb::ErrorClass;
+    match class {
+        ErrorClass::Unavailable => CameraOpenErrorKind::Unavailable,
+        ErrorClass::Busy => CameraOpenErrorKind::Busy,
+        ErrorClass::PermissionDenied => CameraOpenErrorKind::PermissionDenied,
+        ErrorClass::Unsupported => CameraOpenErrorKind::Unsupported,
+        ErrorClass::Communication => CameraOpenErrorKind::Communication,
     }
 }
 
@@ -647,30 +646,129 @@ fn native_bias_value(biases: &NativeSensorBiases, field: BiasField) -> i16 {
     })
 }
 
+fn set_native_bias(biases: &mut NativeSensorBiases, field: BiasField, value: u8) {
+    match field {
+        BiasField::Pr => biases.pr = value,
+        BiasField::Fo => biases.fo = value,
+        BiasField::Hpf => biases.hpf = value,
+        BiasField::DiffOn => biases.diff_on = value,
+        BiasField::Diff => biases.diff = value,
+        BiasField::DiffOff => biases.diff_off = value,
+        BiasField::Inv => biases.inv = value,
+        BiasField::Refr => biases.refr = value,
+        BiasField::Reqpuy => biases.reqpuy = value,
+        BiasField::Reqpux => biases.reqpux = value,
+        BiasField::Sendreqpdy => biases.sendreqpdy = value,
+        BiasField::Unknown1 => biases.unknown_1 = value,
+        BiasField::Unknown2 => biases.unknown_2 = value,
+    }
+}
+
+fn mask_words<const N: usize>(
+    mask: SensorMaskField,
+    words: &[u64],
+) -> Result<[u64; N], NativeConfigurationValidationError> {
+    match <[u64; N]>::try_from(words) {
+        Ok(words) => Ok(words),
+        Err(_) => Err(NativeConfigurationValidationError::MaskWordCount {
+            mask,
+            expected: N,
+            actual: words.len(),
+        }),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeConfigurationValidationError {
     #[error("EVK4 y_mask selects rows beyond its 720-pixel geometry")]
     YMaskBeyondGeometry,
+    #[error("{mask} selects bits beyond the EVK4 sensor geometry")]
+    MaskTrailingBits { mask: SensorMaskField },
     #[error(
         "pixel mask entry {offset} encodes one-based sensor index {code}, above the EVK4 geometry"
     )]
     PixelMaskBeyondGeometry { offset: usize, code: u32 },
+    #[error("pixel mask entry {offset} could not be read for the EVK4 pixel-mask profile")]
+    PixelMaskEntryUnreadable { offset: usize },
+    #[error("pixel mask entry {offset} is invalid for the EVK4 pixel-mask geometry")]
+    PixelMaskEntryInvalid { offset: usize },
+    #[error("EVK4 pixel-mask profile is invalid")]
+    PixelMaskProfileInvalid,
     #[error("application rate-limiter period must be 1..=200 microseconds")]
     RateLimiterPeriod,
     #[error("rate-limiter event count exceeds the 22-bit EVK4 register")]
     RateLimiterEventCount,
+    #[error("EVK4 clock mode {clock:?} is not supported")]
+    UnsupportedClock { clock: wire::ClockValue },
+    #[error("EVK4 {field} bias register value {value} must fit unsigned 8 bits")]
+    BiasRegisterOutOfRange { field: BiasField, value: i16 },
+    #[error("EVK4 {field} bias is outside the supported bounds")]
+    BiasOutOfBounds { field: BiasField },
+    #[error("{mask} requires exactly {expected} 64-bit words, received {actual}")]
+    MaskWordCount {
+        mask: SensorMaskField,
+        expected: usize,
+        actual: usize,
+    },
     #[error("EVK4 external trigger, clock and event-rate control require reopen")]
     RequiresReopen,
     #[error("EVK4 {field:?} bias is not user-writable")]
     BiasNotWritable { field: BiasField },
 }
 
+impl NativeConfigurationValidationError {
+    fn from_sensor_configuration(error: SensorConfigurationValidationError) -> Self {
+        match error {
+            SensorConfigurationValidationError::BiasOutOfBounds { field, .. } => {
+                Self::BiasOutOfBounds { field }
+            }
+            SensorConfigurationValidationError::InvalidMaskLength {
+                mask,
+                expected,
+                actual,
+            } => Self::MaskWordCount {
+                mask,
+                expected,
+                actual,
+            },
+            SensorConfigurationValidationError::MaskTrailingBits { mask, .. } => match mask {
+                SensorMaskField::Y => Self::YMaskBeyondGeometry,
+                other => Self::MaskTrailingBits { mask: other },
+            },
+            SensorConfigurationValidationError::PixelMaskProfileInvalid => {
+                Self::PixelMaskProfileInvalid
+            }
+            SensorConfigurationValidationError::PixelMaskEntryUnreadable { offset } => {
+                Self::PixelMaskEntryUnreadable { offset }
+            }
+            SensorConfigurationValidationError::PixelMaskEntryBeyondGeometry { offset, code } => {
+                Self::PixelMaskBeyondGeometry {
+                    offset,
+                    code: code.min(u64::from(u32::MAX)) as u32,
+                }
+            }
+            SensorConfigurationValidationError::PixelMaskEntryInvalid { offset } => {
+                Self::PixelMaskEntryInvalid { offset }
+            }
+            SensorConfigurationValidationError::RateLimiterPeriodOutOfBounds { .. } => {
+                Self::RateLimiterPeriod
+            }
+            SensorConfigurationValidationError::RateLimiterEventCountOutOfBounds { .. } => {
+                Self::RateLimiterEventCount
+            }
+            SensorConfigurationValidationError::UnsupportedClock { clock } => {
+                Self::UnsupportedClock { clock }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeSensorConfiguration {
     pub biases: NativeSensorBiases,
-    pub x_mask: [u64; 20],
-    pub y_mask: [u64; 12],
-    pub pixel_mask: [u64; 21],
+    pub x_mask: [u64; EVK4_X_MASK_WORDS],
+    pub y_mask: [u64; EVK4_Y_MASK_WORDS],
+    pub pixel_mask: [u64; EVK4_PIXEL_MASK_WORDS],
     pub mask_intersection_only: bool,
     pub enable_external_trigger: bool,
     pub clock: NativeSensorClock,
@@ -697,37 +795,84 @@ impl NativeSensorConfiguration {
         }
     }
 
-    fn validate(&self) -> Result<(), NativeConfigurationValidationError> {
-        if self.y_mask[11] >> 16 != 0 {
-            return Err(NativeConfigurationValidationError::YMaskBeyondGeometry);
+    pub fn from_application_configuration(
+        configuration: &DeviceSensorConfiguration,
+    ) -> Result<Self, NativeConfigurationValidationError> {
+        validate_sensor_configuration_detailed(configuration, None)
+            .map_err(NativeConfigurationValidationError::from_sensor_configuration)?;
+        let mut biases = Self::evk4_default().biases;
+        for field in BiasField::ALL {
+            let value = field.value(&configuration.biases);
+            let code = field.register_code(value).map_err(|error| {
+                NativeConfigurationValidationError::BiasRegisterOutOfRange {
+                    field: error.field,
+                    value: error.value,
+                }
+            })?;
+            set_native_bias(&mut biases, field, code);
         }
-        let mask_profile = EVK4_PIXEL_MASK_PROFILE;
-        let Ok(mask_geometry) = mask_profile.sensor_geometry() else {
-            return Err(NativeConfigurationValidationError::YMaskBeyondGeometry);
+        let x_mask = mask_words(SensorMaskField::X, &configuration.x_mask)?;
+        let y_mask = mask_words(SensorMaskField::Y, &configuration.y_mask)?;
+        let pixel_mask = mask_words(SensorMaskField::Pixel, &configuration.pixel_mask)?;
+        let clock = match configuration.clock {
+            wire::ClockValue::Internal => NativeSensorClock::Internal,
+            wire::ClockValue::InternalWithOutputEnabled => {
+                NativeSensorClock::InternalWithOutputEnabled
+            }
+            wire::ClockValue::External => NativeSensorClock::External,
         };
-        let pixels = mask_geometry.pixel_count();
-        for offset in 0..mask_profile.maximum_entries {
-            let code = mask_profile
-                .read_entry(&self.pixel_mask, offset)
-                .unwrap_or_default();
-            if code > pixels {
-                return Err(
-                    NativeConfigurationValidationError::PixelMaskBeyondGeometry {
-                        offset,
-                        code: code.min(u64::from(u32::MAX)) as u32,
-                    },
-                );
-            }
+        let rate_limiter =
+            configuration
+                .rate_limiter
+                .as_ref()
+                .map(|rate_limiter| NativeRateLimiter {
+                    reference_period_us: rate_limiter.reference_period_us,
+                    maximum_events_per_period: rate_limiter.maximum_events_per_period,
+                });
+        Ok(Self {
+            biases,
+            x_mask,
+            y_mask,
+            pixel_mask,
+            mask_intersection_only: configuration.mask_intersection_only,
+            enable_external_trigger: configuration.enable_external_trigger,
+            clock,
+            rate_limiter,
+            enable_output: configuration.enable_output,
+        })
+    }
+
+    pub fn to_application_configuration(&self) -> DeviceSensorConfiguration {
+        let mut biases = Biases::default();
+        for field in BiasField::ALL {
+            field.set(&mut biases, native_bias_value(&self.biases, field));
         }
-        if let Some(rate_limiter) = &self.rate_limiter {
-            if !(1..=200).contains(&rate_limiter.reference_period_us) {
-                return Err(NativeConfigurationValidationError::RateLimiterPeriod);
-            }
-            if rate_limiter.maximum_events_per_period > ((1 << 22) - 1) {
-                return Err(NativeConfigurationValidationError::RateLimiterEventCount);
-            }
+        DeviceSensorConfiguration {
+            biases,
+            x_mask: self.x_mask.to_vec(),
+            y_mask: self.y_mask.to_vec(),
+            pixel_mask: self.pixel_mask.to_vec(),
+            mask_intersection_only: self.mask_intersection_only,
+            enable_external_trigger: self.enable_external_trigger,
+            clock: match self.clock {
+                NativeSensorClock::Internal => wire::ClockValue::Internal,
+                NativeSensorClock::InternalWithOutputEnabled => {
+                    wire::ClockValue::InternalWithOutputEnabled
+                }
+                NativeSensorClock::External => wire::ClockValue::External,
+            },
+            rate_limiter: self.rate_limiter.as_ref().map(|rate_limiter| RateLimiter {
+                reference_period_us: rate_limiter.reference_period_us,
+                maximum_events_per_period: rate_limiter.maximum_events_per_period,
+            }),
+            enable_output: self.enable_output,
         }
-        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), NativeConfigurationValidationError> {
+        let configuration = self.to_application_configuration();
+        validate_sensor_configuration_detailed(&configuration, None)
+            .map_err(NativeConfigurationValidationError::from_sensor_configuration)
     }
 
     pub fn validate_live_update_from(
@@ -2209,6 +2354,25 @@ mod tests {
             classify_libusb_error(neuromorphic_drivers::rusb::Error::Io),
             CameraOpenErrorKind::Communication
         );
+        assert_eq!(
+            classify_libusb_error(neuromorphic_drivers::rusb::Error::Busy),
+            CameraOpenErrorKind::Busy
+        );
+        assert_eq!(
+            classify_libusb_error(neuromorphic_drivers::rusb::Error::NotFound),
+            CameraOpenErrorKind::Unavailable
+        );
+        assert_eq!(
+            camera_open_error_kind(
+                neuromorphic_drivers::usb::Error::BusNumberAndAddressAccessError {
+                    bus_number: 1,
+                    address: 2,
+                    error: neuromorphic_drivers::rusb::Error::Access,
+                }
+                .class()
+            ),
+            CameraOpenErrorKind::PermissionDenied
+        );
 
         assert_eq!(
             CameraOpenError::UnsupportedWidth { width: 70_000 }.to_string(),
@@ -3136,6 +3300,86 @@ mod tests {
         assert_eq!(
             NativeSensorConfiguration::from_driver_configuration(&constructor_configuration),
             staged
+        );
+    }
+
+    #[test]
+    fn application_configuration_conversion_delegates_shared_validation() {
+        let application = DeviceSensorConfiguration::default();
+        let native = NativeSensorConfiguration::from_application_configuration(&application)
+            .expect("valid default configuration");
+        assert_eq!(native.to_application_configuration(), application);
+
+        let mut invalid_period = application.clone();
+        invalid_period.rate_limiter = Some(RateLimiter {
+            reference_period_us: 0,
+            maximum_events_per_period: 1,
+        });
+        assert_eq!(
+            NativeSensorConfiguration::from_application_configuration(&invalid_period),
+            Err(NativeConfigurationValidationError::RateLimiterPeriod)
+        );
+
+        let mut invalid_count = application.clone();
+        invalid_count.rate_limiter = Some(RateLimiter {
+            reference_period_us: 200,
+            maximum_events_per_period: capture_protocol_core::configuration::MAX_RATE_LIMITER_EVENTS
+                + 1,
+        });
+        assert_eq!(
+            NativeSensorConfiguration::from_application_configuration(&invalid_count),
+            Err(NativeConfigurationValidationError::RateLimiterEventCount)
+        );
+
+        let mut trailing_y_bits = application.clone();
+        trailing_y_bits.y_mask[11] = 1 << 16;
+        assert_eq!(
+            NativeSensorConfiguration::from_application_configuration(&trailing_y_bits),
+            Err(NativeConfigurationValidationError::YMaskBeyondGeometry)
+        );
+
+        let mut short_x_mask = application.clone();
+        short_x_mask.x_mask.pop();
+        assert_eq!(
+            NativeSensorConfiguration::from_application_configuration(&short_x_mask),
+            Err(NativeConfigurationValidationError::MaskWordCount {
+                mask: SensorMaskField::X,
+                expected: EVK4_X_MASK_WORDS,
+                actual: EVK4_X_MASK_WORDS - 1,
+            })
+        );
+
+        let mut beyond_geometry = application.clone();
+        beyond_geometry.pixel_mask[0] = 1280 * 720 + 1;
+        assert_eq!(
+            NativeSensorConfiguration::from_application_configuration(&beyond_geometry),
+            Err(
+                NativeConfigurationValidationError::PixelMaskBeyondGeometry {
+                    offset: 0,
+                    code: 921_601,
+                }
+            )
+        );
+
+        let mut invalid_bias = application.clone();
+        invalid_bias.biases.fo = -1;
+        assert_eq!(
+            NativeSensorConfiguration::from_application_configuration(&invalid_bias),
+            Err(NativeConfigurationValidationError::BiasRegisterOutOfRange {
+                field: BiasField::Fo,
+                value: -1,
+            })
+        );
+
+        assert_eq!(
+            NativeConfigurationValidationError::from_sensor_configuration(
+                SensorConfigurationValidationError::PixelMaskEntryUnreadable { offset: 9 }
+            ),
+            NativeConfigurationValidationError::PixelMaskEntryUnreadable { offset: 9 }
+        );
+        assert_eq!(
+            NativeConfigurationValidationError::PixelMaskEntryUnreadable { offset: 9 }.to_string(),
+            "pixel mask entry 9 could not be read for the EVK4 pixel-mask profile"
         );
     }
 

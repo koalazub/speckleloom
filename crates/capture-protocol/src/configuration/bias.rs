@@ -179,6 +179,16 @@ impl BiasField {
     pub const fn field_error(self, problem: FieldProblem) -> ConfigurationError {
         ConfigurationError::Field(FieldError::new(FieldIdentity::Bias(self), problem))
     }
+
+    pub fn register_code(self, value: i16) -> Result<u8, BiasRegisterError> {
+        if !BiasBounds::unsigned_byte().contains(value) {
+            return Err(BiasRegisterError { field: self, value });
+        }
+        match u8::try_from(value) {
+            Ok(code) => Ok(code),
+            Err(_) => Err(BiasRegisterError { field: self, value }),
+        }
+    }
 }
 
 impl fmt::Display for BiasField {
@@ -226,6 +236,25 @@ impl fmt::Display for BiasBoundsError {
 }
 
 impl std::error::Error for BiasBoundsError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BiasRegisterError {
+    pub field: BiasField,
+    pub value: i16,
+}
+
+impl fmt::Display for BiasRegisterError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} raw register value {} must fit u8 (0..=255)",
+            self.field.path(),
+            self.value
+        )
+    }
+}
+
+impl std::error::Error for BiasRegisterError {}
 
 impl BiasBounds {
     pub const fn new(minimum: i16, maximum: i16) -> Result<Self, BiasBoundsError> {

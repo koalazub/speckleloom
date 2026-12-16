@@ -1,8 +1,6 @@
-#[cfg(test)]
-use crate::capture_protocol::configuration;
 use crate::capture_protocol::{
     configuration::{
-        AttributeCapabilityDescriptor, BiasField, DeviceSensorConfiguration, RateLimiter,
+        self, AttributeCapabilityDescriptor, BiasField, DeviceSensorConfiguration, RateLimiter,
     },
     wire,
 };
@@ -34,9 +32,7 @@ mod model;
 #[path = "sensor_presets.rs"]
 mod sensor_presets;
 
-use device_profile::{
-    DRIVER_VERSION, MAX_RATE_LIMITER_EVENTS, MAX_RATE_LIMITER_PERIOD_US, MIN_RATE_LIMITER_PERIOD_US,
-};
+use device_profile::NATIVE_DRIVER_PROFILE;
 use hot_pixel_model::*;
 use model::*;
 use sensor_presets::PresetDriver;
@@ -925,7 +921,8 @@ impl DeviceControlsWindow {
                 .parse::<u16>()
                 .map_err(|_| "Enter a 1–200 microsecond reference period.".to_string())
                 .and_then(|period| {
-                    if !(MIN_RATE_LIMITER_PERIOD_US..=MAX_RATE_LIMITER_PERIOD_US).contains(&period)
+                    if !configuration::EVK4_SENSOR_CONFIGURATION_PROFILE
+                        .reference_period_in_range(period)
                     {
                         return Err("Reference period must be 1–200 microseconds.".into());
                     }
@@ -947,7 +944,9 @@ impl DeviceControlsWindow {
                 .parse::<u32>()
                 .map_err(|_| "Enter an ERC event limit from 0 to 4,194,303.".to_string())
                 .and_then(|maximum| {
-                    if maximum > MAX_RATE_LIMITER_EVENTS {
+                    if !configuration::EVK4_SENSOR_CONFIGURATION_PROFILE
+                        .maximum_events_in_range(maximum)
+                    {
                         return Err(
                             "ERC event limit must fit the native 22-bit register (0–4,194,303)."
                                 .into(),
@@ -2463,21 +2462,21 @@ impl DeviceControlsWindow {
 
         let hot_pixels = self.hot_pixel_card(snapshot, palette, cx);
 
-        let reopen_availability = if !capabilities.is_some_and(native_reopen_profile_available) {
-            Some(format!(
-                "Open-time editors require the native EVK4 driver {DRIVER_VERSION} descriptor set."
-            ))
-        } else if pending.is_some() || snapshot.pending_camera_reopen {
-            Some("Wait for the pending camera configuration or reconnect.".to_string())
-        } else if !writable {
-            Some(
-                lock_reason.clone().unwrap_or_else(|| {
+        let reopen_availability =
+            if !capabilities.is_some_and(native_reopen_profile_available) {
+                Some(format!(
+                    "Open-time editors require the native EVK4 driver {} descriptor set.",
+                    NATIVE_DRIVER_PROFILE.version
+                ))
+            } else if pending.is_some() || snapshot.pending_camera_reopen {
+                Some("Wait for the pending camera configuration or reconnect.".to_string())
+            } else if !writable {
+                Some(lock_reason.clone().unwrap_or_else(|| {
                     "Open-time edits need a live camera and idle recording.".into()
-                }),
-            )
-        } else {
-            None
-        };
+                }))
+            } else {
+                None
+            };
         let mut open_time = design_controls::titled_pane(
             "dc-group-open-time",
             "Open-time settings and reconnect",
@@ -4128,10 +4127,20 @@ mod tests {
             .update(|configuration| {
                 configuration.rate_limiter = Some(RateLimiter {
                     reference_period_us: 200,
-                    maximum_events_per_period: u32::MAX,
+                    maximum_events_per_period: configuration::MAX_RATE_LIMITER_EVENTS,
                 })
             })
             .unwrap();
+        assert!(
+            controller
+                .update(
+                    |configuration| configuration.rate_limiter = Some(RateLimiter {
+                        reference_period_us: 200,
+                        maximum_events_per_period: configuration::MAX_RATE_LIMITER_EVENTS + 1,
+                    })
+                )
+                .is_err()
+        );
         controller
             .update(|configuration| configuration.rate_limiter = None)
             .unwrap();

@@ -1,10 +1,6 @@
-use super::device_profile::{
-    DRIVER_NAME, DRIVER_VERSION, MAX_RATE_LIMITER_EVENTS, PIXEL_MASK_WORDS, X_MASK_WORDS,
-    Y_MASK_WORDS,
-};
 use crate::capture_protocol::{
     configuration::{
-        self, BiasBounds, BiasField, DeviceSensorConfiguration, Evk4DeviceCapabilities, RateLimiter,
+        self, BiasField, DeviceSensorConfiguration, Evk4DeviceCapabilities, RateLimiter,
     },
     wire,
 };
@@ -19,7 +15,6 @@ use std::{
 
 pub const MAX_PRESET_BYTES: usize = 16 * 1024;
 pub const PRESET_EXTENSION: &str = "sensor-preset";
-const EVK4_MODEL_NAME: &str = "PropheseeEvk4";
 const FORMAT: &str = "prophesee-sensor-preset";
 const VALUE_ORIGIN: &str = "operator-draft";
 const VERIFICATION: &str = "not-asserted";
@@ -381,15 +376,15 @@ pub struct PresetDriver {
 impl PresetDriver {
     pub fn from_capabilities(capabilities: &Evk4DeviceCapabilities) -> Result<Self, PresetError> {
         if capabilities.model != wire::DeviceModel::PropheseeEvk4
-            || capabilities.driver_name != DRIVER_NAME
-            || capabilities.driver_version != DRIVER_VERSION
+            || !configuration::NATIVE_DRIVER_PROFILE
+                .matches(&capabilities.driver_name, &capabilities.driver_version)
         {
             return Err(PresetError::DriverProfileMismatch);
         }
         Ok(Self {
             name: capabilities.driver_name.clone(),
             version: capabilities.driver_version.clone(),
-            model: EVK4_MODEL_NAME.into(),
+            model: capabilities.model.name().into(),
         })
     }
 
@@ -552,16 +547,25 @@ impl SensorPreset {
                     bias.set(&mut builder.configuration.biases, value);
                 }
                 PresetField::XMask => {
-                    builder.configuration.x_mask =
-                        decode_mask(take(&mut fields, field)?, X_MASK_WORDS)?;
+                    builder.configuration.x_mask = decode_mask(
+                        take(&mut fields, field)?,
+                        configuration::EVK4_SENSOR_CONFIGURATION_PROFILE
+                            .mask_word_count(configuration::SensorMaskField::X),
+                    )?;
                 }
                 PresetField::YMask => {
-                    builder.configuration.y_mask =
-                        decode_mask(take(&mut fields, field)?, Y_MASK_WORDS)?;
+                    builder.configuration.y_mask = decode_mask(
+                        take(&mut fields, field)?,
+                        configuration::EVK4_SENSOR_CONFIGURATION_PROFILE
+                            .mask_word_count(configuration::SensorMaskField::Y),
+                    )?;
                 }
                 PresetField::PixelMask => {
-                    builder.configuration.pixel_mask =
-                        decode_mask(take(&mut fields, field)?, PIXEL_MASK_WORDS)?;
+                    builder.configuration.pixel_mask = decode_mask(
+                        take(&mut fields, field)?,
+                        configuration::EVK4_SENSOR_CONFIGURATION_PROFILE
+                            .mask_word_count(configuration::SensorMaskField::Pixel),
+                    )?;
                 }
                 PresetField::MaskIntersectionOnly => {
                     builder.configuration.mask_intersection_only = boolean(&mut fields, field)?;
@@ -710,23 +714,19 @@ fn validate_name(name: &str) -> Result<(), PresetError> {
 }
 
 fn validate_configuration(config: &DeviceSensorConfiguration) -> Result<(), PresetError> {
-    configuration::validate_sensor_configuration(config, None)
-        .map_err(PresetError::Configuration)?;
-    let register_bounds = BiasBounds::unsigned_byte();
+    match configuration::validate_sensor_configuration_detailed(config, None) {
+        Ok(()) => {}
+        Err(
+            configuration::SensorConfigurationValidationError::RateLimiterEventCountOutOfBounds {
+                ..
+            },
+        ) => return Err(PresetError::RateLimiterOutOfRange),
+        Err(error) => return Err(PresetError::Configuration(error.into())),
+    }
     for field in BiasField::ALL {
-        if !register_bounds.contains(field.value(&config.biases)) {
+        if field.register_code(field.value(&config.biases)).is_err() {
             return Err(PresetError::BiasRegisterOutOfRange);
         }
-    }
-    if !CLOCK_VALUES.iter().any(|(clock, _)| *clock == config.clock) {
-        return Err(PresetError::UnsupportedClock);
-    }
-    if config
-        .rate_limiter
-        .as_ref()
-        .is_some_and(|rate| rate.maximum_events_per_period > MAX_RATE_LIMITER_EVENTS)
-    {
-        return Err(PresetError::RateLimiterOutOfRange);
     }
     Ok(())
 }

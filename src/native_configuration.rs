@@ -1,23 +1,12 @@
 use crate::configuration::{
-    self, BiasBounds, BiasField, Biases, ConfigurationState, DeviceSensorConfiguration,
-    RateLimiter, RecordingState, TransportOptions, VisualizationSettings,
+    self, BiasField, ConfigurationState, DeviceSensorConfiguration, NATIVE_DRIVER_PROFILE,
+    RecordingState, SensorMaskField, TransportOptions, VisualizationSettings,
 };
 use crate::wire;
-use native_camera::{
-    NativeCamera, NativeRateLimiter, NativeSensorBiases, NativeSensorClock,
-    NativeSensorConfiguration,
-};
+use native_camera::{NativeCamera, NativeConfigurationValidationError, NativeSensorConfiguration};
 use std::{
     fmt,
     time::{SystemTime, UNIX_EPOCH},
-};
-
-#[path = "device_profile.rs"]
-mod device_profile;
-
-use device_profile::{
-    DRIVER_NAME, DRIVER_VERSION, MAX_RATE_LIMITER_EVENTS, MAX_RATE_LIMITER_PERIOD_US,
-    MIN_RATE_LIMITER_PERIOD_US, PIXEL_MASK_WORDS, X_MASK_WORDS, Y_MASK_WORDS,
 };
 
 const MIN_DISPLAY_TARGET_FPS: u16 = 1;
@@ -28,23 +17,13 @@ const MAX_DISPLAY_ACCUMULATION_MS: u32 = native_preview::MAX_ACCUMULATION_MS;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigurationError {
     InvalidSensorConfiguration(configuration::ConfigurationError),
-    RegisterOutOfRange {
-        field: BiasField,
-    },
-    MaskWordCount {
-        field: &'static str,
-        expected: usize,
-    },
+    NativeValidation(NativeConfigurationValidationError),
+    RegisterOutOfRange { field: BiasField },
     RateLimiterExceedsRegister,
-    UnknownClockValue,
     Evk4Capabilities(configuration::ConfigurationError),
     Evk3HdCapabilities(configuration::ConfigurationError),
-    TargetFpsOutOfRange {
-        actual: u16,
-    },
-    AccumulationMsOutOfRange {
-        actual: u32,
-    },
+    TargetFpsOutOfRange { actual: u16 },
+    AccumulationMsOutOfRange { actual: u32 },
     UnknownSamplingPolicy,
     UnknownDisplayMode,
     DisplayPresetUnsupported(String),
@@ -61,18 +40,17 @@ impl fmt::Display for ConfigurationError {
             Self::InvalidSensorConfiguration(error) => {
                 write!(formatter, "invalid native sensor configuration: {error}")
             }
+            Self::NativeValidation(error) => {
+                write!(formatter, "invalid native sensor configuration: {error}")
+            }
             Self::RegisterOutOfRange { field } => write!(
                 formatter,
                 "invalid native sensor configuration: {} raw register value must fit u8 (0..=255)",
                 field.path()
             ),
-            Self::MaskWordCount { field, expected } => {
-                write!(formatter, "{field} requires exactly {expected} 64-bit words")
-            }
             Self::RateLimiterExceedsRegister => formatter.write_str(
                 "invalid native sensor configuration: rate_limiter.maximum_events_per_period must fit 22 bits",
             ),
-            Self::UnknownClockValue => formatter.write_str("unknown EVK4 clock value"),
             Self::Evk4Capabilities(error) => {
                 write!(
                     formatter,
@@ -144,123 +122,70 @@ pub fn next_session_generation(previous: u64) -> Result<u64, String> {
     next_session_generation_checked(previous).map_err(String::from)
 }
 
-fn register_value(field: BiasField, value: i16) -> Result<u8, ConfigurationError> {
-    if !BiasBounds::unsigned_byte().contains(value) {
-        return Err(ConfigurationError::RegisterOutOfRange { field });
+fn conversion_error(error: NativeConfigurationValidationError) -> ConfigurationError {
+    match error {
+        NativeConfigurationValidationError::BiasRegisterOutOfRange { field, .. } => {
+            ConfigurationError::RegisterOutOfRange { field }
+        }
+        NativeConfigurationValidationError::MaskWordCount { mask, .. } => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::InvalidMaskLength(mask.name()),
+            )
+        }
+        NativeConfigurationValidationError::RateLimiterEventCount => {
+            ConfigurationError::RateLimiterExceedsRegister
+        }
+        NativeConfigurationValidationError::RateLimiterPeriod => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::BoundsViolation(
+                    "rate_limiter.reference_period_us",
+                ),
+            )
+        }
+        NativeConfigurationValidationError::PixelMaskEntryUnreadable { offset } => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::PixelMaskEntryUnreadable { offset },
+            )
+        }
+        NativeConfigurationValidationError::PixelMaskEntryInvalid { offset } => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::PixelMaskEntryInvalid { offset },
+            )
+        }
+        NativeConfigurationValidationError::YMaskBeyondGeometry => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::BoundsViolation("y_mask.sensor_geometry"),
+            )
+        }
+        NativeConfigurationValidationError::MaskTrailingBits { mask } => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::BoundsViolation(match mask {
+                    SensorMaskField::X => "x_mask.sensor_geometry",
+                    SensorMaskField::Y => "y_mask.sensor_geometry",
+                    SensorMaskField::Pixel => "pixel_mask.sensor_geometry",
+                }),
+            )
+        }
+        NativeConfigurationValidationError::PixelMaskBeyondGeometry { .. }
+        | NativeConfigurationValidationError::PixelMaskProfileInvalid => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::BoundsViolation("pixel_mask.entry"),
+            )
+        }
+        NativeConfigurationValidationError::UnsupportedClock { .. } => {
+            ConfigurationError::InvalidSensorConfiguration(
+                configuration::ConfigurationError::InvalidField("clock value"),
+            )
+        }
+        other => ConfigurationError::NativeValidation(other),
     }
-    match u8::try_from(value) {
-        Ok(register) => Ok(register),
-        Err(_) => Err(ConfigurationError::RegisterOutOfRange { field }),
-    }
-}
-
-fn fixed_words<const N: usize>(
-    name: &'static str,
-    words: &[u64],
-) -> Result<[u64; N], ConfigurationError> {
-    words
-        .try_into()
-        .map_err(|_| ConfigurationError::MaskWordCount {
-            field: name,
-            expected: N,
-        })
-}
-
-fn native_bias_value(biases: &NativeSensorBiases, field: BiasField) -> u8 {
-    match field {
-        BiasField::Pr => biases.pr,
-        BiasField::Fo => biases.fo,
-        BiasField::Hpf => biases.hpf,
-        BiasField::DiffOn => biases.diff_on,
-        BiasField::Diff => biases.diff,
-        BiasField::DiffOff => biases.diff_off,
-        BiasField::Inv => biases.inv,
-        BiasField::Refr => biases.refr,
-        BiasField::Reqpuy => biases.reqpuy,
-        BiasField::Reqpux => biases.reqpux,
-        BiasField::Sendreqpdy => biases.sendreqpdy,
-        BiasField::Unknown1 => biases.unknown_1,
-        BiasField::Unknown2 => biases.unknown_2,
-    }
-}
-
-fn set_native_bias(biases: &mut NativeSensorBiases, field: BiasField, value: u8) {
-    match field {
-        BiasField::Pr => biases.pr = value,
-        BiasField::Fo => biases.fo = value,
-        BiasField::Hpf => biases.hpf = value,
-        BiasField::DiffOn => biases.diff_on = value,
-        BiasField::Diff => biases.diff = value,
-        BiasField::DiffOff => biases.diff_off = value,
-        BiasField::Inv => biases.inv = value,
-        BiasField::Refr => biases.refr = value,
-        BiasField::Reqpuy => biases.reqpuy = value,
-        BiasField::Reqpux => biases.reqpux = value,
-        BiasField::Sendreqpdy => biases.sendreqpdy = value,
-        BiasField::Unknown1 => biases.unknown_1 = value,
-        BiasField::Unknown2 => biases.unknown_2 = value,
-    }
-}
-
-fn application_biases(biases: &NativeSensorBiases) -> Biases {
-    let mut application = Biases::default();
-    for field in BiasField::ALL {
-        field.set(
-            &mut application,
-            i16::from(native_bias_value(biases, field)),
-        );
-    }
-    application
 }
 
 fn native_sensor_configuration_checked(
     configuration: &DeviceSensorConfiguration,
 ) -> Result<NativeSensorConfiguration, ConfigurationError> {
-    configuration::validate_sensor_configuration(configuration, None)
-        .map_err(ConfigurationError::InvalidSensorConfiguration)?;
-    if configuration.rate_limiter.as_ref().is_some_and(|limiter| {
-        !(MIN_RATE_LIMITER_PERIOD_US..=MAX_RATE_LIMITER_PERIOD_US)
-            .contains(&limiter.reference_period_us)
-    }) {
-        return Err(ConfigurationError::InvalidSensorConfiguration(
-            configuration::ConfigurationError::BoundsViolation("rate_limiter.reference_period_us"),
-        ));
-    }
-    if configuration
-        .rate_limiter
-        .as_ref()
-        .is_some_and(|limiter| limiter.maximum_events_per_period > MAX_RATE_LIMITER_EVENTS)
-    {
-        return Err(ConfigurationError::RateLimiterExceedsRegister);
-    }
-    let mut native_biases = NativeSensorConfiguration::evk4_default().biases;
-    for field in BiasField::ALL {
-        let value = register_value(field, field.value(&configuration.biases))?;
-        set_native_bias(&mut native_biases, field, value);
-    }
-    Ok(NativeSensorConfiguration {
-        biases: native_biases,
-        x_mask: fixed_words::<X_MASK_WORDS>("x_mask", &configuration.x_mask)?,
-        y_mask: fixed_words::<Y_MASK_WORDS>("y_mask", &configuration.y_mask)?,
-        pixel_mask: fixed_words::<PIXEL_MASK_WORDS>("pixel_mask", &configuration.pixel_mask)?,
-        mask_intersection_only: configuration.mask_intersection_only,
-        enable_external_trigger: configuration.enable_external_trigger,
-        clock: match configuration.clock {
-            wire::ClockValue::Internal => NativeSensorClock::Internal,
-            wire::ClockValue::InternalWithOutputEnabled => {
-                NativeSensorClock::InternalWithOutputEnabled
-            }
-            wire::ClockValue::External => NativeSensorClock::External,
-        },
-        rate_limiter: configuration
-            .rate_limiter
-            .as_ref()
-            .map(|rate_limiter| NativeRateLimiter {
-                reference_period_us: rate_limiter.reference_period_us,
-                maximum_events_per_period: rate_limiter.maximum_events_per_period,
-            }),
-        enable_output: configuration.enable_output,
-    })
+    NativeSensorConfiguration::from_application_configuration(configuration)
+        .map_err(conversion_error)
 }
 
 pub fn native_sensor_configuration(
@@ -269,50 +194,23 @@ pub fn native_sensor_configuration(
     native_sensor_configuration_checked(configuration).map_err(String::from)
 }
 
-fn application_rate_limiter(rate_limiter: &NativeRateLimiter) -> RateLimiter {
-    RateLimiter {
-        reference_period_us: rate_limiter.reference_period_us,
-        maximum_events_per_period: rate_limiter.maximum_events_per_period,
-    }
-}
-
 pub fn application_sensor_configuration(
     configuration: &NativeSensorConfiguration,
 ) -> DeviceSensorConfiguration {
-    DeviceSensorConfiguration {
-        biases: application_biases(&configuration.biases),
-        x_mask: configuration.x_mask.to_vec(),
-        y_mask: configuration.y_mask.to_vec(),
-        pixel_mask: configuration.pixel_mask.to_vec(),
-        mask_intersection_only: configuration.mask_intersection_only,
-        enable_external_trigger: configuration.enable_external_trigger,
-        clock: match &configuration.clock {
-            NativeSensorClock::Internal => wire::ClockValue::Internal,
-            NativeSensorClock::InternalWithOutputEnabled => {
-                wire::ClockValue::InternalWithOutputEnabled
-            }
-            NativeSensorClock::External => wire::ClockValue::External,
-        },
-        rate_limiter: configuration
-            .rate_limiter
-            .as_ref()
-            .map(application_rate_limiter),
-        enable_output: configuration.enable_output,
-    }
+    configuration.to_application_configuration()
 }
 
 fn evk4_capabilities_checked() -> Result<configuration::Evk4DeviceCapabilities, ConfigurationError>
 {
     let defaults = NativeSensorConfiguration::evk4_default();
     let capabilities = configuration::evk4_device_capabilities_with_bias_defaults(
-        DRIVER_VERSION,
+        NATIVE_DRIVER_PROFILE.version,
         None,
-        &application_biases(&defaults.biases),
+        &application_sensor_configuration(&defaults).biases,
     )
     .map_err(ConfigurationError::Evk4Capabilities)?;
     if capabilities.model != wire::DeviceModel::PropheseeEvk4
-        || capabilities.driver_name != DRIVER_NAME
-        || capabilities.driver_version != DRIVER_VERSION
+        || !NATIVE_DRIVER_PROFILE.matches(&capabilities.driver_name, &capabilities.driver_version)
     {
         return Err(ConfigurationError::Evk4Capabilities(
             configuration::ConfigurationError::UnsupportedModel,
@@ -326,7 +224,7 @@ pub fn evk4_capabilities() -> Result<configuration::Evk4DeviceCapabilities, Stri
 }
 
 fn evk3_hd_capabilities_checked() -> Result<configuration::DeviceCapabilities, ConfigurationError> {
-    configuration::evk3_hd_device_capabilities(DRIVER_VERSION)
+    configuration::evk3_hd_device_capabilities(NATIVE_DRIVER_PROFILE.version)
         .map_err(ConfigurationError::Evk3HdCapabilities)
 }
 
@@ -607,6 +505,7 @@ pub fn unchanged_sensor_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::configuration::RateLimiter;
 
     fn baseline_state() -> ConfigurationState {
         let sensor = DeviceSensorConfiguration::default();
@@ -672,7 +571,7 @@ mod tests {
         let oversized_rate_limiter = DeviceSensorConfiguration {
             rate_limiter: Some(RateLimiter {
                 reference_period_us: 200,
-                maximum_events_per_period: MAX_RATE_LIMITER_EVENTS + 1,
+                maximum_events_per_period: configuration::MAX_RATE_LIMITER_EVENTS + 1,
             }),
             ..Default::default()
         };

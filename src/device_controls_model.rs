@@ -1,6 +1,4 @@
-use super::device_profile::{
-    DRIVER_NAME, DRIVER_VERSION, PIXEL_MASK_WORDS, X_MASK_WORDS, Y_MASK_WORDS,
-};
+use super::device_profile::NATIVE_DRIVER_PROFILE;
 use super::sensor_presets::{PresetDriver, SensorPreset};
 use crate::capture_protocol::{
     configuration::{
@@ -1578,7 +1576,8 @@ impl DeviceControlsController {
             .filter(|capabilities| native_reopen_profile_available(capabilities))
             .ok_or_else(|| {
                 format!(
-                    "Open-time controls require native EVK4 driver {DRIVER_VERSION} descriptors."
+                    "Open-time controls require native EVK4 driver {} descriptors.",
+                    NATIVE_DRIVER_PROFILE.version
                 )
             })?;
         let requested = self
@@ -1797,8 +1796,7 @@ pub(super) fn raw_threshold_descriptor(
         return None;
     }
     if capabilities.model != wire::DeviceModel::PropheseeEvk4
-        || capabilities.driver_name != DRIVER_NAME
-        || capabilities.driver_version != DRIVER_VERSION
+        || !NATIVE_DRIVER_PROFILE.matches(&capabilities.driver_name, &capabilities.driver_version)
     {
         return None;
     }
@@ -1920,8 +1918,7 @@ pub(super) fn native_reopen_descriptor(
     id: wire::AttributeId,
 ) -> Option<&AttributeCapabilityDescriptor> {
     if capabilities.model != wire::DeviceModel::PropheseeEvk4
-        || capabilities.driver_name != DRIVER_NAME
-        || capabilities.driver_version != DRIVER_VERSION
+        || !NATIVE_DRIVER_PROFILE.matches(&capabilities.driver_name, &capabilities.driver_version)
     {
         return None;
     }
@@ -2129,12 +2126,13 @@ impl EditTarget {
 }
 
 pub(super) fn mask_length(target: EditTarget) -> usize {
-    match target.mask_kind() {
-        Some(MaskKind::X) => X_MASK_WORDS,
-        Some(MaskKind::Y) => Y_MASK_WORDS,
-        Some(MaskKind::Pixel) => PIXEL_MASK_WORDS,
-        None => 0,
-    }
+    let mask = match target.mask_kind() {
+        Some(MaskKind::X) => configuration::SensorMaskField::X,
+        Some(MaskKind::Y) => configuration::SensorMaskField::Y,
+        Some(MaskKind::Pixel) => configuration::SensorMaskField::Pixel,
+        None => return 0,
+    };
+    configuration::EVK4_SENSOR_CONFIGURATION_PROFILE.mask_word_count(mask)
 }
 
 pub(super) fn mask_label(target: EditTarget) -> &'static str {
@@ -2338,7 +2336,10 @@ pub(super) fn reconnect_availability(
         .as_ref()
         .is_some_and(native_reopen_profile_available)
     {
-        format!("Reconnect requires the native EVK4 driver {DRIVER_VERSION} descriptor set.")
+        format!(
+            "Reconnect requires the native EVK4 driver {} descriptor set.",
+            NATIVE_DRIVER_PROFILE.version
+        )
     } else if controller.generation()
         != snapshot
             .configuration_state

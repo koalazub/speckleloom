@@ -940,6 +940,33 @@ fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
             "rate_limiter.reference_period_us"
         ))
     );
+    let oversized_rate = DeviceSensorConfiguration {
+        rate_limiter: Some(RateLimiter {
+            reference_period_us: 200,
+            maximum_events_per_period: MAX_RATE_LIMITER_EVENTS + 1,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_sensor_configuration(&oversized_rate, None),
+        Err(ConfigurationError::BoundsViolation(
+            "rate_limiter.maximum_events_per_period"
+        ))
+    );
+    let mut maximum_rate = DeviceSensorConfiguration::default();
+    maximum_rate.rate_limiter = Some(RateLimiter {
+        reference_period_us: MAX_RATE_LIMITER_PERIOD_US,
+        maximum_events_per_period: MAX_RATE_LIMITER_EVENTS,
+    });
+    assert_eq!(validate_sensor_configuration(&maximum_rate, None), Ok(()));
+    let detailed = validate_sensor_configuration_detailed(&oversized_rate, None).unwrap_err();
+    assert_eq!(
+        detailed,
+        SensorConfigurationValidationError::RateLimiterEventCountOutOfBounds {
+            maximum_events_per_period: MAX_RATE_LIMITER_EVENTS + 1,
+            maximum: MAX_RATE_LIMITER_EVENTS,
+        }
+    );
 }
 
 #[test]
@@ -1054,7 +1081,28 @@ fn native_driver_profile_constants_preserve_provenance_strings() {
     assert_eq!(NATIVE_DRIVER_NAME, "neuromorphic_drivers");
     assert_eq!(NATIVE_DRIVER_VERSION, "0.17.0");
     assert_eq!(NATIVE_DECODER_IDENTITY, "neuromorphic-drivers-0.17.0-evt3");
+    assert_eq!(NATIVE_DRIVER_PROFILE.name, NATIVE_DRIVER_NAME);
+    assert_eq!(NATIVE_DRIVER_PROFILE.version, NATIVE_DRIVER_VERSION);
+    assert_eq!(
+        NATIVE_DRIVER_PROFILE.decoder_identity,
+        NATIVE_DECODER_IDENTITY
+    );
+    assert!(NATIVE_DRIVER_PROFILE.matches(NATIVE_DRIVER_NAME, NATIVE_DRIVER_VERSION));
+    assert!(!NATIVE_DRIVER_PROFILE.matches(NATIVE_DRIVER_NAME, PYTHON_DRIVER_VERSION));
+    assert_eq!(
+        DEVICE_CAPABILITY_ATTRIBUTE_COUNT,
+        wire::AttributeId::ALL
+            .iter()
+            .filter(|id| **id != wire::AttributeId::Unknown)
+            .count()
+    );
+    assert_eq!(DEVICE_CAPABILITY_FEATURE_COUNT, wire::FeatureId::ALL.len());
     let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
     assert_eq!(descriptor.driver_name, NATIVE_DRIVER_NAME);
     assert_eq!(descriptor.driver_version, NATIVE_DRIVER_VERSION);
+    assert_eq!(
+        descriptor.attributes.len(),
+        DEVICE_CAPABILITY_ATTRIBUTE_COUNT
+    );
+    assert_eq!(descriptor.features.len(), DEVICE_CAPABILITY_FEATURE_COUNT);
 }

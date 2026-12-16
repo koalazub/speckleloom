@@ -15,6 +15,66 @@ impl Configuration {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorClass {
+    Unavailable,
+    Busy,
+    PermissionDenied,
+    Unsupported,
+    Communication,
+}
+
+pub fn classify_rusb_error(error: rusb::Error) -> ErrorClass {
+    use rusb::Error as RusbError;
+    match error {
+        RusbError::Access => ErrorClass::PermissionDenied,
+        RusbError::Busy => ErrorClass::Busy,
+        RusbError::NoDevice | RusbError::NotFound => ErrorClass::Unavailable,
+        RusbError::Io
+        | RusbError::InvalidParam
+        | RusbError::Timeout
+        | RusbError::Overflow
+        | RusbError::Pipe
+        | RusbError::Interrupted
+        | RusbError::NoMem
+        | RusbError::NotSupported
+        | RusbError::BadDescriptor
+        | RusbError::Other => ErrorClass::Communication,
+    }
+}
+
+impl Error {
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            Self::Rusb(error) => classify_rusb_error(*error),
+            Self::BusNumberAndAddressAccessError { error, .. } => classify_rusb_error(*error),
+            Self::Busy => ErrorClass::Busy,
+            Self::Device | Self::Serial(_) | Self::BusNumberAndAddressNotFound { .. } => {
+                ErrorClass::Unavailable
+            }
+            Self::BusNumberAndAddressUnsupportedDevice { .. }
+            | Self::BusNumberAndAddressUnexpectedIds { .. } => ErrorClass::Unsupported,
+            Self::ConfigurationSizes
+            | Self::ConfigurationBounds
+            | Self::ContextMismatch
+            | Self::RingContextPoisoned
+            | Self::RingStateOutOfBounds { .. }
+            | Self::BufferLengthExceedsCapacity { .. }
+            | Self::TransferIndexOutOfBounds { .. }
+            | Self::UnexpectedTransferCallback { .. }
+            | Self::UnknownTransferStatus { .. }
+            | Self::InvalidTransferLength { .. }
+            | Self::BufferViewAlreadyActive
+            | Self::EventLoopPanicked
+            | Self::EventLoopSpawn
+            | Self::TransferCallbackPanicked
+            | Self::Overflow
+            | Self::Mismatch { .. }
+            | Self::MismatchAny { .. } => ErrorClass::Communication,
+        }
+    }
+}
+
 #[derive(thiserror::Error, Debug, Clone)]
 pub enum Error {
     #[error(transparent)]
@@ -1676,5 +1736,80 @@ mod tests {
         .join();
         let result = next_buffer(&ring.context, Instant::now(), &Duration::from_millis(1));
         assert!(matches!(result, Err(Error::RingContextPoisoned)));
+    }
+
+    #[test]
+    fn usb_errors_classify_every_libusb_and_transport_variant() {
+        use rusb::Error as RusbError;
+        assert_eq!(
+            classify_rusb_error(RusbError::Access),
+            ErrorClass::PermissionDenied
+        );
+        assert_eq!(classify_rusb_error(RusbError::Busy), ErrorClass::Busy);
+        assert_eq!(
+            classify_rusb_error(RusbError::NoDevice),
+            ErrorClass::Unavailable
+        );
+        assert_eq!(
+            classify_rusb_error(RusbError::NotFound),
+            ErrorClass::Unavailable
+        );
+        for error in [
+            RusbError::Io,
+            RusbError::InvalidParam,
+            RusbError::Timeout,
+            RusbError::Overflow,
+            RusbError::Pipe,
+            RusbError::Interrupted,
+            RusbError::NoMem,
+            RusbError::NotSupported,
+            RusbError::BadDescriptor,
+            RusbError::Other,
+        ] {
+            assert_eq!(classify_rusb_error(error), ErrorClass::Communication);
+        }
+        assert_eq!(Error::Busy.class(), ErrorClass::Busy);
+        assert_eq!(Error::Device.class(), ErrorClass::Unavailable);
+        assert_eq!(
+            Error::Serial("serial".into()).class(),
+            ErrorClass::Unavailable
+        );
+        assert_eq!(
+            Error::BusNumberAndAddressNotFound {
+                bus_number: 1,
+                address: 2,
+            }
+            .class(),
+            ErrorClass::Unavailable
+        );
+        assert_eq!(
+            Error::BusNumberAndAddressUnsupportedDevice {
+                bus_number: 1,
+                address: 2,
+            }
+            .class(),
+            ErrorClass::Unsupported
+        );
+        assert_eq!(
+            Error::BusNumberAndAddressUnexpectedIds {
+                bus_number: 1,
+                address: 2,
+                vendor_id: 3,
+                product_id: 4,
+            }
+            .class(),
+            ErrorClass::Unsupported
+        );
+        assert_eq!(
+            Error::BusNumberAndAddressAccessError {
+                bus_number: 1,
+                address: 2,
+                error: RusbError::Access,
+            }
+            .class(),
+            ErrorClass::PermissionDenied
+        );
+        assert_eq!(Error::Overflow.class(), ErrorClass::Communication);
+        assert_eq!(Error::Rusb(RusbError::Busy).class(), ErrorClass::Busy);
     }
 }

@@ -10,6 +10,7 @@ use crate::configuration::model::{
     ConfigurationError, DeviceCapabilities, Evk4DeviceCapabilities, FieldError, FieldIdentity,
     FieldProblem,
 };
+use crate::configuration::profile::{EVK4_SENSOR_CONFIGURATION_PROFILE, SensorMaskField};
 use crate::pixel_profile::{self, HotPixelProfileState};
 use crate::wire;
 
@@ -18,6 +19,117 @@ pub const NATIVE_DRIVER_VERSION: &str = "0.17.0";
 pub const NATIVE_DECODER_IDENTITY: &str = "neuromorphic-drivers-0.17.0-evt3";
 pub const PYTHON_DRIVER_VERSION: &str = "0.18.2";
 pub const PATCHED_PYTHON_DRIVER_VERSION: &str = "0.18.2+pcap.n51.15.3";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverProfile {
+    pub name: &'static str,
+    pub version: &'static str,
+    pub decoder_identity: &'static str,
+}
+
+impl DriverProfile {
+    pub fn matches(&self, driver_name: &str, driver_version: &str) -> bool {
+        driver_name == self.name && driver_version == self.version
+    }
+}
+
+pub const NATIVE_DRIVER_PROFILE: DriverProfile = DriverProfile {
+    name: NATIVE_DRIVER_NAME,
+    version: NATIVE_DRIVER_VERSION,
+    decoder_identity: NATIVE_DECODER_IDENTITY,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapabilityProfile {
+    NativeEvk4,
+    PythonEvk4,
+    PatchedPythonEvk4,
+    NativeEvk3Hd,
+}
+
+impl CapabilityProfile {
+    fn from_parts(
+        model: wire::DeviceModel,
+        driver_name: &str,
+        driver_version: &str,
+    ) -> Option<Self> {
+        if driver_name != NATIVE_DRIVER_NAME {
+            return None;
+        }
+        match model {
+            wire::DeviceModel::PropheseeEvk4 => match driver_version {
+                NATIVE_DRIVER_VERSION => Some(Self::NativeEvk4),
+                PYTHON_DRIVER_VERSION => Some(Self::PythonEvk4),
+                PATCHED_PYTHON_DRIVER_VERSION => Some(Self::PatchedPythonEvk4),
+                _ => None,
+            },
+            wire::DeviceModel::PropheseeEvk3Hd if driver_version == NATIVE_DRIVER_VERSION => {
+                Some(Self::NativeEvk3Hd)
+            }
+            _ => None,
+        }
+    }
+
+    pub const fn driver_name(self) -> &'static str {
+        NATIVE_DRIVER_NAME
+    }
+
+    pub const fn driver_version(self) -> &'static str {
+        match self {
+            Self::NativeEvk4 | Self::NativeEvk3Hd => NATIVE_DRIVER_VERSION,
+            Self::PythonEvk4 => PYTHON_DRIVER_VERSION,
+            Self::PatchedPythonEvk4 => PATCHED_PYTHON_DRIVER_VERSION,
+        }
+    }
+
+    pub const fn model(self) -> wire::DeviceModel {
+        match self {
+            Self::NativeEvk4 | Self::PythonEvk4 | Self::PatchedPythonEvk4 => {
+                wire::DeviceModel::PropheseeEvk4
+            }
+            Self::NativeEvk3Hd => wire::DeviceModel::PropheseeEvk3Hd,
+        }
+    }
+
+    pub const fn is_native_evk4(self) -> bool {
+        matches!(self, Self::NativeEvk4)
+    }
+
+    pub const fn uses_driver_factory(self) -> bool {
+        matches!(self, Self::PythonEvk4 | Self::PatchedPythonEvk4)
+    }
+}
+
+pub const DEVICE_CAPABILITY_ATTRIBUTE_COUNT: usize = capability_attribute_count();
+pub const DEVICE_CAPABILITY_FEATURE_COUNT: usize = wire::FeatureId::ALL.len();
+
+const fn capability_attribute_count() -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < wire::AttributeId::ALL.len() {
+        if !matches!(wire::AttributeId::ALL[index], wire::AttributeId::Unknown) {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+const EVK4_DEVICE_FEATURES: [(wire::FeatureId, wire::FeatureSupport);
+    DEVICE_CAPABILITY_FEATURE_COUNT] = [
+    (
+        wire::FeatureId::NoiseFilter,
+        wire::FeatureSupport::NotImplemented,
+    ),
+    (
+        wire::FeatureId::AntiFlicker,
+        wire::FeatureSupport::NotImplemented,
+    ),
+    (
+        wire::FeatureId::AutoExposure,
+        wire::FeatureSupport::NotDeviceFeature,
+    ),
+];
 
 fn unknown_bounds() -> CapabilityBounds {
     CapabilityBounds {
@@ -93,17 +205,7 @@ pub(crate) fn capability_profile_supported(
     driver_name: &str,
     driver_version: &str,
 ) -> bool {
-    driver_name == NATIVE_DRIVER_NAME
-        && match model {
-            wire::DeviceModel::PropheseeEvk4 => {
-                matches!(
-                    driver_version,
-                    NATIVE_DRIVER_VERSION | PYTHON_DRIVER_VERSION | PATCHED_PYTHON_DRIVER_VERSION
-                )
-            }
-            wire::DeviceModel::PropheseeEvk3Hd => driver_version == NATIVE_DRIVER_VERSION,
-            _ => false,
-        }
+    CapabilityProfile::from_parts(model, driver_name, driver_version).is_some()
 }
 
 fn build_evk4_device_capabilities(
@@ -113,11 +215,13 @@ fn build_evk4_device_capabilities(
     if driver_version.is_empty() || driver_version.len() > 128 {
         return Err(ConfigurationError::InvalidField("driver_version"));
     }
-    let native_driver_0_17 = driver_version == NATIVE_DRIVER_VERSION;
-    let python_driver_0_18 = matches!(
+    let capability_profile = CapabilityProfile::from_parts(
+        wire::DeviceModel::PropheseeEvk4,
+        NATIVE_DRIVER_NAME,
         driver_version,
-        PYTHON_DRIVER_VERSION | PATCHED_PYTHON_DRIVER_VERSION
     );
+    let native_driver_0_17 = capability_profile.is_some_and(CapabilityProfile::is_native_evk4);
+    let python_driver_0_18 = capability_profile.is_some_and(CapabilityProfile::uses_driver_factory);
     let driver_default_provenance = if native_driver_0_17 {
         wire::DefaultProvenance::DriverCompiledConfiguration
     } else if python_driver_0_18 {
@@ -125,7 +229,7 @@ fn build_evk4_device_capabilities(
     } else {
         wire::DefaultProvenance::Unknown
     };
-    let mut attributes = Vec::with_capacity(43);
+    let mut attributes = Vec::with_capacity(DEVICE_CAPABILITY_ATTRIBUTE_COUNT);
     for field in BiasField::ALL {
         let descriptor = field.descriptor();
         let default_value = if native_driver_0_17 {
@@ -174,12 +278,20 @@ fn build_evk4_device_capabilities(
         )?);
     }
     for (id, path, length) in [
-        (wire::AttributeId::XMask, "x_mask", 20usize),
-        (wire::AttributeId::YMask, "y_mask", 12usize),
+        (
+            wire::AttributeId::XMask,
+            "x_mask",
+            EVK4_SENSOR_CONFIGURATION_PROFILE.mask_word_count(SensorMaskField::X),
+        ),
+        (
+            wire::AttributeId::YMask,
+            "y_mask",
+            EVK4_SENSOR_CONFIGURATION_PROFILE.mask_word_count(SensorMaskField::Y),
+        ),
         (
             wire::AttributeId::PixelMask,
             "pixel_mask",
-            EVK4_PIXEL_MASK_PROFILE.word_count,
+            EVK4_SENSOR_CONFIGURATION_PROFILE.mask_word_count(SensorMaskField::Pixel),
         ),
     ] {
         attributes.push(make_capability(
@@ -632,20 +744,7 @@ fn build_evk4_device_capabilities(
             .map_err(|_| ConfigurationError::InvalidField("sensor height"))?,
         readback_mode: wire::ReadbackMode::Unavailable,
         attributes,
-        features: vec![
-            (
-                wire::FeatureId::NoiseFilter,
-                wire::FeatureSupport::NotImplemented,
-            ),
-            (
-                wire::FeatureId::AntiFlicker,
-                wire::FeatureSupport::NotImplemented,
-            ),
-            (
-                wire::FeatureId::AutoExposure,
-                wire::FeatureSupport::NotDeviceFeature,
-            ),
-        ],
+        features: EVK4_DEVICE_FEATURES.to_vec(),
         hot_pixel_profile: HotPixelProfileState::Active(EVK4_HOT_PIXEL_PROFILE),
     };
     descriptor
@@ -812,8 +911,8 @@ fn validate_device_capabilities_structure(
         || descriptor.width == 0
         || descriptor.height == 0
         || descriptor.readback_mode != wire::ReadbackMode::Unavailable
-        || descriptor.attributes.len() != 43
-        || descriptor.features.len() != 3
+        || descriptor.attributes.len() != DEVICE_CAPABILITY_ATTRIBUTE_COUNT
+        || descriptor.features.len() != DEVICE_CAPABILITY_FEATURE_COUNT
     {
         return Err(ConfigurationError::InvalidField(
             "device capabilities header",
@@ -873,7 +972,15 @@ fn validate_device_capabilities_structure(
             ));
         }
     }
-    if ids.len() != 43 || (1..=43).any(|id| !ids.contains(&id)) {
+    let expected_attribute_ids = wire::AttributeId::ALL
+        .iter()
+        .filter(|id| **id != wire::AttributeId::Unknown)
+        .map(|id| id.raw_value());
+    if ids.len() != DEVICE_CAPABILITY_ATTRIBUTE_COUNT
+        || expected_attribute_ids
+            .into_iter()
+            .any(|id| !ids.contains(&id))
+    {
         return Err(ConfigurationError::InvalidField(
             "incomplete attribute inventory",
         ));

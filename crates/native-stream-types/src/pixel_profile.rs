@@ -14,10 +14,11 @@ pub const EVK4_PIXEL_MASK_PROFILE: PixelMaskProfile = PixelMaskProfile {
     sensor_height: EVK4_SENSOR_HEIGHT_PX,
     maximum_entries: 64,
     code_bits: 21,
-    word_count: 21,
+    word_count: PixelMaskProfile::required_word_count(64, 21, 64),
     word_bits: 64,
     encoding: PixelMaskEncoding::RowMajorCode { index_offset: 1 },
 };
+pub const EVK4_PIXEL_MASK_WORDS: usize = EVK4_PIXEL_MASK_PROFILE.word_count;
 
 pub const EVK4_HOT_PIXEL_DETECTION_PROFILE: HotPixelDetectionProfile = HotPixelDetectionProfile {
     median_multiplier: 100,
@@ -83,6 +84,27 @@ pub struct PixelMaskProfile {
 }
 
 impl PixelMaskProfile {
+    pub const fn required_word_count(
+        maximum_entries: usize,
+        code_bits: u32,
+        word_bits: u32,
+    ) -> usize {
+        if code_bits == 0 || word_bits < code_bits || maximum_entries == 0 {
+            return 0;
+        }
+        let entries_per_word = (word_bits / code_bits) as usize;
+        let tail_bits = (word_bits % code_bits) as usize;
+        let code_bits = code_bits as usize;
+        let mut word_count = 1;
+        loop {
+            let capacity = entries_per_word * word_count + tail_bits * word_count / code_bits;
+            if capacity >= maximum_entries {
+                return word_count;
+            }
+            word_count += 1;
+        }
+    }
+
     pub const fn support(self) -> PixelMaskSupport {
         self.encoding.support()
     }
@@ -664,3 +686,27 @@ impl Display for HotPixelDetectionProfileError {
 }
 
 impl Error for HotPixelDetectionProfileError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evk4_pixel_mask_word_count_is_derived_from_profile_capacity() {
+        assert_eq!(PixelMaskProfile::required_word_count(64, 21, 64), 21);
+        assert_eq!(PixelMaskProfile::required_word_count(64, 32, 64), 32);
+        assert_eq!(
+            EVK4_PIXEL_MASK_PROFILE.word_count,
+            PixelMaskProfile::required_word_count(
+                EVK4_PIXEL_MASK_PROFILE.maximum_entries,
+                EVK4_PIXEL_MASK_PROFILE.code_bits,
+                EVK4_PIXEL_MASK_PROFILE.word_bits,
+            )
+        );
+        assert_eq!(EVK4_PIXEL_MASK_WORDS, 21);
+        assert_eq!(
+            EVK4_PIXEL_MASK_PROFILE.capacity_entries(),
+            EVK4_PIXEL_MASK_PROFILE.maximum_entries
+        );
+    }
+}

@@ -1,6 +1,7 @@
 use super::{
     CameraFlag, CameraOpenError, CameraOpenErrorKind, NativeAcquisitionError,
-    NativeConfigurationError, NativeSensorConfiguration, NativeTransportBudget, classify_usb_error,
+    NativeConfigurationError, NativeSensorConfiguration, NativeTransportBudget,
+    camera_open_error_kind,
 };
 use native_stream_types::{
     HotPixelProfile, MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeDeviceInfo, NativeDriverHealth,
@@ -536,8 +537,14 @@ fn listed_device(device: &EnumeratedDevice, device_type: devices::Type) -> devic
 
 fn device_error_kind(error: &devices::Error) -> CameraOpenErrorKind {
     match error {
-        devices::Error::Usb(error) => classify_usb_error(error),
-        _ => CameraOpenErrorKind::Communication,
+        devices::Error::DeviceWithSerial { .. }
+        | devices::Error::Device(_)
+        | devices::Error::Serial(_)
+        | devices::Error::BusNumberAndAddressNotFound { .. }
+        | devices::Error::NoDevice => CameraOpenErrorKind::Unavailable,
+        other => other
+            .usb_class()
+            .map_or(CameraOpenErrorKind::Communication, camera_open_error_kind),
     }
 }
 
@@ -1473,6 +1480,31 @@ mod tests {
             multiple.open_unique(None),
             Err(CameraOpenError::MultipleDevices { count: 2 })
         ));
+    }
+
+    #[test]
+    fn device_errors_delegate_nested_usb_classification() {
+        let access = devices::Error::PropheseeEvk4(prophesee_evk4::Error::Usb(
+            neuromorphic_drivers::usb::Error::BusNumberAndAddressAccessError {
+                bus_number: 1,
+                address: 2,
+                error: neuromorphic_drivers::rusb::Error::Access,
+            },
+        ));
+        assert_eq!(
+            device_error_kind(&access),
+            CameraOpenErrorKind::PermissionDenied
+        );
+        let missing = devices::Error::BusNumberAndAddressNotFound {
+            bus_number: 1,
+            address: 2,
+        };
+        assert_eq!(
+            device_error_kind(&missing),
+            CameraOpenErrorKind::Unavailable
+        );
+        let busy = devices::Error::Usb(neuromorphic_drivers::usb::Error::Busy);
+        assert_eq!(device_error_kind(&busy), CameraOpenErrorKind::Busy);
     }
 
     #[test]

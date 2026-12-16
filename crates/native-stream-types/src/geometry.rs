@@ -212,10 +212,117 @@ impl SensorGeometry {
     pub const fn fits_within(self, outer: Self) -> bool {
         self.width <= outer.width && self.height <= outer.height
     }
+
+    pub const fn x_mask_profile(self) -> SensorMaskProfile {
+        SensorMaskProfile::from_bit_count(self.width)
+    }
+
+    pub const fn y_mask_profile(self) -> SensorMaskProfile {
+        SensorMaskProfile::from_bit_count(self.height)
+    }
 }
 
 pub const EVK4_SENSOR_GEOMETRY: SensorGeometry =
     SensorGeometry::from_validated(EVK4_SENSOR_WIDTH_PX, EVK4_SENSOR_HEIGHT_PX);
+pub const EVK4_X_MASK_PROFILE: SensorMaskProfile = EVK4_SENSOR_GEOMETRY.x_mask_profile();
+pub const EVK4_Y_MASK_PROFILE: SensorMaskProfile = EVK4_SENSOR_GEOMETRY.y_mask_profile();
+pub const EVK4_X_MASK_WORDS: usize = EVK4_X_MASK_PROFILE.word_count();
+pub const EVK4_Y_MASK_WORDS: usize = EVK4_Y_MASK_PROFILE.word_count();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensorMaskError {
+    WordCount { expected: usize, actual: usize },
+    TrailingBitsOccupied { last_word: u64, allowed_mask: u64 },
+}
+
+impl Display for SensorMaskError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WordCount { expected, actual } => {
+                write!(formatter, "mask has {actual} words, expected {expected}")
+            }
+            Self::TrailingBitsOccupied {
+                last_word,
+                allowed_mask,
+            } => write!(
+                formatter,
+                "mask last word {last_word:#x} sets bits outside {allowed_mask:#x}"
+            ),
+        }
+    }
+}
+
+impl Error for SensorMaskError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorMaskProfile {
+    bit_count: u32,
+    word_count: usize,
+    trailing_bits: u32,
+}
+
+impl SensorMaskProfile {
+    pub const fn from_bit_count(bit_count: u32) -> Self {
+        let word_count = (bit_count as usize + u64::BITS as usize - 1) / u64::BITS as usize;
+        let trailing_bits = bit_count % u64::BITS;
+        Self {
+            bit_count,
+            word_count,
+            trailing_bits,
+        }
+    }
+
+    pub const fn bit_count(self) -> u32 {
+        self.bit_count
+    }
+
+    pub const fn word_count(self) -> usize {
+        self.word_count
+    }
+
+    pub const fn trailing_bits(self) -> u32 {
+        self.trailing_bits
+    }
+
+    pub const fn last_word_valid_bits(self) -> u32 {
+        if self.trailing_bits == 0 && self.word_count != 0 {
+            u64::BITS
+        } else {
+            self.trailing_bits
+        }
+    }
+
+    pub const fn last_word_mask(self) -> u64 {
+        let valid = self.last_word_valid_bits();
+        if valid >= u64::BITS {
+            u64::MAX
+        } else if valid == 0 {
+            0
+        } else {
+            (1_u64 << valid) - 1
+        }
+    }
+
+    pub fn validate_words(self, words: &[u64]) -> Result<(), SensorMaskError> {
+        if words.len() != self.word_count {
+            return Err(SensorMaskError::WordCount {
+                expected: self.word_count,
+                actual: words.len(),
+            });
+        }
+        let Some(last_word) = words.last().copied() else {
+            return Ok(());
+        };
+        let allowed_mask = self.last_word_mask();
+        if last_word & !allowed_mask != 0 {
+            return Err(SensorMaskError::TrailingBitsOccupied {
+                last_word,
+                allowed_mask,
+            });
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreviewEdgeError {
@@ -422,6 +529,40 @@ impl FrameGeometry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evk4_linear_masks_derive_word_counts_and_trailing_bit_limits() {
+        assert_eq!(EVK4_X_MASK_PROFILE.bit_count(), 1280);
+        assert_eq!(EVK4_X_MASK_PROFILE.word_count(), 20);
+        assert_eq!(EVK4_X_MASK_PROFILE.trailing_bits(), 0);
+        assert_eq!(EVK4_X_MASK_PROFILE.last_word_valid_bits(), 64);
+        assert_eq!(EVK4_Y_MASK_PROFILE.bit_count(), 720);
+        assert_eq!(EVK4_Y_MASK_PROFILE.word_count(), 12);
+        assert_eq!(EVK4_Y_MASK_PROFILE.trailing_bits(), 16);
+        assert_eq!(EVK4_Y_MASK_PROFILE.last_word_valid_bits(), 16);
+        assert_eq!(EVK4_Y_MASK_PROFILE.last_word_mask(), 0xFFFF);
+        let mut x_words = [0_u64; EVK4_X_MASK_WORDS];
+        x_words[19] = u64::MAX;
+        assert_eq!(EVK4_X_MASK_PROFILE.validate_words(&x_words), Ok(()));
+        let mut y_words = [0_u64; EVK4_Y_MASK_WORDS];
+        y_words[11] = 0xFFFF;
+        assert_eq!(EVK4_Y_MASK_PROFILE.validate_words(&y_words), Ok(()));
+        y_words[11] = 1 << 16;
+        assert_eq!(
+            EVK4_Y_MASK_PROFILE.validate_words(&y_words),
+            Err(SensorMaskError::TrailingBitsOccupied {
+                last_word: 1 << 16,
+                allowed_mask: 0xFFFF,
+            })
+        );
+        assert_eq!(
+            EVK4_Y_MASK_PROFILE.validate_words(&y_words[..11]),
+            Err(SensorMaskError::WordCount {
+                expected: 12,
+                actual: 11,
+            })
+        );
+    }
 
     #[test]
     fn sensor_geometry_accepts_evk4_and_reports_structured_policy_errors() {
