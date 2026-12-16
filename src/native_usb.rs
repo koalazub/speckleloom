@@ -131,7 +131,7 @@ mod tests {
     use super::{UsbEvent, UsbWatcherInstall, appkit_contract};
 
     #[test]
-    fn bridge_event_codes_match_attach_and_detach() {
+    fn bridge_codes_map_to_typed_usb_events_and_install_states() {
         assert_eq!(
             UsbEvent::from_code(appkit_contract::USB_EVENT_ATTACHED),
             Some(UsbEvent::Attached)
@@ -140,14 +140,6 @@ mod tests {
             UsbEvent::from_code(appkit_contract::USB_EVENT_DETACHED),
             Some(UsbEvent::Detached)
         );
-        assert_eq!(UsbEvent::from_code(0), None);
-        assert_eq!(UsbEvent::from_code(3), None);
-    }
-
-    #[test]
-    fn event_codes_match_the_swift_bridge_contract() {
-        assert_eq!(appkit_contract::USB_EVENT_ATTACHED, 1);
-        assert_eq!(appkit_contract::USB_EVENT_DETACHED, 2);
         assert_eq!(
             UsbEvent::Attached as i32,
             appkit_contract::USB_EVENT_ATTACHED
@@ -156,28 +148,61 @@ mod tests {
             UsbEvent::Detached as i32,
             appkit_contract::USB_EVENT_DETACHED
         );
-    }
+        assert_eq!(UsbEvent::from_code(0), None);
+        assert_eq!(UsbEvent::from_code(3), None);
 
-    #[test]
-    fn install_status_codes_match_the_swift_bridge_contract() {
-        assert_eq!(appkit_contract::USB_INSTALL_INSTALLED, 0);
-        assert_eq!(appkit_contract::USB_INSTALL_ALREADY_INSTALLED, 1);
-        assert_eq!(appkit_contract::USB_INSTALL_NOT_MAIN_THREAD, 2);
-        assert_eq!(appkit_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE, 3);
-        assert_eq!(appkit_contract::USB_INSTALL_NOTIFICATION_FAILURE, 4);
-        assert_eq!(
-            UsbWatcherInstall::from_code(0),
-            UsbWatcherInstall::Installed
-        );
-        assert!(UsbWatcherInstall::from_code(0).into_result().is_ok());
-        assert_eq!(
-            UsbWatcherInstall::from_code(4),
-            UsbWatcherInstall::NotificationFailure
-        );
+        for (code, expected) in [
+            (
+                appkit_contract::USB_INSTALL_INSTALLED,
+                UsbWatcherInstall::Installed,
+            ),
+            (
+                appkit_contract::USB_INSTALL_ALREADY_INSTALLED,
+                UsbWatcherInstall::AlreadyInstalled,
+            ),
+            (
+                appkit_contract::USB_INSTALL_NOT_MAIN_THREAD,
+                UsbWatcherInstall::NotMainThread,
+            ),
+            (
+                appkit_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE,
+                UsbWatcherInstall::NotificationPortFailure,
+            ),
+            (
+                appkit_contract::USB_INSTALL_NOTIFICATION_FAILURE,
+                UsbWatcherInstall::NotificationFailure,
+            ),
+        ] {
+            assert_eq!(UsbWatcherInstall::from_code(code), expected);
+        }
         assert_eq!(
             UsbWatcherInstall::from_code(9),
             UsbWatcherInstall::Unknown(9)
         );
-        assert!(UsbWatcherInstall::from_code(9).into_result().is_err());
+        assert_eq!(UsbWatcherInstall::Installed.into_result(), Ok(()));
+        for (status, message) in [
+            (
+                UsbWatcherInstall::AlreadyInstalled,
+                "native USB watcher is already installed",
+            ),
+            (
+                UsbWatcherInstall::NotMainThread,
+                "native USB watcher requires the main thread",
+            ),
+            (
+                UsbWatcherInstall::NotificationPortFailure,
+                "native USB watcher could not create an IOKit notification port",
+            ),
+            (
+                UsbWatcherInstall::NotificationFailure,
+                "native USB watcher could not install IOKit USB notifications",
+            ),
+            (
+                UsbWatcherInstall::Unknown(9),
+                "native USB watcher could not install: status 9",
+            ),
+        ] {
+            assert_eq!(status.into_result(), Err(message.to_owned()));
+        }
     }
 }

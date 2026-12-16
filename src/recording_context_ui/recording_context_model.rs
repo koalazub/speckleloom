@@ -1763,16 +1763,39 @@ mod tests {
     }
 
     #[test]
-    fn editor_anchors_follow_the_rendered_block_order_without_fixed_rows() {
-        let mut seen = Vec::new();
-        for (index, block) in EDITOR_BLOCKS.into_iter().enumerate() {
-            if let Some(anchor) = block.anchor() {
-                assert!(!seen.contains(&anchor));
-                assert_eq!(anchor_index(anchor), Some(index));
-                seen.push(anchor);
-            }
+    fn editor_anchors_follow_the_explicit_rendered_block_index_table() {
+        let expected = [
+            Some(Anchor::Summary),
+            None,
+            Some(Anchor::Intent),
+            Some(Anchor::Loading),
+            Some(Anchor::Field(Field::Skin)),
+            None,
+            Some(Anchor::Field(Field::Drift)),
+            Some(Anchor::Field(Field::Force)),
+            Some(Anchor::Field(Field::Timing)),
+            None,
+            Some(Anchor::Calibration),
+            Some(Anchor::Field(Field::Calibration)),
+            Some(Anchor::Field(Field::Reference)),
+            None,
+            Some(Anchor::Field(Field::Rig)),
+            Some(Anchor::Field(Field::Profile)),
+            Some(Anchor::Field(Field::Hash)),
+            None,
+        ];
+        assert_eq!(EDITOR_BLOCKS.len(), expected.len());
+        assert_eq!(EDITOR_BLOCKS.map(EditorBlock::anchor), expected);
+        let mut anchored = Vec::new();
+        for (index, anchor) in expected.into_iter().enumerate() {
+            let Some(anchor) = anchor else {
+                continue;
+            };
+            assert!(!anchored.contains(&anchor));
+            assert_eq!(anchor_index(anchor), Some(index));
+            anchored.push(anchor);
         }
-        assert_eq!(seen.len(), 13);
+        assert_eq!(anchored.len(), 13);
         assert_eq!(anchor_index(Anchor::Field(Field::Hash)), Some(16));
         assert_eq!(anchor_index(Anchor::Field(Field::Skin)), Some(4));
     }

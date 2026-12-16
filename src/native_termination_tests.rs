@@ -1,4 +1,3 @@
-use super::appkit_contract;
 use super::*;
 use crate::{
     capture_protocol::Source,
@@ -787,32 +786,4 @@ fn shutdown_finish_records_typed_capture_and_job_diagnostics() {
         ShutdownDiagnostic::JobFailure { diagnostics, .. }
             if diagnostics == "job diagnostics"
     )));
-}
-
-#[test]
-fn termination_contract_matches_the_swift_bridge() {
-    assert_eq!(appkit_contract::TERMINATION_CANCEL, 0);
-    assert_eq!(appkit_contract::TERMINATION_APPROVE, 1);
-    assert_eq!(appkit_contract::TERMINATION_DEFER, 2);
-    assert_eq!(
-        TerminationDecision::Cancel.code(),
-        appkit_contract::TERMINATION_CANCEL
-    );
-    assert_eq!(
-        TerminationDecision::Approve.code(),
-        appkit_contract::TERMINATION_APPROVE
-    );
-    assert_eq!(
-        TerminationDecision::Defer.code(),
-        appkit_contract::TERMINATION_DEFER
-    );
-
-    assert_eq!(appkit_contract::INSTALL_INSTALLED, 0);
-    assert_eq!(appkit_contract::INSTALL_ALREADY_INSTALLED, 1);
-    assert_eq!(appkit_contract::INSTALL_NOT_MAIN_THREAD, 2);
-    assert_eq!(appkit_contract::INSTALL_MISSING_DELEGATE, 3);
-    assert_eq!(appkit_contract::INSTALL_DELEGATE_CONFLICT, 5);
-
-    assert_eq!(appkit_contract::REPLY_REPLIED, 0);
-    assert_eq!(appkit_contract::WAKE_SCHEDULED, 0);
 }

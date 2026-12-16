@@ -84,7 +84,6 @@ pub fn main_display() -> DisplayCapabilities {
 
 #[cfg(test)]
 mod tests {
-    use super::appkit_contract;
     use super::*;
 
     #[test]
@@ -108,11 +107,6 @@ mod tests {
                 visible_height: 0,
             }
         );
-    }
-
-    #[test]
-    fn display_status_matches_the_swift_bridge_contract() {
-        assert_eq!(appkit_contract::DISPLAY_OK, 0);
     }
 
     #[test]

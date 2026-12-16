@@ -424,21 +424,27 @@ fn maximum_geometry_accepts_sparse_and_dense_batches_with_bounded_memory() {
 }
 
 #[test]
-fn exact_capacity_accounting_includes_vec_capacity_and_frame_bytes() {
+fn retained_bytes_match_expected_histogram_mapping_and_frame_capacities() {
     let mut preview = NativePreview::new(8_000, 8_000, 10_000).unwrap();
     preview.update(&batch(Vec::new(), 0)).unwrap();
     let output = preview.frame().unwrap();
-    let actual = size_of::<NativePreview>()
-        + preview.model.mapping_capacity_bytes()
-        + preview.backend.retained_bytes()
-        + output.retained_bytes();
-    assert_eq!(preview.retained_bytes(), actual - output.retained_bytes());
-    assert_eq!(actual, preview.retained_bytes() + output.retained_bytes());
-    assert!(actual <= MAX_PREVIEW_MEMORY_BYTES);
+    let cells = 640 * 640;
+    let expected_mapping_bytes = (8_000 + 8_000) * size_of::<u32>();
+    let expected_histogram_bytes = cells * PREVIEW_TIME_BUCKETS * size_of::<u32>() * 2;
+    let expected_preview_bytes =
+        size_of::<NativePreview>() + expected_mapping_bytes + expected_histogram_bytes;
+    let expected_frame_bytes = size_of::<NativePreviewFrame>() + cells;
+    assert_eq!(output.width, 640);
+    assert_eq!(output.height, 640);
+    assert_eq!(output.pixels.capacity(), cells);
+    assert_eq!(output.retained_bytes(), expected_frame_bytes);
+    assert_eq!(preview.retained_bytes(), expected_preview_bytes);
     assert_eq!(
         preview.stats().retained_capacity_bytes,
-        preview.retained_bytes()
+        expected_preview_bytes
     );
+    assert_eq!(preview.stats().maximum_frame_bytes, expected_frame_bytes);
+    assert!(expected_preview_bytes + expected_frame_bytes <= MAX_PREVIEW_MEMORY_BYTES);
 }
 
 #[test]
