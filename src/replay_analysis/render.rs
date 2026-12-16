@@ -6,8 +6,9 @@ use super::panel_view::{
     PanelSectionPlan, ReplayPanelView, ReplaySectionLayout, filter_count_lines,
 };
 use super::timeline::RangeDragMode;
+use crate::design_controls::{self, ControlButtonElementSpec};
 use crate::native_event_job;
-use crate::ui_design::{self, CountUnit};
+use crate::ui_design::{self, ButtonTone, CountUnit};
 use gpui::prelude::*;
 use gpui::{
     Context, CursorStyle, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton,
@@ -15,6 +16,26 @@ use gpui::{
     StatefulInteractiveElement, Window, canvas, div, relative, rems, rgb,
 };
 use std::time::Instant;
+
+const SCRUBBER_HEIGHT_REM: f32 = 0.75;
+const SCRUBBER_TRACK_TOP_REM: f32 = 0.3125;
+const SCRUBBER_CURSOR_OFFSET_REM: f32 = 0.125;
+const SCRUBBER_CURSOR_WIDTH_REM: f32 = 0.25;
+const TIMELINE_MARKER_TOP_REM: f32 = 1.0625;
+const RANGE_HANDLE_OFFSET_REM: f32 = 0.21875;
+const RANGE_HANDLE_WIDTH_REM: f32 = 0.4375;
+const RANGE_CLEAR_OFFSET_REM: f32 = 0.4375;
+const RANGE_CLEAR_SIZE_REM: f32 = 0.875;
+const RERUN_DETAILS_MAX_HEIGHT_REM: f32 = 8.0;
+const SPEED_MENU_WIDTH_REM: f32 = 4.5;
+const CURRENT_TIME_WIDTH_REM: f32 = 10.5;
+const TIME_RANGE_PREVIEW_WIDTH_REM: f32 = 16.25;
+const TIME_RANGE_COMPACT_PREVIEW_WIDTH_REM: f32 = 14.25;
+const TIME_RANGE_PREVIEW_MIN_HEIGHT_REM: f32 = 3.0;
+const TRANSPORT_STATUS_HEIGHT_REM: f32 = 1.8;
+const TRANSPORT_STATUS_COMPACT_HEIGHT_REM: f32 = 1.5;
+const FILTER_DRAWER_HINT_MIN_WIDTH_REM: f32 = 12.5;
+const DETAIL_LABEL_WIDTH_REM: f32 = 7.0;
 
 pub struct ReplayPanelSections {
     pub time_display: Option<gpui::AnyElement>,
@@ -181,7 +202,7 @@ impl ReplayAnalysisPanel {
                                 )
                             }),
                     )
-                    .child(compact_button(
+                    .child(panel_compact_button(
                         format!("replay-filter-disable-{index}"),
                         "Turn Off",
                         format!("Turn off {}, filter {}", kind.label(), index + 1),
@@ -191,7 +212,7 @@ impl ReplayAnalysisPanel {
                         palette,
                         cx,
                     ))
-                    .child(compact_button(
+                    .child(panel_compact_button(
                         format!("replay-filter-move-up-{index}"),
                         "Up",
                         format!("Move up {}, filter {}", kind.label(), index + 1),
@@ -201,7 +222,7 @@ impl ReplayAnalysisPanel {
                         palette,
                         cx,
                     ))
-                    .child(compact_button(
+                    .child(panel_compact_button(
                         format!("replay-filter-move-down-{index}"),
                         "Down",
                         format!("Move down {}, filter {}", kind.label(), index + 1),
@@ -211,7 +232,7 @@ impl ReplayAnalysisPanel {
                         palette,
                         cx,
                     ))
-                    .child(compact_button(
+                    .child(panel_compact_button(
                         format!("replay-filter-remove-{index}"),
                         "Remove",
                         format!("Remove {} from the draft chain", kind.label()),
@@ -289,7 +310,7 @@ impl ReplayAnalysisPanel {
                                     )),
                             ),
                     )
-                    .child(compact_button(
+                    .child(panel_compact_button(
                         format!("replay-filter-enable-{index}"),
                         "Turn On",
                         format!("Turn on {} in the draft chain", kind.label()),
@@ -299,7 +320,7 @@ impl ReplayAnalysisPanel {
                         palette,
                         cx,
                     ))
-                    .child(compact_button(
+                    .child(panel_compact_button(
                         format!("replay-filter-forget-{index}"),
                         "Remove",
                         format!("Remove the turned-off {} filter", kind.label()),
@@ -322,8 +343,8 @@ impl ReplayAnalysisPanel {
                 .role(Role::Group)
                 .aria_label("Selected filter parameters")
                 .flex_1()
-                .min_w(rems(0.0))
-                .min_h(rems(0.0))
+                .min_w_0()
+                .min_h_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -361,7 +382,7 @@ impl ReplayAnalysisPanel {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(format!("Editing · {}", kind.label())),
                         )
-                        .child(compact_button(
+                        .child(panel_compact_button(
                             "replay-filter-editor-close",
                             "Close",
                             "Close the filter editor".into(),
@@ -473,7 +494,7 @@ impl ReplayAnalysisPanel {
                         .flex_wrap()
                         .gap_1()
                         .child(
-                            compact_button(
+                            panel_compact_button(
                                 format!("replay-filter-{index}-include-on"),
                                 if polarity.include_on {
                                     "Exclude ON"
@@ -496,7 +517,7 @@ impl ReplayAnalysisPanel {
                             ),
                         )
                         .child(
-                            compact_button(
+                            panel_compact_button(
                                 format!("replay-filter-{index}-include-off"),
                                 if polarity.include_off {
                                     "Exclude OFF"
@@ -607,7 +628,7 @@ impl ReplayAnalysisPanel {
             .focus_visible(|style| style.border_color(rgb(palette.accent)))
             .relative()
             .w_full()
-            .h(rems(0.75))
+            .h(rems(SCRUBBER_HEIGHT_REM))
             .flex_shrink_0()
             .cursor_pointer()
             .overflow_hidden()
@@ -616,7 +637,7 @@ impl ReplayAnalysisPanel {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(rems(0.3125))
+                    .top(rems(SCRUBBER_TRACK_TOP_REM))
                     .h(rems(ui_design::CONTROL_BORDER_REM))
                     .bg(rgb(palette.border)),
             )
@@ -625,9 +646,9 @@ impl ReplayAnalysisPanel {
                     div()
                         .absolute()
                         .left(relative(x))
-                        .ml(rems(-0.125))
+                        .ml(rems(-SCRUBBER_CURSOR_OFFSET_REM))
                         .top_0()
-                        .w(rems(0.25))
+                        .w(rems(SCRUBBER_CURSOR_WIDTH_REM))
                         .h_full()
                         .rounded_sm()
                         .bg(rgb(palette.text)),
@@ -721,7 +742,7 @@ impl ReplayAnalysisPanel {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .top(rems(1.0625))
+                    .top(rems(TIMELINE_MARKER_TOP_REM))
                     .h(rems(ui_design::HAIRLINE_REM))
                     .bg(rgb(palette.border)),
             )
@@ -753,9 +774,9 @@ impl ReplayAnalysisPanel {
                         div()
                             .absolute()
                             .left(relative(start))
-                            .ml(rems(-0.21875))
+                            .ml(rems(-RANGE_HANDLE_OFFSET_REM))
                             .top_0()
-                            .w(rems(0.4375))
+                            .w(rems(RANGE_HANDLE_WIDTH_REM))
                             .h_full()
                             .rounded_sm()
                             .bg(rgb(palette.accent))
@@ -776,9 +797,9 @@ impl ReplayAnalysisPanel {
                         div()
                             .absolute()
                             .left(relative(end))
-                            .ml(rems(-0.21875))
+                            .ml(rems(-RANGE_HANDLE_OFFSET_REM))
                             .top_0()
-                            .w(rems(0.4375))
+                            .w(rems(RANGE_HANDLE_WIDTH_REM))
                             .h_full()
                             .rounded_sm()
                             .bg(rgb(palette.accent))
@@ -804,10 +825,10 @@ impl ReplayAnalysisPanel {
                                 .aria_label("Clear playback range")
                                 .absolute()
                                 .left(relative((start + end) / 2.0))
-                                .ml(rems(-0.4375))
+                                .ml(rems(-RANGE_CLEAR_OFFSET_REM))
                                 .top(rems(ui_design::HAIRLINE_REM))
-                                .w(rems(0.875))
-                                .h(rems(0.875))
+                                .w(rems(RANGE_CLEAR_SIZE_REM))
+                                .h(rems(RANGE_CLEAR_SIZE_REM))
                                 .rounded_full()
                                 .bg(rgb(palette.accent))
                                 .text_color(rgb(palette.on_accent))
@@ -899,7 +920,7 @@ impl ReplayAnalysisPanel {
                     ui_design::format_binary_bytes(Some(progress.output_payload_bytes))
                 ));
             if export_pending {
-                row = row.child(action_button(
+                row = row.child(panel_action_button(
                     "replay-export-cancel",
                     if export_cancel_requested {
                         "Cancelling…"
@@ -961,7 +982,7 @@ impl ReplayAnalysisPanel {
                 } else {
                     description
                 };
-                action_button(
+                panel_action_button(
                     kind.add_element_id(),
                     label,
                     enabled,
@@ -974,7 +995,7 @@ impl ReplayAnalysisPanel {
             })
             .collect::<Vec<_>>();
         let export_modes = vec![
-            action_button(
+            panel_action_button(
                 "replay-export-mode-original",
                 "Original events",
                 can_request,
@@ -984,7 +1005,7 @@ impl ReplayAnalysisPanel {
                 cx,
             )
             .aria_description("Exports the selected range as recorded."),
-            action_button(
+            panel_action_button(
                 "replay-export-mode-derived",
                 "Filtered derived",
                 can_request,
@@ -1055,7 +1076,7 @@ impl ReplayAnalysisPanel {
             .flex_wrap()
             .items_center()
             .gap_1()
-            .child(compact_button(
+            .child(panel_compact_button(
                 "replay-native-analysis",
                 compact_rerun_label.clone(),
                 format!("{compact_rerun_label}. {compact_rerun_description}"),
@@ -1066,7 +1087,7 @@ impl ReplayAnalysisPanel {
                 cx,
             ))
             .when(selected_range.is_some(), |bar| {
-                bar.child(compact_button(
+                bar.child(panel_compact_button(
                     "replay-native-selected-observation",
                     "Open Selection",
                     "Open selection in Rerun for the selected interval".into(),
@@ -1078,7 +1099,7 @@ impl ReplayAnalysisPanel {
                 ))
             })
             .when(self.rerun_link.enabled() || rerun_link_enabled, |bar| {
-                bar.child(compact_button(
+                bar.child(panel_compact_button(
                     "replay-rerun-link",
                     if self.rerun_link.enabled() {
                         "Unlink Playback"
@@ -1093,7 +1114,7 @@ impl ReplayAnalysisPanel {
                     cx,
                 ))
             })
-            .child(compact_button(
+            .child(panel_compact_button(
                 "replay-filter-drawer-toggle",
                 filter_drawer_toggle_label,
                 filter_drawer_accessible,
@@ -1103,7 +1124,7 @@ impl ReplayAnalysisPanel {
                 palette,
                 cx,
             ))
-            .child(compact_button(
+            .child(panel_compact_button(
                 "replay-secondary-tools-toggle",
                 "Export and Details",
                 "Shows clip export, event arrays and technical details.".into(),
@@ -1126,25 +1147,14 @@ impl ReplayAnalysisPanel {
             .flex()
             .flex_col()
             .gap_1()
-            .p_2()
-            .border(rems(ui_design::HAIRLINE_REM))
-            .border_color(rgb(palette.border))
-            .rounded_md()
-            .bg(rgb(palette.surface))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
+                design_controls::action_row()
                     .child(
                         div()
                             .id("replay-native-event-heading")
                             .role(Role::Heading)
                             .aria_level(3)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Rerun inspection"),
+                            .child(design_controls::card_title("Rerun inspection")),
                     )
                     .child(
                         div()
@@ -1175,7 +1185,7 @@ impl ReplayAnalysisPanel {
                             }),
                     )
                     .child(
-                        action_button(
+                        panel_action_button(
                             "replay-native-analysis",
                             "Open in Rerun",
                             native_job_enabled,
@@ -1191,7 +1201,7 @@ impl ReplayAnalysisPanel {
                         ),
                     )
                     .child(
-                        action_button(
+                        panel_action_button(
                             "replay-native-selected-observation",
                             "Open Selection",
                             native_job_enabled && selected_range.is_some(),
@@ -1207,7 +1217,7 @@ impl ReplayAnalysisPanel {
                         }),
                     )
                     .child(
-                        action_button(
+                        panel_action_button(
                             "replay-rerun-link",
                             if self.rerun_link.enabled() {
                                 "Unlink Playback"
@@ -1226,7 +1236,7 @@ impl ReplayAnalysisPanel {
                         ),
                     )
                     .child(
-                        action_button(
+                        panel_action_button(
                             "replay-rerun-details-toggle",
                             if self.overlay_is(PanelOverlay::RerunDetails) {
                                 "Hide Details"
@@ -1242,7 +1252,7 @@ impl ReplayAnalysisPanel {
                         .aria_expanded(self.overlay_is(PanelOverlay::RerunDetails)),
                     )
                     .when(native_job_active && !native_job_is_export, |row| {
-                        row.child(action_button(
+                        row.child(panel_action_button(
                             "replay-native-cancel",
                             if matches!(
                                 &self.native_event_job_snapshot.status,
@@ -1277,14 +1287,13 @@ impl ReplayAnalysisPanel {
                 )
             })
             .when(self.overlay_is(PanelOverlay::RerunDetails), |actions| {
-                actions.child(
+                actions.child(design_controls::nested_y_scroll(
                     div()
                         .id("replay-rerun-details")
                         .debug_selector(|| "replay-rerun-details".to_owned())
                         .w_full()
                         .min_w_0()
-                        .max_h(rems(8.))
-                        .overflow_y_scroll()
+                        .max_h(rems(RERUN_DETAILS_MAX_HEIGHT_REM))
                         .font_family(ui_design::METRIC_FONT_FAMILY)
                         .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                         .line_height(rems(ui_design::REPLAY_DETAILS_LINE_HEIGHT_REM))
@@ -1296,7 +1305,7 @@ impl ReplayAnalysisPanel {
                                 details.child(self.native_event_job_snapshot.diagnostics.clone())
                             },
                         ),
-                )
+                ))
             });
 
         let event_arrays_export = div()
@@ -1321,7 +1330,7 @@ impl ReplayAnalysisPanel {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Event arrays"),
                     )
-                    .child(action_button(
+                    .child(panel_action_button(
                         "replay-native-export",
                         "Export Arrays",
                         self.native_export_enabled(),
@@ -1331,7 +1340,7 @@ impl ReplayAnalysisPanel {
                         cx,
                     ))
                     .when(native_job_active && native_job_is_export, |row| {
-                        row.child(action_button(
+                        row.child(panel_action_button(
                             "replay-native-cancel",
                             "Cancel Export",
                             !matches!(
@@ -1374,7 +1383,7 @@ impl ReplayAnalysisPanel {
                     )
             });
 
-        let time_unit_menu = action_button(
+        let time_unit_menu = panel_action_button(
             "replay-time-unit-menu",
             format!("{} ▾", self.time_unit.label()),
             true,
@@ -1390,7 +1399,7 @@ impl ReplayAnalysisPanel {
         .aria_description("Open the time display unit choices")
         .aria_expanded(self.overlay_is(PanelOverlay::TimeUnitMenu))
         .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
-        .py(rems(0.0));
+        .py_0();
         let time_unit_controls = div()
             .id("replay-time-unit-controls")
             .aria_label("Replay time display units")
@@ -1411,7 +1420,7 @@ impl ReplayAnalysisPanel {
                         .gap_1()
                         .children(ReplayTimeUnit::ALL.into_iter().enumerate().map(
                             |(index, unit)| {
-                                action_button(
+                                panel_action_button(
                                     unit.element_id(),
                                     unit.label(),
                                     true,
@@ -1428,7 +1437,7 @@ impl ReplayAnalysisPanel {
                                     "Not selected"
                                 })
                                 .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
-                                .py(rems(0.0))
+                                .py_0()
                             },
                         )),
                 )
@@ -1442,7 +1451,7 @@ impl ReplayAnalysisPanel {
                 || format!("{selected_rate}x"),
                 |rate| rate.label().to_owned(),
             );
-        let speed_button = action_button(
+        let speed_button = panel_action_button(
             "replay-speed-menu",
             speed_menu_label(&selected_rate_label),
             can_request && timeline_available,
@@ -1454,7 +1463,7 @@ impl ReplayAnalysisPanel {
         .aria_label(format!("Playback speed, {selected_rate_label}"))
         .aria_description("Open playback speed choices")
         .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
-        .w(rems(4.5))
+        .w(rems(SPEED_MENU_WIDTH_REM))
         .px_2()
         .py_2();
         let speed_choices = div()
@@ -1466,7 +1475,7 @@ impl ReplayAnalysisPanel {
             .gap_1()
             .children(ReplayRate::ALL.into_iter().map(|rate| {
                 let selected = (selected_rate - rate.value()).abs() <= f64::EPSILON;
-                action_button(
+                panel_action_button(
                     rate.element_id(),
                     rate.label(),
                     can_request && timeline_available,
@@ -1483,7 +1492,7 @@ impl ReplayAnalysisPanel {
                 })
                 .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
                 .px_1()
-                .py(rems(0.0))
+                .py_0()
             }));
 
         let counts_block = div()
@@ -1504,12 +1513,8 @@ impl ReplayAnalysisPanel {
                     .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                     .child(line)
             }));
-        let editor_slot = filter_editor.unwrap_or_else(|| {
-            div()
-                .id("replay-filter-editor-hint")
-                .flex_1()
-                .min_w(rems(0.0))
-        });
+        let editor_slot = filter_editor
+            .unwrap_or_else(|| div().id("replay-filter-editor-hint").flex_1().min_w_0());
         let filter_section = div()
             .id("replay-filter-rail")
             .debug_selector(|| "replay-filter-rail".to_owned())
@@ -1520,28 +1525,17 @@ impl ReplayAnalysisPanel {
             .flex()
             .flex_col()
             .gap_1()
-            .p_2()
-            .border(rems(ui_design::HAIRLINE_REM))
-            .border_color(rgb(palette.border))
-            .rounded_md()
-            .bg(rgb(palette.inset))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
+                design_controls::action_row()
                     .child(
                         div()
                             .id("replay-filter-heading")
                             .role(Role::Heading)
                             .aria_level(3)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Filters"),
+                            .child(design_controls::card_title("Filters")),
                     )
                     .child(
-                        compact_button(
+                        panel_compact_button(
                             "replay-filter-add-toggle",
                             "Add",
                             "Add a filter to the draft.".into(),
@@ -1554,7 +1548,7 @@ impl ReplayAnalysisPanel {
                         .aria_expanded(self.overlay_is(PanelOverlay::FilterChoices)),
                     )
                     .when(standalone && !compact_workspace, |header| {
-                        header.child(compact_button(
+                        header.child(panel_compact_button(
                             "replay-filter-drawer-hide",
                             "Hide",
                             "Hide the filter chain".into(),
@@ -1613,7 +1607,7 @@ impl ReplayAnalysisPanel {
                     .flex_col()
                     .gap_1()
                     .child(
-                        action_button(
+                        panel_action_button(
                             "replay-filter-apply",
                             "Apply Filters",
                             filters_can_apply,
@@ -1631,7 +1625,7 @@ impl ReplayAnalysisPanel {
                             .flex()
                             .gap_1()
                             .child(
-                                action_button(
+                                panel_action_button(
                                     "replay-filter-reset",
                                     "Reset",
                                     can_request,
@@ -1643,7 +1637,7 @@ impl ReplayAnalysisPanel {
                                 .flex_1(),
                             )
                             .child(
-                                action_button(
+                                panel_action_button(
                                     "replay-filter-bypass",
                                     if current.is_some_and(|snapshot| snapshot.filters_bypassed) {
                                         "Resume"
@@ -1666,7 +1660,7 @@ impl ReplayAnalysisPanel {
                                 .role(Role::Status)
                                 .aria_label("Filter apply status")
                                 .w_full()
-                                .min_w(rems(0.0))
+                                .min_w_0()
                                 .text_color(rgb(if filter_has_validation {
                                     palette.danger
                                 } else {
@@ -1697,23 +1691,22 @@ impl ReplayAnalysisPanel {
                     .items_start()
                     .gap_1()
                     .when(!standalone, |row| row.flex_col().items_stretch())
-                    .child(
+                    .child(design_controls::nested_y_scroll(
                         div()
                             .id("replay-filter-chain")
                             .debug_selector(|| "replay-filter-chain".to_owned())
                             .role(Role::Group)
                             .aria_label("Filter chain, ordered draft and turned-off filters")
                             .flex_1()
-                            .min_w(rems(0.0))
+                            .min_w_0()
                             .max_h(rems(ui_design::FILTER_CHAIN_MAX_HEIGHT_REM))
-                            .overflow_y_scroll()
                             .track_scroll(&self.filter_scroll)
                             .flex()
                             .flex_col()
                             .gap_1()
                             .children(filter_rows)
                             .children(disabled_rows),
-                    )
+                    ))
                     .child(editor_slot),
             );
 
@@ -1733,7 +1726,7 @@ impl ReplayAnalysisPanel {
                         .items_center()
                         .gap_2()
                         .child(
-                            action_button(
+                            panel_action_button(
                                 "replay-secondary-tools-toggle",
                                 if self.secondary_tools.is_open() {
                                     "Hide Export and Details"
@@ -1763,18 +1756,12 @@ impl ReplayAnalysisPanel {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_2()
-                        .border(rems(ui_design::HAIRLINE_REM))
-                        .border_color(rgb(palette.border))
-                        .rounded_md()
-                        .bg(rgb(palette.surface))
                         .child(
                             div()
                                 .id("replay-export-heading")
                                 .role(Role::Heading)
                                 .aria_level(3)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Export selected clip"),
+                                .child(design_controls::card_title("Export selected clip")),
                         )
                         .child(detail_row(
                             "Destination",
@@ -1789,7 +1776,7 @@ impl ReplayAnalysisPanel {
                                 .gap_2()
                                 .children(export_modes),
                         )
-                        .child(action_button(
+                        .child(panel_action_button(
                             "replay-export-clip",
                             "Export Clip",
                             export_enabled,
@@ -1853,7 +1840,7 @@ impl ReplayAnalysisPanel {
             div()
                 .id("replay-time-edit")
                 .debug_selector(|| "replay-time-edit".to_owned())
-                .w(rems(10.5))
+                .w(rems(CURRENT_TIME_WIDTH_REM))
                 .flex_shrink_0()
                 .child(input)
         } else {
@@ -1874,7 +1861,7 @@ impl ReplayAnalysisPanel {
                 )
                 .aria_keyshortcuts("Enter")
                 .focus_visible(|style| style.border_color(rgb(palette.accent)))
-                .w(rems(10.5))
+                .w(rems(CURRENT_TIME_WIDTH_REM))
                 .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
                 .flex_shrink_0()
                 .flex()
@@ -1923,12 +1910,12 @@ impl ReplayAnalysisPanel {
             .id("replay-duration")
             .debug_selector(|| "replay-duration".to_owned())
             .aria_label(format!("Replay duration {duration_label}"))
-            .min_w(rems(0.0))
+            .min_w_0()
             .flex_shrink_0()
             .text_color(rgb(palette.secondary))
             .child(duration_label);
         let time_values = div()
-            .min_w(rems(0.0))
+            .min_w_0()
             .flex()
             .flex_wrap()
             .items_center()
@@ -1956,7 +1943,7 @@ impl ReplayAnalysisPanel {
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .min_w(rems(0.0))
+                .min_w_0()
                 .flex_shrink_1()
                 .font_family(ui_design::METRIC_FONT_FAMILY)
                 .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
@@ -1968,9 +1955,11 @@ impl ReplayAnalysisPanel {
             div()
                 .id("replay-time-range")
                 .aria_label("Replay position and source duration")
-                .w(rems(16.25))
-                .when(compact_workspace, |block| block.w(rems(14.25)))
-                .min_h(rems(3.0))
+                .w(rems(TIME_RANGE_PREVIEW_WIDTH_REM))
+                .when(compact_workspace, |block| {
+                    block.w(rems(TIME_RANGE_COMPACT_PREVIEW_WIDTH_REM))
+                })
+                .min_h(rems(TIME_RANGE_PREVIEW_MIN_HEIGHT_REM))
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
@@ -1981,7 +1970,7 @@ impl ReplayAnalysisPanel {
                 .child(time_values)
                 .when_some(time_edit_error_display, |block, error| block.child(error))
         };
-        let step_back = action_button(
+        let step_back = panel_action_button(
             "replay-step-back",
             STEP_BACK_LABEL,
             can_request
@@ -1995,7 +1984,7 @@ impl ReplayAnalysisPanel {
         );
         let playback_intent = view.playback_intent();
         let playback_label = playback_intent.unwrap_or(PlaybackIntent::Play);
-        let play_pause = action_button(
+        let play_pause = panel_action_button(
             "replay-play-pause",
             playback_label.text(),
             can_request && timeline_available,
@@ -2006,7 +1995,7 @@ impl ReplayAnalysisPanel {
         )
         .w(rems(ui_design::REPLAY_PLAY_CONTROL_WIDTH_REM))
         .justify_center();
-        let step_forward = action_button(
+        let step_forward = panel_action_button(
             "replay-step-forward",
             STEP_FORWARD_LABEL,
             can_request
@@ -2028,7 +2017,7 @@ impl ReplayAnalysisPanel {
                 div()
                     .id("replay-selected-range")
                     .flex_1()
-                    .min_w(rems(0.0))
+                    .min_w_0()
                     .font_family(ui_design::METRIC_FONT_FAMILY)
                     .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
                     .text_color(rgb(palette.secondary))
@@ -2042,8 +2031,10 @@ impl ReplayAnalysisPanel {
                 .aria_label("Replay status")
                 .w_full()
                 .min_w_0()
-                .h(rems(1.8))
-                .when(compact_workspace, |status| status.h(rems(1.5)))
+                .h(rems(TRANSPORT_STATUS_HEIGHT_REM))
+                .when(compact_workspace, |status| {
+                    status.h(rems(TRANSPORT_STATUS_COMPACT_HEIGHT_REM))
+                })
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -2162,60 +2153,58 @@ impl Render for ReplayAnalysisPanel {
             self.filter_drawer,
             self.secondary_tools,
         );
-        div()
-            .id("replay-analysis-panel")
-            .debug_selector(|| "replay-analysis-panel".to_owned())
-            .aria_label("Replay timeline, filters and Rerun actions")
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .border(rems(ui_design::HAIRLINE_REM))
-            .border_color(rgb(palette.border))
-            .rounded_lg()
-            .bg(rgb(palette.surface))
-            .text_color(rgb(palette.text))
-            .when(plan.compact_workspace, |panel| {
-                panel
-                    .gap(rems(ui_design::REPLAY_COMPACT_GAP_REM))
-                    .p(rems(ui_design::REPLAY_COMPACT_PADDING_REM))
-            })
-            .child(sections.transport)
-            .child(sections.timeline)
-            .when(plan.show_filter_toggle, |panel| {
-                panel.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(compact_button(
-                            "replay-filter-drawer-toggle",
-                            "Filters",
-                            "Show the filter chain and Apply Filters.".into(),
-                            true,
-                            false,
-                            PanelAction::ToggleFilterDrawer,
-                            palette,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(rems(12.5))
-                                .text_color(rgb(palette.secondary))
-                                .child("Filters hidden. Reopen to edit or apply."),
-                        ),
-                )
-            })
-            .when(plan.filter_drawer_visible, |panel| {
-                panel.child(sections.filters)
-            })
-            .when(plan.show_rerun_actions, |panel| panel.child(sections.rerun))
-            .child(sections.export)
+        design_controls::named_pane(
+            "replay-analysis-panel",
+            "replay-analysis-panel",
+            "Replay timeline, filters and Rerun actions",
+            palette,
+        )
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .text_color(rgb(palette.text))
+        .when(plan.compact_workspace, |panel| {
+            panel
+                .gap(rems(ui_design::REPLAY_COMPACT_GAP_REM))
+                .p(rems(ui_design::REPLAY_COMPACT_PADDING_REM))
+        })
+        .child(sections.transport)
+        .child(sections.timeline)
+        .when(plan.show_filter_toggle, |panel| {
+            panel.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(panel_compact_button(
+                        "replay-filter-drawer-toggle",
+                        "Filters",
+                        "Show the filter chain and Apply Filters.".into(),
+                        true,
+                        false,
+                        PanelAction::ToggleFilterDrawer,
+                        palette,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(rems(FILTER_DRAWER_HINT_MIN_WIDTH_REM))
+                            .text_color(rgb(palette.secondary))
+                            .child("Filters hidden. Reopen to edit or apply."),
+                    ),
+            )
+        })
+        .when(plan.filter_drawer_visible, |panel| {
+            panel.child(sections.filters)
+        })
+        .when(plan.show_rerun_actions, |panel| panel.child(sections.rerun))
+        .child(sections.export)
     }
 }
 
@@ -2232,7 +2221,7 @@ fn speed_menu_label(rate_label: &str) -> String {
 const STEP_BACK_LABEL: &str = "⏮ Back";
 const STEP_FORWARD_LABEL: &str = "Forward ⏭";
 
-fn action_button(
+fn panel_action_button(
     id: impl Into<String>,
     label: impl Into<String>,
     enabled: bool,
@@ -2241,10 +2230,14 @@ fn action_button(
     palette: ui_design::Palette,
     cx: &mut Context<'_, ReplayAnalysisPanel>,
 ) -> gpui::Stateful<gpui::Div> {
-    let label = label.into();
-    let id = id.into();
-    let accessibility_id = id.clone();
-    let debug_id = id.clone();
+    let label = gpui::SharedString::from(label.into());
+    let id = gpui::SharedString::from(id.into());
+    let tone = if selected {
+        ButtonTone::Primary
+    } else {
+        ButtonTone::Secondary
+    };
+    let spec = ControlButtonElementSpec::new(id.clone(), label, tone);
     let stable_min_width = match action {
         PanelAction::TogglePlayback => Some(ui_design::REPLAY_PLAY_CONTROL_WIDTH_REM),
         PanelAction::StepBackward => Some(ui_design::REPLAY_STEP_BACK_WIDTH_REM),
@@ -2258,79 +2251,35 @@ fn action_button(
         PanelAction::SelectRate(_) => Some(ui_design::REPLAY_RATE_WIDTH_REM),
         _ => None,
     };
-    let background = if !enabled {
-        palette.disabled
-    } else if selected {
-        palette.accent
-    } else {
-        palette.surface
-    };
-    let foreground = if !enabled {
-        palette.disabled_text
-    } else if selected {
-        palette.on_accent
-    } else {
-        palette.text
-    };
-    div()
-        .id(ElementId::Name(id.into()))
-        .debug_selector(move || debug_id.clone())
-        .accessibility_id(accessibility_id)
-        .tab_index(0)
-        .tab_stop(enabled)
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .aria_keyshortcuts("Enter, Space")
-        .focus_visible(|style| {
-            style.border_color(rgb(if selected {
-                palette.on_accent
-            } else {
-                palette.accent
-            }))
-        })
-        .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
-        .when_some(stable_min_width, |button, width| {
-            button.min_w(rems(width)).flex_shrink_0()
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .border(rems(ui_design::CONTROL_BORDER_REM))
-        .border_color(rgb(if selected && enabled {
-            palette.accent
-        } else {
-            palette.control_border
-        }))
-        .bg(rgb(background))
-        .text_color(rgb(foreground))
-        .font_weight(FontWeight::MEDIUM)
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.border_color(rgb(palette.accent)))
-        })
-        .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if enabled {
-                this.activate(action, cx);
-            }
-        }))
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-            if enabled
-                && !event.is_held
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                this.activate(action, cx);
-                cx.stop_propagation();
-            }
-        }))
+    let click_action = action;
+    let mut button = design_controls::control_button_with_reason(
+        spec,
+        enabled,
+        None,
+        palette,
+        move |this, _window, cx| this.activate(click_action, cx),
+        cx,
+    )
+    .accessibility_id(id)
+    .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
+    .flex_shrink(1.0)
+    .whitespace_normal()
+    .py_2()
+    .aria_keyshortcuts("Enter, Space");
+    if let Some(width) = stable_min_width {
+        button = button.min_w(rems(width)).flex_shrink_0();
+    }
+    let key_action = action;
+    button.on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+        if enabled && !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            this.activate(key_action, cx);
+            cx.stop_propagation();
+        }
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compact_button(
+fn panel_compact_button(
     id: impl Into<String>,
     label: impl Into<String>,
     accessible_name: String,
@@ -2340,68 +2289,38 @@ fn compact_button(
     palette: ui_design::Palette,
     cx: &mut Context<'_, ReplayAnalysisPanel>,
 ) -> gpui::Stateful<gpui::Div> {
-    let label = label.into();
-    let id = id.into();
-    let accessibility_id = id.clone();
-    let debug_id = id.clone();
-    div()
-        .id(ElementId::Name(id.into()))
-        .debug_selector(move || debug_id.clone())
-        .accessibility_id(accessibility_id)
-        .tab_index(0)
-        .tab_stop(enabled)
-        .role(Role::Button)
-        .aria_label(accessible_name)
-        .aria_keyshortcuts("Enter, Space")
-        .focus_visible(|style| style.border_color(rgb(palette.accent)))
-        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
-        .min_w(rems(0.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .px_2()
-        .py_1()
-        .rounded_sm()
-        .border(rems(ui_design::HAIRLINE_REM))
-        .border_color(rgb(if selected && enabled {
-            palette.accent
-        } else {
-            palette.control_border
-        }))
-        .bg(rgb(if !enabled {
-            palette.disabled
-        } else if selected {
-            palette.accent
-        } else {
-            palette.surface
-        }))
-        .text_color(rgb(if !enabled {
-            palette.disabled_text
-        } else if selected {
-            palette.on_accent
-        } else {
-            palette.text
-        }))
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.border_color(rgb(palette.accent)))
-        })
-        .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if enabled {
-                this.activate(action, cx);
-            }
-        }))
-        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-            if enabled
-                && !event.is_held
-                && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            {
-                this.activate(action, cx);
-                cx.stop_propagation();
-            }
-        }))
+    let label = gpui::SharedString::from(label.into());
+    let id = gpui::SharedString::from(id.into());
+    let tone = if selected {
+        ButtonTone::Primary
+    } else {
+        ButtonTone::Secondary
+    };
+    let spec = ControlButtonElementSpec::new(id.clone(), label, tone).compact();
+    let click_action = action;
+    let key_action = action;
+    design_controls::control_button_with_reason(
+        spec,
+        enabled,
+        None,
+        palette,
+        move |this, _window, cx| this.activate(click_action, cx),
+        cx,
+    )
+    .accessibility_id(id)
+    .aria_label(accessible_name)
+    .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
+    .min_w_0()
+    .flex_shrink(1.0)
+    .whitespace_normal()
+    .py_1()
+    .aria_keyshortcuts("Enter, Space")
+    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+        if enabled && !event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            this.activate(key_action, cx);
+            cx.stop_propagation();
+        }
+    }))
 }
 
 fn detail_row(
@@ -2418,7 +2337,7 @@ fn detail_row(
         .child(
             div()
                 .flex_none()
-                .w(rems(7.0))
+                .w(rems(DETAIL_LABEL_WIDTH_REM))
                 .text_color(rgb(palette.secondary))
                 .child(label),
         )
