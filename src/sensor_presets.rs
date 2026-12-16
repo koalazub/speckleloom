@@ -3,11 +3,12 @@ use super::device_profile::{
     PIXEL_MASK_WORDS, X_MASK_WORDS, Y_MASK_WORDS,
 };
 use crate::capture_protocol::{
-    configuration::{self, Biases, DeviceSensorConfiguration, Evk4DeviceCapabilities, RateLimiter},
+    configuration::{
+        self, BiasField, DeviceSensorConfiguration, Evk4DeviceCapabilities, RateLimiter,
+    },
     wire,
 };
 use std::{
-    collections::BTreeMap,
     fmt,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -18,12 +19,11 @@ use std::{
 
 pub const MAX_PRESET_BYTES: usize = 16 * 1024;
 pub const PRESET_EXTENSION: &str = "sensor-preset";
-const SCHEMA_VERSION: &str = "1";
 const EVK4_MODEL_NAME: &str = "PropheseeEvk4";
 const FORMAT: &str = "prophesee-sensor-preset";
 const VALUE_ORIGIN: &str = "operator-draft";
 const VERIFICATION: &str = "not-asserted";
-const MAX_PRESET_FIELDS: usize = 32;
+const BIAS_PREFIX: &str = "biases.";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,14 +48,14 @@ pub enum PresetError {
     NotUtf8,
     MalformedLine,
     DuplicateOrTooManyFields,
-    MissingField(&'static str),
+    MissingField(PresetField),
     UnsupportedConstant {
-        field: &'static str,
-        expected: &'static str,
+        field: PresetField,
+        expected: String,
     },
-    InvalidDecimal(&'static str),
-    IntegerRange(&'static str),
-    InvalidBoolean(&'static str),
+    InvalidDecimal(PresetField),
+    IntegerRange(PresetField),
+    InvalidBoolean(PresetField),
     InvalidMask {
         expected: usize,
     },
@@ -94,18 +94,21 @@ impl fmt::Display for PresetError {
             Self::DuplicateOrTooManyFields => {
                 formatter.write_str("Sensor preset has duplicate fields or too many fields.")
             }
-            Self::MissingField(key) => write!(formatter, "Missing preset field: {key}."),
+            Self::MissingField(field) => write!(formatter, "Missing preset field: {field}."),
             Self::UnsupportedConstant { field, expected } => {
                 write!(formatter, "Unsupported preset {field}; expected {expected}.")
             }
-            Self::InvalidDecimal(key) => {
-                write!(formatter, "Preset {key} must be an unsigned decimal integer.")
+            Self::InvalidDecimal(field) => {
+                write!(
+                    formatter,
+                    "Preset {field} must be an unsigned decimal integer."
+                )
             }
-            Self::IntegerRange(key) => {
-                write!(formatter, "Preset {key} is outside its integer range.")
+            Self::IntegerRange(field) => {
+                write!(formatter, "Preset {field} is outside its integer range.")
             }
-            Self::InvalidBoolean(key) => {
-                write!(formatter, "Preset {key} must be true or false.")
+            Self::InvalidBoolean(field) => {
+                write!(formatter, "Preset {field} must be true or false.")
             }
             Self::InvalidMask { expected } => {
                 write!(
@@ -175,96 +178,7 @@ impl From<PresetError> for String {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BiasSlot {
-    Pr,
-    Fo,
-    Hpf,
-    DiffOn,
-    Diff,
-    DiffOff,
-    Inv,
-    Refr,
-    Reqpuy,
-    Reqpux,
-    Sendreqpdy,
-    Unknown1,
-    Unknown2,
-}
-
-const BIAS_SLOTS: [BiasSlot; 13] = [
-    BiasSlot::Pr,
-    BiasSlot::Fo,
-    BiasSlot::Hpf,
-    BiasSlot::DiffOn,
-    BiasSlot::Diff,
-    BiasSlot::DiffOff,
-    BiasSlot::Inv,
-    BiasSlot::Refr,
-    BiasSlot::Reqpuy,
-    BiasSlot::Reqpux,
-    BiasSlot::Sendreqpdy,
-    BiasSlot::Unknown1,
-    BiasSlot::Unknown2,
-];
-
-impl BiasSlot {
-    const fn key(self) -> &'static str {
-        match self {
-            Self::Pr => "biases.pr",
-            Self::Fo => "biases.fo",
-            Self::Hpf => "biases.hpf",
-            Self::DiffOn => "biases.diff_on",
-            Self::Diff => "biases.diff",
-            Self::DiffOff => "biases.diff_off",
-            Self::Inv => "biases.inv",
-            Self::Refr => "biases.refr",
-            Self::Reqpuy => "biases.reqpuy",
-            Self::Reqpux => "biases.reqpux",
-            Self::Sendreqpdy => "biases.sendreqpdy",
-            Self::Unknown1 => "biases.unknown_1",
-            Self::Unknown2 => "biases.unknown_2",
-        }
-    }
-
-    fn get(self, biases: &Biases) -> i16 {
-        match self {
-            Self::Pr => biases.pr,
-            Self::Fo => biases.fo,
-            Self::Hpf => biases.hpf,
-            Self::DiffOn => biases.diff_on,
-            Self::Diff => biases.diff,
-            Self::DiffOff => biases.diff_off,
-            Self::Inv => biases.inv,
-            Self::Refr => biases.refr,
-            Self::Reqpuy => biases.reqpuy,
-            Self::Reqpux => biases.reqpux,
-            Self::Sendreqpdy => biases.sendreqpdy,
-            Self::Unknown1 => biases.unknown_1,
-            Self::Unknown2 => biases.unknown_2,
-        }
-    }
-
-    fn set(self, biases: &mut Biases, value: i16) {
-        match self {
-            Self::Pr => biases.pr = value,
-            Self::Fo => biases.fo = value,
-            Self::Hpf => biases.hpf = value,
-            Self::DiffOn => biases.diff_on = value,
-            Self::Diff => biases.diff = value,
-            Self::DiffOff => biases.diff_off = value,
-            Self::Inv => biases.inv = value,
-            Self::Refr => biases.refr = value,
-            Self::Reqpuy => biases.reqpuy = value,
-            Self::Reqpux => biases.reqpux = value,
-            Self::Sendreqpdy => biases.sendreqpdy = value,
-            Self::Unknown1 => biases.unknown_1 = value,
-            Self::Unknown2 => biases.unknown_2 = value,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PresetField {
+pub enum PresetField {
     Format,
     SchemaVersion,
     Name,
@@ -273,7 +187,7 @@ enum PresetField {
     DriverModel,
     ValueOrigin,
     HardwareVerification,
-    Bias(BiasSlot),
+    Bias(BiasField),
     XMask,
     YMask,
     PixelMask,
@@ -286,63 +200,196 @@ enum PresetField {
     RateLimiterMaximumEventsPerPeriod,
 }
 
-const PRESET_SCHEMA: [PresetField; 31] = [
-    PresetField::Format,
-    PresetField::SchemaVersion,
-    PresetField::Name,
-    PresetField::DriverName,
-    PresetField::DriverVersion,
-    PresetField::DriverModel,
-    PresetField::ValueOrigin,
-    PresetField::HardwareVerification,
-    PresetField::Bias(BiasSlot::Pr),
-    PresetField::Bias(BiasSlot::Fo),
-    PresetField::Bias(BiasSlot::Hpf),
-    PresetField::Bias(BiasSlot::DiffOn),
-    PresetField::Bias(BiasSlot::Diff),
-    PresetField::Bias(BiasSlot::DiffOff),
-    PresetField::Bias(BiasSlot::Inv),
-    PresetField::Bias(BiasSlot::Refr),
-    PresetField::Bias(BiasSlot::Reqpuy),
-    PresetField::Bias(BiasSlot::Reqpux),
-    PresetField::Bias(BiasSlot::Sendreqpdy),
-    PresetField::Bias(BiasSlot::Unknown1),
-    PresetField::Bias(BiasSlot::Unknown2),
-    PresetField::XMask,
-    PresetField::YMask,
-    PresetField::PixelMask,
-    PresetField::MaskIntersectionOnly,
-    PresetField::EnableExternalTrigger,
-    PresetField::EnableOutput,
-    PresetField::Clock,
-    PresetField::RateLimiter,
-    PresetField::RateLimiterReferencePeriodUs,
-    PresetField::RateLimiterMaximumEventsPerPeriod,
-];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresetFieldKey {
+    Static(&'static str),
+    Bias(BiasField),
+}
+
+impl PresetFieldKey {
+    fn matches(self, key: &str) -> bool {
+        match self {
+            Self::Static(expected) => key == expected,
+            Self::Bias(field) => key
+                .strip_prefix(BIAS_PREFIX)
+                .is_some_and(|name| name == field.name()),
+        }
+    }
+
+    fn write(self, text: &mut String) {
+        match self {
+            Self::Static(key) => text.push_str(key),
+            Self::Bias(field) => {
+                text.push_str(BIAS_PREFIX);
+                text.push_str(field.name());
+            }
+        }
+    }
+}
+
+impl fmt::Display for PresetFieldKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Static(key) => formatter.write_str(key),
+            Self::Bias(field) => write!(formatter, "{BIAS_PREFIX}{}", field.name()),
+        }
+    }
+}
 
 impl PresetField {
-    const fn key(self) -> &'static str {
+    const fn key(self) -> PresetFieldKey {
         match self {
-            Self::Format => "format",
-            Self::SchemaVersion => "schema_version",
-            Self::Name => "name",
-            Self::DriverName => "driver.name",
-            Self::DriverVersion => "driver.version",
-            Self::DriverModel => "driver.model",
-            Self::ValueOrigin => "value_origin",
-            Self::HardwareVerification => "hardware_verification",
-            Self::Bias(slot) => slot.key(),
-            Self::XMask => "x_mask",
-            Self::YMask => "y_mask",
-            Self::PixelMask => "pixel_mask",
-            Self::MaskIntersectionOnly => "mask_intersection_only",
-            Self::EnableExternalTrigger => "enable_external_trigger",
-            Self::EnableOutput => "enable_output",
-            Self::Clock => "clock",
-            Self::RateLimiter => "rate_limiter",
-            Self::RateLimiterReferencePeriodUs => "rate_limiter.reference_period_us",
-            Self::RateLimiterMaximumEventsPerPeriod => "rate_limiter.maximum_events_per_period",
+            Self::Format => PresetFieldKey::Static("format"),
+            Self::SchemaVersion => PresetFieldKey::Static("schema_version"),
+            Self::Name => PresetFieldKey::Static("name"),
+            Self::DriverName => PresetFieldKey::Static("driver.name"),
+            Self::DriverVersion => PresetFieldKey::Static("driver.version"),
+            Self::DriverModel => PresetFieldKey::Static("driver.model"),
+            Self::ValueOrigin => PresetFieldKey::Static("value_origin"),
+            Self::HardwareVerification => PresetFieldKey::Static("hardware_verification"),
+            Self::Bias(field) => PresetFieldKey::Bias(field),
+            Self::XMask => PresetFieldKey::Static("x_mask"),
+            Self::YMask => PresetFieldKey::Static("y_mask"),
+            Self::PixelMask => PresetFieldKey::Static("pixel_mask"),
+            Self::MaskIntersectionOnly => PresetFieldKey::Static("mask_intersection_only"),
+            Self::EnableExternalTrigger => PresetFieldKey::Static("enable_external_trigger"),
+            Self::EnableOutput => PresetFieldKey::Static("enable_output"),
+            Self::Clock => PresetFieldKey::Static("clock"),
+            Self::RateLimiter => PresetFieldKey::Static("rate_limiter"),
+            Self::RateLimiterReferencePeriodUs => {
+                PresetFieldKey::Static("rate_limiter.reference_period_us")
+            }
+            Self::RateLimiterMaximumEventsPerPeriod => {
+                PresetFieldKey::Static("rate_limiter.maximum_events_per_period")
+            }
         }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Format => 0,
+            Self::SchemaVersion => 1,
+            Self::Name => 2,
+            Self::DriverName => 3,
+            Self::DriverVersion => 4,
+            Self::DriverModel => 5,
+            Self::ValueOrigin => 6,
+            Self::HardwareVerification => 7,
+            Self::Bias(BiasField::Pr) => 8,
+            Self::Bias(BiasField::Fo) => 9,
+            Self::Bias(BiasField::Hpf) => 10,
+            Self::Bias(BiasField::DiffOn) => 11,
+            Self::Bias(BiasField::Diff) => 12,
+            Self::Bias(BiasField::DiffOff) => 13,
+            Self::Bias(BiasField::Inv) => 14,
+            Self::Bias(BiasField::Refr) => 15,
+            Self::Bias(BiasField::Reqpuy) => 16,
+            Self::Bias(BiasField::Reqpux) => 17,
+            Self::Bias(BiasField::Sendreqpdy) => 18,
+            Self::Bias(BiasField::Unknown1) => 19,
+            Self::Bias(BiasField::Unknown2) => 20,
+            Self::XMask => 21,
+            Self::YMask => 22,
+            Self::PixelMask => 23,
+            Self::MaskIntersectionOnly => 24,
+            Self::EnableExternalTrigger => 25,
+            Self::EnableOutput => 26,
+            Self::Clock => 27,
+            Self::RateLimiter => 28,
+            Self::RateLimiterReferencePeriodUs => 29,
+            Self::RateLimiterMaximumEventsPerPeriod => 30,
+        }
+    }
+
+    fn parse_key(key: &str) -> Option<Self> {
+        PRESET_SCHEMA
+            .fields
+            .into_iter()
+            .find(|field| field.key().matches(key))
+    }
+}
+
+impl fmt::Display for PresetField {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.key())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PresetSchema {
+    version: u16,
+    fields: [PresetField; 31],
+}
+
+const PRESET_SCHEMA: PresetSchema = PresetSchema {
+    version: 1,
+    fields: [
+        PresetField::Format,
+        PresetField::SchemaVersion,
+        PresetField::Name,
+        PresetField::DriverName,
+        PresetField::DriverVersion,
+        PresetField::DriverModel,
+        PresetField::ValueOrigin,
+        PresetField::HardwareVerification,
+        PresetField::Bias(BiasField::Pr),
+        PresetField::Bias(BiasField::Fo),
+        PresetField::Bias(BiasField::Hpf),
+        PresetField::Bias(BiasField::DiffOn),
+        PresetField::Bias(BiasField::Diff),
+        PresetField::Bias(BiasField::DiffOff),
+        PresetField::Bias(BiasField::Inv),
+        PresetField::Bias(BiasField::Refr),
+        PresetField::Bias(BiasField::Reqpuy),
+        PresetField::Bias(BiasField::Reqpux),
+        PresetField::Bias(BiasField::Sendreqpdy),
+        PresetField::Bias(BiasField::Unknown1),
+        PresetField::Bias(BiasField::Unknown2),
+        PresetField::XMask,
+        PresetField::YMask,
+        PresetField::PixelMask,
+        PresetField::MaskIntersectionOnly,
+        PresetField::EnableExternalTrigger,
+        PresetField::EnableOutput,
+        PresetField::Clock,
+        PresetField::RateLimiter,
+        PresetField::RateLimiterReferencePeriodUs,
+        PresetField::RateLimiterMaximumEventsPerPeriod,
+    ],
+};
+
+const MAX_PRESET_FIELDS: usize = PRESET_SCHEMA.fields.len();
+
+struct DecodedFields<'a> {
+    values: [Option<&'a str>; MAX_PRESET_FIELDS],
+    unknown: bool,
+}
+
+impl<'a> DecodedFields<'a> {
+    fn new() -> Self {
+        Self {
+            values: [None; MAX_PRESET_FIELDS],
+            unknown: false,
+        }
+    }
+
+    fn insert(&mut self, field: PresetField, value: &'a str) -> bool {
+        let slot = &mut self.values[field.index()];
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(value);
+        true
+    }
+
+    fn take(&mut self, field: PresetField) -> Result<&'a str, PresetError> {
+        self.values[field.index()]
+            .take()
+            .ok_or(PresetError::MissingField(field))
+    }
+
+    fn has_remaining(&self) -> bool {
+        self.unknown || self.values.iter().any(Option::is_some)
     }
 }
 
@@ -424,17 +471,17 @@ impl SensorPreset {
         validate_configuration(&self.configuration)?;
         let configuration = &self.configuration;
         let mut text = String::new();
-        for field in PRESET_SCHEMA {
+        for field in PRESET_SCHEMA.fields {
             let value = match field {
                 PresetField::Format => FORMAT.to_owned(),
-                PresetField::SchemaVersion => SCHEMA_VERSION.to_owned(),
+                PresetField::SchemaVersion => PRESET_SCHEMA.version.to_string(),
                 PresetField::Name => self.name.clone(),
                 PresetField::DriverName => self.driver.name.clone(),
                 PresetField::DriverVersion => self.driver.version.clone(),
                 PresetField::DriverModel => self.driver.model.clone(),
                 PresetField::ValueOrigin => VALUE_ORIGIN.to_owned(),
                 PresetField::HardwareVerification => VERIFICATION.to_owned(),
-                PresetField::Bias(slot) => slot.get(&configuration.biases).to_string(),
+                PresetField::Bias(bias) => bias.value(&configuration.biases).to_string(),
                 PresetField::XMask => encode_mask(&configuration.x_mask),
                 PresetField::YMask => encode_mask(&configuration.y_mask),
                 PresetField::PixelMask => encode_mask(&configuration.pixel_mask),
@@ -465,7 +512,7 @@ impl SensorPreset {
                     rate.maximum_events_per_period.to_string()
                 }
             };
-            text.push_str(field.key());
+            field.key().write(&mut text);
             text.push('=');
             text.push_str(&value);
             text.push('\n');
@@ -481,18 +528,31 @@ impl SensorPreset {
             return Err(PresetError::TooLarge);
         }
         let text = std::str::from_utf8(bytes).map_err(|_| PresetError::NotUtf8)?;
-        let mut fields = BTreeMap::new();
-        for line in text.lines() {
-            let (key, value) = line.split_once('=').ok_or(PresetError::MalformedLine)?;
-            if fields.len() >= MAX_PRESET_FIELDS || fields.insert(key, value).is_some() {
+        let mut fields = DecodedFields::new();
+        for (line_index, line) in text.lines().enumerate() {
+            if line_index >= MAX_PRESET_FIELDS {
                 return Err(PresetError::DuplicateOrTooManyFields);
+            }
+            let (key, value) = line.split_once('=').ok_or(PresetError::MalformedLine)?;
+            match PresetField::parse_key(key) {
+                Some(field) => {
+                    if !fields.insert(field, value) {
+                        return Err(PresetError::DuplicateOrTooManyFields);
+                    }
+                }
+                None => fields.unknown = true,
             }
         }
         let mut builder = PresetBuilder::default();
-        for field in PRESET_SCHEMA {
+        for field in PRESET_SCHEMA.fields {
             match field {
                 PresetField::Format => require(&mut fields, field, FORMAT)?,
-                PresetField::SchemaVersion => require(&mut fields, field, SCHEMA_VERSION)?,
+                PresetField::SchemaVersion => {
+                    let expected = PRESET_SCHEMA.version.to_string();
+                    if take(&mut fields, field)? != expected.as_str() {
+                        return Err(PresetError::UnsupportedConstant { field, expected });
+                    }
+                }
                 PresetField::Name => {
                     builder.name = Some(take(&mut fields, field)?.to_owned());
                 }
@@ -509,9 +569,9 @@ impl SensorPreset {
                 PresetField::HardwareVerification => {
                     require(&mut fields, field, VERIFICATION)?;
                 }
-                PresetField::Bias(slot) => {
+                PresetField::Bias(bias) => {
                     let value = number::<i16>(&mut fields, field)?;
-                    slot.set(&mut builder.configuration.biases, value);
+                    bias.set(&mut builder.configuration.biases, value);
                 }
                 PresetField::XMask => {
                     builder.configuration.x_mask =
@@ -556,7 +616,7 @@ impl SensorPreset {
                     }
                     RateLimiterBuilder::Disabled => {}
                     RateLimiterBuilder::Unset => {
-                        return Err(PresetError::MissingField(field.key()));
+                        return Err(PresetError::MissingField(field));
                     }
                 },
                 PresetField::RateLimiterMaximumEventsPerPeriod => match &mut builder.rate_limiter {
@@ -568,24 +628,24 @@ impl SensorPreset {
                     }
                     RateLimiterBuilder::Disabled => {}
                     RateLimiterBuilder::Unset => {
-                        return Err(PresetError::MissingField(field.key()));
+                        return Err(PresetError::MissingField(field));
                     }
                 },
             }
         }
-        if !fields.is_empty() {
+        if fields.has_remaining() {
             return Err(PresetError::UnknownOrInapplicableFields);
         }
         let driver = PresetDriver {
             name: builder
                 .driver_name
-                .ok_or(PresetError::MissingField(PresetField::DriverName.key()))?,
+                .ok_or(PresetError::MissingField(PresetField::DriverName))?,
             version: builder
                 .driver_version
-                .ok_or(PresetError::MissingField(PresetField::DriverVersion.key()))?,
+                .ok_or(PresetError::MissingField(PresetField::DriverVersion))?,
             model: builder
                 .driver_model
-                .ok_or(PresetError::MissingField(PresetField::DriverModel.key()))?,
+                .ok_or(PresetError::MissingField(PresetField::DriverModel))?,
         };
         if driver != *expected_driver {
             return Err(PresetError::DriverProfileMismatch);
@@ -597,19 +657,19 @@ impl SensorPreset {
                 maximum_events_per_period,
             } => Some(RateLimiter {
                 reference_period_us: reference_period_us.ok_or(PresetError::MissingField(
-                    PresetField::RateLimiterReferencePeriodUs.key(),
+                    PresetField::RateLimiterReferencePeriodUs,
                 ))?,
                 maximum_events_per_period: maximum_events_per_period.ok_or(
-                    PresetError::MissingField(PresetField::RateLimiterMaximumEventsPerPeriod.key()),
+                    PresetError::MissingField(PresetField::RateLimiterMaximumEventsPerPeriod),
                 )?,
             }),
             RateLimiterBuilder::Unset => {
-                return Err(PresetError::MissingField(PresetField::RateLimiter.key()));
+                return Err(PresetError::MissingField(PresetField::RateLimiter));
             }
         };
         let name = builder
             .name
-            .ok_or(PresetError::MissingField(PresetField::Name.key()))?;
+            .ok_or(PresetError::MissingField(PresetField::Name))?;
         Self::from_draft(name, driver, builder.configuration)
     }
 }
@@ -674,8 +734,8 @@ fn validate_name(name: &str) -> Result<(), PresetError> {
 fn validate_configuration(config: &DeviceSensorConfiguration) -> Result<(), PresetError> {
     configuration::validate_sensor_configuration(config, None)
         .map_err(PresetError::Configuration)?;
-    for slot in BIAS_SLOTS {
-        if !(MIN_BIAS_REGISTER..=MAX_BIAS_REGISTER).contains(&slot.get(&config.biases)) {
+    for field in BiasField::ALL {
+        if !(MIN_BIAS_REGISTER..=MAX_BIAS_REGISTER).contains(&field.value(&config.biases)) {
             return Err(PresetError::BiasRegisterOutOfRange);
         }
     }
@@ -692,49 +752,43 @@ fn validate_configuration(config: &DeviceSensorConfiguration) -> Result<(), Pres
     Ok(())
 }
 
-fn take<'a>(
-    fields: &mut BTreeMap<&'a str, &'a str>,
-    field: PresetField,
-) -> Result<&'a str, PresetError> {
-    let key = field.key();
-    fields.remove(key).ok_or(PresetError::MissingField(key))
+fn take<'a>(fields: &mut DecodedFields<'a>, field: PresetField) -> Result<&'a str, PresetError> {
+    fields.take(field)
 }
 
 fn require<'a>(
-    fields: &mut BTreeMap<&'a str, &'a str>,
+    fields: &mut DecodedFields<'a>,
     field: PresetField,
-    expected: &'static str,
+    expected: &str,
 ) -> Result<(), PresetError> {
     if take(fields, field)? != expected {
         return Err(PresetError::UnsupportedConstant {
-            field: field.key(),
-            expected,
+            field,
+            expected: expected.to_owned(),
         });
     }
     Ok(())
 }
 
 fn number<'a, T: std::str::FromStr>(
-    fields: &mut BTreeMap<&'a str, &'a str>,
+    fields: &mut DecodedFields<'a>,
     field: PresetField,
 ) -> Result<T, PresetError> {
     let value = take(fields, field)?;
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(PresetError::InvalidDecimal(field.key()));
+        return Err(PresetError::InvalidDecimal(field));
     }
-    value
-        .parse()
-        .map_err(|_| PresetError::IntegerRange(field.key()))
+    match value.parse() {
+        Ok(parsed) => Ok(parsed),
+        Err(_) => Err(PresetError::IntegerRange(field)),
+    }
 }
 
-fn boolean<'a>(
-    fields: &mut BTreeMap<&'a str, &'a str>,
-    field: PresetField,
-) -> Result<bool, PresetError> {
+fn boolean<'a>(fields: &mut DecodedFields<'a>, field: PresetField) -> Result<bool, PresetError> {
     match take(fields, field)? {
         "true" => Ok(true),
         "false" => Ok(false),
-        _ => Err(PresetError::InvalidBoolean(field.key())),
+        _ => Err(PresetError::InvalidBoolean(field)),
     }
 }
 

@@ -41,6 +41,7 @@ fn named_preset_round_trip_preserves_exact_integers_and_draft_provenance() {
     ));
     assert!(text.contains("18446744073709551615"));
     assert!(text.contains("rate_limiter.reference_period_us=200\n"));
+    assert_eq!(text.lines().count(), MAX_PRESET_FIELDS);
     let loaded = load(&path, &driver()).unwrap();
     assert_eq!(saved, loaded);
     assert_eq!(loaded.configuration(), &original);
@@ -232,5 +233,59 @@ fn preset_driver_requires_exact_native_camera_profile() {
     assert_eq!(
         PresetDriver::from_capabilities(&capabilities),
         Err(PresetError::DriverProfileMismatch)
+    );
+}
+
+#[test]
+fn preset_schema_table_derives_field_count_and_parses_keys_once() {
+    assert_eq!(MAX_PRESET_FIELDS, PRESET_SCHEMA.fields.len());
+    for (index, field) in PRESET_SCHEMA.fields.into_iter().enumerate() {
+        assert_eq!(field.index(), index);
+        assert_eq!(PresetField::parse_key(&field.to_string()), Some(field));
+    }
+    assert_eq!(
+        PresetField::parse_key("schema_version"),
+        Some(PresetField::SchemaVersion)
+    );
+    for bias in configuration::BiasField::ALL {
+        let field = PresetField::Bias(bias);
+        assert_eq!(
+            PresetField::parse_key(&format!("biases.{}", bias.name())),
+            Some(field)
+        );
+    }
+}
+
+#[test]
+fn preset_decode_reports_typed_field_and_schema_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Typed errors.sensor-preset");
+    save_new(&path, driver(), sensor_configuration()).unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+    fs::write(
+        &path,
+        original.replace("biases.diff_on=42", "biases.diff_on=two"),
+    )
+    .unwrap();
+    assert_eq!(
+        load(&path, &driver()).unwrap_err(),
+        PresetError::InvalidDecimal(PresetField::Bias(configuration::BiasField::DiffOn))
+    );
+    fs::write(
+        &path,
+        original.replace("schema_version=1", "schema_version=2"),
+    )
+    .unwrap();
+    assert_eq!(
+        load(&path, &driver()).unwrap_err(),
+        PresetError::UnsupportedConstant {
+            field: PresetField::SchemaVersion,
+            expected: PRESET_SCHEMA.version.to_string(),
+        }
+    );
+    fs::write(&path, original.replace("biases.fo=0\n", "")).unwrap();
+    assert_eq!(
+        load(&path, &driver()).unwrap_err(),
+        PresetError::MissingField(PresetField::Bias(configuration::BiasField::Fo))
     );
 }

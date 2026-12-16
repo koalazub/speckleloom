@@ -26,10 +26,10 @@ mod recording_context_model;
 pub use recording_context_model::NoticeCategory;
 use recording_context_model::{
     Anchor, BiasEvidence, CALIBRATION_CHOICES, ChoiceAction, ChoiceGroup, ContextDraft,
-    EDITOR_BLOCKS, EditorBlock, EvidenceRow, EvidenceSection, Field, FieldIssue, INTENT_CHOICES,
-    LOADING_CHOICES, SectionId, ValueState, admitted_sections, anchor_index, bias_cell,
-    calibration_label, completeness, draft_value_display, evidence_text, inspection_sections,
-    intent_label, loading_label, unit_label,
+    EDITOR_BLOCKS, EditorBlock, EvidenceRow, EvidenceSection, Field, FieldIssue, FieldPresentation,
+    INTENT_CHOICES, LOADING_CHOICES, SectionId, ValueState, admitted_sections, anchor_index,
+    bias_cell, calibration_label, completeness, draft_value_display, evidence_text,
+    inspection_sections, intent_label, loading_label, unit_label,
 };
 pub use recording_context_model::{
     CompletionEvidence, ProvenanceNotice, RecordingProvenance, ValidationEvidence,
@@ -104,30 +104,12 @@ impl StateFocus {
 }
 
 struct FieldInputs {
-    skin_sample: FieldInput,
-    drift_rate: FieldInput,
-    contact_force: FieldInput,
-    contact_timing: FieldInput,
-    calibration_reference: FieldInput,
-    reference_channel: FieldInput,
-    rig_identity: FieldInput,
-    profile_identity: FieldInput,
-    profile_sha256: FieldInput,
+    entries: [FieldInput; Field::COUNT],
 }
 
 impl FieldInputs {
     fn get(&self, field: Field) -> &FieldInput {
-        match field {
-            Field::Skin => &self.skin_sample,
-            Field::Drift => &self.drift_rate,
-            Field::Force => &self.contact_force,
-            Field::Timing => &self.contact_timing,
-            Field::Calibration => &self.calibration_reference,
-            Field::Reference => &self.reference_channel,
-            Field::Rig => &self.rig_identity,
-            Field::Profile => &self.profile_identity,
-            Field::Hash => &self.profile_sha256,
-        }
+        &self.entries[field.index()]
     }
 }
 
@@ -314,78 +296,17 @@ impl RecordingContextWindow {
             }),
         ];
         let fields = FieldInputs {
-            skin_sample: Self::build_field_input(
-                Field::Skin,
-                draft.value(Field::Skin).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            drift_rate: Self::build_field_input(
-                Field::Drift,
-                draft.value(Field::Drift).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            contact_force: Self::build_field_input(
-                Field::Force,
-                draft.value(Field::Force).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            contact_timing: Self::build_field_input(
-                Field::Timing,
-                draft.value(Field::Timing).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            calibration_reference: Self::build_field_input(
-                Field::Calibration,
-                draft.value(Field::Calibration).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            reference_channel: Self::build_field_input(
-                Field::Reference,
-                draft.value(Field::Reference).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            rig_identity: Self::build_field_input(
-                Field::Rig,
-                draft.value(Field::Rig).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            profile_identity: Self::build_field_input(
-                Field::Profile,
-                draft.value(Field::Profile).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
-            profile_sha256: Self::build_field_input(
-                Field::Hash,
-                draft.value(Field::Hash).text.clone(),
-                window,
-                cx,
-                &scroll,
-                &mut observers,
-            ),
+            entries: std::array::from_fn(|index| {
+                let field = Field::ALL[index];
+                Self::build_field_input(
+                    field,
+                    draft.value(field).text.clone(),
+                    window,
+                    cx,
+                    &scroll,
+                    &mut observers,
+                )
+            }),
         };
         let choice_focus = ChoiceFocus {
             intent: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
@@ -847,7 +768,7 @@ impl RecordingContextWindow {
         let draft = self.collect_draft(cx);
         let (declaration, detail) = match draft.context() {
             Ok(context) => {
-                let missing = context.missing_research_fields();
+                let missing = context.missing_research_context_fields();
                 let declaration = if context.intent == RecordingIntent::ResearchDeclared {
                     if missing.is_empty() {
                         "All context fields are accounted for.".to_string()
@@ -1770,7 +1691,9 @@ fn window_options(title: &'static str, cx: &App) -> WindowOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use native_stream_types::recording_context::{ContextQuantity, ContextValue, LoadingMode};
+    use native_stream_types::recording_context::{
+        ContextQuantity, ContextValue, LoadingMode, QuantityField, TextField,
+    };
     use std::path::PathBuf;
 
     fn display(visible_width: u32, visible_height: u32) -> DisplayCapabilities {
@@ -1945,7 +1868,7 @@ mod tests {
             view.read_with(window_cx, |view, _| view.draft.intent),
             RecordingIntent::ResearchDeclared
         );
-        expand_field(window_cx, &view, Field::Skin);
+        expand_field(window_cx, &view, Field::Text(TextField::SkinSample));
         click(window_cx, "context-skin_sample-state-2");
         window_cx
             .update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("試料 🧪".into())));
@@ -1957,16 +1880,19 @@ mod tests {
         );
         window_cx.update(|window, app| {
             view.update(app, |view, cx| {
-                view.fields.get(Field::Skin).input.update(cx, |input, cx| {
-                    gpui::EntityInputHandler::replace_and_mark_text_in_range(
-                        input,
-                        Some(0..5),
-                        "仮",
-                        Some(0..1),
-                        window,
-                        cx,
-                    );
-                });
+                view.fields
+                    .get(Field::Text(TextField::SkinSample))
+                    .input
+                    .update(cx, |input, cx| {
+                        gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                            input,
+                            Some(0..5),
+                            "仮",
+                            Some(0..1),
+                            window,
+                            cx,
+                        );
+                    });
             })
         });
         keys(window_cx, "cmd-enter");
@@ -1979,24 +1905,31 @@ mod tests {
         }));
         window_cx.update(|window, app| {
             view.update(app, |view, cx| {
-                view.fields.get(Field::Skin).input.update(cx, |input, cx| {
-                    gpui::EntityInputHandler::replace_text_in_range(
-                        input,
-                        None,
-                        "試料 🧪",
-                        window,
-                        cx,
-                    );
-                });
+                view.fields
+                    .get(Field::Text(TextField::SkinSample))
+                    .input
+                    .update(cx, |input, cx| {
+                        gpui::EntityInputHandler::replace_text_in_range(
+                            input,
+                            None,
+                            "試料 🧪",
+                            window,
+                            cx,
+                        );
+                    });
             })
         });
-        expand_field(window_cx, &view, Field::Force);
+        expand_field(
+            window_cx,
+            &view,
+            Field::Quantity(QuantityField::ContactForce),
+        );
         click(window_cx, "context-contact_force-state-2");
         window_cx.simulate_input("bad-number");
         keys(window_cx, "cmd-enter");
         assert_eq!(
             view.read_with(window_cx, |view, _| view.issues[0].field),
-            Field::Force
+            Field::Quantity(QuantityField::ContactForce)
         );
         assert_eq!(
             supervisor.snapshot().recording_context.contact_force,
@@ -2013,13 +1946,17 @@ mod tests {
                 unit: ContextUnit::RawCounts
             })
         );
-        expand_field(window_cx, &view, Field::Timing);
+        expand_field(
+            window_cx,
+            &view,
+            Field::Quantity(QuantityField::ContactTiming),
+        );
         click(window_cx, "context-contact_timing-state-1");
         click(window_cx, "context-save");
         let saved = supervisor.snapshot().recording_context;
         assert_eq!(saved.contact_timing, ContextValue::NotApplicable);
         assert_eq!(saved.drift_rate, ContextValue::Unknown);
-        expand_field(window_cx, &view, Field::Skin);
+        expand_field(window_cx, &view, Field::Text(TextField::SkinSample));
         click(window_cx, "context-skin_sample-state-2");
         keys(window_cx, "cmd-a");
         window_cx.simulate_input("next synthetic fixture Ω");
@@ -2086,7 +2023,7 @@ mod tests {
         assert_eq!(
             view.read_with(window_cx, |view, app| view
                 .fields
-                .get(Field::Skin)
+                .get(Field::Text(TextField::SkinSample))
                 .input
                 .read(app)
                 .text()
@@ -2195,7 +2132,7 @@ mod tests {
             LoadingMode::NotApplicable
         );
 
-        expand_field(window_cx, &view, Field::Skin);
+        expand_field(window_cx, &view, Field::Text(TextField::SkinSample));
         click(window_cx, "context-skin_sample-state-2");
         keys(window_cx, "cmd-a");
         window_cx.simulate_input("keyboard sample");
@@ -2209,7 +2146,11 @@ mod tests {
         );
         assert!(!view.read_with(window_cx, |view, cx| view.draft_differs(cx)));
 
-        expand_field(window_cx, &view, Field::Force);
+        expand_field(
+            window_cx,
+            &view,
+            Field::Quantity(QuantityField::ContactForce),
+        );
         click(window_cx, "context-contact_force-state-2");
         window_cx.simulate_input("bad-number");
         window_cx.update(|window, app| {
@@ -2218,20 +2159,27 @@ mod tests {
         keys(window_cx, "enter");
         assert_eq!(
             view.read_with(window_cx, |view, _| view.issues[0].field),
-            Field::Force
+            Field::Quantity(QuantityField::ContactForce)
         );
 
         window_cx.update(|window, app| {
             view.update(app, |view, cx| {
                 window.focus(
-                    &view.fields.get(Field::Force).state_focus.not_applicable,
+                    &view
+                        .fields
+                        .get(Field::Quantity(QuantityField::ContactForce))
+                        .state_focus
+                        .not_applicable,
                     cx,
                 )
             });
         });
         keys(window_cx, "space");
         assert_eq!(
-            view.read_with(window_cx, |view, _| view.draft.value(Field::Force).state),
+            view.read_with(window_cx, |view, _| view
+                .draft
+                .value(Field::Quantity(QuantityField::ContactForce))
+                .state),
             ValueState::NotApplicable
         );
         window_cx.update(|window, app| {
@@ -2303,7 +2251,7 @@ mod tests {
         let worker = supervisor.clone();
         let (view, window_cx) =
             cx.add_window_view(move |window, cx| RecordingContextWindow::new(worker, window, cx));
-        expand_field(window_cx, &view, Field::Skin);
+        expand_field(window_cx, &view, Field::Text(TextField::SkinSample));
         click(window_cx, "context-skin_sample-state-2");
         keys(window_cx, "cmd-a");
         window_cx.simulate_input("unsaved sample");
@@ -2322,7 +2270,7 @@ mod tests {
         assert_eq!(
             view.read_with(window_cx, |view, cx| view
                 .fields
-                .get(Field::Skin)
+                .get(Field::Text(TextField::SkinSample))
                 .input
                 .read(cx)
                 .text()

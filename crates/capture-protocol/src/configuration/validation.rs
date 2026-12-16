@@ -85,6 +85,10 @@ impl BiasField {
             .find(|field| field.attribute_number() == number)
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| field.name() == name)
+    }
+
     pub const fn value(self, biases: &crate::configuration::Biases) -> i16 {
         match self {
             Self::Pr => biases.pr,
@@ -100,6 +104,24 @@ impl BiasField {
             Self::Sendreqpdy => biases.sendreqpdy,
             Self::Unknown1 => biases.unknown_1,
             Self::Unknown2 => biases.unknown_2,
+        }
+    }
+
+    pub const fn set(self, biases: &mut crate::configuration::Biases, value: i16) {
+        match self {
+            Self::Pr => biases.pr = value,
+            Self::Fo => biases.fo = value,
+            Self::Hpf => biases.hpf = value,
+            Self::DiffOn => biases.diff_on = value,
+            Self::Diff => biases.diff = value,
+            Self::DiffOff => biases.diff_off = value,
+            Self::Inv => biases.inv = value,
+            Self::Refr => biases.refr = value,
+            Self::Reqpuy => biases.reqpuy = value,
+            Self::Reqpux => biases.reqpux = value,
+            Self::Sendreqpdy => biases.sendreqpdy = value,
+            Self::Unknown1 => biases.unknown_1 = value,
+            Self::Unknown2 => biases.unknown_2 = value,
         }
     }
 }

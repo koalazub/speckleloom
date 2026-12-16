@@ -138,33 +138,33 @@ pub(crate) fn encode_context<'a>(
     context
         .validate_checked()
         .map_err(RecordingContextCodecError::Context)?;
-    let skin_sample = encode_text(builder, &context.skin_sample);
-    let calibration_reference = encode_text(builder, &context.calibration_reference);
-    let reference_channel = encode_text(builder, &context.reference_channel);
-    let rig_identity = encode_text(builder, &context.rig_identity);
-    let profile_identity = encode_text(builder, &context.profile_identity);
-    let profile_sha256 = encode_text(builder, &context.profile_sha256);
-    let drift_rate = encode_quantity(builder, &context.drift_rate);
-    let contact_force = encode_quantity(builder, &context.contact_force);
-    let contact_timing = encode_quantity(builder, &context.contact_timing);
-    Ok(wire::RecordingContext::create(
-        builder,
-        &wire::RecordingContextArgs {
-            schema_version: CONTEXT_SCHEMA_VERSION,
-            intent: wire::RecordingIntent(context.intent as u8),
-            loading_mode: wire::LoadingMode(context.loading_mode as u8),
-            calibration_status: wire::CalibrationStatus(context.calibration_status as u8),
-            skin_sample: Some(skin_sample),
-            calibration_reference: Some(calibration_reference),
-            reference_channel: Some(reference_channel),
-            rig_identity: Some(rig_identity),
-            profile_identity: Some(profile_identity),
-            profile_sha256: Some(profile_sha256),
-            drift_rate: Some(drift_rate),
-            contact_force: Some(contact_force),
-            contact_timing: Some(contact_timing),
-        },
-    ))
+    let mut args = wire::RecordingContextArgs {
+        schema_version: CONTEXT_SCHEMA_VERSION,
+        intent: wire::RecordingIntent(context.intent as u8),
+        loading_mode: wire::LoadingMode(context.loading_mode as u8),
+        calibration_status: wire::CalibrationStatus(context.calibration_status as u8),
+        ..Default::default()
+    };
+    for field in TextField::ALL {
+        let encoded = encode_text(builder, field.value(context));
+        match field {
+            TextField::SkinSample => args.skin_sample = Some(encoded),
+            TextField::CalibrationReference => args.calibration_reference = Some(encoded),
+            TextField::ReferenceChannel => args.reference_channel = Some(encoded),
+            TextField::RigIdentity => args.rig_identity = Some(encoded),
+            TextField::ProfileIdentity => args.profile_identity = Some(encoded),
+            TextField::ProfileSha256 => args.profile_sha256 = Some(encoded),
+        }
+    }
+    for field in QuantityField::ALL {
+        let encoded = encode_quantity(builder, field.value(context));
+        match field {
+            QuantityField::DriftRate => args.drift_rate = Some(encoded),
+            QuantityField::ContactForce => args.contact_force = Some(encoded),
+            QuantityField::ContactTiming => args.contact_timing = Some(encoded),
+        }
+    }
+    Ok(wire::RecordingContext::create(builder, &args))
 }
 
 fn decode_text(
@@ -207,29 +207,54 @@ fn decode_quantity(
     }
 }
 
+fn wire_text_field<'a>(
+    context: wire::RecordingContext<'a>,
+    field: TextField,
+) -> wire::ContextText<'a> {
+    match field {
+        TextField::SkinSample => context.skin_sample(),
+        TextField::CalibrationReference => context.calibration_reference(),
+        TextField::ReferenceChannel => context.reference_channel(),
+        TextField::RigIdentity => context.rig_identity(),
+        TextField::ProfileIdentity => context.profile_identity(),
+        TextField::ProfileSha256 => context.profile_sha256(),
+    }
+}
+
+fn wire_quantity_field<'a>(
+    context: wire::RecordingContext<'a>,
+    field: QuantityField,
+) -> wire::ContextQuantity<'a> {
+    match field {
+        QuantityField::DriftRate => context.drift_rate(),
+        QuantityField::ContactForce => context.contact_force(),
+        QuantityField::ContactTiming => context.contact_timing(),
+    }
+}
+
 pub fn decode_context(
     context: wire::RecordingContext<'_>,
 ) -> Result<RecordingContext, RecordingContextCodecError> {
     if context.schema_version() != CONTEXT_SCHEMA_VERSION {
         return Err(RecordingContextCodecError::UnsupportedSchemaVersion);
     }
-    let decoded = RecordingContext {
+    let mut decoded = RecordingContext {
         intent: RecordingIntent::try_from(context.intent().0)
             .map_err(RecordingContextCodecError::Context)?,
         loading_mode: LoadingMode::try_from(context.loading_mode().0)
             .map_err(RecordingContextCodecError::Context)?,
         calibration_status: CalibrationStatus::try_from(context.calibration_status().0)
             .map_err(RecordingContextCodecError::Context)?,
-        skin_sample: decode_text(context.skin_sample())?,
-        calibration_reference: decode_text(context.calibration_reference())?,
-        reference_channel: decode_text(context.reference_channel())?,
-        rig_identity: decode_text(context.rig_identity())?,
-        profile_identity: decode_text(context.profile_identity())?,
-        profile_sha256: decode_text(context.profile_sha256())?,
-        drift_rate: decode_quantity(context.drift_rate())?,
-        contact_force: decode_quantity(context.contact_force())?,
-        contact_timing: decode_quantity(context.contact_timing())?,
+        ..Default::default()
     };
+    for field in TextField::ALL {
+        let value = decode_text(wire_text_field(context, field))?;
+        field.assign(&mut decoded, value);
+    }
+    for field in QuantityField::ALL {
+        let value = decode_quantity(wire_quantity_field(context, field))?;
+        field.assign(&mut decoded, value);
+    }
     decoded
         .validate_checked()
         .map_err(RecordingContextCodecError::Context)?;
@@ -356,6 +381,70 @@ mod tests {
         assert_eq!(
             command_context(command).unwrap(),
             RecordingContext::default()
+        );
+    }
+
+    #[test]
+    fn typed_recording_context_round_trips_every_descriptor_field() {
+        let mut context = RecordingContext {
+            intent: RecordingIntent::ResearchDeclared,
+            loading_mode: LoadingMode::Combined,
+            calibration_status: CalibrationStatus::OperatorDeclaredCalibrated,
+            ..Default::default()
+        };
+        for field in ContextField::ALL {
+            match field.descriptor() {
+                ContextFieldDescriptor::Text { field, .. } => {
+                    let value = if field.is_sha256() {
+                        "b".repeat(64)
+                    } else {
+                        format!("fixture-{}", field.key())
+                    };
+                    field.assign(&mut context, ContextValue::Known(value));
+                }
+                ContextFieldDescriptor::Quantity { field, units, .. } => {
+                    field.assign(
+                        &mut context,
+                        ContextValue::Known(ContextQuantity {
+                            value: 2.5,
+                            unit: units[0],
+                        }),
+                    );
+                }
+            }
+        }
+        let bytes = encode_start_recording("/recording.mcap", 50, &context).unwrap();
+        let envelope = wire::size_prefixed_root_as_envelope(&bytes).unwrap();
+        assert_eq!(
+            command_context(envelope.payload_as_command().unwrap()).unwrap(),
+            context
+        );
+        let mut builder = FlatBufferBuilder::new();
+        let text = wire::ContextText::create(&mut builder, &wire::ContextTextArgs::default());
+        let quantity =
+            wire::ContextQuantity::create(&mut builder, &wire::ContextQuantityArgs::default());
+        let invalid = wire::RecordingContext::create(
+            &mut builder,
+            &wire::RecordingContextArgs {
+                schema_version: CONTEXT_SCHEMA_VERSION + 1,
+                skin_sample: Some(text),
+                calibration_reference: Some(text),
+                reference_channel: Some(text),
+                rig_identity: Some(text),
+                profile_identity: Some(text),
+                profile_sha256: Some(text),
+                drift_rate: Some(quantity),
+                contact_force: Some(quantity),
+                contact_timing: Some(quantity),
+                ..Default::default()
+            },
+        );
+        builder.finish(invalid, None);
+        let invalid =
+            flatbuffers::root::<wire::RecordingContext<'_>>(builder.finished_data()).unwrap();
+        assert_eq!(
+            decode_context(invalid),
+            Err(RecordingContextCodecError::UnsupportedSchemaVersion)
         );
     }
 }

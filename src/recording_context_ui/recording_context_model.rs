@@ -2,8 +2,9 @@ use crate::capture_protocol::configuration::{Biases, ConfigurationState, DeviceC
 use crate::capture_protocol::wire;
 use crate::ui_design::{CountUnit, format_count};
 use native_stream_types::recording_context::{
-    CalibrationStatus, ContextQuantity, ContextUnit, ContextValue, LoadingMode,
-    MAX_CONTEXT_TEXT_BYTES, RecordingContext, RecordingIntent,
+    CalibrationStatus, ContextField, ContextFieldDescriptor, ContextQuantity, ContextUnit,
+    ContextValue, LoadingMode, MissingResearchField, QuantityField, RecordingContext,
+    RecordingIntent, TextField,
 };
 use std::path::PathBuf;
 
@@ -290,149 +291,109 @@ fn bounded_notice_text(text: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Field {
-    Skin,
-    Drift,
-    Force,
-    Timing,
-    Calibration,
-    Reference,
-    Rig,
-    Profile,
-    Hash,
+pub(super) type Field = ContextField;
+
+pub(super) trait FieldPresentation {
+    fn label(self) -> &'static str;
+    fn help(self) -> &'static str;
+    fn unknown_reason(self) -> &'static str;
+    fn not_applicable_reason(self) -> &'static str;
 }
 
-impl Field {
-    pub(super) const ALL: [Field; 9] = [
-        Field::Skin,
-        Field::Drift,
-        Field::Force,
-        Field::Timing,
-        Field::Calibration,
-        Field::Reference,
-        Field::Rig,
-        Field::Profile,
-        Field::Hash,
-    ];
-
-    pub(super) fn key(self) -> &'static str {
+impl FieldPresentation for Field {
+    fn label(self) -> &'static str {
         match self {
-            Self::Skin => "skin_sample",
-            Self::Drift => "drift_rate",
-            Self::Force => "contact_force",
-            Self::Timing => "contact_timing",
-            Self::Calibration => "calibration_reference",
-            Self::Reference => "reference_channel",
-            Self::Rig => "rig_identity",
-            Self::Profile => "profile_identity",
-            Self::Hash => "profile_sha256",
+            Self::Text(TextField::SkinSample) => "Skin sample",
+            Self::Quantity(QuantityField::DriftRate) => "Commanded drift rate",
+            Self::Quantity(QuantityField::ContactForce) => "Contact-force setting",
+            Self::Quantity(QuantityField::ContactTiming) => "Contact-timing setting",
+            Self::Text(TextField::CalibrationReference) => "Calibration reference",
+            Self::Text(TextField::ReferenceChannel) => "Reference channel",
+            Self::Text(TextField::RigIdentity) => "Rig identity",
+            Self::Text(TextField::ProfileIdentity) => "Profile identity",
+            Self::Text(TextField::ProfileSha256) => "Profile SHA-256",
         }
     }
 
-    pub(super) fn from_key(key: &str) -> Option<Self> {
-        match key {
-            "skin_sample" => Some(Self::Skin),
-            "drift_rate" => Some(Self::Drift),
-            "contact_force" => Some(Self::Force),
-            "contact_timing" => Some(Self::Timing),
-            "calibration_reference" => Some(Self::Calibration),
-            "reference_channel" => Some(Self::Reference),
-            "rig_identity" => Some(Self::Rig),
-            "profile_identity" => Some(Self::Profile),
-            "profile_sha256" => Some(Self::Hash),
-            _ => None,
-        }
-    }
-
-    pub(super) fn label(self) -> &'static str {
+    fn help(self) -> &'static str {
         match self {
-            Self::Skin => "Skin sample",
-            Self::Drift => "Commanded drift rate",
-            Self::Force => "Contact-force setting",
-            Self::Timing => "Contact-timing setting",
-            Self::Calibration => "Calibration reference",
-            Self::Reference => "Reference channel",
-            Self::Rig => "Rig identity",
-            Self::Profile => "Profile identity",
-            Self::Hash => "Profile SHA-256",
-        }
-    }
-
-    pub(super) fn help(self) -> &'static str {
-        match self {
-            Self::Skin => "Identify the sample used. Keep Unknown if it has not been identified.",
-            Self::Drift => {
+            Self::Text(TextField::SkinSample) => {
+                "Identify the sample used. Keep Unknown if it has not been identified."
+            }
+            Self::Quantity(QuantityField::DriftRate) => {
                 "Commanded setting, not measured drift. Choose a unit when supplying a number."
             }
-            Self::Force => "Commanded setting. Raw counts do not establish calibrated force.",
-            Self::Timing => {
+            Self::Quantity(QuantityField::ContactForce) => {
+                "Commanded setting. Raw counts do not establish calibrated force."
+            }
+            Self::Quantity(QuantityField::ContactTiming) => {
                 "Nonnegative commanded timing. This does not replace recorded sensor-clock trigger edges."
             }
-            Self::Calibration => {
+            Self::Text(TextField::CalibrationReference) => {
                 "Identify the calibration record. Required for operator-declared calibration."
             }
-            Self::Reference => {
+            Self::Text(TextField::ReferenceChannel) => {
                 "Identify the timing channel. Mark Not applicable when no contact or channel applies."
             }
-            Self::Rig => "Identify the rig configuration used for this recording.",
-            Self::Profile => "Identify the schedule or profile used. Include its path if known.",
-            Self::Hash => {
+            Self::Text(TextField::RigIdentity) => {
+                "Identify the rig configuration used for this recording."
+            }
+            Self::Text(TextField::ProfileIdentity) => {
+                "Identify the schedule or profile used. Include its path if known."
+            }
+            Self::Text(TextField::ProfileSha256) => {
                 "Supply the profile's 64-character lowercase SHA-256. No hash is inferred from its name."
             }
         }
     }
 
-    pub(super) fn units(self) -> &'static [ContextUnit] {
-        match self {
-            Self::Drift => &[
-                ContextUnit::MicrometersPerSecond,
-                ContextUnit::MillimetersPerSecond,
-                ContextUnit::NewtonsPerSecond,
-            ],
-            Self::Force => &[
-                ContextUnit::Newtons,
-                ContextUnit::Millinewtons,
-                ContextUnit::RawCounts,
-            ],
-            Self::Timing => &[
-                ContextUnit::Seconds,
-                ContextUnit::Milliseconds,
-                ContextUnit::Microseconds,
-            ],
-            _ => &[],
-        }
-    }
-
-    pub(super) fn is_quantity(self) -> bool {
-        !self.units().is_empty()
-    }
-
     fn unknown_reason(self) -> &'static str {
         match self {
-            Self::Skin => "No sample identity was declared.",
-            Self::Drift => "No commanded drift rate was declared.",
-            Self::Force => "No commanded contact-force setting was declared.",
-            Self::Timing => "No commanded contact-timing setting was declared.",
-            Self::Calibration => "No calibration record was identified.",
-            Self::Reference => "No reference timing channel was declared.",
-            Self::Rig => "No rig identity was declared.",
-            Self::Profile => "No profile identity was declared.",
-            Self::Hash => "No profile SHA-256 was declared.",
+            Self::Text(TextField::SkinSample) => "No sample identity was declared.",
+            Self::Quantity(QuantityField::DriftRate) => "No commanded drift rate was declared.",
+            Self::Quantity(QuantityField::ContactForce) => {
+                "No commanded contact-force setting was declared."
+            }
+            Self::Quantity(QuantityField::ContactTiming) => {
+                "No commanded contact-timing setting was declared."
+            }
+            Self::Text(TextField::CalibrationReference) => "No calibration record was identified.",
+            Self::Text(TextField::ReferenceChannel) => "No reference timing channel was declared.",
+            Self::Text(TextField::RigIdentity) => "No rig identity was declared.",
+            Self::Text(TextField::ProfileIdentity) => "No profile identity was declared.",
+            Self::Text(TextField::ProfileSha256) => "No profile SHA-256 was declared.",
         }
     }
 
     fn not_applicable_reason(self) -> &'static str {
         match self {
-            Self::Skin => "The operator marked sample identity as not applicable.",
-            Self::Drift => "The operator marked commanded drift as not applicable.",
-            Self::Force => "The operator marked contact force as not applicable.",
-            Self::Timing => "The operator marked contact timing as not applicable.",
-            Self::Calibration => "The operator marked calibration reference as not applicable.",
-            Self::Reference => "The operator marked reference channel as not applicable.",
-            Self::Rig => "The operator marked rig identity as not applicable.",
-            Self::Profile => "The operator marked profile identity as not applicable.",
-            Self::Hash => "The operator marked the profile hash as not applicable.",
+            Self::Text(TextField::SkinSample) => {
+                "The operator marked sample identity as not applicable."
+            }
+            Self::Quantity(QuantityField::DriftRate) => {
+                "The operator marked commanded drift as not applicable."
+            }
+            Self::Quantity(QuantityField::ContactForce) => {
+                "The operator marked contact force as not applicable."
+            }
+            Self::Quantity(QuantityField::ContactTiming) => {
+                "The operator marked contact timing as not applicable."
+            }
+            Self::Text(TextField::CalibrationReference) => {
+                "The operator marked calibration reference as not applicable."
+            }
+            Self::Text(TextField::ReferenceChannel) => {
+                "The operator marked reference channel as not applicable."
+            }
+            Self::Text(TextField::RigIdentity) => {
+                "The operator marked rig identity as not applicable."
+            }
+            Self::Text(TextField::ProfileIdentity) => {
+                "The operator marked profile identity as not applicable."
+            }
+            Self::Text(TextField::ProfileSha256) => {
+                "The operator marked the profile hash as not applicable."
+            }
         }
     }
 }
@@ -537,19 +498,19 @@ pub(super) const EDITOR_BLOCKS: [EditorBlock; 18] = [
     EditorBlock::Heading("Intent and sample"),
     EditorBlock::Choice(ChoiceGroup::Intent),
     EditorBlock::Choice(ChoiceGroup::Loading),
-    EditorBlock::Field(Field::Skin),
+    EditorBlock::Field(Field::Text(TextField::SkinSample)),
     EditorBlock::Heading("Commanded settings"),
-    EditorBlock::Field(Field::Drift),
-    EditorBlock::Field(Field::Force),
-    EditorBlock::Field(Field::Timing),
+    EditorBlock::Field(Field::Quantity(QuantityField::DriftRate)),
+    EditorBlock::Field(Field::Quantity(QuantityField::ContactForce)),
+    EditorBlock::Field(Field::Quantity(QuantityField::ContactTiming)),
     EditorBlock::Heading("Calibration and reference"),
     EditorBlock::Choice(ChoiceGroup::Calibration),
-    EditorBlock::Field(Field::Calibration),
-    EditorBlock::Field(Field::Reference),
+    EditorBlock::Field(Field::Text(TextField::CalibrationReference)),
+    EditorBlock::Field(Field::Text(TextField::ReferenceChannel)),
     EditorBlock::Heading("Rig and profile"),
-    EditorBlock::Field(Field::Rig),
-    EditorBlock::Field(Field::Profile),
-    EditorBlock::Field(Field::Hash),
+    EditorBlock::Field(Field::Text(TextField::RigIdentity)),
+    EditorBlock::Field(Field::Text(TextField::ProfileIdentity)),
+    EditorBlock::Field(Field::Text(TextField::ProfileSha256)),
     EditorBlock::Note,
 ];
 
@@ -603,58 +564,32 @@ impl DraftValue {
 
 #[derive(Clone, Debug)]
 pub(super) struct DraftFields {
-    skin_sample: DraftValue,
-    drift_rate: DraftValue,
-    contact_force: DraftValue,
-    contact_timing: DraftValue,
-    calibration_reference: DraftValue,
-    reference_channel: DraftValue,
-    rig_identity: DraftValue,
-    profile_identity: DraftValue,
-    profile_sha256: DraftValue,
+    values: [DraftValue; Field::COUNT],
 }
 
 impl DraftFields {
     fn from_context(context: &RecordingContext) -> Self {
         Self {
-            skin_sample: DraftValue::from_text(&context.skin_sample),
-            drift_rate: DraftValue::from_quantity(&context.drift_rate),
-            contact_force: DraftValue::from_quantity(&context.contact_force),
-            contact_timing: DraftValue::from_quantity(&context.contact_timing),
-            calibration_reference: DraftValue::from_text(&context.calibration_reference),
-            reference_channel: DraftValue::from_text(&context.reference_channel),
-            rig_identity: DraftValue::from_text(&context.rig_identity),
-            profile_identity: DraftValue::from_text(&context.profile_identity),
-            profile_sha256: DraftValue::from_text(&context.profile_sha256),
+            values: std::array::from_fn(|index| {
+                let field = Field::ALL[index];
+                match field.descriptor() {
+                    ContextFieldDescriptor::Text { field, .. } => {
+                        DraftValue::from_text(field.value(context))
+                    }
+                    ContextFieldDescriptor::Quantity { field, .. } => {
+                        DraftValue::from_quantity(field.value(context))
+                    }
+                }
+            }),
         }
     }
 
     pub(super) fn get(&self, field: Field) -> &DraftValue {
-        match field {
-            Field::Skin => &self.skin_sample,
-            Field::Drift => &self.drift_rate,
-            Field::Force => &self.contact_force,
-            Field::Timing => &self.contact_timing,
-            Field::Calibration => &self.calibration_reference,
-            Field::Reference => &self.reference_channel,
-            Field::Rig => &self.rig_identity,
-            Field::Profile => &self.profile_identity,
-            Field::Hash => &self.profile_sha256,
-        }
+        &self.values[field.index()]
     }
 
     pub(super) fn get_mut(&mut self, field: Field) -> &mut DraftValue {
-        match field {
-            Field::Skin => &mut self.skin_sample,
-            Field::Drift => &mut self.drift_rate,
-            Field::Force => &mut self.contact_force,
-            Field::Timing => &mut self.contact_timing,
-            Field::Calibration => &mut self.calibration_reference,
-            Field::Reference => &mut self.reference_channel,
-            Field::Rig => &mut self.rig_identity,
-            Field::Profile => &mut self.profile_identity,
-            Field::Hash => &mut self.profile_sha256,
-        }
+        &mut self.values[field.index()]
     }
 }
 
@@ -670,70 +605,6 @@ pub(super) struct ContextDraft {
     pub(super) loading: LoadingMode,
     pub(super) calibration: CalibrationStatus,
     values: DraftFields,
-}
-
-fn field_for_validation_error(error: &str) -> Option<Field> {
-    error
-        .strip_prefix("recording context ")
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(Field::from_key)
-        .or_else(|| {
-            Field::ALL
-                .into_iter()
-                .find(|field| error.contains(field.key()))
-        })
-}
-
-fn validate_text_field(field: Field, value: &ContextValue<String>) -> Result<(), String> {
-    let ContextValue::Known(text) = value else {
-        return Ok(());
-    };
-    if text.trim().is_empty()
-        || text.len() > MAX_CONTEXT_TEXT_BYTES
-        || text.chars().any(char::is_control)
-    {
-        return Err(format!(
-            "recording context {} requires nonempty text without control characters, at most {MAX_CONTEXT_TEXT_BYTES} UTF-8 bytes",
-            field.key()
-        ));
-    }
-    if field == Field::Hash
-        && (text.len() != 64
-            || !text
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()))
-    {
-        return Err(
-            "recording context profile_sha256 requires 64 lowercase hexadecimal characters".into(),
-        );
-    }
-    Ok(())
-}
-
-fn validate_quantity_field(
-    field: Field,
-    value: &ContextValue<ContextQuantity>,
-) -> Result<(), String> {
-    let ContextValue::Known(quantity) = value else {
-        return Ok(());
-    };
-    if !quantity.value.is_finite() || quantity.value.abs() > 1e12 {
-        return Err(format!(
-            "recording context {} must be finite with magnitude at most 1e12",
-            field.key()
-        ));
-    }
-    if !field.units().contains(&quantity.unit) {
-        return Err(format!(
-            "recording context {} has incompatible unit {}",
-            field.key(),
-            quantity.unit.as_str()
-        ));
-    }
-    if field == Field::Timing && quantity.value < 0.0 {
-        return Err("recording context contact_timing cannot be negative".into());
-    }
-    Ok(())
 }
 
 impl ContextDraft {
@@ -754,9 +625,14 @@ impl ContextDraft {
         self.values.get_mut(field)
     }
 
-    fn convert_text(&self, field: Field, issues: &mut Vec<FieldIssue>) -> ContextValue<String> {
+    fn convert_text(
+        &self,
+        field: Field,
+        text_field: TextField,
+        issues: &mut Vec<FieldIssue>,
+    ) -> ContextValue<String> {
         let value = self.value(field).context_text();
-        if let Err(error) = validate_text_field(field, &value) {
+        if let Err(error) = text_field.validate(&value) {
             issues.push(FieldIssue {
                 field,
                 message: format!(
@@ -770,6 +646,7 @@ impl ContextDraft {
     fn convert_quantity(
         &self,
         field: Field,
+        quantity_field: QuantityField,
         issues: &mut Vec<FieldIssue>,
     ) -> ContextValue<ContextQuantity> {
         let value = self.value(field);
@@ -782,7 +659,7 @@ impl ContextDraft {
                         value: number,
                         unit: value.unit,
                     });
-                    if let Err(error) = validate_quantity_field(field, &converted) {
+                    if let Err(error) = quantity_field.validate(&converted) {
                         issues.push(FieldIssue {
                             field,
                             message: format!(
@@ -805,43 +682,44 @@ impl ContextDraft {
 
     pub(super) fn context(&self) -> Result<RecordingContext, Vec<FieldIssue>> {
         let mut issues = Vec::new();
-        let skin_sample = self.convert_text(Field::Skin, &mut issues);
-        let drift_rate = self.convert_quantity(Field::Drift, &mut issues);
-        let contact_force = self.convert_quantity(Field::Force, &mut issues);
-        let contact_timing = self.convert_quantity(Field::Timing, &mut issues);
-        let calibration_reference = self.convert_text(Field::Calibration, &mut issues);
-        let reference_channel = self.convert_text(Field::Reference, &mut issues);
-        let rig_identity = self.convert_text(Field::Rig, &mut issues);
-        let profile_identity = self.convert_text(Field::Profile, &mut issues);
-        let profile_sha256 = self.convert_text(Field::Hash, &mut issues);
+        let mut context = RecordingContext {
+            intent: self.intent,
+            loading_mode: self.loading,
+            calibration_status: self.calibration,
+            ..RecordingContext::default()
+        };
+        for field in Field::ALL {
+            match field.descriptor() {
+                ContextFieldDescriptor::Text {
+                    field: text_field, ..
+                } => {
+                    let value = self.convert_text(field, text_field, &mut issues);
+                    text_field.assign(&mut context, value);
+                }
+                ContextFieldDescriptor::Quantity {
+                    field: quantity_field,
+                    ..
+                } => {
+                    let value = self.convert_quantity(field, quantity_field, &mut issues);
+                    quantity_field.assign(&mut context, value);
+                }
+            }
+        }
         if self.calibration == CalibrationStatus::OperatorDeclaredCalibrated
-            && !matches!(&calibration_reference, ContextValue::Known(_))
+            && !matches!(&context.calibration_reference, ContextValue::Known(_))
         {
             issues.push(FieldIssue {
-                field: Field::Calibration,
+                field: Field::Text(TextField::CalibrationReference),
                 message: "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated.".into(),
             });
         }
         if !issues.is_empty() {
             return Err(issues);
         }
-        let context = RecordingContext {
-            intent: self.intent,
-            loading_mode: self.loading,
-            calibration_status: self.calibration,
-            skin_sample,
-            drift_rate,
-            contact_force,
-            contact_timing,
-            calibration_reference,
-            reference_channel,
-            rig_identity,
-            profile_identity,
-            profile_sha256,
-        };
-        if let Err(error) = context.validate() {
-            let error = error.to_string();
-            let field = field_for_validation_error(&error).unwrap_or(Field::Calibration);
+        if let Err(error) = context.validate_checked() {
+            let field = error
+                .context_field()
+                .unwrap_or(Field::Text(TextField::CalibrationReference));
             return Err(vec![FieldIssue {
                 field,
                 message: format!(
@@ -888,16 +766,16 @@ pub(super) fn draft_value_display(field: Field, value: &DraftValue) -> (String, 
     }
 }
 
-fn named_field(key: &str) -> &str {
-    Field::from_key(key).map(Field::label).unwrap_or(match key {
-        "loading_mode" => "Loading mode",
-        "calibration_status" => "Calibration status",
-        _ => key,
-    })
+fn named_field(field: MissingResearchField) -> &'static str {
+    match field {
+        MissingResearchField::LoadingMode => "Loading mode",
+        MissingResearchField::Context(field) => field.label(),
+        MissingResearchField::CalibrationStatus => "Calibration status",
+    }
 }
 
 pub(super) fn completeness(context: &RecordingContext) -> String {
-    let missing = context.missing_research_fields();
+    let missing = context.missing_research_context_fields();
     if missing.is_empty() {
         "All context fields are accounted for. This remains an operator declaration, not a qualified research trial.".into()
     } else {
@@ -1521,37 +1399,64 @@ mod tests {
     fn bench_unknown_and_explicit_not_applicable_are_preserved() {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         assert_eq!(draft.context().unwrap(), RecordingContext::default());
-        draft.value_mut(Field::Force).state = ValueState::NotApplicable;
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .state = ValueState::NotApplicable;
         let context = draft.context().unwrap();
         assert_eq!(context.contact_force, ContextValue::NotApplicable);
         assert_eq!(context.contact_timing, ContextValue::Unknown);
-        assert!(!context.missing_research_fields().contains(&"contact_force"));
+        let missing = context.missing_research_context_fields();
         assert!(
-            context
-                .missing_research_fields()
-                .contains(&"contact_timing")
+            !missing.contains(&MissingResearchField::Context(Field::Quantity(
+                QuantityField::ContactForce
+            )))
+        );
+        assert!(
+            missing.contains(&MissingResearchField::Context(Field::Quantity(
+                QuantityField::ContactTiming
+            )))
         );
     }
 
     #[test]
     fn validation_collects_numeric_unit_and_hash_failures_and_recovers() {
         let mut draft = ContextDraft::new(&RecordingContext::default());
-        for field in [Field::Force, Field::Timing, Field::Hash] {
+        for field in [
+            Field::Quantity(QuantityField::ContactForce),
+            Field::Quantity(QuantityField::ContactTiming),
+            Field::Text(TextField::ProfileSha256),
+        ] {
             draft.value_mut(field).state = ValueState::Supplied;
         }
-        draft.value_mut(Field::Force).text = "NaN".into();
-        draft.value_mut(Field::Timing).text = "-1".into();
-        draft.value_mut(Field::Timing).unit = ContextUnit::Seconds;
-        draft.value_mut(Field::Hash).text = "not-a-hash".into();
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .text = "NaN".into();
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactTiming))
+            .text = "-1".into();
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactTiming))
+            .unit = ContextUnit::Seconds;
+        draft.value_mut(Field::Text(TextField::ProfileSha256)).text = "not-a-hash".into();
         let issues = draft.context().unwrap_err();
         assert_eq!(
             issues.iter().map(|issue| issue.field).collect::<Vec<_>>(),
-            [Field::Force, Field::Timing, Field::Hash]
+            [
+                Field::Quantity(QuantityField::ContactForce),
+                Field::Quantity(QuantityField::ContactTiming),
+                Field::Text(TextField::ProfileSha256)
+            ]
         );
-        draft.value_mut(Field::Force).text = "4.2".into();
-        draft.value_mut(Field::Force).unit = ContextUnit::RawCounts;
-        draft.value_mut(Field::Timing).text = "1".into();
-        draft.value_mut(Field::Hash).state = ValueState::Unknown;
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .text = "4.2".into();
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .unit = ContextUnit::RawCounts;
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactTiming))
+            .text = "1".into();
+        draft.value_mut(Field::Text(TextField::ProfileSha256)).state = ValueState::Unknown;
         let context = draft.context().unwrap();
         assert_eq!(
             context.contact_force,
@@ -1711,9 +1616,16 @@ mod tests {
     fn calibration_requires_reference_and_complete_context_never_claims_validation() {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         draft.calibration = CalibrationStatus::OperatorDeclaredCalibrated;
-        assert_eq!(draft.context().unwrap_err()[0].field, Field::Calibration);
-        draft.value_mut(Field::Calibration).state = ValueState::Supplied;
-        draft.value_mut(Field::Calibration).text = "calibration-record-17".into();
+        assert_eq!(
+            draft.context().unwrap_err()[0].field,
+            Field::Text(TextField::CalibrationReference)
+        );
+        draft
+            .value_mut(Field::Text(TextField::CalibrationReference))
+            .state = ValueState::Supplied;
+        draft
+            .value_mut(Field::Text(TextField::CalibrationReference))
+            .text = "calibration-record-17".into();
         assert!(draft.context().is_ok());
         let context = RecordingContext {
             intent: RecordingIntent::ResearchDeclared,
@@ -1740,14 +1652,22 @@ mod tests {
     #[test]
     fn unknown_and_not_applicable_values_carry_explicit_reasons() {
         let mut draft = ContextDraft::new(&RecordingContext::default());
-        let (value, reason) = draft_value_display(Field::Force, draft.value(Field::Force));
+        let (value, reason) = draft_value_display(
+            Field::Quantity(QuantityField::ContactForce),
+            draft.value(Field::Quantity(QuantityField::ContactForce)),
+        );
         assert_eq!(value, "Unknown");
         assert_eq!(
             reason.as_deref(),
             Some("No commanded contact-force setting was declared.")
         );
-        draft.value_mut(Field::Force).state = ValueState::NotApplicable;
-        let (value, reason) = draft_value_display(Field::Force, draft.value(Field::Force));
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .state = ValueState::NotApplicable;
+        let (value, reason) = draft_value_display(
+            Field::Quantity(QuantityField::ContactForce),
+            draft.value(Field::Quantity(QuantityField::ContactForce)),
+        );
         assert_eq!(value, "Not applicable");
         assert_eq!(
             reason.as_deref(),
@@ -1762,19 +1682,19 @@ mod tests {
             None,
             Some(Anchor::Intent),
             Some(Anchor::Loading),
-            Some(Anchor::Field(Field::Skin)),
+            Some(Anchor::Field(Field::Text(TextField::SkinSample))),
             None,
-            Some(Anchor::Field(Field::Drift)),
-            Some(Anchor::Field(Field::Force)),
-            Some(Anchor::Field(Field::Timing)),
+            Some(Anchor::Field(Field::Quantity(QuantityField::DriftRate))),
+            Some(Anchor::Field(Field::Quantity(QuantityField::ContactForce))),
+            Some(Anchor::Field(Field::Quantity(QuantityField::ContactTiming))),
             None,
             Some(Anchor::Calibration),
-            Some(Anchor::Field(Field::Calibration)),
-            Some(Anchor::Field(Field::Reference)),
+            Some(Anchor::Field(Field::Text(TextField::CalibrationReference))),
+            Some(Anchor::Field(Field::Text(TextField::ReferenceChannel))),
             None,
-            Some(Anchor::Field(Field::Rig)),
-            Some(Anchor::Field(Field::Profile)),
-            Some(Anchor::Field(Field::Hash)),
+            Some(Anchor::Field(Field::Text(TextField::RigIdentity))),
+            Some(Anchor::Field(Field::Text(TextField::ProfileIdentity))),
+            Some(Anchor::Field(Field::Text(TextField::ProfileSha256))),
             None,
         ];
         assert_eq!(EDITOR_BLOCKS.len(), expected.len());
@@ -1789,8 +1709,14 @@ mod tests {
             anchored.push(anchor);
         }
         assert_eq!(anchored.len(), 13);
-        assert_eq!(anchor_index(Anchor::Field(Field::Hash)), Some(16));
-        assert_eq!(anchor_index(Anchor::Field(Field::Skin)), Some(4));
+        assert_eq!(
+            anchor_index(Anchor::Field(Field::Text(TextField::ProfileSha256))),
+            Some(16)
+        );
+        assert_eq!(
+            anchor_index(Anchor::Field(Field::Text(TextField::SkinSample))),
+            Some(4)
+        );
     }
 
     #[test]
