@@ -24,6 +24,57 @@ fn sensor_configuration() -> DeviceSensorConfiguration {
 }
 
 #[test]
+fn legacy_preset_on_disk_contract_pins_exact_ordered_keys_values_and_decode() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Bench thresholds.sensor-preset");
+    save_new(&path, driver(), sensor_configuration()).unwrap();
+    let expected = concat!(
+        "format=prophesee-sensor-preset\n",
+        "schema_version=1\n",
+        "name=Bench thresholds\n",
+        "driver.name=neuromorphic_drivers\n",
+        "driver.version=0.17.0\n",
+        "driver.model=PropheseeEvk4\n",
+        "value_origin=operator-draft\n",
+        "hardware_verification=not-asserted\n",
+        "biases.pr=0\n",
+        "biases.fo=0\n",
+        "biases.hpf=0\n",
+        "biases.diff_on=42\n",
+        "biases.diff=0\n",
+        "biases.diff_off=17\n",
+        "biases.inv=0\n",
+        "biases.refr=0\n",
+        "biases.reqpuy=0\n",
+        "biases.reqpux=0\n",
+        "biases.sendreqpdy=0\n",
+        "biases.unknown_1=0\n",
+        "biases.unknown_2=0\n",
+        "x_mask=0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,18446744073709551615\n",
+        "y_mask=0,0,0,0,0,0,0,0,0,0,0,65535\n",
+        "pixel_mask=921600,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0\n",
+        "mask_intersection_only=false\n",
+        "enable_external_trigger=true\n",
+        "enable_output=true\n",
+        "clock=internal-with-output\n",
+        "rate_limiter=enabled\n",
+        "rate_limiter.reference_period_us=200\n",
+        "rate_limiter.maximum_events_per_period=4194303\n",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    let legacy_path = directory.path().join("Legacy.sensor-preset");
+    fs::write(
+        &legacy_path,
+        expected.replace("name=Bench thresholds", "name=Legacy"),
+    )
+    .unwrap();
+    let decoded = load(&legacy_path, &driver()).unwrap();
+    assert_eq!(decoded.name(), "Legacy");
+    assert_eq!(decoded.configuration(), &sensor_configuration());
+    assert_eq!(decoded.driver(), &driver());
+}
+
+#[test]
 fn named_preset_round_trip_preserves_exact_integers_and_draft_provenance() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("Bench thresholds.sensor-preset");

@@ -1091,10 +1091,46 @@ mod tests {
             ("profile_identity.state".to_owned(), "known".to_owned()),
             ("profile_identity.value".to_owned(), "profile".to_owned()),
             ("profile_sha256.state".to_owned(), "known".to_owned()),
-            ("profile_sha256.value".to_owned(), profile_sha256),
+            ("profile_sha256.value".to_owned(), profile_sha256.clone()),
         ]);
         assert_eq!(expected.len(), MAX_CONTEXT_FIELDS);
         assert_eq!(context.metadata().unwrap(), expected);
+        let metadata = context.metadata().unwrap();
+        let ordered = metadata
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ordered,
+            [
+                ("calibration_reference.state", "known"),
+                ("calibration_reference.value", "reference"),
+                ("calibration_status", "operator_declared_calibrated"),
+                ("contact_force.state", "known"),
+                ("contact_force.unit", "raw_counts"),
+                ("contact_force.value", "2.5"),
+                ("contact_timing.state", "not_applicable"),
+                ("contact_timing.unit", "unspecified"),
+                ("contact_timing.value", ""),
+                ("drift_rate.state", "known"),
+                ("drift_rate.unit", "mm/s"),
+                ("drift_rate.value", "1.5"),
+                ("intent", "research_declared"),
+                ("loading_mode", "combined"),
+                ("profile_identity.state", "known"),
+                ("profile_identity.value", "profile"),
+                ("profile_sha256.state", "known"),
+                ("profile_sha256.value", profile_sha256.as_str()),
+                ("qualification", CONTEXT_QUALIFICATION),
+                ("reference_channel.state", "known"),
+                ("reference_channel.value", "external-trigger:1"),
+                ("rig_identity.state", "known"),
+                ("rig_identity.value", "rig"),
+                ("schema_version", "1"),
+                ("skin_sample.state", "known"),
+                ("skin_sample.value", "sample"),
+            ]
+        );
         assert_eq!(RecordingContext::from_metadata(&expected).unwrap(), context);
         assert_eq!(
             ContextValueState::ALL.map(ContextValueState::as_str),

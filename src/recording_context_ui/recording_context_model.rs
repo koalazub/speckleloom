@@ -6,7 +6,7 @@ use crate::ui_design::{CountUnit, format_count};
 use native_stream_types::recording_context::{
     CalibrationStatus, ContextField, ContextFieldDescriptor, ContextQuantity, ContextUnit,
     ContextValue, LoadingMode, MissingResearchField, QuantityField, RecordingContext,
-    RecordingIntent, TextField,
+    RecordingContextError, RecordingIntent, TextField,
 };
 use std::path::PathBuf;
 
@@ -635,12 +635,7 @@ impl ContextDraft {
     ) -> ContextValue<String> {
         let value = self.value(field).context_text();
         if let Err(error) = text_field.validate(&value) {
-            issues.push(FieldIssue {
-                field,
-                message: format!(
-                    "{error}. Correct this value, or choose Unknown or Not applicable."
-                ),
-            });
+            issues.push(validation_issue(error));
         }
         value
     }
@@ -662,12 +657,7 @@ impl ContextDraft {
                         unit: value.unit,
                     });
                     if let Err(error) = quantity_field.validate(&converted) {
-                        issues.push(FieldIssue {
-                            field,
-                            message: format!(
-                                "{error}. Correct this value, or choose Unknown or Not applicable."
-                            ),
-                        });
+                        issues.push(validation_issue(error));
                     }
                     converted
                 }
@@ -707,30 +697,31 @@ impl ContextDraft {
                 }
             }
         }
-        if self.calibration == CalibrationStatus::OperatorDeclaredCalibrated
-            && !matches!(&context.calibration_reference, ContextValue::Known(_))
-        {
-            issues.push(FieldIssue {
-                field: Field::Text(TextField::CalibrationReference),
-                message: "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated.".into(),
-            });
-        }
-        if !issues.is_empty() {
-            return Err(issues);
-        }
         if let Err(error) = context.validate_checked() {
-            let field = error
-                .context_field()
-                .unwrap_or(Field::Text(TextField::CalibrationReference));
-            return Err(vec![FieldIssue {
-                field,
-                message: format!(
-                    "{error}. Correct this value, or choose Unknown or Not applicable."
-                ),
-            }]);
+            let issue = validation_issue(error);
+            if !issues.iter().any(|existing| existing.field == issue.field) {
+                issues.push(issue);
+            }
         }
-        Ok(context)
+        if issues.is_empty() {
+            Ok(context)
+        } else {
+            Err(issues)
+        }
     }
+}
+
+fn validation_issue(error: RecordingContextError) -> FieldIssue {
+    let field = error
+        .context_field()
+        .unwrap_or(Field::Text(TextField::CalibrationReference));
+    let message = match error {
+        RecordingContextError::MissingCalibrationReference => {
+            "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated.".into()
+        }
+        error => format!("{error}. Correct this value, or choose Unknown or Not applicable."),
+    };
+    FieldIssue { field, message }
 }
 
 pub(super) fn unit_label(unit: ContextUnit) -> &'static str {
@@ -1435,6 +1426,11 @@ mod tests {
                 Field::Text(TextField::ProfileSha256)
             ]
         );
+        assert!(issues.iter().all(|issue| {
+            issue
+                .message
+                .ends_with(". Correct this value, or choose Unknown or Not applicable.")
+        }));
         draft
             .value_mut(Field::Quantity(QuantityField::ContactForce))
             .text = "4.2".into();
@@ -1452,6 +1448,34 @@ mod tests {
                 value: 4.2,
                 unit: ContextUnit::RawCounts
             })
+        );
+    }
+
+    #[test]
+    fn validation_reports_typed_calibration_error_alongside_field_errors() {
+        let mut draft = ContextDraft::new(&RecordingContext::default());
+        draft.calibration = CalibrationStatus::OperatorDeclaredCalibrated;
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .state = ValueState::Supplied;
+        draft
+            .value_mut(Field::Quantity(QuantityField::ContactForce))
+            .text = "not-a-number".into();
+        let issues = draft.context().unwrap_err();
+        assert_eq!(
+            issues.iter().map(|issue| issue.field).collect::<Vec<_>>(),
+            [
+                Field::Quantity(QuantityField::ContactForce),
+                Field::Text(TextField::CalibrationReference)
+            ]
+        );
+        assert_eq!(
+            issues[0].message,
+            "Enter a number, or choose Unknown or Not applicable."
+        );
+        assert_eq!(
+            issues[1].message,
+            "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated."
         );
     }
 
@@ -1604,9 +1628,15 @@ mod tests {
     fn calibration_requires_reference_and_complete_context_never_claims_validation() {
         let mut draft = ContextDraft::new(&RecordingContext::default());
         draft.calibration = CalibrationStatus::OperatorDeclaredCalibrated;
+        let issues = draft.context().unwrap_err();
+        assert_eq!(issues.len(), 1);
         assert_eq!(
-            draft.context().unwrap_err()[0].field,
+            issues[0].field,
             Field::Text(TextField::CalibrationReference)
+        );
+        assert_eq!(
+            issues[0].message,
+            "Supply the calibration reference, or change calibration status to Unknown, Not applicable or Uncalibrated."
         );
         draft
             .value_mut(Field::Text(TextField::CalibrationReference))

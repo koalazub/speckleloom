@@ -9,7 +9,8 @@ use native_stream_types::mcap_contract::{
     EVENT_CHANNEL, FRAME_CHANNEL, MESSAGE_ENCODING, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 use native_stream_types::recording_context::{
-    ContextValue, LoadingMode as NativeLoadingMode, RecordingContext, RecordingIntent,
+    ContextQuantity, ContextUnit, ContextValue, LoadingMode as NativeLoadingMode, RecordingContext,
+    RecordingIntent,
 };
 use native_stream_types::{
     NativeBatch, NativeDeviceInfo, NativeEvent, NativeRecordingConfiguration, NativeTrigger,
@@ -35,7 +36,21 @@ fn native_writer_mcap_reads_through_research_reader() {
         intent: RecordingIntent::ResearchDeclared,
         loading_mode: NativeLoadingMode::Shear,
         skin_sample: ContextValue::Known("silicone-A".into()),
+        drift_rate: ContextValue::Known(ContextQuantity {
+            value: 1.5,
+            unit: ContextUnit::MillimetersPerSecond,
+        }),
+        contact_force: ContextValue::Known(ContextQuantity {
+            value: 2.5,
+            unit: ContextUnit::RawCounts,
+        }),
+        contact_timing: ContextValue::Known(ContextQuantity {
+            value: 10.0,
+            unit: ContextUnit::Milliseconds,
+        }),
+        calibration_status: native_stream_types::recording_context::CalibrationStatus::Uncalibrated,
         reference_channel: ContextValue::Known("external-trigger:2".into()),
+        rig_identity: ContextValue::Known("fixture-rig".into()),
         ..Default::default()
     };
     configuration.set_recording_context(&context).unwrap();
@@ -84,6 +99,24 @@ fn native_writer_mcap_reads_through_research_reader() {
     assert_eq!(
         trial.meta.reference_channel,
         ReferenceChannel::ExternalTrigger
+    );
+    assert_eq!(trial.meta.drift_rate_setting.as_deref(), Some("1.5 mm/s"));
+    assert_eq!(
+        trial.meta.contact_force_setting.as_deref(),
+        Some("2.5 raw_counts")
+    );
+    assert_eq!(
+        trial.meta.contact_timing_setting.as_deref(),
+        Some("10.0 ms")
+    );
+    assert_eq!(
+        trial
+            .meta
+            .rig
+            .fields
+            .get("rig_identity")
+            .map(String::as_str),
+        Some("fixture-rig")
     );
     assert_eq!(
         trial.meta.source,
@@ -202,8 +235,8 @@ fn research_writer_mcap_reads_through_native_reader_and_back() {
     };
     let mut reader =
         NativeReplayReader::open_with_options(&path, options).expect("native replay open");
-    assert_eq!(reader.geometry().width, 64);
-    assert_eq!(reader.geometry().height, 48);
+    assert_eq!(reader.geometry().width(), 64);
+    assert_eq!(reader.geometry().height(), 48);
     assert_eq!(reader.info().declared_event_count, Some(8));
     assert_eq!(reader.info().declared_trigger_count, Some(2));
     reader.index_now().expect("native replay index");
@@ -298,4 +331,105 @@ fn research_writer_mcap_reads_through_native_reader_and_back() {
     assert_eq!(trial.rates, rates);
     assert_eq!(trial.snapshots, vec![snapshot]);
     assert_eq!(trial.stats_json.as_deref(), Some(r#"{"events_total":8}"#));
+}
+
+#[test]
+fn legacy_recording_context_metadata_on_disk_contract_is_pinned() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy-context.mcap");
+    let mut meta = TrialMeta::new("legacy-context", "2026-12-16T00:00:00Z");
+    meta.loading_mode = Some(LoadingMode::Pressure);
+    meta.skin_sample = Some("silicone-A".into());
+    meta.reference_channel = ReferenceChannel::ExternalTrigger;
+    meta.rig.set("rig_identity", "legacy-rig");
+    meta.drift_rate_setting = Some("0.5 mm/s".into());
+    meta.contact_force_setting = Some("12 mN".into());
+    meta.contact_timing_setting = Some("20 ms".into());
+    meta.sensor = Some(SensorConfig {
+        name: Some("Prophesee EVK4".into()),
+        serial: Some("legacy-serial".into()),
+        geometry: Some(SensorGeometry {
+            width: 64,
+            height: 48,
+        }),
+        evt_format: Some(EvtFormat::Evt30),
+        contrast_threshold_setting_verbatim: Some("ct-42".into()),
+        biases_verbatim: Some("biases-fixed".into()),
+    });
+    {
+        let writer = TrialWriter::create(&path, &meta).unwrap();
+        writer.finish("{}").unwrap();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let summary = mcap::Summary::read(&bytes).unwrap().unwrap();
+    let context_index = summary
+        .metadata_indexes
+        .iter()
+        .find(|index| index.name == "recording_context")
+        .expect("recording_context metadata index");
+    let context_record = mcap::read::metadata(&bytes, context_index).unwrap();
+    assert_eq!(context_record.name, "recording_context");
+    assert_eq!(
+        context_record
+            .metadata
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("calibration_reference.state", "unknown"),
+            ("calibration_reference.value", ""),
+            ("calibration_status", "unknown"),
+            ("contact_force.state", "unknown"),
+            ("contact_force.unit", "unspecified"),
+            ("contact_force.value", ""),
+            ("contact_timing.state", "unknown"),
+            ("contact_timing.unit", "unspecified"),
+            ("contact_timing.value", ""),
+            ("drift_rate.state", "unknown"),
+            ("drift_rate.unit", "unspecified"),
+            ("drift_rate.value", ""),
+            ("intent", "bench"),
+            ("loading_mode", "pressure"),
+            ("profile_identity.state", "unknown"),
+            ("profile_identity.value", ""),
+            ("profile_sha256.state", "unknown"),
+            ("profile_sha256.value", ""),
+            ("qualification", "operator_declaration_not_validation"),
+            ("reference_channel.state", "known"),
+            ("reference_channel.value", "external-trigger"),
+            ("rig_identity.state", "known"),
+            ("rig_identity.value", "legacy-rig"),
+            ("schema_version", "1"),
+            ("skin_sample.state", "known"),
+            ("skin_sample.value", "silicone-A"),
+        ]
+    );
+    let bench_index = summary
+        .metadata_indexes
+        .iter()
+        .find(|index| index.name == "bench")
+        .expect("bench metadata index");
+    let bench = mcap::read::metadata(&bytes, bench_index).unwrap().metadata;
+    for (key, value) in [
+        ("drift_rate_setting", "0.5 mm/s"),
+        ("contact_force_setting", "12 mN"),
+        ("contact_timing_setting", "20 ms"),
+        ("contrast_threshold_setting", "ct-42"),
+        ("biases", "biases-fixed"),
+    ] {
+        assert_eq!(bench.get(key).map(String::as_str), Some(value));
+    }
+    let trial = read_trial(&path).unwrap();
+    assert_eq!(trial.meta.drift_rate_setting.as_deref(), Some("0.5 mm/s"));
+    assert_eq!(trial.meta.contact_force_setting.as_deref(), Some("12 mN"));
+    assert_eq!(trial.meta.contact_timing_setting.as_deref(), Some("20 ms"));
+    assert_eq!(
+        trial
+            .meta
+            .rig
+            .fields
+            .get("rig_identity")
+            .map(String::as_str),
+        Some("legacy-rig")
+    );
 }

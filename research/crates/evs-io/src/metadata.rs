@@ -8,7 +8,8 @@ use evs_schema::{
     SensorGeometry, SourceKind, TrialMeta,
 };
 use native_stream_types::recording_context::{
-    ContextValue, LoadingMode as NativeLoadingMode, RecordingContext, RecordingIntent,
+    ContextQuantity, ContextValue, LoadingMode as NativeLoadingMode, RecordingContext,
+    RecordingIntent,
 };
 use std::collections::BTreeMap;
 
@@ -361,6 +362,30 @@ fn legacy_setting(map: &BTreeMap<String, String>, key: &str) -> Option<String> {
         .cloned()
 }
 
+fn declared_quantity_setting(quantity: &ContextQuantity) -> String {
+    let value = format!("{:?}", quantity.value);
+    let value = match value.split_once('e') {
+        Some((mantissa, exponent)) => exponent.parse::<i32>().map_or_else(
+            |_| value.clone(),
+            |exponent| format!("{mantissa}e{exponent:+03}"),
+        ),
+        None => value,
+    };
+    format!("{value} {}", quantity.unit.as_str())
+}
+
+fn context_or_legacy_quantity_setting(
+    context_value: Option<&ContextValue<ContextQuantity>>,
+    bench: &BTreeMap<String, String>,
+    key: &str,
+) -> Option<String> {
+    match context_value {
+        Some(ContextValue::Known(quantity)) => Some(declared_quantity_setting(quantity)),
+        Some(ContextValue::NotApplicable) => None,
+        Some(ContextValue::Unknown) | None => legacy_setting(bench, key),
+    }
+}
+
 fn parse_evt_format(value: &str) -> Result<EvtFormat, TrialIoError> {
     match value {
         "EVT2" => Ok(EvtFormat::Evt20),
@@ -444,18 +469,38 @@ pub(crate) fn trial_meta_from_native(
         if let Some(reference_channel) = reference_channel_from_context(context) {
             meta.reference_channel = reference_channel;
         }
-        if let ContextValue::Known(value) = &context.rig_identity {
-            meta.rig.set("rig_identity", value.clone());
+    }
+    meta.drift_rate_setting = context_or_legacy_quantity_setting(
+        context.map(|context| &context.drift_rate),
+        bench,
+        "drift_rate_setting",
+    );
+    meta.contact_force_setting = context_or_legacy_quantity_setting(
+        context.map(|context| &context.contact_force),
+        bench,
+        "contact_force_setting",
+    );
+    meta.contact_timing_setting = context_or_legacy_quantity_setting(
+        context.map(|context| &context.contact_timing),
+        bench,
+        "contact_timing_setting",
+    );
+    let mut rig = match bench.get(RESEARCH_RIG_KEY) {
+        Some(rig) => serde_json::from_str::<RigConfig>(rig).map_err(|error| {
+            TrialIoError::InvalidMeta(format!("invalid {RESEARCH_RIG_KEY} metadata: {error}"))
+        })?,
+        None => RigConfig::default(),
+    };
+    if let Some(context) = context {
+        match &context.rig_identity {
+            ContextValue::Known(value) => rig.set("rig_identity", value.clone()),
+            ContextValue::NotApplicable => {
+                rig.fields.remove("rig_identity");
+            }
+            ContextValue::Unknown => {}
         }
     }
-    meta.drift_rate_setting = legacy_setting(bench, "drift_rate_setting");
-    meta.contact_force_setting = legacy_setting(bench, "contact_force_setting");
-    meta.contact_timing_setting = legacy_setting(bench, "contact_timing_setting");
-    if let Some(rig) = bench.get(RESEARCH_RIG_KEY) {
-        meta.rig = serde_json::from_str::<RigConfig>(rig).map_err(|error| {
-            TrialIoError::InvalidMeta(format!("invalid {RESEARCH_RIG_KEY} metadata: {error}"))
-        })?;
-    }
+    meta.rig = rig;
     if let Some(source) = bench.get(RESEARCH_SOURCE_KEY) {
         meta.source = serde_json::from_str::<SourceKind>(source).map_err(|error| {
             TrialIoError::InvalidMeta(format!("invalid {RESEARCH_SOURCE_KEY} metadata: {error}"))
@@ -497,4 +542,133 @@ pub(crate) fn trial_meta_from_native(
     meta.validate()
         .map_err(|error| TrialIoError::InvalidMeta(error.to_string()))?;
     Ok(meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use native_stream_types::recording_context::ContextUnit;
+
+    fn device() -> DeviceIdentity {
+        DeviceIdentity {
+            name: "fixture-camera".into(),
+            serial: "fixture-serial".into(),
+            geometry: SensorGeometry {
+                width: 64,
+                height: 48,
+            },
+        }
+    }
+
+    fn bench_with_legacy_fields() -> BTreeMap<String, String> {
+        let mut rig = RigConfig::default();
+        rig.set("rig_identity", "legacy-rig");
+        rig.set("mount", "left");
+        BTreeMap::from([
+            ("capture_id".into(), "fixture".into()),
+            ("started_at_utc".into(), "2026-12-16T00:00:00Z".into()),
+            ("source_kind".into(), "camera".into()),
+            ("drift_rate_setting".into(), "legacy drift".into()),
+            ("contact_force_setting".into(), "legacy force".into()),
+            ("contact_timing_setting".into(), "legacy timing".into()),
+            (
+                RESEARCH_RIG_KEY.into(),
+                serde_json::to_string(&rig).unwrap(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn typed_context_quantities_and_rig_identity_override_legacy_bench_fields() {
+        let context = RecordingContext {
+            drift_rate: ContextValue::Known(ContextQuantity {
+                value: 1.5,
+                unit: ContextUnit::MillimetersPerSecond,
+            }),
+            contact_force: ContextValue::Known(ContextQuantity {
+                value: 2.5,
+                unit: ContextUnit::RawCounts,
+            }),
+            contact_timing: ContextValue::Known(ContextQuantity {
+                value: 10.0,
+                unit: ContextUnit::Milliseconds,
+            }),
+            rig_identity: ContextValue::Known("context-rig".into()),
+            ..Default::default()
+        };
+        let meta = trial_meta_from_native(&bench_with_legacy_fields(), Some(&context), &device())
+            .expect("typed context metadata");
+        assert_eq!(meta.drift_rate_setting.as_deref(), Some("1.5 mm/s"));
+        assert_eq!(
+            meta.contact_force_setting.as_deref(),
+            Some("2.5 raw_counts")
+        );
+        assert_eq!(meta.contact_timing_setting.as_deref(), Some("10.0 ms"));
+        assert_eq!(
+            meta.rig.fields.get("rig_identity").map(String::as_str),
+            Some("context-rig")
+        );
+        assert_eq!(
+            meta.rig.fields.get("mount").map(String::as_str),
+            Some("left")
+        );
+    }
+
+    #[test]
+    fn unknown_context_fields_fall_back_to_legacy_bench_values() {
+        let default_context = RecordingContext::default();
+        for context in [None, Some(&default_context)] {
+            let meta = trial_meta_from_native(&bench_with_legacy_fields(), context, &device())
+                .expect("legacy bench metadata");
+            assert_eq!(meta.drift_rate_setting.as_deref(), Some("legacy drift"));
+            assert_eq!(meta.contact_force_setting.as_deref(), Some("legacy force"));
+            assert_eq!(
+                meta.contact_timing_setting.as_deref(),
+                Some("legacy timing")
+            );
+            assert_eq!(
+                meta.rig.fields.get("rig_identity").map(String::as_str),
+                Some("legacy-rig")
+            );
+            assert_eq!(
+                meta.rig.fields.get("mount").map(String::as_str),
+                Some("left")
+            );
+        }
+    }
+
+    #[test]
+    fn not_applicable_context_fields_do_not_fall_back_to_legacy_bench_values() {
+        let context = RecordingContext {
+            drift_rate: ContextValue::NotApplicable,
+            contact_force: ContextValue::NotApplicable,
+            contact_timing: ContextValue::NotApplicable,
+            rig_identity: ContextValue::NotApplicable,
+            ..Default::default()
+        };
+        let meta = trial_meta_from_native(&bench_with_legacy_fields(), Some(&context), &device())
+            .expect("not applicable context metadata");
+        assert_eq!(meta.drift_rate_setting, None);
+        assert_eq!(meta.contact_force_setting, None);
+        assert_eq!(meta.contact_timing_setting, None);
+        assert_eq!(meta.rig.fields.get("rig_identity"), None);
+        assert_eq!(
+            meta.rig.fields.get("mount").map(String::as_str),
+            Some("left")
+        );
+    }
+
+    #[test]
+    fn context_quantity_formatting_matches_declared_setting_notation() {
+        let context = RecordingContext {
+            drift_rate: ContextValue::Known(ContextQuantity {
+                value: 12.0,
+                unit: ContextUnit::MicrometersPerSecond,
+            }),
+            ..Default::default()
+        };
+        let meta = trial_meta_from_native(&bench_with_legacy_fields(), Some(&context), &device())
+            .expect("formatted quantity metadata");
+        assert_eq!(meta.drift_rate_setting.as_deref(), Some("12.0 um/s"));
+    }
 }
