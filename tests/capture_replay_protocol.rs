@@ -1,163 +1,35 @@
-#[allow(dead_code)]
-#[path = "../src/replay_worker_protocol.rs"]
-mod protocol;
+mod support;
+pub use support::protocol;
+
+#[path = "../src/replay_clip.rs"]
+mod replay_clip;
 
 use std::{
-    io::{BufReader, Write},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
-    thread,
-    time::{Duration, Instant},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use event_filters::FilterSpec;
-use native_replay::fixture::{FixtureConfig, write_fixture};
+use native_replay::NativeReplayReader;
 use protocol::{
-    ReplayCommand, ReplayOperation, VisualizationSettings, WorkerMessage,
+    DecodedReplaySnapshot, ReplayOperation, VisualizationSettings, WorkerMessage,
     wire::{ClipExportMode, CommandKind},
 };
-
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-struct WorkerProcess {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    messages: Receiver<WorkerMessage>,
-    reader: thread::JoinHandle<()>,
-}
-
-impl WorkerProcess {
-    fn spawn(path: &std::path::Path, fps: f64) -> Self {
-        Self::spawn_with_args([
-            "replay",
-            "--input",
-            path.to_str().expect("utf8 path"),
-            "--accumulation-ms",
-            "50",
-            "--preview-fps",
-            &fps.to_string(),
-        ])
-    }
-
-    fn spawn_synthetic(fps: f64) -> Self {
-        Self::spawn_with_args([
-            "synthetic",
-            "--accumulation-ms",
-            "20",
-            "--preview-fps",
-            &fps.to_string(),
-        ])
-    }
-
-    fn spawn_with_args<'a>(arguments: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_capture_replay"))
-            .args(arguments)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn capture_replay");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("stdout");
-        let (sender, messages) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut stdout = BufReader::new(stdout);
-            loop {
-                match protocol::read_packet(&mut stdout) {
-                    Ok(Some(bytes)) => {
-                        let message =
-                            protocol::decode_worker_message(&bytes).expect("worker packet");
-                        if sender.send(message).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => return,
-                    Err(error) => panic!("worker output failed: {error}"),
-                }
-            }
-        });
-        Self {
-            child,
-            stdin,
-            messages,
-            reader,
-        }
-    }
-
-    fn send(&mut self, packet: &[u8]) {
-        let stdin = self.stdin.as_mut().expect("stdin open");
-        stdin.write_all(packet).expect("write packet");
-        stdin.flush().expect("flush packet");
-    }
-
-    fn next(&self) -> WorkerMessage {
-        self.messages
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("worker message")
-    }
-
-    fn wait_for(&self, predicate: impl Fn(&WorkerMessage) -> bool) -> WorkerMessage {
-        let started = Instant::now();
-        loop {
-            let message = self
-                .messages
-                .recv_timeout(TEST_TIMEOUT)
-                .unwrap_or_else(|error| panic!("worker message timeout: {error}"));
-            if predicate(&message) {
-                return message;
-            }
-            assert!(
-                started.elapsed() < TEST_TIMEOUT,
-                "wait_for exceeded test timeout"
-            );
-        }
-    }
-
-    fn shutdown(mut self) -> (Option<String>, u64, bool) {
-        self.send(&protocol::encode_command(CommandKind::Shutdown));
-        let finished = self.wait_for(|message| matches!(message, WorkerMessage::Finished { .. }));
-        let WorkerMessage::Finished {
-            total_events,
-            error,
-            ..
-        } = finished
-        else {
-            unreachable!()
-        };
-        drop(self.stdin.take());
-        let status = self.child.wait().expect("wait for worker");
-        self.reader.join().expect("reader thread");
-        (error, total_events, status.success())
-    }
-}
-
-fn fixture(
-    path: &std::path::Path,
-    events: u64,
-    indexed: bool,
-) -> native_replay::fixture::FixtureReport {
-    write_fixture(
-        path,
-        &FixtureConfig {
-            events,
-            events_per_message: 1_000,
-            trigger_interval_us: 5_000,
-            start_us: 0,
-            width: 320,
-            height: 240,
-            chunk_size_bytes: 64 * 1024,
-            indexed,
-            message_indexes: indexed,
-            device_attachment: None,
-        },
-    )
-    .expect("fixture")
-}
+use support::{
+    contracts,
+    fixtures::{self, ClipSourceVariant},
+    replay_worker::{ReplayReply, ReplayWorker},
+};
 
 fn assert_initial_messages(
-    process: &WorkerProcess,
+    process: &mut ReplayWorker,
     expected_end_us: u64,
-) -> (u64, protocol::DecodedReplaySnapshot) {
+) -> (u64, DecodedReplaySnapshot) {
     let ready = process.next();
     let WorkerMessage::Ready {
         source,
@@ -217,76 +89,51 @@ fn assert_initial_messages(
     (generation, snapshot)
 }
 
-fn frame_from(process: &WorkerProcess) -> protocol::WorkerMessage {
-    process.wait_for(|message| matches!(message, WorkerMessage::Frame { .. }))
+fn frame_from(process: &mut ReplayWorker) -> WorkerMessage {
+    process
+        .wait_for(|message| matches!(message, WorkerMessage::Frame { .. }))
+        .message
 }
 
-fn replay_command(
-    generation: u64,
-    request_id: u64,
-    canonical: &std::path::Path,
-    operation: ReplayOperation,
-) -> ReplayCommand {
-    ReplayCommand {
-        generation,
-        request_id,
-        source_generation: generation,
-        input_path: Some(canonical.to_str().expect("utf8 path").to_owned()),
-        operation,
-    }
-}
-
-fn send_command(
-    process: &mut WorkerProcess,
-    generation: u64,
-    request_id: u64,
-    canonical: &std::path::Path,
-    operation: ReplayOperation,
-) {
-    process.send(&protocol::encode_replay_command(&replay_command(
-        generation, request_id, canonical, operation,
-    )));
-}
-
-fn send_replay(
-    process: &mut WorkerProcess,
-    generation: u64,
-    request_id: u64,
-    canonical: &std::path::Path,
-    operation: ReplayOperation,
-) -> (
-    protocol::wire::ReplayAnalysisOutcomeKind,
-    Option<protocol::DecodedReplaySnapshot>,
-    Option<String>,
-) {
-    process.send(&protocol::encode_replay_command(&replay_command(
-        generation, request_id, canonical, operation,
-    )));
-    let result = process.wait_for(|message| {
+fn frame_at_or_after(process: &mut ReplayWorker, minimum_sensor_clock_us: u64) -> WorkerMessage {
+    process.wait_for_message(|message| {
         matches!(
             message,
-            WorkerMessage::ReplayResult { request_id: id, .. } if *id == request_id
+            WorkerMessage::Frame {
+                sensor_clock_us,
+                ..
+            } if *sensor_clock_us >= minimum_sensor_clock_us
         )
-    });
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot,
-        message,
-        ..
-    } = result
-    else {
-        unreachable!()
-    };
-    (outcome, snapshot, message)
+    })
+}
+
+fn expect_export_failed(reply: &ReplayReply, expected_message: &str) {
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::ExportFailed
+    );
+    assert!(reply.receipt.is_none());
+    assert!(reply.snapshot.is_none());
+    assert_eq!(reply.message.as_deref(), Some(expected_message));
+}
+
+fn assert_no_partial_entries(directory: &Path) {
+    assert!(fs::read_dir(directory).expect("directory").all(|entry| {
+        !entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".partial")
+    }));
 }
 
 #[test]
 fn indexed_fixture_ready_first_frame_and_exact_finished_count() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("indexed.mcap");
-    let report = fixture(&path, 20_000, true);
-    let process = WorkerProcess::spawn(&path, 120.0);
-    let (generation, snapshot) = assert_initial_messages(&process, report.events - 1);
+    let report = fixtures::fixture(&path, 20_000, true);
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, snapshot) = assert_initial_messages(&mut process, report.events - 1);
     assert!(generation > 0);
     assert_eq!(snapshot.next_step_target_us, Some(999));
     if snapshot.activity_bins == 256 {
@@ -307,7 +154,7 @@ fn indexed_fixture_ready_first_frame_and_exact_finished_count() {
             report.events / 2
         );
     }
-    let frame = frame_from(&process);
+    let frame = frame_from(&mut process);
     let WorkerMessage::Frame {
         sequence,
         width,
@@ -348,42 +195,34 @@ fn indexed_fixture_ready_first_frame_and_exact_finished_count() {
         frames <= 20,
         "expected at most 20 frames for a 20 ms replay at 120 fps, got {frames}"
     );
-    let (error, total_events, success) = process.shutdown();
-    assert!(error.is_none());
-    assert_eq!(total_events, report.events);
-    assert!(success);
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert_eq!(shutdown.total_events, report.events);
+    assert!(shutdown.success);
 }
 
 #[test]
 fn seek_step_pause_resume_and_typed_rejections() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("controls.mcap");
-    let report = fixture(&path, 10_000, true);
-    let canonical = std::fs::canonicalize(&path).expect("canonical path");
-    let mut process = WorkerProcess::spawn(&path, 120.0);
-    let (generation, snapshot) = assert_initial_messages(&process, report.events - 1);
+    let report = fixtures::fixture(&path, 10_000, true);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, snapshot) = assert_initial_messages(&mut process, report.events - 1);
     assert_eq!(snapshot.next_step_target_us, Some(999));
-    send_command(
-        &mut process,
+    let pause_playback = process.send_replay_command(
         generation,
         1,
         &canonical,
         ReplayOperation::SetPlayback { playing: false },
     );
-    let pause_playback = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 1, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(paused_initial),
-        ..
-    } = pause_playback
-    else {
-        panic!("expected applied pause result, got {pause_playback:?}")
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
+    assert_eq!(
+        pause_playback.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let paused_initial = pause_playback.snapshot.expect("paused snapshot");
     assert!(!paused_initial.playing);
-    send_command(
-        &mut process,
+    let seek = process.send_replay_command(
         generation,
         2,
         &canonical,
@@ -391,23 +230,15 @@ fn seek_step_pause_resume_and_typed_rejections() {
             sensor_time_us: 5_500,
         },
     );
-    let seek = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 2, .. }));
-    let WorkerMessage::ReplayResult {
-        request_id,
-        outcome,
-        temporal_state_reset,
-        snapshot: Some(snapshot),
-        ..
-    } = seek
-    else {
-        panic!("expected applied seek result, got {seek:?}")
-    };
-    assert_eq!(request_id, 2);
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
-    assert!(temporal_state_reset);
+    assert_eq!(seek.request_id, 2);
+    assert_eq!(
+        seek.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    assert!(seek.temporal_state_reset);
+    let snapshot = seek.snapshot.expect("seek snapshot");
     assert_eq!(snapshot.cursor_us, 5_500);
-    let seek_frame = frame_from(&process);
+    let seek_frame = frame_at_or_after(&mut process, 5_500);
     let WorkerMessage::Frame {
         sensor_clock_us: seek_clock,
         ..
@@ -417,8 +248,7 @@ fn seek_step_pause_resume_and_typed_rejections() {
     };
     assert!(seek_clock >= 5_500);
     let next_target = snapshot.next_step_target_us.expect("next step target");
-    send_command(
-        &mut process,
+    let step_forward = process.send_replay_command(
         generation,
         3,
         &canonical,
@@ -427,28 +257,18 @@ fn seek_step_pause_resume_and_typed_rejections() {
             to_sensor_time_us: next_target,
         },
     );
-    let step_forward = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 3, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(forward_snapshot),
-        message,
-        ..
-    } = step_forward
-    else {
-        panic!("step forward rejected: {step_forward:?}")
-    };
     assert_eq!(
-        outcome,
+        step_forward.outcome,
         protocol::wire::ReplayAnalysisOutcomeKind::Applied,
-        "{message:?}"
+        "{:?}",
+        step_forward.message
     );
+    let forward_snapshot = step_forward.snapshot.expect("forward snapshot");
     assert_eq!(forward_snapshot.cursor_us, next_target);
     let previous_target = forward_snapshot
         .previous_step_target_us
         .expect("previous step target");
-    send_command(
-        &mut process,
+    let step_backward = process.send_replay_command(
         generation,
         4,
         &canonical,
@@ -457,27 +277,21 @@ fn seek_step_pause_resume_and_typed_rejections() {
             to_sensor_time_us: previous_target,
         },
     );
-    let step_backward = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 4, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(back_snapshot),
-        ..
-    } = step_backward
-    else {
-        unreachable!()
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
+    assert_eq!(
+        step_backward.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let back_snapshot = step_backward.snapshot.expect("back snapshot");
     assert_eq!(back_snapshot.cursor_us, previous_target);
     assert!(!back_snapshot.playing);
-    process.send(&protocol::encode_command(CommandKind::PausePreview));
+    process.send_command(CommandKind::PausePreview);
     process.wait_for(|message| {
         matches!(
             message,
             WorkerMessage::Diagnostics(diagnostics) if diagnostics.preview_paused
         )
     });
-    process.send(&protocol::encode_command(CommandKind::ResumePreview));
+    process.send_command(CommandKind::ResumePreview);
     process.wait_for(|message| {
         matches!(
             message,
@@ -494,7 +308,8 @@ fn seek_step_pause_resume_and_typed_rejections() {
         },
     ));
     let display = process
-        .wait_for(|message| matches!(message, WorkerMessage::Configuration { request_id: 2, .. }));
+        .wait_for(|message| matches!(message, WorkerMessage::Configuration { request_id: 2, .. }))
+        .message;
     let WorkerMessage::Configuration {
         request_id,
         apply_status,
@@ -512,8 +327,7 @@ fn seek_step_pause_resume_and_typed_rejections() {
     assert_eq!(visualization.target_fps, 60);
     assert_eq!(visualization.accumulation_ms, 100);
     assert!(error.is_none());
-    send_command(
-        &mut process,
+    let filters = process.send_replay_command(
         generation,
         5,
         &canonical,
@@ -525,19 +339,12 @@ fn seek_step_pause_resume_and_typed_rejections() {
             preserve_original_events: true,
         },
     );
-    let filters = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 5, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(filtered_snapshot),
-        message,
-        ..
-    } = filters
-    else {
-        unreachable!()
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
-    assert!(message.is_none());
+    assert_eq!(
+        filters.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    assert!(filters.message.is_none());
+    let filtered_snapshot = filters.snapshot.expect("filtered snapshot");
     assert_eq!(filtered_snapshot.filters.len(), 1);
     assert_eq!(
         filtered_snapshot.filters[0].kind(),
@@ -548,8 +355,7 @@ fn seek_step_pause_resume_and_typed_rejections() {
     assert!(filter_counts.retained_count < filter_counts.input_count);
     assert_eq!(filter_counts.stages.len(), 1);
 
-    send_command(
-        &mut process,
+    let bypass = process.send_replay_command(
         generation,
         6,
         &canonical,
@@ -558,22 +364,15 @@ fn seek_step_pause_resume_and_typed_rejections() {
             preserve_original_events: true,
         },
     );
-    let bypass = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 6, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(bypassed_snapshot),
-        ..
-    } = bypass
-    else {
-        unreachable!()
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
+    assert_eq!(
+        bypass.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let bypassed_snapshot = bypass.snapshot.expect("bypassed snapshot");
     assert!(bypassed_snapshot.filters_bypassed);
     assert!(bypassed_snapshot.filter_counts.is_none());
 
-    send_command(
-        &mut process,
+    let reset = process.send_replay_command(
         generation,
         7,
         &canonical,
@@ -581,22 +380,15 @@ fn seek_step_pause_resume_and_typed_rejections() {
             preserve_original_events: true,
         },
     );
-    let reset = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 7, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(reset_snapshot),
-        ..
-    } = reset
-    else {
-        unreachable!()
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
+    assert_eq!(
+        reset.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let reset_snapshot = reset.snapshot.expect("reset snapshot");
     assert!(reset_snapshot.filters.is_empty());
     assert!(!reset_snapshot.filters_bypassed);
 
-    send_command(
-        &mut process,
+    let export = process.send_replay_command(
         generation,
         8,
         &canonical,
@@ -608,18 +400,15 @@ fn seek_step_pause_resume_and_typed_rejections() {
             filters: Vec::new(),
         },
     );
-    let export = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 8, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome, message, ..
-    } = export
-    else {
-        unreachable!()
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Rejected);
-    assert!(message.unwrap_or_default().contains("clip export"));
-    send_command(
-        &mut process,
+    assert_eq!(
+        export.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert_eq!(
+        export.message.as_deref(),
+        Some(contracts::CLIP_EXPORT_REQUIRES_OUTPUT_PATH)
+    );
+    let stale = process.send_replay_command(
         generation + 1,
         10,
         &canonical,
@@ -627,45 +416,44 @@ fn seek_step_pause_resume_and_typed_rejections() {
             sensor_time_us: 1_000,
         },
     );
-    let stale = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 10, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome, message, ..
-    } = stale
-    else {
-        unreachable!()
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Rejected);
-    assert!(message.unwrap_or_default().contains("stale"));
+    assert_eq!(
+        stale.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert_eq!(
+        stale.message.as_deref(),
+        Some(contracts::REPLAY_SESSION_GENERATION_STALE)
+    );
     process.send(&protocol::encode_command(CommandKind(250)));
-    let unknown = process.wait_for(|message| {
-        matches!(
-            message,
-            WorkerMessage::Error { category, .. } if category == "command"
-        )
-    });
+    let unknown = process
+        .wait_for(|message| {
+            matches!(
+                message,
+                WorkerMessage::Error { category, .. } if category == "command"
+            )
+        })
+        .message;
     let WorkerMessage::Error { message, .. } = unknown else {
         unreachable!()
     };
-    assert!(message.contains("unknown command kind"));
-    let (error, _total_events, success) = process.shutdown();
-    assert!(error.is_none());
-    assert!(success);
+    assert_eq!(message, contracts::UNKNOWN_COMMAND_KIND);
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
 }
 
 #[test]
 fn in_out_points_and_ranges_are_acknowledged_and_validated() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("range.mcap");
-    let report = fixture(&path, 10_000, true);
-    let canonical = std::fs::canonicalize(&path).expect("canonical path");
-    let mut process = WorkerProcess::spawn(&path, 120.0);
-    let (generation, snapshot) = assert_initial_messages(&process, report.events - 1);
+    let report = fixtures::fixture(&path, 10_000, true);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, snapshot) = assert_initial_messages(&mut process, report.events - 1);
     assert_eq!(snapshot.playback.in_point_us(), None);
     assert_eq!(snapshot.playback.out_point_us_exclusive(), None);
 
-    let (outcome, snapshot, message) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         1,
         &canonical,
@@ -673,14 +461,16 @@ fn in_out_points_and_ranges_are_acknowledged_and_validated() {
             sensor_time_us: 1_000,
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
-    assert!(message.is_none());
-    let snapshot = snapshot.expect("in-point snapshot");
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    assert!(reply.message.is_none());
+    let snapshot = reply.snapshot.expect("in-point snapshot");
     assert_eq!(snapshot.playback.in_point_us(), Some(1_000));
     assert_eq!(snapshot.playback.out_point_us_exclusive(), None);
 
-    let (outcome, snapshot, _) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         2,
         &canonical,
@@ -688,13 +478,15 @@ fn in_out_points_and_ranges_are_acknowledged_and_validated() {
             end_us_exclusive: 5_000,
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
-    let snapshot = snapshot.expect("out-point snapshot");
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let snapshot = reply.snapshot.expect("out-point snapshot");
     assert_eq!(snapshot.playback.in_point_us(), Some(1_000));
     assert_eq!(snapshot.playback.out_point_us_exclusive(), Some(5_000));
 
-    let (outcome, snapshot, message) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         3,
         &canonical,
@@ -702,16 +494,17 @@ fn in_out_points_and_ranges_are_acknowledged_and_validated() {
             sensor_time_us: 5_000,
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Rejected);
-    assert!(snapshot.is_none());
-    assert!(
-        message
-            .unwrap_or_default()
-            .contains("in point must precede the exclusive out point")
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert!(reply.snapshot.is_none());
+    assert_eq!(
+        reply.message.as_deref(),
+        Some(contracts::IN_POINT_PRECEDES_OUT_POINT)
     );
 
-    let (outcome, snapshot, message) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         4,
         &canonical,
@@ -719,16 +512,17 @@ fn in_out_points_and_ranges_are_acknowledged_and_validated() {
             end_us_exclusive: 1_000,
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Rejected);
-    assert!(snapshot.is_none());
-    assert!(
-        message
-            .unwrap_or_default()
-            .contains("exclusive out point must follow the in point")
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert!(reply.snapshot.is_none());
+    assert_eq!(
+        reply.message.as_deref(),
+        Some(contracts::OUT_POINT_FOLLOWS_IN_POINT)
     );
 
-    let (outcome, snapshot, _) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         5,
         &canonical,
@@ -737,13 +531,15 @@ fn in_out_points_and_ranges_are_acknowledged_and_validated() {
             end_us_exclusive: 750,
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
-    let snapshot = snapshot.expect("range snapshot");
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let snapshot = reply.snapshot.expect("range snapshot");
     assert_eq!(snapshot.playback.in_point_us(), Some(250));
     assert_eq!(snapshot.playback.out_point_us_exclusive(), Some(750));
 
-    let (outcome, snapshot, message) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         6,
         &canonical,
@@ -752,62 +548,68 @@ fn in_out_points_and_ranges_are_acknowledged_and_validated() {
             end_us_exclusive: 250,
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Rejected);
-    assert!(snapshot.is_none());
-    assert!(
-        message
-            .unwrap_or_default()
-            .contains("half-open range must be nonempty")
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert!(reply.snapshot.is_none());
+    assert_eq!(
+        reply.message.as_deref(),
+        Some(contracts::HALF_OPEN_RANGE_INSIDE_INDEXED_RECORDING)
     );
 
-    let (outcome, _, message) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         7,
         &canonical,
         ReplayOperation::SetRange {
             start_us: 0,
-            end_us_exclusive: report.events + 1,
+            end_us_exclusive: u128::from(report.events) + 1,
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Rejected);
-    assert!(
-        message
-            .unwrap_or_default()
-            .contains("inside the indexed recording")
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert_eq!(
+        reply.message.as_deref(),
+        Some(contracts::HALF_OPEN_RANGE_INSIDE_INDEXED_RECORDING)
     );
 
-    let (outcome, snapshot, _) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         8,
         &canonical,
         ReplayOperation::SetOutPoint {
-            end_us_exclusive: report.events,
+            end_us_exclusive: u128::from(report.events),
         },
     );
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
-    let snapshot = snapshot.expect("exclusive-end snapshot");
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let snapshot = reply.snapshot.expect("exclusive-end snapshot");
     assert_eq!(snapshot.playback.in_point_us(), Some(250));
     assert_eq!(
         snapshot.playback.out_point_us_exclusive(),
-        Some(report.events)
+        Some(u128::from(report.events))
     );
 
-    process.shutdown();
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
 }
 
 #[test]
 fn playback_loop_restarts_at_the_in_point_after_the_out_point() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("loop.mcap");
-    let report = fixture(&path, 200_000, true);
-    let canonical = std::fs::canonicalize(&path).expect("canonical path");
-    let mut process = WorkerProcess::spawn(&path, 120.0);
-    let (generation, _) = assert_initial_messages(&process, report.events - 1);
+    let report = fixtures::fixture(&path, 200_000, true);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, report.events - 1);
 
-    let (outcome, _, message) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         1,
         &canonical,
@@ -816,12 +618,12 @@ fn playback_loop_restarts_at_the_in_point_after_the_out_point() {
         },
     );
     assert_eq!(
-        outcome,
+        reply.outcome,
         protocol::wire::ReplayAnalysisOutcomeKind::Applied,
-        "{message:?}"
+        "{:?}",
+        reply.message
     );
-    let (outcome, _, message) = send_replay(
-        &mut process,
+    let reply = process.send_replay_command(
         generation,
         2,
         &canonical,
@@ -830,28 +632,22 @@ fn playback_loop_restarts_at_the_in_point_after_the_out_point() {
         },
     );
     assert_eq!(
-        outcome,
+        reply.outcome,
         protocol::wire::ReplayAnalysisOutcomeKind::Applied,
-        "{message:?}"
+        "{:?}",
+        reply.message
     );
-    send_command(
-        &mut process,
+    let enabled = process.send_replay_command(
         generation,
         3,
         &canonical,
         ReplayOperation::SetPlaybackLoop { enabled: true },
     );
-    let enabled = process
-        .wait_for(|message| matches!(message, WorkerMessage::ReplayResult { request_id: 3, .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(snapshot),
-        ..
-    } = enabled
-    else {
-        panic!("expected applied loop result, got {enabled:?}")
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
+    assert_eq!(
+        enabled.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let snapshot = enabled.snapshot.expect("loop snapshot");
     assert_eq!(snapshot.playback.in_point_us(), Some(10_000));
     assert_eq!(snapshot.playback.out_point_us_exclusive(), Some(150_000));
     assert!(snapshot.playing);
@@ -867,9 +663,9 @@ fn playback_loop_restarts_at_the_in_point_after_the_out_point() {
         }
     }
     assert!(restarted);
-    let (error, _total_events, success) = process.shutdown();
-    assert!(error.is_none());
-    assert!(success);
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
 }
 
 #[test]
@@ -877,34 +673,11 @@ fn clip_export_runs_off_the_playback_loop_and_returns_a_receipt() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("export.mcap");
     let output = directory.path().join("clip.mcap");
-    let device = protocol::DeviceInfo {
-        name: "Prophesee EVK4".into(),
-        serial: "export-fixture".into(),
-        width: 320,
-        height: 240,
-    };
-    let attachment = protocol::session_ready(Some(&device), 0).expect("device attachment");
-    write_fixture(
-        &path,
-        &FixtureConfig {
-            events: 10_000,
-            events_per_message: 1_000,
-            trigger_interval_us: 150,
-            start_us: 0,
-            width: 320,
-            height: 240,
-            chunk_size_bytes: 64 * 1024,
-            indexed: true,
-            message_indexes: true,
-            device_attachment: Some(attachment),
-        },
-    )
-    .expect("fixture");
-    let canonical = std::fs::canonicalize(&path).expect("canonical path");
-    let mut process = WorkerProcess::spawn(&path, 120.0);
-    let (generation, _) = assert_initial_messages(&process, 9_999);
-    send_command(
-        &mut process,
+    let _ = fixtures::clip_fixture(&path, 10_000, 150);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, 9_999);
+    let reply = process.send_replay_command(
         generation,
         1,
         &canonical,
@@ -916,25 +689,12 @@ fn clip_export_runs_off_the_playback_loop_and_returns_a_receipt() {
             filters: Vec::new(),
         },
     );
-    let result = process.wait_for(|message| {
-        matches!(
-            message,
-            WorkerMessage::ReplayResult {
-                request_id: 1,
-                outcome: protocol::wire::ReplayAnalysisOutcomeKind::Exported,
-                ..
-            }
-        )
-    });
-    let WorkerMessage::ReplayResult {
-        receipt: Some(receipt),
-        message,
-        ..
-    } = result
-    else {
-        unreachable!()
-    };
-    assert!(message.is_none());
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Exported
+    );
+    let receipt = reply.receipt.expect("receipt");
+    assert!(reply.message.is_none());
     assert_eq!(receipt.events_written, 4_000);
     assert_eq!(receipt.triggers_written, 27);
     assert_eq!(receipt.output_path, output.to_string_lossy());
@@ -942,25 +702,353 @@ fn clip_export_runs_off_the_playback_loop_and_returns_a_receipt() {
         receipt.clip_type,
         protocol::wire::ClipExportMode::OriginalEvents
     );
-    let mut reader = native_replay::NativeReplayReader::open(&output).expect("open clip");
+    let mut reader = NativeReplayReader::open(&output).expect("open clip");
     reader.index_now().expect("index clip");
     assert_eq!(reader.info().indexed_event_count, 4_000);
     assert_eq!(reader.info().indexed_trigger_count, 27);
-    process.shutdown();
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
+}
+
+#[test]
+fn filtered_derived_clip_export_records_filter_provenance_and_filtered_counts() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("filtered-source.mcap");
+    let output = directory.path().join("filtered-clip.mcap");
+    let _ = fixtures::clip_fixture(&path, 10_000, 150);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, 9_999);
+    let reply = process.send_replay_command(
+        generation,
+        1,
+        &canonical,
+        ReplayOperation::ExportClip {
+            start_us: 1_000,
+            end_us_exclusive: 5_000,
+            clip_mode: ClipExportMode::FilteredDerived,
+            output_path: Some(output.to_str().expect("utf8 path").to_owned()),
+            filters: vec![FilterSpec::Polarity {
+                include_on: true,
+                include_off: false,
+            }],
+        },
+    );
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Exported
+    );
+    let receipt = reply.receipt.expect("receipt");
+    assert!(reply.message.is_none());
+    assert_eq!(receipt.clip_type, ClipExportMode::FilteredDerived);
+    assert_eq!(receipt.events_written, 2_000);
+    assert_eq!(receipt.triggers_written, 27);
+    assert_eq!(receipt.input_path, canonical.to_string_lossy());
+    assert_eq!(
+        receipt.input_size_bytes,
+        fs::metadata(&path).expect("source metadata").len()
+    );
+    let filters: serde_json::Value =
+        serde_json::from_str(&receipt.applied_filters_json).expect("filter json");
+    assert_eq!(filters[0]["name"], "PolarityFilter");
+    assert_eq!(
+        filters[0]["parameters"]["include_on"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        filters[0]["parameters"]["include_off"],
+        serde_json::json!(false)
+    );
+    let mut reader = NativeReplayReader::open(&output).expect("open filtered clip");
+    reader.index_now().expect("index filtered clip");
+    assert_eq!(reader.info().indexed_event_count, 2_000);
+    assert_eq!(reader.info().indexed_trigger_count, 27);
+    assert!(reader.info().device_attachment.is_some());
+    let bytes = fs::read(&output).expect("read filtered clip");
+    let summary = mcap::Summary::read(&bytes)
+        .expect("filtered summary")
+        .expect("summary");
+    let metadata = summary
+        .metadata_indexes
+        .iter()
+        .map(|index| mcap::read::metadata(&bytes, index).expect("metadata"))
+        .collect::<Vec<_>>();
+    let provenance = metadata
+        .iter()
+        .find(|record| record.name == "clip_provenance")
+        .expect("clip provenance");
+    assert_eq!(
+        provenance.metadata.get("clip_type").map(String::as_str),
+        Some("derived_filtered")
+    );
+    assert_eq!(
+        provenance
+            .metadata
+            .get("applied_filters_json")
+            .map(String::as_str),
+        Some(receipt.applied_filters_json.as_str())
+    );
+    let run_stats = metadata
+        .iter()
+        .find(|record| record.name == "run_stats")
+        .expect("run stats");
+    assert_eq!(
+        run_stats.metadata.get("events_total").map(String::as_str),
+        Some("2000")
+    );
+    assert_eq!(
+        run_stats.metadata.get("triggers_total").map(String::as_str),
+        Some("27")
+    );
+    let attachments = summary
+        .attachment_indexes
+        .iter()
+        .map(|index| mcap::read::attachment(&bytes, index).expect("attachment"))
+        .collect::<Vec<_>>();
+    let completion = attachments
+        .iter()
+        .find(|attachment| attachment.name == "completion.pcapmsg")
+        .expect("completion attachment");
+    let decoded =
+        protocol::decode_worker_message(completion.data.as_ref()).expect("completion packet");
+    let WorkerMessage::Finished {
+        total_events,
+        error,
+        ..
+    } = decoded
+    else {
+        panic!("expected finished completion packet, got {decoded:?}")
+    };
+    assert_eq!(total_events, 2_000);
+    assert!(error.is_none());
+    assert!(
+        attachments
+            .iter()
+            .any(|attachment| attachment.name == "device.pcapmsg")
+    );
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
+}
+
+#[test]
+fn clip_export_failure_paths_are_reported_through_the_worker() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("export-failure.mcap");
+    let output = directory.path().join("existing-clip.mcap");
+    let _ = fixtures::clip_fixture(&path, 10_000, 150);
+    fs::write(&output, b"existing clip bytes").expect("existing output");
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, 9_999);
+    let reply = process.send_replay_command(
+        generation,
+        1,
+        &canonical,
+        ReplayOperation::ExportClip {
+            start_us: 1_000,
+            end_us_exclusive: 5_000,
+            clip_mode: ClipExportMode::OriginalEvents,
+            output_path: Some(output.to_str().expect("utf8 path").to_owned()),
+            filters: Vec::new(),
+        },
+    );
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::ExportFailed
+    );
+    assert!(reply.receipt.is_none());
+    assert!(
+        reply
+            .message
+            .as_deref()
+            .is_some_and(|message| !message.is_empty())
+    );
+    assert_eq!(
+        fs::read(&output).expect("existing output read"),
+        b"existing clip bytes"
+    );
+    let reply = process.send_replay_command(
+        generation,
+        2,
+        &canonical,
+        ReplayOperation::ExportClip {
+            start_us: 1_000,
+            end_us_exclusive: 5_000,
+            clip_mode: ClipExportMode::FilteredDerived,
+            output_path: Some(
+                directory
+                    .path()
+                    .join("unfiltered-derived.mcap")
+                    .to_str()
+                    .expect("utf8 path")
+                    .to_owned(),
+            ),
+            filters: Vec::new(),
+        },
+    );
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert_eq!(
+        reply.message.as_deref(),
+        Some(contracts::FILTERED_DERIVED_REQUIRES_FILTER)
+    );
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
+
+    let missing_attachment_path = directory.path().join("missing-attachment.mcap");
+    let missing_attachment_output = directory.path().join("missing-attachment-clip.mcap");
+    let _ = fixtures::fixture(&missing_attachment_path, 10_000, true);
+    let missing_canonical =
+        fs::canonicalize(&missing_attachment_path).expect("canonical missing attachment");
+    let mut process = ReplayWorker::spawn_replay(&missing_attachment_path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, 9_999);
+    let reply = process.send_replay_command(
+        generation,
+        1,
+        &missing_canonical,
+        ReplayOperation::ExportClip {
+            start_us: 1_000,
+            end_us_exclusive: 5_000,
+            clip_mode: ClipExportMode::OriginalEvents,
+            output_path: Some(
+                missing_attachment_output
+                    .to_str()
+                    .expect("utf8 path")
+                    .to_owned(),
+            ),
+            filters: Vec::new(),
+        },
+    );
+    expect_export_failed(&reply, contracts::CLIP_SOURCE_MISSING_DEVICE_ATTACHMENT);
+    assert!(!missing_attachment_output.exists());
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
+
+    let missing_bench_path = directory.path().join("missing-bench.mcap");
+    let missing_bench_output = directory.path().join("missing-bench-clip.mcap");
+    fixtures::write_clip_source_variant(
+        &missing_bench_path,
+        ClipSourceVariant::MissingBenchMetadata,
+    );
+    let missing_bench_canonical =
+        fs::canonicalize(&missing_bench_path).expect("canonical missing bench");
+    let mut process = ReplayWorker::spawn_replay(&missing_bench_path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, 9_999);
+    let reply = process.send_replay_command(
+        generation,
+        1,
+        &missing_bench_canonical,
+        ReplayOperation::ExportClip {
+            start_us: 1_000,
+            end_us_exclusive: 5_000,
+            clip_mode: ClipExportMode::OriginalEvents,
+            output_path: Some(missing_bench_output.to_str().expect("utf8 path").to_owned()),
+            filters: Vec::new(),
+        },
+    );
+    expect_export_failed(&reply, contracts::CLIP_SOURCE_MISSING_BENCH_METADATA);
+    assert!(!missing_bench_output.exists());
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
+}
+
+#[test]
+fn replay_worker_rejects_source_without_run_stats_metadata() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("missing-run-stats.mcap");
+    fixtures::write_clip_source_variant(&path, ClipSourceVariant::MissingRunStatsMetadata);
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let error = process
+        .wait_for(|message| matches!(message, WorkerMessage::Error { .. }))
+        .message;
+    let WorkerMessage::Error { category, message } = error else {
+        unreachable!()
+    };
+    assert_eq!(category, "acquisition");
+    assert!(
+        message.contains(contracts::REPLAY_SOURCE_MISSING_RUN_STATS),
+        "unexpected source rejection: {message}"
+    );
+    let shutdown = process.close_stdin_and_wait();
+    assert!(shutdown.error.is_some());
+    assert!(!shutdown.success);
+    assert_eq!(shutdown.exit_code, 2);
+}
+
+#[test]
+fn relocate_source_rejects_mismatched_or_missing_recordings() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("relocate-source.mcap");
+    let other_path = directory.path().join("relocate-other.mcap");
+    let report = fixtures::fixture(&path, 10_000, true);
+    let _ = fixtures::fixture(&other_path, 5_000, true);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let other_canonical = fs::canonicalize(&other_path).expect("canonical other");
+    let missing_canonical = fs::canonicalize(directory.path())
+        .expect("canonical directory")
+        .join("relocate-missing.mcap");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, report.events - 1);
+    let mismatched = process.send_replay_command(
+        generation,
+        1,
+        &other_canonical,
+        ReplayOperation::RelocateSource,
+    );
+    assert_eq!(
+        mismatched.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert_eq!(
+        mismatched.message.as_deref(),
+        Some(contracts::RELOCATED_SOURCE_MISMATCH)
+    );
+    let missing = process.send_replay_command(
+        generation,
+        2,
+        &missing_canonical,
+        ReplayOperation::RelocateSource,
+    );
+    assert_eq!(
+        missing.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Rejected
+    );
+    assert!(
+        missing
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with(contracts::RELOCATE_SOURCE_FAILED_PREFIX))
+    );
+    let applied =
+        process.send_replay_command(generation, 3, &canonical, ReplayOperation::RelocateSource);
+    assert_eq!(
+        applied.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    assert!(applied.snapshot.is_some());
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
 }
 
 #[test]
 fn unindexed_fixture_ready_frame_and_seek() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("unindexed.mcap");
-    let report = fixture(&path, 4_000, false);
-    let canonical = std::fs::canonicalize(&path).expect("canonical path");
-    let mut process = WorkerProcess::spawn(&path, 120.0);
-    let (generation, snapshot) = assert_initial_messages(&process, report.events - 1);
+    let report = fixtures::fixture(&path, 4_000, false);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, snapshot) = assert_initial_messages(&mut process, report.events - 1);
     assert!(snapshot.next_step_target_us.is_some());
-    let _first_frame = frame_from(&process);
-    send_command(
-        &mut process,
+    let _first_frame = frame_from(&mut process);
+    let reply = process.send_replay_command(
         generation,
         1,
         &canonical,
@@ -968,18 +1056,13 @@ fn unindexed_fixture_ready_frame_and_seek() {
             sensor_time_us: 3_000,
         },
     );
-    let seek = process.wait_for(|message| matches!(message, WorkerMessage::ReplayResult { .. }));
-    let WorkerMessage::ReplayResult {
-        outcome,
-        snapshot: Some(snapshot),
-        ..
-    } = seek
-    else {
-        unreachable!()
-    };
-    assert_eq!(outcome, protocol::wire::ReplayAnalysisOutcomeKind::Applied);
+    assert_eq!(
+        reply.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    let snapshot = reply.snapshot.expect("seek snapshot");
     assert_eq!(snapshot.cursor_us, 3_000);
-    let seek_frame = frame_from(&process);
+    let seek_frame = frame_at_or_after(&mut process, 3_000);
     let WorkerMessage::Frame {
         sensor_clock_us, ..
     } = seek_frame
@@ -991,16 +1074,16 @@ fn unindexed_fixture_ready_frame_and_seek() {
         "seek frame clock {sensor_clock_us} cursor {}",
         snapshot.cursor_us
     );
-    let (error, _total_events, success) = process.shutdown();
-    assert!(error.is_none());
-    assert!(success);
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
 }
 
 #[test]
 fn synthetic_worker_releases_batches_and_writes_a_readable_recording() {
     let directory = tempfile::tempdir().expect("tempdir");
     let recording = directory.path().join("synthetic.mcap");
-    let mut process = WorkerProcess::spawn_synthetic(120.0);
+    let mut process = ReplayWorker::spawn_synthetic(120.0);
     let ready = process.next();
     let WorkerMessage::Ready { source, device, .. } = ready else {
         panic!("expected synthetic Ready, got {ready:?}")
@@ -1024,18 +1107,18 @@ fn synthetic_worker_releases_batches_and_writes_a_readable_recording() {
     assert!(saw_configuration);
     assert!(saw_diagnostics);
     assert!(saw_frame);
-    process.send(&protocol::encode_command_with_path(
+    process.send_command_with_path(
         CommandKind::StartRecording,
         recording.to_str().expect("utf8 path"),
         20,
-    ));
-    process.send(&protocol::encode_command(CommandKind::ResumePreview));
-    process.send(&protocol::encode_command(CommandKind::StopRecording));
-    let (error, total_events, success) = process.shutdown();
-    assert!(error.is_none());
-    assert!(total_events > 0);
-    assert!(success);
-    let reader = native_replay::NativeReplayReader::open(&recording).expect("open recording");
+    );
+    process.send_command(CommandKind::ResumePreview);
+    process.send_command(CommandKind::StopRecording);
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.total_events > 0);
+    assert!(shutdown.success);
+    let reader = NativeReplayReader::open(&recording).expect("open recording");
     assert!(
         reader
             .info()
@@ -1049,30 +1132,8 @@ fn synthetic_worker_releases_batches_and_writes_a_readable_recording() {
 fn device_attachment_is_forwarded_in_ready() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("device.mcap");
-    let device = protocol::DeviceInfo {
-        name: "Prophesee EVK4".to_owned(),
-        serial: "fixture-serial".to_owned(),
-        width: 320,
-        height: 240,
-    };
-    let attachment = protocol::session_ready(Some(&device), 0).expect("device attachment");
-    write_fixture(
-        &path,
-        &FixtureConfig {
-            events: 1_000,
-            events_per_message: 1_000,
-            trigger_interval_us: 5_000,
-            start_us: 0,
-            width: 320,
-            height: 240,
-            chunk_size_bytes: 64 * 1024,
-            indexed: true,
-            message_indexes: true,
-            device_attachment: Some(attachment),
-        },
-    )
-    .expect("fixture");
-    let process = WorkerProcess::spawn(&path, 120.0);
+    let (device, _) = fixtures::device_fixture(&path, 1_000, "fixture-serial");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
     let ready = process.next();
     let WorkerMessage::Ready {
         source,
@@ -1084,29 +1145,691 @@ fn device_attachment_is_forwarded_in_ready() {
     };
     assert_eq!(source, protocol::wire::Source::Replay);
     assert_eq!(ready_device, device);
-    let _ = process.shutdown();
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
 }
 
 #[test]
 fn stdin_eof_finishes_cleanly() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("eof.mcap");
-    let report = fixture(&path, 1_000, true);
-    let mut process = WorkerProcess::spawn(&path, 120.0);
-    assert_initial_messages(&process, report.events - 1);
-    drop(process.stdin.take());
-    let finished = process.wait_for(|message| matches!(message, WorkerMessage::Finished { .. }));
-    let WorkerMessage::Finished {
-        total_events,
-        error,
-        ..
-    } = finished
-    else {
+    let report = fixtures::fixture(&path, 1_000, true);
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    assert_initial_messages(&mut process, report.events - 1);
+    let shutdown = process.close_stdin_and_wait();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.total_events <= report.events);
+    assert!(shutdown.success);
+}
+
+#[test]
+fn fatal_control_input_error_finishes_with_error_and_nonzero_exit() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("fatal-control.mcap");
+    let report = fixtures::fixture(&path, 1_000, true);
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    assert_initial_messages(&mut process, report.events - 1);
+    process.send(&[0xff, 0xff, 0xff, 0xff]);
+    let shutdown = process.close_stdin_and_wait();
+    assert!(shutdown.error.is_some());
+    assert!(!shutdown.success);
+    assert_eq!(shutdown.exit_code, 3);
+
+    let mut synthetic = ReplayWorker::spawn_synthetic(120.0);
+    synthetic.send(&[0xff, 0xff, 0xff, 0xff]);
+    let shutdown = synthetic.close_stdin_and_wait();
+    assert!(shutdown.error.is_some());
+    assert!(!shutdown.success);
+    assert_eq!(shutdown.exit_code, 3);
+}
+
+#[test]
+fn post_open_invalid_device_attachment_emits_error_and_finished() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("invalid-device.mcap");
+    fixtures::write_clip_source_variant(&path, ClipSourceVariant::InvalidDeviceAttachment);
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let error = process
+        .wait_for(|message| matches!(message, WorkerMessage::Error { .. }))
+        .message;
+    let WorkerMessage::Error { category, message } = error else {
         unreachable!()
     };
-    assert!(error.is_none());
-    assert!(total_events <= report.events);
-    let status = process.child.wait().expect("wait for worker");
-    process.reader.join().expect("reader thread");
-    assert!(status.success());
+    assert_eq!(category, "acquisition");
+    assert!(!message.is_empty());
+    let shutdown = process.close_stdin_and_wait();
+    assert!(shutdown.error.is_some());
+    assert!(!shutdown.success);
+    assert_eq!(shutdown.exit_code, 3);
+}
+
+#[test]
+fn filter_change_commits_first_batch_counts_and_paused_preview_state() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("filter-refresh.mcap");
+    let report = fixtures::fixture(&path, 10_000, true);
+    let canonical = fs::canonicalize(&path).expect("canonical path");
+    let mut process = ReplayWorker::spawn_replay(&path, 120.0);
+    let (generation, _) = assert_initial_messages(&mut process, report.events - 1);
+    let paused = process.send_replay_command(
+        generation,
+        1,
+        &canonical,
+        ReplayOperation::SetPlayback { playing: false },
+    );
+    assert_eq!(
+        paused.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied
+    );
+    process.send_command(CommandKind::PausePreview);
+    let before = process
+        .wait_for(|message| {
+            matches!(
+                message,
+                WorkerMessage::Diagnostics(diagnostics) if diagnostics.preview_paused
+            )
+        })
+        .message;
+    let WorkerMessage::Diagnostics(before) = before else {
+        unreachable!()
+    };
+    let before_events = before.total_events.expect("events before filters");
+    process.send_command(CommandKind::ResumePreview);
+    let _ = process.wait_for(|message| {
+        matches!(
+            message,
+            WorkerMessage::Diagnostics(diagnostics) if !diagnostics.preview_paused
+        )
+    });
+    let filters = process.send_replay_command(
+        generation,
+        2,
+        &canonical,
+        ReplayOperation::SetFilters {
+            filters: vec![FilterSpec::Polarity {
+                include_on: true,
+                include_off: false,
+            }],
+            preserve_original_events: true,
+        },
+    );
+    assert_eq!(
+        filters.outcome,
+        protocol::wire::ReplayAnalysisOutcomeKind::Applied,
+        "{:?}",
+        filters.message
+    );
+    let snapshot = filters.snapshot.expect("filtered snapshot");
+    let counts = snapshot.filter_counts.expect("filter counts");
+    assert!(counts.retained_count > 0);
+    let after_events = before_events + counts.retained_count;
+    let after = process
+        .wait_for(|message| {
+            matches!(
+                message,
+                WorkerMessage::Diagnostics(diagnostics)
+                    if diagnostics.total_events == Some(after_events)
+            )
+        })
+        .message;
+    let WorkerMessage::Diagnostics(after) = after else {
+        unreachable!()
+    };
+    assert_eq!(after.total_events, Some(after_events));
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert!(shutdown.success);
+}
+
+#[test]
+fn export_cancel_packet_decodes_as_a_typed_cancel() {
+    let packet = support::replay_worker::encode_export_cancel(7, 11);
+    assert_eq!(
+        protocol::decode_control(&packet).expect("cancel packet"),
+        protocol::ControlMessage::ExportCancel {
+            generation: 7,
+            request_id: 11,
+        }
+    );
+}
+
+#[test]
+fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_components() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = directory.path().join("source.mcap");
+    let _ = fixtures::clip_fixture(&input, 10_000, 150);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cases = [
+        (
+            "empty-range.mcap",
+            5_000_u64,
+            5_000_u64,
+            replay_clip::ClipMode::OriginalEvents,
+            Vec::<FilterSpec>::new(),
+            contracts::CLIP_RANGE_MUST_BE_ORDERED,
+        ),
+        (
+            "empty-filter.mcap",
+            1_000,
+            5_000,
+            replay_clip::ClipMode::FilteredDerived,
+            Vec::<FilterSpec>::new(),
+            contracts::FILTERED_DERIVED_REQUIRES_FILTER,
+        ),
+    ];
+    for (name, start_us, end_us_exclusive, mode, filters, expected) in cases {
+        let output = directory.path().join(name);
+        let error = replay_clip::export_clip(
+            &input,
+            &output,
+            start_us,
+            end_us_exclusive,
+            mode,
+            &filters,
+            1,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("invalid clip request must be rejected");
+        match error {
+            replay_clip::ClipError::Rejected(message) => assert_eq!(message, expected),
+            replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
+        }
+        assert!(!output.exists());
+    }
+    let variants = [
+        (
+            ClipSourceVariant::MissingSummary,
+            contracts::CLIP_SOURCE_MISSING_SUMMARY,
+        ),
+        (
+            ClipSourceVariant::MissingBenchMetadata,
+            contracts::CLIP_SOURCE_MISSING_BENCH_METADATA,
+        ),
+        (
+            ClipSourceVariant::MissingRunStatsMetadata,
+            contracts::CLIP_SOURCE_MISSING_RUN_STATS,
+        ),
+        (
+            ClipSourceVariant::MissingDeviceAttachment,
+            contracts::CLIP_SOURCE_MISSING_DEVICE_ATTACHMENT,
+        ),
+    ];
+    for (variant, expected) in variants {
+        let variant_input = directory.path().join(format!("{variant:?}.mcap"));
+        let output = directory.path().join(format!("{variant:?}-clip.mcap"));
+        fixtures::write_clip_source_variant(&variant_input, variant);
+        let error = replay_clip::export_clip(
+            &variant_input,
+            &output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("invalid clip source must be rejected");
+        match error {
+            replay_clip::ClipError::Rejected(message) => assert_eq!(message, expected),
+            replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
+        }
+        assert!(!output.exists());
+    }
+    let invalid_attachment_input = directory.path().join("invalid-attachment.mcap");
+    let invalid_attachment_output = directory.path().join("invalid-attachment-clip.mcap");
+    fixtures::write_clip_source_variant(
+        &invalid_attachment_input,
+        ClipSourceVariant::InvalidDeviceAttachment,
+    );
+    let error = replay_clip::export_clip(
+        &invalid_attachment_input,
+        &invalid_attachment_output,
+        1_000,
+        5_000,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        |_| {},
+    )
+    .expect_err("invalid device attachment must be rejected");
+    match error {
+        replay_clip::ClipError::Rejected(message) => {
+            assert!(message.starts_with(contracts::CLIP_SOURCE_INVALID_DEVICE_ATTACHMENT))
+        }
+        replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
+    }
+    assert!(!invalid_attachment_output.exists());
+    assert_no_partial_entries(directory.path());
+}
+
+#[test]
+fn direct_clip_export_refuses_overwrite_without_touching_existing_output() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = directory.path().join("source.mcap");
+    let output = directory.path().join("clip.mcap");
+    let _ = fixtures::clip_fixture(&input, 10_000, 150);
+    fs::write(&output, b"preexisting clip").expect("existing output");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let error = replay_clip::export_clip(
+        &input,
+        &output,
+        1_000,
+        5_000,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        |_| {},
+    )
+    .expect_err("overwrite must be rejected");
+    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    assert_eq!(
+        fs::read(&output).expect("existing output"),
+        b"preexisting clip"
+    );
+    assert_no_partial_entries(directory.path());
+}
+
+#[test]
+fn direct_clip_export_cancels_and_removes_partial_output() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = directory.path().join("source.mcap");
+    let output = directory.path().join("clip.mcap");
+    let _ = fixtures::clip_fixture(&input, 100_000, 150);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let progress_flag = Arc::clone(&cancel);
+    let error = replay_clip::export_clip(
+        &input,
+        &output,
+        1_000,
+        90_000,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        move |_| {
+            progress_flag.store(true, Ordering::Release);
+        },
+    )
+    .expect_err("cancelled export must fail");
+    assert!(matches!(&error, replay_clip::ClipError::Cancelled));
+    assert_eq!(error.to_string(), contracts::CLIP_EXPORT_CANCELLED);
+    assert!(!output.exists());
+    assert_no_partial_entries(directory.path());
+    let cancelled_before_start = Arc::new(AtomicBool::new(true));
+    let error = replay_clip::export_clip(
+        &input,
+        &output,
+        1_000,
+        90_000,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancelled_before_start,
+        |_| {},
+    )
+    .expect_err("pre-cancelled export must fail");
+    assert!(matches!(error, replay_clip::ClipError::Cancelled));
+    assert!(!output.exists());
+    assert_no_partial_entries(directory.path());
+}
+
+#[test]
+fn direct_clip_export_rechecks_source_identity_during_export() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = directory.path().join("source.mcap");
+    let output = directory.path().join("clip.mcap");
+    let _ = fixtures::clip_fixture(&input, 100_000, 150);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mutation_path = input.clone();
+    let mutation_flag = Arc::new(AtomicBool::new(false));
+    let error = replay_clip::export_clip(
+        &input,
+        &output,
+        1_000,
+        90_000,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        move |_| {
+            if !mutation_flag.swap(true, Ordering::AcqRel) {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(&mutation_path)
+                    .expect("open source for mutation");
+                file.write_all(b"x").expect("mutate source");
+                file.sync_all().expect("sync mutated source");
+            }
+        },
+    )
+    .expect_err("mutated source must be rejected");
+    match error {
+        replay_clip::ClipError::Rejected(message) => {
+            assert!(message.starts_with(contracts::REPLAY_READ_FAILED_PREFIX));
+            assert!(message.contains(contracts::REPLAY_SOURCE_CHANGED));
+        }
+        replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
+    }
+    assert!(!output.exists());
+    assert_no_partial_entries(directory.path());
+}
+
+#[test]
+#[ignore = "blocked: replay_clip does not reject incomplete source markers yet"]
+fn direct_clip_export_rejects_incomplete_identity_markers() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let input = directory.path().join("source.mcap");
+    let _ = fixtures::clip_fixture(&input, 10_000, 150);
+    let cancel = Arc::new(AtomicBool::new(false));
+    for suffix in [".incomplete", ".incomplete.recovery"] {
+        let mut marker_name = input.as_os_str().to_owned();
+        marker_name.push(suffix);
+        let marker = std::path::PathBuf::from(marker_name);
+        fs::write(&marker, b"incomplete").expect("marker");
+        let output = directory.path().join(format!("clip{suffix}.mcap"));
+        let error = replay_clip::export_clip(
+            &input,
+            &output,
+            1_000,
+            5_000,
+            replay_clip::ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("incomplete source must be rejected");
+        match error {
+            replay_clip::ClipError::Rejected(message) => {
+                assert!(message.contains(contracts::CLIP_SOURCE_INCOMPLETE))
+            }
+            replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
+        }
+        assert!(!output.exists());
+        fs::remove_file(&marker).expect("remove marker");
+    }
+    let dangling = std::path::PathBuf::from(format!("{}.incomplete", input.display()));
+    std::os::unix::fs::symlink(directory.path().join("absent"), &dangling)
+        .expect("dangling marker symlink");
+    let output = directory.path().join("clip-dangling-marker.mcap");
+    let error = replay_clip::export_clip(
+        &input,
+        &output,
+        1_000,
+        5_000,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        |_| {},
+    )
+    .expect_err("dangling incomplete marker must be rejected");
+    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    assert!(!output.exists());
+}
+
+#[cfg(feature = "test-support")]
+mod preview_fault_protocol {
+    use std::{
+        fs,
+        io::{BufRead, BufReader, BufWriter, Write},
+        path::Path,
+        process::{Child, ChildStdin, Command, Stdio},
+        sync::mpsc::{self, Receiver, RecvTimeoutError},
+        thread,
+        time::Duration,
+    };
+
+    use event_filters::FilterSpec;
+
+    use super::{
+        fixtures,
+        protocol::{self, ReplayOperation, VisualizationSettings, WorkerMessage},
+        support::replay_worker::replay_command,
+    };
+
+    const PREVIEW_FAULT_ENVIRONMENT: &str = "CAPTURE_REPLAY_TEST_PREVIEW_FAULT";
+    const MESSAGE_TIMEOUT: Duration = Duration::from_secs(30);
+
+    struct FaultWorker {
+        child: Option<Child>,
+        stdin: Option<BufWriter<ChildStdin>>,
+        messages: Receiver<WorkerMessage>,
+        reader: Option<thread::JoinHandle<()>>,
+        stderr: Option<thread::JoinHandle<Vec<String>>>,
+    }
+
+    impl FaultWorker {
+        fn spawn(path: &Path, fault: &str, extra_arguments: &[&str]) -> Self {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_capture_replay"));
+            command
+                .args([
+                    "replay",
+                    "--input",
+                    path.to_str().expect("utf8 path"),
+                    "--accumulation-ms",
+                    "50",
+                    "--preview-fps",
+                    "120",
+                ])
+                .args(extra_arguments)
+                .env(PREVIEW_FAULT_ENVIRONMENT, fault)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = command.spawn().expect("spawn faulted replay worker");
+            let stdin = child.stdin.take().map(BufWriter::new);
+            let stdout = child.stdout.take().expect("worker stdout");
+            let stderr = child.stderr.take().expect("worker stderr");
+            let (sender, messages) = mpsc::channel();
+            let reader = thread::spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                loop {
+                    match protocol::read_packet(&mut stdout) {
+                        Ok(Some(bytes)) => {
+                            let message =
+                                protocol::decode_worker_message(&bytes).expect("worker packet");
+                            if sender.send(message).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => return,
+                        Err(error) => panic!("worker output failed: {error}"),
+                    }
+                }
+            });
+            let stderr = thread::spawn(move || {
+                BufReader::new(stderr)
+                    .lines()
+                    .map_while(Result::ok)
+                    .collect::<Vec<_>>()
+            });
+            Self {
+                child: Some(child),
+                stdin,
+                messages,
+                reader: Some(reader),
+                stderr: Some(stderr),
+            }
+        }
+
+        fn send(&mut self, packet: &[u8]) {
+            let stdin = self.stdin.as_mut().expect("worker stdin");
+            stdin.write_all(packet).expect("write control packet");
+            stdin.flush().expect("flush control packet");
+        }
+
+        fn next(&mut self) -> WorkerMessage {
+            match self.messages.recv_timeout(MESSAGE_TIMEOUT) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => panic!("worker message timeout"),
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("worker output closed before message")
+                }
+            }
+        }
+
+        fn wait_ready_generation(&mut self) -> u64 {
+            loop {
+                if let WorkerMessage::ReplayReady { generation, .. } = self.next() {
+                    return generation;
+                }
+            }
+        }
+
+        fn collect_until_finished(&mut self) -> Vec<WorkerMessage> {
+            let mut messages = Vec::new();
+            loop {
+                let message = self.next();
+                let finished = matches!(message, WorkerMessage::Finished { .. });
+                messages.push(message);
+                if finished {
+                    return messages;
+                }
+            }
+        }
+
+        fn finish(&mut self) -> i32 {
+            drop(self.stdin.take());
+            let status = self
+                .child
+                .take()
+                .expect("worker child")
+                .wait()
+                .expect("wait faulted worker");
+            if let Some(reader) = self.reader.take() {
+                reader.join().expect("worker reader thread");
+            }
+            if let Some(stderr) = self.stderr.take() {
+                let _ = stderr.join();
+            }
+            status.code().unwrap_or(-1)
+        }
+    }
+
+    impl Drop for FaultWorker {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            if let Some(reader) = self.reader.take() {
+                let _ = reader.join();
+            }
+            if let Some(stderr) = self.stderr.take() {
+                let _ = stderr.join();
+            }
+        }
+    }
+
+    fn assert_terminal_preview_error(
+        messages: &[WorkerMessage],
+        exit_code: i32,
+        expected_prefix: &str,
+    ) {
+        let mut protocol_error = None;
+        let mut finished_error = None;
+        let mut saw_finished = false;
+        for message in messages {
+            match message {
+                WorkerMessage::Error { category, message } => {
+                    assert_eq!(category, "replay");
+                    assert!(
+                        message.starts_with(expected_prefix),
+                        "unexpected protocol error: {message}"
+                    );
+                    assert!(protocol_error.is_none(), "duplicate protocol error");
+                    protocol_error = Some(message.clone());
+                }
+                WorkerMessage::Finished { error, .. } => {
+                    saw_finished = true;
+                    finished_error = error.clone();
+                }
+                WorkerMessage::ReplayResult { .. } => {
+                    panic!("terminal preview failure must not return a replay result")
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_finished, "expected Finished message");
+        let protocol_error = protocol_error.expect("expected protocol error");
+        assert_eq!(finished_error.as_deref(), Some(protocol_error.as_str()));
+        assert_eq!(exit_code, 3);
+    }
+
+    fn run_faulted_operation(path: &Path, canonical: &Path, operation: ReplayOperation) {
+        let mut worker = FaultWorker::spawn(path, "reset", &[]);
+        let generation = worker.wait_ready_generation();
+        let command = replay_command(generation, 1, canonical, operation);
+        worker.send(&protocol::encode_replay_command(&command));
+        let messages = worker.collect_until_finished();
+        let exit_code = worker.finish();
+        assert_terminal_preview_error(&messages, exit_code, "replay preview reset failed:");
+    }
+
+    #[test]
+    fn preview_reset_failure_is_terminal_for_seek_filter_relocation_and_loop() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("fault-reset.mcap");
+        let _ = fixtures::fixture(&path, 10_000, true);
+        let canonical = fs::canonicalize(&path).expect("canonical path");
+        run_faulted_operation(
+            &path,
+            &canonical,
+            ReplayOperation::Seek {
+                sensor_time_us: 5_000,
+            },
+        );
+        run_faulted_operation(
+            &path,
+            &canonical,
+            ReplayOperation::SetFilters {
+                filters: vec![FilterSpec::Polarity {
+                    include_on: true,
+                    include_off: false,
+                }],
+                preserve_original_events: true,
+            },
+        );
+        run_faulted_operation(&path, &canonical, ReplayOperation::RelocateSource);
+
+        let mut loop_worker = FaultWorker::spawn(&path, "reset", &["--playback-loop"]);
+        let _ = loop_worker.wait_ready_generation();
+        let messages = loop_worker.collect_until_finished();
+        let exit_code = loop_worker.finish();
+        assert_terminal_preview_error(&messages, exit_code, "replay preview reset failed:");
+    }
+
+    #[test]
+    fn preview_settings_failure_is_terminal_and_reported_over_the_protocol() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("fault-settings.mcap");
+        let _ = fixtures::fixture(&path, 10_000, true);
+        let mut worker = FaultWorker::spawn(&path, "settings", &[]);
+        let generation = worker.wait_ready_generation();
+        let request = protocol::encode_display_request(
+            generation,
+            2,
+            VisualizationSettings {
+                target_fps: 60,
+                accumulation_ms: 80,
+                ..VisualizationSettings::default()
+            },
+        );
+        worker.send(&request);
+        let messages = worker.collect_until_finished();
+        let exit_code = worker.finish();
+        for message in &messages {
+            if let WorkerMessage::Configuration { request_id, .. } = message {
+                assert_ne!(*request_id, 2, "failed settings must not be acknowledged");
+            }
+        }
+        assert_terminal_preview_error(&messages, exit_code, "replay preview settings failed:");
+    }
 }

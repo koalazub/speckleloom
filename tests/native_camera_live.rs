@@ -1,3 +1,6 @@
+#[path = "support/workspace.rs"]
+mod workspace;
+
 use std::{
     fs,
     io::{Read, Write},
@@ -5,35 +8,40 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-use capture_protocol_core::wire;
-use flatbuffers::FlatBufferBuilder;
+use capture_protocol_core::{CommandKind, wire};
+use workspace::TempWorkspace;
 
 struct CameraSession {
     child: Child,
     input: Option<ChildStdin>,
     packets: Receiver<Result<Vec<u8>, String>>,
+    reader: Option<thread::JoinHandle<()>>,
     deadline: Instant,
+    exited: bool,
 }
 
 impl CameraSession {
-    fn start(recording_duration: Duration) -> Self {
+    fn start(recording_duration: Duration, workspace: &TempWorkspace) -> Self {
         let executable = std::env::var_os("PROPHESEE_NATIVE_WORKER")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_capture_native")));
-        let mut child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command
             .args(["camera", "--accumulation-ms", "20"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        workspace.apply_environment(&mut command);
+        let mut child = command
             .spawn()
             .expect("start the real native camera worker");
         let input = child.stdin.take();
         let mut output = child.stdout.take().unwrap();
         let (sender, packets) = mpsc::sync_channel(4);
-        thread::spawn(move || {
+        let reader = thread::spawn(move || {
             loop {
                 let mut prefix = [0u8; 4];
                 match output.read_exact(&mut prefix) {
@@ -64,7 +72,9 @@ impl CameraSession {
             child,
             input,
             packets,
+            reader: Some(reader),
             deadline: Instant::now() + recording_duration + Duration::from_secs(30),
+            exited: false,
         }
     }
 
@@ -75,39 +85,35 @@ impl CameraSession {
             .expect("native worker output must remain valid")
     }
 
-    fn command(&mut self, kind: wire::CommandKind, path: Option<&str>) {
-        let mut builder = FlatBufferBuilder::new();
-        let path = path.map(|path| builder.create_string(path));
-        let command = wire::Command::create(
-            &mut builder,
-            &wire::CommandArgs {
-                kind,
-                path,
-                accumulation_ms: 20,
-                recording_context: None,
-                baseline_generation: 0,
-            },
-        );
-        let envelope = wire::Envelope::create(
-            &mut builder,
-            &wire::EnvelopeArgs {
-                version: 1,
-                payload_type: wire::Payload::Command,
-                payload: Some(command.as_union_value()),
-            },
-        );
-        builder.finish_size_prefixed(envelope, Some("PCAP"));
+    fn command(&mut self, kind: CommandKind, path: Option<&str>) {
+        let packet = capture_protocol_core::encode_command(kind, path.unwrap_or(""), 20);
         let input = self.input.as_mut().unwrap();
-        input.write_all(builder.finished_data()).unwrap();
+        input.write_all(&packet).unwrap();
         input.flush().unwrap();
+    }
+
+    fn wait_for_exit(mut self) -> bool {
+        drop(self.input.take());
+        let status = self.child.wait().expect("wait for camera worker");
+        self.exited = true;
+        if let Some(reader) = self.reader.take() {
+            reader.join().expect("camera packet reader thread");
+        }
+        status.success()
     }
 }
 
 impl Drop for CameraSession {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
+        drop(self.input.take());
+        if !self.exited {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
             let _ = self.child.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
         }
     }
 }
@@ -127,17 +133,10 @@ fn envelope(packet: &[u8]) -> wire::Envelope<'_> {
 }
 
 #[test]
+#[ignore = "live camera hardware test; run with just camera-test"]
 fn native_camera_streams_records_and_resumes_after_controls() {
-    let directory = std::env::temp_dir().join(format!(
-        "prophesee-native-camera-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&directory).unwrap();
-    let recording = directory.join("camera-bench-not-a-research-trial.mcap");
+    let workspace = TempWorkspace::new();
+    let recording = workspace.path("camera-bench-not-a-research-trial.mcap");
     let recording_seconds = std::env::var("PROPHESEE_CAMERA_RECORD_SECONDS")
         .map(|value| {
             value
@@ -146,7 +145,7 @@ fn native_camera_streams_records_and_resumes_after_controls() {
         })
         .unwrap_or(1);
     assert!((1..=300).contains(&recording_seconds));
-    let mut session = CameraSession::start(Duration::from_secs(recording_seconds));
+    let mut session = CameraSession::start(Duration::from_secs(recording_seconds), &workspace);
     let started = Instant::now();
     let mut frames = 0u64;
     let mut last_sequence = 0;
@@ -177,7 +176,7 @@ fn native_camera_streams_records_and_resumes_after_controls() {
         "preview alone must not create a recording"
     );
     session.command(
-        wire::CommandKind::StartRecording,
+        CommandKind::StartRecording,
         Some(recording.to_str().unwrap()),
     );
     let recording_clock = last_clock;
@@ -201,11 +200,6 @@ fn native_camera_streams_records_and_resumes_after_controls() {
             if let Some(recording_state) = diagnostics.recording() {
                 if recording_state.phase() == wire::RecordingPhase::Recording {
                     acknowledged = true;
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    while !recording.exists() && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    assert!(recording.exists(), "recording file was not created");
                 }
                 if recording_state.phase() == wire::RecordingPhase::Failed {
                     panic!(
@@ -217,27 +211,27 @@ fn native_camera_streams_records_and_resumes_after_controls() {
             }
         }
     }
-    session.command(wire::CommandKind::PausePreview, None);
+    assert!(recording.exists(), "recording file was not created");
+    session.command(CommandKind::PausePreview, None);
     let paused_total = loop {
         let packet = session.next();
-        if let Some(diagnostics) = envelope(&packet).payload_as_diagnostics() {
-            if diagnostics
+        if let Some(diagnostics) = envelope(&packet).payload_as_diagnostics()
+            && diagnostics
                 .preview()
                 .is_some_and(|preview| preview.paused())
-            {
-                break diagnostics.acquisition().unwrap().total_events();
-            }
+        {
+            break diagnostics.acquisition().unwrap().total_events();
         }
     };
     loop {
         let packet = session.next();
-        if let Some(diagnostics) = envelope(&packet).payload_as_diagnostics() {
-            if diagnostics.acquisition().unwrap().total_events() > paused_total {
-                break;
-            }
+        if let Some(diagnostics) = envelope(&packet).payload_as_diagnostics()
+            && diagnostics.acquisition().unwrap().total_events() > paused_total
+        {
+            break;
         }
     }
-    session.command(wire::CommandKind::ResumePreview, None);
+    session.command(CommandKind::ResumePreview, None);
     loop {
         let packet = session.next();
         if let Some(frame) = envelope(&packet).payload_as_frame() {
@@ -245,8 +239,8 @@ fn native_camera_streams_records_and_resumes_after_controls() {
             break;
         }
     }
-    session.command(wire::CommandKind::StopRecording, None);
-    let (events_written, triggers_written, bytes_written) = loop {
+    session.command(CommandKind::StopRecording, None);
+    let (events_written, _triggers_written, bytes_written) = loop {
         let packet = session.next();
         if let Some(diagnostics) = envelope(&packet).payload_as_diagnostics() {
             let recording_state = diagnostics.recording().unwrap();
@@ -263,8 +257,7 @@ fn native_camera_streams_records_and_resumes_after_controls() {
     };
     assert!(events_written > 0);
     assert_eq!(fs::metadata(&recording).unwrap().len(), bytes_written);
-    session.command(wire::CommandKind::Shutdown, None);
-    session.input.take();
+    session.command(CommandKind::Shutdown, None);
     loop {
         let packet = session.next();
         if let Some(finished) = envelope(&packet).payload_as_session_finished() {
@@ -273,8 +266,7 @@ fn native_camera_streams_records_and_resumes_after_controls() {
             break;
         }
     }
-    while session.packets.recv_timeout(Duration::from_secs(5)).is_ok() {}
-    assert!(session.child.wait().unwrap().success());
+    assert!(session.wait_for_exit());
     ages.sort_by(f64::total_cmp);
     let p95_age_ms = ages
         .get(ages.len().saturating_sub(1) * 95 / 100)
