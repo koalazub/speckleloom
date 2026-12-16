@@ -709,9 +709,9 @@ impl CaptureWindow {
             native_usb::UsbEvent::Attached | native_usb::UsbEvent::Detached => {
                 self.camera_discovery
                     .reset_auto_connect_for_topology_change();
-                if self.camera_usb_reconcile_pending {
-                    return;
-                }
+                self.camera_usb_reconcile_generation =
+                    self.camera_usb_reconcile_generation.wrapping_add(1);
+                let generation = self.camera_usb_reconcile_generation;
                 self.camera_usb_reconcile_pending = true;
                 self.wake_event_loop();
                 cx.spawn(async move |this, cx| {
@@ -719,7 +719,9 @@ impl CaptureWindow {
                         .timer(USB_TOPOLOGY_COALESCE_DELAY)
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        if !this.camera_usb_reconcile_pending {
+                        if !this.camera_usb_reconcile_pending
+                            || this.camera_usb_reconcile_generation != generation
+                        {
                             return;
                         }
                         this.camera_usb_reconcile_pending = false;

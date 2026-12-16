@@ -265,6 +265,7 @@ fn mount(
             camera_discovery_task: None,
             camera_usb_event_pending: false,
             camera_usb_reconcile_pending: false,
+            camera_usb_reconcile_generation: 0,
             calibrated_recording_deadline: None,
             calibrated_recording_deadline_generation: None,
             recording_preparation_deadline: None,
@@ -968,11 +969,21 @@ async fn mounted_usb_event_burst_coalesces_into_one_discovery_probe(cx: &mut Tes
         UsbEvent::Detached,
     ] {
         capture.update(window_cx, |view, cx| view.handle_usb_event(event, cx));
+        window_cx
+            .cx
+            .executor()
+            .advance_clock(Duration::from_millis(20));
+        window_cx.run_until_parked();
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "events arriving inside the coalescing interval must extend the deadline"
+        );
     }
     window_cx
         .cx
         .executor()
-        .advance_clock(crate::shell::USB_TOPOLOGY_COALESCE_DELAY);
+        .advance_clock(Duration::from_millis(5));
     window_cx.run_until_parked();
     assert_eq!(
         probes.load(std::sync::atomic::Ordering::SeqCst),

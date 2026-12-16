@@ -12,6 +12,12 @@ pub(crate) enum CameraDiscoveryOrigin {
     UsbEvent,
 }
 
+impl CameraDiscoveryOrigin {
+    fn is_manual(self) -> bool {
+        matches!(self, Self::Manual)
+    }
+}
+
 const AUTO_CONNECT_RETRY_BASE_MS: u64 = 500;
 const AUTO_CONNECT_RETRY_MAX_MS: u64 = 8_000;
 
@@ -466,6 +472,9 @@ enum AutoConnectState {
 
 enum AutoConnectStep {
     Idle,
+    RetryLater {
+        deadline: Instant,
+    },
     Connect {
         identity: CameraIdentity,
         failures: u32,
@@ -577,7 +586,9 @@ impl CameraAutoConnect {
                     None => AutoConnectStep::Idle,
                     Some(_) => {
                         if availability.busy_reason(CameraConnectScope::Auto).is_some() {
-                            AutoConnectStep::Idle
+                            AutoConnectStep::RetryLater {
+                                deadline: now + auto_connect_retry_delay(*failures),
+                            }
                         } else {
                             AutoConnectStep::Connect {
                                 identity: identity.clone(),
@@ -607,6 +618,13 @@ impl CameraAutoConnect {
         };
         match step {
             AutoConnectStep::Idle => AutoConnectDecision::Idle,
+            AutoConnectStep::RetryLater { deadline } => {
+                if let AutoConnectState::Backoff { retry_at, .. } = &mut self.state {
+                    *retry_at = Some(deadline);
+                }
+                self.retry_wake_scheduled_for = None;
+                AutoConnectDecision::Idle
+            }
             AutoConnectStep::Prompt(notice) => {
                 self.state = AutoConnectState::Prompted(notice.clone());
                 self.retry_wake_scheduled_for = None;
@@ -734,35 +752,14 @@ impl CameraAutoConnect {
     }
 
     pub fn mark_connected(&mut self, identity: CameraIdentity) {
-        let existing = match &self.state {
-            AutoConnectState::Connecting { attempt, failures }
-            | AutoConnectState::Backoff {
-                attempt, failures, ..
-            }
-            | AutoConnectState::Settled { attempt, failures }
-                if attempt.identity == identity =>
-            {
-                Some((
-                    AutoConnectAttempt {
-                        identity: attempt.identity.clone(),
-                        generation: attempt.generation,
-                    },
-                    *failures,
-                ))
-            }
-            _ => None,
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        self.state = AutoConnectState::Settled {
+            attempt: AutoConnectAttempt {
+                identity,
+                generation: self.next_generation,
+            },
+            failures: 0,
         };
-        let (attempt, failures) = existing.unwrap_or_else(|| {
-            self.next_generation = self.next_generation.wrapping_add(1).max(1);
-            (
-                AutoConnectAttempt {
-                    identity,
-                    generation: self.next_generation,
-                },
-                0,
-            )
-        });
-        self.state = AutoConnectState::Settled { attempt, failures };
         self.retry_wake_scheduled_for = None;
     }
 
@@ -831,6 +828,7 @@ pub struct CameraDiscovery {
     lifecycle: DiscoveryLifecycle,
     auto_connect: CameraAutoConnect,
     probe_in_flight: bool,
+    running_probe_origin: Option<CameraDiscoveryOrigin>,
     pending_probe: Option<(u64, CameraDiscoveryOrigin)>,
 }
 
@@ -848,6 +846,7 @@ impl CameraDiscovery {
             lifecycle: DiscoveryLifecycle::Idle,
             auto_connect: CameraAutoConnect::default(),
             probe_in_flight: false,
+            running_probe_origin: None,
             pending_probe: None,
         }
     }
@@ -877,11 +876,30 @@ impl CameraDiscovery {
         generation
     }
 
+    fn coalesced_probe_origin(&self, incoming: CameraDiscoveryOrigin) -> CameraDiscoveryOrigin {
+        if incoming.is_manual() {
+            return incoming;
+        }
+        if self
+            .pending_probe
+            .as_ref()
+            .is_some_and(|(_, origin)| origin.is_manual())
+            || (self.pending_probe.is_none()
+                && self
+                    .running_probe_origin
+                    .is_some_and(CameraDiscoveryOrigin::is_manual))
+        {
+            return CameraDiscoveryOrigin::Manual;
+        }
+        incoming
+    }
+
     pub fn begin_probe(
         &mut self,
         origin: CameraDiscoveryOrigin,
     ) -> Option<(u64, CameraDiscoveryOrigin)> {
         if self.probe_in_flight {
+            let origin = self.coalesced_probe_origin(origin);
             let generation = self.begin_search();
             if !matches!(self.lifecycle, DiscoveryLifecycle::Searching { .. }) {
                 self.pending_probe = None;
@@ -895,12 +913,15 @@ impl CameraDiscovery {
             return None;
         }
         self.probe_in_flight = true;
+        self.running_probe_origin = Some(origin);
         Some((generation, origin))
     }
 
     pub fn next_probe_after_finish(&mut self) -> Option<(u64, CameraDiscoveryOrigin)> {
-        if let Some(next) = self.pending_probe.take() {
-            return Some(next);
+        self.running_probe_origin = None;
+        if let Some((generation, origin)) = self.pending_probe.take() {
+            self.running_probe_origin = Some(origin);
+            return Some((generation, origin));
         }
         self.probe_in_flight = false;
         None
@@ -936,6 +957,7 @@ impl CameraDiscovery {
         let last_generation = self.lifecycle.last_generation().saturating_add(1);
         self.lifecycle = DiscoveryLifecycle::Cancelled { last_generation };
         self.pending_probe = None;
+        self.running_probe_origin = None;
         self.auto_connect.clear();
     }
 
@@ -1611,6 +1633,86 @@ mod tests {
     }
 
     #[test]
+    fn auto_connect_transient_retry_reschedules_when_busy_at_deadline() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert!(matches!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(_)
+        ));
+        let generation = auto_connect.connecting_generation().unwrap();
+        assert!(auto_connect.record_failure(generation, AutoConnectFailureClass::Transient, start));
+        let (_, first_deadline) = auto_connect.retry_deadline().expect("retry failure");
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::PreviewSession,
+                first_deadline
+            ),
+            AutoConnectDecision::Idle
+        );
+        let (_, rescheduled) = auto_connect.retry_deadline().expect("retry rescheduled");
+        assert!(rescheduled > first_deadline);
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                rescheduled
+            ),
+            AutoConnectDecision::Connect(attached)
+        );
+    }
+
+    #[test]
+    fn mark_connected_resets_attempt_generation_and_failure_count() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert!(matches!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(_)
+        ));
+        let failed_generation = auto_connect.connecting_generation().unwrap();
+        assert!(auto_connect.record_failure(
+            failed_generation,
+            AutoConnectFailureClass::Transient,
+            start
+        ));
+        assert!(!auto_connect.record_failure(
+            failed_generation,
+            AutoConnectFailureClass::Transient,
+            start
+        ));
+        auto_connect.mark_connected(attached.identity());
+        let fresh_generation = auto_connect
+            .failure_tracking_generation()
+            .expect("settled generation");
+        assert!(fresh_generation > failed_generation);
+        assert!(!auto_connect.record_failure(
+            failed_generation,
+            AutoConnectFailureClass::Transient,
+            start
+        ));
+        let failed_at = start + Duration::from_secs(1);
+        assert!(auto_connect.record_failure(
+            fresh_generation,
+            AutoConnectFailureClass::Transient,
+            failed_at
+        ));
+        let (_, retry_at) = auto_connect.retry_deadline().expect("retry scheduled");
+        assert_eq!(retry_at, failed_at + Duration::from_millis(500));
+    }
+
+    #[test]
     fn discovery_probes_are_serialized_and_stale_generations_are_rejected() {
         let mut discovery = CameraDiscovery::new(Arc::new(FixedSource(Vec::new())));
         let (first_generation, first_origin) = discovery
@@ -1655,6 +1757,27 @@ mod tests {
         let (generation, origin) = discovery.next_probe_after_finish().unwrap();
         assert_eq!(origin, CameraDiscoveryOrigin::Manual);
         assert!(discovery.finish(generation, Ok(Vec::new())));
+    }
+
+    #[test]
+    fn manual_probe_is_not_downgraded_by_an_inflight_usb_event() {
+        let mut discovery = CameraDiscovery::new(Arc::new(FixedSource(Vec::new())));
+        let (manual_generation, manual_origin) = discovery
+            .begin_probe(CameraDiscoveryOrigin::Manual)
+            .expect("manual probe starts");
+        assert_eq!(manual_origin, CameraDiscoveryOrigin::Manual);
+        assert!(
+            discovery
+                .begin_probe(CameraDiscoveryOrigin::UsbEvent)
+                .is_none()
+        );
+        let (follow_up_generation, follow_up_origin) = discovery
+            .next_probe_after_finish()
+            .expect("follow-up probe");
+        assert_eq!(follow_up_origin, CameraDiscoveryOrigin::Manual);
+        assert!(follow_up_generation > manual_generation);
+        assert!(!discovery.finish(manual_generation, Ok(Vec::new())));
+        assert!(discovery.finish(follow_up_generation, Ok(Vec::new())));
     }
 
     #[test]

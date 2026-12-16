@@ -190,21 +190,22 @@ impl CaptureWindow {
     }
 
     fn reconcile_bench_connections(&mut self, trigger: process_supervisor::BenchReconcileTrigger) {
+        let bench_state = self.supervisor.bench_state();
         let requirements = self.effective_bench_requirements();
         if !requirements.active() {
             return;
         }
         let targets = requirements.targets;
-        let stamp = self.supervisor.bench_state().updated_unix_ms;
-        match trigger {
+        let stamp = bench_state.updated_unix_ms;
+        let accepted = match trigger {
             process_supervisor::BenchReconcileTrigger::OperatorRecheck => {
-                self.supervisor.retry_bench_setup();
+                self.supervisor.retry_bench_setup()
             }
             process_supervisor::BenchReconcileTrigger::UsbTopologyChanged => {
-                self.supervisor.reconcile_bench(trigger);
+                self.supervisor.reconcile_bench(trigger)
             }
-        }
-        if !targets.is_empty() {
+        };
+        if accepted && !targets.is_empty() {
             self.pending_bench_apply = Some((targets, stamp, Instant::now()));
         }
     }

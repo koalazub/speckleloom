@@ -6129,6 +6129,55 @@ fn set_bench_auto_setup_off_during_preparation_defers_until_cancellation() {
 }
 
 #[test]
+fn usb_topology_reconcile_defers_during_recording_and_restages_after_stop() {
+    let harness = CalibratedRecordingHarness::new();
+    let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+    let scope_writes = Arc::new(Mutex::new(Vec::new()));
+    let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+        Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+            &wavegen_writes,
+        )))),
+        Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+    );
+    install_test_bench_standby(&harness.supervisor, instruments, updates);
+    let preset = native_instruments::BenchPreset::default();
+    harness
+        .supervisor
+        .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+    let staged = wait_for_bench_setup_generation(&harness.supervisor, 1);
+    harness
+        .supervisor
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording_context_locked = true;
+    assert!(
+        !harness
+            .supervisor
+            .reconcile_bench(BenchReconcileTrigger::UsbTopologyChanged),
+        "topology reconciliation during recording must be deferred"
+    );
+    let queried = wait_for_next_bench_update(&harness.supervisor);
+    assert_eq!(queried.setup_generation, staged.setup_generation);
+    assert_eq!(
+        harness.supervisor.bench_state().setup_generation,
+        staged.setup_generation
+    );
+    harness
+        .supervisor
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording_context_locked = false;
+    let restaged =
+        wait_for_bench_setup_generation(&harness.supervisor, staged.setup_generation + 1);
+    assert!(
+        restaged.setup_generation > staged.setup_generation,
+        "deferred topology reconciliation must restage after recording ends"
+    );
+}
+
+#[test]
 fn set_bench_auto_setup_off_fences_pending_arm_before_clearing_setup() {
     let harness = CalibratedRecordingHarness::new();
     let wavegen_writes = Arc::new(Mutex::new(Vec::new()));

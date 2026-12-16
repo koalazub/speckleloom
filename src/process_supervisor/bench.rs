@@ -1427,6 +1427,7 @@ pub struct BenchSupervisor {
     pub(super) updates: Arc<Mutex<Option<Receiver<native_instruments::BenchInstrumentsUpdate>>>>,
     pub(super) state_path: PathBuf,
     pub(super) pending_setup: Arc<Mutex<PendingBenchSetup>>,
+    pub(super) pending_reconcile: Arc<Mutex<Option<BenchReconcileTrigger>>>,
     pub(super) next_arm_request_id: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) spawn_suppressed: Arc<AtomicBool>,
@@ -1442,6 +1443,7 @@ impl BenchSupervisor {
             updates: Arc::new(Mutex::new(None)),
             state_path,
             pending_setup: Arc::new(Mutex::new(PendingBenchSetup::None)),
+            pending_reconcile: Arc::new(Mutex::new(None)),
             next_arm_request_id: Arc::new(AtomicU64::new(1)),
             #[cfg(test)]
             spawn_suppressed: Arc::new(AtomicBool::new(false)),
@@ -2271,7 +2273,7 @@ impl Supervisor {
         )
     }
 
-    pub(super) fn flush_pending_bench_setup(&self) {
+    fn flush_pending_bench_requirements(&self) {
         if self.is_recording_preparation_active() {
             return;
         }
@@ -2308,22 +2310,85 @@ impl Supervisor {
         }
     }
 
-    pub fn retry_bench_setup(&self) {
-        self.reconcile_bench(BenchReconcileTrigger::OperatorRecheck);
+    pub(super) fn flush_pending_bench_setup(&self) {
+        self.flush_pending_bench_requirements();
+        self.replay_pending_bench_reconcile();
     }
 
-    pub fn reconcile_bench(&self, trigger: BenchReconcileTrigger) {
-        enum BenchRetryAction {
-            EnterSetup,
-            RetryStage,
-            RefreshState,
-            Leave,
+    fn recording_in_progress_now(&self) -> bool {
+        let snapshot = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        is_recording_in_progress(&snapshot)
+    }
+
+    fn queue_pending_bench_reconcile(&self, trigger: BenchReconcileTrigger) {
+        let mut slot = self
+            .bench
+            .pending_reconcile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(match (*slot, trigger) {
+            (Some(BenchReconcileTrigger::UsbTopologyChanged), _)
+            | (_, BenchReconcileTrigger::UsbTopologyChanged) => {
+                BenchReconcileTrigger::UsbTopologyChanged
+            }
+            _ => BenchReconcileTrigger::OperatorRecheck,
+        });
+    }
+
+    fn take_pending_bench_reconcile(&self) -> Option<BenchReconcileTrigger> {
+        self.bench
+            .pending_reconcile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    fn bench_reconcile_blocked(&self) -> bool {
+        if self.is_recording_preparation_active() || self.recording_in_progress_now() {
+            return true;
         }
-        if self.is_recording_preparation_active() {
+        let lifecycle = self
+            .bench
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!(
+            &*lifecycle,
+            BenchLifecycle::Starting { .. }
+                | BenchLifecycle::Active {
+                    stage_submission: BenchStageSubmission::Submitted { .. },
+                    ..
+                }
+                | BenchLifecycle::Active {
+                    recording: BenchRecordingPhase::DarkenedForRecording,
+                    ..
+                }
+        )
+    }
+
+    fn replay_pending_bench_reconcile(&self) {
+        if self.bench_reconcile_blocked() {
             return;
         }
-        let snapshot = self.snapshot();
-        if is_recording_in_progress(&snapshot) {
+        let Some(trigger) = self.take_pending_bench_reconcile() else {
+            return;
+        };
+        self.perform_bench_reconcile(trigger);
+    }
+
+    pub fn retry_bench_setup(&self) -> bool {
+        self.reconcile_bench(BenchReconcileTrigger::OperatorRecheck)
+    }
+
+    pub fn reconcile_bench(&self, trigger: BenchReconcileTrigger) -> bool {
+        if self.is_recording_preparation_active() {
+            self.queue_pending_bench_reconcile(trigger);
+            return false;
+        }
+        if self.recording_in_progress_now() {
             let active = {
                 let lifecycle = self
                     .bench
@@ -2336,9 +2401,52 @@ impl Supervisor {
                 self.bench_record_event(BenchEvent::RecheckState);
                 self.notifications.notify();
             }
-            return;
+            self.queue_pending_bench_reconcile(trigger);
+            return false;
         }
-        self.flush_pending_bench_setup();
+        if self.bench_reconcile_blocked() {
+            let active_darkened = {
+                let lifecycle = self
+                    .bench
+                    .lifecycle
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                matches!(
+                    &*lifecycle,
+                    BenchLifecycle::Active {
+                        recording: BenchRecordingPhase::DarkenedForRecording,
+                        ..
+                    }
+                )
+            };
+            self.queue_pending_bench_reconcile(trigger);
+            if active_darkened {
+                self.bench_record_event(BenchEvent::RecheckState);
+                self.notifications.notify();
+            }
+            return false;
+        }
+        self.flush_pending_bench_requirements();
+        let trigger = match (self.take_pending_bench_reconcile(), trigger) {
+            (Some(BenchReconcileTrigger::UsbTopologyChanged), _)
+            | (_, BenchReconcileTrigger::UsbTopologyChanged) => {
+                BenchReconcileTrigger::UsbTopologyChanged
+            }
+            (Some(BenchReconcileTrigger::OperatorRecheck), _) => {
+                BenchReconcileTrigger::OperatorRecheck
+            }
+            (None, trigger) => trigger,
+        };
+        self.perform_bench_reconcile(trigger)
+    }
+
+    fn perform_bench_reconcile(&self, trigger: BenchReconcileTrigger) -> bool {
+        enum BenchRetryAction {
+            EnterSetup,
+            RetryStage,
+            RefreshState,
+            Leave,
+        }
         let targets = self.bench_setup_targets();
         let preset = self.bench_setup_preset();
         if targets.is_empty() {
@@ -2388,15 +2496,15 @@ impl Supervisor {
             if retry_displays {
                 self.bench_record_event(BenchEvent::SetDesired(BenchDesired::On));
             }
-            if refresh_displays
+            let changed = refresh_displays
                 || retry_displays
                 || after_state != before_state
                 || self.bench_setup_targets() != targets
-                || self.bench_setup_preset() != preset
-            {
+                || self.bench_setup_preset() != preset;
+            if changed {
                 self.notifications.notify();
             }
-            return;
+            return changed;
         }
         let action = {
             let lifecycle = self
@@ -2454,18 +2562,38 @@ impl Supervisor {
                 }
             }
         };
+        let refreshed_active_darkened = {
+            let lifecycle = self
+                .bench
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            matches!(
+                &*lifecycle,
+                BenchLifecycle::Active {
+                    recording: BenchRecordingPhase::DarkenedForRecording,
+                    ..
+                }
+            )
+        };
         match action {
-            BenchRetryAction::Leave => {}
+            BenchRetryAction::Leave => false,
             BenchRetryAction::EnterSetup | BenchRetryAction::RetryStage => {
                 self.bench_record_event(BenchEvent::SetSetup(BenchSetupDesired::Stage {
                     targets,
                     preset,
                 }));
                 self.notifications.notify();
+                true
             }
             BenchRetryAction::RefreshState => {
                 self.bench_record_event(BenchEvent::RecheckState);
+                if refreshed_active_darkened && trigger == BenchReconcileTrigger::UsbTopologyChanged
+                {
+                    self.queue_pending_bench_reconcile(trigger);
+                }
                 self.notifications.notify();
+                true
             }
         }
     }
@@ -2527,7 +2655,6 @@ impl Supervisor {
     }
 
     pub fn bench_state(&self) -> native_instruments::BenchInstrumentsUpdate {
-        self.flush_pending_bench_setup();
         let mut received_updates = 0_u64;
         if let Ok(mut receiver) = self.bench.updates.try_lock()
             && let Some(receiver) = receiver.as_mut()
@@ -2539,6 +2666,7 @@ impl Supervisor {
         for _ in 0..received_updates {
             self.bench_record_event(BenchEvent::UpdateObserved);
         }
+        self.flush_pending_bench_setup();
         let state = {
             let lifecycle = self
                 .bench
