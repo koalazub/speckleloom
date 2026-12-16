@@ -11,6 +11,66 @@ pub enum RecordingTone {
     Danger,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingPhaseClass {
+    Unavailable,
+    Idle,
+    Active,
+    Completed,
+    Failed,
+    Unknown,
+}
+
+impl RecordingPhaseClass {
+    pub fn from_phase(phase: Option<RecordingPhase>) -> Self {
+        match phase {
+            None => Self::Unavailable,
+            Some(RecordingPhase::Idle) => Self::Idle,
+            Some(
+                RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing,
+            ) => Self::Active,
+            Some(RecordingPhase::Completed) => Self::Completed,
+            Some(RecordingPhase::Failed) => Self::Failed,
+            Some(_) => Self::Unknown,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+pub fn phase_is_active(phase: Option<RecordingPhase>) -> bool {
+    RecordingPhaseClass::from_phase(phase).is_active()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewActivity {
+    Inactive,
+    Active,
+}
+
+impl PreviewActivity {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+impl From<bool> for PreviewActivity {
+    fn from(active: bool) -> Self {
+        if active { Self::Active } else { Self::Inactive }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecordingPresentationInput<'a> {
+    pub phase: Option<RecordingPhase>,
+    pub preview: PreviewActivity,
+    pub recording_file: Option<&'a str>,
+    pub pending: Option<&'a Path>,
+    pub output_folder_name: &'a str,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordingPresentation {
     pub status: &'static str,
@@ -30,57 +90,71 @@ impl RecordingPresentation {
         pending: Option<&Path>,
         output_folder_name: &str,
     ) -> Self {
-        let editable = !matches!(
+        Self::from_input(RecordingPresentationInput {
             phase,
-            Some(RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing)
-        );
-        let pending_name = pending
+            preview: PreviewActivity::from(active),
+            recording_file,
+            pending,
+            output_folder_name,
+        })
+    }
+
+    pub fn from_input(input: RecordingPresentationInput<'_>) -> Self {
+        let class = RecordingPhaseClass::from_phase(input.phase);
+        let editable = !phase_is_active(input.phase);
+        let pending_name = input
+            .pending
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned());
-        let recorded_name = match phase {
-            Some(
-                RecordingPhase::Starting
-                | RecordingPhase::Recording
-                | RecordingPhase::Flushing
-                | RecordingPhase::Completed
-                | RecordingPhase::Failed,
-            ) => recording_file.map(str::to_owned),
-            _ => None,
+        let recorded_name = match class {
+            RecordingPhaseClass::Active
+            | RecordingPhaseClass::Completed
+            | RecordingPhaseClass::Failed => input.recording_file.map(str::to_owned),
+            RecordingPhaseClass::Unavailable
+            | RecordingPhaseClass::Idle
+            | RecordingPhaseClass::Unknown => None,
         };
-        let name = if editable {
-            pending_name
-                .or(recorded_name)
-                .unwrap_or_else(|| "Automatic name".into())
+        let name = if phase_is_active(input.phase) {
+            recorded_name.or(pending_name)
         } else {
-            recorded_name
-                .or(pending_name)
-                .unwrap_or_else(|| "Automatic name".into())
-        };
-        let context = if pending.is_some() && editable {
+            pending_name.or(recorded_name)
+        }
+        .unwrap_or_else(|| "Automatic name".into());
+        let context = if input.pending.is_some() && editable {
             "Chosen for the next recording".to_owned()
         } else {
-            format!("Saves in {output_folder_name}")
+            format!("Saves in {}", input.output_folder_name)
         };
-        let tone = match phase {
-            Some(RecordingPhase::Failed) => RecordingTone::Danger,
-            Some(RecordingPhase::Completed) => RecordingTone::Success,
-            Some(
-                RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing,
-            ) => RecordingTone::Live,
-            _ => RecordingTone::Normal,
+        let tone = match class {
+            RecordingPhaseClass::Failed => RecordingTone::Danger,
+            RecordingPhaseClass::Completed => RecordingTone::Success,
+            RecordingPhaseClass::Active => RecordingTone::Live,
+            RecordingPhaseClass::Unavailable
+            | RecordingPhaseClass::Idle
+            | RecordingPhaseClass::Unknown => RecordingTone::Normal,
         };
-        let note = match phase {
-            Some(RecordingPhase::Failed) => "Check the save folder, then start another recording.",
-            Some(RecordingPhase::Completed) => "Recording saved. The preview keeps running.",
-            Some(
-                RecordingPhase::Recording | RecordingPhase::Starting | RecordingPhase::Flushing,
-            ) => "Recording does not stop the preview. Stop the preview to end the session.",
-            _ if active => "Stop the preview to end the session, or record events to an MCAP file.",
-            _ => "Start the preview, then record events to an MCAP file.",
+        let note = match class {
+            RecordingPhaseClass::Failed => "Check the save folder, then start another recording.",
+            RecordingPhaseClass::Completed => "Recording saved. The preview keeps running.",
+            RecordingPhaseClass::Active => {
+                "Recording does not stop the preview. Stop the preview to end the session."
+            }
+            RecordingPhaseClass::Unavailable
+            | RecordingPhaseClass::Idle
+            | RecordingPhaseClass::Unknown
+                if input.preview.is_active() =>
+            {
+                "Stop the preview to end the session, or record events to an MCAP file."
+            }
+            RecordingPhaseClass::Unavailable
+            | RecordingPhaseClass::Idle
+            | RecordingPhaseClass::Unknown => {
+                "Start the preview, then record events to an MCAP file."
+            }
         };
         Self {
-            status: recording_summary(phase),
-            symbol: recording_symbol(phase),
+            status: recording_summary(input.phase),
+            symbol: recording_symbol(input.phase),
             tone,
             name,
             context,
@@ -91,9 +165,39 @@ impl RecordingPresentation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingClockSource {
+    Wall,
+    Sensor(Option<u64>),
+}
+
+impl From<Option<u64>> for RecordingClockSource {
+    fn from(sensor_clock_us: Option<u64>) -> Self {
+        match sensor_clock_us {
+            Some(sensor_clock_us) => Self::Sensor(Some(sensor_clock_us)),
+            None => Self::Wall,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingClockError {
+    Inactive,
+    SensorClockUnavailable,
+    SensorClockRegressed { start_us: u64, current_us: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingClockUpdate {
+    Inactive,
+    Started,
+    Active,
+    Rejected(RecordingClockError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordingTimebase {
     Wall { started_at: Instant },
-    Sensor { started_at: Instant, start_us: u64 },
+    Sensor { start_us: u64 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -105,40 +209,73 @@ impl RecordingClock {
     pub fn observe(
         &mut self,
         phase: Option<RecordingPhase>,
-        sensor_clock_us: Option<u64>,
+        source: impl Into<RecordingClockSource>,
         now: Instant,
-    ) {
-        let active = matches!(
-            phase,
-            Some(RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing)
-        );
-        if !active {
+    ) -> RecordingClockUpdate {
+        let source = source.into();
+        if !phase_is_active(phase) {
             self.timebase = None;
-            return;
+            return RecordingClockUpdate::Inactive;
         }
-        if self.timebase.is_none() {
-            self.timebase = Some(match sensor_clock_us {
-                Some(start_us) => RecordingTimebase::Sensor {
-                    started_at: now,
+        let Some(timebase) = self.timebase else {
+            return match source {
+                RecordingClockSource::Wall => {
+                    self.timebase = Some(RecordingTimebase::Wall { started_at: now });
+                    RecordingClockUpdate::Started
+                }
+                RecordingClockSource::Sensor(Some(start_us)) => {
+                    self.timebase = Some(RecordingTimebase::Sensor { start_us });
+                    RecordingClockUpdate::Started
+                }
+                RecordingClockSource::Sensor(None) => {
+                    RecordingClockUpdate::Rejected(RecordingClockError::SensorClockUnavailable)
+                }
+            };
+        };
+        match (timebase, source) {
+            (RecordingTimebase::Sensor { .. }, RecordingClockSource::Sensor(None)) => {
+                RecordingClockUpdate::Rejected(RecordingClockError::SensorClockUnavailable)
+            }
+            (
+                RecordingTimebase::Sensor { start_us },
+                RecordingClockSource::Sensor(Some(current_us)),
+            ) if current_us < start_us => {
+                RecordingClockUpdate::Rejected(RecordingClockError::SensorClockRegressed {
                     start_us,
-                },
-                None => RecordingTimebase::Wall { started_at: now },
-            });
+                    current_us,
+                })
+            }
+            (RecordingTimebase::Wall { .. }, RecordingClockSource::Wall)
+            | (RecordingTimebase::Wall { .. }, RecordingClockSource::Sensor(_))
+            | (RecordingTimebase::Sensor { .. }, RecordingClockSource::Wall)
+            | (RecordingTimebase::Sensor { .. }, RecordingClockSource::Sensor(Some(_))) => {
+                RecordingClockUpdate::Active
+            }
         }
     }
 
     pub fn elapsed(&self, now: Instant, sensor_clock_us: Option<u64>) -> Option<Duration> {
-        match self.timebase? {
-            RecordingTimebase::Wall { started_at } => {
-                Some(now.saturating_duration_since(started_at))
+        self.elapsed_result(now, sensor_clock_us).ok()
+    }
+
+    pub fn elapsed_result(
+        &self,
+        now: Instant,
+        sensor_clock_us: Option<u64>,
+    ) -> Result<Duration, RecordingClockError> {
+        match self.timebase.ok_or(RecordingClockError::Inactive)? {
+            RecordingTimebase::Wall { started_at } => Ok(now.saturating_duration_since(started_at)),
+            RecordingTimebase::Sensor { start_us } => {
+                let current_us =
+                    sensor_clock_us.ok_or(RecordingClockError::SensorClockUnavailable)?;
+                if current_us < start_us {
+                    return Err(RecordingClockError::SensorClockRegressed {
+                        start_us,
+                        current_us,
+                    });
+                }
+                Ok(Duration::from_micros(current_us - start_us))
             }
-            RecordingTimebase::Sensor {
-                started_at,
-                start_us,
-            } => sensor_clock_us
-                .filter(|current_us| *current_us >= start_us)
-                .map(|current_us| Duration::from_micros(current_us - start_us))
-                .or_else(|| Some(now.saturating_duration_since(started_at))),
         }
     }
 }
@@ -171,22 +308,23 @@ pub fn recording_summary(phase: Option<RecordingPhase>) -> &'static str {
 }
 
 pub fn recording_symbol(phase: Option<RecordingPhase>) -> &'static str {
-    match phase {
-        Some(RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing) => {
-            "●"
-        }
-        Some(RecordingPhase::Completed) => "✓",
-        Some(RecordingPhase::Failed) => "!",
-        Some(RecordingPhase::Idle) | None => "○",
-        Some(_) => "○",
+    match RecordingPhaseClass::from_phase(phase) {
+        RecordingPhaseClass::Active => "●",
+        RecordingPhaseClass::Completed => "✓",
+        RecordingPhaseClass::Failed => "!",
+        RecordingPhaseClass::Idle
+        | RecordingPhaseClass::Unavailable
+        | RecordingPhaseClass::Unknown => "○",
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        RecordingClock, RecordingPresentation, RecordingTone, format_elapsed, recording_summary,
-        recording_symbol,
+        PreviewActivity, RecordingClock, RecordingClockError, RecordingClockSource,
+        RecordingClockUpdate, RecordingPhaseClass, RecordingPresentation,
+        RecordingPresentationInput, RecordingTone, format_elapsed, phase_is_active,
+        recording_summary, recording_symbol,
     };
     use crate::capture_protocol::wire::RecordingPhase;
     use std::path::Path;
@@ -286,6 +424,26 @@ mod tests {
     }
 
     #[test]
+    fn typed_presentation_input_derives_editable_from_phase_and_handles_unknown_phase() {
+        assert!(!phase_is_active(None));
+        assert!(phase_is_active(Some(RecordingPhase::Recording)));
+        let presentation = RecordingPresentation::from_input(RecordingPresentationInput {
+            phase: Some(RecordingPhase(255)),
+            preview: PreviewActivity::Inactive,
+            recording_file: Some("ignored.mcap"),
+            pending: Some(Path::new("/tmp/pending.mcap")),
+            output_folder_name: "Trials",
+        });
+        assert!(presentation.editable);
+        assert_eq!(presentation.name, "pending.mcap");
+        assert_eq!(presentation.status, "Recording status unavailable");
+        assert_eq!(
+            RecordingPhaseClass::from_phase(Some(RecordingPhase(255))),
+            RecordingPhaseClass::Unknown
+        );
+    }
+
+    #[test]
     fn summaries_and_symbols_match_the_phase() {
         assert_eq!(
             recording_summary(Some(RecordingPhase::Idle)),
@@ -293,31 +451,112 @@ mod tests {
         );
         assert_eq!(recording_symbol(Some(RecordingPhase::Idle)), "○");
         assert_eq!(recording_summary(None), "Recording status unavailable");
+        assert_eq!(recording_symbol(Some(RecordingPhase::Recording)), "●");
+        assert_eq!(recording_symbol(Some(RecordingPhase::Completed)), "✓");
     }
 
     #[test]
     fn recording_clock_prefers_sensor_time_and_clears_after_stop() {
         let started = Instant::now();
         let mut clock = RecordingClock::default();
-        clock.observe(Some(RecordingPhase::Recording), Some(1_000), started);
+        assert_eq!(
+            clock.observe(
+                Some(RecordingPhase::Recording),
+                RecordingClockSource::Sensor(Some(1_000)),
+                started
+            ),
+            RecordingClockUpdate::Started
+        );
         assert_eq!(
             clock.elapsed(started + Duration::from_secs(9), Some(2_500_000)),
             Some(Duration::from_millis(2_499))
         );
-        clock.observe(Some(RecordingPhase::Recording), Some(2_500_000), started);
-        clock.observe(Some(RecordingPhase::Completed), Some(2_500_000), started);
+        assert_eq!(
+            clock.observe(
+                Some(RecordingPhase::Recording),
+                RecordingClockSource::Sensor(Some(2_500_000)),
+                started
+            ),
+            RecordingClockUpdate::Active
+        );
+        assert_eq!(
+            clock.observe(
+                Some(RecordingPhase::Completed),
+                RecordingClockSource::Sensor(Some(2_500_000)),
+                started
+            ),
+            RecordingClockUpdate::Inactive
+        );
         assert_eq!(clock.elapsed(started, Some(2_500_000)), None);
+        assert_eq!(
+            clock.elapsed_result(started, Some(2_500_000)),
+            Err(RecordingClockError::Inactive)
+        );
     }
 
     #[test]
     fn recording_clock_falls_back_to_wall_time_without_a_sensor_clock() {
         let started = Instant::now();
         let mut clock = RecordingClock::default();
-        clock.observe(Some(RecordingPhase::Starting), None, started);
+        assert_eq!(
+            clock.observe(Some(RecordingPhase::Starting), None::<u64>, started),
+            RecordingClockUpdate::Started
+        );
         assert_eq!(
             clock.elapsed(started + Duration::from_millis(1_500), None),
             Some(Duration::from_millis(1_500))
         );
+    }
+
+    #[test]
+    fn sensor_clock_rejects_missing_and_regressed_timestamps_without_wall_fallback() {
+        let started = Instant::now();
+        let mut clock = RecordingClock::default();
+        assert_eq!(
+            clock.observe(
+                Some(RecordingPhase::Recording),
+                RecordingClockSource::Sensor(Some(1_000)),
+                started
+            ),
+            RecordingClockUpdate::Started
+        );
+        assert_eq!(clock.elapsed(started + Duration::from_secs(5), None), None);
+        assert_eq!(
+            clock.elapsed_result(started + Duration::from_secs(5), None),
+            Err(RecordingClockError::SensorClockUnavailable)
+        );
+        assert_eq!(
+            clock.elapsed(started + Duration::from_secs(5), Some(999)),
+            None
+        );
+        assert_eq!(
+            clock.elapsed_result(started + Duration::from_secs(5), Some(999)),
+            Err(RecordingClockError::SensorClockRegressed {
+                start_us: 1_000,
+                current_us: 999
+            })
+        );
+        assert_eq!(
+            clock.observe(
+                Some(RecordingPhase::Recording),
+                RecordingClockSource::Sensor(Some(999)),
+                started
+            ),
+            RecordingClockUpdate::Rejected(RecordingClockError::SensorClockRegressed {
+                start_us: 1_000,
+                current_us: 999
+            })
+        );
+        let mut missing = RecordingClock::default();
+        assert_eq!(
+            missing.observe(
+                Some(RecordingPhase::Starting),
+                RecordingClockSource::Sensor(None),
+                started
+            ),
+            RecordingClockUpdate::Rejected(RecordingClockError::SensorClockUnavailable)
+        );
+        assert_eq!(missing.elapsed(started, None), None);
     }
 
     #[test]

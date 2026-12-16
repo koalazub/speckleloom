@@ -1,211 +1,33 @@
-use crate::settings::CentreView;
+mod catalog;
+mod state;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PaletteAction {
-    OpenSettingsGroup(&'static str, &'static str),
-    ToggleBenchDisplays,
-    ToggleAutoSetupBench,
-    ToggleRecording,
-    TogglePreview,
-    SetCentreView(CentreView),
-    OpenCameraControls,
-    FitPreview,
-    ToggleRerun,
-}
+#[cfg(test)]
+pub(crate) use catalog::CommandRecordingState;
+pub(crate) use catalog::{PaletteAction, PaletteContext, PaletteEntry};
+pub(crate) use state::CommandPaletteState;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PaletteEntry {
-    pub title: &'static str,
-    pub detail: String,
-    pub keywords: &'static str,
-    pub action: PaletteAction,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CommandPaletteState {
-    pub query: String,
-    pub selected: usize,
-}
-
-impl CommandPaletteState {
-    pub fn new() -> Self {
-        Self {
-            query: String::new(),
-            selected: 0,
-        }
-    }
-
-    pub fn set_query(&mut self, query: String) {
-        self.query = query;
-        self.selected = 0;
-    }
-
-    pub fn move_selection(&mut self, delta: isize, count: usize) {
-        if count == 0 {
-            self.selected = 0;
-            return;
-        }
-        let next = self.selected as isize + delta;
-        self.selected = next.clamp(0, count as isize - 1) as usize;
-    }
-
-    pub fn selected_entry<'a>(
-        &self,
-        palette_entries: &'a [PaletteEntry],
-    ) -> Option<&'a PaletteEntry> {
-        if palette_entries.is_empty() {
-            return None;
-        }
-        let index = self.selected.min(palette_entries.len() - 1);
-        Some(&palette_entries[index])
-    }
-}
-
-pub fn entries(
+pub(crate) fn entries(
     query: &str,
     bench_darkening: bool,
     auto_setup_bench: bool,
     recording_active: bool,
     preparation_active: bool,
 ) -> Vec<PaletteEntry> {
-    let catalogue = vec![
-        PaletteEntry {
-            title: "Darken bench displays",
-            detail: if bench_darkening {
-                "Currently on. Restore bench displays.".to_owned()
-            } else {
-                "Currently off. Blank bench screens while recording.".to_owned()
-            },
-            keywords: "bench displays darken wavegen oscilloscope usb screen blank instruments",
-            action: PaletteAction::ToggleBenchDisplays,
-        },
-        PaletteEntry {
-            title: "Auto-setup bench",
-            detail: if auto_setup_bench {
-                "Currently on. Disable automatic bench setup.".to_owned()
-            } else {
-                "Currently off. Stage bench on launch and arm on record.".to_owned()
-            },
-            keywords: "bench auto setup launch stage preset wavegen oscilloscope usb instruments",
-            action: PaletteAction::ToggleAutoSetupBench,
-        },
-        PaletteEntry {
-            title: "Settings: Startup",
-            detail: "Open Settings at Startup.".to_owned(),
-            keywords: "settings startup source launch window size default camera replay",
-            action: PaletteAction::OpenSettingsGroup("settings-group-startup", "Startup"),
-        },
-        PaletteEntry {
-            title: "Settings: Recordings",
-            detail: "Open Settings at Recordings.".to_owned(),
-            keywords: "settings recordings output folder save destination mcap path",
-            action: PaletteAction::OpenSettingsGroup("settings-group-recordings", "Recordings"),
-        },
-        PaletteEntry {
-            title: "Settings: Preview",
-            detail: "Open Settings at Preview.".to_owned(),
-            keywords: "settings preview appearance theme accumulation fit window events",
-            action: PaletteAction::OpenSettingsGroup("settings-group-preview", "Preview"),
-        },
-        PaletteEntry {
-            title: "Settings: Playback shortcuts",
-            detail: "Open Settings at Playback shortcuts.".to_owned(),
-            keywords: "settings playback shortcuts keys keyboard replay controls",
-            action: PaletteAction::OpenSettingsGroup(
-                "settings-group-playback",
-                "Playback shortcuts",
-            ),
-        },
-        PaletteEntry {
-            title: "Settings: Bench instruments",
-            detail: "Open Settings at Bench instruments.".to_owned(),
-            keywords: "settings bench instruments wavegen oscilloscope usb darken displays screen auto setup preset",
-            action: PaletteAction::OpenSettingsGroup("settings-group-bench", "Bench instruments"),
-        },
-        PaletteEntry {
-            title: "Settings: Developer",
-            detail: "Open Settings at Developer.".to_owned(),
-            keywords: "settings developer telemetry metrics diagnostics counters",
-            action: PaletteAction::OpenSettingsGroup("settings-group-developer", "Developer"),
-        },
-        PaletteEntry {
-            title: if preparation_active {
-                "Cancel bench setup"
-            } else if recording_active {
-                "Stop recording"
-            } else {
-                "Start recording"
-            },
-            detail: if preparation_active {
-                "Stop recording preparation without starting.".to_owned()
-            } else if recording_active {
-                "Finalize and stop the active recording.".to_owned()
-            } else {
-                "Start recording the active preview to MCAP.".to_owned()
-            },
-            keywords: "recording record mcap capture start stop finalize",
-            action: PaletteAction::ToggleRecording,
-        },
-        PaletteEntry {
-            title: "Pause or resume preview",
-            detail: "Pause or resume the event preview.".to_owned(),
-            keywords: "preview pause resume freeze hold events",
-            action: PaletteAction::TogglePreview,
-        },
-        PaletteEntry {
-            title: "Show Events centre view",
-            detail: CentreView::Events.description().to_owned(),
-            keywords: "centre view events pane show layout",
-            action: PaletteAction::SetCentreView(CentreView::Events),
-        },
-        PaletteEntry {
-            title: "Show Split centre view",
-            detail: CentreView::Split.description().to_owned(),
-            keywords: "centre view split panes show layout piezo graph",
-            action: PaletteAction::SetCentreView(CentreView::Split),
-        },
-        PaletteEntry {
-            title: "Show Contact centre view",
-            detail: CentreView::Piezo.description().to_owned(),
-            keywords: "centre view contact piezo graph pane show layout",
-            action: PaletteAction::SetCentreView(CentreView::Piezo),
-        },
-        PaletteEntry {
-            title: "Open camera controls",
-            detail: "Open the camera controls window.".to_owned(),
-            keywords: "camera controls biases device window settings",
-            action: PaletteAction::OpenCameraControls,
-        },
-        PaletteEntry {
-            title: "Fit preview to window",
-            detail: "Fit the preview to the available pane.".to_owned(),
-            keywords: "preview fit window zoom scale pane",
-            action: PaletteAction::FitPreview,
-        },
-        PaletteEntry {
-            title: "Toggle Rerun stream",
-            detail: "Connect or disconnect the live Rerun stream.".to_owned(),
-            keywords: "rerun stream viewer connect disconnect live",
-            action: PaletteAction::ToggleRerun,
-        },
-    ];
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
-        return catalogue;
-    }
-    catalogue
-        .into_iter()
-        .filter(|entry| {
-            format!("{} {} {}", entry.title, entry.detail, entry.keywords)
-                .to_lowercase()
-                .contains(&needle)
-        })
-        .collect()
+    catalog::entries(
+        query,
+        PaletteContext::from_flags(
+            bench_darkening,
+            auto_setup_bench,
+            recording_active,
+            preparation_active,
+        ),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::CentreView;
 
     #[test]
     fn empty_query_returns_the_full_catalogue_with_darken_first() {
@@ -400,18 +222,50 @@ mod tests {
     }
 
     #[test]
-    fn selected_entry_clamps_an_out_of_range_selection() {
+    fn palette_commands_mutate_query_and_keep_selection_in_range() {
+        let found = entries("bench", false, false, false, false);
+        let mut state = CommandPaletteState::new();
+        state.set_query("bench".to_owned());
+        assert_eq!(state.query, "bench");
+        state.move_selection(99, found.len());
+        assert_eq!(state.selected, found.len() - 1);
+        state.set_query("benc".to_owned());
+        assert_eq!(state.query, "benc");
+        assert_eq!(state.selected, 0);
+        assert_eq!(
+            state.selected_entry(&found).map(|entry| entry.title),
+            Some("Darken bench displays")
+        );
+    }
+
+    #[test]
+    fn selected_entry_returns_none_when_selection_is_out_of_range() {
         let found = entries("bench", false, false, false, false);
         let mut state = CommandPaletteState::new();
         state.selected = 99;
-        assert_eq!(
-            state.selected_entry(&found).map(|entry| entry.title),
-            Some("Settings: Bench instruments")
-        );
+        assert!(state.selected_entry(&found).is_none());
         state.selected = 0;
         assert_eq!(
             state.selected_entry(&found).map(|entry| entry.title),
             Some("Darken bench displays")
+        );
+    }
+
+    #[test]
+    fn palette_context_models_recording_preparation_priority() {
+        let context = PaletteContext::from_flags(false, true, true, true);
+        assert_eq!(context.recording, CommandRecordingState::Preparing);
+        assert!(context.auto_setup_bench);
+        let found = catalog::entries("cancel", context);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].action, PaletteAction::ToggleRecording);
+        assert_eq!(
+            PaletteContext::from_flags(false, false, true, false).recording,
+            CommandRecordingState::Recording
+        );
+        assert_eq!(
+            PaletteContext::from_flags(false, false, false, false).recording,
+            CommandRecordingState::Idle
         );
     }
 }

@@ -3,6 +3,13 @@ use crate::process_supervisor::{Phase, Snapshot};
 use crate::ui_design::ShellActions;
 use gpui::{KeyBinding, Menu, MenuItem, OsAction, SystemMenuType, actions};
 
+mod state;
+
+use state::{MenuCommand, MenuItemModel, MenuModel, MenuState as MenuStateModel};
+pub(crate) use state::{
+    MenuViewState, PreviewToggle, PreviewVisibility, RerunAvailability, WindowMode,
+};
+
 actions!(
     app_menu,
     [
@@ -38,80 +45,13 @@ actions!(
     ]
 );
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PreviewVisibility {
-    #[default]
-    Visible,
-    Hidden,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PreviewToggle {
-    #[default]
-    Unavailable,
-    Pause,
-    Resume,
-}
-
-impl PreviewToggle {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Resume => "Resume Preview",
-            Self::Unavailable | Self::Pause => "Pause Preview",
-        }
-    }
-
-    fn available(self) -> bool {
-        !matches!(self, Self::Unavailable)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WindowMode {
-    #[default]
-    Windowed,
-    FullScreen,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RerunAvailability {
-    Available,
-    #[default]
-    Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MenuViewState {
-    pub rerun: RerunAvailability,
-    pub preview_visibility: PreviewVisibility,
-    pub preview_toggle: PreviewToggle,
-    pub window_mode: WindowMode,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MenuState {
-    shell: ShellActions,
-    rerun: RerunAvailability,
-    preview_visibility: PreviewVisibility,
-    preview_toggle: PreviewToggle,
-    window_mode: WindowMode,
-}
-
-impl Default for MenuState {
-    fn default() -> Self {
-        let phase = Phase::Idle;
-        Self {
-            shell: ShellActions::new(Source::Camera, &phase, false, false, false, false),
-            rerun: RerunAvailability::Unavailable,
-            preview_visibility: PreviewVisibility::Visible,
-            preview_toggle: PreviewToggle::Unavailable,
-            window_mode: WindowMode::Windowed,
-        }
-    }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MenuState {
+    model: MenuStateModel,
 }
 
 impl MenuState {
-    pub fn new(snapshot: &Snapshot, shell: ShellActions, view: MenuViewState) -> Self {
+    pub(crate) fn new(snapshot: &Snapshot, shell: ShellActions, view: MenuViewState) -> Self {
         let rerun = if matches!(snapshot.phase, Phase::Running)
             && snapshot.source == Some(Source::Camera)
             && view.rerun == RerunAvailability::Available
@@ -121,107 +61,88 @@ impl MenuState {
             RerunAvailability::Unavailable
         };
         Self {
-            shell,
-            rerun,
-            preview_visibility: view.preview_visibility,
-            preview_toggle: view.preview_toggle,
-            window_mode: view.window_mode,
-        }
-    }
-
-    fn open_recording_enabled(&self) -> bool {
-        self.shell.open_recording.is_enabled()
-    }
-
-    fn rerun_enabled(&self) -> bool {
-        self.rerun == RerunAvailability::Available
-    }
-
-    fn preview_visible(&self) -> bool {
-        self.preview_visibility == PreviewVisibility::Visible
-    }
-
-    fn preview_toggle_label(&self) -> &'static str {
-        self.preview_toggle.label()
-    }
-
-    fn preview_toggle_enabled(&self) -> bool {
-        self.preview_toggle.available()
-    }
-
-    fn preview_transform_enabled(&self) -> bool {
-        self.preview_visible() && self.shell.focus.is_visible()
-    }
-
-    fn full_screen_label(&self) -> &'static str {
-        match self.window_mode {
-            WindowMode::FullScreen => "Exit Full Screen",
-            WindowMode::Windowed => "Enter Full Screen",
+            model: MenuStateModel::from_capabilities(
+                shell.open_recording.is_enabled(),
+                shell.focus.is_visible(),
+                rerun,
+                view.preview_visibility,
+                view.preview_toggle,
+                view.window_mode,
+            ),
         }
     }
 }
 
-pub fn menus(state: &MenuState) -> Vec<Menu> {
-    vec![
-        Menu::new("Prophesee Capture").items([
-            MenuItem::action("About Prophesee Capture", About),
-            MenuItem::separator(),
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Hide Prophesee Capture", HideApp),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::action("Show All", ShowAll),
-            MenuItem::separator(),
-            MenuItem::action("Quit Prophesee Capture", QuitApp),
-        ]),
-        Menu::new("File").items([
-            MenuItem::action("Open Recording…", OpenRecording)
-                .disabled(!state.open_recording_enabled()),
-            MenuItem::action("Open Live Preview in Rerun", OpenRerun)
-                .disabled(!state.rerun_enabled()),
-            MenuItem::action("Open Recordings Folder", OpenOutputFolder),
-            MenuItem::action("Recording Context…", OpenRecordingContext),
-            MenuItem::action("Inspect Recording File…", InspectRecordingProvenance),
-            MenuItem::separator(),
-            MenuItem::action("Close", CloseWindow),
-        ]),
-        Menu::new("Edit").items([
-            MenuItem::os_action("Undo", EditUndo, OsAction::Undo).disabled(true),
-            MenuItem::os_action("Redo", EditRedo, OsAction::Redo).disabled(true),
-            MenuItem::separator(),
-            MenuItem::os_action("Cut", EditCut, OsAction::Cut),
-            MenuItem::os_action("Copy", EditCopy, OsAction::Copy),
-            MenuItem::os_action("Paste", EditPaste, OsAction::Paste),
-            MenuItem::os_action("Select All", EditSelectAll, OsAction::SelectAll),
-            MenuItem::separator(),
-            MenuItem::action("Copy Diagnostics", CopyDiagnostics),
-        ]),
-        Menu::new("View").items([
-            MenuItem::action("Command Palette", ToggleCommandPalette),
-            MenuItem::action("Show Preview", ToggleEventView).checked(state.preview_visible()),
-            MenuItem::action(state.preview_toggle_label(), TogglePreview)
-                .disabled(!state.preview_toggle_enabled()),
-            MenuItem::separator(),
-            MenuItem::action("Fit to Window", FitPreview)
-                .disabled(!state.preview_transform_enabled()),
-            MenuItem::action("Zoom In", ZoomInPreview).disabled(!state.preview_transform_enabled()),
-            MenuItem::action("Zoom Out", ZoomOutPreview)
-                .disabled(!state.preview_transform_enabled()),
-            MenuItem::separator(),
-            MenuItem::action(state.full_screen_label(), ToggleFullScreen),
-        ]),
-        Menu::new("Window").items([
-            MenuItem::action("Minimize", MinimizeWindow),
-            MenuItem::action("Zoom", ZoomWindow),
-            MenuItem::separator(),
-            MenuItem::action("Bring All to Front", BringAllToFront),
-        ]),
-    ]
+fn render_item(item: &MenuItemModel) -> MenuItem {
+    match item {
+        MenuItemModel::Separator => MenuItem::separator(),
+        MenuItemModel::ServicesSubmenu => {
+            MenuItem::os_submenu("Services", SystemMenuType::Services)
+        }
+        MenuItemModel::Action {
+            label,
+            command,
+            enabled,
+            checked,
+        } => {
+            let rendered = match command {
+                MenuCommand::About => MenuItem::action(*label, About),
+                MenuCommand::OpenSettings => MenuItem::action(*label, OpenSettings),
+                MenuCommand::HideApp => MenuItem::action(*label, HideApp),
+                MenuCommand::HideOthers => MenuItem::action(*label, HideOthers),
+                MenuCommand::ShowAll => MenuItem::action(*label, ShowAll),
+                MenuCommand::QuitApp => MenuItem::action(*label, QuitApp),
+                MenuCommand::OpenRecording => MenuItem::action(*label, OpenRecording),
+                MenuCommand::OpenRerun => MenuItem::action(*label, OpenRerun),
+                MenuCommand::OpenOutputFolder => MenuItem::action(*label, OpenOutputFolder),
+                MenuCommand::OpenRecordingContext => MenuItem::action(*label, OpenRecordingContext),
+                MenuCommand::InspectRecordingProvenance => {
+                    MenuItem::action(*label, InspectRecordingProvenance)
+                }
+                MenuCommand::CloseWindow => MenuItem::action(*label, CloseWindow),
+                MenuCommand::EditUndo => MenuItem::os_action(*label, EditUndo, OsAction::Undo),
+                MenuCommand::EditRedo => MenuItem::os_action(*label, EditRedo, OsAction::Redo),
+                MenuCommand::EditCut => MenuItem::os_action(*label, EditCut, OsAction::Cut),
+                MenuCommand::EditCopy => MenuItem::os_action(*label, EditCopy, OsAction::Copy),
+                MenuCommand::EditPaste => MenuItem::os_action(*label, EditPaste, OsAction::Paste),
+                MenuCommand::EditSelectAll => {
+                    MenuItem::os_action(*label, EditSelectAll, OsAction::SelectAll)
+                }
+                MenuCommand::CopyDiagnostics => MenuItem::action(*label, CopyDiagnostics),
+                MenuCommand::ToggleCommandPalette => MenuItem::action(*label, ToggleCommandPalette),
+                MenuCommand::ToggleEventView => MenuItem::action(*label, ToggleEventView),
+                MenuCommand::TogglePreview => MenuItem::action(*label, TogglePreview),
+                MenuCommand::FitPreview => MenuItem::action(*label, FitPreview),
+                MenuCommand::ZoomInPreview => MenuItem::action(*label, ZoomInPreview),
+                MenuCommand::ZoomOutPreview => MenuItem::action(*label, ZoomOutPreview),
+                MenuCommand::ToggleFullScreen => MenuItem::action(*label, ToggleFullScreen),
+                MenuCommand::MinimizeWindow => MenuItem::action(*label, MinimizeWindow),
+                MenuCommand::ZoomWindow => MenuItem::action(*label, ZoomWindow),
+                MenuCommand::BringAllToFront => MenuItem::action(*label, BringAllToFront),
+            };
+            let rendered = if *enabled {
+                rendered
+            } else {
+                rendered.disabled(true)
+            };
+            if *checked {
+                rendered.checked(true)
+            } else {
+                rendered
+            }
+        }
+    }
 }
 
-pub fn key_bindings() -> Vec<KeyBinding> {
+fn render_menu(model: &MenuModel) -> Menu {
+    Menu::new(model.title).items(model.items.iter().map(render_item))
+}
+
+pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
+    state::menus(&state.model).iter().map(render_menu).collect()
+}
+
+pub(crate) fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("cmd-k", ToggleCommandPalette, None),
         KeyBinding::new("cmd-,", OpenSettings, None),

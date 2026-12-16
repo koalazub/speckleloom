@@ -75,6 +75,50 @@ fn no_discovery() -> CameraDiscovery {
     fake_discovery(Vec::new())
 }
 
+fn diagnostics_fixture(
+    piezo: capture_protocol::PiezoDiagnostics,
+    window: Option<capture_protocol::RepresentativeEventWindowDiagnostics>,
+) -> capture_protocol::Diagnostics {
+    capture_protocol::Diagnostics {
+        acquisition: capture_protocol::AcquisitionDiagnostics {
+            representative_window: window,
+            ..Default::default()
+        },
+        recording: capture_protocol::RecordingDiagnostics {
+            phase: None,
+            path: None,
+            bytes_written: None,
+            events_written: None,
+            triggers_written: None,
+            queue_bytes: None,
+            finalized: false,
+            error: None,
+            outcome: capture_protocol::wire::RecordingOutcome::Unknown,
+            raw_evidence: Default::default(),
+            derived_mcap: Default::default(),
+        },
+        preview: capture_protocol::PreviewDiagnostics {
+            sequence: Some(1),
+            fps: Some(60.0),
+            accumulation_ms: Some(50),
+            paused: false,
+            skipped_batches: Some(0),
+            processing_ms: Some(1.0),
+            display_adjustment: None,
+        },
+        visualization: capture_protocol::VisualizationDiagnostics {
+            phase: None,
+            sampled_events: Some(0),
+            skipped_batches: Some(0),
+            queue_bytes: Some(0),
+            error: None,
+        },
+        session_generation: 1,
+        diagnostic_sequence: 1,
+        piezo,
+    }
+}
+
 struct SequencedDiscovery {
     results: Mutex<std::collections::VecDeque<Vec<DiscoveredCamera>>>,
 }
@@ -119,6 +163,42 @@ fn press_and_release_keys(window_cx: &mut gpui::VisualTestContext, keys: &'stati
     }
 }
 
+fn layout_snapshot(
+    window_cx: &mut gpui::VisualTestContext,
+    selectors: &[&'static str],
+) -> Vec<(&'static str, gpui::Bounds<gpui::Pixels>)> {
+    selectors
+        .iter()
+        .map(|selector| {
+            (
+                *selector,
+                window_cx
+                    .debug_bounds(selector)
+                    .unwrap_or_else(|| panic!("missing layout region {selector}")),
+            )
+        })
+        .collect()
+}
+
+fn assert_layout_unchanged(
+    before: &[(&'static str, gpui::Bounds<gpui::Pixels>)],
+    after: &[(&'static str, gpui::Bounds<gpui::Pixels>)],
+) {
+    assert_eq!(before.len(), after.len());
+    for ((name, before), (_, after)) in before.iter().zip(after.iter()) {
+        let same = |left: gpui::Pixels, right: gpui::Pixels| {
+            (f32::from(left) - f32::from(right)).abs() <= 0.5
+        };
+        assert!(
+            same(before.origin.x, after.origin.x)
+                && same(before.origin.y, after.origin.y)
+                && same(before.size.width, after.size.width)
+                && same(before.size.height, after.size.height),
+            "layout region {name} moved from {before:?} to {after:?}"
+        );
+    }
+}
+
 fn mount(
     cx: &mut TestAppContext,
     source: Source,
@@ -159,9 +239,13 @@ fn mount(
             show_event_view: true,
             preview_focus_mode: false,
             centre_view: super::CentreView::Events,
+            centre_panes: Default::default(),
             show_telemetry_details: false,
             show_session_details: false,
             show_error_details: false,
+            dismissed_notifications: NotificationDismissals::default(),
+            pending_bench_apply: None,
+            shaker_amplifier_power: crate::ShakerAmplifierPower::Off,
             error_details_focus_handle: view_cx.focus_handle(),
             error_retry_focus_handle: view_cx.focus_handle(),
             connection_focus_handle: view_cx.focus_handle(),
@@ -246,6 +330,7 @@ async fn recording_replaces_the_camera_chips_and_stacks_its_status_above_actions
             dropped_packets_available: true,
             delivery_latency_ms: Some(1.0),
             driver_status_available: true,
+            representative_window: None,
         },
         recording: capture_protocol::RecordingDiagnostics {
             phase: Some(capture_protocol::wire::RecordingPhase::Recording),
@@ -340,6 +425,7 @@ async fn pending_recording_rename_updates_displayed_name_before_recording(cx: &m
             dropped_packets_available: true,
             delivery_latency_ms: Some(1.0),
             driver_status_available: true,
+            representative_window: None,
         },
         recording: capture_protocol::RecordingDiagnostics {
             phase: Some(capture_protocol::wire::RecordingPhase::Completed),
@@ -727,6 +813,14 @@ async fn mounted_camera_error_exposes_keyboard_details_and_retry(cx: &mut TestAp
     );
     assert!(supervisor.snapshot().session_errors[0].can_retry_camera());
     assert_eq!(supervisor.snapshot().source, Some(Source::Camera));
+    assert!(window_cx.debug_bounds("urgent-banner").is_none());
+    assert!(window_cx.debug_bounds("notification-tray").is_some());
+    assert!(window_cx.debug_bounds("session-error-panel").is_some());
+    assert!(
+        window_cx
+            .debug_bounds("diagnostics-session-error-dismiss")
+            .is_some()
+    );
 }
 
 #[gpui::test]
@@ -1090,9 +1184,19 @@ async fn recording_bench_row_label_fits_inside_the_recording_pane_at_rail_width(
             && label_bottom <= pane_bottom + 1.0,
         "bench row label {bench_label:?} must fit inside recording pane {recording_pane:?}"
     );
+    let label_left = f32::from(bench_label.origin.x);
+    let label_top = f32::from(bench_label.origin.y);
+    let toggle_left = f32::from(bench_toggle.origin.x);
+    let toggle_right = toggle_left + f32::from(bench_toggle.size.width);
+    let toggle_top = f32::from(bench_toggle.origin.y);
+    let toggle_bottom = toggle_top + f32::from(bench_toggle.size.height);
+    let overlaps = label_left < toggle_right
+        && toggle_left < label_right
+        && label_top < toggle_bottom
+        && toggle_top < label_bottom;
     assert!(
-        label_right <= f32::from(bench_toggle.origin.x) + 1.0,
-        "bench row label {bench_label:?} must end before bench toggle {bench_toggle:?}"
+        !overlaps,
+        "bench row label {bench_label:?} must not overlap bench toggle {bench_toggle:?}"
     );
     assert!(
         f32::from(bench_label.size.width) > 0.0 && f32::from(bench_label.size.height) > 0.0,
@@ -1170,6 +1274,14 @@ async fn copy_diagnostics_header_button_copies_without_expanding_details(cx: &mu
     assert!(
         text.contains("Phase:"),
         "copied diagnostics must name the phase: {text}"
+    );
+    assert!(
+        text.contains("User guidance") && text.contains("Technical details"),
+        "copied diagnostics must separate guidance from technical details: {text}"
+    );
+    assert!(
+        !text.contains("{:?}") && !text.contains("error queue: -222"),
+        "copied diagnostics must not be one raw debug dump: {text}"
     );
 
     window_cx.update(|window, app| window.draw(app).clear(app));
@@ -1631,36 +1743,699 @@ async fn command_palette_auto_setup_bench_toggles_master_setting(cx: &mut TestAp
 }
 
 #[gpui::test]
-async fn recording_rejection_renders_prominent_diagnostics_and_recording_alerts(
+async fn recording_rejection_uses_overlay_notifications_without_layout_shift_or_duplicates(
     cx: &mut TestAppContext,
 ) {
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
     let handle = window_cx.windows()[0];
-    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1800.)));
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
     window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let regions = [
+        "capture-toolbar",
+        "shell-center",
+        "shell-left-rail",
+        "shell-right-rail",
+        "preview-card",
+        "recording-pane",
+    ];
+    let baseline = layout_snapshot(window_cx, &regions);
     capture.update(window_cx, |view, cx| {
         view.command_state
             .reject_recording("Recording is blocked until the bench displays are darkened.");
         cx.notify();
     });
     window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
 
+    assert!(window_cx.debug_bounds("urgent-banner").is_none());
+    assert!(window_cx.debug_bounds("diagnostics-alert").is_none());
     assert!(
-        window_cx.debug_bounds("diagnostics-alert").is_some(),
-        "Diagnostics must show a prominent alert for a recording rejection"
+        window_cx.debug_bounds("recording-blocked-alert").is_none(),
+        "right rail must not duplicate the overlay notification"
     );
+    let tray = window_cx
+        .debug_bounds("notification-tray")
+        .expect("overlay notification tray");
+    let alert = window_cx
+        .debug_bounds("diagnostics-command-alert")
+        .expect("command rejection alert in the tray");
+    let dismiss = window_cx
+        .debug_bounds("diagnostics-command-alert-dismiss")
+        .expect("alert dismiss control");
+    assert!(window_cx.debug_bounds("notification-tray-list").is_some());
+    assert!(f32::from(alert.size.width) > 0.0 && f32::from(alert.size.height) > 0.0);
+    let rem = f32::from(ui_design::rem_size_for_width(1200.0));
+    assert!(
+        f32::from(tray.size.width) <= ui_design::NOTIFICATION_TRAY_WIDTH_REM * rem + 1.0,
+        "tray {tray:?} must respect its bounded width token"
+    );
+    assert!(
+        f32::from(tray.size.height) <= ui_design::NOTIFICATION_TRAY_MAX_HEIGHT_REM * rem + 1.0,
+        "tray {tray:?} must respect its bounded height token"
+    );
+    assert!(f32::from(tray.origin.x) >= 0.0 && f32::from(tray.origin.y) >= 0.0);
+    assert!(
+        f32::from(tray.origin.x) + f32::from(tray.size.width) <= 1200.0 + 0.5
+            && f32::from(tray.origin.y) + f32::from(tray.size.height) <= 900.0 + 0.5,
+        "tray {tray:?} must stay inside the workspace window"
+    );
+    assert!(
+        f32::from(tray.size.width) < 600.0 && f32::from(tray.size.height) < 700.0,
+        "tray must be a bounded overlay, not a backdrop"
+    );
+    assert!(f32::from(dismiss.size.width) > 0.0 && f32::from(dismiss.size.height) > 0.0);
+    assert_layout_unchanged(&baseline, &layout_snapshot(window_cx, &regions));
+
+    let outside = window_cx
+        .debug_bounds("recording-auto-connect-toggle")
+        .expect("control outside the tray");
+    let auto_connect_before = capture.read_with(window_cx, |view, _| {
+        view.preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .auto_setup_camera_connect()
+    });
+    window_cx.simulate_click(outside.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let auto_connect_after = capture.read_with(window_cx, |view, _| {
+        view.preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .auto_setup_camera_connect()
+    });
+    assert_ne!(
+        auto_connect_before, auto_connect_after,
+        "the overlay must not block controls outside its bounds"
+    );
+    assert_layout_unchanged(&baseline, &layout_snapshot(window_cx, &regions));
+
+    let dismiss = window_cx
+        .debug_bounds("diagnostics-command-alert-dismiss")
+        .expect("dismiss control after outside interaction");
+    window_cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.dismissed_notifications
+            .is_dismissed(super::NotificationKind::CommandProblem)
+    }));
     assert!(
         window_cx
             .debug_bounds("diagnostics-command-alert")
-            .is_some(),
-        "command rejection must use the shared alert primitive"
+            .is_none()
+    );
+    assert!(window_cx.debug_bounds("notification-tray").is_none());
+    assert_layout_unchanged(&baseline, &layout_snapshot(window_cx, &regions));
+
+    capture.update(window_cx, |view, cx| {
+        view.settings_load_warning = Some("Settings fixture".into());
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("settings-warning").is_some());
+    assert!(window_cx.debug_bounds("settings-warning-dismiss").is_some());
+    assert_layout_unchanged(&baseline, &layout_snapshot(window_cx, &regions));
+    let settings_dismiss = window_cx
+        .debug_bounds("settings-warning-dismiss")
+        .expect("settings dismiss control");
+    window_cx.simulate_click(settings_dismiss.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("settings-warning").is_none());
+    assert!(window_cx.debug_bounds("notification-tray").is_none());
+    assert_layout_unchanged(&baseline, &layout_snapshot(window_cx, &regions));
+}
+
+#[gpui::test]
+async fn optional_missing_piezo_warning_stays_in_status_without_overlay_or_duplicate_alerts(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics_fixture(
+            capture_protocol::PiezoDiagnostics {
+                phase: Some(capture_protocol::wire::PiezoPhase::Absent),
+                port: None,
+                message: Some("No piezo serial device is available on USB.".into()),
+                samples_received: None,
+            },
+            None,
+        )),
+        frame: Some(frame(1)),
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert!(window_cx.debug_bounds("urgent-banner").is_none());
+    assert!(window_cx.debug_bounds("notification-tray").is_none());
+    assert!(window_cx.debug_bounds("diagnostics-piezo-alert").is_none());
+    assert!(window_cx.debug_bounds("diagnostics-bench-alert").is_none());
+    assert!(window_cx.debug_bounds("recording-blocked-alert").is_none());
+    assert!(window_cx.debug_bounds("apparatus-piezo-contact").is_some());
+    assert!(window_cx.debug_bounds("apparatus-wavegen").is_some());
+    assert!(window_cx.debug_bounds("apparatus-scope").is_some());
+    assert!(window_cx.debug_bounds("bench-piezo-pane").is_some());
+    assert!(window_cx.debug_bounds("reconnect-piezo").is_some());
+}
+
+#[gpui::test]
+async fn piezo_failure_renders_once_in_overlay_tray_and_dismisses(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics_fixture(
+            capture_protocol::PiezoDiagnostics {
+                phase: Some(capture_protocol::wire::PiezoPhase::Failed),
+                port: None,
+                message: Some("piezo port permission denied".into()),
+                samples_received: None,
+            },
+            None,
+        )),
+        frame: Some(frame(1)),
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert!(window_cx.debug_bounds("urgent-banner").is_none());
+    assert!(window_cx.debug_bounds("diagnostics-alert").is_none());
+    assert!(window_cx.debug_bounds("notification-tray").is_some());
+    assert!(window_cx.debug_bounds("diagnostics-piezo-alert").is_some());
+    assert!(window_cx.debug_bounds("recording-blocked-alert").is_none());
+    assert!(window_cx.debug_bounds("apparatus-piezo-contact").is_some());
+    let dismiss = window_cx
+        .debug_bounds("diagnostics-piezo-alert-dismiss")
+        .expect("piezo dismiss control");
+    window_cx.simulate_click(dismiss.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.dismissed_notifications
+            .is_dismissed(super::NotificationKind::PiezoContact)
+    }));
+    assert!(window_cx.debug_bounds("diagnostics-piezo-alert").is_none());
+    assert!(window_cx.debug_bounds("notification-tray").is_none());
+    assert!(window_cx.debug_bounds("apparatus-piezo-contact").is_some());
+}
+
+#[gpui::test]
+async fn scrolling_technical_details_does_not_move_right_rail_or_diagnostics(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics_fixture(
+            capture_protocol::PiezoDiagnostics::default(),
+            None,
+        )),
+        frame: Some(frame(1)),
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(700.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    capture.update(window_cx, |view, cx| {
+        view.show_session_details = true;
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let right_rail_before = window_cx
+        .debug_bounds("shell-right-rail")
+        .expect("right rail");
+    let diagnostics_before_outer_scroll = window_cx
+        .debug_bounds("shell-diagnostics-pane")
+        .expect("diagnostics pane");
+    let recording_pane = window_cx
+        .debug_bounds("recording-pane")
+        .expect("recording pane");
+    let outer_point = gpui::point(
+        recording_pane.origin.x + px(4.),
+        recording_pane.origin.y + px(4.),
+    );
+    window_cx.simulate_mouse_move(outer_point, None, gpui::Modifiers::default());
+    window_cx.simulate_event(gpui::ScrollEvent {
+        position: outer_point,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-3000.))),
+        modifiers: Default::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    assert_layout_unchanged(
+        &[("shell-right-rail", right_rail_before)],
+        &layout_snapshot(window_cx, &["shell-right-rail"]),
+    );
+    let rail = window_cx
+        .debug_bounds("shell-right-rail")
+        .expect("right rail after outer scroll");
+    let diagnostics = window_cx
+        .debug_bounds("shell-diagnostics-pane")
+        .expect("diagnostics pane after outer scroll");
+    let technical = window_cx
+        .debug_bounds("session-technical-details")
+        .expect("technical details");
+    let details_toggle = window_cx
+        .debug_bounds("session-details-toggle")
+        .expect("session details toggle");
+    let content_before = window_cx
+        .debug_bounds("session-technical-details-content")
+        .expect("technical details content");
+    assert!(
+        (f32::from(diagnostics.origin.y) - f32::from(diagnostics_before_outer_scroll.origin.y))
+            .abs()
+            > 1.0,
+        "outer rail scroll must be exercised before checking containment: before {diagnostics_before_outer_scroll:?}, after {diagnostics:?}"
     );
     assert!(
-        window_cx.debug_bounds("recording-warning-alert").is_some(),
-        "Recording pane must show a visible warning indicator"
+        f32::from(technical.origin.y) >= f32::from(rail.origin.y) - 0.5
+            && f32::from(technical.origin.y) + f32::from(technical.size.height)
+                <= f32::from(rail.origin.y) + f32::from(rail.size.height) + 1.0,
+        "technical details {technical:?} must be visible inside right rail {rail:?}"
     );
+    let before_inner = vec![
+        ("shell-right-rail", rail),
+        ("shell-diagnostics-pane", diagnostics),
+        ("session-details-toggle", details_toggle),
+    ];
+    let technical_point = technical.center();
+    window_cx.simulate_mouse_move(technical_point, None, gpui::Modifiers::default());
+    window_cx.simulate_event(gpui::ScrollEvent {
+        position: technical_point,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-120.))),
+        modifiers: Default::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let content_after = window_cx
+        .debug_bounds("session-technical-details-content")
+        .expect("technical details content after scroll");
+    assert!(
+        f32::from(content_after.origin.y) < f32::from(content_before.origin.y) - 1.0,
+        "technical details must scroll locally: before {content_before:?}, after {content_after:?}"
+    );
+    assert_layout_unchanged(
+        &before_inner,
+        &layout_snapshot(
+            window_cx,
+            &[
+                "shell-right-rail",
+                "shell-diagnostics-pane",
+                "session-details-toggle",
+            ],
+        ),
+    );
+}
+
+#[gpui::test]
+async fn focus_mode_shows_one_exit_control_and_preserves_escape_and_cycle_keys(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let _control = supervisor.install_test_control_channel(active_snapshot(Source::Camera, 1));
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1200.), px(1600.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    capture.update(window_cx, |view, cx| {
+        view.preview_view.borrow_mut().frozen_frame = Some(frame(5));
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("preview-frozen-hint").is_some());
+    let focus_toggle = window_cx
+        .debug_bounds("preview-focus-toggle")
+        .expect("focus toggle");
+    window_cx.simulate_click(focus_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| view.preview_focus_mode));
+    assert!(window_cx.debug_bounds("preview-focus-exit").is_some());
+    assert!(
+        window_cx.debug_bounds("preview-frozen-hint").is_none(),
+        "focus mode must show a single exit affordance"
+    );
+    assert!(window_cx.debug_bounds("preview-focus-toggle").is_none());
+
+    let focus_exit = window_cx
+        .debug_bounds("preview-focus-exit")
+        .expect("focus exit control");
+    window_cx.simulate_click(focus_exit.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(!capture.read_with(window_cx, |view, _| view.preview_focus_mode));
+    assert!(window_cx.debug_bounds("preview-focus-exit").is_none());
+    assert!(window_cx.debug_bounds("preview-frozen-hint").is_some());
+
+    capture.update(window_cx, |view, cx| {
+        view.preview_view.borrow_mut().frozen_frame = None;
+        cx.notify();
+    });
+    let focus_toggle = window_cx
+        .debug_bounds("preview-focus-toggle")
+        .expect("focus toggle after exiting");
+    window_cx.simulate_click(focus_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let preview_focus = capture.read_with(window_cx, |view, _| view.preview_focus_handle.clone());
+    window_cx.update(|window, app| preview_focus.focus(window, app));
+    press_and_release_keys(window_cx, "escape");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(!capture.read_with(window_cx, |view, _| view.preview_focus_mode));
+
+    let focus_toggle = window_cx
+        .debug_bounds("preview-focus-toggle")
+        .expect("focus toggle for view cycling");
+    window_cx.simulate_click(focus_toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.update(|window, app| preview_focus.focus(window, app));
+    press_and_release_keys(window_cx, "c");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.centre_view),
+        super::CentreView::Split
+    );
+
+    capture.update(window_cx, |view, cx| {
+        view.preview_view.borrow_mut().frozen_frame = Some(frame(6));
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("preview-focus-exit").is_some());
+    assert!(window_cx.debug_bounds("preview-frozen-hint").is_none());
+    window_cx.update(|window, app| preview_focus.focus(window, app));
+    press_and_release_keys(window_cx, "escape");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(
+        capture.read_with(window_cx, |view, _| view.preview_focus_mode),
+        "first Escape clears the frozen selection before exiting focus mode"
+    );
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.preview_view.borrow().frozen_frame.is_none()
+    }));
+    assert!(window_cx.debug_bounds("preview-focus-exit").is_some());
+    press_and_release_keys(window_cx, "escape");
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(!capture.read_with(window_cx, |view, _| view.preview_focus_mode));
+}
+
+#[gpui::test]
+async fn top_bar_shows_all_apparatus_status_droplets_inside_toolbar(cx: &mut TestAppContext) {
+    let (_capture, window_cx) = mount(cx, Source::Camera, Supervisor::new(), no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_000.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let toolbar = window_cx
+        .debug_bounds("capture-toolbar")
+        .expect("capture toolbar");
+    for id in [
+        "apparatus-evk4-preview",
+        "apparatus-piezo-contact",
+        "apparatus-wavegen",
+        "apparatus-scope",
+    ] {
+        let bounds = window_cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("missing apparatus status droplet {id}"));
+        assert!(
+            f32::from(bounds.origin.y) >= f32::from(toolbar.origin.y) - 1.0
+                && f32::from(bounds.origin.y) + f32::from(bounds.size.height)
+                    <= f32::from(toolbar.origin.y) + f32::from(toolbar.size.height) + 1.0,
+            "apparatus droplet {id} {bounds:?} must stay inside toolbar {toolbar:?}"
+        );
+        assert!(
+            f32::from(bounds.size.height) <= 48.0,
+            "apparatus droplet {id} {bounds:?} must stay compact"
+        );
+    }
+}
+
+#[gpui::test]
+async fn urgent_apparatus_error_stays_compact_and_shows_popover_to_the_right_on_hover(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let diagnostics = diagnostics_fixture(
+        capture_protocol::PiezoDiagnostics {
+            phase: Some(capture_protocol::wire::PiezoPhase::Failed),
+            port: None,
+            message: Some("piezo port permission denied".into()),
+            samples_received: None,
+        },
+        None,
+    );
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics),
+        frame: Some(frame(1)),
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_000.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let toolbar = window_cx
+        .debug_bounds("capture-toolbar")
+        .expect("capture toolbar");
+    let droplet = window_cx
+        .debug_bounds("apparatus-piezo-contact")
+        .expect("piezo status droplet");
+    assert!(
+        f32::from(droplet.size.height) < 48.0,
+        "urgent droplet {droplet:?} must stay compact in normal flow"
+    );
+    assert!(
+        window_cx
+            .debug_bounds("apparatus-piezo-contact-popover")
+            .is_none(),
+        "popover is hidden until the droplet is hovered"
+    );
+    assert!(
+        window_cx
+            .debug_bounds("apparatus-piezo-contact-error")
+            .is_none(),
+        "full error text lives in the popover and banner, not inline in the toolbar"
+    );
+    let toolbar_height = f32::from(toolbar.size.height);
+
+    window_cx.simulate_mouse_move(droplet.center(), None, gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let toolbar_after = window_cx
+        .debug_bounds("capture-toolbar")
+        .expect("capture toolbar after hover");
+    assert!(
+        (f32::from(toolbar_after.size.height) - toolbar_height).abs() <= 1.0,
+        "hover popover must not reflow the toolbar: before {toolbar_height}, after {}",
+        f32::from(toolbar_after.size.height)
+    );
+    let popover = window_cx
+        .debug_bounds("apparatus-piezo-contact-popover")
+        .expect("piezo details popover");
+    let error = window_cx
+        .debug_bounds("apparatus-piezo-contact-error")
+        .expect("piezo error text in popover");
+    let droplet_left = f32::from(droplet.origin.x);
+    let popover_right = f32::from(popover.origin.x) + f32::from(popover.size.width);
+    assert!(
+        popover_right <= droplet_left + 1.0,
+        "right-column details popover {popover:?} must open to the left of droplet {droplet:?}"
+    );
+    assert!(
+        f32::from(popover.origin.x) >= 0.0,
+        "details popover {popover:?} must stay inside the window"
+    );
+    assert!(
+        f32::from(error.origin.x) >= f32::from(popover.origin.x) - 1.0
+            && f32::from(error.origin.x) + f32::from(error.size.width)
+                <= f32::from(popover.origin.x) + f32::from(popover.size.width) + 1.0,
+        "error text {error:?} must fit inside popover {popover:?}"
+    );
+    assert!(
+        f32::from(popover.size.width)
+            <= ui_design::STATUS_DROPLET_POPOVER_MAX_WIDTH_REM * 16.0 + 1.0,
+        "popover {popover:?} must respect its maximum width"
+    );
+
+    window_cx.simulate_mouse_move(
+        gpui::point(px(995.), px(895.)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(
+        window_cx
+            .debug_bounds("apparatus-piezo-contact-popover")
+            .is_none(),
+        "popover closes when hover ends"
+    );
+}
+
+#[gpui::test]
+async fn event_details_foreground_representative_window_and_sparkline(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let window = capture_protocol::RepresentativeEventWindowDiagnostics {
+        bucket_duration_us: 200_000,
+        window_duration_us: 400_000,
+        total_events: 42,
+        positive_events: 30,
+        negative_events: 12,
+        total_rate_hz: 105_000.0,
+        positive_rate_hz: 75_000.0,
+        negative_rate_hz: 30_000.0,
+        buckets: vec![
+            capture_protocol::RepresentativeEventWindowBucketDiagnostics {
+                start_us: 200_000,
+                total_events: 20,
+                positive_events: 14,
+                negative_events: 6,
+            },
+            capture_protocol::RepresentativeEventWindowBucketDiagnostics {
+                start_us: 400_000,
+                total_events: 22,
+                positive_events: 16,
+                negative_events: 6,
+            },
+        ],
+    };
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics_fixture(
+            capture_protocol::PiezoDiagnostics::default(),
+            Some(window),
+        )),
+        frame: Some(frame(1)),
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    for id in [
+        "event-window-rate",
+        "event-window-span",
+        "event-window-on",
+        "event-window-off",
+        "event-window-total",
+        "event-window-sparkline",
+    ] {
+        assert!(
+            window_cx.debug_bounds(id).is_some(),
+            "event details must render {id}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn piezo_metrics_render_quantile_band_from_frame_buckets(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let piezo_frame = Arc::new(crate::piezo_graph::PiezoSignalFrame {
+        sequence: 1,
+        window_start_us: 0,
+        window_end_us: 10_000,
+        buckets: vec![crate::piezo_graph::PiezoBucket {
+            start_us: 0,
+            min_mv: 10.0,
+            q1_mv: 20.0,
+            median_mv: 30.0,
+            q3_mv: 40.0,
+            max_mv: 50.0,
+            samples: 100,
+        }],
+        stats: crate::piezo_graph::PiezoSignalStats {
+            median_mv: 30.0,
+            min_mv: 10.0,
+            max_mv: 50.0,
+            samples: 100,
+            duration_s: 0.01,
+        },
+        onsets: Vec::new(),
+    });
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics_fixture(
+            capture_protocol::PiezoDiagnostics {
+                phase: Some(capture_protocol::wire::PiezoPhase::Streaming),
+                port: Some("/dev/cu.usbmodem1".into()),
+                message: None,
+                samples_received: Some(100),
+            },
+            None,
+        )),
+        frame: Some(frame(1)),
+        piezo_frame: Some(piezo_frame),
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
+    capture.update(window_cx, |view, cx| {
+        view.centre_view = crate::CentreView::Split;
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(window_cx.debug_bounds("piezo-metrics").is_some());
+    assert!(window_cx.debug_bounds("piezo-quantile-band").is_some());
+    assert!(window_cx.debug_bounds("piezo-median").is_some());
 }
 
 #[gpui::test]
@@ -1671,18 +2446,20 @@ async fn recheck_usb_button_retries_bench_instruments_without_sticky_status(
     supervisor.suppress_bench_spawn_for_test();
     let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), no_discovery());
     capture.update(window_cx, |view, _| {
-        let mut preferences = view
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *preferences = preferences
-            .changed(settings::SettingsChanges {
-                auto_setup_bench: Some(true),
-                auto_setup_wavegen: Some(true),
-                auto_setup_scope: Some(true),
-                ..Default::default()
-            })
-            .expect("enable bench auto setup");
+        {
+            let mut preferences = view
+                .preferences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *preferences = preferences
+                .changed(settings::SettingsChanges {
+                    auto_setup_bench: Some(true),
+                    auto_setup_wavegen: Some(true),
+                    auto_setup_scope: Some(true),
+                    ..Default::default()
+                })
+                .expect("enable bench auto setup");
+        }
         view.sync_bench_setup();
         view.status = "Bench fixture".into();
     });
@@ -1707,4 +2484,438 @@ async fn recheck_usb_button_retries_bench_instruments_without_sticky_status(
         "Bench fixture"
     );
     assert!(window_cx.debug_bounds("recording-warning-alert").is_none());
+}
+
+#[gpui::test]
+async fn needle_view_renders_integrated_panels_and_exploded_toggle(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let needle_tab = window_cx
+        .debug_bounds("centre-view-needle")
+        .expect("needle centre view button");
+    window_cx.simulate_click(needle_tab.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.centre_view),
+        super::CentreView::Needle
+    );
+    assert!(window_cx.debug_bounds("event-image").is_none());
+    assert!(window_cx.debug_bounds("piezo-contact-view").is_none());
+    assert!(window_cx.debug_bounds("event-details").is_none());
+    assert!(window_cx.debug_bounds("piezo-metrics").is_none());
+    for id in [
+        "needle-view",
+        "needle-view-exploded-toggle",
+        "needle-canvas",
+        "needle-waveform-canvas",
+        "needle-soft-limit-min",
+        "needle-soft-limit-max",
+        "needle-calibration-panel",
+        "needle-calibration-point-a",
+        "needle-calibration-point-b",
+        "needle-calibration-capture-a",
+        "needle-calibration-capture-b",
+        "needle-calibration-graph",
+        "needle-read-ch3",
+        "needle-freeze-indicator",
+    ] {
+        assert!(
+            window_cx.debug_bounds(id).is_some(),
+            "integrated needle view must render {id}"
+        );
+    }
+
+    let toggle = window_cx
+        .debug_bounds("needle-view-exploded-toggle")
+        .expect("exploded view toggle");
+    window_cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(capture.read_with(window_cx, |view, _| {
+        view.piezo_view.borrow().needle.borrow().is_exploded()
+    }));
+    for id in [
+        "needle-drive-pane",
+        "needle-amplifier-pane",
+        "needle-mechanics-pane",
+        "needle-lvdt-pane",
+        "drive-waveform-canvas",
+        "lvdt-waveform-canvas",
+        "needle-canvas",
+        "needle-calibration-panel",
+        "needle-calibration-graph",
+        "needle-read-ch3",
+    ] {
+        assert!(
+            window_cx.debug_bounds(id).is_some(),
+            "exploded needle view must render {id}"
+        );
+    }
+    assert!(window_cx.debug_bounds("needle-waveform-canvas").is_none());
+
+    let toggle = window_cx
+        .debug_bounds("needle-view-exploded-toggle")
+        .expect("exploded view toggle after expansion");
+    window_cx.simulate_click(toggle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(
+        window_cx.debug_bounds("needle-waveform-canvas").is_some(),
+        "integrated waveform canvas returns after collapsing exploded view"
+    );
+}
+
+#[gpui::test]
+async fn needle_view_stays_inside_minimum_window_size(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(
+        handle,
+        gpui::size(px(ui_design::MIN_WIDTH), px(ui_design::MIN_HEIGHT)),
+    );
+    capture.update(window_cx, |view, cx| {
+        view.centre_view = crate::CentreView::Needle;
+        cx.notify();
+    });
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    for selector in [
+        "needle-view",
+        "needle-canvas",
+        "needle-waveform-canvas",
+        "needle-calibration-graph",
+        "needle-soft-limit-min",
+        "needle-soft-limit-max",
+    ] {
+        let bounds = window_cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("rendered needle region {selector} at minimum size"));
+        let right = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+        assert!(
+            f32::from(bounds.origin.x) >= 0.0 && right <= ui_design::MIN_WIDTH + 0.5,
+            "needle region {selector} escapes the minimum window width: {bounds:?}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn recording_toggle_rows_omit_helper_descriptions(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(1_800.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    for selector in [
+        "recording-auto-setup-toggle",
+        "recording-auto-connect-toggle",
+        "recording-bench-toggle",
+        "recording-voice-toggle",
+    ] {
+        assert!(
+            window_cx.debug_bounds(selector).is_some(),
+            "recording pane must keep toggle {selector}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn event_window_tiles_form_two_equal_columns_with_full_width_total(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let window = capture_protocol::RepresentativeEventWindowDiagnostics {
+        total_rate_hz: 29_200.0,
+        positive_rate_hz: 13_800.0,
+        negative_rate_hz: 15_400.0,
+        window_duration_us: 9_800_000,
+        total_events: 286_000,
+        positive_events: 135_000,
+        negative_events: 151_000,
+        bucket_duration_us: 10_000,
+        buckets: vec![
+            capture_protocol::RepresentativeEventWindowBucketDiagnostics {
+                start_us: 0,
+                total_events: 10,
+                positive_events: 5,
+                negative_events: 5,
+            },
+            capture_protocol::RepresentativeEventWindowBucketDiagnostics {
+                start_us: 10_000,
+                total_events: 10,
+                positive_events: 5,
+                negative_events: 5,
+            },
+        ],
+    };
+    let snapshot = Snapshot {
+        phase: Phase::Running,
+        source: Some(Source::Camera),
+        camera_ready: true,
+        diagnostics: Some(diagnostics_fixture(
+            capture_protocol::PiezoDiagnostics::default(),
+            Some(window),
+        )),
+        frame: Some(frame(1)),
+        ..Snapshot::default()
+    };
+    let _control = supervisor.install_test_control_channel(snapshot);
+    let (_capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    let rate = window_cx
+        .debug_bounds("event-window-rate")
+        .expect("window rate tile");
+    let span = window_cx
+        .debug_bounds("event-window-span")
+        .expect("actual span tile");
+    let on = window_cx.debug_bounds("event-window-on").expect("ON tile");
+    let off = window_cx
+        .debug_bounds("event-window-off")
+        .expect("OFF tile");
+    let total = window_cx
+        .debug_bounds("event-window-total")
+        .expect("window total row");
+    assert!((f32::from(rate.size.width) - f32::from(span.size.width)).abs() <= 1.0);
+    assert!((f32::from(on.size.width) - f32::from(off.size.width)).abs() <= 1.0);
+    assert!(f32::from(rate.size.height) > 0.0);
+    assert!(f32::from(total.size.width) > f32::from(on.size.width));
+    assert!(
+        (f32::from(total.origin.y) - (f32::from(on.origin.y) + f32::from(on.size.height))).abs()
+            <= 12.0
+    );
+}
+
+#[test]
+fn centre_pane_layout_adds_removes_and_reorders_without_duplicates() {
+    let mut layout = CentrePaneLayout::default();
+    assert_eq!(
+        layout.panes(crate::CentreView::Split).as_slice(),
+        &[CentrePaneKind::Events, CentrePaneKind::Contact]
+    );
+    assert!(layout.add(CentrePaneKind::Needle));
+    assert!(!layout.add(CentrePaneKind::Needle));
+    assert_eq!(
+        layout.split_slice(),
+        &[
+            CentrePaneKind::Events,
+            CentrePaneKind::Contact,
+            CentrePaneKind::Needle
+        ]
+    );
+    layout.move_to(CentrePaneKind::Needle, 0);
+    assert_eq!(
+        layout.split_slice(),
+        &[
+            CentrePaneKind::Needle,
+            CentrePaneKind::Events,
+            CentrePaneKind::Contact
+        ]
+    );
+    layout.place_at(CentrePaneKind::Contact, 1);
+    assert_eq!(
+        layout.split_slice(),
+        &[
+            CentrePaneKind::Needle,
+            CentrePaneKind::Contact,
+            CentrePaneKind::Events
+        ]
+    );
+    layout.place_at(CentrePaneKind::Events, 1);
+    assert_eq!(
+        layout.split_slice(),
+        &[
+            CentrePaneKind::Needle,
+            CentrePaneKind::Events,
+            CentrePaneKind::Contact
+        ]
+    );
+    assert_eq!(layout.remove(CentrePaneKind::Events), 2);
+    assert_eq!(
+        layout.split_slice(),
+        &[CentrePaneKind::Needle, CentrePaneKind::Contact]
+    );
+    assert_eq!(layout.remove(CentrePaneKind::Contact), 1);
+    layout.ensure_split_has_two(CentrePaneKind::Needle);
+    assert_eq!(
+        layout.split_slice(),
+        &[CentrePaneKind::Needle, CentrePaneKind::Events]
+    );
+    assert_eq!(
+        layout.panes(crate::CentreView::Needle).as_slice(),
+        &[CentrePaneKind::Needle]
+    );
+}
+
+#[gpui::test]
+async fn split_view_adds_needle_reorders_and_removes_views_with_shared_state(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, gpui::size(px(1_200.), px(900.)));
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+
+    let split = window_cx
+        .debug_bounds("centre-view-split")
+        .expect("split view toggle");
+    window_cx.simulate_click(split.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.centre_view),
+        super::CentreView::Split
+    );
+    assert!(window_cx.debug_bounds("centre-pane-view-strip").is_some());
+    assert!(window_cx.debug_bounds("centre-pane-slot-events").is_some());
+    assert!(window_cx.debug_bounds("centre-pane-slot-contact").is_some());
+    assert!(window_cx.debug_bounds("needle-view").is_none());
+
+    capture.update(window_cx, |view, cx| {
+        view.piezo_view
+            .borrow()
+            .needle
+            .borrow_mut()
+            .toggle_exploded();
+        cx.notify();
+    });
+    let add_needle = window_cx
+        .debug_bounds("centre-pane-add-needle")
+        .expect("Add Needle control");
+    window_cx.simulate_click(add_needle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| {
+            view.active_centre_panes().as_slice().to_vec()
+        }),
+        vec![
+            super::CentrePaneKind::Events,
+            super::CentrePaneKind::Contact,
+            super::CentrePaneKind::Needle
+        ]
+    );
+    assert!(window_cx.debug_bounds("needle-view").is_some());
+    assert!(
+        window_cx.debug_bounds("needle-drive-pane").is_some(),
+        "needle exploded state is preserved when the pane joins the split"
+    );
+    assert!(window_cx.debug_bounds("centre-pane-slot-needle").is_some());
+    assert!(window_cx.debug_bounds("centre-pane-add-needle").is_none());
+    assert!(
+        window_cx
+            .debug_bounds("centre-pane-remove-needle")
+            .is_some()
+    );
+
+    let needle_tab = window_cx
+        .debug_bounds("centre-pane-tab-needle")
+        .expect("needle pane tab");
+    let events_slot = window_cx
+        .debug_bounds("centre-pane-slot-events")
+        .expect("events pane slot");
+    window_cx.simulate_mouse_move(needle_tab.center(), None, gpui::Modifiers::default());
+    window_cx.simulate_mouse_down(
+        needle_tab.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_move(
+        events_slot.center(),
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::default(),
+    );
+    window_cx.simulate_mouse_up(
+        events_slot.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    window_cx.run_until_parked();
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| {
+            view.active_centre_panes().as_slice().to_vec()
+        }),
+        vec![
+            super::CentrePaneKind::Needle,
+            super::CentrePaneKind::Events,
+            super::CentrePaneKind::Contact
+        ]
+    );
+    let needle_slot = window_cx
+        .debug_bounds("centre-pane-slot-needle")
+        .expect("reordered needle slot");
+    let event_slot = window_cx
+        .debug_bounds("centre-pane-slot-events")
+        .expect("reordered events slot");
+    assert!(
+        f32::from(needle_slot.origin.y) < f32::from(event_slot.origin.y),
+        "reordered needle pane {needle_slot:?} must sit above events pane {event_slot:?}"
+    );
+
+    let remove_needle = window_cx
+        .debug_bounds("centre-pane-remove-needle")
+        .expect("remove needle control");
+    window_cx.simulate_click(remove_needle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| {
+            view.active_centre_panes().as_slice().to_vec()
+        }),
+        vec![
+            super::CentrePaneKind::Events,
+            super::CentrePaneKind::Contact
+        ]
+    );
+    assert!(window_cx.debug_bounds("needle-view").is_none());
+
+    let add_needle = window_cx
+        .debug_bounds("centre-pane-add-needle")
+        .expect("Add Needle control after removal");
+    window_cx.simulate_click(add_needle.center(), gpui::Modifiers::default());
+    window_cx.update(|window, app| window.draw(app).clear(app));
+    assert!(
+        window_cx.debug_bounds("needle-drive-pane").is_some(),
+        "needle state survives re-attaching the pane"
+    );
+}
+
+#[gpui::test]
+async fn needle_scope_channel_setting_updates_preferences(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, no_discovery());
+    capture.update(window_cx, |view, cx| {
+        view.set_needle_scope_channel(native_instruments::ScopeChannel::Two, cx)
+    });
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| {
+            view.preferences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .needle_scope_channel()
+        }),
+        native_instruments::ScopeChannel::Two
+    );
 }

@@ -1,6 +1,7 @@
 use crate::process_supervisor::PreviewFrame;
 use std::sync::Arc;
 
+#[cfg(test)]
 pub const MAX_RETAINED_TEXTURES: usize = 2;
 
 #[derive(Default)]
@@ -115,9 +116,9 @@ impl PreviewTextureKeeper {
                 scheduled: false,
             }
         };
-        debug_assert!(self.retained_texture_count() <= MAX_RETAINED_TEXTURES);
     }
 
+    #[cfg(test)]
     pub fn retained_texture_count(&self) -> usize {
         match &self.retention {
             TextureRetention::Empty => 0,

@@ -1,0 +1,152 @@
+use gpui::WindowAppearance;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonTone {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Palette {
+    pub background: u32,
+    pub surface: u32,
+    pub inset: u32,
+    pub text: u32,
+    pub secondary: u32,
+    pub border: u32,
+    pub control_border: u32,
+    pub accent: u32,
+    pub on_accent: u32,
+    pub danger: u32,
+    pub on_danger: u32,
+    pub warning: u32,
+    pub on_warning: u32,
+    pub success: u32,
+    pub disabled: u32,
+    pub disabled_text: u32,
+    pub switch_knob: u32,
+    pub switch_on: u32,
+}
+
+impl Palette {
+    pub fn for_appearance(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::DARK,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::LIGHT,
+        }
+    }
+
+    pub const DARK: Self = Self {
+        background: 0x15171b,
+        surface: 0x202329,
+        inset: 0x191c21,
+        text: 0xf3f4f6,
+        secondary: 0xb6bdc9,
+        border: 0x414750,
+        control_border: 0x7c8799,
+        accent: 0x9bc3ff,
+        on_accent: 0x10233e,
+        danger: 0xffb5b5,
+        on_danger: 0x2b0b0e,
+        warning: 0xfcd34d,
+        on_warning: 0x2b1b00,
+        success: 0x86efac,
+        disabled: 0x2b3038,
+        disabled_text: 0x9aa3b1,
+        switch_knob: 0xffffff,
+        switch_on: 0x30d158,
+    };
+
+    pub const LIGHT: Self = Self {
+        background: 0xf1f3f6,
+        surface: 0xffffff,
+        inset: 0xf5f6f8,
+        text: 0x19202b,
+        secondary: 0x505b6c,
+        border: 0xc9ced6,
+        control_border: 0x7b8492,
+        accent: 0x1755ac,
+        on_accent: 0xffffff,
+        danger: 0xa72732,
+        on_danger: 0xffffff,
+        warning: 0x92400e,
+        on_warning: 0xffffff,
+        success: 0x166534,
+        disabled: 0xe5e8ed,
+        disabled_text: 0x596476,
+        switch_knob: 0xffffff,
+        switch_on: 0x34c759,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let value = ((color >> shift) & 255u32) as f64 / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let a = luminance(a);
+        let b = luminance(b);
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn appearances_map_to_the_correct_palette() {
+        let light = Palette::for_appearance(WindowAppearance::Light);
+        let dark = Palette::for_appearance(WindowAppearance::Dark);
+        assert_ne!(light, dark);
+        assert_eq!(
+            light,
+            Palette::for_appearance(WindowAppearance::VibrantLight)
+        );
+        assert_eq!(dark, Palette::for_appearance(WindowAppearance::VibrantDark));
+        assert!(luminance(light.background) > luminance(dark.background));
+    }
+
+    #[test]
+    fn all_text_roles_have_readable_contrast_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let p = Palette::for_appearance(appearance);
+            for background in [p.background, p.surface, p.inset] {
+                for foreground in [
+                    p.text,
+                    p.secondary,
+                    p.accent,
+                    p.danger,
+                    p.warning,
+                    p.success,
+                ] {
+                    assert!(contrast(foreground, background) >= 4.5);
+                }
+            }
+            assert!(contrast(p.on_accent, p.accent) >= 4.5);
+            assert!(contrast(p.on_danger, p.danger) >= 4.5);
+            assert!(contrast(p.on_warning, p.warning) >= 4.5);
+            assert!(contrast(p.disabled_text, p.disabled) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn enabled_control_boundaries_have_non_text_contrast_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let palette = Palette::for_appearance(appearance);
+            for background in [palette.background, palette.surface, palette.inset] {
+                let ratio = contrast(palette.control_border, background);
+                assert!(ratio >= 3.0, "control-boundary contrast is {ratio:.3}:1");
+            }
+            assert!(contrast(palette.on_accent, palette.accent) >= 3.0);
+        }
+    }
+}

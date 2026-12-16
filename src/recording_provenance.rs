@@ -47,7 +47,7 @@ fn present(inspection: RecordingInspection) -> Result<RecordingProvenance, Strin
         .as_ref()
         .map(|packet| {
             configuration::decode_configuration_state(packet, None, None, None)
-                .map_err(|error| format!("Recorded configuration is invalid: {error:?}"))
+                .map_err(|error| format!("Recorded configuration is invalid: {error}"))
         })
         .transpose()?;
     let capabilities = inspection
@@ -55,7 +55,7 @@ fn present(inspection: RecordingInspection) -> Result<RecordingProvenance, Strin
         .as_ref()
         .map(|packet| {
             configuration::decode_device_capabilities(packet)
-                .map_err(|error| format!("Recorded device capabilities are invalid: {error:?}"))
+                .map_err(|error| format!("Recorded device capabilities are invalid: {error}"))
         })
         .transpose()?;
     let validation = ValidationEvidence {
@@ -158,12 +158,15 @@ fn configuration_metadata_label(key: &str) -> String {
 }
 
 fn configuration_metadata_value(key: &str, value: &str) -> String {
-    match value {
-        "available" | "unavailable" | "not_applicable" | "not_available_at_recording_start" => {
-            human_value(value)
-        }
-        _ if key.ends_with("_sha256") => value.to_string(),
-        _ => human_value(value),
+    if matches!(
+        value,
+        "available" | "unavailable" | "not_applicable" | "not_available_at_recording_start"
+    ) {
+        human_value(value)
+    } else if key.ends_with("_sha256") {
+        value.to_string()
+    } else {
+        human_value(value)
     }
 }
 

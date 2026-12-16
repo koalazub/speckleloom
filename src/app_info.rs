@@ -1,53 +1,10 @@
+mod model;
+
 use gpui::{
     App, Context, FocusHandle, FontWeight, IntoElement, Render, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rems, rgb, size,
 };
-
-const APPLICATION_NAME: &str = "Prophesee Capture";
-
-const OPEN_SOURCE_CREDITS: [(&str, &str); 5] = [
-    (
-        "Neuromorphic Drivers",
-        "International Centre for Neuromorphic Systems · MIT",
-    ),
-    ("GPUI", "Zed Industries · Apache-2.0"),
-    ("Rerun", "Rerun · MIT OR Apache-2.0"),
-    ("MCAP", "Foxglove · MIT"),
-    ("FlatBuffers", "Google · Apache-2.0"),
-];
-
-const NEUROMORPHIC_DRIVERS_REPOSITORY: &str = "github.com/neuromorphicsystems/neuromorphic-rs";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ApplicationInfo {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub license: &'static str,
-    pub platform: &'static str,
-    pub architecture: &'static str,
-}
-
-impl ApplicationInfo {
-    pub const fn current() -> Self {
-        Self {
-            name: APPLICATION_NAME,
-            version: env!("CARGO_PKG_VERSION"),
-            license: env!("CARGO_PKG_LICENSE"),
-            platform: std::env::consts::OS,
-            architecture: std::env::consts::ARCH,
-        }
-    }
-
-    pub fn platform_label(&self) -> String {
-        let platform = match self.platform {
-            "macos" => "macOS",
-            "windows" => "Windows",
-            "linux" => "Linux",
-            other => other,
-        };
-        format!("{platform} · {}", self.architecture)
-    }
-}
+pub use model::{AboutInfo, ApplicationInfo};
 
 pub struct AboutWindow {
     focus_handle: FocusHandle,
@@ -86,7 +43,8 @@ impl AboutWindow {
 impl Render for AboutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = crate::ui_design::Palette::for_appearance(window.appearance());
-        let info = ApplicationInfo::current();
+        let about = AboutInfo::current();
+        let info: ApplicationInfo = about.application;
         div()
             .id("about-root")
             .track_focus(&self.focus_handle)
@@ -143,7 +101,11 @@ impl Render for AboutWindow {
                     .border(rems(0.0625))
                     .border_color(rgb(palette.border))
                     .rounded_lg()
-                    .child(metadata_row("Platform", info.platform_label(), palette))
+                    .child(metadata_row(
+                        "Platform",
+                        about.platform_label.clone(),
+                        palette,
+                    ))
                     .child(metadata_row("License", info.license, palette)),
             )
             .child(
@@ -159,32 +121,32 @@ impl Render for AboutWindow {
                             .text_color(rgb(palette.secondary))
                             .child("Open source"),
                     )
-                    .children(OPEN_SOURCE_CREDITS.iter().map(|(project, credit)| {
+                    .children(about.credits.iter().map(|credit| {
                         div()
                             .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(div().child(*project))
+                            .child(div().child(credit.project))
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(palette.secondary))
-                                    .child(*credit),
+                                    .child(credit.summary()),
                             )
                     }))
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(palette.secondary))
-                            .child(NEUROMORPHIC_DRIVERS_REPOSITORY),
+                            .child(about.repository),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(palette.secondary))
-                            .child("Third-party notices are bundled with the application."),
+                            .child(about.notices),
                     ),
             )
     }
@@ -215,7 +177,7 @@ pub fn open_about_task(cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHand
                 cx,
             ))),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some(format!("About {APPLICATION_NAME}").into()),
+                title: Some(format!("About {}", model::APPLICATION_NAME).into()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -232,43 +194,4 @@ pub fn open_about(cx: &mut App) {
         }
     })
     .detach();
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn current_application_metadata_comes_from_the_cargo_package() {
-        let info = ApplicationInfo::current();
-        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(info.license, env!("CARGO_PKG_LICENSE"));
-        assert!(!info.version.is_empty());
-        assert!(!info.license.is_empty());
-    }
-
-    #[test]
-    fn platform_label_includes_the_compiled_architecture() {
-        let info = ApplicationInfo::current();
-        assert!(info.platform_label().contains(info.architecture));
-        assert!(info.platform_label().starts_with("macOS · ") || info.platform != "macos");
-    }
-
-    #[test]
-    fn open_source_credits_attribute_neuromorphic_drivers_and_frameworks() {
-        assert_eq!(OPEN_SOURCE_CREDITS[0].0, "Neuromorphic Drivers");
-        assert!(OPEN_SOURCE_CREDITS[0].1.contains("Neuromorphic Systems"));
-        assert!(OPEN_SOURCE_CREDITS[0].1.contains("MIT"));
-        assert!(
-            NEUROMORPHIC_DRIVERS_REPOSITORY
-                .contains("github.com/neuromorphicsystems/neuromorphic-rs")
-        );
-        for framework in ["GPUI", "Rerun", "MCAP", "FlatBuffers"] {
-            assert!(
-                OPEN_SOURCE_CREDITS
-                    .iter()
-                    .any(|(project, credit)| *project == framework && !credit.is_empty())
-            );
-        }
-    }
 }
