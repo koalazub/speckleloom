@@ -1170,8 +1170,8 @@ mod tests {
 
     #[test]
     fn write_pattern_svgs_generates_valid_self_contained_svgs() -> Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("speckle-rec-pattern-test-{}", std::process::id()));
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
         let geo = SensorGeometry {
             width: 320,
             height: 240,
@@ -1186,7 +1186,7 @@ mod tests {
             });
         }
         write_pattern_svgs(
-            &dir,
+            dir,
             &PatternVizInput {
                 title: "unit-test",
                 events: &events,
@@ -1205,7 +1205,7 @@ mod tests {
             assert!(body.starts_with("<svg "), "{name} missing <svg");
             assert!(body.trim_end().ends_with("</svg>"), "{name} missing </svg>");
         }
-        let _ = fs::remove_dir_all(&dir);
+        drop(temp);
         Ok(())
     }
 }

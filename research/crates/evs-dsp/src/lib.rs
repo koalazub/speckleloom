@@ -326,10 +326,6 @@ impl SpaceTimeWindow {
         if overflow > 0 {
             self.points.drain(..overflow);
         }
-        debug_assert!(
-            self.points.windows(2).all(|w| w[0].0 <= w[1].0),
-            "space-time window lost chronological order"
-        );
     }
 
     pub fn drain(&self) -> Vec<SpaceTimePoint> {

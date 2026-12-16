@@ -322,14 +322,10 @@ fn parse_capture_spec(
         (raw, default_edge, default_offset_ms)
     };
 
-    let expanded = if let Some(rest) = path_str.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        PathBuf::from(home).join(rest)
-    } else {
-        PathBuf::from(path_str)
-    };
-    Ok((expanded, edge, offset_ms))
+    if path_str.starts_with("~/") {
+        bail!("capture path '{path_str}' uses ~; pass an expanded path");
+    }
+    Ok((PathBuf::from(path_str), edge, offset_ms))
 }
 
 pub fn write_workbench_html(
@@ -527,7 +523,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
   gap: 1rem;
 }}
 
-/* Structured overview strip */
 .summary-strip {{
   background: var(--surface);
   border: 1px solid var(--line);
@@ -575,7 +570,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, [tabindex]:focu
 }}
 .svg-frame svg {{ display: block; width: 100%; height: auto; }}
 
-/* Structured timeline controls & readout grid */
 .scrub-toolbar {{
   display: flex;
   flex-wrap: wrap;
@@ -874,7 +868,6 @@ th {{
     return CAPS;
   }};
 
-  // Lightbox
   const lb = document.getElementById("wb-lightbox");
   const lbInner = document.getElementById("lb-inner");
   const lbTitle = document.getElementById("lb-title");
@@ -1041,7 +1034,6 @@ th {{
     toolbar.appendChild(resetBtn);
     card.appendChild(toolbar);
 
-    // Structured 7-column live readout grid (zero prose clutter)
     const roGrid = document.createElement("div");
     roGrid.className = "readout-grid";
     const roSpecs = [
@@ -1452,10 +1444,8 @@ mod tests {
 
     #[test]
     fn write_workbench_html_emits_self_contained_document() -> Result<()> {
-        let out = std::env::temp_dir().join(format!(
-            "speckle-rec-workbench-test-{}.html",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("workbench.html");
         let cap = CaptureDossier {
             id: "cap-0".to_owned(),
             label: "unit-pressure".to_owned(),
@@ -1500,7 +1490,7 @@ mod tests {
         assert!(body.contains("unit-pressure"));
         assert!(!body.contains("Pure Rust"));
         assert!(!body.contains("Native Rust"));
-        let _ = fs::remove_file(&out);
+        drop(dir);
         Ok(())
     }
 }

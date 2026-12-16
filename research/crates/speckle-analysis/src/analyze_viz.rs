@@ -1518,7 +1518,8 @@ mod tests {
 
     #[test]
     fn write_analysis_svgs_creates_valid_svg_bundle() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("speckle-rec-viz-test-{}", std::process::id()));
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
         let sum = sample_summary();
         let g2 = SpatialCoincidenceResult {
             dt_us: 500,
@@ -1566,7 +1567,7 @@ mod tests {
             wall_s: 0.09,
         }];
         write_analysis_svgs(
-            &dir,
+            dir,
             &SvgBundleInput {
                 title: "unit-test",
                 quiet_sum: &sum,
@@ -1590,7 +1591,7 @@ mod tests {
             assert!(body.starts_with("<svg "), "{name} missing <svg header");
             assert!(body.trim_end().ends_with("</svg>"), "{name} missing </svg>");
         }
-        let _ = fs::remove_dir_all(&dir);
+        drop(temp);
         Ok(())
     }
 }

@@ -225,7 +225,7 @@ pub fn run(args: &SweepArgs) -> Result<()> {
         let mut captures = Vec::new();
         for (idx, item) in manifest.runs.iter().enumerate() {
             if let Some(mcap_rel) = &item.mcap {
-                let mcap_path = resolve_mcap_path(base_dir, mcap_rel);
+                let mcap_path = resolve_mcap_path(base_dir, mcap_rel)?;
                 let an_args = AnalyzeArgs {
                     path: mcap_path,
                     edge: parse_edge_choice(item.trigger_edge.as_deref()),
@@ -371,7 +371,7 @@ pub fn evaluate_manifest(
         let mut drift_far_hz_coinc = None;
 
         if let Some(mcap_rel) = &item.mcap {
-            let mcap_path = resolve_mcap_path(base_dir, mcap_rel);
+            let mcap_path = resolve_mcap_path(base_dir, mcap_rel)?;
             let trial = read_trial(&mcap_path).with_context(|| {
                 format!(
                     "reading MCAP for run '{}' at {}",
@@ -673,18 +673,18 @@ fn opt_finite(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-fn resolve_mcap_path(base_dir: &Path, raw: &Path) -> PathBuf {
-    if let Some(s) = raw.to_str()
-        && let Some(rest) = s.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
+fn resolve_mcap_path(base_dir: &Path, raw: &Path) -> Result<PathBuf> {
+    if raw.to_string_lossy().starts_with("~/") {
+        bail!(
+            "manifest MCAP path '{}' uses ~; pass an expanded path",
+            raw.display()
+        );
     }
-    if raw.is_absolute() {
+    Ok(if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         base_dir.join(raw)
-    }
+    })
 }
 
 fn classify_poc_regime(piezo_snr: Option<f64>, evs_snr: Option<f64>, threshold: f64) -> PocRegime {
@@ -1194,9 +1194,8 @@ mod tests {
 
     #[test]
     fn evaluate_manifest_checks_ec_poc_fixed_threshold_and_tolerance_survival() -> Result<()> {
-        let dir =
-            std::env::temp_dir().join(format!("speckle-rec-sweep-test-{}", std::process::id()));
-        fs::create_dir_all(&dir)?;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
         let mcap_hi = dir.join("10hz_hi.mcap");
         let mcap_lo = dir.join("10hz_lo.mcap");
         let mcap_comb = dir.join("combined_pressure.mcap");
@@ -1312,7 +1311,7 @@ mod tests {
             ],
         };
 
-        let report = evaluate_manifest(&manifest, &dir, 3.0, 0.0)?;
+        let report = evaluate_manifest(&manifest, dir, 3.0, 0.0)?;
         assert!(report.fixed_threshold_consistent);
         assert_eq!(report.embodiment_pairs.len(), 1);
         assert!((report.embodiment_pairs[0].embodiment_coeff - 0.80).abs() < 1e-9);
@@ -1334,7 +1333,7 @@ mod tests {
             assert!(body.starts_with("<svg "), "{name} missing <svg");
             assert!(body.trim_end().ends_with("</svg>"), "{name} missing </svg>");
         }
-        let _ = fs::remove_dir_all(&dir);
+        drop(temp);
         Ok(())
     }
 }

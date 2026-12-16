@@ -7,11 +7,18 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+capture-protocol = { workspace = true }
 evs-schema = { workspace = true }
+native-stream-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 mcap = { version = "=0.26.0", default-features = false }
+
+[dev-dependencies]
+native-recording = { workspace = true }
+native-replay = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mcap = { version = "=0.26.0", features = ["zstd"], default-features = false }

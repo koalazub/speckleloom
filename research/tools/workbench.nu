@@ -1,26 +1,15 @@
 #!/usr/bin/env nu
-# Generalised Nushell (0.116+) launcher for the native Rust speckle-analysis Research Workbench.
-#
-# Usage:
-#   nu --no-config-file tools/workbench.nu build [--open] [--out <path>] [--title <text>] [--edge <edge>] [--offset-ms <ms>] [...targets]
-#   nu --no-config-file tools/workbench.nu inspect <file.mcap> [--open] [--out-dir <dir>] [--edge <edge>] [--offset-ms <ms>]
-#   nu --no-config-file tools/workbench.nu sweep <manifest.json> [--open] [--out-dir <dir>]
-#   nu --no-config-file tools/workbench.nu sweep-template [out.json]
-#
-# Targets passed to `build` may be:
-#   - omitted              -> scans default captures dir (~/Movies/Prophesee Capture)
-#   - one directory        -> scans every *.mcap inside that directory
-#   - one .json file       -> runs `speckle-analysis sweep` into a unified HTML workbench
-#   - one or more *.mcap   -> aggregates those captures (optional `@edge[:offset_ms]` suffix)
-#
-# Optional per-directory alignment metadata may live in `<dir>/workbench.json`:
-#   { "title": "...", "align": { "file.mcap": { "edge": "falling", "offset_ms": 185 } } }
 
 const RESEARCH_DIR = (path self | path dirname | path dirname)
 const REC = ($RESEARCH_DIR | path join "target" "release" "speckle-analysis")
 
 def default-captures-dir []: nothing -> path {
-  $nu.home-dir | path join "Movies" "Prophesee Capture"
+  let injected = ($env | get --optional PROPHESEE_RESEARCH_CAPTURES_DIR)
+  if ($injected | is-not-empty) {
+    $injected | path expand
+  } else {
+    error make { msg: "no capture target supplied and PROPHESEE_RESEARCH_CAPTURES_DIR is not set" }
+  }
 }
 
 def resolve-out-dir [base_dir: path, explicit?: path]: nothing -> path {
@@ -102,17 +91,15 @@ def run-sweep-target [manifest: path, out_dir?: path, do_open: bool = false]: no
   }
 }
 
-# Build a unified single-file HTML Research Workbench from a folder, sweep manifest, or 1+ MCAP files.
 def "main build" [
-  --open                         # Open the generated HTML workbench in the system browser
-  --out: path                    # Explicit output HTML path
-  --rrd: path                    # Optional combined Rerun .rrd recording of every capture
-  --title: string                # Explicit workbench title
-  --edge: string = "rising"      # Default trigger edge (rising | falling | both)
-  --offset-ms: float = 0.0       # Default trigger alignment offset in milliseconds
-  ...targets: string             # Optional directory, .json sweep manifest, or 1+ .mcap capture specs
+  --open
+  --out: path
+  --rrd: path
+  --title: string
+  --edge: string = "rising"
+  --offset-ms: float = 0.0
+  ...targets: string
 ]: nothing -> nothing {
-  # Single .json manifest target routes directly into the research-aligned sweep workbench.
   if ($targets | length) == 1 {
     let single = ($targets | first | path expand)
     if ($single | path exists) and (($single | path type) == "file") and (($single | path parse | get extension) == "json") {
@@ -175,13 +162,12 @@ def "main build" [
   }
 }
 
-# Deep-dive one MCAP capture into a unified HTML workbench and live 2D Rerun .rrd recording.
 def "main inspect" [
-  file: path                     # Path to an MCAP capture
-  --open                         # Open the generated HTML workbench in the system browser
-  --out-dir: path                # Output directory (defaults to Rerun Analysis/ next to capture)
-  --edge: string = "rising"      # Trigger edge (rising | falling | both)
-  --offset-ms: float = 0.0       # Trigger alignment offset in milliseconds
+  file: path
+  --open
+  --out-dir: path
+  --edge: string = "rising"
+  --offset-ms: float = 0.0
 ]: nothing -> nothing {
   let expanded = ($file | path expand)
   if not ($expanded | path exists) {
@@ -197,18 +183,16 @@ def "main inspect" [
   }
 }
 
-# Run a calibration / piezo / drift-tolerance sweep JSON manifest into one HTML workbench + JSON summary.
 def "main sweep" [
-  manifest: path                 # Path to sweep JSON manifest
-  --open                         # Open the generated HTML workbench in the system browser
-  --out-dir: path                # Output directory (defaults to Rerun Analysis/ or manifest directory)
+  manifest: path
+  --open
+  --out-dir: path
 ]: nothing -> nothing {
   run-sweep-target $manifest $out_dir $open
 }
 
-# Write a starter JSON sweep manifest template.
 def "main sweep-template" [
-  out: path = "sweep.json"       # Output path for the template JSON file
+  out: path = "sweep.json"
 ]: nothing -> nothing {
   let expanded = ($out | path expand)
   mkdir ($expanded | path dirname)
@@ -217,5 +201,5 @@ def "main sweep-template" [
 }
 
 def main []: nothing -> nothing {
-  print "usage: nu --no-config-file tools/workbench.nu <build|inspect|sweep|sweep-template> [args...]"
+  print "usage: nu --no-config-file research/tools/workbench.nu <build|inspect|sweep|sweep-template> [args...]"
 }

@@ -117,6 +117,7 @@ pub enum SourceKind {
     Synthetic { params: SyntheticParams },
     RawFile { path: String, sha256: String },
     Camera { device: String },
+    Native { source_kind: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
