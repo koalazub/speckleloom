@@ -319,6 +319,44 @@ impl Display for BenchTransitionError {
 
 impl std::error::Error for BenchTransitionError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BenchStartFailure {
+    DiscoveryPanicked(String),
+    WorkerSpawnFailed(String),
+    UpdaterSpawnFailed(String),
+    InstallRejected(String),
+}
+
+impl BenchStartFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::DiscoveryPanicked(detail) => format!(
+                "Bench instrument discovery panicked: {detail}. Reconnect the USB hub and instruments, then choose Recheck USB."
+            ),
+            Self::WorkerSpawnFailed(error) => format!(
+                "The bench instrument worker could not start: {error}. Restart Prophesee Capture, then choose Recheck USB."
+            ),
+            Self::UpdaterSpawnFailed(error) => format!(
+                "The bench status updater could not start: {error}. Restart Prophesee Capture, then choose Recheck USB."
+            ),
+            Self::InstallRejected(error) => format!(
+                "The bench instrument state could not be installed: {error}. Restart Prophesee Capture, then choose Recheck USB."
+            ),
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    let message = if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else {
+        "unknown panic payload".into()
+    };
+    message.chars().take(256).collect()
+}
+
 pub enum BenchEvent {
     SetDesired(BenchDesired),
     SetSetup(BenchSetupDesired),
@@ -1289,6 +1327,98 @@ impl WorkerCaptureForwarder {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct BenchStartTestHooks {
+    pub(super) panic_message: Mutex<Option<String>>,
+    pub(super) use_links_start: AtomicBool,
+    pub(super) fail_worker_spawn: AtomicBool,
+    pub(super) fail_updater_spawn: AtomicBool,
+}
+
+struct BenchForwarderMonitor {
+    forwarder: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+impl Default for BenchForwarderMonitor {
+    fn default() -> Self {
+        Self {
+            forwarder: Mutex::new(None),
+        }
+    }
+}
+
+impl BenchForwarderMonitor {
+    fn install(&self, handle: thread::JoinHandle<()>) {
+        *self
+            .forwarder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(handle);
+    }
+
+    fn join(&self) {
+        let handle = self
+            .forwarder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    #[cfg(test)]
+    fn is_installed(&self) -> bool {
+        self.forwarder
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+}
+
+impl Drop for BenchForwarderMonitor {
+    fn drop(&mut self) {
+        let handle = self
+            .forwarder
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BenchForwarderContext {
+    lifecycle: Weak<Mutex<BenchLifecycle>>,
+    state_path: PathBuf,
+    forwarder: Arc<BenchForwarderMonitor>,
+    #[cfg(test)]
+    spawn_suppressed: Arc<AtomicBool>,
+    #[cfg(test)]
+    start_hooks: Arc<BenchStartTestHooks>,
+}
+
+impl BenchForwarderContext {
+    fn shared(&self) -> Option<BenchSharedArcs> {
+        let lifecycle = self.lifecycle.upgrade()?;
+        Some(BenchSharedArcs {
+            lifecycle,
+            state_path: self.state_path.clone(),
+            #[cfg(test)]
+            spawn_suppressed: Arc::clone(&self.spawn_suppressed),
+            #[cfg(test)]
+            start_hooks: Arc::clone(&self.start_hooks),
+            forwarder: Arc::clone(&self.forwarder),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct BenchSupervisor {
     pub(super) lifecycle: Arc<Mutex<BenchLifecycle>>,
@@ -1298,6 +1428,9 @@ pub struct BenchSupervisor {
     pub(super) next_arm_request_id: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) spawn_suppressed: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(super) start_hooks: Arc<BenchStartTestHooks>,
+    forwarder: Arc<BenchForwarderMonitor>,
 }
 
 impl BenchSupervisor {
@@ -1310,6 +1443,9 @@ impl BenchSupervisor {
             next_arm_request_id: Arc::new(AtomicU64::new(1)),
             #[cfg(test)]
             spawn_suppressed: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            start_hooks: Arc::new(BenchStartTestHooks::default()),
+            forwarder: Arc::new(BenchForwarderMonitor::default()),
         }
     }
 }
@@ -1320,6 +1456,9 @@ pub struct BenchSharedArcs {
     state_path: PathBuf,
     #[cfg(test)]
     spawn_suppressed: Arc<AtomicBool>,
+    #[cfg(test)]
+    start_hooks: Arc<BenchStartTestHooks>,
+    forwarder: Arc<BenchForwarderMonitor>,
 }
 
 impl BenchSharedArcs {
@@ -1590,6 +1729,137 @@ impl BenchSharedArcs {
         notifications.notify();
     }
 
+    fn fail_start(&self, failure: BenchStartFailure, notifications: &Arc<NotificationRegistry>) {
+        self.record_bench_event(BenchEvent::StartFailed(failure.message()), notifications);
+        notifications.notify();
+    }
+
+    fn forwarder_context(&self) -> BenchForwarderContext {
+        BenchForwarderContext {
+            lifecycle: Arc::downgrade(&self.lifecycle),
+            state_path: self.state_path.clone(),
+            forwarder: Arc::new(BenchForwarderMonitor::default()),
+            #[cfg(test)]
+            spawn_suppressed: Arc::clone(&self.spawn_suppressed),
+            #[cfg(test)]
+            start_hooks: Arc::clone(&self.start_hooks),
+        }
+    }
+
+    fn start_bench_instruments(
+        &self,
+    ) -> (
+        native_instruments::BenchInstruments,
+        Receiver<native_instruments::BenchInstrumentsUpdate>,
+    ) {
+        #[cfg(test)]
+        {
+            if let Some(message) = self
+                .start_hooks
+                .panic_message
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                panic!("{message}");
+            }
+            if self.start_hooks.use_links_start.load(Ordering::SeqCst) {
+                return native_instruments::BenchInstruments::start_with_links(None, None);
+            }
+        }
+        native_instruments::BenchInstruments::start()
+    }
+
+    fn spawn_update_forwarder(
+        &self,
+        receiver: Receiver<native_instruments::BenchInstrumentsUpdate>,
+        notifications: &Arc<NotificationRegistry>,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.start_hooks.fail_updater_spawn.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other(
+                "synthetic bench update forwarder spawn failure",
+            ));
+        }
+        let context = self.forwarder_context();
+        let forwarder_notifications = Arc::clone(notifications);
+        thread::Builder::new()
+            .name("bench-instruments-updates".to_owned())
+            .spawn(move || {
+                let mut capture_gate = WorkerCaptureForwarder::new();
+                while let Ok(update) = receiver.recv() {
+                    let Some(shared) = context.shared() else {
+                        break;
+                    };
+                    shared.record_bench_event(BenchEvent::UpdateObserved, &forwarder_notifications);
+                    if capture_gate.accepts_captures() {
+                        shared.record_bench_event(
+                            BenchEvent::CapturesChanged(update.captured),
+                            &forwarder_notifications,
+                        );
+                    }
+                    forwarder_notifications.notify();
+                }
+            })
+    }
+
+    fn spawn_start_worker(
+        &self,
+        notifications: Arc<NotificationRegistry>,
+    ) -> std::io::Result<thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.start_hooks.fail_worker_spawn.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other(
+                "synthetic bench start worker spawn failure",
+            ));
+        }
+        let shared = self.clone();
+        thread::Builder::new()
+            .name("bench-instruments-start".to_owned())
+            .spawn(move || shared.run_start(notifications))
+    }
+
+    fn run_start(self, notifications: Arc<NotificationRegistry>) {
+        if self.apply(BenchEvent::StartSpawned).is_err() {
+            return;
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.start_bench_instruments()
+        })) {
+            Ok((handle, receiver)) => {
+                let forwarder = match self.spawn_update_forwarder(receiver, &notifications) {
+                    Ok(forwarder) => forwarder,
+                    Err(error) => {
+                        drop(handle);
+                        self.fail_start(
+                            BenchStartFailure::UpdaterSpawnFailed(error.to_string()),
+                            &notifications,
+                        );
+                        return;
+                    }
+                };
+                self.forwarder.install(forwarder);
+                match self.apply(BenchEvent::StartInstalled(handle)) {
+                    Ok(effects) => {
+                        self.execute(effects, &notifications);
+                        notifications.notify();
+                    }
+                    Err(error) => {
+                        self.forwarder.join();
+                        self.fail_start(
+                            BenchStartFailure::InstallRejected(error.to_string()),
+                            &notifications,
+                        );
+                    }
+                }
+            }
+            Err(payload) => {
+                let detail = panic_payload_message(payload.as_ref());
+                self.fail_start(BenchStartFailure::DiscoveryPanicked(detail), &notifications);
+            }
+        }
+    }
+
     fn execute_spawn_start(&self, notifications: &Arc<NotificationRegistry>) {
         #[cfg(test)]
         if self.spawn_suppressed.load(Ordering::SeqCst) {
@@ -1597,80 +1867,13 @@ impl BenchSharedArcs {
             notifications.notify();
             return;
         }
-        let shared = self.clone();
-        let thread_notifications = Arc::clone(notifications);
-        let spawned = thread::Builder::new()
-            .name("bench-instruments-start".to_owned())
-            .spawn(move || {
-                match shared.apply(BenchEvent::StartSpawned) {
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-                let started = std::panic::catch_unwind(native_instruments::BenchInstruments::start);
-                match started {
-                    Ok((handle, receiver)) => {
-                        match shared.apply(BenchEvent::StartInstalled(handle)) {
-                            Ok(effects) => {
-                                shared.execute(effects, &thread_notifications);
-                                let forwarder_notifications = Arc::clone(&thread_notifications);
-                                let forwarder_shared = shared.clone();
-                                let forwarded = thread::Builder::new()
-                                    .name("bench-instruments-updates".to_owned())
-                                    .spawn(move || {
-                                        let mut capture_gate = WorkerCaptureForwarder::new();
-                                        while let Ok(update) = receiver.recv() {
-                                            forwarder_shared.record_bench_event(
-                                                BenchEvent::UpdateObserved,
-                                                &forwarder_notifications,
-                                            );
-                                            if capture_gate.accepts_captures() {
-                                                forwarder_shared.record_bench_event(
-                                                    BenchEvent::CapturesChanged(update.captured),
-                                                    &forwarder_notifications,
-                                                );
-                                            }
-                                            forwarder_notifications.notify();
-                                        }
-                                    });
-                                if forwarded.is_err() {
-                                    shared.record_bench_event(
-                                        BenchEvent::CommandFailed(
-                                            "The bench status updater could not start. Restart Prophesee Capture, then choose Recheck USB."
-                                                .to_owned(),
-                                        ),
-                                        &thread_notifications,
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                shared.record_bench_event(
-                                    BenchEvent::CommandFailed(error.to_string()),
-                                    &thread_notifications,
-                                );
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        shared.record_bench_event(
-                            BenchEvent::StartFailed(
-                                "Bench instrument discovery failed. Reconnect the USB hub and instruments, then choose Recheck USB."
-                                    .to_owned(),
-                            ),
-                            &thread_notifications,
-                        );
-                    }
-                }
-                thread_notifications.notify();
-            });
-        if spawned.is_err() {
-            self.record_bench_event(
-                BenchEvent::StartFailed(
-                    "The bench instrument worker could not start. Restart Prophesee Capture, then choose Recheck USB."
-                        .to_owned(),
-                ),
+        self.forwarder.join();
+        match self.spawn_start_worker(Arc::clone(notifications)) {
+            Ok(_) => {}
+            Err(error) => self.fail_start(
+                BenchStartFailure::WorkerSpawnFailed(error.to_string()),
                 notifications,
-            );
-            notifications.notify();
+            ),
         }
     }
 }
@@ -2150,7 +2353,49 @@ impl Supervisor {
             state_path: self.bench.state_path.clone(),
             #[cfg(test)]
             spawn_suppressed: Arc::clone(&self.bench.spawn_suppressed),
+            #[cfg(test)]
+            start_hooks: Arc::clone(&self.bench.start_hooks),
+            forwarder: Arc::clone(&self.bench.forwarder),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_bench_start_panic_for_test(&self, message: &str) {
+        *self
+            .bench
+            .start_hooks
+            .panic_message
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.to_owned());
+    }
+
+    #[cfg(test)]
+    pub(super) fn use_links_bench_start_for_test(&self) {
+        self.bench
+            .start_hooks
+            .use_links_start
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_bench_worker_spawn_for_test(&self) {
+        self.bench
+            .start_hooks
+            .fail_worker_spawn
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_bench_updater_spawn_for_test(&self) {
+        self.bench
+            .start_hooks
+            .fail_updater_spawn
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn bench_forwarder_installed_for_test(&self) -> bool {
+        self.bench.forwarder.is_installed()
     }
 
     pub(super) fn bench_record_event(&self, event: BenchEvent) {

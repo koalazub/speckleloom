@@ -199,8 +199,13 @@ enum WriterItem {
     Piezo(Arc<PiezoBatch>),
 }
 
+struct QueuedWriterItem {
+    item: WriterItem,
+    owned_bytes: usize,
+}
+
 struct SharedState {
-    pending: VecDeque<WriterItem>,
+    pending: VecDeque<QueuedWriterItem>,
     lifecycle: RecordingLifecycle,
     queue_bytes: usize,
     queue_batches: usize,
@@ -252,7 +257,7 @@ impl SharedState {
             > self.queue_capacity_bytes.saturating_sub(self.queue_bytes)
         {
             let error = format!(
-                "native MCAP recording overflow: batch needs {batch_bytes} bytes and {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
+                "native MCAP recording overflow: batch owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
                 self.queue_bytes, self.queue_capacity_bytes,
             );
             self.lifecycle.fail(FailureOrigin::Writer, error.clone());
@@ -264,7 +269,10 @@ impl SharedState {
         self.queue_batches += 1;
         self.queue_high_water_bytes = self.queue_high_water_bytes.max(self.queue_bytes);
         self.queue_high_water_batches = self.queue_high_water_batches.max(self.queue_batches);
-        self.pending.push_back(WriterItem::Camera(batch));
+        self.pending.push_back(QueuedWriterItem {
+            item: WriterItem::Camera(batch),
+            owned_bytes: batch_bytes,
+        });
         Ok(())
     }
 
@@ -290,7 +298,7 @@ impl SharedState {
             > self.queue_capacity_bytes.saturating_sub(self.queue_bytes)
         {
             let error = format!(
-                "native MCAP recording overflow: piezo batch needs {batch_bytes} bytes and {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
+                "native MCAP recording overflow: piezo batch owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
                 self.queue_bytes, self.queue_capacity_bytes,
             );
             self.lifecycle.fail(FailureOrigin::Writer, error.clone());
@@ -302,7 +310,10 @@ impl SharedState {
         self.queue_batches += 1;
         self.queue_high_water_bytes = self.queue_high_water_bytes.max(self.queue_bytes);
         self.queue_high_water_batches = self.queue_high_water_batches.max(self.queue_batches);
-        self.pending.push_back(WriterItem::Piezo(batch));
+        self.pending.push_back(QueuedWriterItem {
+            item: WriterItem::Piezo(batch),
+            owned_bytes: batch_bytes,
+        });
         Ok(())
     }
 
@@ -551,7 +562,9 @@ impl NativeRecorder {
             return Err("recording configuration leaves no room for a native batch".into());
         }
         let pending = VecDeque::with_capacity(queue_capacity_bytes / MIN_ADMITTED_BATCH_BYTES);
-        let queue_storage_bytes = pending.capacity() * size_of::<Arc<WriterItem>>();
+        let queue_storage_bytes = pending
+            .capacity()
+            .saturating_mul(size_of::<QueuedWriterItem>());
         let queue_capacity_bytes = queue_capacity_bytes
             .checked_sub(queue_storage_bytes)
             .filter(|capacity| *capacity >= MIN_ADMITTED_BATCH_BYTES)
@@ -926,12 +939,15 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
     let mut last_piezo_host_mono_ns = None;
     let mut worker_data_error = None;
     let mut last_progress = Instant::now();
-    while let Some(item) = next_item(&shared) {
+    while let Some(queued) = next_item(&shared) {
+        let QueuedWriterItem {
+            item,
+            owned_bytes: retained_bytes,
+        } = queued;
         let mut validation_error = None;
         let mut result = Ok(());
-        let retained_bytes = match item {
+        match item {
             WriterItem::Camera(batch) => {
-                let retained = batch_retained_bytes(&batch);
                 match validate_batch(
                     &batch,
                     &device,
@@ -968,10 +984,8 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
                         }
                     }
                 }
-                retained
             }
             WriterItem::Piezo(batch) => {
-                let retained = piezo_retained_bytes(&batch);
                 match validate_piezo_batch(&batch, last_piezo_device_us, last_piezo_host_mono_ns) {
                     Err(error) => validation_error = Some(error),
                     Ok(()) => {
@@ -993,9 +1007,8 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
                         }
                     }
                 }
-                retained
             }
-        };
+        }
         release_batch(&shared, retained_bytes);
         if let Some(error) = validation_error {
             worker_data_error = Some(error);
@@ -1657,7 +1670,7 @@ fn release_batch(shared: &Arc<SharedRecording>, retained_bytes: usize) {
     state.queue_batches = state.queue_batches.saturating_sub(1);
 }
 
-fn next_item(shared: &Arc<SharedRecording>) -> Option<WriterItem> {
+fn next_item(shared: &Arc<SharedRecording>) -> Option<QueuedWriterItem> {
     let mut state = lock_shared(shared);
     loop {
         if let Some(item) = state.pending.pop_front() {
@@ -1675,16 +1688,9 @@ fn next_item(shared: &Arc<SharedRecording>) -> Option<WriterItem> {
 
 fn discard_queued_batches(shared: &Arc<SharedRecording>) {
     let mut state = lock_shared(shared);
-    while let Some(item) = state.pending.pop_front() {
-        state.queue_bytes = state.queue_bytes.saturating_sub(item_retained_bytes(&item));
+    while let Some(queued) = state.pending.pop_front() {
+        state.queue_bytes = state.queue_bytes.saturating_sub(queued.owned_bytes);
         state.queue_batches = state.queue_batches.saturating_sub(1);
-    }
-}
-
-fn item_retained_bytes(item: &WriterItem) -> usize {
-    match item {
-        WriterItem::Camera(batch) => batch_retained_bytes(batch),
-        WriterItem::Piezo(batch) => piezo_retained_bytes(batch),
     }
 }
 
@@ -2155,6 +2161,57 @@ mod tests {
             &fixture.0.join("synthetic-burst.mcap"),
             event_count,
             &triggers,
+        );
+    }
+
+    #[test]
+    fn large_payload_batches_charge_owned_buffer_bytes_and_enforce_queue_budget() {
+        let fixture = RecordingFixture::new();
+        let recorder = fixture.start();
+        let shared = Arc::clone(&recorder.shared);
+        let mut state = lock_shared(&shared);
+        assert_eq!(
+            state.queue_storage_bytes,
+            state.pending.capacity() * size_of::<QueuedWriterItem>()
+        );
+        let batch = burst_batch(0, MAX_NATIVE_BATCH_EVENTS, 1);
+        let expected_batch_bytes = batch.retained_bytes() + 2 * size_of::<usize>();
+        let trigger = batch.triggers[0];
+        assert!(expected_batch_bytes > 2 * 1024 * 1024);
+        state.admit_batch(batch).unwrap();
+        assert_eq!(state.queue_bytes, expected_batch_bytes);
+        assert_eq!(state.queue_high_water_bytes, expected_batch_bytes);
+        assert_eq!(state.pending.len(), 1);
+        let peak = state.snapshot();
+        assert!(peak.retained_bytes <= peak.retained_limit_bytes);
+        let remaining = state.queue_capacity_bytes - state.queue_bytes;
+        let next_event = event(MAX_NATIVE_BATCH_EVENTS as u64);
+        let mut events = Vec::with_capacity(remaining / size_of::<NativeEvent>() + 1);
+        events.push(next_event);
+        let oversized = Arc::new(NativeBatch {
+            events,
+            triggers: Vec::new(),
+            sensor_clock_us: next_event.t_us,
+            received_at: Instant::now(),
+            health: None,
+        });
+        let failure = state.admit_batch(oversized).unwrap_err();
+        assert!(failure.contains("overflow"), "{failure}");
+        assert!(failure.contains("bytes"), "{failure}");
+        assert_eq!(state.phase(), NativeRecordingPhase::Failed);
+        assert!(state.snapshot().retained_bytes <= MAX_NATIVE_RECORDING_BYTES);
+        drop(state);
+        let finalization = recorder.finalize();
+        assert_eq!(finalization.result.unwrap_err().to_string(), failure);
+        assert_eq!(
+            finalization.stats.events_written,
+            MAX_NATIVE_BATCH_EVENTS as u64
+        );
+        assert_eq!(finalization.stats.queue_bytes, 0);
+        assert_readback(
+            &fixture.0.join("synthetic-burst.mcap"),
+            MAX_NATIVE_BATCH_EVENTS as u64,
+            &[trigger],
         );
     }
 

@@ -231,6 +231,33 @@ pub(super) enum FailurePublication {
     Reported,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OutputFailure {
+    Write {
+        detail: String,
+    },
+    Report {
+        category: String,
+        message: String,
+        reason: String,
+    },
+}
+
+impl OutputFailure {
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Write { detail } => format!("native protocol output failed: {detail}"),
+            Self::Report {
+                category,
+                message,
+                reason,
+            } => format!(
+                "native protocol output failed: could not publish {category} error because {reason}; undelivered error: {message}"
+            ),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct OutputState {
     pub(super) critical: VecDeque<Vec<u8>>,
@@ -239,7 +266,7 @@ pub(super) struct OutputState {
     pub(super) frame: Option<Vec<u8>>,
     piezo: Option<Vec<u8>>,
     terminal: Option<Vec<u8>>,
-    output_error: Option<String>,
+    output_failure: Option<OutputFailure>,
     drain_deadline: Option<Instant>,
     lifecycle: QueueLifecycle,
 }
@@ -290,24 +317,28 @@ impl OutputBus {
         }
     }
 
-    pub(super) fn output_failed(&self, error: String) {
+    pub(super) fn fail_output(&self, failure: OutputFailure) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.output_error.get_or_insert(error);
+        state.output_failure.get_or_insert(failure);
         state.lifecycle = QueueLifecycle::Closed;
         self.changed.notify_all();
         drop(state);
         self.wake_session();
     }
 
-    pub(super) fn output_error(&self) -> Option<String> {
+    pub(super) fn output_failure(&self) -> Option<OutputFailure> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .output_error
+            .output_failure
             .clone()
+    }
+
+    pub(super) fn output_error(&self) -> Option<String> {
+        self.output_failure().map(|failure| failure.message())
     }
 
     fn write_deadline(&self, initial: Instant) -> Instant {
@@ -595,8 +626,15 @@ pub(super) fn enum_metadata_name(value: impl std::fmt::Debug) -> String {
 
 pub(super) fn publish_error(bus: &OutputBus, category: &str, message: &str) {
     let bounded = message.chars().take(512).collect::<String>();
-    let _ = bus.publish_critical(error_packet(category, &bounded));
-    bus.force_diagnostics();
+    if let Err(reason) = bus.publish_critical(error_packet(category, &bounded)) {
+        bus.fail_output(OutputFailure::Report {
+            category: category.to_owned(),
+            message: bounded,
+            reason,
+        });
+    } else {
+        bus.force_diagnostics();
+    }
 }
 
 pub(super) fn publish_configuration_state(
@@ -732,7 +770,9 @@ pub(super) fn output_writer(
             Ok(())
         })();
         if let Err(error) = &result {
-            bus.output_failed(format!("native protocol output failed: {error}"));
+            bus.fail_output(OutputFailure::Write {
+                detail: error.to_string(),
+            });
         }
         result
     })
@@ -803,4 +843,96 @@ pub(super) fn diagnostics_packet(
             samples_received: stats.piezo.samples_received,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_error_on_closed_output_latches_fail_closed_report() {
+        let bus = OutputBus::default();
+        bus.close();
+        publish_error(&bus, "recording_stop", "stop failed");
+        let failure = bus.output_failure().expect("typed output failure");
+        match &failure {
+            OutputFailure::Report {
+                category,
+                message,
+                reason,
+            } => {
+                assert_eq!(category, "recording_stop");
+                assert_eq!(message, "stop failed");
+                assert!(reason.contains("closed"), "{reason}");
+            }
+            other => panic!("unexpected output failure {other:?}"),
+        }
+        let error = bus.output_error().expect("operator-visible output error");
+        assert!(error.contains("recording_stop"), "{error}");
+        assert!(error.contains("stop failed"), "{error}");
+        assert_eq!(
+            bus.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lifecycle,
+            QueueLifecycle::Closed
+        );
+        assert!(bus.publish_critical(vec![1, 2, 3, 4, 5, 6, 7, 8]).is_err());
+    }
+
+    #[test]
+    fn publish_error_on_saturated_output_fails_closed_and_preserves_first_cause() {
+        let bus = OutputBus::default();
+        for _ in 0..crate::OUTPUT_CONTROL_LIMIT {
+            bus.publish_critical(vec![1]).unwrap();
+        }
+        publish_error(&bus, "visualization", "rerun stopped");
+        let failure = bus.output_failure().expect("typed output failure");
+        match &failure {
+            OutputFailure::Report {
+                category,
+                message,
+                reason,
+            } => {
+                assert_eq!(category, "visualization");
+                assert_eq!(message, "rerun stopped");
+                assert!(reason.contains("queue is full"), "{reason}");
+            }
+            other => panic!("unexpected output failure {other:?}"),
+        }
+        assert_eq!(
+            bus.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lifecycle,
+            QueueLifecycle::Closed
+        );
+        publish_error(&bus, "recording_stop", "later failure");
+        assert_eq!(bus.output_failure(), Some(failure));
+    }
+
+    #[test]
+    fn broken_output_write_failure_stays_latched_when_reporting_fails() {
+        let bus = OutputBus::default();
+        bus.fail_output(OutputFailure::Write {
+            detail: "broken pipe".into(),
+        });
+        publish_error(&bus, "recording_stop", "stop failed");
+        let failure = bus.output_failure().expect("typed output failure");
+        assert_eq!(
+            failure,
+            OutputFailure::Write {
+                detail: "broken pipe".into()
+            }
+        );
+        let error = bus.output_error().expect("operator-visible output error");
+        assert!(error.contains("broken pipe"), "{error}");
+        assert_eq!(
+            bus.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lifecycle,
+            QueueLifecycle::Closed
+        );
+    }
 }

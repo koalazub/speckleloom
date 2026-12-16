@@ -171,6 +171,7 @@ pub struct ReaderState {
     error: Option<String>,
     pub(super) diagnostics: Option<Diagnostics>,
     diagnostics_tag: Option<(u64, u64)>,
+    terminal_recording_failure_generation: Option<u64>,
     device_capabilities: Option<Evk4DeviceCapabilities>,
     configuration_state: Option<ConfigurationState>,
     replay_analysis_ready: Option<ReplayAnalysisReady>,
@@ -223,19 +224,25 @@ pub fn accept_worker_diagnostics(state: &mut ReaderState, diagnostics: Diagnosti
         }
         state.diagnostics_tag = Some((generation, sequence));
     }
-    let prior = state.diagnostics.as_ref().map(|value| &value.recording);
-    let prior_terminal_failure = prior.is_some_and(|recording| {
-        recording.phase == Some(capture_protocol::wire::RecordingPhase::Failed)
-            && !recording.retry_allowed()
-    });
     let reports_failure =
         diagnostics.recording.phase == Some(capture_protocol::wire::RecordingPhase::Failed);
-    if !prior_terminal_failure || reports_failure {
-        state.diagnostics = Some(diagnostics);
-        true
-    } else {
-        false
+    let terminal_failure = reports_failure && !diagnostics.recording.retry_allowed();
+    if let Some(failure_generation) = state.terminal_recording_failure_generation
+        && generation <= failure_generation
+        && !reports_failure
+    {
+        return false;
     }
+    if terminal_failure {
+        state.terminal_recording_failure_generation = Some(generation);
+    } else if state
+        .terminal_recording_failure_generation
+        .is_some_and(|failure_generation| generation > failure_generation)
+    {
+        state.terminal_recording_failure_generation = None;
+    }
+    state.diagnostics = Some(diagnostics);
+    true
 }
 
 pub fn append_limited(target: &mut String, value: &str) {

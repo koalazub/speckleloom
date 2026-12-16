@@ -2607,6 +2607,62 @@ fn reader_accepts_retry_after_rejected_start_but_not_after_incomplete_failure() 
 }
 
 #[test]
+fn reader_accepts_healthy_higher_generation_after_terminal_recording_failure() {
+    let mut reader = ReaderState::default();
+    let mut failed = diagnostics_with_recording_phase(Some(RecordingPhase::Failed));
+    failed.session_generation = 73;
+    failed.diagnostic_sequence = 1;
+    failed.recording.outcome = capture_protocol::wire::RecordingOutcome::FailedIncomplete;
+    failed.recording.error = Some("terminal recording failure".into());
+    assert!(accept_worker_diagnostics(&mut reader, failed));
+
+    let mut stale_same_session = diagnostics_with_recording_phase(Some(RecordingPhase::Idle));
+    stale_same_session.session_generation = 73;
+    stale_same_session.diagnostic_sequence = 2;
+    assert!(!accept_worker_diagnostics(&mut reader, stale_same_session));
+    assert_eq!(
+        reader
+            .diagnostics
+            .as_ref()
+            .and_then(|value| value.recording.phase),
+        Some(RecordingPhase::Failed)
+    );
+
+    let mut healthy = diagnostics_with_recording_phase(Some(RecordingPhase::Recording));
+    healthy.session_generation = 74;
+    healthy.diagnostic_sequence = 1;
+    healthy.acquisition.total_events = Some(42);
+    healthy.acquisition.total_rate_hz = Some(1234.5);
+    assert!(accept_worker_diagnostics(&mut reader, healthy));
+    let accepted = reader
+        .diagnostics
+        .as_ref()
+        .expect("healthy session diagnostics");
+    assert_eq!(accepted.session_generation, 74);
+    assert_eq!(accepted.recording.phase, Some(RecordingPhase::Recording));
+    assert_eq!(accepted.acquisition.total_events, Some(42));
+    assert_eq!(accepted.acquisition.total_rate_hz, Some(1234.5));
+
+    let mut healthy_next = diagnostics_with_recording_phase(Some(RecordingPhase::Idle));
+    healthy_next.session_generation = 74;
+    healthy_next.diagnostic_sequence = 2;
+    healthy_next.acquisition.total_events = Some(84);
+    assert!(accept_worker_diagnostics(&mut reader, healthy_next));
+    let accepted = reader
+        .diagnostics
+        .as_ref()
+        .expect("later healthy diagnostics");
+    assert_eq!(accepted.recording.phase, Some(RecordingPhase::Idle));
+    assert_eq!(accepted.acquisition.total_events, Some(84));
+
+    let mut stale_sequence = diagnostics_with_recording_phase(Some(RecordingPhase::Recording));
+    stale_sequence.session_generation = 73;
+    stale_sequence.diagnostic_sequence = 99;
+    assert!(!accept_worker_diagnostics(&mut reader, stale_sequence));
+    assert_eq!(reader.diagnostics.as_ref().unwrap().session_generation, 74);
+}
+
+#[test]
 fn idle_error_unlocks_recording_context_without_clearing_the_visible_failure() {
     let mut snapshot = Snapshot {
         phase: Phase::Running,
@@ -3054,6 +3110,50 @@ fn scripted_scope_link_failing_first_off_then_succeeding() -> ScriptedInstrument
     ])
 }
 
+fn wait_for_bench_failure_message(supervisor: &Supervisor) -> String {
+    let subscription = supervisor.subscribe();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        {
+            let lifecycle = supervisor
+                .bench
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let BenchLifecycle::Failed { message, .. } = &*lifecycle {
+                return message.clone();
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            subscription.wait_timeout(remaining),
+            "timed out waiting for bench lifecycle failure"
+        );
+    }
+}
+
+fn wait_for_bench_active(supervisor: &Supervisor) {
+    let subscription = supervisor.subscribe();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if matches!(
+            &*supervisor
+                .bench
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            BenchLifecycle::Active { .. }
+        ) {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            subscription.wait_timeout(remaining),
+            "timed out waiting for bench lifecycle activation"
+        );
+    }
+}
+
 fn wait_for_bench_failed(supervisor: &Supervisor) {
     loop {
         let bench = {
@@ -3165,6 +3265,103 @@ fn wait_for_bench_darkened(supervisor: &Supervisor) {
         drop(guard);
         supervisor.bench_record_event(BenchEvent::UpdateObserved);
     }
+}
+
+#[test]
+fn bench_start_panic_captures_payload_in_failed_lifecycle() {
+    let supervisor = Supervisor::new();
+    supervisor.inject_bench_start_panic_for_test("synthetic discovery panic");
+    supervisor.set_bench_displays_required(true);
+    let message = wait_for_bench_failure_message(&supervisor);
+    assert!(message.contains("panicked"), "{message}");
+    assert!(message.contains("synthetic discovery panic"), "{message}");
+    let state = supervisor.bench_state();
+    match state.wavegen_display {
+        native_instruments::InstrumentDisplayState::Failed { message } => {
+            assert!(message.contains("synthetic discovery panic"), "{message}");
+        }
+        other => panic!("expected failed wavegen display, got {other:?}"),
+    }
+    match state.scope_display {
+        native_instruments::InstrumentDisplayState::Failed { message } => {
+            assert!(message.contains("synthetic discovery panic"), "{message}");
+        }
+        other => panic!("expected failed scope display, got {other:?}"),
+    }
+}
+
+#[test]
+fn bench_start_worker_spawn_failure_enters_failed_lifecycle_once() {
+    let supervisor = Supervisor::new();
+    supervisor.fail_bench_worker_spawn_for_test();
+    supervisor.set_bench_displays_required(true);
+    let message = wait_for_bench_failure_message(&supervisor);
+    assert!(
+        message.contains("bench instrument worker could not start"),
+        "{message}"
+    );
+    assert!(
+        message.contains("synthetic bench start worker spawn failure"),
+        "{message}"
+    );
+    assert!(!supervisor.bench_forwarder_installed_for_test());
+    let lifecycle = supervisor
+        .bench
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*lifecycle {
+        BenchLifecycle::Failed {
+            desired,
+            arm_submission,
+            ..
+        } => {
+            assert_eq!(*desired, BenchDesired::On);
+            assert_eq!(*arm_submission, BenchArmSubmission::Idle);
+        }
+        other => panic!(
+            "expected failed bench lifecycle, got {}",
+            other.state_name()
+        ),
+    }
+}
+
+#[test]
+fn bench_updater_spawn_failure_fails_lifecycle_and_stops_worker() {
+    let supervisor = Supervisor::new();
+    supervisor.use_links_bench_start_for_test();
+    supervisor.fail_bench_updater_spawn_for_test();
+    supervisor.set_bench_displays_required(true);
+    let message = wait_for_bench_failure_message(&supervisor);
+    assert!(
+        message.contains("bench status updater could not start"),
+        "{message}"
+    );
+    assert!(
+        message.contains("synthetic bench update forwarder spawn failure"),
+        "{message}"
+    );
+    assert!(!supervisor.bench_forwarder_installed_for_test());
+    let lifecycle = supervisor
+        .bench
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(
+        matches!(&*lifecycle, BenchLifecycle::Failed { .. }),
+        "expected failed bench lifecycle, got {}",
+        lifecycle.state_name()
+    );
+}
+
+#[test]
+fn bench_start_with_links_installs_forwarder_and_joins_it_on_drop() {
+    let supervisor = Supervisor::new();
+    supervisor.use_links_bench_start_for_test();
+    supervisor.set_bench_displays_required(true);
+    wait_for_bench_active(&supervisor);
+    assert!(supervisor.bench_forwarder_installed_for_test());
+    drop(supervisor);
 }
 
 #[test]
