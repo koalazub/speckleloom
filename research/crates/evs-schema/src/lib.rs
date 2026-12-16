@@ -255,8 +255,16 @@ mod tests {
     }
 
     #[test]
-    fn validates_good_metadata() {
+    fn validates_metadata_and_rejects_blank_trial_id() {
         assert!(good_meta().validate().is_ok());
+        for trial_id in ["", "  \t"] {
+            let mut meta = good_meta();
+            meta.trial_id = trial_id.into();
+            assert!(matches!(
+                meta.validate(),
+                Err(MetaError::Invalid("trial_id must be non-empty"))
+            ));
+        }
     }
 
     #[test]
@@ -272,25 +280,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_trial_id() {
-        let mut m = good_meta();
-        m.trial_id = "  ".into();
-        assert!(m.validate().is_err());
-    }
-
-    #[test]
-    fn serde_roundtrip_enums_are_stable() {
-        let m = good_meta();
-        let json = serde_json::to_string(&m).unwrap();
-        let back: TrialMeta = serde_json::from_str(&json).unwrap();
-        assert_eq!(m, back);
-        assert_eq!(
-            serde_json::to_string(&ReferenceChannel::ExternalTrigger).unwrap(),
-            "\"external-trigger\""
-        );
-        assert_eq!(
-            serde_json::to_string(&LoadingMode::Shear).unwrap(),
-            "\"shear\""
-        );
+    fn serde_wire_names_are_stable() {
+        for (reference, expected) in [
+            (ReferenceChannel::ExternalTrigger, "\"external-trigger\""),
+            (ReferenceChannel::CorrelationProxy, "\"correlation-proxy\""),
+            (ReferenceChannel::DenseFrames, "\"dense-frames\""),
+        ] {
+            assert_eq!(serde_json::to_string(&reference).unwrap(), expected);
+        }
+        for (mode, expected) in [
+            (LoadingMode::Pressure, "\"pressure\""),
+            (LoadingMode::Shear, "\"shear\""),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), expected);
+        }
     }
 }

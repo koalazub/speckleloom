@@ -1443,12 +1443,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_workbench_html_emits_self_contained_document() -> Result<()> {
+    fn write_workbench_html_embeds_escaped_payload_and_self_contained_document() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let out = dir.path().join("workbench.html");
+        let title = "Unit <Workbench> & \"Probe\"";
+        let label = "unit-pressure </script><script>alert(1)</script>";
         let cap = CaptureDossier {
             id: "cap-0".to_owned(),
-            label: "unit-pressure".to_owned(),
+            label: label.to_owned(),
             file: "unit-pressure.mcap".to_owned(),
             n_events: 100_000,
             duration_s: 2.0,
@@ -1483,13 +1485,40 @@ mod tests {
             svg_circuit_disp: "<svg></svg>".to_owned(),
             svg_cusum_sweep: "<svg></svg>".to_owned(),
         };
-        write_workbench_html(&out, "Unit Workbench", "", false, vec![cap], None)?;
+        write_workbench_html(&out, title, "subtitle", true, vec![cap], None)?;
         let body = fs::read_to_string(&out)?;
-        assert!(body.starts_with("<!DOCTYPE html>"));
-        assert!(body.contains("Unit Workbench"));
-        assert!(body.contains("unit-pressure"));
-        assert!(!body.contains("Pure Rust"));
-        assert!(!body.contains("Native Rust"));
+        assert!(body.starts_with("<!DOCTYPE html>\n<html lang=\"en\">"));
+        assert!(body.trim_end().ends_with("</html>"));
+        assert!(body.contains("<meta charset=\"utf-8\">"));
+        assert!(body.contains("<title>Unit &lt;Workbench&gt; &amp; &quot;Probe&quot;</title>"));
+        assert!(!body.contains("<title>Unit <Workbench>"));
+        assert!(!body.contains("<link"));
+        assert!(!body.contains(" src="));
+        assert!(!body.contains("http://"));
+        assert!(!body.contains("https://"));
+        assert_eq!(body.matches("</script>").count(), 2);
+        let marker = "<script id=\"wb-data\" type=\"application/json\">";
+        let payload_start = body.find(marker).expect("workbench data script") + marker.len();
+        let payload_end = payload_start
+            + body[payload_start..]
+                .find("</script>")
+                .expect("workbench data script end");
+        let payload_text = &body[payload_start..payload_end];
+        assert!(!payload_text.contains("</script>"));
+        assert!(payload_text.contains("<\\/script>"));
+        let payload: serde_json::Value = serde_json::from_str(payload_text)?;
+        assert_eq!(payload["title"], title);
+        assert_eq!(payload["subtitle"], "subtitle");
+        assert_eq!(payload["calibrated"], true);
+        assert_eq!(payload["captures"][0]["id"], "cap-0");
+        assert_eq!(payload["captures"][0]["label"], label);
+        assert_eq!(payload["captures"][0]["file"], "unit-pressure.mcap");
+        assert_eq!(payload["captures"][0]["n_events"], 100_000);
+        assert_eq!(payload["captures"][0]["svg_g2"], "<svg></svg>");
+        assert!(payload["sweep"].is_null());
+        assert!(body.contains("JSON.parse(document.getElementById(\"wb-data\").textContent)"));
+        assert!(body.contains("const CAPS = DATA.captures || [];"));
+        assert!(body.contains("<section id=\"wb-stage\" aria-live=\"polite\"></section>"));
         drop(dir);
         Ok(())
     }

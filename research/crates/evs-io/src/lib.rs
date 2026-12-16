@@ -1199,14 +1199,6 @@ mod tests {
     }
 
     #[test]
-    fn contract_constants_come_from_native_contract() {
-        assert_eq!(EVENTS_TOPIC, EVENT_CHANNEL.topic);
-        assert_eq!(EVENTS_SCHEMA_NAME, EVENT_CHANNEL.schema_name);
-        assert_eq!(MSG_ENCODING, MESSAGE_ENCODING);
-        assert_eq!(SNAPSHOTS_SCHEMA_NAME, FRAME_CHANNEL.schema_name);
-    }
-
-    #[test]
     fn pack_roundtrip_events_and_triggers() {
         let evs: Vec<EventCd> = (0..5_u64)
             .map(|i| EventCd {

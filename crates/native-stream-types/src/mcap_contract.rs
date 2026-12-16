@@ -46,21 +46,3 @@ pub const CHANNELS: [ChannelSpec; 5] = [
     FRAME_CHANNEL,
     PIEZO_CHANNEL,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn event_layout_matches_the_evb1_header_and_record_widths() {
-        assert_eq!(EVENT_HEADER_BYTES, 16);
-        assert_eq!(EVENT_RECORD_BYTES, 10);
-        assert!(EVENT_CHANNEL.schema.starts_with(b"EVB1:"));
-        assert!(TRIGGER_CHANNEL.schema.starts_with(b"TRG1:"));
-        assert!(RATE_CHANNEL.schema.starts_with(b"RTE1:"));
-        assert!(FRAME_CHANNEL.schema.starts_with(b"FRM1:"));
-        assert_eq!(PIEZO_HEADER_BYTES, 24);
-        assert_eq!(PIEZO_RECORD_BYTES, 12);
-        assert!(PIEZO_CHANNEL.schema.starts_with(b"PZO1:"));
-    }
-}

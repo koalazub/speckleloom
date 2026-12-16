@@ -1169,7 +1169,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_pattern_svgs_generates_valid_self_contained_svgs() -> Result<()> {
+    fn write_pattern_svgs_renders_geometry_content_and_escapes_title() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let geo = SensorGeometry {
@@ -1185,10 +1185,12 @@ mod tests {
                 polarity: k % 3 != 0,
             });
         }
+        let title = "coherence <probe> & grain";
+        let escaped_title = "coherence &lt;probe&gt; &amp; grain";
         write_pattern_svgs(
             dir,
             &PatternVizInput {
-                title: "unit-test",
+                title,
                 events: &events,
                 geometry: geo,
                 anchors_us: &[200_000],
@@ -1196,15 +1198,58 @@ mod tests {
                 coinc_alarms: &[],
             },
         )?;
-        for name in [
-            "pattern-timeline.svg",
-            "pattern-spatial.svg",
-            "pattern-kymograph.svg",
-        ] {
-            let body = fs::read_to_string(dir.join(name))?;
-            assert!(body.starts_with("<svg "), "{name} missing <svg");
-            assert!(body.trim_end().ends_with("</svg>"), "{name} missing </svg>");
-        }
+
+        let timeline = fs::read_to_string(dir.join("pattern-timeline.svg"))?;
+        assert!(timeline.starts_with("<svg "));
+        assert!(timeline.trim_end().ends_with("</svg>"));
+        assert!(timeline.contains(escaped_title));
+        assert!(timeline.contains("Event Timeline &amp; Polarity Coherence (0.80 s)"));
+        assert!(timeline.contains("A. Event Rate Decomposition (Mev/s)"));
+        assert!(timeline.contains(
+            "B. Instantaneous Polarity Coherence P(same_pol) &amp; Detector Alarm Activity"
+        ));
+        assert_eq!(timeline.matches("<polyline ").count(), 5);
+        assert_eq!(timeline.matches("<polygon ").count(), 2);
+        assert!(!timeline.contains("<probe>"));
+
+        let spatial = fs::read_to_string(dir.join("pattern-spatial.svg"))?;
+        assert!(spatial.starts_with("<svg "));
+        assert!(spatial.trim_end().ends_with("</svg>"));
+        assert!(spatial.contains(escaped_title));
+        assert!(spatial.contains("320×240"));
+        assert!(spatial.contains("centroid (160, 120)"));
+        assert!(spatial.contains("A. Log Event Density (Full Frame)"));
+        assert!(spatial.contains("B. Spatial Polarity Coherence P(same_pol)"));
+        assert!(spatial.contains("C. Speckle Grains (160×160 px, 4 ms)"));
+        assert_eq!(spatial.matches("<image ").count(), 3);
+        assert_eq!(spatial.matches("href=").count(), 3);
+        assert_eq!(
+            spatial
+                .matches("href=\"data:image/png;base64,iVBORw0KGgo")
+                .count(),
+            3
+        );
+        assert!(!spatial.contains("<probe>"));
+
+        let kymograph = fs::read_to_string(dir.join("pattern-kymograph.svg"))?;
+        assert!(kymograph.starts_with("<svg "));
+        assert!(kymograph.trim_end().ends_with("</svg>"));
+        assert!(kymograph.contains(escaped_title));
+        assert!(kymograph.contains("Space-Time Kymographs (t = 0.135 s + 400 ms)"));
+        assert!(kymograph.contains("y = 120 ± 4 px"));
+        assert!(kymograph.contains("x = 160 ± 4 px"));
+        assert!(kymograph.contains("ON events"));
+        assert!(kymograph.contains("OFF events"));
+        assert!(kymograph.contains("Trigger anchor"));
+        assert_eq!(kymograph.matches("<image ").count(), 2);
+        assert_eq!(kymograph.matches("href=").count(), 2);
+        assert_eq!(
+            kymograph
+                .matches("href=\"data:image/png;base64,iVBORw0KGgo")
+                .count(),
+            2
+        );
+        assert!(!kymograph.contains("<probe>"));
         drop(temp);
         Ok(())
     }

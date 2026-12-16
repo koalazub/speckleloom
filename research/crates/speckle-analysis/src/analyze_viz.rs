@@ -1517,10 +1517,12 @@ mod tests {
     }
 
     #[test]
-    fn write_analysis_svgs_creates_valid_svg_bundle() -> Result<()> {
+    fn write_analysis_svgs_renders_metrics_and_escapes_title() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let sum = sample_summary();
+        let title = "quiet <burst> & probe";
+        let escaped_title = "quiet &lt;burst&gt; &amp; probe";
         let g2 = SpatialCoincidenceResult {
             dt_us: 500,
             sampled_events: 100,
@@ -1569,7 +1571,7 @@ mod tests {
         write_analysis_svgs(
             dir,
             &SvgBundleInput {
-                title: "unit-test",
+                title,
                 quiet_sum: &sum,
                 burst_sum: Some(&sum),
                 quiet_g2: &g2,
@@ -1582,15 +1584,50 @@ mod tests {
                 best_coinc_far_hz: Some(0.0),
             },
         )?;
-        for name in [
-            "speckle-g2.svg",
-            "cusum-support-sweep.svg",
-            "circuit-and-dispersion.svg",
-        ] {
-            let body = fs::read_to_string(dir.join(name))?;
-            assert!(body.starts_with("<svg "), "{name} missing <svg header");
-            assert!(body.trim_end().ends_with("</svg>"), "{name} missing </svg>");
-        }
+        let g2_svg = fs::read_to_string(dir.join("speckle-g2.svg"))?;
+        assert!(g2_svg.starts_with("<svg "));
+        assert!(g2_svg.trim_end().ends_with("</svg>"));
+        assert!(g2_svg.contains(escaped_title));
+        assert!(g2_svg.contains("Spatial Coincidence g^(2)(r; Δt = 500 µs)"));
+        assert!(g2_svg.contains("B. Active Burst Window (100 ms)"));
+        assert!(g2_svg.contains("r_half = 1.40 px"));
+        assert_eq!(g2_svg.matches("<polyline ").count(), 6);
+        assert_eq!(g2_svg.matches("<circle ").count(), 4);
+        assert!(!g2_svg.contains("<burst>"));
+        assert!(!g2_svg.contains("NaN"));
+        assert!(!g2_svg.contains("inf"));
+
+        let sweep_svg = fs::read_to_string(dir.join("cusum-support-sweep.svg"))?;
+        assert!(sweep_svg.starts_with("<svg "));
+        assert!(sweep_svg.trim_end().ends_with("</svg>"));
+        assert!(sweep_svg.contains(escaped_title));
+        assert!(sweep_svg.contains("Detector Scaling Across Spatial Support w"));
+        assert!(sweep_svg.contains("A. Quiet False-Alarm Rate (alarms/s, log scale)"));
+        assert!(sweep_svg.contains("B. Median Unbinned Latency (ms, log scale)"));
+        assert!(sweep_svg.contains("Coinc (w=64): 0.0/s"));
+        assert!(sweep_svg.contains("Coinc (w=64): 0.93ms"));
+        assert!(!sweep_svg.contains("<burst>"));
+        assert!(!sweep_svg.contains("NaN"));
+        assert!(!sweep_svg.contains("inf"));
+
+        let circuit_svg = fs::read_to_string(dir.join("circuit-and-dispersion.svg"))?;
+        assert!(circuit_svg.starts_with("<svg "));
+        assert!(circuit_svg.trim_end().ends_with("</svg>"));
+        assert!(circuit_svg.contains(escaped_title));
+        assert!(circuit_svg.contains("Pixel Renewal Signature &amp; Count Dispersion F(w)"));
+        assert!(circuit_svg.contains("A. Single-Pixel Renewal &amp; Polarity Signature"));
+        assert!(circuit_svg.contains("B. Quiet Count Dispersion F(w, 10 ms)"));
+        assert!(circuit_svg.contains(">ON fraction<"));
+        assert!(circuit_svg.contains(">P(same_pol)<"));
+        assert!(circuit_svg.contains(">Shinomoto Lv<"));
+        assert!(circuit_svg.contains(">0.52<"));
+        assert!(circuit_svg.contains(">0.20<"));
+        assert!(circuit_svg.contains(">1.20<"));
+        assert_eq!(circuit_svg.matches("<polyline ").count(), 2);
+        assert_eq!(circuit_svg.matches("<circle ").count(), 1);
+        assert!(!circuit_svg.contains("<burst>"));
+        assert!(!circuit_svg.contains("NaN"));
+        assert!(!circuit_svg.contains("inf"));
         drop(temp);
         Ok(())
     }
