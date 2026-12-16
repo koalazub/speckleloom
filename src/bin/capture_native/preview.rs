@@ -4,7 +4,7 @@ use std::{
 };
 
 use capture_protocol_core::{configuration, wire};
-use native_preview::{LatestSlot, NativePreview, RetainedBytes};
+use native_preview::{LatestSlot, NativePreview, PreviewFrameBuffer, RetainedBytes};
 use native_stream_types::NativeBatch;
 
 use super::{
@@ -142,6 +142,7 @@ pub(super) fn preview_worker(
         }
     };
     let mut preview = initial;
+    let mut frame_buffer = PreviewFrameBuffer::new();
     let mut generation = None;
     let mut display_policy = None::<native_display_policy::AutomaticDisplayController>;
     let mut sequence = 0u64;
@@ -260,7 +261,7 @@ pub(super) fn preview_worker(
         }
         if dirty && !paused && cadence.is_due(Instant::now()) {
             let started = Instant::now();
-            let frame = match preview.frame() {
+            let frame = match preview.render_into(&mut frame_buffer) {
                 Ok(frame) => frame,
                 Err(error) => {
                     fail_preview(
@@ -274,7 +275,7 @@ pub(super) fn preview_worker(
                 }
             };
             sequence = sequence.saturating_add(1);
-            let packet = match frame_packet(&frame, sequence) {
+            let packet = match frame_packet(frame, sequence) {
                 Ok(packet) => packet,
                 Err(error) => {
                     fail_preview(&input, &stats, &bus, "preview_frame", error);
