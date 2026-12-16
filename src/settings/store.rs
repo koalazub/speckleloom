@@ -68,118 +68,760 @@ impl SettingsStore {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsConfigKey<'a> {
-    OutputDir,
-    AccumulationMs,
-    FitToWindow,
-    DefaultSource,
-    WindowSize,
-    Theme,
-    DeveloperMode,
-    DarkenBenchDisplays,
-    VoiceCommands,
-    DefaultCentreView,
-    AutoSetupBench,
-    AutoSetupCameraConnect,
-    AutoSetupHotPixelCalibration,
-    AutoSetupWavegen,
-    AutoSetupScope,
-    BenchWavegenWaveform,
-    BenchWavegenFrequencyHz,
-    BenchWavegenAmplitudeVpp,
-    BenchWavegenOffsetV,
-    BenchWavegenPhaseDeg,
-    BenchWavegenSync,
-    BenchScopeCh4ScaleVPerDiv,
-    BenchScopeTimebaseScaleSPerDiv,
-    NeedleScopeChannel,
-    NeedleSoftLimitMinMm,
-    NeedleSoftLimitMaxMm,
-    NeedleLvdtZeroVoltageV,
-    NeedleLvdtVoltsPerMm,
-    NeedleLvdtCalibratedUnixMs,
-    NeedleLvdtProvenance,
-    Shortcut(&'a str),
-    Unknown,
+const CONFIG_SHORTCUT_PREFIX: &str = "shortcut.";
+
+#[derive(Clone, Copy)]
+struct SettingsConfigKeyDescriptor {
+    name: &'static str,
+    load: SettingsConfigLoadFn,
+    write: SettingsConfigWriteFn,
 }
 
-impl<'a> SettingsConfigKey<'a> {
-    fn parse(raw: &'a str) -> Self {
-        match raw {
-            "output_dir" => Self::OutputDir,
-            "accumulation_ms" => Self::AccumulationMs,
-            "fit_to_window" => Self::FitToWindow,
-            "default_source" => Self::DefaultSource,
-            "window_size" => Self::WindowSize,
-            "theme" => Self::Theme,
-            "developer_mode" => Self::DeveloperMode,
-            "darken_bench_displays" => Self::DarkenBenchDisplays,
-            "voice_commands" => Self::VoiceCommands,
-            "default_centre_view" => Self::DefaultCentreView,
-            "auto_setup_bench" => Self::AutoSetupBench,
-            "auto_setup_camera_connect" => Self::AutoSetupCameraConnect,
-            "auto_setup_hot_pixel_calibration" => Self::AutoSetupHotPixelCalibration,
-            "auto_setup_wavegen" => Self::AutoSetupWavegen,
-            "auto_setup_scope" => Self::AutoSetupScope,
-            "bench_wavegen_waveform" => Self::BenchWavegenWaveform,
-            "bench_wavegen_frequency_hz" => Self::BenchWavegenFrequencyHz,
-            "bench_wavegen_amplitude_vpp" => Self::BenchWavegenAmplitudeVpp,
-            "bench_wavegen_offset_v" => Self::BenchWavegenOffsetV,
-            "bench_wavegen_phase_deg" => Self::BenchWavegenPhaseDeg,
-            "bench_wavegen_sync" => Self::BenchWavegenSync,
-            "bench_scope_ch4_scale_v_per_div" => Self::BenchScopeCh4ScaleVPerDiv,
-            "bench_scope_timebase_scale_s_per_div" => Self::BenchScopeTimebaseScaleSPerDiv,
-            "needle_scope_channel" => Self::NeedleScopeChannel,
-            "needle_soft_limit_min_mm" => Self::NeedleSoftLimitMinMm,
-            "needle_soft_limit_max_mm" => Self::NeedleSoftLimitMaxMm,
-            "needle_lvdt_zero_voltage_v" => Self::NeedleLvdtZeroVoltageV,
-            "needle_lvdt_volts_per_mm" => Self::NeedleLvdtVoltsPerMm,
-            "needle_lvdt_calibrated_unix_ms" => Self::NeedleLvdtCalibratedUnixMs,
-            "needle_lvdt_provenance" => Self::NeedleLvdtProvenance,
-            _ => match raw.strip_prefix("shortcut.") {
-                Some(action) => Self::Shortcut(action),
-                None => Self::Unknown,
-            },
+type SettingsConfigLoadFn =
+    fn(&mut SettingsConfigLoader<'_>, &str, &str) -> Result<(), SettingsLoadError>;
+type SettingsConfigWriteFn = fn(&Settings) -> Option<String>;
+
+struct SettingsConfigLoader<'a> {
+    settings: Settings,
+    path: &'a Path,
+    line: usize,
+    needle_zero_voltage_v: Option<f64>,
+    needle_volts_per_mm: Option<f64>,
+    needle_calibrated_unix_ms: Option<u64>,
+    needle_provenance: Option<String>,
+}
+
+impl<'a> SettingsConfigLoader<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            settings: Settings::default(),
+            path,
+            line: 1,
+            needle_zero_voltage_v: None,
+            needle_volts_per_mm: None,
+            needle_calibrated_unix_ms: None,
+            needle_provenance: None,
         }
     }
-}
 
-fn parse_config_bool(
-    key: &str,
-    value: &str,
-    path: &Path,
-    line: usize,
-) -> Result<bool, SettingsLoadError> {
-    value.parse().map_err(|error| SettingsLoadError::Malformed {
-        path: path.to_path_buf(),
-        line,
-        reason: format!("invalid {key}: {error}"),
-    })
-}
-
-fn parse_config_f64(
-    key: &str,
-    value: &str,
-    path: &Path,
-    line: usize,
-) -> Result<f64, SettingsLoadError> {
-    let parsed: f64 = value
-        .parse()
-        .map_err(|error| SettingsLoadError::Malformed {
-            path: path.to_path_buf(),
-            line,
-            reason: format!("invalid {key}: {error}"),
-        })?;
-    if !parsed.is_finite() {
-        return Err(SettingsLoadError::Malformed {
-            path: path.to_path_buf(),
-            line,
-            reason: format!("invalid {key}: must be a finite number"),
-        });
+    fn malformed(&self, reason: impl Into<String>) -> SettingsLoadError {
+        SettingsLoadError::Malformed {
+            path: self.path.to_path_buf(),
+            line: self.line,
+            reason: reason.into(),
+        }
     }
-    Ok(parsed)
+
+    fn parse_bool(&self, key: &str, value: &str) -> Result<bool, SettingsLoadError> {
+        value
+            .parse()
+            .map_err(|error| self.malformed(format!("invalid {key}: {error}")))
+    }
+
+    fn parse_f64(&self, key: &str, value: &str) -> Result<f64, SettingsLoadError> {
+        let parsed: f64 = value
+            .parse()
+            .map_err(|error| self.malformed(format!("invalid {key}: {error}")))?;
+        if !parsed.is_finite() {
+            return Err(self.malformed(format!("invalid {key}: must be a finite number")));
+        }
+        Ok(parsed)
+    }
+
+    fn unescape(&self, value: &str) -> Result<String, SettingsLoadError> {
+        unescape(value).map_err(|reason| self.malformed(reason))
+    }
+
+    fn finish(mut self) -> Result<Settings, SettingsLoadError> {
+        if self.needle_zero_voltage_v.is_some()
+            || self.needle_volts_per_mm.is_some()
+            || self.needle_calibrated_unix_ms.is_some()
+            || self.needle_provenance.is_some()
+        {
+            let Some(zero_voltage_v) = self.needle_zero_voltage_v else {
+                return Err(SettingsLoadError::Invalid {
+                    path: self.path.to_path_buf(),
+                    reason: "Needle calibration is incomplete: zero voltage is missing.".into(),
+                });
+            };
+            let Some(volts_per_mm) = self.needle_volts_per_mm else {
+                return Err(SettingsLoadError::Invalid {
+                    path: self.path.to_path_buf(),
+                    reason: "Needle calibration is incomplete: slope is missing.".into(),
+                });
+            };
+            let Some(calibrated_unix_ms) = self.needle_calibrated_unix_ms else {
+                return Err(SettingsLoadError::Invalid {
+                    path: self.path.to_path_buf(),
+                    reason: "Needle calibration is incomplete: timestamp is missing.".into(),
+                });
+            };
+            let Some(provenance) = self.needle_provenance.take() else {
+                return Err(SettingsLoadError::Invalid {
+                    path: self.path.to_path_buf(),
+                    reason: "Needle calibration is incomplete: provenance is missing.".into(),
+                });
+            };
+            self.settings.needle_calibration = Some(NeedleCalibration {
+                zero_voltage_v,
+                volts_per_mm,
+                calibrated_unix_ms,
+                provenance,
+            });
+        }
+        self.settings
+            .validate()
+            .map_err(|reason| SettingsLoadError::Invalid {
+                path: self.path.to_path_buf(),
+                reason: reason.to_string(),
+            })?;
+        Ok(self.settings)
+    }
 }
+
+enum ParsedSettingsConfigKey {
+    Descriptor(SettingsConfigKeyDescriptor),
+    Shortcut(PlaybackAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsConfigKeyParseError {
+    UnknownKey,
+    UnknownShortcut,
+}
+
+fn parse_settings_config_key(
+    raw: &str,
+) -> Result<ParsedSettingsConfigKey, SettingsConfigKeyParseError> {
+    if let Some(descriptor) = SETTINGS_CONFIG_KEYS
+        .iter()
+        .find(|descriptor| descriptor.name == raw)
+    {
+        return Ok(ParsedSettingsConfigKey::Descriptor(*descriptor));
+    }
+    if let Some(action_key) = raw.strip_prefix(CONFIG_SHORTCUT_PREFIX) {
+        return PlaybackAction::from_config_key(action_key)
+            .map(ParsedSettingsConfigKey::Shortcut)
+            .ok_or(SettingsConfigKeyParseError::UnknownShortcut);
+    }
+    Err(SettingsConfigKeyParseError::UnknownKey)
+}
+
+fn load_output_dir(
+    loader: &mut SettingsConfigLoader<'_>,
+    _key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.unescape(value)?;
+    loader.settings.output_dir = PathBuf::from(parsed);
+    Ok(())
+}
+
+fn load_accumulation_ms(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = value
+        .parse()
+        .map_err(|error| loader.malformed(format!("invalid {key}: {error}")))?;
+    loader.settings.accumulation_ms = parsed;
+    Ok(())
+}
+
+fn load_fit_to_window(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.fit_to_window = parsed;
+    Ok(())
+}
+
+fn load_default_source(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = DefaultSource::parse(value)
+        .ok_or_else(|| loader.malformed(format!("{key} must be camera or replay")))?;
+    loader.settings.default_source = parsed;
+    Ok(())
+}
+
+fn load_window_size(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = WindowSize::parse(value).ok_or_else(|| {
+        loader.malformed(format!(
+            "{key} must be match_display, large, medium or compact"
+        ))
+    })?;
+    loader.settings.window_size = parsed;
+    Ok(())
+}
+
+fn load_theme(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = ThemeMode::parse(value)
+        .ok_or_else(|| loader.malformed(format!("{key} must be dark, light or system")))?;
+    loader.settings.theme = parsed;
+    Ok(())
+}
+
+fn load_developer_mode(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.developer_mode = parsed;
+    Ok(())
+}
+
+fn load_default_centre_view(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = CentreView::parse(value)
+        .ok_or_else(|| loader.malformed(format!("{key} must be events, split, piezo or needle")))?;
+    loader.settings.default_centre_view = parsed;
+    Ok(())
+}
+
+fn load_darken_bench_displays(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.darken_bench_displays = parsed;
+    Ok(())
+}
+
+fn load_voice_commands(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.voice_commands = parsed;
+    Ok(())
+}
+
+fn load_auto_setup_bench(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.auto_setup_bench = parsed;
+    Ok(())
+}
+
+fn load_auto_setup_camera_connect(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.auto_setup_camera_connect = parsed;
+    Ok(())
+}
+
+fn load_auto_setup_hot_pixel_calibration(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.auto_setup_hot_pixel_calibration = parsed;
+    Ok(())
+}
+
+fn load_auto_setup_wavegen(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.auto_setup_wavegen = parsed;
+    Ok(())
+}
+
+fn load_auto_setup_scope(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.auto_setup_scope = parsed;
+    Ok(())
+}
+
+fn load_bench_wavegen_waveform(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = WaveformFunction::parse(value).ok_or_else(|| {
+        loader.malformed(format!(
+            "{key} must be sine, square, ramp, pulse, noise or dc"
+        ))
+    })?;
+    loader.settings.bench_preset.wavegen.waveform = parsed;
+    Ok(())
+}
+
+fn load_bench_wavegen_frequency_hz(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.bench_preset.wavegen.frequency_hz = parsed;
+    Ok(())
+}
+
+fn load_bench_wavegen_amplitude_vpp(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.bench_preset.wavegen.amplitude_vpp = parsed;
+    Ok(())
+}
+
+fn load_bench_wavegen_offset_v(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.bench_preset.wavegen.offset_v = parsed;
+    Ok(())
+}
+
+fn load_bench_wavegen_phase_deg(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.bench_preset.wavegen.phase_deg = parsed;
+    Ok(())
+}
+
+fn load_bench_wavegen_sync(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_bool(key, value)?;
+    loader.settings.bench_preset.wavegen.sync = parsed;
+    Ok(())
+}
+
+fn load_bench_scope_ch4_scale_v_per_div(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.bench_preset.scope.ch4_scale_v_per_div = parsed;
+    Ok(())
+}
+
+fn load_bench_scope_timebase_scale_s_per_div(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.bench_preset.scope.timebase_scale_s_per_div = parsed;
+    Ok(())
+}
+
+fn load_needle_scope_channel(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = ScopeChannel::parse(value)
+        .ok_or_else(|| loader.malformed(format!("{key} must be 1, 2, 3 or 4")))?;
+    loader.settings.needle_scope_channel = parsed;
+    Ok(())
+}
+
+fn load_needle_soft_limit_min_mm(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.needle_soft_limits.min_mm = parsed;
+    Ok(())
+}
+
+fn load_needle_soft_limit_max_mm(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.settings.needle_soft_limits.max_mm = parsed;
+    Ok(())
+}
+
+fn load_needle_lvdt_zero_voltage_v(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.needle_zero_voltage_v = Some(parsed);
+    Ok(())
+}
+
+fn load_needle_lvdt_volts_per_mm(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.parse_f64(key, value)?;
+    loader.needle_volts_per_mm = Some(parsed);
+    Ok(())
+}
+
+fn load_needle_lvdt_calibrated_unix_ms(
+    loader: &mut SettingsConfigLoader<'_>,
+    key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = value
+        .parse()
+        .map_err(|error| loader.malformed(format!("invalid {key}: {error}")))?;
+    loader.needle_calibrated_unix_ms = Some(parsed);
+    Ok(())
+}
+
+fn load_needle_lvdt_provenance(
+    loader: &mut SettingsConfigLoader<'_>,
+    _key: &str,
+    value: &str,
+) -> Result<(), SettingsLoadError> {
+    let parsed = loader.unescape(value)?;
+    loader.needle_provenance = Some(parsed);
+    Ok(())
+}
+
+fn write_output_dir(settings: &Settings) -> Option<String> {
+    Some(escape(&settings.output_dir.to_string_lossy()))
+}
+
+fn write_accumulation_ms(settings: &Settings) -> Option<String> {
+    Some(settings.accumulation_ms.to_string())
+}
+
+fn write_fit_to_window(settings: &Settings) -> Option<String> {
+    Some(settings.fit_to_window.to_string())
+}
+
+fn write_default_source(settings: &Settings) -> Option<String> {
+    Some(settings.default_source.config_value().to_owned())
+}
+
+fn write_window_size(settings: &Settings) -> Option<String> {
+    Some(settings.window_size.config_value().to_owned())
+}
+
+fn write_theme(settings: &Settings) -> Option<String> {
+    Some(settings.theme.config_value().to_owned())
+}
+
+fn write_developer_mode(settings: &Settings) -> Option<String> {
+    Some(settings.developer_mode.to_string())
+}
+
+fn write_default_centre_view(settings: &Settings) -> Option<String> {
+    Some(settings.default_centre_view.config_value().to_owned())
+}
+
+fn write_darken_bench_displays(settings: &Settings) -> Option<String> {
+    Some(settings.darken_bench_displays.to_string())
+}
+
+fn write_voice_commands(settings: &Settings) -> Option<String> {
+    Some(settings.voice_commands.to_string())
+}
+
+fn write_auto_setup_bench(settings: &Settings) -> Option<String> {
+    Some(settings.auto_setup_bench.to_string())
+}
+
+fn write_auto_setup_camera_connect(settings: &Settings) -> Option<String> {
+    Some(settings.auto_setup_camera_connect.to_string())
+}
+
+fn write_auto_setup_hot_pixel_calibration(settings: &Settings) -> Option<String> {
+    Some(settings.auto_setup_hot_pixel_calibration.to_string())
+}
+
+fn write_auto_setup_wavegen(settings: &Settings) -> Option<String> {
+    Some(settings.auto_setup_wavegen.to_string())
+}
+
+fn write_auto_setup_scope(settings: &Settings) -> Option<String> {
+    Some(settings.auto_setup_scope.to_string())
+}
+
+fn write_bench_wavegen_waveform(settings: &Settings) -> Option<String> {
+    Some(
+        settings
+            .bench_preset
+            .wavegen
+            .waveform
+            .config_value()
+            .to_owned(),
+    )
+}
+
+fn write_bench_wavegen_frequency_hz(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(
+        settings.bench_preset.wavegen.frequency_hz,
+    ))
+}
+
+fn write_bench_wavegen_amplitude_vpp(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(
+        settings.bench_preset.wavegen.amplitude_vpp,
+    ))
+}
+
+fn write_bench_wavegen_offset_v(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(settings.bench_preset.wavegen.offset_v))
+}
+
+fn write_bench_wavegen_phase_deg(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(settings.bench_preset.wavegen.phase_deg))
+}
+
+fn write_bench_wavegen_sync(settings: &Settings) -> Option<String> {
+    Some(settings.bench_preset.wavegen.sync.to_string())
+}
+
+fn write_bench_scope_ch4_scale_v_per_div(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(
+        settings.bench_preset.scope.ch4_scale_v_per_div,
+    ))
+}
+
+fn write_bench_scope_timebase_scale_s_per_div(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(
+        settings.bench_preset.scope.timebase_scale_s_per_div,
+    ))
+}
+
+fn write_needle_scope_channel(settings: &Settings) -> Option<String> {
+    Some(settings.needle_scope_channel.number().to_string())
+}
+
+fn write_needle_soft_limit_min_mm(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(settings.needle_soft_limits.min_mm))
+}
+
+fn write_needle_soft_limit_max_mm(settings: &Settings) -> Option<String> {
+    Some(format_config_f64(settings.needle_soft_limits.max_mm))
+}
+
+fn write_needle_lvdt_zero_voltage_v(settings: &Settings) -> Option<String> {
+    settings
+        .needle_calibration
+        .as_ref()
+        .map(|calibration| format_config_f64(calibration.zero_voltage_v))
+}
+
+fn write_needle_lvdt_volts_per_mm(settings: &Settings) -> Option<String> {
+    settings
+        .needle_calibration
+        .as_ref()
+        .map(|calibration| format_config_f64(calibration.volts_per_mm))
+}
+
+fn write_needle_lvdt_calibrated_unix_ms(settings: &Settings) -> Option<String> {
+    settings
+        .needle_calibration
+        .as_ref()
+        .map(|calibration| calibration.calibrated_unix_ms.to_string())
+}
+
+fn write_needle_lvdt_provenance(settings: &Settings) -> Option<String> {
+    settings
+        .needle_calibration
+        .as_ref()
+        .map(|calibration| escape(&calibration.provenance))
+}
+
+const SETTINGS_CONFIG_KEYS: &[SettingsConfigKeyDescriptor] = &[
+    SettingsConfigKeyDescriptor {
+        name: "output_dir",
+        load: load_output_dir,
+        write: write_output_dir,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "accumulation_ms",
+        load: load_accumulation_ms,
+        write: write_accumulation_ms,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "fit_to_window",
+        load: load_fit_to_window,
+        write: write_fit_to_window,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "default_source",
+        load: load_default_source,
+        write: write_default_source,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "window_size",
+        load: load_window_size,
+        write: write_window_size,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "theme",
+        load: load_theme,
+        write: write_theme,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "developer_mode",
+        load: load_developer_mode,
+        write: write_developer_mode,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "default_centre_view",
+        load: load_default_centre_view,
+        write: write_default_centre_view,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "darken_bench_displays",
+        load: load_darken_bench_displays,
+        write: write_darken_bench_displays,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "voice_commands",
+        load: load_voice_commands,
+        write: write_voice_commands,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "auto_setup_bench",
+        load: load_auto_setup_bench,
+        write: write_auto_setup_bench,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "auto_setup_camera_connect",
+        load: load_auto_setup_camera_connect,
+        write: write_auto_setup_camera_connect,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "auto_setup_hot_pixel_calibration",
+        load: load_auto_setup_hot_pixel_calibration,
+        write: write_auto_setup_hot_pixel_calibration,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "auto_setup_wavegen",
+        load: load_auto_setup_wavegen,
+        write: write_auto_setup_wavegen,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "auto_setup_scope",
+        load: load_auto_setup_scope,
+        write: write_auto_setup_scope,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_wavegen_waveform",
+        load: load_bench_wavegen_waveform,
+        write: write_bench_wavegen_waveform,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_wavegen_frequency_hz",
+        load: load_bench_wavegen_frequency_hz,
+        write: write_bench_wavegen_frequency_hz,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_wavegen_amplitude_vpp",
+        load: load_bench_wavegen_amplitude_vpp,
+        write: write_bench_wavegen_amplitude_vpp,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_wavegen_offset_v",
+        load: load_bench_wavegen_offset_v,
+        write: write_bench_wavegen_offset_v,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_wavegen_phase_deg",
+        load: load_bench_wavegen_phase_deg,
+        write: write_bench_wavegen_phase_deg,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_wavegen_sync",
+        load: load_bench_wavegen_sync,
+        write: write_bench_wavegen_sync,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_scope_ch4_scale_v_per_div",
+        load: load_bench_scope_ch4_scale_v_per_div,
+        write: write_bench_scope_ch4_scale_v_per_div,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "bench_scope_timebase_scale_s_per_div",
+        load: load_bench_scope_timebase_scale_s_per_div,
+        write: write_bench_scope_timebase_scale_s_per_div,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "needle_scope_channel",
+        load: load_needle_scope_channel,
+        write: write_needle_scope_channel,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "needle_soft_limit_min_mm",
+        load: load_needle_soft_limit_min_mm,
+        write: write_needle_soft_limit_min_mm,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "needle_soft_limit_max_mm",
+        load: load_needle_soft_limit_max_mm,
+        write: write_needle_soft_limit_max_mm,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "needle_lvdt_zero_voltage_v",
+        load: load_needle_lvdt_zero_voltage_v,
+        write: write_needle_lvdt_zero_voltage_v,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "needle_lvdt_volts_per_mm",
+        load: load_needle_lvdt_volts_per_mm,
+        write: write_needle_lvdt_volts_per_mm,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "needle_lvdt_calibrated_unix_ms",
+        load: load_needle_lvdt_calibrated_unix_ms,
+        write: write_needle_lvdt_calibrated_unix_ms,
+    },
+    SettingsConfigKeyDescriptor {
+        name: "needle_lvdt_provenance",
+        load: load_needle_lvdt_provenance,
+        write: write_needle_lvdt_provenance,
+    },
+];
 
 fn format_config_f64(value: f64) -> String {
     if value == 0.0 {
@@ -201,11 +843,7 @@ impl Settings {
                 });
             }
         };
-        let mut settings = Self::default();
-        let mut needle_zero_voltage_v: Option<f64> = None;
-        let mut needle_volts_per_mm: Option<f64> = None;
-        let mut needle_calibrated_unix_ms: Option<u64> = None;
-        let mut needle_provenance: Option<String> = None;
+        let mut loader = SettingsConfigLoader::new(path);
         for (index, line) in contents.lines().enumerate() {
             let line_number = index + 1;
             let (key, value) =
@@ -215,242 +853,45 @@ impl Settings {
                         line: line_number,
                         reason: "expected key=value".into(),
                     })?;
-            match SettingsConfigKey::parse(key) {
-                SettingsConfigKey::OutputDir => {
-                    settings.output_dir = PathBuf::from(unescape(value).map_err(|reason| {
-                        SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason,
-                        }
-                    })?)
+            let parsed_key = match parse_settings_config_key(key) {
+                Ok(parsed_key) => parsed_key,
+                Err(SettingsConfigKeyParseError::UnknownKey) => {
+                    return Err(SettingsLoadError::Malformed {
+                        path: path.to_path_buf(),
+                        line: line_number,
+                        reason: format!("unknown settings key {key}"),
+                    });
                 }
-                SettingsConfigKey::AccumulationMs => {
-                    settings.accumulation_ms =
-                        value
-                            .parse()
-                            .map_err(|error| SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason: format!("invalid accumulation_ms: {error}"),
-                            })?
+                Err(SettingsConfigKeyParseError::UnknownShortcut) => {
+                    return Err(SettingsLoadError::Malformed {
+                        path: path.to_path_buf(),
+                        line: line_number,
+                        reason: format!("unknown playback shortcut {key}"),
+                    });
                 }
-                SettingsConfigKey::FitToWindow => {
-                    settings.fit_to_window = parse_config_bool(key, value, path, line_number)?;
+            };
+            loader.line = line_number;
+            match parsed_key {
+                ParsedSettingsConfigKey::Descriptor(descriptor) => {
+                    (descriptor.load)(&mut loader, key, value)?;
                 }
-                SettingsConfigKey::DefaultSource => {
-                    settings.default_source = DefaultSource::parse(value).ok_or_else(|| {
-                        SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "default_source must be camera or replay".into(),
-                        }
-                    })?;
-                }
-                SettingsConfigKey::WindowSize => {
-                    settings.window_size =
-                        WindowSize::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "window_size must be match_display, large, medium or compact"
-                                .into(),
-                        })?;
-                }
-                SettingsConfigKey::Theme => {
-                    settings.theme =
-                        ThemeMode::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "theme must be dark, light or system".into(),
-                        })?;
-                }
-                SettingsConfigKey::DeveloperMode => {
-                    settings.developer_mode = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::DarkenBenchDisplays => {
-                    settings.darken_bench_displays =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::VoiceCommands => {
-                    settings.voice_commands = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::DefaultCentreView => {
-                    settings.default_centre_view =
-                        CentreView::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "default_centre_view must be events, split, piezo or needle"
-                                .into(),
-                        })?;
-                }
-                SettingsConfigKey::AutoSetupBench => {
-                    settings.auto_setup_bench = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupCameraConnect => {
-                    settings.auto_setup_camera_connect =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupHotPixelCalibration => {
-                    settings.auto_setup_hot_pixel_calibration =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupWavegen => {
-                    settings.auto_setup_wavegen = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupScope => {
-                    settings.auto_setup_scope = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenWaveform => {
-                    settings.bench_preset.wavegen.waveform = WaveformFunction::parse(value)
-                        .ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason:
-                                "bench_wavegen_waveform must be sine, square, ramp, pulse, noise or dc"
-                                    .into(),
-                        })?;
-                }
-                SettingsConfigKey::BenchWavegenFrequencyHz => {
-                    settings.bench_preset.wavegen.frequency_hz =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenAmplitudeVpp => {
-                    settings.bench_preset.wavegen.amplitude_vpp =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenOffsetV => {
-                    settings.bench_preset.wavegen.offset_v =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenPhaseDeg => {
-                    settings.bench_preset.wavegen.phase_deg =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenSync => {
-                    settings.bench_preset.wavegen.sync =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchScopeCh4ScaleVPerDiv => {
-                    settings.bench_preset.scope.ch4_scale_v_per_div =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchScopeTimebaseScaleSPerDiv => {
-                    settings.bench_preset.scope.timebase_scale_s_per_div =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::NeedleScopeChannel => {
-                    settings.needle_scope_channel =
-                        ScopeChannel::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "needle_scope_channel must be 1, 2, 3 or 4".into(),
-                        })?;
-                }
-                SettingsConfigKey::NeedleSoftLimitMinMm => {
-                    settings.needle_soft_limits.min_mm =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::NeedleSoftLimitMaxMm => {
-                    settings.needle_soft_limits.max_mm =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::NeedleLvdtZeroVoltageV => {
-                    needle_zero_voltage_v = Some(parse_config_f64(key, value, path, line_number)?);
-                }
-                SettingsConfigKey::NeedleLvdtVoltsPerMm => {
-                    needle_volts_per_mm = Some(parse_config_f64(key, value, path, line_number)?);
-                }
-                SettingsConfigKey::NeedleLvdtCalibratedUnixMs => {
-                    needle_calibrated_unix_ms =
-                        Some(
-                            value
-                                .parse()
-                                .map_err(|error| SettingsLoadError::Malformed {
-                                    path: path.to_path_buf(),
-                                    line: line_number,
-                                    reason: format!(
-                                        "invalid needle_lvdt_calibrated_unix_ms: {error}"
-                                    ),
-                                })?,
-                        );
-                }
-                SettingsConfigKey::NeedleLvdtProvenance => {
-                    needle_provenance =
-                        Some(
-                            unescape(value).map_err(|reason| SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason,
-                            })?,
-                        );
-                }
-                SettingsConfigKey::Shortcut(action_key) => {
-                    let action = PlaybackAction::from_config_key(action_key).ok_or_else(|| {
-                        SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: format!("unknown playback shortcut {key}"),
-                        }
-                    })?;
+                ParsedSettingsConfigKey::Shortcut(action) => {
                     let bindings = value
                         .split(';')
                         .filter(|binding| !binding.trim().is_empty())
                         .map(str::to_owned)
                         .collect();
-                    settings
+                    if let Err(reason) = loader
+                        .settings
                         .playback_shortcuts
                         .set_bindings_for_load(action, bindings)
-                        .map_err(|reason| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason,
-                        })?;
+                    {
+                        return Err(loader.malformed(reason));
+                    }
                 }
-                SettingsConfigKey::Unknown => {}
             }
         }
-        if needle_zero_voltage_v.is_some()
-            || needle_volts_per_mm.is_some()
-            || needle_calibrated_unix_ms.is_some()
-            || needle_provenance.is_some()
-        {
-            let Some(zero_voltage_v) = needle_zero_voltage_v else {
-                return Err(SettingsLoadError::Invalid {
-                    path: path.to_path_buf(),
-                    reason: "Needle calibration is incomplete: zero voltage is missing.".into(),
-                });
-            };
-            let Some(volts_per_mm) = needle_volts_per_mm else {
-                return Err(SettingsLoadError::Invalid {
-                    path: path.to_path_buf(),
-                    reason: "Needle calibration is incomplete: slope is missing.".into(),
-                });
-            };
-            let Some(calibrated_unix_ms) = needle_calibrated_unix_ms else {
-                return Err(SettingsLoadError::Invalid {
-                    path: path.to_path_buf(),
-                    reason: "Needle calibration is incomplete: timestamp is missing.".into(),
-                });
-            };
-            let Some(provenance) = needle_provenance else {
-                return Err(SettingsLoadError::Invalid {
-                    path: path.to_path_buf(),
-                    reason: "Needle calibration is incomplete: provenance is missing.".into(),
-                });
-            };
-            settings.needle_calibration = Some(NeedleCalibration {
-                zero_voltage_v,
-                volts_per_mm,
-                calibrated_unix_ms,
-                provenance,
-            });
-        }
-        settings
-            .validate()
-            .map_err(|reason| SettingsLoadError::Invalid {
-                path: path.to_path_buf(),
-                reason: reason.to_string(),
-            })?;
+        let settings = loader.finish()?;
         Ok(Some(settings))
     }
 
@@ -548,46 +989,17 @@ impl Settings {
             .ok_or_else(|| "The settings file has no parent folder.".to_string())?;
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create settings directory: {e}"))?;
-        let mut body = format!(
-            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\ndarken_bench_displays={}\nvoice_commands={}\nauto_setup_bench={}\nauto_setup_camera_connect={}\nauto_setup_hot_pixel_calibration={}\nauto_setup_wavegen={}\nauto_setup_scope={}\nbench_wavegen_waveform={}\nbench_wavegen_frequency_hz={}\nbench_wavegen_amplitude_vpp={}\nbench_wavegen_offset_v={}\nbench_wavegen_phase_deg={}\nbench_wavegen_sync={}\nbench_scope_ch4_scale_v_per_div={}\nbench_scope_timebase_scale_s_per_div={}\nneedle_scope_channel={}\nneedle_soft_limit_min_mm={}\nneedle_soft_limit_max_mm={}\n",
-            escape(&self.output_dir.to_string_lossy()),
-            self.accumulation_ms,
-            self.fit_to_window,
-            self.default_source.config_value(),
-            self.window_size.config_value(),
-            self.theme.config_value(),
-            self.developer_mode,
-            self.default_centre_view.config_value(),
-            self.darken_bench_displays,
-            self.voice_commands,
-            self.auto_setup_bench,
-            self.auto_setup_camera_connect,
-            self.auto_setup_hot_pixel_calibration,
-            self.auto_setup_wavegen,
-            self.auto_setup_scope,
-            self.bench_preset.wavegen.waveform.config_value(),
-            format_config_f64(self.bench_preset.wavegen.frequency_hz),
-            format_config_f64(self.bench_preset.wavegen.amplitude_vpp),
-            format_config_f64(self.bench_preset.wavegen.offset_v),
-            format_config_f64(self.bench_preset.wavegen.phase_deg),
-            self.bench_preset.wavegen.sync,
-            format_config_f64(self.bench_preset.scope.ch4_scale_v_per_div),
-            format_config_f64(self.bench_preset.scope.timebase_scale_s_per_div),
-            self.needle_scope_channel.number(),
-            format_config_f64(self.needle_soft_limits.min_mm),
-            format_config_f64(self.needle_soft_limits.max_mm),
-        );
-        if let Some(calibration) = self.needle_calibration.as_ref() {
-            body.push_str(&format!(
-                "needle_lvdt_zero_voltage_v={}\nneedle_lvdt_volts_per_mm={}\nneedle_lvdt_calibrated_unix_ms={}\nneedle_lvdt_provenance={}\n",
-                format_config_f64(calibration.zero_voltage_v),
-                format_config_f64(calibration.volts_per_mm),
-                calibration.calibrated_unix_ms,
-                escape(&calibration.provenance),
-            ));
+        let mut body = String::new();
+        for descriptor in SETTINGS_CONFIG_KEYS {
+            if let Some(value) = (descriptor.write)(self) {
+                body.push_str(descriptor.name);
+                body.push('=');
+                body.push_str(&value);
+                body.push('\n');
+            }
         }
         for (action, bindings) in self.playback_shortcuts.config_pairs() {
-            body.push_str(&format!("shortcut.{action}={bindings}\n"));
+            body.push_str(&format!("{CONFIG_SHORTCUT_PREFIX}{action}={bindings}\n"));
         }
         let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
@@ -629,4 +1041,151 @@ fn unescape(value: &str) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::needle_model::NeedleSoftLimits;
+    use crate::playback_shortcuts::{PLAYBACK_ACTIONS, PlaybackShortcuts};
+    use native_instruments::{BenchPreset, ScopePreset, WavegenPreset};
+
+    #[test]
+    fn unknown_settings_keys_are_rejected_without_rewriting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unknown.conf");
+        let original =
+            b"output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nunknown_key=value\n";
+        fs::write(&path, original).unwrap();
+        let outcome = Settings::load_outcome_from(&path);
+        assert!(
+            matches!(
+                outcome,
+                Err(SettingsLoadError::Malformed { line: 4, ref reason, .. })
+                    if reason.contains("unknown settings key unknown_key")
+            ),
+            "{outcome:?}"
+        );
+        assert!(Settings::default().save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let shortcut_path = directory.path().join("unknown-shortcut.conf");
+        let original = b"output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nshortcut.unknown_action=space\n";
+        fs::write(&shortcut_path, original).unwrap();
+        let outcome = Settings::load_outcome_from(&shortcut_path);
+        assert!(
+            matches!(
+                outcome,
+                Err(SettingsLoadError::Malformed { line: 4, ref reason, .. })
+                    if reason.contains("unknown playback shortcut shortcut.unknown_action")
+            ),
+            "{outcome:?}"
+        );
+        assert!(Settings::default().save_to(&shortcut_path).is_err());
+        assert_eq!(fs::read(&shortcut_path).unwrap(), original);
+    }
+
+    #[test]
+    fn every_settings_key_round_trips_through_parse_and_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("all-keys.conf");
+        let mut shortcuts = PlaybackShortcuts::default();
+        shortcuts
+            .replace(PlaybackAction::TogglePlayback, "shift-space")
+            .unwrap();
+        let calibration = NeedleCalibration {
+            zero_voltage_v: 0.125,
+            volts_per_mm: 0.85,
+            calibrated_unix_ms: 1_765_000_000_000,
+            provenance: "Two-point % fixture\nline".into(),
+        };
+        let custom = Settings {
+            output_dir: PathBuf::from("/tmp/events%\nfixture"),
+            accumulation_ms: 120,
+            fit_to_window: false,
+            default_source: DefaultSource::Replay,
+            window_size: WindowSize::Compact,
+            theme: ThemeMode::Light,
+            playback_shortcuts: shortcuts,
+            developer_mode: true,
+            default_centre_view: CentreView::Needle,
+            darken_bench_displays: true,
+            voice_commands: false,
+            auto_setup_bench: true,
+            auto_setup_camera_connect: false,
+            auto_setup_hot_pixel_calibration: true,
+            auto_setup_wavegen: false,
+            auto_setup_scope: false,
+            bench_preset: BenchPreset {
+                wavegen: WavegenPreset {
+                    waveform: WaveformFunction::Square,
+                    frequency_hz: 1.25,
+                    amplitude_vpp: 1.5,
+                    offset_v: 0.4,
+                    phase_deg: 30.0,
+                    sync: false,
+                },
+                scope: ScopePreset {
+                    ch4_scale_v_per_div: 0.5,
+                    timebase_scale_s_per_div: 0.2,
+                },
+            },
+            needle_scope_channel: ScopeChannel::Two,
+            needle_calibration: Some(calibration),
+            needle_soft_limits: NeedleSoftLimits {
+                min_mm: -1.5,
+                max_mm: 1.5,
+            },
+        };
+        custom.save_to(&path).unwrap();
+        let body = fs::read_to_string(&path).unwrap();
+        let written: Vec<&str> = body
+            .lines()
+            .map(|line| line.split_once('=').unwrap().0)
+            .collect();
+        assert_eq!(
+            written.len(),
+            SETTINGS_CONFIG_KEYS.len() + PLAYBACK_ACTIONS.len()
+        );
+        for descriptor in SETTINGS_CONFIG_KEYS {
+            assert_eq!(
+                written
+                    .iter()
+                    .filter(|key| **key == descriptor.name)
+                    .count(),
+                1,
+                "descriptor {} must be written once",
+                descriptor.name
+            );
+            match parse_settings_config_key(descriptor.name).unwrap() {
+                ParsedSettingsConfigKey::Descriptor(parsed) => {
+                    assert_eq!(parsed.name, descriptor.name);
+                }
+                ParsedSettingsConfigKey::Shortcut(_) => {
+                    panic!("{} parsed as a shortcut", descriptor.name);
+                }
+            }
+        }
+        for action in PLAYBACK_ACTIONS {
+            let key = format!("{CONFIG_SHORTCUT_PREFIX}{}", action.config_key());
+            assert_eq!(
+                written.iter().filter(|written| **written == key).count(),
+                1,
+                "shortcut {key} must be written once"
+            );
+            match parse_settings_config_key(&key).unwrap() {
+                ParsedSettingsConfigKey::Shortcut(parsed) => assert_eq!(parsed, action),
+                ParsedSettingsConfigKey::Descriptor(_) => {
+                    panic!("{key} parsed as a fixed key");
+                }
+            }
+        }
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(loaded, custom);
+        let mut reversed: Vec<&str> = body.lines().collect();
+        reversed.reverse();
+        fs::write(&path, reversed.join("\n")).unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(loaded, custom);
+    }
 }

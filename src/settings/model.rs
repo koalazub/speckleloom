@@ -332,95 +332,48 @@ pub(crate) enum SettingsCommand {
     SetBenchToggle(BenchToggle, bool),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct SettingsChanges {
-    pub(crate) accumulation_ms: Option<u32>,
-    pub(crate) fit_to_window: Option<bool>,
-    pub(crate) output_dir: Option<PathBuf>,
-    pub(crate) default_source: Option<DefaultSource>,
-    pub(crate) window_size: Option<WindowSize>,
-    pub(crate) theme: Option<ThemeMode>,
-    pub(crate) playback_shortcuts: Option<PlaybackShortcuts>,
-    pub(crate) developer_mode: Option<bool>,
-    pub(crate) default_centre_view: Option<CentreView>,
-    pub(crate) darken_bench_displays: Option<bool>,
-    pub(crate) voice_commands: Option<bool>,
-    pub(crate) auto_setup_bench: Option<bool>,
-    pub(crate) auto_setup_camera_connect: Option<bool>,
-    pub(crate) auto_setup_hot_pixel_calibration: Option<bool>,
-    pub(crate) auto_setup_wavegen: Option<bool>,
-    pub(crate) auto_setup_scope: Option<bool>,
-    pub(crate) bench_preset: Option<BenchPreset>,
-    pub(crate) needle_scope_channel: Option<ScopeChannel>,
-    pub(crate) needle_calibration: Option<CalibrationChange>,
-    pub(crate) needle_soft_limits: Option<NeedleSoftLimits>,
+macro_rules! settings_changes {
+    ($( $field:ident: $value:ty => $command:ident ),+ $(,)?) => {
+        #[derive(Clone, Debug, Default, PartialEq)]
+        pub(crate) struct SettingsChanges {
+            $( pub(crate) $field: Option<$value>, )+
+        }
+
+        impl SettingsChanges {
+            pub(crate) fn into_commands(self) -> Vec<SettingsCommand> {
+                let mut commands = Vec::new();
+                $(
+                    if let Some(value) = self.$field {
+                        commands.push(SettingsCommand::$command(value));
+                    }
+                )+
+                commands
+            }
+        }
+    };
 }
 
-impl SettingsChanges {
-    pub(crate) fn into_commands(self) -> Vec<SettingsCommand> {
-        let mut commands = Vec::new();
-        if let Some(value) = self.accumulation_ms {
-            commands.push(SettingsCommand::SetAccumulationMs(value));
-        }
-        if let Some(value) = self.fit_to_window {
-            commands.push(SettingsCommand::SetFitToWindow(value));
-        }
-        if let Some(value) = self.output_dir {
-            commands.push(SettingsCommand::SetOutputDir(value));
-        }
-        if let Some(value) = self.default_source {
-            commands.push(SettingsCommand::SetDefaultSource(value));
-        }
-        if let Some(value) = self.window_size {
-            commands.push(SettingsCommand::SetWindowSize(value));
-        }
-        if let Some(value) = self.theme {
-            commands.push(SettingsCommand::SetTheme(value));
-        }
-        if let Some(value) = self.playback_shortcuts {
-            commands.push(SettingsCommand::SetPlaybackShortcuts(value));
-        }
-        if let Some(value) = self.developer_mode {
-            commands.push(SettingsCommand::SetDeveloperMode(value));
-        }
-        if let Some(value) = self.default_centre_view {
-            commands.push(SettingsCommand::SetDefaultCentreView(value));
-        }
-        if let Some(value) = self.darken_bench_displays {
-            commands.push(SettingsCommand::SetDarkenBenchDisplays(value));
-        }
-        if let Some(value) = self.voice_commands {
-            commands.push(SettingsCommand::SetVoiceCommands(value));
-        }
-        if let Some(value) = self.auto_setup_bench {
-            commands.push(SettingsCommand::SetAutoSetupBench(value));
-        }
-        if let Some(value) = self.auto_setup_camera_connect {
-            commands.push(SettingsCommand::SetAutoSetupCameraConnect(value));
-        }
-        if let Some(value) = self.auto_setup_hot_pixel_calibration {
-            commands.push(SettingsCommand::SetAutoSetupHotPixelCalibration(value));
-        }
-        if let Some(value) = self.auto_setup_wavegen {
-            commands.push(SettingsCommand::SetAutoSetupWavegen(value));
-        }
-        if let Some(value) = self.auto_setup_scope {
-            commands.push(SettingsCommand::SetAutoSetupScope(value));
-        }
-        if let Some(value) = self.bench_preset {
-            commands.push(SettingsCommand::SetBenchPreset(value));
-        }
-        if let Some(value) = self.needle_scope_channel {
-            commands.push(SettingsCommand::SetNeedleScopeChannel(value));
-        }
-        if let Some(value) = self.needle_calibration {
-            commands.push(SettingsCommand::SetNeedleCalibration(value));
-        }
-        if let Some(value) = self.needle_soft_limits {
-            commands.push(SettingsCommand::SetNeedleSoftLimits(value));
-        }
-        commands
-    }
+settings_changes! {
+    accumulation_ms: u32 => SetAccumulationMs,
+    fit_to_window: bool => SetFitToWindow,
+    output_dir: PathBuf => SetOutputDir,
+    default_source: DefaultSource => SetDefaultSource,
+    window_size: WindowSize => SetWindowSize,
+    theme: ThemeMode => SetTheme,
+    playback_shortcuts: PlaybackShortcuts => SetPlaybackShortcuts,
+    developer_mode: bool => SetDeveloperMode,
+    default_centre_view: CentreView => SetDefaultCentreView,
+    darken_bench_displays: bool => SetDarkenBenchDisplays,
+    voice_commands: bool => SetVoiceCommands,
+    auto_setup_bench: bool => SetAutoSetupBench,
+    auto_setup_camera_connect: bool => SetAutoSetupCameraConnect,
+    auto_setup_hot_pixel_calibration: bool => SetAutoSetupHotPixelCalibration,
+    auto_setup_wavegen: bool => SetAutoSetupWavegen,
+    auto_setup_scope: bool => SetAutoSetupScope,
+    bench_preset: BenchPreset => SetBenchPreset,
+    needle_scope_channel: ScopeChannel => SetNeedleScopeChannel,
+    needle_calibration: CalibrationChange => SetNeedleCalibration,
+    needle_soft_limits: NeedleSoftLimits => SetNeedleSoftLimits,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
