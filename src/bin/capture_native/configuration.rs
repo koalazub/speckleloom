@@ -15,8 +15,8 @@ use super::{
     hot_pixel::{HotPixelRecordingEvidence, hot_pixel_baseline_metadata},
     native_configuration,
     output::{
-        OutputBus, configuration_state_packet, publish_configuration_state, publish_error,
-        sha256_hex,
+        OutputBus, configuration_state_packet, publish_configuration_state,
+        publish_configuration_state_or_report, publish_error, sha256_hex,
     },
     state::StreamStats,
 };
@@ -147,7 +147,7 @@ impl ConfigurationRuntime {
     pub(super) fn publish_pending_failures(&mut self, bus: &OutputBus) {
         if let Some(pending) = self.pending_sensor.take_pending() {
             let state = native_configuration::failed_state(pending.requested, &pending.previous, "capture stopped before the configuration submission was reconciled; hardware completion is unknown".into());
-            let _ = publish_configuration_state(bus, &state);
+            publish_configuration_state_or_report(bus, &state);
         }
         if let Some(pending) = self.pending_display.take_pending() {
             let mut state = native_configuration::failed_state(
@@ -156,7 +156,7 @@ impl ConfigurationRuntime {
                 "capture stopped before display settings were applied".into(),
             );
             state.visualization = pending.previous.visualization;
-            let _ = publish_configuration_state(bus, &state);
+            publish_configuration_state_or_report(bus, &state);
         }
     }
 }

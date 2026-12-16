@@ -17,6 +17,7 @@ pub(super) enum ControlEvent {
 
 pub(super) fn start_control_reader()
 -> Result<(Receiver<ControlEvent>, SyncSender<ControlEvent>), String> {
+    configure_control_input(libc::STDIN_FILENO)?;
     let (sender, receiver) = mpsc::sync_channel(protocol::MAX_CONTROL_QUEUE);
     let wake = sender.clone();
     thread::Builder::new()
@@ -26,24 +27,29 @@ pub(super) fn start_control_reader()
     Ok((receiver, wake))
 }
 
+fn configure_control_input(fd: libc::c_int) -> Result<(), String> {
+    crate::unix_lifecycle::set_nonblocking(fd, crate::unix_lifecycle::NonBlocking::Disabled)
+        .map_err(|error| format!("cannot configure replay control input: {error}"))
+}
+
+fn send_or_disconnect(sender: &SyncSender<ControlEvent>, event: ControlEvent) -> bool {
+    sender.send(event).is_ok()
+}
+
 fn control_reader(sender: SyncSender<ControlEvent>) {
-    let _ = crate::unix_lifecycle::set_nonblocking(
-        libc::STDIN_FILENO,
-        crate::unix_lifecycle::NonBlocking::Disabled,
-    );
     let stdin = io::stdin();
     let mut input = stdin.lock();
-    loop {
+    let terminal = loop {
         match protocol::read_packet(&mut input) {
             Ok(Some(bytes)) => match protocol::decode_control(&bytes) {
                 Ok(message) => {
-                    if sender.send(ControlEvent::Message(message)).is_err() {
+                    if !send_or_disconnect(&sender, ControlEvent::Message(message)) {
                         return;
                     }
                 }
                 Err(error) => {
                     let fatal = error.fatal;
-                    if sender.send(ControlEvent::Error(error)).is_err() {
+                    if !send_or_disconnect(&sender, ControlEvent::Error(error)) {
                         return;
                     }
                     if fatal {
@@ -51,18 +57,36 @@ fn control_reader(sender: SyncSender<ControlEvent>) {
                     }
                 }
             },
-            Ok(None) => {
-                let _ = sender.send(ControlEvent::Eof);
-                return;
-            }
+            Ok(None) => break ControlEvent::Eof,
             Err(error) => {
-                let _ = sender.send(ControlEvent::Error(DecodeError {
+                break ControlEvent::Error(DecodeError {
                     category: "control",
                     message: format!("control input failed: {error}"),
                     fatal: true,
-                }));
-                return;
+                });
             }
         }
+    };
+    send_or_disconnect(&sender, terminal);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_input_configuration_failure_is_propagated() {
+        let error = configure_control_input(-1).unwrap_err();
+        assert!(
+            error.contains("cannot configure replay control input"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn disconnected_control_receiver_reports_undeliverable_event() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        assert!(!send_or_disconnect(&sender, ControlEvent::Eof));
     }
 }

@@ -41,6 +41,12 @@ fn main() {
         "slow-native-event-cli" => loop {
             thread::sleep(Duration::from_millis(50));
         },
+        "voice-hex-fixture" => {
+            println!("start recording");
+            io::stdout()
+                .flush()
+                .expect("flush voice hex fixture output");
+        }
         _ => {}
     }
 }

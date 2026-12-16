@@ -446,6 +446,48 @@ fn pending_display_failure_rolls_back_visualization_and_shadow_state() {
 }
 
 #[test]
+fn pending_configuration_failure_publish_latches_visible_output_failure() {
+    let previous = configuration_state_fixture();
+    let mut requested = previous.clone();
+    requested.request_id += 1;
+    requested.visualization.accumulation_ms = 25;
+    requested.visualization.target_fps = 30;
+    let mut runtime = crate::camera_configuration::ConfigurationRuntime {
+        current: CameraConfigurationState::Unavailable,
+        pending_sensor: SensorCall::Pending(pending_configuration_fixture()),
+        pending_display: DisplayCall::Pending(PendingDisplayConfiguration {
+            generation: 1,
+            requested,
+            previous,
+        }),
+    };
+    let bus = OutputBus::default();
+    bus.close();
+    runtime.publish_pending_failures(&bus);
+    assert!(!runtime.pending_sensor.is_pending());
+    assert!(!runtime.pending_display.is_pending());
+    match bus.output_failure() {
+        Some(OutputFailure::Report {
+            category,
+            message,
+            reason,
+        }) => {
+            assert_eq!(category, "configuration_state");
+            assert!(message.contains("configuration submission"), "{message}");
+            assert!(reason.contains("closed"), "{reason}");
+        }
+        other => panic!("unexpected output failure {other:?}"),
+    }
+    assert!(
+        bus.output_error().is_some_and(|error| {
+            error.contains("configuration_state") && error.contains("configuration submission")
+        }),
+        "{:?}",
+        bus.output_error()
+    );
+}
+
+#[test]
 fn camera_arguments_use_the_supplied_display_rate_up_to_240() {
     let arguments = |values: &[&str]| {
         values

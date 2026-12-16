@@ -255,30 +255,35 @@ where
         };
         set_child_pid(child_pid, hex_child.id());
         if stop.load(Ordering::SeqCst) {
-            let _ = hex_child.kill();
-            let _ = hex_child.wait();
-            clear_child_pid(child_pid, hex_child.id());
+            let cleanup = terminate_hex_child(&mut hex_child, child_pid);
+            if let Err(error) = cleanup {
+                set_status(status, wake.as_ref(), VoiceListenerStatus::Failed(error));
+                return 1;
+            }
             set_status(status, wake.as_ref(), VoiceListenerStatus::Stopped);
             return 0;
         }
         let Some(mut hex_stdout) = hex_child.stdout.take() else {
-            let _ = hex_child.kill();
-            let _ = hex_child.wait();
-            clear_child_pid(child_pid, hex_child.id());
+            let cleanup = terminate_hex_child(&mut hex_child, child_pid);
             set_status(
                 status,
                 wake.as_ref(),
-                VoiceListenerStatus::Failed("hex dictation stdout was not piped".into()),
+                VoiceListenerStatus::Failed(failure_message(
+                    "hex dictation stdout was not piped",
+                    cleanup,
+                )),
             );
             return 1;
         };
         let transcript_bytes = match read_bounded_transcript(&mut hex_stdout) {
             Ok(bytes) => bytes,
             Err(message) => {
-                let _ = hex_child.kill();
-                let _ = hex_child.wait();
-                clear_child_pid(child_pid, hex_child.id());
-                set_status(status, wake.as_ref(), VoiceListenerStatus::Failed(message));
+                let cleanup = terminate_hex_child(&mut hex_child, child_pid);
+                set_status(
+                    status,
+                    wake.as_ref(),
+                    VoiceListenerStatus::Failed(failure_message(message, cleanup)),
+                );
                 return 1;
             }
         };
@@ -349,7 +354,36 @@ where
             report_unmatched(&transcript);
             continue;
         };
-        let _ = execute(intent);
+        if let Err(error) = execute(intent) {
+            set_status(status, wake.as_ref(), VoiceListenerStatus::Failed(error));
+        }
+    }
+}
+
+fn failure_message(primary: impl Into<String>, cleanup: Result<(), String>) -> String {
+    let primary = primary.into();
+    match cleanup {
+        Ok(()) => primary,
+        Err(error) => format!("{primary}; {error}"),
+    }
+}
+
+fn terminate_hex_child(child: &mut Child, child_pid: &Mutex<Option<u32>>) -> Result<(), String> {
+    let pid = child.id();
+    let stop_result = child.kill();
+    let wait_result = child.wait();
+    clear_child_pid(child_pid, pid);
+    let mut failures = Vec::new();
+    if let Err(error) = stop_result {
+        failures.push(format!("failed to stop hex dictation: {error}"));
+    }
+    if let Err(error) = wait_result {
+        failures.push(format!("failed to reap hex dictation: {error}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
     }
 }
 
@@ -385,15 +419,22 @@ fn spawn_in_child_process_group(command: &mut Command) -> std::io::Result<Child>
     spawn_in_new_process_group(command)
 }
 
+fn signal_child_pid(pid: u32) -> Result<(), String> {
+    let group = ProcessGroupId::from_child_id(pid)
+        .map_err(|error| format!("invalid hex dictation child pid {pid}: {error}"))?;
+    signal_process_group(group, Signal::Kill)
+        .map_err(|error| format!("failed to stop hex dictation process group {pid}: {error}"))
+}
+
 pub(crate) fn kill_child_in_slot(child_pid: &Mutex<Option<u32>>) {
     let pid = child_pid
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .filter(|pid| *pid > 1);
     if let Some(pid) = pid
-        && let Ok(group) = ProcessGroupId::from_child_id(pid)
+        && let Err(error) = signal_child_pid(pid)
     {
-        let _ = signal_process_group(group, Signal::Kill);
+        eprintln!("{error}");
     }
 }
 
@@ -575,5 +616,77 @@ mod tests {
         kill_child_in_slot(&slot);
         let status = child.wait().expect("wait for sleep");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn execute_error_updates_listener_status_and_wakes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let hex = directory.path().join("voice-hex-fixture");
+        std::fs::copy(crate::test_child_binary(), &hex).expect("copy voice fixture");
+        let mut permissions = std::fs::metadata(&hex)
+            .expect("voice fixture metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&hex, permissions).expect("voice fixture permissions");
+        let stop = AtomicBool::new(false);
+        let status = Arc::new(Mutex::new(VoiceListenerStatus::Stopped));
+        let gate = new_voice_window_gate(true);
+        let child_pid = Mutex::new(None);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let wake_status = Arc::clone(&status);
+        let observed_statuses = Arc::clone(&observed);
+        let counter = Arc::clone(&wake_count);
+        let wake: VoiceWake = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            observed_statuses
+                .lock()
+                .expect("observed statuses")
+                .push(wake_status.lock().expect("listener status").clone());
+        });
+        let result = listen_loop(
+            VoiceListenerContext {
+                hex_bin: &hex,
+                stop: &stop,
+                status: &status,
+                window_gate: &gate,
+                child_pid: &child_pid,
+                wake: Some(wake),
+            },
+            |intent| {
+                assert_eq!(intent, VoiceIntent::StartRecording);
+                stop.store(true, Ordering::SeqCst);
+                Err("command bridge unavailable".into())
+            },
+            |_| {},
+        );
+        assert_eq!(result, 0);
+        assert!(wake_count.load(Ordering::SeqCst) >= 1);
+        assert!(
+            observed.lock().expect("observed statuses").iter().any(
+                |status| matches!(status, VoiceListenerStatus::Failed(message) if message == "command bridge unavailable")
+            ),
+            "listener failure status was not surfaced"
+        );
+    }
+
+    #[test]
+    fn cleanup_and_signal_failures_are_reported() {
+        assert_eq!(failure_message("read failed", Ok(())), "read failed");
+        assert_eq!(
+            failure_message(
+                "read failed",
+                Err("failed to stop hex dictation: missing".into())
+            ),
+            "read failed; failed to stop hex dictation: missing"
+        );
+        let invalid = signal_child_pid(u32::MAX).unwrap_err();
+        assert!(
+            invalid.contains("invalid hex dictation child pid"),
+            "{invalid}"
+        );
     }
 }

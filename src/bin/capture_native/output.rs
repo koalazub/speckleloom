@@ -615,43 +615,19 @@ pub(super) fn sha256_hex(packet: &[u8]) -> String {
     value
 }
 
-pub(super) fn enum_metadata_name(value: impl std::fmt::Debug) -> String {
-    let value = format!("{value:?}");
-    let mut name = String::with_capacity(value.len() + 8);
-    for character in value.chars() {
-        if character.is_uppercase() {
-            if !name.is_empty() {
-                name.push('_');
-            }
-            name.push(character);
-        } else {
-            name.push(character.to_ascii_uppercase());
-        }
-    }
-    name
+fn latch_report_failure(bus: &OutputBus, category: &str, message: &str, reason: String) {
+    bus.fail_output(OutputFailure::Report {
+        category: category.to_owned(),
+        message: message.chars().take(512).collect(),
+        reason,
+    });
 }
 
 pub(super) fn publish_error(bus: &OutputBus, category: &str, message: &str) {
     let bounded = message.chars().take(512).collect::<String>();
-    let packet = match error_packet(category, &bounded) {
-        Ok(packet) => packet,
-        Err(error) => {
-            bus.fail_output(OutputFailure::Report {
-                category: category.to_owned(),
-                message: bounded,
-                reason: error,
-            });
-            return;
-        }
-    };
-    if let Err(reason) = bus.publish_critical(packet) {
-        bus.fail_output(OutputFailure::Report {
-            category: category.to_owned(),
-            message: bounded,
-            reason,
-        });
-    } else {
-        bus.force_diagnostics();
+    match error_packet(category, &bounded).and_then(|packet| bus.publish_critical(packet)) {
+        Ok(()) => bus.force_diagnostics(),
+        Err(reason) => latch_report_failure(bus, category, &bounded, reason),
     }
 }
 
@@ -660,6 +636,21 @@ pub(super) fn publish_configuration_state(
     state: &configuration::ConfigurationState,
 ) -> Result<(), String> {
     bus.publish_critical(configuration_state_packet(state)?)
+}
+
+pub(super) fn publish_configuration_state_or_report(
+    bus: &OutputBus,
+    state: &configuration::ConfigurationState,
+) {
+    let message = state
+        .error
+        .as_deref()
+        .unwrap_or("configuration state could not be published");
+    if let Err(reason) =
+        configuration_state_packet(state).and_then(|packet| bus.publish_critical(packet))
+    {
+        latch_report_failure(bus, "configuration_state", message, reason);
+    }
 }
 
 pub(super) fn transport_summary_text(

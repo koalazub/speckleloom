@@ -5,7 +5,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
-        mpsc::SyncSender,
+        mpsc::{SyncSender, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -398,7 +398,21 @@ fn output_writer(
             shared.changed.notify_all();
             recorded
         };
-        let _ = wake.try_send(ControlEvent::OutputFailed(recorded));
+        let notification_failure = match wake.try_send(ControlEvent::OutputFailed(recorded.clone()))
+        {
+            Ok(()) => None,
+            Err(TrySendError::Full(_)) => Some("worker wake queue is full"),
+            Err(TrySendError::Disconnected(_)) => Some("worker wake receiver is disconnected"),
+        };
+        if let Some(reason) = notification_failure {
+            let mut state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let failure = state.failed.get_or_insert(recorded);
+            failure.push_str(&format!("; worker notification failed: {reason}"));
+            shared.changed.notify_all();
+        }
     }
 }
 
@@ -422,6 +436,18 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .extend_from_slice(buffer);
             Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("sink failure"))
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -586,6 +612,32 @@ mod tests {
         drop(bus);
         writer_thread.join().expect("writer thread");
         assert_eq!(&*bytes.lock().expect("collected bytes"), &[7_u8, 8, 9]);
+    }
+
+    #[test]
+    fn worker_wake_failure_is_latched_with_output_failure() {
+        for disconnected in [false, true] {
+            let (wake_sender, wake_receiver) = mpsc::sync_channel(if disconnected { 1 } else { 0 });
+            if disconnected {
+                drop(wake_receiver);
+            }
+            let (bus, writer_thread) = OutputBus::start_target(
+                wake_sender,
+                OutputTarget::Stream(Box::new(FailingWriter)),
+                OutputLimits::default(),
+            )
+            .expect("output writer");
+            bus.send_control(vec![1, 2, 3]).expect("queued packet");
+            writer_thread.join().expect("writer thread");
+            let failure = bus.failed().expect("latched output failure");
+            assert!(failure.contains("sink failure"), "{failure}");
+            assert!(failure.contains("worker notification failed"), "{failure}");
+            if disconnected {
+                assert!(failure.contains("disconnected"), "{failure}");
+            } else {
+                assert!(failure.contains("full"), "{failure}");
+            }
+        }
     }
 
     #[test]
