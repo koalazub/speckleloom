@@ -954,6 +954,7 @@ impl Render for CaptureWindow {
         let preview_view = self.preview_view.clone();
         let canvas_frame = preview_frame.clone();
         let preview_accent = p.accent;
+        let preview_overlay = p.overlay;
         let event_selection_frozen = preview_view.borrow().has_selection_freeze();
         let preview_caption = if !active_centre_panes.contains(CentrePaneKind::Events) {
             String::new()
@@ -1475,22 +1476,33 @@ impl Render for CaptureWindow {
                 canvas(
                     move |_, _, _| {},
                     move |bounds, _, window, _cx| {
+                        let rem = f32::from(window.rem_size());
+                        let plot_pad_px = rem * ui_design::PIEZO_PLOT_PAD_REM;
+                        let hairline_px = rem * ui_design::HAIRLINE_REM;
+                        let stroke_px = rem * ui_design::PIEZO_STROKE_WIDTH_REM;
+                        let selection_handle_px = rem * ui_design::PIEZO_SELECTION_HANDLE_WIDTH_REM;
+                        let onset_tick_width_px = rem * ui_design::PIEZO_ONSET_TICK_WIDTH_REM;
+                        let onset_tick_height_px = rem * ui_design::PIEZO_ONSET_TICK_HEIGHT_REM;
                         window.paint_quad(gpui::quad(
                             bounds,
                             gpui::Corners::all(px(0.)),
                             rgb(piezo_bg),
                             gpui::Edges::all(px(0.)),
-                            gpui::rgba(0x0000_0000),
+                            gpui::transparent_black(),
                             gpui::BorderStyle::Solid,
                         ));
-                        piezo_view_state.borrow_mut().bounds = Some(bounds);
+                        {
+                            let mut view = piezo_view_state.borrow_mut();
+                            view.bounds = Some(bounds);
+                            view.plot_pad_px = plot_pad_px;
+                        }
                         let Some(frame) = piezo_canvas_frame.as_ref() else {
                             return;
                         };
                         let width: f32 = bounds.size.width.into();
                         let height: f32 = bounds.size.height.into();
-                        let plot_width = width - 2.0 * PIEZO_PLOT_PAD_PX;
-                        let plot_height = height - 2.0 * PIEZO_PLOT_PAD_PX;
+                        let plot_width = width - 2.0 * plot_pad_px;
+                        let plot_height = height - 2.0 * plot_pad_px;
                         if plot_width <= 0.0 || plot_height <= 0.0 {
                             return;
                         }
@@ -1543,12 +1555,12 @@ impl Render for CaptureWindow {
                         let y_max = data_max + range_pad;
                         let y_for = |mv: f32| -> f32 {
                             f32::from(bounds.origin.y)
-                                + PIEZO_PLOT_PAD_PX
+                                + plot_pad_px
                                 + (1.0 - (mv - y_min) / (y_max - y_min)) * plot_height
                         };
                         let x_for = |start_us: u64| -> f32 {
                             f32::from(bounds.origin.x)
-                                + PIEZO_PLOT_PAD_PX
+                                + plot_pad_px
                                 + ((start_us.saturating_sub(visible_start) as f32) / visible_span)
                                     * plot_width
                         };
@@ -1556,15 +1568,15 @@ impl Render for CaptureWindow {
                             window.paint_quad(gpui::quad(
                                 Bounds::new(
                                     point(
-                                        bounds.origin.x + px(PIEZO_PLOT_PAD_PX),
+                                        bounds.origin.x + px(plot_pad_px),
                                         px(y_for(y_min + (y_max - y_min) * fraction)),
                                     ),
-                                    size(px(plot_width), px(1.)),
+                                    size(px(plot_width), px(hairline_px)),
                                 ),
                                 gpui::Corners::all(px(0.)),
                                 rgb(piezo_border).opacity(0.45),
                                 gpui::Edges::all(px(0.)),
-                                gpui::rgba(0x0000_0000),
+                                gpui::transparent_black(),
                                 gpui::BorderStyle::Solid,
                             ));
                         }
@@ -1573,28 +1585,25 @@ impl Render for CaptureWindow {
                             let x1 = x_for(sel_end);
                             window.paint_quad(gpui::quad(
                                 Bounds::new(
-                                    point(
-                                        px(x0),
-                                        px(f32::from(bounds.origin.y) + PIEZO_PLOT_PAD_PX),
-                                    ),
-                                    size(px((x1 - x0).max(1.0)), px(plot_height)),
+                                    point(px(x0), px(f32::from(bounds.origin.y) + plot_pad_px)),
+                                    size(px((x1 - x0).max(hairline_px)), px(plot_height)),
                                 ),
                                 gpui::Corners::all(px(0.)),
                                 rgb(piezo_accent).opacity(0.12),
                                 gpui::Edges::all(px(0.)),
-                                gpui::rgba(0x0000_0000),
+                                gpui::transparent_black(),
                                 gpui::BorderStyle::Solid,
                             ));
                         }
                         let bucket_width =
                             plot_width * piezo_graph::BUCKET_US as f32 / visible_span;
-                        let stride = if bucket_width >= 1.0 {
+                        let stride = if bucket_width >= hairline_px {
                             1
                         } else {
-                            (1.0 / bucket_width).ceil() as usize
+                            (hairline_px / bucket_width).ceil() as usize
                         };
-                        let quad_width = (bucket_width * stride as f32).max(1.0);
-                        let mut median_line = PathBuilder::stroke(px(2.));
+                        let quad_width = (bucket_width * stride as f32).max(hairline_px);
+                        let mut median_line = PathBuilder::stroke(px(stroke_px));
                         let mut first_point = true;
                         for bucket in cached_view.cached_buckets.iter().step_by(stride) {
                             let x = x_for(bucket.start_us);
@@ -1609,19 +1618,25 @@ impl Render for CaptureWindow {
                                 gpui::Corners::all(px(0.)),
                                 rgb(piezo_accent).opacity(0.3),
                                 gpui::Edges::all(px(0.)),
-                                gpui::rgba(0x0000_0000),
+                                gpui::transparent_black(),
                                 gpui::BorderStyle::Solid,
                             ));
                             let center_x = x + quad_width / 2.0;
                             window.paint_quad(gpui::quad(
                                 Bounds::new(
-                                    point(px(center_x - 0.5), px(y_for(bucket.max_mv))),
-                                    size(px(1.), px(y_for(bucket.min_mv) - y_for(bucket.max_mv))),
+                                    point(
+                                        px(center_x - selection_handle_px / 2.0),
+                                        px(y_for(bucket.max_mv)),
+                                    ),
+                                    size(
+                                        px(selection_handle_px),
+                                        px(y_for(bucket.min_mv) - y_for(bucket.max_mv)),
+                                    ),
                                 ),
                                 gpui::Corners::all(px(0.)),
                                 rgb(piezo_accent).opacity(0.45),
                                 gpui::Edges::all(px(0.)),
-                                gpui::rgba(0x0000_0000),
+                                gpui::transparent_black(),
                                 gpui::BorderStyle::Solid,
                             ));
                             if first_point {
@@ -1640,14 +1655,14 @@ impl Render for CaptureWindow {
                                     Bounds::new(
                                         point(
                                             px(x_for(edge_us)),
-                                            px(f32::from(bounds.origin.y) + PIEZO_PLOT_PAD_PX),
+                                            px(f32::from(bounds.origin.y) + plot_pad_px),
                                         ),
-                                        size(px(1.), px(plot_height)),
+                                        size(px(selection_handle_px), px(plot_height)),
                                     ),
                                     gpui::Corners::all(px(0.)),
                                     rgb(piezo_accent).opacity(0.8),
                                     gpui::Edges::all(px(0.)),
-                                    gpui::rgba(0x0000_0000),
+                                    gpui::transparent_black(),
                                     gpui::BorderStyle::Solid,
                                 ));
                             }
@@ -1664,13 +1679,13 @@ impl Render for CaptureWindow {
                             let x = x_for(bucket.start_us);
                             window.paint_quad(gpui::quad(
                                 Bounds::new(
-                                    point(px(x), bounds.origin.y + px(PIEZO_PLOT_PAD_PX)),
-                                    size(px(2.), px(18.)),
+                                    point(px(x), bounds.origin.y + px(plot_pad_px)),
+                                    size(px(onset_tick_width_px), px(onset_tick_height_px)),
                                 ),
                                 gpui::Corners::all(px(0.)),
                                 rgb(piezo_danger),
                                 gpui::Edges::all(px(0.)),
-                                gpui::rgba(0x0000_0000),
+                                gpui::transparent_black(),
                                 gpui::BorderStyle::Solid,
                             ));
                         }
@@ -1742,236 +1757,261 @@ impl Render for CaptureWindow {
                         for (slot_index, kind) in
                             active_centre_panes.as_slice().iter().copied().enumerate()
                         {
-                            let content: AnyElement =
-                                match kind {
-                                    CentrePaneKind::Events => {
-                                        let preview_textures = preview_textures.clone();
-                                        let canvas_frame = canvas_frame.clone();
-                                        let preview_errors = preview_errors.clone();
-                                        let preview_view = preview_view.clone();
-                                        let replay_analysis = replay_analysis.clone();
-                                        let telemetry = telemetry.clone();
-                                        let paint_evidence = paint_evidence.clone();
-                                        let bridge_wake = bridge_wake.clone();
-                                        design_controls::focusable_pane(
-                                    "event-image",
-                                    "Event preview",
-                                    p,
-                                    &self.preview_focus_handle,
-                                    cx,
-                                )
-                                .relative()
-                                .flex_1()
-                                .min_h(rems(0.0))
-                                .w_full()
-                                .bg(rgb(p.inset))
-                                .aria_description(
-                                    "Scroll or pinch to zoom, drag to pan, press C for views.",
-                                )
-                                .cursor_pointer()
-                                .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
-                                    let Some(bounds) = this.preview_view.borrow().bounds else {
-                                        return;
-                                    };
-                                    let anchor = (
-                                        f32::from(event.position.x - bounds.origin.x),
-                                        f32::from(event.position.y - bounds.origin.y),
-                                    );
-                                    let amount = match event.delta {
-                                        ScrollDelta::Pixels(delta) => f32::from(delta.y) * 0.01,
-                                        ScrollDelta::Lines(delta) => delta.y * 0.12,
-                                    };
-                                    this.zoom_preview((-amount).exp2(), Some(anchor), cx);
-                                    cx.stop_propagation();
-                                }))
-                                .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
-                                    let Some(bounds) = this.preview_view.borrow().bounds else {
-                                        return;
-                                    };
-                                    let anchor = (
-                                        f32::from(event.position.x - bounds.origin.x),
-                                        f32::from(event.position.y - bounds.origin.y),
-                                    );
-                                    this.zoom_preview(
-                                        (1.0 + event.delta).max(0.1),
-                                        Some(anchor),
+                            let content: AnyElement = match kind {
+                                CentrePaneKind::Events => {
+                                    let preview_textures = preview_textures.clone();
+                                    let canvas_frame = canvas_frame.clone();
+                                    let preview_errors = preview_errors.clone();
+                                    let preview_view = preview_view.clone();
+                                    let replay_analysis = replay_analysis.clone();
+                                    let telemetry = telemetry.clone();
+                                    let paint_evidence = paint_evidence.clone();
+                                    let bridge_wake = bridge_wake.clone();
+                                    design_controls::focusable_pane(
+                                        "event-image",
+                                        "Event preview",
+                                        p,
+                                        &self.preview_focus_handle,
                                         cx,
-                                    );
-                                }))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                        this.preview_focus_handle.focus(window, cx);
-                                        let pos = (
-                                            f32::from(event.position.x),
-                                            f32::from(event.position.y),
-                                        );
-                                        let drafting =
-                                            this.preview_view.borrow_mut().begin_pointer(
-                                                pos,
-                                                event.modifiers.shift,
-                                                this.source == Source::Replay,
-                                            );
-                                        if drafting {
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                                .on_mouse_move(cx.listener(
-                                    |this, event: &MouseMoveEvent, _, cx| {
-                                        if !event.dragging() {
-                                            return;
-                                        }
-                                        let pos = (
-                                            f32::from(event.position.x),
-                                            f32::from(event.position.y),
-                                        );
-                                        if this.preview_view.borrow_mut().drag_to(pos) {
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                                .on_mouse_up(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                                        let pos = (
-                                            f32::from(event.position.x),
-                                            f32::from(event.position.y),
-                                        );
-                                        let frame = this.supervisor.snapshot_shared().frame.clone();
-                                        let release =
-                                            this.preview_view.borrow_mut().end_pointer(pos, frame);
-                                        if let PreviewPointerRelease::RoiDraft(Some(roi)) = release
-                                        {
-                                            this.replay_analysis.update(cx, |panel, cx| {
-                                                panel.set_spatial_roi(roi, cx)
-                                            });
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                    if event.click_count() >= 2 {
-                                        this.fit_preview(cx);
-                                    }
-                                }))
-                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                    if this.source == Source::Replay
-                                        && !event.is_held
-                                        && let Some(action) =
-                                            this.playback_shortcuts().action_for(&event.keystroke)
-                                    {
-                                        this.dispatch_playback_shortcut(action, cx);
-                                        cx.stop_propagation();
-                                        return;
-                                    }
-                                    let step = if event.keystroke.modifiers.shift {
-                                        120.0
-                                    } else {
-                                        40.0
-                                    };
-                                    let Some(action) =
-                                        PreviewKeyAction::from_keystroke(&event.keystroke)
-                                    else {
-                                        return;
-                                    };
-                                    match action {
-                                        PreviewKeyAction::ExitFocusMode => {
-                                            let handled = this
-                                                .preview_view
-                                                .borrow_mut()
-                                                .cancel_draft_or_clear_selection();
-                                            if handled {
-                                                cx.notify();
-                                            } else if !this.preview_focus_mode {
+                                    )
+                                    .relative()
+                                    .flex_1()
+                                    .min_h(rems(0.0))
+                                    .w_full()
+                                    .bg(rgb(p.inset))
+                                    .aria_description(
+                                        "Scroll or pinch to zoom, drag to pan, press C for views.",
+                                    )
+                                    .cursor_pointer()
+                                    .on_scroll(cx.listener(
+                                        |this, event: &gpui::ScrollEvent, _, cx| {
+                                            let Some(bounds) = this.preview_view.borrow().bounds
+                                            else {
                                                 return;
-                                            } else {
-                                                this.preview_focus_mode = false;
+                                            };
+                                            let anchor = (
+                                                f32::from(event.position.x - bounds.origin.x),
+                                                f32::from(event.position.y - bounds.origin.y),
+                                            );
+                                            let amount = match event.delta {
+                                                ScrollDelta::Pixels(delta) => {
+                                                    f32::from(delta.y) * 0.01
+                                                }
+                                                ScrollDelta::Lines(delta) => delta.y * 0.12,
+                                            };
+                                            this.zoom_preview((-amount).exp2(), Some(anchor), cx);
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                    .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                                        let Some(bounds) = this.preview_view.borrow().bounds else {
+                                            return;
+                                        };
+                                        let anchor = (
+                                            f32::from(event.position.x - bounds.origin.x),
+                                            f32::from(event.position.y - bounds.origin.y),
+                                        );
+                                        this.zoom_preview(
+                                            (1.0 + event.delta).max(0.1),
+                                            Some(anchor),
+                                            cx,
+                                        );
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            this.preview_focus_handle.focus(window, cx);
+                                            let pos = (
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                            );
+                                            let drafting =
+                                                this.preview_view.borrow_mut().begin_pointer(
+                                                    pos,
+                                                    event.modifiers.shift,
+                                                    this.source == Source::Replay,
+                                                );
+                                            if drafting {
                                                 cx.notify();
                                             }
+                                        }),
+                                    )
+                                    .on_mouse_move(cx.listener(
+                                        |this, event: &MouseMoveEvent, _, cx| {
+                                            if !event.dragging() {
+                                                return;
+                                            }
+                                            let pos = (
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                            );
+                                            if this.preview_view.borrow_mut().drag_to(pos) {
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                                            let pos = (
+                                                f32::from(event.position.x),
+                                                f32::from(event.position.y),
+                                            );
+                                            let frame =
+                                                this.supervisor.snapshot_shared().frame.clone();
+                                            let release = this
+                                                .preview_view
+                                                .borrow_mut()
+                                                .end_pointer(pos, frame);
+                                            if let PreviewPointerRelease::RoiDraft(Some(roi)) =
+                                                release
+                                            {
+                                                this.replay_analysis.update(cx, |panel, cx| {
+                                                    panel.set_spatial_roi(roi, cx)
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                        if event.click_count() >= 2 {
+                                            this.fit_preview(cx);
                                         }
-                                        PreviewKeyAction::TogglePreview => this.toggle_preview(cx),
-                                        PreviewKeyAction::ZoomIn => {
-                                            this.zoom_preview(1.25, None, cx)
-                                        }
-                                        PreviewKeyAction::ZoomOut => {
-                                            this.zoom_preview(0.8, None, cx)
-                                        }
-                                        PreviewKeyAction::FitView => this.fit_preview(cx),
-                                        PreviewKeyAction::CycleCentreView => {
-                                            let next_view = this.centre_view.toggled();
-                                            this.set_centre_view(next_view);
-                                        }
-                                        PreviewKeyAction::PanLeft => {
-                                            this.pan_preview(step, 0.0, cx)
-                                        }
-                                        PreviewKeyAction::PanRight => {
-                                            this.pan_preview(-step, 0.0, cx)
-                                        }
-                                        PreviewKeyAction::PanUp => this.pan_preview(0.0, step, cx),
-                                        PreviewKeyAction::PanDown => {
-                                            this.pan_preview(0.0, -step, cx)
-                                        }
-                                    }
-                                    cx.stop_propagation();
-                                }))
-                                .child(
-                                    canvas(
-                                        move |_, _, _| {},
-                                        move |bounds, _, window, cx| {
-                                            let target = preview_textures
-                                                .borrow()
-                                                .target_for_paint(canvas_frame.as_ref());
-                                            let Some(frame) = target else {
-                                                preview_textures.borrow_mut().record_painted(None);
-                                                schedule_preview_retirement(
-                                                    window,
-                                                    view_id,
-                                                    preview_textures.clone(),
-                                                    preview_errors.clone(),
-                                                );
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if this.source == Source::Replay
+                                                && !event.is_held
+                                                && let Some(action) = this
+                                                    .playback_shortcuts()
+                                                    .action_for(&event.keystroke)
+                                            {
+                                                this.dispatch_playback_shortcut(action, cx);
+                                                cx.stop_propagation();
+                                                return;
+                                            }
+                                            let step = if event.keystroke.modifiers.shift {
+                                                120.0
+                                            } else {
+                                                40.0
+                                            };
+                                            let Some(action) =
+                                                PreviewKeyAction::from_keystroke(&event.keystroke)
+                                            else {
                                                 return;
                                             };
-                                            let rect = {
-                                                let mut view = preview_view.borrow_mut();
-                                                view.bounds = Some(bounds);
-                                                view.frame_size =
-                                                    Some((frame.sensor_width, frame.sensor_height));
-                                                view.fit_to_window = fit_to_window;
-                                                view.clamp();
-                                                let Some(base) = view.base_rect(bounds) else {
+                                            match action {
+                                                PreviewKeyAction::ExitFocusMode => {
+                                                    let handled = this
+                                                        .preview_view
+                                                        .borrow_mut()
+                                                        .cancel_draft_or_clear_selection();
+                                                    if handled {
+                                                        cx.notify();
+                                                    } else if !this.preview_focus_mode {
+                                                        return;
+                                                    } else {
+                                                        this.preview_focus_mode = false;
+                                                        cx.notify();
+                                                    }
+                                                }
+                                                PreviewKeyAction::TogglePreview => {
+                                                    this.toggle_preview(cx)
+                                                }
+                                                PreviewKeyAction::ZoomIn => {
+                                                    this.zoom_preview(1.25, None, cx)
+                                                }
+                                                PreviewKeyAction::ZoomOut => {
+                                                    this.zoom_preview(0.8, None, cx)
+                                                }
+                                                PreviewKeyAction::FitView => this.fit_preview(cx),
+                                                PreviewKeyAction::CycleCentreView => {
+                                                    let next_view = this.centre_view.toggled();
+                                                    this.set_centre_view(next_view);
+                                                }
+                                                PreviewKeyAction::PanLeft => {
+                                                    this.pan_preview(step, 0.0, cx)
+                                                }
+                                                PreviewKeyAction::PanRight => {
+                                                    this.pan_preview(-step, 0.0, cx)
+                                                }
+                                                PreviewKeyAction::PanUp => {
+                                                    this.pan_preview(0.0, step, cx)
+                                                }
+                                                PreviewKeyAction::PanDown => {
+                                                    this.pan_preview(0.0, -step, cx)
+                                                }
+                                            }
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                    .child(
+                                        canvas(
+                                            move |_, _, _| {},
+                                            move |bounds, _, window, cx| {
+                                                let target = preview_textures
+                                                    .borrow()
+                                                    .target_for_paint(canvas_frame.as_ref());
+                                                let Some(frame) = target else {
+                                                    preview_textures
+                                                        .borrow_mut()
+                                                        .record_painted(None);
+                                                    schedule_preview_retirement(
+                                                        window,
+                                                        view_id,
+                                                        preview_textures.clone(),
+                                                        preview_errors.clone(),
+                                                    );
                                                     return;
                                                 };
-                                                event_view::navigated_rect(
-                                                    base,
-                                                    bounds.size.width.into(),
-                                                    bounds.size.height.into(),
-                                                    view.zoom,
-                                                    view.pan.0,
-                                                    view.pan.1,
-                                                )
-                                            };
-                                            {
-                                                let image_bounds = Bounds::new(
-                                                    bounds.origin + point(px(rect.x), px(rect.y)),
-                                                    size(px(rect.width), px(rect.height)),
-                                                );
-                                                match window.paint_image(
-                                                    bounds,
-                                                    image_bounds,
-                                                    Default::default(),
-                                                    frame.image.clone(),
-                                                    0,
-                                                    false,
-                                                ) {
-                                                    Ok(()) => {
-                                                        if preview_source == Source::Replay
-                                                            && frame.sensor_width > 0
-                                                            && frame.sensor_height > 0
-                                                        {
-                                                            let overlay_roi = {
-                                                                let view = preview_view.borrow();
-                                                                match view.pointer {
+                                                let rem = f32::from(window.rem_size());
+                                                let overlay_radius = rem * ui_design::HAIRLINE_REM;
+                                                let overlay_border =
+                                                    rem * ui_design::CONTROL_BORDER_REM;
+                                                let rect = {
+                                                    let mut view = preview_view.borrow_mut();
+                                                    view.bounds = Some(bounds);
+                                                    view.frame_size = Some((
+                                                        frame.sensor_width,
+                                                        frame.sensor_height,
+                                                    ));
+                                                    view.fit_to_window = fit_to_window;
+                                                    view.clamp();
+                                                    let Some(base) = view.base_rect(bounds) else {
+                                                        return;
+                                                    };
+                                                    event_view::navigated_rect(
+                                                        base,
+                                                        bounds.size.width.into(),
+                                                        bounds.size.height.into(),
+                                                        view.zoom,
+                                                        view.pan.0,
+                                                        view.pan.1,
+                                                    )
+                                                };
+                                                {
+                                                    let image_bounds = Bounds::new(
+                                                        bounds.origin
+                                                            + point(px(rect.x), px(rect.y)),
+                                                        size(px(rect.width), px(rect.height)),
+                                                    );
+                                                    match window.paint_image(
+                                                        bounds,
+                                                        image_bounds,
+                                                        Default::default(),
+                                                        frame.image.clone(),
+                                                        0,
+                                                        false,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            if preview_source == Source::Replay
+                                                                && frame.sensor_width > 0
+                                                                && frame.sensor_height > 0
+                                                            {
+                                                                let overlay_roi = {
+                                                                    let view =
+                                                                        preview_view.borrow();
+                                                                    match view.pointer {
                                                                 PreviewPointerState::RoiDraft {
                                                                     start,
                                                                     end,
@@ -1979,56 +2019,67 @@ impl Render for CaptureWindow {
                                                                     .screen_box_to_roi(start, end),
                                                                 _ => None,
                                                             }
+                                                                }
+                                                                .or_else(|| {
+                                                                    replay_analysis
+                                                                        .read(cx)
+                                                                        .active_spatial_roi_filter()
+                                                                });
+                                                                if let Some(roi) = overlay_roi
+                                                                    && !(roi.x_min == 0
+                                                                        && roi.y_min == 0
+                                                                        && roi.x_max_exclusive
+                                                                            >= frame.sensor_width
+                                                                        && roi.y_max_exclusive
+                                                                            >= frame.sensor_height)
+                                                                {
+                                                                    let sx = rect.width
+                                                                        / frame.sensor_width as f32;
+                                                                    let sy = rect.height
+                                                                        / frame.sensor_height
+                                                                            as f32;
+                                                                    let roi_bounds =
+                                                                        Bounds::new(
+                                                                            image_bounds.origin
+                                                                                + point(
+                                                                                    px(roi.x_min
+                                                                                        as f32
+                                                                                        * sx),
+                                                                                    px(roi.y_min
+                                                                                        as f32
+                                                                                        * sy),
+                                                                                ),
+                                                                            size(
+                                                                                px((roi
+                                                                                    .x_max_exclusive
+                                                                                    - roi.x_min)
+                                                                                    as f32
+                                                                                    * sx),
+                                                                                px((roi
+                                                                                    .y_max_exclusive
+                                                                                    - roi.y_min)
+                                                                                    as f32
+                                                                                    * sy),
+                                                                            ),
+                                                                        );
+                                                                    window.paint_quad(gpui::quad(
+                                                                        roi_bounds,
+                                                                        gpui::Corners::all(px(
+                                                                            overlay_radius,
+                                                                        )),
+                                                                        rgb(preview_overlay)
+                                                                            .opacity(0.10),
+                                                                        gpui::Edges::all(px(
+                                                                            overlay_border,
+                                                                        )),
+                                                                        rgb(preview_overlay),
+                                                                        gpui::BorderStyle::Solid,
+                                                                    ));
+                                                                }
                                                             }
-                                                            .or_else(|| {
-                                                                replay_analysis
-                                                                    .read(cx)
-                                                                    .active_spatial_roi_filter()
-                                                            });
-                                                            if let Some(roi) = overlay_roi
-                                                                && !(roi.x_min == 0
-                                                                    && roi.y_min == 0
-                                                                    && roi.x_max_exclusive
-                                                                        >= frame.sensor_width
-                                                                    && roi.y_max_exclusive
-                                                                        >= frame.sensor_height)
-                                                            {
-                                                                let sx = rect.width
-                                                                    / frame.sensor_width as f32;
-                                                                let sy = rect.height
-                                                                    / frame.sensor_height as f32;
-                                                                let roi_bounds = Bounds::new(
-                                                                    image_bounds.origin
-                                                                        + point(
-                                                                            px(roi.x_min as f32
-                                                                                * sx),
-                                                                            px(roi.y_min as f32
-                                                                                * sy),
-                                                                        ),
-                                                                    size(
-                                                                        px((roi.x_max_exclusive
-                                                                            - roi.x_min)
-                                                                            as f32
-                                                                            * sx),
-                                                                        px((roi.y_max_exclusive
-                                                                            - roi.y_min)
-                                                                            as f32
-                                                                            * sy),
-                                                                    ),
-                                                                );
-                                                                window.paint_quad(gpui::quad(
-                                                                    roi_bounds,
-                                                                    gpui::Corners::all(px(1.0)),
-                                                                    gpui::rgba(0xffd23c1a),
-                                                                    gpui::Edges::all(px(2.0)),
-                                                                    gpui::rgb(0xffd23c),
-                                                                    gpui::BorderStyle::Solid,
-                                                                ));
-                                                            }
-                                                        }
-                                                        let magnify_draft = {
-                                                            let view = preview_view.borrow();
-                                                            match view.pointer {
+                                                            let magnify_draft = {
+                                                                let view = preview_view.borrow();
+                                                                match view.pointer {
                                                             PreviewPointerState::MagnifyDraft {
                                                                 start,
                                                                 end,
@@ -2036,92 +2087,111 @@ impl Render for CaptureWindow {
                                                             } => Some((start, end)),
                                                             _ => None,
                                                         }
-                                                        };
-                                                        if let Some((start, end)) = magnify_draft {
-                                                            let bounds_left: f32 =
-                                                                bounds.origin.x.into();
-                                                            let bounds_top: f32 =
-                                                                bounds.origin.y.into();
-                                                            let bounds_right = bounds_left
-                                                                + f32::from(bounds.size.width);
-                                                            let bounds_bottom = bounds_top
-                                                                + f32::from(bounds.size.height);
-                                                            let x_min = start
-                                                                .0
-                                                                .min(end.0)
-                                                                .clamp(bounds_left, bounds_right);
-                                                            let x_max = start
-                                                                .0
-                                                                .max(end.0)
-                                                                .clamp(bounds_left, bounds_right);
-                                                            let y_min = start
-                                                                .1
-                                                                .min(end.1)
-                                                                .clamp(bounds_top, bounds_bottom);
-                                                            let y_max = start
-                                                                .1
-                                                                .max(end.1)
-                                                                .clamp(bounds_top, bounds_bottom);
-                                                            if x_max > x_min && y_max > y_min {
-                                                                window.paint_quad(gpui::quad(
-                                                                    Bounds::new(
-                                                                        point(px(x_min), px(y_min)),
-                                                                        size(
-                                                                            px(x_max - x_min),
-                                                                            px(y_max - y_min),
+                                                            };
+                                                            if let Some((start, end)) =
+                                                                magnify_draft
+                                                            {
+                                                                let bounds_left: f32 =
+                                                                    bounds.origin.x.into();
+                                                                let bounds_top: f32 =
+                                                                    bounds.origin.y.into();
+                                                                let bounds_right = bounds_left
+                                                                    + f32::from(bounds.size.width);
+                                                                let bounds_bottom = bounds_top
+                                                                    + f32::from(bounds.size.height);
+                                                                let x_min =
+                                                                    start.0.min(end.0).clamp(
+                                                                        bounds_left,
+                                                                        bounds_right,
+                                                                    );
+                                                                let x_max =
+                                                                    start.0.max(end.0).clamp(
+                                                                        bounds_left,
+                                                                        bounds_right,
+                                                                    );
+                                                                let y_min =
+                                                                    start.1.min(end.1).clamp(
+                                                                        bounds_top,
+                                                                        bounds_bottom,
+                                                                    );
+                                                                let y_max =
+                                                                    start.1.max(end.1).clamp(
+                                                                        bounds_top,
+                                                                        bounds_bottom,
+                                                                    );
+                                                                if x_max > x_min && y_max > y_min {
+                                                                    window.paint_quad(gpui::quad(
+                                                                        Bounds::new(
+                                                                            point(
+                                                                                px(x_min),
+                                                                                px(y_min),
+                                                                            ),
+                                                                            size(
+                                                                                px(x_max - x_min),
+                                                                                px(y_max - y_min),
+                                                                            ),
                                                                         ),
-                                                                    ),
-                                                                    gpui::Corners::all(px(1.0)),
-                                                                    rgb(preview_accent)
-                                                                        .opacity(0.15),
-                                                                    gpui::Edges::all(px(2.0)),
-                                                                    rgb(preview_accent),
-                                                                    gpui::BorderStyle::Solid,
+                                                                        gpui::Corners::all(px(
+                                                                            overlay_radius,
+                                                                        )),
+                                                                        rgb(preview_accent)
+                                                                            .opacity(0.15),
+                                                                        gpui::Edges::all(px(
+                                                                            overlay_border,
+                                                                        )),
+                                                                        rgb(preview_accent),
+                                                                        gpui::BorderStyle::Solid,
+                                                                    ));
+                                                                }
+                                                            }
+                                                            preview_textures
+                                                                .borrow_mut()
+                                                                .record_painted(Some(
+                                                                    frame.clone(),
                                                                 ));
+                                                            let changed = preview_errors
+                                                                .borrow_mut()
+                                                                .clear_paint();
+                                                            if changed {
+                                                                cx.notify(view_id);
                                                             }
-                                                        }
-                                                        preview_textures
-                                                            .borrow_mut()
-                                                            .record_painted(Some(frame.clone()));
-                                                        let changed = preview_errors
-                                                            .borrow_mut()
-                                                            .clear_paint();
-                                                        if changed {
-                                                            cx.notify(view_id);
-                                                        }
-                                                        schedule_preview_retirement(
-                                                            window,
-                                                            view_id,
-                                                            preview_textures.clone(),
-                                                            preview_errors.clone(),
-                                                        );
-                                                        let is_requested = canvas_frame
-                                                            .as_ref()
-                                                            .is_some_and(|requested| {
-                                                                std::sync::Arc::ptr_eq(
-                                                                    requested, &frame,
-                                                                )
-                                                            });
-                                                        if is_requested {
-                                                            telemetry.update(cx, |panel, cx| {
-                                                                panel.observe_painted_frame(
-                                                                    preview_source,
-                                                                    frame.sequence,
+                                                            schedule_preview_retirement(
+                                                                window,
+                                                                view_id,
+                                                                preview_textures.clone(),
+                                                                preview_errors.clone(),
+                                                            );
+                                                            let is_requested = canvas_frame
+                                                                .as_ref()
+                                                                .is_some_and(|requested| {
+                                                                    std::sync::Arc::ptr_eq(
+                                                                        requested, &frame,
+                                                                    )
+                                                                });
+                                                            if is_requested {
+                                                                telemetry.update(
                                                                     cx,
-                                                                )
-                                                            });
-                                                            let positive = frame.positive_count;
-                                                            let negative = frame.negative_count;
-                                                            paint_evidence.set((
-                                                                frame.sequence,
-                                                                positive,
-                                                                negative,
-                                                            ));
-                                                            if agent_bridge_enabled {
-                                                                bridge_wake.notify();
-                                                            }
-                                                            if preview_source == Source::Replay {
-                                                                let _ = replay_analysis.update(
+                                                                    |panel, cx| {
+                                                                        panel.observe_painted_frame(
+                                                                            preview_source,
+                                                                            frame.sequence,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                                let positive = frame.positive_count;
+                                                                let negative = frame.negative_count;
+                                                                paint_evidence.set((
+                                                                    frame.sequence,
+                                                                    positive,
+                                                                    negative,
+                                                                ));
+                                                                if agent_bridge_enabled {
+                                                                    bridge_wake.notify();
+                                                                }
+                                                                if preview_source == Source::Replay
+                                                                {
+                                                                    let _ = replay_analysis.update(
                                                                     cx,
                                                                     |panel, cx| {
                                                                         panel.preview_frame_painted(
@@ -2131,73 +2201,75 @@ impl Render for CaptureWindow {
                                                                         )
                                                                     },
                                                                 );
-                                                            }
-                                                            if runtime_probe::enabled() {
-                                                                runtime_probe::notify();
+                                                                }
+                                                                if runtime_probe::enabled() {
+                                                                    runtime_probe::notify();
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    Err(error) => {
-                                                        let message = error.to_string();
-                                                        let changed = {
-                                                            let mut errors =
-                                                                preview_errors.borrow_mut();
-                                                            if errors.paint_message()
-                                                                == Some(message.as_str())
-                                                            {
-                                                                false
-                                                            } else {
-                                                                errors.set_paint(message);
-                                                                true
+                                                        Err(error) => {
+                                                            let message = error.to_string();
+                                                            let changed = {
+                                                                let mut errors =
+                                                                    preview_errors.borrow_mut();
+                                                                if errors.paint_message()
+                                                                    == Some(message.as_str())
+                                                                {
+                                                                    false
+                                                                } else {
+                                                                    errors.set_paint(message);
+                                                                    true
+                                                                }
+                                                            };
+                                                            if changed {
+                                                                cx.notify(view_id);
                                                             }
-                                                        };
-                                                        if changed {
-                                                            cx.notify(view_id);
                                                         }
                                                     }
                                                 }
-                                            }
+                                            },
+                                        )
+                                        .size_full(),
+                                    )
+                                    .when(event_selection_frozen && !focus_mode, |pane| {
+                                        pane.child(
+                                            div()
+                                                .id("preview-frozen-hint")
+                                                .debug_selector(|| "preview-frozen-hint".to_owned())
+                                                .absolute()
+                                                .top_2()
+                                                .left_2()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_sm()
+                                                .bg(rgb(p.surface))
+                                                .border(rems(0.0625))
+                                                .border_color(rgb(p.accent))
+                                                .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                                                .line_height(rems(
+                                                    ui_design::CAPTION_LINE_HEIGHT_REM,
+                                                ))
+                                                .text_color(rgb(p.secondary))
+                                                .child("Frozen. Esc to exit."),
+                                        )
+                                    })
+                                    .when_some(
+                                        self.layout_observations.clone(),
+                                        |pane, observations| {
+                                            pane.child(layout_marker("event-image", observations))
                                         },
                                     )
-                                    .size_full(),
-                                )
-                                .when(event_selection_frozen && !focus_mode, |pane| {
-                                    pane.child(
-                                        div()
-                                            .id("preview-frozen-hint")
-                                            .debug_selector(|| "preview-frozen-hint".to_owned())
-                                            .absolute()
-                                            .top_2()
-                                            .left_2()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded_sm()
-                                            .bg(rgb(p.surface))
-                                            .border(rems(0.0625))
-                                            .border_color(rgb(p.accent))
-                                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
-                                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                                            .text_color(rgb(p.secondary))
-                                            .child("Frozen. Esc to exit."),
-                                    )
-                                })
-                                .when_some(
-                                    self.layout_observations.clone(),
-                                    |pane, observations| {
-                                        pane.child(layout_marker("event-image", observations))
-                                    },
-                                )
-                                .into_any_element()
-                                    }
-                                    CentrePaneKind::Contact => contact_pane.take().map_or_else(
-                                        || div().into_any_element(),
-                                        |pane| pane.into_any_element(),
-                                    ),
-                                    CentrePaneKind::Needle => needle_pane.take().map_or_else(
-                                        || div().into_any_element(),
-                                        |pane| pane.into_any_element(),
-                                    ),
-                                };
+                                    .into_any_element()
+                                }
+                                CentrePaneKind::Contact => contact_pane.take().map_or_else(
+                                    || div().into_any_element(),
+                                    |pane| pane.into_any_element(),
+                                ),
+                                CentrePaneKind::Needle => needle_pane.take().map_or_else(
+                                    || div().into_any_element(),
+                                    |pane| pane.into_any_element(),
+                                ),
+                            };
                             let slot_id = kind.slot_debug_id();
                             let slot = design_controls::pane_slot(slot_id, kind.title()).on_drop(
                                 cx.listener(move |this, drag: &CentrePaneDrag, _, cx| {

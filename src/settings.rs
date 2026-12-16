@@ -66,9 +66,9 @@ use gpui::{
 };
 
 use crate::design_controls::{
-    ActionButtonSpec, ActionEmphasis, PopupMenuItemSpec, action_button, group_card, helper_text,
-    labelled_row, popup_menu, popup_menu_button, popup_menu_item, row_divider, segmented_choice,
-    segmented_control, toggle_switch,
+    ActionButtonSpec, ActionEmphasis, AlertState, PopupMenuItemSpec, action_button, alert,
+    group_card, helper_text, keycap, labelled_row, popup_menu, popup_menu_button, popup_menu_item,
+    row_divider, segmented_choice, segmented_control, toggle_switch,
 };
 
 enum ShortcutCapture {
@@ -1052,48 +1052,17 @@ fn shortcut_keycaps(
         .flex_wrap()
         .gap_1()
         .cursor_pointer()
-        .when(capturing, |zone| {
-            zone.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(p.accent))
-                    .text_color(rgb(p.on_accent))
-                    .font_family(crate::ui_design::METRIC_FONT_FAMILY)
-                    .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-                    .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-                    .child("Press keys…"),
-            )
-        })
+        .when(capturing, |zone| zone.child(keycap("Press keys…", true, p)))
         .when(!capturing, |zone| {
             zone.children(
                 bindings
                     .iter()
-                    .map(|binding| shortcut_binding_chip(binding, p)),
+                    .map(|binding| keycap(binding_label(binding), false, p)),
             )
         })
         .on_click(
             cx.listener(move |this, _, window, cx| this.begin_shortcut_capture(action, window, cx)),
         )
-}
-
-fn shortcut_binding_chip(binding: &str, p: crate::ui_design::Palette) -> Div {
-    div()
-        .min_h(rems(1.5))
-        .px_2()
-        .py_1()
-        .flex()
-        .items_center()
-        .rounded_sm()
-        .border(rems(0.0625))
-        .border_color(rgb(p.border))
-        .bg(rgb(p.surface))
-        .font_family(crate::ui_design::METRIC_FONT_FAMILY)
-        .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-        .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-        .text_color(rgb(p.text))
-        .child(binding_label(binding))
 }
 
 impl Render for SettingsWindow {
@@ -1184,84 +1153,63 @@ impl Render for SettingsWindow {
                 ),
             )
             .when_some(recovery_warning, |root, warning| {
-                root.child(
-                    div()
-                        .id("settings-recovery-banner")
-                        .debug_selector(|| "settings-recovery-banner".to_owned())
-                        .role(Role::Alert)
-                        .aria_label("Settings need attention")
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .bg(rgb(p.surface))
-                        .border(rems(0.0625))
-                        .border_color(rgb(p.warning))
-                        .rounded_md()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Settings need attention"),
-                        )
-                        .child(helper_text(
-                            "Back up and reset to replace the damaged file.",
-                            p,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(action_button(
-                                    RECOVER_ACTION,
-                                    p,
-                                    |this, cx| this.recover_preferences(cx),
-                                    cx,
-                                ))
-                                .child(
-                                    action_button(
-                                        ActionButtonSpec {
-                                            label: recovery_details_label(
-                                                recovery_details_expanded,
-                                            ),
-                                            description: if recovery_details_expanded {
-                                                "Hide the settings file error."
-                                            } else {
-                                                "Show the settings file error."
-                                            },
-                                            ..RECOVERY_DETAILS_ACTION
-                                        },
-                                        p,
-                                        |this, cx| {
-                                            this.recovery.toggle_details();
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )
-                                    .aria_expanded(recovery_details_expanded),
-                                ),
-                        )
-                        .when(recovery_details_expanded, |banner| {
-                            banner.child(
-                                div()
-                                    .id("settings-recovery-details")
-                                    .debug_selector(|| "settings-recovery-details".to_owned())
-                                    .role(Role::Label)
-                                    .w_full()
-                                    .min_w_0()
-                                    .max_h(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM * 8.0))
-                                    .overflow_y_scroll()
-                                    .font_family(crate::ui_design::METRIC_FONT_FAMILY)
-                                    .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-                                    .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-                                    .text_color(rgb(p.secondary))
-                                    .child(warning),
-                            )
-                        }),
-                )
+                let mut body = Vec::new();
+                if recovery_details_expanded {
+                    body.push(
+                        div()
+                            .id("settings-recovery-details")
+                            .debug_selector(|| "settings-recovery-details".to_owned())
+                            .role(Role::Label)
+                            .w_full()
+                            .min_w_0()
+                            .max_h(rems(crate::ui_design::RECOVERY_DETAILS_MAX_HEIGHT_REM))
+                            .overflow_y_scroll()
+                            .font_family(crate::ui_design::METRIC_FONT_FAMILY)
+                            .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                            .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
+                            .text_color(rgb(p.secondary))
+                            .child(warning)
+                            .into_any_element(),
+                    );
+                }
+                let actions = vec![
+                    action_button(
+                        RECOVER_ACTION,
+                        p,
+                        |this, cx| this.recover_preferences(cx),
+                        cx,
+                    )
+                    .into_any_element(),
+                    action_button(
+                        ActionButtonSpec {
+                            label: recovery_details_label(recovery_details_expanded),
+                            description: if recovery_details_expanded {
+                                "Hide the settings file error."
+                            } else {
+                                "Show the settings file error."
+                            },
+                            ..RECOVERY_DETAILS_ACTION
+                        },
+                        p,
+                        |this, cx| {
+                            this.recovery.toggle_details();
+                            cx.notify();
+                        },
+                        cx,
+                    )
+                    .aria_expanded(recovery_details_expanded)
+                    .into_any_element(),
+                ];
+                root.child(alert(
+                    "settings-recovery-banner",
+                    AlertState::warning(
+                        "Settings need attention",
+                        "Back up and reset to replace the damaged file.",
+                    ),
+                    p,
+                    body,
+                    actions,
+                ))
             })
             .child(
                 group_card(startup_id, startup_title, "◎", p.accent, p)
@@ -1577,13 +1525,13 @@ impl Render for SettingsWindow {
                                     .flex()
                                     .items_center()
                                     .gap_3()
-                                    .flex_basis(rems(14.))
+                                    .flex_basis(rems(crate::ui_design::SHORTCUT_ROW_BASIS_REM))
                                     .flex_grow(1.0)
                                     .min_w_0()
                                     .px_3()
                                     .py_2()
                                     .rounded_md()
-                                    .border(rems(0.0625))
+                                    .border(rems(crate::ui_design::HAIRLINE_REM))
                                     .border_color(rgb(if capturing { p.accent } else { p.border }))
                                     .bg(rgb(p.inset))
                                     .child(

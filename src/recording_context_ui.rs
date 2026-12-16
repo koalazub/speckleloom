@@ -1,14 +1,20 @@
+use crate::design_controls::{
+    self, ControlButtonElementSpec, bind_control_activation, choice_button_element,
+    compact_button_element, control_button_with_reason,
+};
 use crate::display_capabilities::DisplayCapabilities;
 use crate::process_supervisor::{SnapshotSubscription, Supervisor};
 use crate::ui_design::{
-    BODY_LINE_HEIGHT_REM, BODY_TEXT_REM, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM,
-    CONTROL_MIN_HEIGHT_REM, MIN_HEIGHT, MIN_WIDTH, PRIMARY_CONTROL_MIN_HEIGHT_REM, Palette,
-    SECTION_LINE_HEIGHT_REM, SECTION_TEXT_REM, TITLE_LINE_HEIGHT_REM, TITLE_TEXT_REM,
+    BODY_LINE_HEIGHT_REM, BODY_TEXT_REM, ButtonTone, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM,
+    CONTEXT_PAGE_SCROLL_FRACTION, CONTEXT_WINDOW_HEIGHT_FRACTION, CONTEXT_WINDOW_WIDTH_FRACTION,
+    CONTROL_BORDER_REM, HAIRLINE_REM, METRIC_FONT_FAMILY, MIN_HEIGHT, MIN_WIDTH, Palette,
+    SECTION_LINE_HEIGHT_REM, SECTION_TEXT_REM, SYSTEM_FONT_FAMILY, TITLE_LINE_HEIGHT_REM,
+    TITLE_TEXT_REM,
 };
 use gpui::{
-    App, ClickEvent, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    IntoElement, Render, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, rems, rgb, size,
+    App, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight, IntoElement,
+    Render, ScrollHandle, SharedString, Stateful, Subscription, Task, Window, WindowBounds,
+    WindowHandle, WindowOptions, div, prelude::*, px, rems, rgb, size,
 };
 use native_stream_types::recording_context::{ContextUnit, RecordingContext, RecordingIntent};
 
@@ -28,9 +34,6 @@ use recording_context_model::{
 pub use recording_context_model::{
     CompletionEvidence, ProvenanceNotice, RecordingProvenance, ValidationEvidence,
 };
-
-const CONTEXT_WINDOW_WIDTH_FRACTION: f32 = 0.68;
-const CONTEXT_WINDOW_HEIGHT_FRACTION: f32 = 0.82;
 
 fn content_minimum_size() -> (f32, f32) {
     (MIN_WIDTH, MIN_HEIGHT)
@@ -699,60 +702,52 @@ impl RecordingContextWindow {
             (Some(reason), _) => format!("{}. {reason}", value.state.label()),
             (None, _) => format!("{}: {summary}", value.state.label()),
         };
-        let mut card = div()
-            .id(format!("context-field-{}", field.key()))
-            .debug_selector(move || format!("context-field-{}", field.key()))
-            .role(gpui::Role::Group)
-            .aria_label(format!("{}. {}", field.label(), state_line))
-            .aria_description(field.help())
-            .w_full()
-            .flex_none()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .bg(rgb(palette.surface))
-            .border(rems(0.0625))
-            .border_color(rgb(palette.border))
-            .rounded_lg()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(label(field.label(), palette))
-                            .child(caption(state_line, palette)),
+        let field_id = format!("context-field-{}", field.key());
+        let mut card = design_controls::named_pane(
+            field_id.clone(),
+            field_id,
+            format!("{}. {}", field.label(), state_line),
+            palette,
+        )
+        .gap_2()
+        .p_3()
+        .aria_description(field.help())
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(label(field.label(), palette))
+                        .child(caption(state_line, palette)),
+                )
+                .child(bind_control_activation(
+                    compact_button_element(
+                        format!("context-field-{}-toggle", field.key()),
+                        if expanded { "Done" } else { "Change" },
+                        palette,
                     )
-                    .child(bind_activation(
-                        compact_button(
-                            format!("context-field-{}-toggle", field.key()),
-                            if expanded { "Done" } else { "Change" },
-                            palette,
-                        )
-                        .track_focus(&inputs.toggle_focus)
-                        .aria_expanded(expanded)
-                        .aria_label(if expanded {
-                            format!("Close {} controls", field.label())
-                        } else {
-                            format!("Change {}", field.label())
-                        })
-                        .aria_description(field.help()),
-                        cx.listener(move |this, _, window, cx| {
-                            this.toggle_field(field, window, cx)
-                        }),
-                    )),
-            );
+                    .track_focus(&inputs.toggle_focus)
+                    .aria_expanded(expanded)
+                    .aria_label(if expanded {
+                        format!("Close {} controls", field.label())
+                    } else {
+                        format!("Change {}", field.label())
+                    })
+                    .aria_description(field.help()),
+                    true,
+                    cx.listener(move |this, _, window, cx| this.toggle_field(field, window, cx)),
+                )),
+        );
         if expanded {
             card = card.child(caption(field.help(), palette));
             card = card.child(
@@ -762,16 +757,17 @@ impl RecordingContextWindow {
                         .enumerate()
                         .map(|(state_index, state)| {
                             let focus = inputs.state_focus.handle(state);
-                            bind_activation(
-                                choice(
+                            bind_control_activation(
+                                choice_button_element(
                                     format!("context-{}-state-{state_index}", field.key()),
                                     state.label(),
                                     value.state == state,
-                                    &focus,
                                     palette,
                                 )
+                                .track_focus(&focus)
                                 .aria_label(format!("{}: {}", field.label(), state.label()))
                                 .aria_description(field.help()),
+                                true,
                                 cx.listener(move |this, _, window, cx| {
                                     this.set_state(field, state, window, cx)
                                 }),
@@ -799,14 +795,14 @@ impl RecordingContextWindow {
                         )
                         .children(field.units().iter().copied().enumerate().map(
                             |(unit_index, unit)| {
-                                bind_activation(
-                                    choice(
+                                bind_control_activation(
+                                    choice_button_element(
                                         format!("context-{}-unit-{unit_index}", field.key()),
                                         unit_label(unit),
                                         value.unit == unit,
-                                        &inputs.unit_focus[unit_index],
                                         palette,
                                     )
+                                    .track_focus(&inputs.unit_focus[unit_index])
                                     .aria_label(format!(
                                         "{} unit: {}",
                                         field.label(),
@@ -817,6 +813,7 @@ impl RecordingContextWindow {
                                         unit_label(unit),
                                         field.label()
                                     )),
+                                    true,
                                     cx.listener(move |this, _, window, cx| {
                                         if !this.locked() {
                                             this.draft.value_mut(field).unit = unit;
@@ -884,22 +881,11 @@ impl RecordingContextWindow {
             .chain(std::iter::once(detail.clone()))
             .collect::<Vec<_>>()
             .join(". ");
-        div()
-            .id("context-summary")
-            .debug_selector(|| "context-summary".into())
-            .role(gpui::Role::Group)
-            .aria_label(aria)
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
+        design_controls::named_pane("context-summary", "context-summary", aria, palette)
             .gap_2()
             .p_3()
             .bg(rgb(palette.inset))
-            .border(rems(0.0625))
             .border_color(rgb(palette.accent))
-            .rounded_lg()
             .child(caption(
                 "Values are saved as declared: known, unknown or not applicable.",
                 palette,
@@ -923,23 +909,10 @@ impl RecordingContextWindow {
         palette: Palette,
         cx: &Context<'_, Self>,
     ) -> Stateful<Div> {
-        div()
-            .id(id)
-            .debug_selector(move || id.to_string())
-            .role(gpui::Role::Group)
-            .aria_label(title)
-            .aria_description(help)
-            .w_full()
-            .min_w_0()
-            .flex_none()
-            .flex()
-            .flex_col()
+        design_controls::pane(id, title, palette)
             .gap_2()
             .p_3()
-            .bg(rgb(palette.surface))
-            .border(rems(0.0625))
-            .border_color(rgb(palette.border))
-            .rounded_lg()
+            .aria_description(help)
             .child(label(title, palette))
             .child(caption(help, palette))
             .child(
@@ -951,10 +924,12 @@ impl RecordingContextWindow {
                         options
                             .into_iter()
                             .map(|(id, text, selected, focus, action)| {
-                                bind_activation(
-                                    choice(id, text, selected, &focus, palette)
+                                bind_control_activation(
+                                    choice_button_element(id, text, selected, palette)
+                                        .track_focus(&focus)
                                         .aria_label(format!("{title}: {text}"))
                                         .aria_description(help),
+                                    true,
                                     cx.listener(move |this, _, window, cx| {
                                         if this.locked() {
                                             return;
@@ -1115,34 +1090,25 @@ impl RecordingContextWindow {
                 let selector = format!("provenance-section-{}", section.id.key());
                 let summary = section.summary.clone();
                 let is_file = section.id == SectionId::File;
-                let mut card = div()
-                    .id(("evidence-section", index))
-                    .debug_selector({
-                        let selector = selector.clone();
-                        move || selector.clone()
-                    })
-                    .role(gpui::Role::Group)
-                    .aria_label(format!("{} section", section.title))
-                    .w_full()
-                    .flex_none()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .bg(rgb(if is_file {
-                        palette.inset
-                    } else {
-                        palette.surface
-                    }))
-                    .border(rems(0.0625))
-                    .border_color(rgb(if is_file {
-                        palette.accent
-                    } else {
-                        palette.border
-                    }))
-                    .rounded_lg()
-                    .child(card_heading(section.title, palette));
+                let mut card = design_controls::named_pane(
+                    format!("evidence-section-{index}"),
+                    selector,
+                    format!("{} section", section.title),
+                    palette,
+                )
+                .gap_2()
+                .p_3()
+                .bg(rgb(if is_file {
+                    palette.inset
+                } else {
+                    palette.surface
+                }))
+                .border_color(rgb(if is_file {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .child(card_heading(section.title, palette));
                 if let Some(summary) = summary {
                     card = card.child(caption(summary, palette));
                 }
@@ -1221,7 +1187,7 @@ impl Render for RecordingContextWindow {
             .flex_col()
             .bg(rgb(palette.background))
             .text_color(rgb(palette.text))
-            .font_family(".SystemUIFont")
+            .font_family(SYSTEM_FONT_FAMILY)
             .text_size(rems(BODY_TEXT_REM))
             .line_height(rems(BODY_LINE_HEIGHT_REM))
             .child(
@@ -1254,7 +1220,7 @@ impl Render for RecordingContextWindow {
                     .aria_label(scroll_label)
                     .tab_index(0)
                     .tab_stop(!editing || locked)
-                    .border(rems(0.125))
+                    .border(rems(CONTROL_BORDER_REM))
                     .border_color(rgb(palette.background))
                     .focus_visible(|style| style.border_color(rgb(palette.accent)))
                     .flex_1()
@@ -1277,7 +1243,7 @@ impl Render for RecordingContextWindow {
                     .flex_none()
                     .p_3()
                     .bg(rgb(palette.surface))
-                    .border_t(rems(0.0625))
+                    .border_t(rems(HAIRLINE_REM))
                     .border_color(rgb(palette.border))
                     .flex()
                     .flex_col()
@@ -1314,37 +1280,45 @@ impl Render for RecordingContextWindow {
                                         .flex_wrap()
                                         .items_center()
                                         .gap_2()
-                                        .child(bind_activation(
-                                            button(
-                                                "context-keep-editing",
-                                                "Keep Editing",
+                                        .child(
+                                            control_button_with_reason(
+                                                ControlButtonElementSpec::new(
+                                                    "context-keep-editing",
+                                                    "Keep Editing",
+                                                    ButtonTone::Secondary,
+                                                ),
+                                                true,
+                                                None,
                                                 palette,
-                                                ButtonRole::Secondary,
+                                                |this, window, cx| this.keep_editing(window, cx),
+                                                cx,
                                             )
                                             .track_focus(&self.keep_editing_focus)
                                             .aria_description(
                                                 "Keeps this window open. Unsaved edits stay in the editor.",
                                             ),
-                                            cx.listener(|this, _, window, cx| {
-                                                this.keep_editing(window, cx)
-                                            }),
-                                        ))
-                                        .child(bind_activation(
-                                            button(
-                                                "context-discard",
-                                                "Discard and Close",
+                                        )
+                                        .child(
+                                            control_button_with_reason(
+                                                ControlButtonElementSpec::new(
+                                                    "context-discard",
+                                                    "Discard and Close",
+                                                    ButtonTone::Danger,
+                                                ),
+                                                true,
+                                                None,
                                                 palette,
-                                                ButtonRole::Destructive,
+                                                |this, window, _cx| {
+                                                    this.close_prompt = ClosePrompt::None;
+                                                    window.remove_window();
+                                                },
+                                                cx,
                                             )
                                             .track_focus(&self.discard_focus)
                                             .aria_description(
                                                 "Closes this window and discards unsaved edits. Saved context is unchanged.",
                                             ),
-                                            cx.listener(|this, _, window, _| {
-                                                this.close_prompt = ClosePrompt::None;
-                                                window.remove_window();
-                                            }),
-                                        )),
+                                        ),
                                 ),
                         )
                     })
@@ -1370,20 +1344,26 @@ impl Render for RecordingContextWindow {
                                         .flex_none()
                                         .items_center()
                                         .gap_2()
-                                        .child(bind_activation(
-                                            button(
-                                                "context-close",
-                                                if dirty {
-                                                    "Discard and Close"
-                                                } else {
-                                                    "Close"
-                                                },
+                                        .child(
+                                            control_button_with_reason(
+                                                ControlButtonElementSpec::new(
+                                                    "context-close",
+                                                    if dirty {
+                                                        "Discard and Close"
+                                                    } else {
+                                                        "Close"
+                                                    },
+                                                    if dirty {
+                                                        ButtonTone::Danger
+                                                    } else {
+                                                        ButtonTone::Secondary
+                                                    },
+                                                ),
+                                                true,
+                                                None,
                                                 palette,
-                                                if dirty {
-                                                    ButtonRole::Destructive
-                                                } else {
-                                                    ButtonRole::Secondary
-                                                },
+                                                |this, window, cx| this.request_close(window, cx),
+                                                cx,
                                             )
                                             .track_focus(&self.close_focus)
                                             .aria_description(if dirty {
@@ -1391,10 +1371,7 @@ impl Render for RecordingContextWindow {
                                             } else {
                                                 "Closes this window. Saved context is unchanged."
                                             }),
-                                            cx.listener(|this, _, window, cx| {
-                                                this.request_close(window, cx)
-                                            }),
-                                        )),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -1407,56 +1384,70 @@ impl Render for RecordingContextWindow {
                                         .items_center()
                                         .gap_2()
                                         .when(path_available, |group| {
-                                            group.child(bind_activation(
-                                                button(
-                                                    "context-copy-path",
-                                                    "Copy Path",
+                                            group.child(
+                                                control_button_with_reason(
+                                                    ControlButtonElementSpec::new(
+                                                        "context-copy-path",
+                                                        "Copy Path",
+                                                        ButtonTone::Secondary,
+                                                    ),
+                                                    true,
+                                                    None,
                                                     palette,
-                                                    ButtonRole::Secondary,
+                                                    |this, _window, cx| {
+                                                        match this.recording_path() {
+                                                            Some(path) => {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(path),
+                                                                );
+                                                                this.message =
+                                                                    "Recording path copied."
+                                                                        .into();
+                                                            }
+                                                            None => {
+                                                                this.message =
+                                                                    "No recording path is available to copy."
+                                                                        .into()
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                    cx,
                                                 )
                                                 .track_focus(&self.copy_path_focus)
                                                 .aria_description(
                                                     "Copies the full recording file path to the clipboard.",
                                                 ),
-                                                cx.listener(|this, _, _, cx| {
-                                                    match this.recording_path() {
-                                                        Some(path) => {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(path),
-                                                            );
-                                                            this.message =
-                                                                "Recording path copied.".into();
-                                                        }
-                                                        None => {
-                                                            this.message =
-                                                                "No recording path is available to copy."
-                                                                    .into()
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            ))
+                                            )
                                         })
                                         .when(!editing || locked, |group| {
-                                            group.child(bind_activation(
-                                                button(
-                                                    "context-copy",
-                                                    "Copy Provenance",
+                                            group.child(
+                                                control_button_with_reason(
+                                                    ControlButtonElementSpec::new(
+                                                        "context-copy",
+                                                        "Copy Provenance",
+                                                        ButtonTone::Secondary,
+                                                    ),
+                                                    true,
+                                                    None,
                                                     palette,
-                                                    ButtonRole::Secondary,
+                                                    |this, _window, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                this.copy_text(),
+                                                            ),
+                                                        );
+                                                        this.message =
+                                                            "Provenance copied.".into();
+                                                        cx.notify();
+                                                    },
+                                                    cx,
                                                 )
                                                 .track_focus(&self.copy_focus)
                                                 .aria_description(
                                                     "Copies the full recording provenance evidence to the clipboard, including entries not shown in the window.",
                                                 ),
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(this.copy_text()),
-                                                    );
-                                                    this.message = "Provenance copied.".into();
-                                                    cx.notify();
-                                                }),
-                                            ))
+                                            )
                                         }),
                                 )
                                 .when(editing && !locked, |row| {
@@ -1469,21 +1460,24 @@ impl Render for RecordingContextWindow {
                                             .flex()
                                             .flex_none()
                                             .items_center()
-                                            .child(bind_activation(
-                                                button(
-                                                    "context-save",
-                                                    "Save Context",
+                                            .child(
+                                                control_button_with_reason(
+                                                    ControlButtonElementSpec::new(
+                                                        "context-save",
+                                                        "Save Context",
+                                                        ButtonTone::Primary,
+                                                    ),
+                                                    true,
+                                                    None,
                                                     palette,
-                                                    ButtonRole::Primary,
+                                                    |this, window, cx| this.save(window, cx),
+                                                    cx,
                                                 )
                                                 .track_focus(&self.save_focus)
                                                 .aria_description(
                                                     "Saves the recording context for the next recording. This does not edit a saved MCAP.",
                                                 ),
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.save(window, cx)
-                                                }),
-                                            )),
+                                            ),
                                     )
                                 }),
                         )
@@ -1514,7 +1508,8 @@ impl Render for RecordingContextWindow {
                     }
                     "pagedown" | "pageup" => {
                         let mut offset = this.scroll.offset();
-                        let delta = this.scroll.bounds().size.height * 0.8;
+                        let delta = this.scroll.bounds().size.height
+                            * CONTEXT_PAGE_SCROLL_FRACTION;
                         offset.y += if event.keystroke.key == "pageup" {
                             delta
                         } else {
@@ -1532,149 +1527,6 @@ impl Render for RecordingContextWindow {
                 }
             }))
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ButtonRole {
-    Primary,
-    Secondary,
-    Destructive,
-}
-
-impl ButtonRole {
-    fn min_height_rem(self) -> f32 {
-        match self {
-            Self::Primary => PRIMARY_CONTROL_MIN_HEIGHT_REM,
-            Self::Secondary | Self::Destructive => CONTROL_MIN_HEIGHT_REM,
-        }
-    }
-}
-
-fn bind_activation(
-    control: gpui::Stateful<gpui::Div>,
-    activate: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let activate = std::rc::Rc::new(activate);
-    let keyboard = activate.clone();
-    control
-        .on_click(move |event, window, cx| activate(event, window, cx))
-        .capture_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
-            if event.is_held || event.keystroke.modifiers.modified() {
-                return;
-            }
-            if event.keystroke.key != "enter" && event.keystroke.key != "space" {
-                return;
-            }
-            window.prevent_default();
-            cx.stop_propagation();
-            keyboard(&ClickEvent::default(), window, cx);
-        })
-}
-
-fn button(
-    id: impl Into<SharedString>,
-    text: impl Into<SharedString>,
-    palette: Palette,
-    role: ButtonRole,
-) -> gpui::Stateful<gpui::Div> {
-    let text = text.into();
-    let id = id.into();
-    let (border, background, foreground) = match role {
-        ButtonRole::Primary => (palette.accent, palette.accent, palette.on_accent),
-        ButtonRole::Secondary => (palette.control_border, palette.inset, palette.text),
-        ButtonRole::Destructive => (palette.danger, palette.inset, palette.danger),
-    };
-    div()
-        .id(id.clone())
-        .debug_selector(move || id.to_string())
-        .tab_index(0)
-        .tab_stop(true)
-        .role(gpui::Role::Button)
-        .aria_label(text.clone())
-        .aria_keyshortcuts("Enter Space")
-        .min_h(rems(role.min_height_rem()))
-        .px_3()
-        .py_0()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .whitespace_nowrap()
-        .border(rems(0.125))
-        .rounded_md()
-        .cursor_pointer()
-        .border_color(rgb(border))
-        .bg(rgb(background))
-        .text_color(rgb(foreground))
-        .focus_visible(move |style| {
-            style.border_color(rgb(if role == ButtonRole::Primary {
-                palette.on_accent
-            } else {
-                palette.accent
-            }))
-        })
-        .child(text)
-}
-
-fn choice(
-    id: impl Into<SharedString>,
-    text: &'static str,
-    selected: bool,
-    focus: &FocusHandle,
-    palette: Palette,
-) -> gpui::Stateful<gpui::Div> {
-    button(
-        id,
-        if selected {
-            format!("✓ {text}")
-        } else {
-            text.into()
-        },
-        palette,
-        ButtonRole::Secondary,
-    )
-    .track_focus(focus)
-    .aria_label(text)
-    .aria_selected(selected)
-    .when(selected, |control| {
-        control
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(rgb(palette.surface))
-    })
-}
-
-fn compact_button(
-    id: impl Into<SharedString>,
-    text: impl Into<SharedString>,
-    palette: Palette,
-) -> gpui::Stateful<gpui::Div> {
-    let text = text.into();
-    let id = id.into();
-    div()
-        .id(id.clone())
-        .debug_selector(move || id.to_string())
-        .tab_index(0)
-        .tab_stop(true)
-        .role(gpui::Role::Button)
-        .aria_label(text.clone())
-        .aria_keyshortcuts("Enter Space")
-        .min_h(rems(CONTROL_MIN_HEIGHT_REM))
-        .px_2()
-        .py_0()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .whitespace_nowrap()
-        .border(rems(0.125))
-        .rounded_md()
-        .cursor_pointer()
-        .border_color(rgb(palette.control_border))
-        .bg(rgb(palette.inset))
-        .text_color(rgb(palette.text))
-        .text_size(rems(CAPTION_TEXT_REM))
-        .focus_visible(move |style| style.border_color(rgb(palette.accent)))
-        .child(text)
 }
 
 fn caption(text: impl Into<SharedString>, palette: Palette) -> gpui::Div {
@@ -1745,7 +1597,7 @@ fn evidence_row_element(
         .child(
             div()
                 .whitespace_normal()
-                .when(row.monospace, |value| value.font_family("Menlo"))
+                .when(row.monospace, |value| value.font_family(METRIC_FONT_FAMILY))
                 .child(row.value),
         )
         .when_some(row.detail, |value, detail| {
@@ -1770,7 +1622,7 @@ fn bias_value_cell(value: Option<i16>, palette: Palette) -> gpui::Div {
     div()
         .flex_1()
         .min_w_0()
-        .font_family("Menlo")
+        .font_family(METRIC_FONT_FAMILY)
         .text_color(rgb(if recorded {
             palette.text
         } else {
@@ -1844,7 +1696,7 @@ fn bias_table_element(bias: BiasEvidence, palette: Palette) -> Stateful<Div> {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("Menlo")
+                                .font_family(METRIC_FONT_FAMILY)
                                 .child(row.requested.to_string()),
                         )
                         .child(bias_value_cell(row.applied, palette))

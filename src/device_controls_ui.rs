@@ -4,6 +4,11 @@ use crate::capture_protocol::{
     configuration::{AttributeCapabilityDescriptor, DeviceSensorConfiguration, RateLimiter},
     wire,
 };
+use crate::design_controls::{
+    self, action_button_listener as action_button, action_button_with_reason,
+    bind_control_activation, boolean_control, disclosure_button as disclosure,
+    primary_action_button_with_reason,
+};
 use crate::process_supervisor::{
     CalibratedRecordingAdvance, CalibratedRecordingCancellationReason, CalibratedRecordingStage,
     CalibratedRecordingState, HotPixelBaselineCancellation, HotPixelBaselineCancellationReason,
@@ -1328,7 +1333,7 @@ fn caption_with_color(text: impl Into<SharedString>, color: u32) -> gpui::Div {
     let text = text.into();
     div()
         .min_w_0()
-        .max_w(gpui::rems(41.))
+        .max_w(gpui::rems(ui_design::DEVICE_CAPTION_MAX_WIDTH_REM))
         .text_size(gpui::rems(ui_design::CAPTION_TEXT_REM))
         .line_height(gpui::rems(ui_design::CAPTION_LINE_HEIGHT_REM))
         .text_color(rgb(color))
@@ -1370,7 +1375,7 @@ fn responsive_row(
         .child(
             div()
                 .min_w_0()
-                .flex_basis(gpui::rems(10.))
+                .flex_basis(gpui::rems(ui_design::RESPONSIVE_LABEL_BASIS_REM))
                 .flex_shrink(1.)
                 .child(label),
         )
@@ -1379,82 +1384,10 @@ fn responsive_row(
                 .min_w_0()
                 .flex_grow(1.)
                 .flex_shrink(1.)
-                .flex_basis(gpui::rems(12.))
+                .flex_basis(gpui::rems(ui_design::RESPONSIVE_VALUE_BASIS_REM))
                 .text_color(rgb(palette.text))
                 .child(value),
         )
-}
-
-fn readable_value_box(
-    id: String,
-    text: String,
-    palette: crate::ui_design::Palette,
-    accented: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let debug_id = id.clone();
-    let aria_value = text.clone();
-    div()
-        .id(ElementId::Name(id.into()))
-        .debug_selector(move || format!("{debug_id}-value"))
-        .role(gpui::Role::Label)
-        .aria_label(aria_value.clone())
-        .aria_value(aria_value)
-        .w_full()
-        .min_w_0()
-        .px_2()
-        .py_1()
-        .border(rems(0.0625))
-        .border_color(rgb(if accented {
-            palette.accent
-        } else {
-            palette.border
-        }))
-        .rounded_md()
-        .bg(rgb(palette.inset))
-        .overflow_x_scroll()
-        .child(
-            div()
-                .whitespace_nowrap()
-                .font_family(ui_design::METRIC_FONT_FAMILY)
-                .text_size(gpui::rems(ui_design::CAPTION_TEXT_REM))
-                .line_height(gpui::rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                .child(text),
-        )
-}
-
-fn disclosure(
-    id: &'static str,
-    label: String,
-    expanded: bool,
-    palette: crate::ui_design::Palette,
-    toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    bind_control_activation(
-        div()
-            .id(id)
-            .debug_selector(move || id.to_owned())
-            .tab_index(0)
-            .tab_stop(true)
-            .role(gpui::Role::Button)
-            .aria_label(label.clone())
-            .aria_expanded(expanded)
-            .aria_keyshortcuts("Enter Space")
-            .focus_visible(|style| style.border_color(rgb(palette.accent)))
-            .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
-            .w_full()
-            .min_w_0()
-            .px(rems(0.75))
-            .py(rems(0.375))
-            .border(rems(0.0625))
-            .border_color(rgb(palette.control_border))
-            .rounded_md()
-            .bg(rgb(palette.inset))
-            .text_color(rgb(palette.text))
-            .cursor_pointer()
-            .child(format!("{} {label}", if expanded { "▾" } else { "▸" })),
-        true,
-        toggle,
-    )
 }
 
 impl DeviceControlsWindow {
@@ -1463,7 +1396,7 @@ impl DeviceControlsWindow {
         snapshot: &Snapshot,
         palette: crate::ui_design::Palette,
         cx: &mut Context<'_, Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let report = snapshot.hot_pixel.latest_report.as_ref();
         let profile = hot_pixel_profile_for_snapshot(snapshot).ok();
         let assessment =
@@ -1524,9 +1457,13 @@ impl DeviceControlsWindow {
                 )
             },
         );
-        let mut card = card(title, palette)
-            .debug_selector(|| "dc-hot-pixel-card".into())
-            .child(caption_text(
+        let mut card = design_controls::titled_pane(
+            "dc-hot-pixel-card",
+            "Hot-pixel check",
+            design_controls::card_title(title),
+            palette,
+        )
+        .child(caption_text(
                 "Counts events per pixel over a bounded idle window and ranks candidates. It never changes the sensor or auto-fills the mask. Preview, recording and Rerun stay independent.",
                 palette,
             ));
@@ -1857,7 +1794,7 @@ impl DeviceControlsWindow {
                     .id("dc-hot-pixel-candidates")
                     .w_full()
                     .min_w_0()
-                    .max_h(rems(20.0))
+                    .max_h(rems(ui_design::DEVICE_CANDIDATE_LIST_MAX_HEIGHT_REM))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -2123,7 +2060,7 @@ impl DeviceControlsWindow {
                     div()
                         .debug_selector(move || format!("dc-bias-label-{}", id.raw_value()))
                         .min_w_0()
-                        .flex_basis(gpui::rems(10.5))
+                        .flex_basis(gpui::rems(ui_design::BIAS_LABEL_BASIS_REM))
                         .flex_shrink(1.)
                         .flex()
                         .flex_col()
@@ -2134,13 +2071,13 @@ impl DeviceControlsWindow {
                 .child(
                     div()
                         .debug_selector(move || format!("dc-bias-value-{}", id.raw_value()))
-                        .min_w(rems(7.5))
+                        .min_w(rems(ui_design::BIAS_VALUE_MIN_WIDTH_REM))
                         .flex_grow(1.)
                         .flex_shrink(1.)
-                        .flex_basis(gpui::rems(10.))
+                        .flex_basis(gpui::rems(ui_design::BIAS_VALUE_BASIS_REM))
                         .px_2()
                         .py_1()
-                        .border(rems(0.0625))
+                        .border(rems(ui_design::HAIRLINE_REM))
                         .border_color(rgb(if editing {
                             palette.accent
                         } else {
@@ -2155,7 +2092,7 @@ impl DeviceControlsWindow {
                         .min_w_0()
                         .flex_grow(1.)
                         .flex_shrink(1.)
-                        .flex_basis(gpui::rems(14.))
+                        .flex_basis(gpui::rems(ui_design::BIAS_STATUS_BASIS_REM))
                         .text_size(gpui::rems(ui_design::CAPTION_TEXT_REM))
                         .line_height(gpui::rems(ui_design::CAPTION_LINE_HEIGHT_REM))
                         .text_color(rgb(palette.secondary))
@@ -2257,7 +2194,7 @@ impl DeviceControlsWindow {
                         .child(
                             div()
                                 .min_w_0()
-                                .flex_basis(gpui::rems(11.))
+                                .flex_basis(gpui::rems(ui_design::MASK_LABEL_BASIS_REM))
                                 .flex_shrink(1.)
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(format!("{label}: {} words", mask_length(target))),
@@ -2267,15 +2204,15 @@ impl DeviceControlsWindow {
                                 .min_w_0()
                                 .flex_grow(1.)
                                 .flex_shrink(1.)
-                                .flex_basis(gpui::rems(16.))
+                                .flex_basis(gpui::rems(ui_design::MASK_STATUS_BASIS_REM))
                                 .child(caption_text(control_status, palette)),
                         ),
                 )
-                .child(readable_value_box(
+                .child(design_controls::value_box(
                     format!("{id}-raw"),
                     text.clone(),
-                    palette,
                     editing,
+                    palette,
                 ));
             let editor = bind_control_activation(
                 editor,
@@ -2383,13 +2320,17 @@ impl DeviceControlsWindow {
             ));
         }
 
-        let mut bias_group = card("Live sensor settings", palette)
-            .debug_selector(|| "dc-group-live".into())
-            .child(caption_text(
-                "Raw register codes. diff_on and diff_off are the normal edit path.",
-                palette,
-            ))
-            .child(section_label("Thresholds", palette));
+        let mut bias_group = design_controls::titled_pane(
+            "dc-group-live",
+            "Live sensor settings",
+            design_controls::card_title("Live sensor settings"),
+            palette,
+        )
+        .child(caption_text(
+            "Raw register codes. diff_on and diff_off are the normal edit path.",
+            palette,
+        ))
+        .child(section_label("Thresholds", palette));
         if raw_thresholds_available {
             let raw_threshold_label = if self.show_expert_raw_thresholds {
                 "Disable Expert Raw Entry"
@@ -2432,7 +2373,7 @@ impl DeviceControlsWindow {
         };
         bias_group = bias_group.child(disclosure(
             "dc-advanced-biases-disclosure",
-            advanced_label.into(),
+            advanced_label,
             self.show_advanced_biases,
             palette,
             cx.listener(|this, _, _, cx| {
@@ -2457,7 +2398,7 @@ impl DeviceControlsWindow {
         bias_group = bias_group
             .child(disclosure(
                 "dc-rationale-disclosure",
-                rationale_label.into(),
+                rationale_label,
                 self.show_sensor_rationale,
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -2474,9 +2415,13 @@ impl DeviceControlsWindow {
             ));
         }
 
-        let masks_group = card("Sensor masks", palette)
-            .debug_selector(|| "dc-group-masks".into())
-            .child(caption_text(
+        let masks_group = design_controls::titled_pane(
+            "dc-group-masks",
+            "Sensor masks",
+            design_controls::card_title("Sensor masks"),
+            palette,
+        )
+        .child(caption_text(
                 "Bit-word vectors, not a rectangle ROI. Scroll, copy or edit comma-separated u64 words.",
                 palette,
             ))
@@ -2531,12 +2476,16 @@ impl DeviceControlsWindow {
         } else {
             None
         };
-        let mut open_time = card("Open-time settings and reconnect", palette)
-            .debug_selector(|| "dc-group-open-time".into())
-            .child(caption_text(
-                "Reconnect applies these settings to the same camera. Recording must be stopped.",
-                palette,
-            ));
+        let mut open_time = design_controls::titled_pane(
+            "dc-group-open-time",
+            "Open-time settings and reconnect",
+            design_controls::card_title("Open-time settings and reconnect"),
+            palette,
+        )
+        .child(caption_text(
+            "Reconnect applies these settings to the same camera. Recording must be stopped.",
+            palette,
+        ));
         if let Some(message) = reopen_availability.as_ref() {
             open_time = open_time.child(caption_with_color(
                 format!("Open-time edits unavailable: {message}"),
@@ -2668,11 +2617,11 @@ impl DeviceControlsWindow {
                     .child(responsive_row(
                         "Reference period",
                         "dc-erc-period",
-                        readable_value_box(
-                            "dc-erc-period".into(),
+                        design_controls::value_box(
+                            "dc-erc-period",
                             period_text,
-                            palette,
                             editing_period,
+                            palette,
                         ),
                         palette,
                     ))
@@ -2688,11 +2637,11 @@ impl DeviceControlsWindow {
                     .child(responsive_row(
                         "Event limit",
                         "dc-erc-maximum",
-                        readable_value_box(
-                            "dc-erc-maximum".into(),
+                        design_controls::value_box(
+                            "dc-erc-maximum",
                             maximum_text,
-                            palette,
                             editing_maximum,
+                            palette,
                         ),
                         palette,
                     ))
@@ -2770,12 +2719,16 @@ impl DeviceControlsWindow {
             ));
         }
 
-        let mut diagnostics = card("Diagnostics", palette)
-            .debug_selector(|| "dc-group-diagnostics".into())
-            .child(caption_text(
-                "Descriptor and host-shadow values, not device readback.",
-                palette,
-            ));
+        let mut diagnostics = design_controls::titled_pane(
+            "dc-group-diagnostics",
+            "Diagnostics",
+            design_controls::card_title("Diagnostics"),
+            palette,
+        )
+        .child(caption_text(
+            "Descriptor and host-shadow values, not device readback.",
+            palette,
+        ));
         if let Some(capabilities) = capabilities {
             diagnostics = diagnostics
                 .child(responsive_row(
@@ -2817,7 +2770,7 @@ impl DeviceControlsWindow {
             };
             diagnostics = diagnostics.child(disclosure(
                 "dc-diagnostics-disclosure",
-                details_label.into(),
+                details_label,
                 self.show_diagnostics_details,
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -2835,14 +2788,14 @@ impl DeviceControlsWindow {
                     wire::AttributeId::Illuminance,
                 ] {
                     if let Some(attribute) = descriptor(id) {
-                        diagnostics = diagnostics.child(readable_value_box(
+                        diagnostics = diagnostics.child(design_controls::value_box(
                             format!("dc-descriptor-{}", id.raw_value()),
                             format!(
                                 "{}, readable={}, live value unavailable",
                                 attribute.field_path, attribute.readable
                             ),
-                            palette,
                             false,
+                            palette,
                         ));
                     }
                 }
@@ -2857,7 +2810,7 @@ impl DeviceControlsWindow {
                             .and_then(|values| transport_value(values, id))
                             .unwrap_or_else(|| "Unavailable".into());
                         diagnostics = diagnostics
-                            .child(readable_value_box(
+                            .child(design_controls::value_box(
                                 format!("dc-transport-{}", id.raw_value()),
                                 format!(
                                     "ID {}, {}, host shadow {}",
@@ -2865,8 +2818,8 @@ impl DeviceControlsWindow {
                                     attribute.field_path,
                                     active
                                 ),
-                                palette,
                                 false,
+                                palette,
                             ))
                             .child(caption_text(
                                 format!(
@@ -2924,12 +2877,16 @@ impl DeviceControlsWindow {
         } else {
             Some("No display changes to revert.".to_string())
         };
-        let mut display_group = card("Preview display", palette)
-            .debug_selector(|| "dc-group-display".into())
-            .child(caption_text(
-                "Preview display settings. Sensor readings and recordings stay unchanged.",
-                palette,
-            ));
+        let mut display_group = design_controls::titled_pane(
+            "dc-group-display",
+            "Preview display",
+            design_controls::card_title("Preview display"),
+            palette,
+        )
+        .child(caption_text(
+            "Preview display settings. Sensor readings and recordings stay unchanged.",
+            palette,
+        ));
         if let Some(settings) = display {
             if let Some(reason) = display_apply_reason.as_ref() {
                 display_group = display_group.child(caption_with_color(
@@ -3113,78 +3070,82 @@ impl DeviceControlsWindow {
         };
         let preset_available = preset_availability.is_ok();
         let preset_error = preset_availability.err();
-        let presets = card("Presets and defaults", palette)
-            .debug_selector(|| "dc-group-presets".into())
-            .child(caption_text(
-                "Save, load or stage a draft. Nothing reaches the camera until you apply.",
-                palette,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        action_button(
-                            "dc-preset-save",
-                            "Save Preset…",
-                            palette,
-                            cx.listener(|this, _, window, cx| this.save_preset(window, cx)),
-                            preset_available,
-                        )
-                        .debug_selector(|| "dc-preset-save".into()),
-                    )
-                    .child(
-                        action_button(
-                            "dc-preset-load",
-                            "Load Preset…",
-                            palette,
-                            cx.listener(|this, _, window, cx| this.load_preset(window, cx)),
-                            preset_available,
-                        )
-                        .debug_selector(|| "dc-preset-load".into()),
-                    ),
-            )
-            .when_some(preset_error, |card, error| {
-                card.child(caption_with_color(
-                    format!("Preset actions unavailable: {error}"),
-                    palette.warning,
-                ))
-            })
-            .child(
-                div()
-                    .id("dc-preset-status")
-                    .debug_selector(|| "dc-preset-status".into())
-                    .role(gpui::Role::Status)
-                    .aria_label(self.preset_state.message().to_owned())
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .child(caption_text(
-                        self.preset_state.message().to_owned(),
+        let presets = design_controls::titled_pane(
+            "dc-group-presets",
+            "Presets and defaults",
+            design_controls::card_title("Presets and defaults"),
+            palette,
+        )
+        .child(caption_text(
+            "Save, load or stage a draft. Nothing reaches the camera until you apply.",
+            palette,
+        ))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    action_button(
+                        "dc-preset-save",
+                        "Save Preset…",
                         palette,
-                    )),
-            )
-            .child(section_label("Suggested defaults", palette))
-            .child(caption_text(defaults_summary, palette))
-            .child(
-                action_button(
-                    "dc-stage-driver-defaults",
-                    "Load Suggested Defaults",
-                    palette,
-                    cx.listener(|this, _, _, cx| this.stage_suggested_defaults(cx)),
-                    defaults_reason.is_none(),
+                        cx.listener(|this, _, window, cx| this.save_preset(window, cx)),
+                        preset_available,
+                    )
+                    .debug_selector(|| "dc-preset-save".into()),
                 )
-                .debug_selector(|| "dc-stage-driver-defaults".into()),
+                .child(
+                    action_button(
+                        "dc-preset-load",
+                        "Load Preset…",
+                        palette,
+                        cx.listener(|this, _, window, cx| this.load_preset(window, cx)),
+                        preset_available,
+                    )
+                    .debug_selector(|| "dc-preset-load".into()),
+                ),
+        )
+        .when_some(preset_error, |card, error| {
+            card.child(caption_with_color(
+                format!("Preset actions unavailable: {error}"),
+                palette.warning,
+            ))
+        })
+        .child(
+            div()
+                .id("dc-preset-status")
+                .debug_selector(|| "dc-preset-status".into())
+                .role(gpui::Role::Status)
+                .aria_label(self.preset_state.message().to_owned())
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .child(caption_text(
+                    self.preset_state.message().to_owned(),
+                    palette,
+                )),
+        )
+        .child(section_label("Suggested defaults", palette))
+        .child(caption_text(defaults_summary, palette))
+        .child(
+            action_button(
+                "dc-stage-driver-defaults",
+                "Load Suggested Defaults",
+                palette,
+                cx.listener(|this, _, _, cx| this.stage_suggested_defaults(cx)),
+                defaults_reason.is_none(),
             )
-            .when_some(defaults_reason, |card, reason| {
-                card.child(caption_with_color(
-                    format!("Suggested defaults unavailable: {reason}"),
-                    palette.warning,
-                ))
-            });
+            .debug_selector(|| "dc-stage-driver-defaults".into()),
+        )
+        .when_some(defaults_reason, |card, reason| {
+            card.child(caption_with_color(
+                format!("Suggested defaults unavailable: {reason}"),
+                palette.warning,
+            ))
+        });
 
         let left = div()
             .flex()
@@ -3239,38 +3200,42 @@ impl DeviceControlsWindow {
             .or(snapshot.configuration_error.as_deref())
             .map(str::to_owned)
             .unwrap_or(status_message);
-        let status_card = card("Apply status", palette)
-            .debug_selector(|| "dc-status-card".into())
-            .child(
-                div()
-                    .id("dc-status")
-                    .debug_selector(|| "dc-status".into())
-                    .role(gpui::Role::Status)
-                    .aria_label(status.clone())
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .child(caption_with_color(
-                        status,
-                        if status_has_error {
-                            palette.danger
-                        } else {
-                            palette.secondary
-                        },
-                    )),
-            );
+        let status_card = design_controls::titled_pane(
+            "dc-status-card",
+            "Apply status",
+            design_controls::card_title("Apply status"),
+            palette,
+        )
+        .child(
+            div()
+                .id("dc-status")
+                .debug_selector(|| "dc-status".into())
+                .role(gpui::Role::Status)
+                .aria_label(status.clone())
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .child(caption_with_color(
+                    status,
+                    if status_has_error {
+                        palette.danger
+                    } else {
+                        palette.secondary
+                    },
+                )),
+        );
         let header = div()
             .id("dc-header")
             .debug_selector(|| "dc-header".into())
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .px(rems(1.0))
-            .pt(rems(1.0))
-            .pb(rems(0.5))
+            .px(rems(ui_design::DEVICE_PAGE_PADDING_REM))
+            .pt(rems(ui_design::DEVICE_PAGE_PADDING_REM))
+            .pb(rems(ui_design::SPACE_SM_REM))
             .flex()
             .flex_col()
-            .gap(rems(0.25))
+            .gap(rems(ui_design::SPACE_XS_REM))
             .child(
                 div()
                     .text_size(gpui::rems(ui_design::TITLE_TEXT_REM))
@@ -3299,7 +3264,12 @@ impl DeviceControlsWindow {
                     )),
             );
         let footer_state = sensor_footer_state(snapshot, &self.controller);
-        let mut footer_reasons = div().w_full().min_w_0().flex().flex_col().gap(rems(0.125));
+        let mut footer_reasons = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(rems(ui_design::SPACE_TIGHT_REM));
         if apply_availability.reason().is_some()
             && apply_availability.reason() == revert_availability.reason()
         {
@@ -3335,11 +3305,11 @@ impl DeviceControlsWindow {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(rems(0.25))
-            .px(rems(1.0))
-            .py(rems(0.625))
+            .gap(rems(ui_design::SPACE_XS_REM))
+            .px(rems(ui_design::DEVICE_PAGE_PADDING_REM))
+            .py(rems(ui_design::DEVICE_FOOTER_PADDING_Y_REM))
             .bg(rgb(palette.surface))
-            .border_t(rems(0.0625))
+            .border_t(rems(ui_design::HAIRLINE_REM))
             .border_color(rgb(palette.border))
             .child(
                 div()
@@ -3348,7 +3318,7 @@ impl DeviceControlsWindow {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(rems(0.5))
+                    .gap(rems(ui_design::SPACE_SM_REM))
                     .child(
                         primary_action_button_with_reason(
                             "dc-apply",
@@ -3390,7 +3360,7 @@ impl DeviceControlsWindow {
             .role(gpui::Role::Group)
             .aria_label("Camera controls")
             .focus_visible(|style| style.border_color(rgb(palette.accent)))
-            .border(rems(0.0625))
+            .border(rems(ui_design::HAIRLINE_REM))
             .border_color(rgb(palette.border))
             .w(viewport.width)
             .h(viewport.height)
@@ -3399,7 +3369,7 @@ impl DeviceControlsWindow {
             .overflow_hidden()
             .bg(rgb(palette.background))
             .text_color(rgb(palette.text))
-            .font_family("Helvetica")
+            .font_family(ui_design::SYSTEM_FONT_FAMILY)
             .text_size(gpui::rems(ui_design::BODY_TEXT_REM))
             .line_height(gpui::rems(ui_design::BODY_LINE_HEIGHT_REM))
             .child(header)
@@ -3411,11 +3381,11 @@ impl DeviceControlsWindow {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(rems(1.0))
-                    .py(rems(0.5))
+                    .px(rems(ui_design::DEVICE_PAGE_PADDING_REM))
+                    .py(rems(ui_design::SPACE_SM_REM))
                     .flex()
                     .flex_col()
-                    .gap(rems(0.75))
+                    .gap(rems(ui_design::RAIL_SECTION_GAP_REM))
                     .child(status_card)
                     .child(groups),
             )
@@ -3429,195 +3399,6 @@ impl DeviceControlsWindow {
     }
 }
 
-fn card(title: impl Into<SharedString>, palette: crate::ui_design::Palette) -> gpui::Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(rems(0.5))
-        .p(px(12.))
-        .bg(rgb(palette.surface))
-        .border(rems(0.0625))
-        .border_color(rgb(palette.border))
-        .rounded_lg()
-        .child(crate::design_controls::card_title(title))
-}
-
-fn bind_control_activation(
-    control: gpui::Stateful<gpui::Div>,
-    enabled: bool,
-    activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    control.on_click(move |event, window, cx| {
-        if enabled {
-            activate(event, window, cx);
-        }
-    })
-}
-
-fn boolean_control(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    checked: bool,
-    palette: crate::ui_design::Palette,
-    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let label = label.into();
-    let control = div()
-        .id(id)
-        .tab_index(0)
-        .tab_stop(enabled)
-        .role(if enabled {
-            gpui::Role::CheckBox
-        } else {
-            gpui::Role::Label
-        })
-        .aria_label(format!(
-            "{label}: {}, {}",
-            if checked { "On" } else { "Off" },
-            if enabled { "editable" } else { "unavailable" }
-        ))
-        .aria_toggled(checked.into())
-        .when(enabled, |control| control.aria_keyshortcuts("Enter Space"))
-        .focus_visible(|style| style.border_color(rgb(palette.accent)))
-        .min_h(rems(2.5))
-        .px(rems(0.75))
-        .py(rems(0.375))
-        .border(rems(0.0625))
-        .border_color(rgb(palette.border))
-        .rounded_md()
-        .bg(rgb(if enabled {
-            palette.inset
-        } else {
-            palette.disabled
-        }))
-        .text_color(rgb(if enabled {
-            palette.text
-        } else {
-            palette.disabled_text
-        }))
-        .when(enabled, |control| control.cursor_pointer())
-        .child(format!("{} {label}", if checked { "☑" } else { "□" }));
-    bind_control_activation(control, enabled, click)
-}
-
-fn action_button(
-    id: impl Into<ElementId>,
-    label: impl Into<gpui::SharedString>,
-    palette: crate::ui_design::Palette,
-    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    enabled: bool,
-) -> gpui::Stateful<gpui::Div> {
-    let label = label.into();
-    action_button_with(
-        id,
-        label.clone(),
-        label,
-        palette,
-        click,
-        enabled,
-        ui_design::CONTROL_MIN_HEIGHT_REM,
-        None,
-    )
-}
-
-fn action_button_with_reason(
-    id: impl Into<ElementId>,
-    label: impl Into<gpui::SharedString>,
-    aria_label: impl Into<gpui::SharedString>,
-    palette: crate::ui_design::Palette,
-    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    enabled: bool,
-    disabled_reason: Option<String>,
-) -> gpui::Stateful<gpui::Div> {
-    action_button_with(
-        id,
-        label.into(),
-        aria_label.into(),
-        palette,
-        click,
-        enabled,
-        ui_design::CONTROL_MIN_HEIGHT_REM,
-        disabled_reason,
-    )
-}
-
-fn primary_action_button_with_reason(
-    id: impl Into<ElementId>,
-    label: impl Into<gpui::SharedString>,
-    aria_label: impl Into<gpui::SharedString>,
-    palette: crate::ui_design::Palette,
-    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    enabled: bool,
-    disabled_reason: Option<String>,
-) -> gpui::Stateful<gpui::Div> {
-    action_button_with(
-        id,
-        label.into(),
-        aria_label.into(),
-        palette,
-        click,
-        enabled,
-        ui_design::PRIMARY_CONTROL_MIN_HEIGHT_REM,
-        disabled_reason,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn action_button_with(
-    id: impl Into<ElementId>,
-    label: gpui::SharedString,
-    aria_label: gpui::SharedString,
-    palette: crate::ui_design::Palette,
-    click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    enabled: bool,
-    min_height: f32,
-    disabled_reason: Option<String>,
-) -> gpui::Stateful<gpui::Div> {
-    let description = disabled_reason
-        .unwrap_or_else(|| "Unavailable. See the control-group status for the reason.".into());
-    let button = div()
-        .id(id)
-        .tab_index(0)
-        .tab_stop(enabled)
-        .role(if enabled {
-            gpui::Role::Button
-        } else {
-            gpui::Role::Label
-        })
-        .aria_label(aria_label)
-        .when(enabled, |button| button.aria_keyshortcuts("Enter Space"))
-        .when(!enabled, |button| button.aria_description(description))
-        .focus_visible(|style| style.border_color(rgb(palette.accent)))
-        .min_h(rems(min_height))
-        .min_w_0()
-        .flex_shrink(1.)
-        .px(rems(0.75))
-        .py(rems(0.375))
-        .border(rems(0.0625))
-        .border_color(rgb(if enabled {
-            palette.control_border
-        } else {
-            palette.border
-        }))
-        .rounded_md()
-        .bg(rgb(if enabled {
-            palette.inset
-        } else {
-            palette.disabled
-        }))
-        .text_color(rgb(if enabled {
-            palette.text
-        } else {
-            palette.disabled_text
-        }))
-        .when(enabled, |button| button.cursor_pointer())
-        .child(label);
-    bind_control_activation(button, enabled, click)
-}
-
 pub fn open_window_task(
     supervisor: Supervisor,
     cx: &mut gpui::App,
@@ -3627,10 +3408,16 @@ pub fn open_window_task(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
                 None,
-                size(px(940.), px(780.)),
+                size(
+                    px(ui_design::DEVICE_CONTROLS_WIDTH),
+                    px(ui_design::DEVICE_CONTROLS_HEIGHT),
+                ),
                 cx,
             ))),
-            window_min_size: Some(size(px(620.), px(520.))),
+            window_min_size: Some(size(
+                px(ui_design::DEVICE_CONTROLS_MIN_WIDTH),
+                px(ui_design::DEVICE_CONTROLS_MIN_HEIGHT),
+            )),
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Camera controls".into()),
                 ..Default::default()

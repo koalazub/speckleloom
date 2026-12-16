@@ -37,7 +37,8 @@ impl PanelSectionPlan {
     ) -> Self {
         let standalone = layout == ReplaySectionLayout::Standalone;
         let preview = layout == ReplaySectionLayout::Preview;
-        let compact_workspace = standalone && viewport_height < 820.0;
+        let compact_workspace =
+            standalone && viewport_height < ui_design::REPLAY_COMPACT_VIEWPORT_HEIGHT;
         let filter_drawer_open = filter_drawer.is_open();
         Self {
             standalone,

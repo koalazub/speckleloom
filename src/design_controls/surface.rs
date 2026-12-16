@@ -9,12 +9,14 @@ use gpui::{
 
 use crate::ui_design::{
     self, ApparatusHealth, ApparatusStatus, BODY_LINE_HEIGHT_REM, BODY_TEXT_REM,
-    CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM, HAIRLINE_REM, METRIC_FONT_FAMILY,
-    METRIC_STAT_MIN_WIDTH_REM, METRIC_STAT_VALUE_TEXT_REM, Palette, RAIL_CONTROL_GAP_REM,
-    SECTION_LINE_HEIGHT_REM, SECTION_TEXT_REM, SETTINGS_ICON_TILE_SIZE_REM, SPACE_SM_REM,
-    STATUS_DROPLET_DOT_SIZE_REM, STATUS_DROPLET_GAP_REM, STATUS_DROPLET_MIN_HEIGHT_REM,
-    STATUS_DROPLET_PADDING_X_REM, STATUS_DROPLET_PADDING_Y_REM, STATUS_DROPLET_POPOVER_GAP_REM,
-    STATUS_DROPLET_POPOVER_MAX_WIDTH_REM, STATUS_DROPLET_POPOVER_WIDTH_REM,
+    CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM, CONTROL_BORDER_REM, HAIRLINE_REM,
+    KEYCAP_MIN_HEIGHT_REM, METRIC_FONT_FAMILY, METRIC_STAT_MIN_WIDTH_REM,
+    METRIC_STAT_VALUE_TEXT_REM, Palette, RAIL_CONTROL_GAP_REM, SECTION_LINE_HEIGHT_REM,
+    SECTION_TEXT_REM, SETTINGS_ICON_TILE_SIZE_REM, SPACE_SM_REM, STATUS_DROPLET_DOT_SIZE_REM,
+    STATUS_DROPLET_GAP_REM, STATUS_DROPLET_MIN_HEIGHT_REM, STATUS_DROPLET_PADDING_X_REM,
+    STATUS_DROPLET_PADDING_Y_REM, STATUS_DROPLET_POPOVER_GAP_REM,
+    STATUS_DROPLET_POPOVER_MAX_WIDTH_REM, STATUS_DROPLET_POPOVER_WIDTH_REM, VALUE_BOX_PADDING_REM,
+    VALUE_BOX_VERTICAL_PADDING_REM,
 };
 
 pub(crate) fn single_line(text: impl Into<SharedString>) -> Div {
@@ -90,10 +92,15 @@ pub(crate) fn label_value_row(label: &'static str, value: String, p: Palette) ->
         )
 }
 
-pub(crate) fn pane(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
+fn pane_element(
+    id: gpui::ElementId,
+    selector: String,
+    label: gpui::SharedString,
+    p: Palette,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .debug_selector(move || id.to_owned())
+        .debug_selector(move || selector)
         .role(Role::Group)
         .aria_label(label)
         .w_full()
@@ -108,6 +115,20 @@ pub(crate) fn pane(id: &'static str, label: &'static str, p: Palette) -> Statefu
         .overflow_hidden()
 }
 
+pub(crate) fn pane(id: &'static str, label: &'static str, p: Palette) -> Stateful<Div> {
+    pane_element(id.into(), id.to_owned(), label.into(), p)
+}
+
+pub(crate) fn named_pane(
+    id: impl Into<gpui::ElementId>,
+    selector: impl Into<gpui::SharedString>,
+    label: impl Into<gpui::SharedString>,
+    p: Palette,
+) -> Stateful<Div> {
+    let selector = selector.into();
+    pane_element(id.into(), selector.to_string(), label.into(), p)
+}
+
 pub(crate) fn focusable_pane<V: 'static>(
     id: &'static str,
     label: &'static str,
@@ -117,7 +138,7 @@ pub(crate) fn focusable_pane<V: 'static>(
 ) -> Stateful<Div> {
     let focus_handle = handle.clone();
     pane(id, label, p)
-        .border(rems(0.125))
+        .border(rems(CONTROL_BORDER_REM))
         .border_color(rgb(p.inset))
         .track_focus(handle)
         .focus(|style| style.border_color(rgb(p.accent)))
@@ -205,6 +226,59 @@ pub(crate) fn card_title(title: impl Into<SharedString>) -> Div {
         .line_height(rems(SECTION_LINE_HEIGHT_REM))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title.into())
+}
+
+pub(crate) fn value_box(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    accented: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let id = id.into();
+    let text = text.into();
+    let debug_id = id.to_string();
+    let aria_value = text.clone();
+    div()
+        .id(gpui::ElementId::Name(id))
+        .debug_selector(move || format!("{debug_id}-value"))
+        .role(Role::Label)
+        .aria_label(aria_value.clone())
+        .aria_value(aria_value)
+        .w_full()
+        .min_w_0()
+        .px(rems(VALUE_BOX_PADDING_REM))
+        .py(rems(VALUE_BOX_VERTICAL_PADDING_REM))
+        .border(rems(HAIRLINE_REM))
+        .border_color(rgb(if accented { p.accent } else { p.border }))
+        .rounded_md()
+        .bg(rgb(p.inset))
+        .overflow_x_scroll()
+        .child(
+            div()
+                .whitespace_nowrap()
+                .font_family(METRIC_FONT_FAMILY)
+                .text_size(rems(CAPTION_TEXT_REM))
+                .line_height(rems(CAPTION_LINE_HEIGHT_REM))
+                .child(text),
+        )
+}
+
+pub(crate) fn keycap(label: impl Into<SharedString>, highlighted: bool, p: Palette) -> Div {
+    div()
+        .min_h(rems(KEYCAP_MIN_HEIGHT_REM))
+        .px(rems(VALUE_BOX_PADDING_REM))
+        .py(rems(VALUE_BOX_VERTICAL_PADDING_REM))
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .border(rems(HAIRLINE_REM))
+        .border_color(rgb(if highlighted { p.accent } else { p.border }))
+        .bg(rgb(if highlighted { p.accent } else { p.surface }))
+        .font_family(METRIC_FONT_FAMILY)
+        .text_size(rems(CAPTION_TEXT_REM))
+        .line_height(rems(CAPTION_LINE_HEIGHT_REM))
+        .text_color(rgb(if highlighted { p.on_accent } else { p.text }))
+        .child(label.into())
 }
 
 pub(crate) fn legend_entry(label: impl Into<SharedString>, color: u32, p: Palette) -> Div {
@@ -510,7 +584,7 @@ pub(crate) fn status_droplet<V: 'static>(
         .gap(rems(STATUS_DROPLET_GAP_REM))
         .rounded_lg()
         .border(rems(if status.health == ApparatusHealth::Error {
-            0.125
+            CONTROL_BORDER_REM
         } else {
             HAIRLINE_REM
         }))

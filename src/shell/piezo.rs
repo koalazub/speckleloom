@@ -1,7 +1,5 @@
 use crate::*;
 
-pub(crate) const PIEZO_PLOT_PAD_PX: f32 = 10.0;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PiezoPointerState {
     Idle { hover_us: Option<u64> },
@@ -48,6 +46,7 @@ pub(crate) struct PiezoViewState {
     pub(crate) viewport: piezo_graph::PiezoViewport,
     pub(crate) viewport_before_magnify: Option<piezo_graph::PiezoViewport>,
     pub(crate) bounds: Option<Bounds<Pixels>>,
+    pub(crate) plot_pad_px: f32,
     pub(crate) frame_start_us: u64,
     pub(crate) frame_end_us: u64,
     pub(crate) pointer: PiezoPointerState,
@@ -70,6 +69,7 @@ impl Default for PiezoViewState {
             viewport: piezo_graph::PiezoViewport::default(),
             viewport_before_magnify: None,
             bounds: None,
+            plot_pad_px: ui_design::PIEZO_PLOT_PAD_REM * 16.0,
             frame_start_us: 0,
             frame_end_us: 0,
             pointer: PiezoPointerState::Idle { hover_us: None },
@@ -99,12 +99,12 @@ impl PiezoViewState {
     pub(crate) fn time_at_x(&self, x: f32) -> Option<u64> {
         let bounds = self.bounds?;
         let width: f32 = bounds.size.width.into();
-        let plot_width = width - 2.0 * PIEZO_PLOT_PAD_PX;
+        let plot_width = width - 2.0 * self.plot_pad_px;
         if plot_width <= 0.0 {
             return None;
         }
         let fraction =
-            ((x - f32::from(bounds.origin.x) - PIEZO_PLOT_PAD_PX) / plot_width).clamp(0.0, 1.0);
+            ((x - f32::from(bounds.origin.x) - self.plot_pad_px) / plot_width).clamp(0.0, 1.0);
         let (start, end) = self.visible_window();
         Some(start + (fraction * (end - start) as f32) as u64)
     }
@@ -118,7 +118,7 @@ impl PiezoViewState {
         let Some(bounds) = self.bounds else {
             return;
         };
-        let plot_width = f32::from(bounds.size.width) - 2.0 * PIEZO_PLOT_PAD_PX;
+        let plot_width = f32::from(bounds.size.width) - 2.0 * self.plot_pad_px;
         if plot_width <= 0.0 {
             return;
         }

@@ -1,10 +1,15 @@
 use gpui::prelude::*;
-use gpui::{ClickEvent, Context, Div, FontWeight, Role, Stateful, div, rems, rgb};
+use gpui::{
+    App, ClickEvent, Context, Div, ElementId, FontWeight, Role, SharedString, Stateful, Window,
+    div, rems, rgb,
+};
 
 use crate::ui_design::{
-    self, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM, CONTROL_MIN_HEIGHT_REM, HAIRLINE_REM, Palette,
-    SEGMENTED_CONTROL_HEIGHT_REM, SETTINGS_ROW_MIN_HEIGHT_REM, SWITCH_KNOB_SIZE_REM,
-    SWITCH_TRACK_HEIGHT_REM, SWITCH_TRACK_WIDTH_REM,
+    self, BODY_LINE_HEIGHT_REM, BODY_TEXT_REM, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM,
+    CHECKBOX_CONTROL_MIN_HEIGHT_REM, CONTROL_HORIZONTAL_PADDING_REM, CONTROL_MIN_HEIGHT_REM,
+    CONTROL_VERTICAL_PADDING_REM, HAIRLINE_REM, Palette, SEGMENTED_CONTROL_HEIGHT_REM,
+    SETTINGS_ROW_MIN_HEIGHT_REM, SWITCH_KNOB_SIZE_REM, SWITCH_TRACK_HEIGHT_REM,
+    SWITCH_TRACK_PADDING_REM, SWITCH_TRACK_WIDTH_REM,
 };
 
 use super::surface::{icon_tile, single_line};
@@ -206,7 +211,7 @@ pub(crate) fn toggle_switch<V: 'static>(
         .h(rems(SWITCH_TRACK_HEIGHT_REM))
         .flex()
         .items_center()
-        .px(rems(0.125))
+        .px(rems(SWITCH_TRACK_PADDING_REM))
         .rounded_full()
         .border(rems(HAIRLINE_REM))
         .border_color(rgb(if selected {
@@ -451,4 +456,106 @@ pub(crate) fn view_tab_remove_button<V: 'static>(
         .hover(|style| style.border_color(rgb(p.accent)).text_color(rgb(p.text)))
         .child("×")
         .on_click(click)
+}
+
+pub(crate) fn checkbox_control(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    enabled: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let id = id.into();
+    let label = label.into();
+    let debug_id = id.to_string();
+    div()
+        .id(ElementId::Name(id))
+        .debug_selector(move || debug_id.clone())
+        .tab_index(0)
+        .tab_stop(enabled)
+        .role(if enabled { Role::CheckBox } else { Role::Label })
+        .aria_label(format!(
+            "{label}: {}, {}",
+            if checked { "On" } else { "Off" },
+            if enabled { "editable" } else { "unavailable" }
+        ))
+        .aria_toggled(checked.into())
+        .when(enabled, |control| control.aria_keyshortcuts("Enter Space"))
+        .focus_visible(|style| style.border_color(rgb(p.accent)))
+        .min_h(rems(CHECKBOX_CONTROL_MIN_HEIGHT_REM))
+        .px(rems(CONTROL_HORIZONTAL_PADDING_REM))
+        .py(rems(CONTROL_VERTICAL_PADDING_REM))
+        .border(rems(HAIRLINE_REM))
+        .border_color(rgb(p.border))
+        .rounded_md()
+        .bg(rgb(if enabled { p.inset } else { p.disabled }))
+        .text_color(rgb(if enabled { p.text } else { p.disabled_text }))
+        .text_size(rems(BODY_TEXT_REM))
+        .line_height(rems(BODY_LINE_HEIGHT_REM))
+        .when(enabled, |control| control.cursor_pointer())
+        .child(format!("{} {label}", if checked { "☑" } else { "□" }))
+}
+
+pub(crate) fn disclosure_control(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    expanded: bool,
+    p: Palette,
+) -> Stateful<Div> {
+    let id = id.into();
+    let label = label.into();
+    let debug_id = id.to_string();
+    div()
+        .id(ElementId::Name(id))
+        .debug_selector(move || debug_id.clone())
+        .tab_index(0)
+        .tab_stop(true)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_expanded(expanded)
+        .aria_keyshortcuts("Enter Space")
+        .focus_visible(|style| style.border_color(rgb(p.accent)))
+        .min_h(rems(CONTROL_MIN_HEIGHT_REM))
+        .w_full()
+        .min_w_0()
+        .px(rems(CONTROL_HORIZONTAL_PADDING_REM))
+        .py(rems(CONTROL_VERTICAL_PADDING_REM))
+        .border(rems(HAIRLINE_REM))
+        .border_color(rgb(p.control_border))
+        .rounded_md()
+        .bg(rgb(p.inset))
+        .text_color(rgb(p.text))
+        .text_size(rems(BODY_TEXT_REM))
+        .line_height(rems(BODY_LINE_HEIGHT_REM))
+        .cursor_pointer()
+        .child(format!("{} {label}", if expanded { "▾" } else { "▸" }))
+}
+
+pub(crate) fn boolean_control(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    checked: bool,
+    palette: Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    enabled: bool,
+) -> Stateful<Div> {
+    super::button::bind_control_activation(
+        checkbox_control(id, label, checked, enabled, palette),
+        enabled,
+        click,
+    )
+}
+
+pub(crate) fn disclosure_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    expanded: bool,
+    palette: Palette,
+    toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    super::button::bind_control_activation(
+        disclosure_control(id, label, expanded, palette),
+        true,
+        toggle,
+    )
 }

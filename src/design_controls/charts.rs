@@ -40,7 +40,7 @@ pub(crate) fn stacked_sparkline(
                     .right_0()
                     .h(relative(negative))
                     .min_h(rems(SPARKLINE_BAR_MIN_HEIGHT_REM))
-                    .bg(rgb(p.warning)),
+                    .bg(rgb(p.event_off)),
             );
         }
         if bucket.positive > 0 {
@@ -52,7 +52,7 @@ pub(crate) fn stacked_sparkline(
                     .right_0()
                     .h(relative(positive))
                     .min_h(rems(SPARKLINE_BAR_MIN_HEIGHT_REM))
-                    .bg(rgb(p.accent)),
+                    .bg(rgb(p.event_on)),
             );
         }
         row = row.child(column);
@@ -65,8 +65,8 @@ pub(crate) fn sparkline_legend(p: Palette) -> Div {
         .flex()
         .items_center()
         .gap(rems(RAIL_CONTROL_GAP_REM))
-        .child(legend_entry("ON", p.accent, p))
-        .child(legend_entry("OFF", p.warning, p))
+        .child(legend_entry("ON", p.event_on, p))
+        .child(legend_entry("OFF", p.event_off, p))
 }
 
 pub(crate) fn quantile_band(

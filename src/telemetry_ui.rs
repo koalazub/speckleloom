@@ -6,8 +6,9 @@ pub(crate) use telemetry_model::*;
 use crate::capture_protocol::Source;
 use crate::process_supervisor::{Phase, Snapshot};
 use crate::ui_design::{
-    self, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM, HAIRLINE_REM, Palette,
-    SECTION_LINE_HEIGHT_REM, SECTION_TEXT_REM,
+    self, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM, Palette,
+    TELEMETRY_DETAIL_SECTION_MIN_WIDTH_REM, TELEMETRY_DETAIL_TEXT_MAX_HEIGHT_REM,
+    TELEMETRY_GROUP_MIN_WIDTH_REM,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -116,13 +117,9 @@ impl Render for TelemetryPanel {
             .w_full()
             .min_w_0()
             .flex()
+            .flex_none()
             .flex_col()
             .gap_3()
-            .p_3()
-            .bg(rgb(palette.surface))
-            .border(rems(HAIRLINE_REM))
-            .border_color(rgb(palette.border))
-            .rounded_lg()
             .text_color(rgb(palette.text))
             .child(
                 div()
@@ -131,10 +128,7 @@ impl Render for TelemetryPanel {
                     .role(gpui::Role::Heading)
                     .aria_level(2)
                     .aria_label(MEASUREMENTS_TITLE)
-                    .text_size(gpui::rems(SECTION_TEXT_REM))
-                    .line_height(gpui::rems(SECTION_LINE_HEIGHT_REM))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(MEASUREMENTS_TITLE),
+                    .child(crate::design_controls::card_title(MEASUREMENTS_TITLE)),
             )
             .child(
                 div()
@@ -199,7 +193,7 @@ fn metric_group(group: TelemetryGroup, palette: Palette) -> gpui::Stateful<gpui:
         .role(gpui::Role::Group)
         .aria_label(group.title)
         .w(rems(PRIMARY_GROUP_WIDTH_REM))
-        .min_w(rems(15.5))
+        .min_w(rems(TELEMETRY_GROUP_MIN_WIDTH_REM))
         .flex_initial()
         .flex()
         .flex_col()
@@ -269,7 +263,7 @@ fn detail_section(section: TelemetrySection, palette: Palette) -> gpui::Stateful
         .role(gpui::Role::Group)
         .aria_label(section.title)
         .flex_1()
-        .min_w(rems(14.375))
+        .min_w(rems(TELEMETRY_DETAIL_SECTION_MIN_WIDTH_REM))
         .flex()
         .flex_col()
         .gap_2()
@@ -296,7 +290,7 @@ fn detail_row(row: TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div> 
             .child(row.value),
         TelemetryRowKind::Text => value
             .text_size(rems(CAPTION_TEXT_REM))
-            .max_h(rems(6.0))
+            .max_h(rems(TELEMETRY_DETAIL_TEXT_MAX_HEIGHT_REM))
             .overflow_y_scroll()
             .line_height(rems(CAPTION_LINE_HEIGHT_REM))
             .text_color(rgb(palette.text))

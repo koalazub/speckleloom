@@ -12,7 +12,7 @@ use gpui::prelude::*;
 use gpui::{
     Context, CursorStyle, ElementId, FontWeight, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Role, ScrollEvent,
-    StatefulInteractiveElement, Window, canvas, div, px, relative, rems, rgb,
+    StatefulInteractiveElement, Window, canvas, div, relative, rems, rgb,
 };
 use std::time::Instant;
 
@@ -83,7 +83,7 @@ impl ReplayAnalysisPanel {
                     .gap_1()
                     .p_1()
                     .flex_shrink_0()
-                    .border(rems(0.0625))
+                    .border(rems(ui_design::HAIRLINE_REM))
                     .border_color(rgb(if selected {
                         palette.accent
                     } else {
@@ -126,7 +126,7 @@ impl ReplayAnalysisPanel {
                             .flex_col()
                             .gap_1()
                             .px_1()
-                            .py(rems(0.125))
+                            .py(rems(ui_design::REPLAY_ROW_VERTICAL_PADDING_REM))
                             .rounded_sm()
                             .when(can_request, |button| {
                                 button
@@ -254,7 +254,7 @@ impl ReplayAnalysisPanel {
                     .gap_1()
                     .p_1()
                     .flex_shrink_0()
-                    .border(rems(0.0625))
+                    .border(rems(ui_design::HAIRLINE_REM))
                     .border_color(rgb(palette.border))
                     .rounded_md()
                     .bg(rgb(palette.surface))
@@ -266,7 +266,7 @@ impl ReplayAnalysisPanel {
                             .flex_col()
                             .gap_1()
                             .px_1()
-                            .py(rems(0.125))
+                            .py(rems(ui_design::REPLAY_ROW_VERTICAL_PADDING_REM))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -328,7 +328,7 @@ impl ReplayAnalysisPanel {
                 .flex_col()
                 .gap_1()
                 .p_1()
-                .border(rems(0.0625))
+                .border(rems(ui_design::HAIRLINE_REM))
                 .border_color(rgb(palette.border))
                 .rounded_md()
                 .bg(rgb(palette.surface))
@@ -424,7 +424,7 @@ impl ReplayAnalysisPanel {
                                         .flex_1()
                                         .px_2()
                                         .py_1()
-                                        .border(rems(0.0625))
+                                        .border(rems(ui_design::HAIRLINE_REM))
                                         .border_color(rgb(if editing {
                                             palette.accent
                                         } else {
@@ -547,8 +547,11 @@ impl ReplayAnalysisPanel {
             if maximum == 0 {
                 return Vec::new();
             }
-            let scale =
-                |value: u32| (f64::from(value).ln_1p() / f64::from(maximum).ln_1p() * 15.0) as f32;
+            let maximum_height_rem = f64::from(ui_design::REPLAY_ACTIVITY_BAR_MAX_HEIGHT_REM);
+            let center_rem = ui_design::REPLAY_ACTIVITY_BAR_CENTER_REM;
+            let scale = |value: u32| {
+                (f64::from(value).ln_1p() / f64::from(maximum).ln_1p() * maximum_height_rem) as f32
+            };
             let width = 1.0 / bin_count as f32;
             let mut bars = Vec::with_capacity(bin_count * 2);
             for index in 0..bin_count {
@@ -561,9 +564,9 @@ impl ReplayAnalysisPanel {
                             .absolute()
                             .left(relative(left))
                             .w(relative(width))
-                            .top(px(18.0 - on_height))
-                            .h(px(on_height))
-                            .bg(rgb(0xffb800)),
+                            .top(rems(center_rem - on_height))
+                            .h(rems(on_height))
+                            .bg(rgb(palette.event_on)),
                     );
                 }
                 if off_height > 0.0 {
@@ -572,9 +575,9 @@ impl ReplayAnalysisPanel {
                             .absolute()
                             .left(relative(left))
                             .w(relative(width))
-                            .top(rems(1.125))
-                            .h(px(off_height))
-                            .bg(rgb(0x00cdff)),
+                            .top(rems(center_rem))
+                            .h(rems(off_height))
+                            .bg(rgb(palette.event_off)),
                     );
                 }
             }
@@ -614,7 +617,7 @@ impl ReplayAnalysisPanel {
                     .left_0()
                     .right_0()
                     .top(rems(0.3125))
-                    .h(rems(0.125))
+                    .h(rems(ui_design::CONTROL_BORDER_REM))
                     .bg(rgb(palette.border)),
             )
             .when_some(cursor_marker, |bar, x| {
@@ -719,7 +722,7 @@ impl ReplayAnalysisPanel {
                     .left_0()
                     .right_0()
                     .top(rems(1.0625))
-                    .h(rems(0.0625))
+                    .h(rems(ui_design::HAIRLINE_REM))
                     .bg(rgb(palette.border)),
             )
             .children(activity_bars)
@@ -802,13 +805,13 @@ impl ReplayAnalysisPanel {
                                 .absolute()
                                 .left(relative((start + end) / 2.0))
                                 .ml(rems(-0.4375))
-                                .top(rems(0.0625))
+                                .top(rems(ui_design::HAIRLINE_REM))
                                 .w(rems(0.875))
                                 .h(rems(0.875))
                                 .rounded_full()
                                 .bg(rgb(palette.accent))
-                                .text_color(rgb(0xffffff))
-                                .text_size(px(10.0))
+                                .text_color(rgb(palette.on_accent))
+                                .text_size(rems(ui_design::REPLAY_RANGE_CLEAR_TEXT_REM))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -1124,7 +1127,7 @@ impl ReplayAnalysisPanel {
             .flex_col()
             .gap_1()
             .p_2()
-            .border(rems(0.0625))
+            .border(rems(ui_design::HAIRLINE_REM))
             .border_color(rgb(palette.border))
             .rounded_md()
             .bg(rgb(palette.surface))
@@ -1284,7 +1287,7 @@ impl ReplayAnalysisPanel {
                         .overflow_y_scroll()
                         .font_family(ui_design::METRIC_FONT_FAMILY)
                         .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
-                        .line_height(px(18.))
+                        .line_height(rems(ui_design::REPLAY_DETAILS_LINE_HEIGHT_REM))
                         .text_color(rgb(palette.secondary))
                         .child(rerun_details)
                         .when(
@@ -1301,7 +1304,7 @@ impl ReplayAnalysisPanel {
             .debug_selector(|| "replay-native-array-export".to_owned())
             .w_full()
             .min_w_0()
-            .border_t(rems(0.0625))
+            .border_t(rems(ui_design::HAIRLINE_REM))
             .border_color(rgb(palette.border))
             .pt_2()
             .flex()
@@ -1518,7 +1521,7 @@ impl ReplayAnalysisPanel {
             .flex_col()
             .gap_1()
             .p_2()
-            .border(rems(0.0625))
+            .border(rems(ui_design::HAIRLINE_REM))
             .border_color(rgb(palette.border))
             .rounded_md()
             .bg(rgb(palette.inset))
@@ -1761,7 +1764,7 @@ impl ReplayAnalysisPanel {
                         .flex_col()
                         .gap_2()
                         .p_2()
-                        .border(rems(0.0625))
+                        .border(rems(ui_design::HAIRLINE_REM))
                         .border_color(rgb(palette.border))
                         .rounded_md()
                         .bg(rgb(palette.surface))
@@ -1879,7 +1882,7 @@ impl ReplayAnalysisPanel {
                 .justify_between()
                 .gap_1()
                 .px_1()
-                .border(rems(0.0625))
+                .border(rems(ui_design::HAIRLINE_REM))
                 .border_color(rgb(if time_editable {
                     palette.border
                 } else {
@@ -1957,7 +1960,7 @@ impl ReplayAnalysisPanel {
                 .flex_shrink_1()
                 .font_family(ui_design::METRIC_FONT_FAMILY)
                 .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
-                .line_height(px(20.))
+                .line_height(rems(ui_design::REPLAY_TIME_LINE_HEIGHT_REM))
                 .font_weight(FontWeight::MEDIUM)
                 .child(time_values)
                 .when_some(time_edit_error_display, |block, error| block.child(error))
@@ -1973,7 +1976,7 @@ impl ReplayAnalysisPanel {
                 .flex_shrink_0()
                 .font_family(ui_design::METRIC_FONT_FAMILY)
                 .text_size(rems(ui_design::METRIC_FONT_SIZE_REM))
-                .line_height(px(20.))
+                .line_height(rems(ui_design::REPLAY_TIME_LINE_HEIGHT_REM))
                 .font_weight(FontWeight::MEDIUM)
                 .child(time_values)
                 .when_some(time_edit_error_display, |block, error| block.child(error))
@@ -2045,7 +2048,7 @@ impl ReplayAnalysisPanel {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .line_height(px(20.))
+                .line_height(rems(ui_design::REPLAY_TIME_LINE_HEIGHT_REM))
                 .text_color(rgb(if self.controller.can_interact() {
                     palette.secondary
                 } else {
@@ -2169,13 +2172,15 @@ impl Render for ReplayAnalysisPanel {
             .flex_col()
             .gap_1()
             .p_2()
-            .border(rems(0.0625))
+            .border(rems(ui_design::HAIRLINE_REM))
             .border_color(rgb(palette.border))
             .rounded_lg()
             .bg(rgb(palette.surface))
             .text_color(rgb(palette.text))
             .when(plan.compact_workspace, |panel| {
-                panel.gap(rems(0.125)).p(px(6.))
+                panel
+                    .gap(rems(ui_design::REPLAY_COMPACT_GAP_REM))
+                    .p(rems(ui_design::REPLAY_COMPACT_PADDING_REM))
             })
             .child(sections.transport)
             .child(sections.timeline)
@@ -2293,7 +2298,7 @@ fn action_button(
         .px_3()
         .py_2()
         .rounded_md()
-        .border(rems(0.125))
+        .border(rems(ui_design::CONTROL_BORDER_REM))
         .border_color(rgb(if selected && enabled {
             palette.accent
         } else {
@@ -2357,7 +2362,7 @@ fn compact_button(
         .px_2()
         .py_1()
         .rounded_sm()
-        .border(rems(0.0625))
+        .border(rems(ui_design::HAIRLINE_REM))
         .border_color(rgb(if selected && enabled {
             palette.accent
         } else {

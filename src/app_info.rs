@@ -6,6 +6,13 @@ use gpui::{
 };
 pub use model::{AboutInfo, ApplicationInfo};
 
+use crate::design_controls;
+use crate::ui_design::{
+    APP_INFO_BODY_LINE_HEIGHT_REM, APP_INFO_BODY_TEXT_REM, APP_INFO_FINE_TEXT_REM, APP_INFO_HEIGHT,
+    APP_INFO_SMALL_TEXT_REM, APP_INFO_TITLE_LINE_HEIGHT_REM, APP_INFO_TITLE_TEXT_REM,
+    APP_INFO_WIDTH, Palette, SYSTEM_FONT_FAMILY,
+};
+
 pub struct AboutWindow {
     focus_handle: FocusHandle,
     _appearance_subscription: gpui::Subscription,
@@ -42,7 +49,7 @@ impl AboutWindow {
 
 impl Render for AboutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let palette = crate::ui_design::Palette::for_appearance(window.appearance());
+        let palette = Palette::for_appearance(window.appearance());
         let about = AboutInfo::current();
         let info: ApplicationInfo = about.application;
         div()
@@ -67,9 +74,9 @@ impl Render for AboutWindow {
             .gap_5()
             .bg(rgb(palette.background))
             .text_color(rgb(palette.text))
-            .font_family("Helvetica")
-            .text_size(px(14.))
-            .line_height(px(21.))
+            .font_family(SYSTEM_FONT_FAMILY)
+            .text_size(rems(APP_INFO_BODY_TEXT_REM))
+            .line_height(rems(APP_INFO_BODY_LINE_HEIGHT_REM))
             .child(
                 div()
                     .flex()
@@ -78,29 +85,23 @@ impl Render for AboutWindow {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(24.))
-                            .line_height(px(31.))
+                            .text_size(rems(APP_INFO_TITLE_TEXT_REM))
+                            .line_height(rems(APP_INFO_TITLE_LINE_HEIGHT_REM))
                             .font_weight(FontWeight::BOLD)
                             .child(info.name),
                     )
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(rems(APP_INFO_BODY_TEXT_REM))
+                            .line_height(rems(APP_INFO_BODY_LINE_HEIGHT_REM))
                             .text_color(rgb(palette.secondary))
                             .child(format!("Version {}", info.version)),
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
+                design_controls::pane("about-metadata", "Application information", palette)
                     .gap_3()
                     .p_4()
-                    .bg(rgb(palette.surface))
-                    .border(rems(0.0625))
-                    .border_color(rgb(palette.border))
-                    .rounded_lg()
                     .child(metadata_row(
                         "Platform",
                         about.platform_label.clone(),
@@ -111,12 +112,14 @@ impl Render for AboutWindow {
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(rems(APP_INFO_SMALL_TEXT_REM))
+                            .line_height(rems(APP_INFO_BODY_LINE_HEIGHT_REM))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.secondary))
                             .child("Open source"),
@@ -124,6 +127,7 @@ impl Render for AboutWindow {
                     .children(about.credits.iter().map(|credit| {
                         div()
                             .w_full()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -131,20 +135,23 @@ impl Render for AboutWindow {
                             .child(div().child(credit.project))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(rems(APP_INFO_SMALL_TEXT_REM))
+                                    .line_height(rems(APP_INFO_BODY_LINE_HEIGHT_REM))
                                     .text_color(rgb(palette.secondary))
                                     .child(credit.summary()),
                             )
                     }))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(rems(APP_INFO_FINE_TEXT_REM))
+                            .line_height(rems(APP_INFO_BODY_LINE_HEIGHT_REM))
                             .text_color(rgb(palette.secondary))
                             .child(about.repository),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(rems(APP_INFO_FINE_TEXT_REM))
+                            .line_height(rems(APP_INFO_BODY_LINE_HEIGHT_REM))
                             .text_color(rgb(palette.secondary))
                             .child(about.notices),
                     ),
@@ -155,7 +162,7 @@ impl Render for AboutWindow {
 fn metadata_row(
     label: &'static str,
     value: impl Into<gpui::SharedString>,
-    palette: crate::ui_design::Palette,
+    palette: Palette,
 ) -> impl IntoElement {
     div()
         .w_full()
@@ -173,7 +180,7 @@ pub fn open_about_task(cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHand
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
                 None,
-                size(px(480.), px(520.)),
+                size(px(APP_INFO_WIDTH), px(APP_INFO_HEIGHT)),
                 cx,
             ))),
             titlebar: Some(gpui::TitlebarOptions {

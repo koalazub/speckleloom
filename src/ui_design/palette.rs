@@ -27,6 +27,9 @@ pub struct Palette {
     pub disabled_text: u32,
     pub switch_knob: u32,
     pub switch_on: u32,
+    pub event_on: u32,
+    pub event_off: u32,
+    pub overlay: u32,
 }
 
 impl Palette {
@@ -56,6 +59,9 @@ impl Palette {
         disabled_text: 0x9aa3b1,
         switch_knob: 0xffffff,
         switch_on: 0x30d158,
+        event_on: 0xffb800,
+        event_off: 0x00cdff,
+        overlay: 0xffd23c,
     };
 
     pub const LIGHT: Self = Self {
@@ -77,6 +83,9 @@ impl Palette {
         disabled_text: 0x596476,
         switch_knob: 0xffffff,
         switch_on: 0x34c759,
+        event_on: 0xb45309,
+        event_off: 0x0369a1,
+        overlay: 0x92400e,
     };
 }
 
@@ -147,6 +156,23 @@ mod tests {
                 assert!(ratio >= 3.0, "control-boundary contrast is {ratio:.3}:1");
             }
             assert!(contrast(palette.on_accent, palette.accent) >= 3.0);
+        }
+    }
+
+    #[test]
+    fn polarity_and_overlay_roles_have_non_text_contrast_in_both_themes() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let palette = Palette::for_appearance(appearance);
+            for background in [palette.background, palette.surface, palette.inset] {
+                for (role, foreground) in [
+                    ("event_on", palette.event_on),
+                    ("event_off", palette.event_off),
+                    ("overlay", palette.overlay),
+                ] {
+                    let ratio = contrast(foreground, background);
+                    assert!(ratio >= 3.0, "{role} contrast is {ratio:.3}:1");
+                }
+            }
         }
     }
 }
