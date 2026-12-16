@@ -27,7 +27,9 @@ use super::config::{
     MAX_PENDING_ANALYSIS_BYTES, MAX_PENDING_ANALYSIS_RECORDS, MAX_RRD_BYTES, MAX_WINDOW_EVENTS,
     RERUN_PIPELINE_BYTES, SPATIAL_ESTIMATED_POINT_BYTES, TIMELINE,
 };
-use super::logging::{boundary_at_or_after, log_scalar, relative_time, status_text};
+use super::logging::{
+    boundary_at_or_after, log_scalar, mark_incomplete_status, relative_time, status_text,
+};
 use super::spatial::{CellAge, CellIndexSet, SpatialPlan, retained_budget_bytes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1005,17 +1007,14 @@ impl AnalysisEngine {
         Ok(())
     }
 
-    pub(super) fn mark_incomplete(&self, cause: &str) {
+    pub(super) fn mark_incomplete(&self, cause: &str) -> Result<(), String> {
         let Some(rec) = self.rec.as_ref() else {
-            return;
+            return Ok(());
         };
-        let _ = status_text(
+        mark_incomplete_status(
             rec,
-            "analysis/integrity/status",
-            0,
             format!("INCOMPLETE: {cause}; validated completion was not reached"),
-        );
-        let _ = rec.flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT);
+        )
     }
 
     pub(super) fn finish(
@@ -1024,8 +1023,12 @@ impl AnalysisEngine {
         cancellation: Cancellation<'_>,
     ) -> Result<AnalysisSummary, String> {
         let result = self.finish_inner(first_pass, cancellation);
-        if let Err(error) = &result {
-            self.mark_incomplete(error);
+        if let Err(error) = &result
+            && let Err(status_error) = self.mark_incomplete(error)
+        {
+            return Err(format!(
+                "{error}; cannot report incomplete analysis status: {status_error}"
+            ));
         }
         result
     }

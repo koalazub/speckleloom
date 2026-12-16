@@ -27,6 +27,19 @@ pub(crate) enum AutoCalibrationTransitionError {
     NotRequested,
 }
 
+impl std::fmt::Display for AutoCalibrationTransitionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidSessionGeneration => "session generation must be nonzero",
+            Self::AlreadyRequested => "auto-calibration request is already active",
+            Self::AlreadySettled => "auto-calibration is already settled",
+            Self::NotRequested => "auto-calibration was not requested",
+        })
+    }
+}
+
+impl std::error::Error for AutoCalibrationTransitionError {}
+
 impl AutoCalibrationLifecycle {
     pub(crate) fn transition(
         &mut self,

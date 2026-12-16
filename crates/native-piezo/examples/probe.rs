@@ -35,9 +35,13 @@ fn main() {
         }
     }
     println!("phase_before_shutdown={:?}", reader.phase());
-    reader.shutdown();
+    let shutdown_error = reader.try_shutdown().err();
     println!(
-        "samples={count} raw_min={raw_min} raw_max={raw_max} first_device_us={first_device_us:?} last_device_us={last_device_us:?}"
+        "samples={count} raw_min={raw_min} raw_max={raw_max} first_device_us={first_device_us:?} last_device_us={last_device_us:?} shutdown_error={shutdown_error:?}"
     );
-    std::process::exit(if count > 0 { 0 } else { 1 });
+    std::process::exit(if count > 0 && shutdown_error.is_none() {
+        0
+    } else {
+        1
+    });
 }

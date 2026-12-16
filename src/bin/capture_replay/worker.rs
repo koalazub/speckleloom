@@ -326,7 +326,7 @@ impl Worker {
                 let (start_us, _) = self.playback_range();
                 self.loop_to(start_us)?;
             }
-            self.poll_export();
+            self.poll_export()?;
             self.source.reader.poll_index();
             if let Some(failure) = self.source.reader.index_state().failure() {
                 let message = format!("replay index failed: {failure}");

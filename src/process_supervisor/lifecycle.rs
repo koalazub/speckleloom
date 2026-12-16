@@ -197,6 +197,7 @@ impl Supervisor {
         if matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping) {
             return Err("capture already active".into());
         }
+        let previous_snapshot = s.clone();
         *s = Snapshot {
             phase: Phase::Starting,
             message: "Starting…".into(),
@@ -212,8 +213,26 @@ impl Supervisor {
             .calibrated_recording
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = AdvanceSlot::default();
-        let _ = self.cancel_recording_preparation_with_message("Capture restarted.".into());
-        let _ = self.transition_recording_preparation(RecordingPreparationEvent::Reset);
+        let preparation = (|| -> Result<(), String> {
+            if let Err(error) =
+                self.cancel_recording_preparation_with_message("Capture restarted.".into())
+                && self.is_recording_preparation_active()
+            {
+                return Err(format!(
+                    "cannot cancel active recording preparation: {error}"
+                ));
+            }
+            self.transition_recording_preparation(RecordingPreparationEvent::Reset)
+                .map_err(|error| error.to_string())
+        })();
+        if let Err(error) = preparation {
+            *self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous_snapshot;
+            self.notifications.notify();
+            return Err(error);
+        }
         self.notifications.notify();
         let inner = Arc::clone(&self.inner);
         let (control, control_rx) = mpsc::sync_channel(8);
@@ -466,7 +485,12 @@ impl Supervisor {
     }
     pub fn stop(&self) {
         self.cancel_calibrated_recording(CalibratedRecordingCancellationReason::SourceNotReady);
-        let _ = self.cancel_recording_preparation_with_message("Capture stopped.".into());
+        if let Err(error) =
+            self.cancel_recording_preparation_with_message("Capture stopped.".into())
+            && self.is_recording_preparation_active()
+        {
+            eprintln!("recording preparation cancellation failed during stop: {error}");
+        }
         self.cancel_hot_pixel_baseline(HotPixelBaselineCancellationReason::SourceNotReady);
         let mut shutdown = true;
         if let Some(tx) = self

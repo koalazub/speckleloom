@@ -12,17 +12,24 @@ use crate::{
 };
 
 use super::blueprint::make_blueprint;
-use super::config::{
-    ANALYSIS_FLUSH_TIMEOUT, AnalysisConfig, AnalysisSummary, RERUN_PIPELINE_BYTES, validate_config,
-};
+use super::config::{AnalysisConfig, AnalysisSummary, RERUN_PIPELINE_BYTES, validate_config};
 use super::engine::{AnalysisEngine, ChannelExpectation};
-use super::logging::status_text;
+use super::logging::mark_incomplete_status;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ViewerOwnership {
     Detached,
     #[cfg(test)]
     OwnedProcessGroup,
+}
+
+fn incomplete_error(engine: &AnalysisEngine, error: String) -> String {
+    match engine.mark_incomplete(&error) {
+        Ok(()) => error,
+        Err(status_error) => {
+            format!("{error}; cannot report incomplete analysis status: {status_error}")
+        }
+    }
 }
 
 pub(super) struct LiveRecordingStream {
@@ -197,15 +204,17 @@ where
         Ok(result) => result,
         Err(error) => {
             if let Some(engine) = engine.as_ref() {
-                engine.mark_incomplete(&error);
-            } else if let Some(rec) = recording.rec.as_ref() {
-                let _ = status_text(
+                return Err(incomplete_error(engine, error));
+            }
+            if let Some(rec) = recording.rec.as_ref()
+                && let Err(status_error) = mark_incomplete_status(
                     rec,
-                    "analysis/integrity/status",
-                    0,
                     format!("INCOMPLETE: {error}; no sensor record was validated"),
-                );
-                let _ = rec.flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT);
+                )
+            {
+                return Err(format!(
+                    "{error}; cannot report incomplete analysis status: {status_error}"
+                ));
             }
             return Err(error);
         }
@@ -227,8 +236,7 @@ where
         .take()
         .ok_or_else(|| "live analysis engine is unavailable".to_string())?;
     if let Err(error) = verify_input_unchanged(input, &file, &identity) {
-        engine.mark_incomplete(&error);
-        return Err(error);
+        return Err(incomplete_error(&engine, error));
     }
     engine.origin_us = first_pass
         .stats
@@ -253,8 +261,7 @@ where
         .map(|origin| super::logging::boundary_at_or_after(origin, config.window_us))
         .transpose()?;
     if let Err(error) = engine.drain_final() {
-        engine.mark_incomplete(&error);
-        return Err(error);
+        return Err(incomplete_error(&engine, error));
     }
     let final_anchor = engine
         .xy_anchor
@@ -278,8 +285,7 @@ where
         &hex_digest(&first_pass.source_sha256),
         final_anchor,
     ) {
-        final_engine.mark_incomplete(&error);
-        return Err(error);
+        return Err(incomplete_error(&final_engine, error));
     }
 
     let second_pass = match scan_mcap_with_progress(
@@ -290,8 +296,7 @@ where
     ) {
         Ok(result) => result,
         Err(error) => {
-            final_engine.mark_incomplete(&error);
-            return Err(error);
+            return Err(incomplete_error(&final_engine, error));
         }
     };
     if second_pass.stats != first_pass.stats
@@ -299,21 +304,13 @@ where
     {
         let error =
             "MCAP statistics or source bytes changed between live analysis and final spatial pass";
-        final_engine.mark_incomplete(error);
-        return Err(error.into());
+        return Err(incomplete_error(&final_engine, error.into()));
     }
     if let Err(error) = verify_input_unchanged(input, &file, &identity) {
-        final_engine.mark_incomplete(&error);
-        return Err(error);
+        return Err(incomplete_error(&final_engine, error));
     }
     report_progress("finalize", 0, 0);
-    let summary = match final_engine.finish(first_pass, cancellation) {
-        Ok(summary) => summary,
-        Err(error) => {
-            final_engine.mark_incomplete(&error);
-            return Err(error);
-        }
-    };
+    let summary = final_engine.finish(first_pass, cancellation)?;
     println!(
         "Native Rerun live analysis finalized: {} events, {} triggers, origin={} µs, windows={} ({} partial, {} skipped empty), spatial_frames={}/{}, visual_frames={} visual_surfaces={} visual_voxel={} visual_maps={} visual_trigger_windows={} visual_cutoff={}, XY-time={}, live receiver; no RRD archive written, SHA-256={} recording_completion.status={}",
         summary.event_count,

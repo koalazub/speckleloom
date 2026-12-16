@@ -11,7 +11,9 @@ use super::{
     control::{WorkerCommand, decode_control},
     interrupts::InterruptNotifications,
     native_cleanup_owner, native_rerun,
-    output::{OutputBus, diagnostics_packet, finished_packet, output_writer, publish_error},
+    output::{
+        OutputBus, OutputFailure, diagnostics_packet, finished_packet, output_writer, publish_error,
+    },
     recorder_queue::RecorderQueue,
     session::run_camera,
     state::StreamStats,
@@ -172,11 +174,27 @@ pub(super) fn main() -> ExitCode {
         final_generation,
         final_sequence,
     );
+    let mut terminal_output_failure: Option<String> = None;
     match final_diagnostics {
         Ok(packet) => {
-            let _ = bus.publish_critical(packet);
+            if let Err(error) = bus.publish_critical(packet) {
+                let message =
+                    format!("native worker final diagnostics could not be published: {error}");
+                eprintln!("{message}");
+                bus.fail_output(OutputFailure::Write {
+                    detail: message.clone(),
+                });
+                terminal_output_failure = Some(message);
+            }
         }
-        Err(error) => eprintln!("native worker final diagnostics could not be encoded: {error}"),
+        Err(error) => {
+            let message = format!("native worker final diagnostics could not be encoded: {error}");
+            eprintln!("{message}");
+            bus.fail_output(OutputFailure::Write {
+                detail: message.clone(),
+            });
+            terminal_output_failure = Some(message);
+        }
     }
     match finished_packet(
         total_events,
@@ -184,9 +202,24 @@ pub(super) fn main() -> ExitCode {
         terminal_error.as_deref(),
     ) {
         Ok(terminal) => {
-            let _ = bus.publish_terminal(terminal);
+            if let Err(error) = bus.publish_terminal(terminal) {
+                let message =
+                    format!("native worker terminal packet could not be published: {error}");
+                eprintln!("{message}");
+                bus.fail_output(OutputFailure::Write {
+                    detail: message.clone(),
+                });
+                terminal_output_failure.get_or_insert(message);
+            }
         }
-        Err(error) => eprintln!("native worker terminal packet could not be encoded: {error}"),
+        Err(error) => {
+            let message = format!("native worker terminal packet could not be encoded: {error}");
+            eprintln!("{message}");
+            bus.fail_output(OutputFailure::Write {
+                detail: message.clone(),
+            });
+            terminal_output_failure.get_or_insert(message);
+        }
     }
     bus.close();
     let writer_result = writer
@@ -200,6 +233,9 @@ pub(super) fn main() -> ExitCode {
     }
     if let Err(error) = writer_result {
         eprintln!("native worker output failed: {error}");
+        return ExitCode::FAILURE;
+    }
+    if terminal_output_failure.is_some() {
         return ExitCode::FAILURE;
     }
     if result.is_ok() {

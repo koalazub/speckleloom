@@ -1163,7 +1163,11 @@ impl Supervisor {
         &self,
         message: String,
     ) -> RecordingPreparationSnapshot {
-        let _ = self.cancel_recording_preparation_with_message(message);
+        if let Err(error) = self.cancel_recording_preparation_with_message(message)
+            && self.is_recording_preparation_active()
+        {
+            eprintln!("recording preparation cancellation failed: {error}");
+        }
         self.recording_preparation()
     }
 
@@ -1199,7 +1203,11 @@ impl Supervisor {
                 | RecordingPreparation::Cancelled { .. } => None,
             }
         };
-        let _ = self.transition_recording_preparation(RecordingPreparationEvent::Fail { message });
+        if let Err(error) =
+            self.transition_recording_preparation(RecordingPreparationEvent::Fail { message })
+        {
+            eprintln!("recording preparation failure transition rejected: {error}");
+        }
         if let Some(plan) = arming_plan {
             self.fence_preparation_arm(plan);
         }
@@ -1253,7 +1261,7 @@ impl Supervisor {
     }
 
     fn fail_prepared_recording(&self, message: String) -> RecordingPreparationOutcome {
-        let _ = self.fail_recording_preparation(message);
+        self.fail_recording_preparation(message);
         RecordingPreparationOutcome::Failed
     }
 
@@ -1314,7 +1322,13 @@ impl Supervisor {
             expected_generation,
         ) {
             Ok(()) => {
-                let _ = self.transition_recording_preparation(RecordingPreparationEvent::Complete);
+                if let Err(error) =
+                    self.transition_recording_preparation(RecordingPreparationEvent::Complete)
+                {
+                    eprintln!(
+                        "recording preparation completion transition rejected after start: {error}"
+                    );
+                }
                 RecordingPreparationOutcome::Started
             }
             Err(error) => self.fail_prepared_recording(error),

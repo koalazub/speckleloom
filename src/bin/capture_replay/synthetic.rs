@@ -21,7 +21,7 @@ use super::{
         self, CommandKind, ControlMessage, DisplayConfigurationRequest, VisualizationSettings,
     },
     rate_window::{EventRateWindow, representative_window_report},
-    session::session_generation,
+    session::{join_output, session_generation},
     transport::{ControlEvent, start_control_reader},
     waits::{WaitPlan, WaitWake, WakeCounters, frame_due, synthetic_wait_plan, wait_for_control},
 };
@@ -113,15 +113,27 @@ pub(super) fn run_synthetic(arguments: &Arguments) -> Result<u8, String> {
         None
     };
     let fatal_error = worker.failed.take();
-    let failure_message = fatal_error
+    let mut failure_message = fatal_error
         .clone()
         .or_else(|| run_error.clone())
         .or(initial_error.clone());
     if fatal_error.is_none()
-        && let Some(message) = failure_message.as_deref()
-        && let Ok(packet) = protocol::session_error("replay", message)
+        && let Some(message) = failure_message.clone()
     {
-        let _ = session_output.send_control(packet);
+        match protocol::session_error("replay", &message) {
+            Ok(packet) => {
+                if let Err(error) = session_output.send_control(packet) {
+                    failure_message = Some(format!(
+                        "{message}; cannot publish synthetic replay error: {error}"
+                    ));
+                }
+            }
+            Err(error) => {
+                failure_message = Some(format!(
+                    "{message}; cannot encode synthetic replay error: {error}"
+                ));
+            }
+        }
     }
     if std::env::var_os("CAPTURE_REPLAY_METRICS").is_some() {
         eprintln!(
@@ -134,13 +146,27 @@ pub(super) fn run_synthetic(arguments: &Arguments) -> Result<u8, String> {
     let elapsed = started.elapsed().as_secs_f64();
     let total_events = worker.total_events;
     let finished = protocol::session_finished(total_events, elapsed, error.as_deref())?;
-    let delivered = worker.output.send_control(finished).is_ok();
+    let delivered = worker.output.send_control(finished);
     worker.output.close();
-    let _ = output_thread.join();
-    if error.is_some() || !delivered {
-        Ok(ERROR_EXIT_CODE)
-    } else {
-        Ok(0)
+    let joined = join_output(&worker.output, output_thread);
+    match (error, delivered, joined) {
+        (None, Ok(()), Ok(())) => Ok(0),
+        (Some(_), Ok(()), Ok(())) => Ok(ERROR_EXIT_CODE),
+        (error, delivered, joined) => {
+            let mut failures = Vec::new();
+            if let Some(error) = error {
+                failures.push(error);
+            }
+            if let Err(error) = delivered {
+                failures.push(format!(
+                    "cannot publish synthetic replay completion: {error}"
+                ));
+            }
+            if let Err(error) = joined {
+                failures.push(error);
+            }
+            Err(failures.join("; "))
+        }
     }
 }
 

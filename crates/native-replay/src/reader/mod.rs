@@ -183,8 +183,10 @@ impl NativeReplayReader {
     pub fn index_now(&mut self) -> NativeReplayResult<()> {
         match std::mem::replace(&mut self.index_worker, IndexWorker::Completed) {
             IndexWorker::Background(handle) => {
+                if handle.join().is_err() {
+                    self.index.fail("replay index worker panicked".to_owned());
+                }
                 self.index.wait();
-                let _ = handle.join();
             }
             IndexWorker::Inline(job) => {
                 index::run_inline(&self.index, *job);

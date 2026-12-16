@@ -23,8 +23,8 @@ use super::{
     runtime::RecordingRuntime,
     state::{
         DerivedMcapFailure, DerivedMcapPhase, DerivedMcapStats, RawTrialPhase, RawTrialState,
-        RecordingStats, StreamStats, copy_recording_progress, raw_trial_snapshot, recording_finish,
-        recording_raw_phase, update_recording_stats,
+        RecordingStats, StreamStats, copy_recording_progress, publish_recording_failure,
+        raw_trial_snapshot, recording_finish, recording_raw_phase, update_recording_stats,
     },
 };
 
@@ -84,7 +84,7 @@ pub(super) fn finish_recording(
     if let Some(message) = finish.failure_report() {
         let (message, report) = queue.latch_failure(message.to_owned());
         if report {
-            let _ = bus.publish_recording_failure("recording_finish", &message);
+            publish_recording_failure(bus, "recording_finish", &message);
         }
     }
     if finish.derived_failure() {
@@ -181,7 +181,7 @@ fn record_piezo_spool_failure(
                     .derived
                     .live_unavailable(DerivedMcapFailure::from_native_error(message.clone()));
             });
-            let _ = bus.publish_recording_failure("piezo_spool", &message);
+            publish_recording_failure(bus, "piezo_spool", &message);
         }
         RawTrialPhase::Complete => {
             *derived_suspended = true;
@@ -198,7 +198,7 @@ fn record_piezo_spool_failure(
             });
             let (_, report) = queue.latch_failure(message.clone());
             if report {
-                let _ = bus.publish_recording_failure("piezo_spool", &message);
+                publish_recording_failure(bus, "piezo_spool", &message);
             }
         }
         RawTrialPhase::Absent | RawTrialPhase::Incomplete => {
@@ -207,7 +207,7 @@ fn record_piezo_spool_failure(
                 recording.error = Some(retained.clone());
             });
             if report {
-                let _ = bus.publish_recording_failure("piezo_spool", &retained);
+                publish_recording_failure(bus, "piezo_spool", &retained);
             }
         }
     }
@@ -230,7 +230,7 @@ fn finish_piezo_spool(
                     .live_unavailable(DerivedMcapFailure::from_native_error(message.clone()));
             });
             if report {
-                let _ = bus.publish_recording_failure("piezo_spool", &message);
+                publish_recording_failure(bus, "piezo_spool", &message);
             }
             Some(message)
         }
@@ -377,7 +377,7 @@ pub(super) fn recorder_worker(
                                 spool.discard();
                             }
                             if report {
-                                let _ = bus.publish_recording_failure("recording_start", &message);
+                                publish_recording_failure(&bus, "recording_start", &message);
                             }
                         }
                     }
@@ -412,8 +412,7 @@ pub(super) fn recorder_worker(
                                     recording.error = Some(message.clone());
                                 });
                                 if report {
-                                    let _ =
-                                        bus.publish_recording_failure("recording_submit", &message);
+                                    publish_recording_failure(&bus, "recording_submit", &message);
                                 }
                                 finish_recording(
                                     &mut recorder,
@@ -467,7 +466,7 @@ pub(super) fn recorder_worker(
                                 recording.error = Some(message.clone());
                             });
                             if report {
-                                let _ = bus.publish_recording_failure("recording_submit", &message);
+                                publish_recording_failure(&bus, "recording_submit", &message);
                             }
                             finish_recording(
                                 &mut recorder,
@@ -555,7 +554,7 @@ pub(super) fn recorder_worker(
                                 recording.error = Some(message.clone());
                             });
                             if report {
-                                let _ = bus.publish_recording_failure("recording_submit", &message);
+                                publish_recording_failure(&bus, "recording_submit", &message);
                             }
                             finish_recording(
                                 &mut recorder,
@@ -594,12 +593,11 @@ pub(super) fn recorder_worker(
                         queue.complete_control_operation();
                         continue;
                     }
-                    if let Ok(packet) = super::output::error_packet(
+                    super::output::publish_error(
+                        &bus,
                         "recording_stop",
                         "recording stop rejected because no recording is active",
-                    ) {
-                        let _ = bus.publish_critical(packet);
-                    }
+                    );
                     bus.force_diagnostics();
                     queue.complete_control_operation();
                     continue;
@@ -617,7 +615,7 @@ pub(super) fn recorder_worker(
                 if recorder.is_none() {
                     if recording_raw_phase(&stats) == RawTrialPhase::Incomplete {
                         let (message, _) = queue.latch_failure(error);
-                        let _ = bus.publish_recording_failure("recording_abort", &message);
+                        publish_recording_failure(&bus, "recording_abort", &message);
                     }
                     cleanup_irrecoverable_piezo_spool(&stats);
                 } else {

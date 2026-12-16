@@ -65,6 +65,16 @@ fn capture_preferences(
     })
 }
 
+pub(crate) fn with_preferences<T>(
+    preferences: &std::sync::Arc<std::sync::Mutex<settings::Settings>>,
+    read: impl FnOnce(&settings::Settings) -> T,
+) -> T {
+    let preferences = preferences
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    read(&preferences)
+}
+
 pub(super) fn store_capture_snapshot(supervisor: &Supervisor, snapshot: std::sync::Arc<Snapshot>) {
     let source = supervisor.snapshot_source();
     CAPTURE_SNAPSHOTS.with(|cache| {

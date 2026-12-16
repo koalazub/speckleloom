@@ -427,16 +427,21 @@ pub(crate) fn open_viewer(
         })
     };
     if let Err(error) = ready {
-        child.terminate();
-        return Err(error);
+        return Err(match child.terminate() {
+            Ok(()) => error,
+            Err(cleanup) => format!("{error}; cannot stop Rerun viewer: {cleanup}"),
+        });
     }
     if let Some(mut viewer) = startup.connection
         && let Err(error) = viewer.seek_source_start_when_ready(input, coverage.start_us)
     {
-        child.terminate();
-        return Err(format!(
+        let message = format!(
             "Rerun opened the source but did not move to its first sensor frame: {error}. The original MCAP was not changed; reopen it in Rerun or choose the recording again."
-        ));
+        );
+        return Err(match child.terminate() {
+            Ok(()) => message,
+            Err(cleanup) => format!("{message}; cannot stop Rerun viewer: {cleanup}"),
+        });
     }
     child.release();
     Ok(port)
@@ -726,6 +731,6 @@ mod tests {
                 .expect("zero-timeout poll succeeds"),
             None
         );
-        child.terminate();
+        child.terminate().expect("terminate owned child fixture");
     }
 }

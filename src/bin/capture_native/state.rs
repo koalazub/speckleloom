@@ -5,7 +5,10 @@ use native_recording::{NativeRecordingPhase, NativeRecordingStats};
 use native_stream_types::NativeBatch;
 use prophesee_events::raw_evt3::RawDerivationReport;
 
-use super::{output::OutputBus, rate_window::EventRateWindow};
+use super::{
+    output::{OutputBus, OutputFailure},
+    rate_window::EventRateWindow,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum RawTrialState {
@@ -682,6 +685,16 @@ pub(super) fn update_recording_stats(
         bus.force_diagnostics();
     } else {
         bus.request_diagnostics();
+    }
+}
+
+pub(super) fn publish_recording_failure(bus: &OutputBus, category: &str, message: &str) {
+    if let Err(reason) = bus.publish_recording_failure(category, message) {
+        bus.fail_output(OutputFailure::Report {
+            category: category.to_owned(),
+            message: message.chars().take(512).collect(),
+            reason,
+        });
     }
 }
 

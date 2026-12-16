@@ -40,20 +40,77 @@ fn emit_failure(
     total_events: u64,
     category: &str,
     message: &str,
-) {
-    if let Ok(packet) = protocol::session_error(category, message) {
-        let _ = output.send_control(packet);
+) -> Result<(), String> {
+    let mut errors = Vec::new();
+    match protocol::session_error(category, message) {
+        Ok(packet) => {
+            if let Err(error) = output.send_control(packet) {
+                errors.push(format!("cannot publish replay error: {error}"));
+            }
+        }
+        Err(error) => errors.push(format!("cannot encode replay error: {error}")),
     }
-    if let Ok(packet) =
-        protocol::session_finished(total_events, started.elapsed().as_secs_f64(), Some(message))
-    {
-        let _ = output.send_control(packet);
+    match protocol::session_finished(total_events, started.elapsed().as_secs_f64(), Some(message)) {
+        Ok(packet) => {
+            if let Err(error) = output.send_control(packet) {
+                errors.push(format!("cannot publish replay completion: {error}"));
+            }
+        }
+        Err(error) => errors.push(format!("cannot encode replay completion: {error}")),
     }
     output.close();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
-fn join_output(output_thread: JoinHandle<()>) {
-    let _ = output_thread.join();
+pub(super) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+pub(super) fn join_output(output: &OutputBus, output_thread: JoinHandle<()>) -> Result<(), String> {
+    output_thread.join().map_err(|panic| {
+        format!(
+            "replay output thread panicked: {}",
+            panic_message(panic.as_ref())
+        )
+    })?;
+    if let Some(error) = output.failed() {
+        return Err(format!("replay output failed: {error}"));
+    }
+    Ok(())
+}
+
+fn fail_session(
+    output: &OutputBus,
+    output_thread: JoinHandle<()>,
+    started: Instant,
+    total_events: u64,
+    category: &str,
+    message: &str,
+) -> Result<(), String> {
+    let emitted = emit_failure(output, started, total_events, category, message);
+    let joined = join_output(output, output_thread);
+    let mut failures = Vec::new();
+    if let Err(error) = emitted {
+        failures.push(error);
+    }
+    if let Err(error) = joined {
+        failures.push(error);
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{message}; {}", failures.join("; ")))
+    }
 }
 
 pub(super) fn run() -> Result<u8, String> {
@@ -72,8 +129,7 @@ pub(super) fn run() -> Result<u8, String> {
         Ok(reader) => reader,
         Err(error) => {
             let message = format!("{error}");
-            emit_failure(&output, started, 0, "acquisition", &message);
-            join_output(output_thread);
+            fail_session(&output, output_thread, started, 0, "acquisition", &message)?;
             eprintln!("{message}");
             return Ok(2);
         }
@@ -102,8 +158,7 @@ pub(super) fn run() -> Result<u8, String> {
                 Ok(range) => PlaybackSelection::Committed(range),
                 Err(error) => {
                     let message = format!("invalid playback range: {error}");
-                    emit_failure(&output, started, 0, "replay", &message);
-                    join_output(output_thread);
+                    fail_session(&output, output_thread, started, 0, "replay", &message)?;
                     return Ok(ERROR_EXIT_CODE);
                 }
             }
@@ -115,8 +170,7 @@ pub(super) fn run() -> Result<u8, String> {
     let device = match decode_device(&info) {
         Ok(device) => device,
         Err(message) => {
-            emit_failure(&output, started, 0, "acquisition", &message);
-            join_output(output_thread);
+            fail_session(&output, output_thread, started, 0, "acquisition", &message)?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
@@ -131,16 +185,14 @@ pub(super) fn run() -> Result<u8, String> {
         Ok(samples) => samples,
         Err(error) => {
             let message = format!("piezo replay scan failed: {error}");
-            emit_failure(&output, started, 0, "piezo", &message);
-            join_output(output_thread);
+            fail_session(&output, output_thread, started, 0, "piezo", &message)?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
     let preview = match new_preview(&info, arguments.accumulation_ms) {
         Ok(preview) => preview,
         Err(message) => {
-            emit_failure(&output, started, 0, "preview", &message);
-            join_output(output_thread);
+            fail_session(&output, output_thread, started, 0, "preview", &message)?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
@@ -166,40 +218,60 @@ pub(super) fn run() -> Result<u8, String> {
     }) {
         Ok(worker) => worker,
         Err(message) => {
-            emit_failure(&output, started, 0, "replay", &message);
-            join_output(output_thread);
+            fail_session(&output, output_thread, started, 0, "replay", &message)?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
     if playback_start_us > info.sensor_start_us
         && let Err(message) = worker.seek_initial(playback_start_us)
     {
-        worker.close_export();
-        emit_failure(
+        let message = match worker.close_export() {
+            Ok(()) => message,
+            Err(error) => format!("{message}; cannot close replay export: {error}"),
+        };
+        fail_session(
             &output,
+            output_thread,
             started,
             worker.total_events(),
             "acquisition",
             &message,
-        );
-        join_output(output_thread);
+        )?;
         return Ok(ERROR_EXIT_CODE);
     }
     if let Err(message) = worker.send_initial_messages(device.as_ref(), generation) {
-        worker.close_export();
-        emit_failure(&output, started, worker.total_events(), "replay", &message);
-        join_output(output_thread);
+        let message = match worker.close_export() {
+            Ok(()) => message,
+            Err(error) => format!("{message}; cannot close replay export: {error}"),
+        };
+        fail_session(
+            &output,
+            output_thread,
+            started,
+            worker.total_events(),
+            "replay",
+            &message,
+        )?;
         return Ok(ERROR_EXIT_CODE);
     }
     if let Err(message) = worker.run(&controls) {
-        worker.close_export();
-        emit_failure(&output, started, worker.total_events(), "replay", &message);
-        join_output(output_thread);
+        let message = match worker.close_export() {
+            Ok(()) => message,
+            Err(error) => format!("{message}; cannot close replay export: {error}"),
+        };
+        fail_session(
+            &output,
+            output_thread,
+            started,
+            worker.total_events(),
+            "replay",
+            &message,
+        )?;
         return Ok(ERROR_EXIT_CODE);
     }
-    worker.close_export();
+    let close_export_error = worker.close_export().err();
     let total_events = worker.total_events();
-    let error = worker.last_error();
+    let error = worker.last_error().or(close_export_error);
     let elapsed = started.elapsed().as_secs_f64();
     if std::env::var_os("CAPTURE_REPLAY_METRICS").is_some() {
         eprintln!(
@@ -212,12 +284,49 @@ pub(super) fn run() -> Result<u8, String> {
         );
     }
     let finished = protocol::session_finished(total_events, elapsed, error.as_deref())?;
-    let delivered = worker.send_final(finished).is_ok();
+    let delivered = worker.send_final(finished);
     worker.close_output();
-    join_output(output_thread);
-    if error.is_some() || !delivered {
-        Ok(ERROR_EXIT_CODE)
-    } else {
-        Ok(0)
+    let joined = join_output(&output, output_thread);
+    match (error, delivered, joined) {
+        (None, Ok(()), Ok(())) => Ok(0),
+        (Some(_), Ok(()), Ok(())) => Ok(ERROR_EXIT_CODE),
+        (error, delivered, joined) => {
+            let mut failures = Vec::new();
+            if let Some(error) = error {
+                failures.push(error);
+            }
+            if let Err(error) = delivered {
+                failures.push(format!("cannot publish replay completion: {error}"));
+            }
+            if let Err(error) = joined {
+                failures.push(error);
+            }
+            Err(failures.join("; "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn fail_session_reports_closed_output_publish_failure() {
+        let (wake, _receiver) = mpsc::sync_channel(4);
+        let (output, output_thread) =
+            OutputBus::start_with(wake, std::io::sink()).expect("replay output bus");
+        output.close();
+        let error = fail_session(
+            &output,
+            output_thread,
+            Instant::now(),
+            0,
+            "replay",
+            "synthetic replay failure",
+        )
+        .expect_err("closed output must surface publish failure");
+        assert!(error.contains("synthetic replay failure"), "{error}");
+        assert!(error.contains("cannot publish replay error"), "{error}");
     }
 }

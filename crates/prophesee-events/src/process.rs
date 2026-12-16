@@ -166,9 +166,10 @@ impl OwnedChild {
                 if child.try_wait()?.is_some() {
                     None
                 } else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error);
+                    return Err(match stop_child(&mut child) {
+                        Ok(()) => error,
+                        Err(cleanup) => io::Error::new(error.kind(), format!("{error}; {cleanup}")),
+                    });
                 }
             }
         };
@@ -208,24 +209,76 @@ impl OwnedChild {
         drop(previous);
     }
 
-    pub(crate) fn terminate(&mut self) {
+    pub(crate) fn terminate(&mut self) -> Result<(), String> {
         let previous = std::mem::replace(&mut self.state, ChildState::Released);
         if let ChildState::Running { mut child, .. } = previous {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_child(&mut child)
+        } else {
+            Ok(())
         }
+    }
+}
+
+fn stop_child(child: &mut Child) -> Result<(), String> {
+    let mut errors = Vec::new();
+    match child.try_wait() {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(error) => errors.push(format!("cannot inspect owned child: {error}")),
+    }
+    if let Err(error) = child.kill()
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        errors.push(format!("cannot kill owned child: {error}"));
+    }
+    if let Err(error) = child.wait() {
+        errors.push(format!("cannot reap owned child: {error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        if let ChildState::Running { child, .. } = &mut self.state {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let ChildState::Running { child, .. } = &mut self.state
+            && let Err(error) = stop_child(child)
+        {
+            eprintln!("prophesee-events: {error}");
         }
     }
 }
 
 pub(crate) fn parent_pid() -> u32 {
     unsafe { libc::getppid() as u32 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminate_reaps_running_owned_child_and_reports_success() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let mut child = OwnedChild::spawn(&mut command).expect("spawn owned child fixture");
+        assert_eq!(child.terminate(), Ok(()));
+        assert_eq!(child.terminate(), Ok(()));
+    }
+
+    #[test]
+    fn terminate_accepts_already_exited_owned_child() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = OwnedChild::spawn(&mut command).expect("spawn owned child fixture");
+        assert!(
+            child
+                .wait_timeout(Duration::from_secs(5))
+                .expect("watch child exit")
+                .is_some()
+        );
+        assert_eq!(child.terminate(), Ok(()));
+    }
 }

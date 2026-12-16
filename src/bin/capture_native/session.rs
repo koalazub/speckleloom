@@ -271,7 +271,9 @@ impl CommandContext<'_> {
                     );
                     return Ok(CommandAction::Continue);
                 }
-                self.piezo_reader.shutdown();
+                if let Err(error) = self.piezo_reader.try_shutdown() {
+                    publish_error(self.bus, "piezo_reconnect", &error);
+                }
                 let (next_reader, next_receiver) =
                     PiezoReader::start_with_wake(Arc::clone(self.wake));
                 *self.piezo_reader = next_reader;
@@ -903,7 +905,7 @@ pub(super) fn run_camera(
         &stats,
         &bus,
     );
-    piezo_reader.shutdown();
+    let piezo_shutdown_error = piezo_reader.try_shutdown().err();
     drain_piezo(
         &piezo_reader,
         &piezo_receiver,
@@ -913,6 +915,9 @@ pub(super) fn run_camera(
         &stats,
         &bus,
     );
+    if let Some(error) = piezo_shutdown_error {
+        eprintln!("native piezo shutdown surfaced a failed reader: {error}");
+    }
     let raw_join_failure = recording.join_finalization_for_shutdown(&stats, &recorder_queue, &bus);
     let raw_shutdown_failure = {
         let abort = match status.failure_message() {

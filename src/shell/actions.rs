@@ -1111,11 +1111,9 @@ impl CaptureWindow {
         self.settings_subscription = Some(cx.subscribe(
             settings,
             |this, _, event: &settings::SettingsChanged, cx| {
-                let (theme, centre_view) = this
-                    .preferences
-                    .lock()
-                    .map(|settings| (settings.theme(), settings.default_centre_view()))
-                    .unwrap_or_default();
+                let (theme, centre_view) = with_preferences(&this.preferences, |settings| {
+                    (settings.theme(), settings.default_centre_view())
+                });
                 cx.set_window_appearance(theme.appearance());
                 this.set_centre_view(centre_view);
                 this.sync_agent_bridge();
@@ -1411,10 +1409,9 @@ impl CaptureWindow {
 
 impl CaptureWindow {
     pub(crate) fn playback_shortcuts(&self) -> playback_shortcuts::PlaybackShortcuts {
-        self.preferences
-            .lock()
-            .map(|settings| settings.playback_shortcuts().clone())
-            .unwrap_or_default()
+        with_preferences(&self.preferences, |settings| {
+            settings.playback_shortcuts().clone()
+        })
     }
 
     pub(crate) fn dispatch_playback_shortcut(
@@ -1994,9 +1991,14 @@ impl CaptureWindow {
             && snapshot.source == Some(Source::Camera)
             && snapshot.phase == Phase::Running;
         if !should_calibrate || !camera_running {
-            let _ = self
+            if let Err(error) = self
                 .auto_calibration
-                .transition(AutoCalibrationEvent::SessionReset);
+                .transition(AutoCalibrationEvent::SessionReset)
+            {
+                self.status = format!("Auto-calibration state could not reset: {error}");
+                cx.notify();
+                return true;
+            }
             return false;
         }
         match self.auto_calibration {
@@ -2006,11 +2008,16 @@ impl CaptureWindow {
                 if !self.supervisor.calibrated_recording().is_active() {
                     let settled_generation =
                         current_session_generation.max(started_session_generation);
-                    let _ = self
-                        .auto_calibration
-                        .transition(AutoCalibrationEvent::Settled {
-                            session_generation: settled_generation,
-                        });
+                    if let Err(error) =
+                        self.auto_calibration
+                            .transition(AutoCalibrationEvent::Settled {
+                                session_generation: settled_generation,
+                            })
+                    {
+                        self.status = format!("Auto-calibration state could not settle: {error}");
+                        cx.notify();
+                        return true;
+                    }
                 }
                 false
             }
@@ -2031,11 +2038,18 @@ impl CaptureWindow {
                     return false;
                 }
                 if snapshot.hot_pixel_calibration.is_current() {
-                    let _ =
+                    if let Err(error) =
                         self.auto_calibration
                             .transition(AutoCalibrationEvent::AlreadyCurrent {
                                 session_generation: current_session_generation,
-                            });
+                            })
+                    {
+                        self.status = format!(
+                            "Current hot-pixel calibration could not update auto-calibration state: {error}"
+                        );
+                        cx.notify();
+                        return true;
+                    }
                     return false;
                 }
                 let accumulation_ms = self
@@ -2051,22 +2065,35 @@ impl CaptureWindow {
                     false,
                 ) {
                     Ok(()) => {
-                        let _ = self.auto_calibration.transition(
-                            AutoCalibrationEvent::RequestStarted {
-                                session_generation: current_session_generation,
-                            },
-                        );
                         self.status = "Auto-calibrating hot pixels for connected camera…".into();
                         self.arm_calibrated_recording_deadline(cx);
+                        if let Err(error) =
+                            self.auto_calibration
+                                .transition(AutoCalibrationEvent::RequestStarted {
+                                    session_generation: current_session_generation,
+                                })
+                        {
+                            self.status = format!(
+                                "Auto-calibration started, but lifecycle rejected the request: {error}"
+                            );
+                            cx.notify();
+                        }
                         true
                     }
                     Err(error) => {
-                        let _ =
+                        if let Err(transition_error) =
                             self.auto_calibration
                                 .transition(AutoCalibrationEvent::StartRejected {
                                     session_generation: current_session_generation,
-                                });
-                        self.status = format!("Auto hot-pixel calibration skipped: {error}");
+                                })
+                        {
+                            self.status = format!(
+                                "Auto hot-pixel calibration skipped: {error}; lifecycle rejected the rejection: {transition_error}"
+                            );
+                        } else {
+                            self.status = format!("Auto hot-pixel calibration skipped: {error}");
+                        }
+                        cx.notify();
                         true
                     }
                 }
@@ -4402,5 +4429,50 @@ mod tests {
             BenchInstrumentTargets::None
         );
         assert!(!supervisor.bench_displays_required());
+    }
+
+    #[test]
+    fn with_preferences_recovers_poisoned_settings_instead_of_defaulting() {
+        use crate::playback_shortcuts::{PlaybackAction, PlaybackShortcuts};
+        use crate::settings::{Settings, SettingsChanges};
+
+        let preferences = std::sync::Arc::new(std::sync::Mutex::new(Settings::default()));
+        let mut shortcuts = PlaybackShortcuts::default();
+        shortcuts
+            .set_bindings(PlaybackAction::TogglePlayback, vec!["p".into()])
+            .unwrap();
+        let changed = Settings::default()
+            .changed(SettingsChanges {
+                playback_shortcuts: Some(shortcuts.clone()),
+                default_centre_view: Some(crate::CentreView::Needle),
+                ..Default::default()
+            })
+            .unwrap();
+        *preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = changed;
+        let poison_preferences = std::sync::Arc::clone(&preferences);
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = poison_preferences
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                panic!("poison preferences");
+            })
+            .join()
+            .is_err()
+        );
+        assert!(preferences.is_poisoned());
+        let (actual_shortcuts, centre) = crate::with_preferences(&preferences, |settings| {
+            (
+                settings.playback_shortcuts().clone(),
+                settings.default_centre_view(),
+            )
+        });
+        assert_eq!(
+            actual_shortcuts.bindings(PlaybackAction::TogglePlayback),
+            &["p".to_owned()]
+        );
+        assert_eq!(centre, crate::CentreView::Needle);
     }
 }

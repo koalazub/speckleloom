@@ -16,7 +16,7 @@ use super::{
     preview::{PreviewInput, PreviewSettings, update_preview_slot},
     recorder_queue::RecorderQueue,
     runtime::RecordingRuntime,
-    state::{StreamStats, record_batch_stats},
+    state::{StreamStats, publish_recording_failure, record_batch_stats},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -189,7 +189,7 @@ fn route_recorded_native_batch(
     {
         recording.deactivate_request();
         if let Some(error) = recorder_queue.take_unreported_failure() {
-            let _ = bus.publish_recording_failure("recording_overflow", &error);
+            publish_recording_failure(bus, "recording_overflow", &error);
         }
     }
     if let Some(session) = session {
@@ -214,13 +214,13 @@ pub(super) fn drain_piezo(
         if let Some(epoch) = recording.active_raw_epoch() {
             if let Err(error) = recorder_queue.push_raw_piezo(epoch, Arc::clone(&batch)) {
                 recorder_queue.request_raw_fatal_failure(error.clone());
-                let _ = bus.publish_recording_failure("piezo_spool", &error);
+                publish_recording_failure(bus, "piezo_spool", &error);
             }
         } else if recording.is_requested() && recorder_queue.push_piezo(Arc::clone(&batch)).is_err()
         {
             recording.deactivate_request();
             if let Some(error) = recorder_queue.take_unreported_failure() {
-                let _ = bus.publish_recording_failure("recording_overflow", &error);
+                publish_recording_failure(bus, "recording_overflow", &error);
             }
         }
         if let Some(session) = rerun {
@@ -228,10 +228,17 @@ pub(super) fn drain_piezo(
         }
         latest = Some(batch);
     }
-    if let Some(batch) = latest
-        && let Ok(packet) = capture_protocol_core::encode_piezo_batch(&batch)
-    {
-        bus.publish_piezo(packet);
+    if let Some(batch) = latest {
+        match capture_protocol_core::encode_piezo_batch(&batch) {
+            Ok(packet) => {
+                bus.publish_piezo(packet);
+            }
+            Err(error) => super::output::publish_error(
+                bus,
+                "piezo",
+                &format!("cannot encode piezo preview batch: {error}"),
+            ),
+        }
     }
     let mut state = stats
         .lock()

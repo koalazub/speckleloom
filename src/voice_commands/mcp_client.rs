@@ -20,6 +20,10 @@ pub(super) enum McpClientError {
     StdioUnavailable {
         executable: PathBuf,
     },
+    StdioCleanup {
+        executable: PathBuf,
+        message: String,
+    },
     Parse {
         method: &'static str,
         message: String,
@@ -64,6 +68,14 @@ impl fmt::Display for McpClientError {
             Self::StdioUnavailable { executable } => write!(
                 formatter,
                 "failed to pipe MCP server {} stdio",
+                executable.display()
+            ),
+            Self::StdioCleanup {
+                executable,
+                message,
+            } => write!(
+                formatter,
+                "failed to stop unusable MCP server {}: {message}",
                 executable.display()
             ),
             Self::Parse { method, message } => {
@@ -258,6 +270,28 @@ pub(super) struct McpStdioClient {
     request_ids: McpRequestIds,
 }
 
+fn stop_child(child: &mut Child) -> Result<(), String> {
+    let mut errors = Vec::new();
+    match child.try_wait() {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(error) => errors.push(format!("cannot inspect MCP child: {error}")),
+    }
+    if let Err(error) = child.kill()
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        errors.push(format!("cannot kill MCP child: {error}"));
+    }
+    if let Err(error) = child.wait() {
+        errors.push(format!("cannot reap MCP child: {error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 impl McpStdioClient {
     pub(super) fn connect(server_bin: &Path) -> Result<Self, McpClientError> {
         let mut child = Command::new(server_bin)
@@ -271,10 +305,14 @@ impl McpStdioClient {
                 message: error.to_string(),
             })?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(McpClientError::StdioUnavailable {
-                executable: server_bin.to_path_buf(),
+            return Err(match stop_child(&mut child) {
+                Ok(()) => McpClientError::StdioUnavailable {
+                    executable: server_bin.to_path_buf(),
+                },
+                Err(message) => McpClientError::StdioCleanup {
+                    executable: server_bin.to_path_buf(),
+                    message,
+                },
             });
         };
         let mut client = Self {
@@ -350,8 +388,9 @@ impl McpStdioClient {
 
 impl Drop for McpStdioClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(error) = stop_child(&mut self.child) {
+            eprintln!("voice commands: {error}");
+        }
     }
 }
 

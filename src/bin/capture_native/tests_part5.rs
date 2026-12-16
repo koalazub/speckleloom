@@ -730,3 +730,30 @@ fn transport_summary_reports_the_explicit_budget_and_every_counter() {
         assert!(summary.contains(expected), "missing {expected}");
     }
 }
+
+#[test]
+fn recording_failure_publish_error_latches_visible_output_failure() {
+    let bus = OutputBus::default();
+    bus.close();
+    publish_recording_failure(&bus, "recording_submit", "submission rejected");
+    match bus.output_failure() {
+        Some(OutputFailure::Report {
+            category,
+            message,
+            reason,
+        }) => {
+            assert_eq!(category, "recording_submit");
+            assert_eq!(message, "submission rejected");
+            assert!(reason.contains("closed"), "{reason}");
+        }
+        other => panic!("unexpected output failure {other:?}"),
+    }
+    assert!(
+        bus.output_error()
+            .is_some_and(|error| error.contains("recording_submit")
+                && error.contains("submission rejected"))
+    );
+    let first = bus.output_failure();
+    publish_recording_failure(&bus, "recording_finish", "later failure");
+    assert_eq!(bus.output_failure(), first);
+}

@@ -152,7 +152,3 @@ pub fn try_discover_piezo_port() -> Result<Option<String>, String> {
         .map_err(|error| format!("piezo serial port enumeration failed: {error}"))
         .and_then(select_piezo_port)
 }
-
-pub fn discover_piezo_port() -> Option<String> {
-    try_discover_piezo_port().ok().flatten()
-}

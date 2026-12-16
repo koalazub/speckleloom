@@ -1,6 +1,6 @@
 use rerun::{RecordingStream, Scalars, TextLog};
 
-use super::config::TIMELINE;
+use super::config::{ANALYSIS_FLUSH_TIMEOUT, TIMELINE};
 
 pub(super) fn status_text(
     rec: &RecordingStream,
@@ -11,6 +11,17 @@ pub(super) fn status_text(
     rec.set_time_sequence(TIMELINE, time_us);
     rec.log(path, &TextLog::new(text))
         .map_err(|error| format!("cannot log Rerun status {path}: {error}"))
+}
+
+pub(super) fn mark_incomplete_status(rec: &RecordingStream, text: String) -> Result<(), String> {
+    status_text(rec, "analysis/integrity/status", 0, text)?;
+    rec.flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT)
+        .map_err(|error| {
+            format!(
+                "incomplete analysis status did not flush within {} seconds: {error}",
+                ANALYSIS_FLUSH_TIMEOUT.as_secs()
+            )
+        })
 }
 
 pub(super) fn log_scalar(

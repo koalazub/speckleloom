@@ -534,6 +534,10 @@ fn auto_calibration_lifecycle_enforces_valid_and_invalid_transitions() {
         Err(super::AutoCalibrationTransitionError::AlreadyRequested)
     );
     assert_eq!(
+        super::AutoCalibrationTransitionError::AlreadyRequested.to_string(),
+        "auto-calibration request is already active"
+    );
+    assert_eq!(
         lifecycle.transition(super::AutoCalibrationEvent::StartRejected {
             session_generation: 4,
         }),

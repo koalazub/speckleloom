@@ -16,8 +16,10 @@ impl PiezoPhase {
             (&*self, &next),
             (Self::Absent, Self::Connecting { .. })
                 | (Self::Connecting { .. }, Self::Streaming { .. })
-                | (Self::Connecting { .. }, Self::Failed { .. })
-                | (Self::Streaming { .. }, Self::Failed { .. })
+                | (
+                    Self::Absent | Self::Connecting { .. } | Self::Streaming { .. },
+                    Self::Failed { .. }
+                )
                 | (_, Self::Absent)
         );
         if allowed {
@@ -27,6 +29,15 @@ impl PiezoPhase {
             Err(format!(
                 "invalid piezo phase transition from {self:?} to {next:?}"
             ))
+        }
+    }
+
+    pub(crate) fn port_label(&self) -> String {
+        match self {
+            Self::Connecting { port } | Self::Streaming { port } | Self::Failed { port, .. } => {
+                port.clone()
+            }
+            Self::Absent => "auto".into(),
         }
     }
 }
@@ -106,6 +117,17 @@ impl PiezoControl {
         if last_error.is_none() {
             *last_error = Some(message);
         }
+    }
+
+    pub(crate) fn latch_failure(&self, port: &str, message: String) -> Result<(), String> {
+        self.record_error(message.clone());
+        if matches!(self.phase(), PiezoPhase::Failed { .. }) {
+            return Ok(());
+        }
+        self.transition(PiezoPhase::Failed {
+            port: port.to_owned(),
+            message,
+        })
     }
 
     pub(crate) fn last_error(&self) -> Option<String> {

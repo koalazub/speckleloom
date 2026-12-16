@@ -8,7 +8,7 @@ mod tests;
 
 use std::{sync::Arc, time::Duration};
 
-pub use discovery::{discover_piezo_port, try_discover_piezo_port};
+pub use discovery::try_discover_piezo_port;
 pub use native_stream_types::PiezoBatch;
 pub use phase::PiezoPhase;
 pub use reader::{PiezoReader, PiezoRecycler, PiezoStartError};

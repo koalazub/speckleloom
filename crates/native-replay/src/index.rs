@@ -208,7 +208,13 @@ pub(crate) fn spawn(
 ) -> NativeReplayResult<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("replay-index".to_owned())
-        .spawn(move || run(&shared, job))
+        .spawn(move || {
+            let panic_shared = Arc::clone(&shared);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&shared, job))).is_err()
+            {
+                panic_shared.fail("replay index worker panicked".to_owned());
+            }
+        })
         .map_err(NativeReplayError::Io)
 }
 
@@ -226,7 +232,10 @@ fn run(shared: &Arc<IndexShared>, job: IndexJob) {
         shared.fail("replay source changed before indexing started".to_owned());
         return;
     }
-    scan_chunk_starts_safely(shared, &job);
+    if let Err(error) = scan_chunk_starts_safely(shared, &job) {
+        shared.fail(error);
+        return;
+    }
     if shared.is_cancelled() {
         shared.cancelled();
         return;
@@ -258,10 +267,15 @@ fn run(shared: &Arc<IndexShared>, job: IndexJob) {
     }
 }
 
-fn scan_chunk_starts_safely(shared: &Arc<IndexShared>, job: &IndexJob) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        scan_chunk_starts(shared, job);
-    }));
+fn catch_scan(scan: impl FnOnce()) -> Result<(), String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(scan)) {
+        Ok(()) => Ok(()),
+        Err(_) => Err("replay chunk-start scan panicked".to_owned()),
+    }
+}
+
+fn scan_chunk_starts_safely(shared: &Arc<IndexShared>, job: &IndexJob) -> Result<(), String> {
+    catch_scan(|| scan_chunk_starts(shared, job))
 }
 
 fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
@@ -332,4 +346,27 @@ fn last_start_at_or_before(starts: &[(u32, u64)], target_us: u64) -> Option<usiz
     position
         .checked_sub(1)
         .map(|index| starts[index].0 as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_chunk_scan_reports_panics_and_latches_failed_index_state() {
+        let error = catch_scan(|| panic!("synthetic chunk scan panic"))
+            .expect_err("panic must become a typed index failure");
+        assert_eq!(error, "replay chunk-start scan panicked");
+        let shared = Arc::new(IndexShared::new(4));
+        shared.fail(error);
+        let state = shared.state();
+        assert_eq!(state.phase(), ReplayIndexPhase::Failed);
+        assert!(
+            state
+                .failure()
+                .is_some_and(|failure| failure.contains("chunk-start scan panicked"))
+        );
+        shared.wait();
+        assert!(shared.is_cancelled() || state.phase() == ReplayIndexPhase::Failed);
+    }
 }

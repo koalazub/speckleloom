@@ -83,6 +83,9 @@ struct FakeLink<'a> {
     writes: Vec<Vec<u8>>,
     flushes: usize,
     stream_reads: usize,
+    fail_stop_write: Option<&'static str>,
+    fail_stop_flush: Option<&'static str>,
+    stop_written: bool,
 }
 
 struct FakeLinkStats {
@@ -110,6 +113,9 @@ impl<'a> FakeLink<'a> {
             writes: Vec::new(),
             flushes: 0,
             stream_reads: 0,
+            fail_stop_write: None,
+            fail_stop_flush: None,
+            stop_written: false,
         }
     }
 
@@ -204,12 +210,23 @@ impl PiezoLink for FakeLink<'_> {
     }
 
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes == b"\x03" {
+            if let Some(message) = self.fail_stop_write.take() {
+                return Err(io::Error::other(message));
+            }
+            self.stop_written = true;
+        }
         self.writes.push(bytes.to_vec());
         Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.flushes += 1;
+        if self.stop_written
+            && let Some(message) = self.fail_stop_flush.take()
+        {
+            return Err(io::Error::other(message));
+        }
         Ok(())
     }
 }
@@ -313,6 +330,74 @@ fn control_stopping_state_preserves_last_phase_until_acknowledged() {
     control.transition(PiezoPhase::Absent).unwrap();
     assert_eq!(control.phase(), PiezoPhase::Absent);
     assert!(control.is_stop_requested());
+}
+
+#[test]
+fn latch_failure_records_first_error_and_enters_failed_phase() {
+    let control = phase::PiezoControl::active(PiezoPhase::Absent);
+    control.latch_failure("p", "first failure".into()).unwrap();
+    assert!(matches!(
+        control.phase(),
+        PiezoPhase::Failed { port, message } if port == "p" && message == "first failure"
+    ));
+    control.latch_failure("p", "second failure".into()).unwrap();
+    assert_eq!(control.last_error().as_deref(), Some("first failure"));
+    assert!(matches!(
+        control.phase(),
+        PiezoPhase::Failed { message, .. } if message == "first failure"
+    ));
+}
+
+#[test]
+fn shutdown_write_failure_latches_failed_phase_and_error() {
+    for fail_flush in [false, true] {
+        let control = Arc::new(PiezoControl::active(PiezoPhase::Connecting {
+            port: "fake".into(),
+        }));
+        let (sender, _receiver) = sync_channel(CHANNEL_CAPACITY);
+        let clock = ManualClock::new();
+        let waiter = ManualWaiter { clock: &clock };
+        let mut link = FakeLink::new(
+            &clock,
+            Arc::clone(&control),
+            vec![FakeStreamAction::Stop {
+                delay: Duration::ZERO,
+            }],
+            None,
+        );
+        if fail_flush {
+            link.fail_stop_flush = Some("injected stop flush failure");
+        } else {
+            link.fail_stop_write = Some("injected stop write failure");
+        }
+        run_link(
+            &mut link,
+            control.as_ref(),
+            "fake",
+            &clock,
+            &waiter,
+            &sender,
+            None,
+        )
+        .expect("failure is surfaced through the latched phase");
+        let expected = if fail_flush {
+            "injected stop flush failure"
+        } else {
+            "injected stop write failure"
+        };
+        assert!(matches!(
+            control.phase(),
+            PiezoPhase::Failed { port, message }
+                if port == "fake"
+                    && message.contains("cannot stop piezo device fake")
+                    && message.contains(expected)
+        ));
+        assert!(
+            control
+                .last_error()
+                .is_some_and(|error| error.contains(expected))
+        );
+    }
 }
 
 #[test]
