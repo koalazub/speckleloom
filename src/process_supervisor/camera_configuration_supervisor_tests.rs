@@ -5054,6 +5054,7 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
     );
     install_test_bench_standby(&harness.supervisor, instruments, updates);
     let preset = native_instruments::BenchPreset::default();
+    let before = harness.supervisor.bench_state().updated_unix_ms;
     harness
         .supervisor
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
@@ -5068,6 +5069,7 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
         thread::sleep(Duration::from_millis(5));
     }
     let state = harness.supervisor.bench_state();
+    assert_ne!(state.updated_unix_ms, before);
     assert_eq!(
         state.applied_targets,
         native_instruments::BenchInstrumentTargets::Both
@@ -5343,7 +5345,7 @@ fn sync_bench_requirements_defers_targets_and_darkening_together_during_recordin
 }
 
 #[test]
-fn active_bench_state_uses_supervisor_update_timestamp() {
+fn active_bench_state_ignores_status_only_updates_until_worker_answers() {
     let supervisor = Supervisor::new();
     let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(None, None);
     install_test_bench_standby(&supervisor, instruments, updates);
@@ -5351,9 +5353,54 @@ fn active_bench_state_uses_supervisor_update_timestamp() {
     assert_eq!(initial, 0);
     assert_eq!(supervisor.bench_state_snapshot().updated_unix_ms, 0);
     supervisor.bench_record_event(BenchEvent::UpdateObserved);
-    let updated = supervisor.bench_state().updated_unix_ms;
-    assert_ne!(updated, initial);
-    assert_eq!(supervisor.bench_state_snapshot().updated_unix_ms, updated);
+    assert_eq!(supervisor.bench_state().updated_unix_ms, initial);
+    assert_eq!(supervisor.bench_state_snapshot().updated_unix_ms, initial);
+}
+
+#[test]
+fn arm_failure_advances_active_bench_timestamp() {
+    let supervisor = Supervisor::new();
+    let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(None, None);
+    install_test_bench_standby(&supervisor, instruments, updates);
+    let preset = native_instruments::BenchPreset::default();
+    {
+        let mut lifecycle = supervisor
+            .bench
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let BenchLifecycle::Active {
+            setup,
+            arm_submission,
+            recording,
+            ..
+        } = &mut *lifecycle
+        else {
+            panic!("test bench standby must be active");
+        };
+        *setup = BenchSetupDesired::Arm {
+            request_id: 7,
+            targets: native_instruments::BenchInstrumentTargets::WavegenOnly,
+            preset,
+        };
+        *arm_submission = BenchArmSubmission::Pending { request_id: 7 };
+        *recording = BenchRecordingPhase::DarkenedForRecording;
+    }
+    let before = supervisor.bench_state().updated_unix_ms;
+    supervisor.bench_shared().execute_step(
+        BenchEffect::ArmForRecording {
+            request_id: 7,
+            targets: native_instruments::BenchInstrumentTargets::WavegenOnly,
+            preset,
+        },
+        &supervisor.notifications,
+    );
+    let after = supervisor.bench_state();
+    assert_ne!(after.updated_unix_ms, before);
+    assert!(matches!(
+        after.wavegen_display,
+        native_instruments::InstrumentDisplayState::Failed { .. }
+    ));
 }
 
 #[test]

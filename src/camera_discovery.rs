@@ -484,11 +484,19 @@ enum AutoConnectStep {
     Prompt(CameraAttachNotice),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScheduledAutoConnectWake {
+    token: u64,
+    generation: u64,
+    deadline: Instant,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CameraAutoConnect {
     state: AutoConnectState,
     next_generation: u64,
-    retry_wake_scheduled_for: Option<u64>,
+    next_wake_token: u64,
+    scheduled_wake: Option<ScheduledAutoConnectWake>,
 }
 
 impl CameraAutoConnect {
@@ -585,7 +593,7 @@ impl CameraAutoConnect {
                 failure_class: AutoConnectFailureClass::Transient,
                 retry_at: Some(now + auto_connect_retry_delay(failures)),
             };
-            self.retry_wake_scheduled_for = None;
+            self.scheduled_wake = None;
         }
         let step = match &self.state {
             AutoConnectState::Connecting { attempt, .. } if attempt.identity == identity => {
@@ -642,17 +650,17 @@ impl CameraAutoConnect {
                 if let AutoConnectState::Backoff { retry_at, .. } = &mut self.state {
                     *retry_at = Some(deadline);
                 }
-                self.retry_wake_scheduled_for = None;
+                self.scheduled_wake = None;
                 AutoConnectDecision::Idle
             }
             AutoConnectStep::Prompt(notice) => {
                 self.state = AutoConnectState::Prompted(notice.clone());
-                self.retry_wake_scheduled_for = None;
+                self.scheduled_wake = None;
                 AutoConnectDecision::Prompt(notice)
             }
             AutoConnectStep::Connect { identity, failures } => {
                 let attempt = self.next_attempt(identity);
-                self.retry_wake_scheduled_for = None;
+                self.scheduled_wake = None;
                 self.state = AutoConnectState::Connecting {
                     attempt,
                     failures,
@@ -680,7 +688,7 @@ impl CameraAutoConnect {
             attempt,
             failures: 0,
         };
-        self.retry_wake_scheduled_for = None;
+        self.scheduled_wake = None;
         true
     }
 
@@ -720,7 +728,7 @@ impl CameraAutoConnect {
             failure_class,
             retry_at,
         };
-        self.retry_wake_scheduled_for = None;
+        self.scheduled_wake = None;
         true
     }
 
@@ -763,19 +771,34 @@ impl CameraAutoConnect {
 
     fn unscheduled_retry_wake(&mut self) -> Option<(u64, Instant)> {
         let Some((generation, deadline)) = self.retry_deadline() else {
-            self.retry_wake_scheduled_for = None;
+            self.scheduled_wake = None;
             return None;
         };
-        if self.retry_wake_scheduled_for == Some(generation) {
+        if let Some(scheduled) = self.scheduled_wake
+            && scheduled.generation == generation
+            && scheduled.deadline == deadline
+        {
             return None;
         }
-        self.retry_wake_scheduled_for = Some(generation);
-        Some((generation, deadline))
+        self.next_wake_token = self.next_wake_token.wrapping_add(1).max(1);
+        let token = self.next_wake_token;
+        self.scheduled_wake = Some(ScheduledAutoConnectWake {
+            token,
+            generation,
+            deadline,
+        });
+        Some((token, deadline))
     }
 
-    fn clear_retry_wake(&mut self, generation: u64) {
-        if self.retry_wake_scheduled_for == Some(generation) {
-            self.retry_wake_scheduled_for = None;
+    fn clear_retry_wake(&mut self, token: u64) -> bool {
+        if self
+            .scheduled_wake
+            .is_some_and(|scheduled| scheduled.token == token)
+        {
+            self.scheduled_wake = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -788,12 +811,12 @@ impl CameraAutoConnect {
             },
             failures: 0,
         };
-        self.retry_wake_scheduled_for = None;
+        self.scheduled_wake = None;
     }
 
     pub fn reset(&mut self) {
         self.state = AutoConnectState::Idle;
-        self.retry_wake_scheduled_for = None;
+        self.scheduled_wake = None;
     }
 
     fn reset_for_topology_change(&mut self, now: Instant) {
@@ -1044,12 +1067,19 @@ impl CameraDiscovery {
             .record_failure(generation, failure_class, now)
     }
 
+    #[cfg(test)]
+    pub fn auto_connect_retry_deadline(&self) -> Option<Instant> {
+        self.auto_connect
+            .retry_deadline()
+            .map(|(_, deadline)| deadline)
+    }
+
     pub fn auto_connect_retry_wake(&mut self) -> Option<(u64, Instant)> {
         self.auto_connect.unscheduled_retry_wake()
     }
 
-    pub fn clear_auto_connect_retry_wake(&mut self, generation: u64) {
-        self.auto_connect.clear_retry_wake(generation);
+    pub fn clear_auto_connect_retry_wake(&mut self, token: u64) -> bool {
+        self.auto_connect.clear_retry_wake(token)
     }
 
     #[cfg(test)]
@@ -1678,6 +1708,45 @@ mod tests {
             ),
             AutoConnectDecision::Idle
         );
+    }
+
+    #[test]
+    fn auto_connect_wake_tokens_isolate_stale_callbacks_and_reschedule_new_deadlines() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert!(matches!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(_)
+        ));
+        let first_deadline = start + AUTO_CONNECT_CONNECT_TIMEOUT;
+        let (first_token, scheduled_deadline) = auto_connect
+            .unscheduled_retry_wake()
+            .expect("connecting wake scheduled");
+        assert_eq!(scheduled_deadline, first_deadline);
+        assert!(auto_connect.unscheduled_retry_wake().is_none());
+        let generation = auto_connect.connecting_generation().unwrap();
+        assert!(auto_connect.record_failure(
+            generation,
+            AutoConnectFailureClass::Transient,
+            start + Duration::from_secs(1)
+        ));
+        let (second_token, second_deadline) = auto_connect
+            .unscheduled_retry_wake()
+            .expect("backoff wake scheduled");
+        assert_ne!(second_token, first_token);
+        assert!(second_deadline < first_deadline);
+        assert!(!auto_connect.clear_retry_wake(first_token));
+        assert!(auto_connect.clear_retry_wake(second_token));
+        let (third_token, third_deadline) = auto_connect
+            .unscheduled_retry_wake()
+            .expect("cleared wake can be scheduled again");
+        assert_ne!(third_token, second_token);
+        assert_eq!(third_deadline, second_deadline);
     }
 
     #[test]

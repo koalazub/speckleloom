@@ -1822,6 +1822,19 @@ async fn mounted_auto_connect_attempt_resolves_when_snapshot_switches_source_or_
                 .auto_connect_failure_tracking_generation(),
             None
         );
+        assert!(
+            view.camera_discovery
+                .auto_connect_retry_deadline()
+                .is_some()
+        );
+        let synthetic_after_failure = active_snapshot(Source::Synthetic, 2);
+        view.reconcile_camera_auto_connect_with_snapshot(&synthetic_after_failure, cx);
+        assert!(
+            view.camera_discovery
+                .auto_connect_retry_deadline()
+                .is_none()
+        );
+        assert!(view.camera_discovery.auto_connect_retry_wake().is_none());
     });
 }
 

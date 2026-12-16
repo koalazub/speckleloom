@@ -582,6 +582,15 @@ mod tests {
             index.push(time_out_of_range).unwrap_err(),
             CheckpointError::InvalidTimestampState { .. }
         ));
+        let mut overflow_mismatch = checkpoint(1);
+        overflow_mismatch.sensor_time_us = 1_u64 << 32;
+        overflow_mismatch.state.t_us = 1_u64 << 32;
+        assert!(matches!(
+            index.push(overflow_mismatch).unwrap_err(),
+            CheckpointError::InvalidTimestampState {
+                source: native_raw_evt3::Evt3TimestampStateError::SensorTimeOverflowMismatch { .. }
+            }
+        ));
         let mut coords_out_of_range = checkpoint(1);
         coords_out_of_range.state.x = 1 << 11;
         assert!(matches!(

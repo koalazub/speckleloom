@@ -1400,6 +1400,7 @@ struct BenchForwarderContext {
     lifecycle: Weak<Mutex<BenchLifecycle>>,
     state_path: PathBuf,
     state_timestamp_unix_ms: Arc<std::sync::atomic::AtomicU64>,
+    last_observed_update: Arc<Mutex<Option<native_instruments::BenchInstrumentsUpdate>>>,
     forwarder: Arc<BenchForwarderMonitor>,
     #[cfg(test)]
     spawn_suppressed: Arc<AtomicBool>,
@@ -1414,6 +1415,7 @@ impl BenchForwarderContext {
             lifecycle,
             state_path: self.state_path.clone(),
             state_timestamp_unix_ms: Arc::clone(&self.state_timestamp_unix_ms),
+            last_observed_update: Arc::clone(&self.last_observed_update),
             #[cfg(test)]
             spawn_suppressed: Arc::clone(&self.spawn_suppressed),
             #[cfg(test)]
@@ -1431,6 +1433,7 @@ pub struct BenchSupervisor {
     pub(super) pending_setup: Arc<Mutex<PendingBenchSetup>>,
     pub(super) pending_reconcile: Arc<Mutex<Option<BenchReconcileTrigger>>>,
     pub(super) state_timestamp_unix_ms: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) last_observed_update: Arc<Mutex<Option<native_instruments::BenchInstrumentsUpdate>>>,
     pub(super) next_arm_request_id: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) spawn_suppressed: Arc<AtomicBool>,
@@ -1452,6 +1455,7 @@ impl BenchSupervisor {
             pending_setup: Arc::new(Mutex::new(PendingBenchSetup::None)),
             pending_reconcile: Arc::new(Mutex::new(None)),
             state_timestamp_unix_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            last_observed_update: Arc::new(Mutex::new(None)),
             next_arm_request_id: Arc::new(AtomicU64::new(1)),
             #[cfg(test)]
             spawn_suppressed: Arc::new(AtomicBool::new(false)),
@@ -1467,11 +1471,30 @@ pub struct BenchSharedArcs {
     lifecycle: Arc<Mutex<BenchLifecycle>>,
     state_path: PathBuf,
     state_timestamp_unix_ms: Arc<std::sync::atomic::AtomicU64>,
+    last_observed_update: Arc<Mutex<Option<native_instruments::BenchInstrumentsUpdate>>>,
     #[cfg(test)]
     spawn_suppressed: Arc<AtomicBool>,
     #[cfg(test)]
     start_hooks: Arc<BenchStartTestHooks>,
     forwarder: Arc<BenchForwarderMonitor>,
+}
+
+fn bench_update_changed(
+    previous: &native_instruments::BenchInstrumentsUpdate,
+    current: &native_instruments::BenchInstrumentsUpdate,
+) -> bool {
+    previous.wavegen_display != current.wavegen_display
+        || previous.scope_display != current.scope_display
+        || previous.display_generation != current.display_generation
+        || previous.wavegen_setup != current.wavegen_setup
+        || previous.scope_setup != current.scope_setup
+        || previous.setup_generation != current.setup_generation
+        || previous.applied_targets != current.applied_targets
+        || previous.applied_preset != current.applied_preset
+        || previous.wavegen_snapshot != current.wavegen_snapshot
+        || previous.scope_snapshot != current.scope_snapshot
+        || previous.lvdt != current.lvdt
+        || previous.lvdt_channel != current.lvdt_channel
 }
 
 impl BenchSharedArcs {
@@ -1489,14 +1512,11 @@ impl BenchSharedArcs {
         )
     }
 
-    pub(super) fn apply(
+    fn transition_locked(
         &self,
+        lifecycle: &mut BenchLifecycle,
         event: BenchEvent,
     ) -> Result<BenchTransitionEffects, BenchTransitionError> {
-        let mut lifecycle = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let previous_state = lifecycle.state_name();
         let worker_update = matches!(&event, BenchEvent::UpdateObserved);
         let active_failure = matches!(
@@ -1508,10 +1528,36 @@ impl BenchSharedArcs {
         let result = lifecycle.transition(event);
         if result.is_ok() {
             let after_state = lifecycle.state_name();
-            let advances_timestamp = (previous_state != "failed" && after_state == "failed")
-                || (previous_state == "active"
-                    && after_state == "active"
-                    && (worker_update || active_failure));
+            let mut advances_timestamp = previous_state != "failed" && after_state == "failed";
+            if let BenchLifecycle::Active { handle, .. } = &*lifecycle {
+                let mut last = self
+                    .last_observed_update
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if previous_state != "active" {
+                    *last = Some(handle.state());
+                } else if worker_update {
+                    let observed = handle.state();
+                    match last.as_mut() {
+                        Some(previous) => {
+                            if bench_update_changed(previous, &observed) {
+                                *previous = observed;
+                                advances_timestamp = true;
+                            }
+                        }
+                        None => *last = Some(observed),
+                    }
+                } else if active_failure {
+                    advances_timestamp = true;
+                } else if last.is_none() {
+                    *last = Some(handle.state());
+                }
+            } else if after_state != "active" {
+                *self
+                    .last_observed_update
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
             if advances_timestamp {
                 let now = native_instruments::now_unix_ms();
                 let previous = self.state_timestamp_unix_ms.load(Ordering::SeqCst);
@@ -1520,6 +1566,17 @@ impl BenchSharedArcs {
             }
         }
         result
+    }
+
+    pub(super) fn apply(
+        &self,
+        event: BenchEvent,
+    ) -> Result<BenchTransitionEffects, BenchTransitionError> {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.transition_locked(&mut lifecycle, event)
     }
 
     fn apply_and_execute(
@@ -1741,14 +1798,20 @@ impl BenchSharedArcs {
                 }),
             };
             match result {
-                Ok(generation) => lifecycle.transition(BenchEvent::ArmSubmitted {
-                    request_id,
-                    generation,
-                }),
-                Err(error) => lifecycle.transition(BenchEvent::ArmFailed {
-                    request_id,
-                    message: error.to_string(),
-                }),
+                Ok(generation) => self.transition_locked(
+                    &mut lifecycle,
+                    BenchEvent::ArmSubmitted {
+                        request_id,
+                        generation,
+                    },
+                ),
+                Err(error) => self.transition_locked(
+                    &mut lifecycle,
+                    BenchEvent::ArmFailed {
+                        request_id,
+                        message: error.to_string(),
+                    },
+                ),
             }
         };
         if let Err(error) = outcome {
@@ -1774,6 +1837,7 @@ impl BenchSharedArcs {
             lifecycle: Arc::downgrade(&self.lifecycle),
             state_path: self.state_path.clone(),
             state_timestamp_unix_ms: Arc::clone(&self.state_timestamp_unix_ms),
+            last_observed_update: Arc::clone(&self.last_observed_update),
             forwarder: Arc::new(BenchForwarderMonitor::default()),
             #[cfg(test)]
             spawn_suppressed: Arc::clone(&self.spawn_suppressed),
@@ -2635,6 +2699,7 @@ impl Supervisor {
             lifecycle: Arc::clone(&self.bench.lifecycle),
             state_path: self.bench.state_path.clone(),
             state_timestamp_unix_ms: Arc::clone(&self.bench.state_timestamp_unix_ms),
+            last_observed_update: Arc::clone(&self.bench.last_observed_update),
             #[cfg(test)]
             spawn_suppressed: Arc::clone(&self.bench.spawn_suppressed),
             #[cfg(test)]

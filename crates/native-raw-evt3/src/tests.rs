@@ -377,6 +377,43 @@ fn persisted_manifest_with_inconsistent_initial_state_is_refused() {
         }
         other => panic!("unexpected recovery result: {other:?}"),
     }
+
+    let mismatch_path = directory.path().join("overlap-mismatch-manifest.evt3");
+    let mismatch_state = Evt3InitialState {
+        sensor_time_us: 1_u64 << 24,
+        overflows: 1,
+        previous_msb_t: 0,
+        previous_lsb_t: 0,
+        x: 0,
+        y: 0,
+        polarity_on: false,
+    };
+    let writer = RawEvt3Writer::create(
+        &mismatch_path,
+        spec().with_evt3_initial_state(Some(mismatch_state)),
+        pool(4, 64),
+    )
+    .unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    assert!(matches!(
+        writer.finish().outcome,
+        RawEvt3Outcome::Complete(_)
+    ));
+    let encoded = mismatch_state.encode();
+    let forged = encoded.replacen("16777216,1", "16777216,0", 1);
+    assert_eq!(encoded.len(), forged.len());
+    let mut bytes = fs::read(&mismatch_path).unwrap();
+    rewrite_manifest_value(&mut bytes, "config.evt3.initial_state", &forged);
+    fs::write(&mismatch_path, &bytes).unwrap();
+    match RecoveredRecording::read(&mismatch_path) {
+        Err(RawEvt3Error::InvalidContainer(message)) => {
+            assert!(
+                message.contains("disagrees with overflow count"),
+                "{message}"
+            );
+        }
+        other => panic!("unexpected recovery result: {other:?}"),
+    }
 }
 
 #[test]

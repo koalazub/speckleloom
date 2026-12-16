@@ -582,6 +582,12 @@ impl CaptureWindow {
             return;
         }
         let now = Instant::now();
+        if snapshot
+            .source
+            .is_some_and(|source| source != Source::Camera)
+        {
+            self.camera_discovery.reset_auto_connect_attempt();
+        }
         if let Some(generation) = self
             .camera_discovery
             .auto_connect_failure_tracking_generation()
@@ -597,21 +603,14 @@ impl CaptureWindow {
                     .record_auto_connect_failure(generation, failure_class, now);
             } else if let Some(connecting) =
                 self.camera_discovery.connecting_auto_connect_generation()
+                && snapshot.source == Some(Source::Camera)
+                && matches!(snapshot.phase, Phase::Idle | Phase::Completed)
             {
-                if snapshot
-                    .source
-                    .is_some_and(|source| source != Source::Camera)
-                {
-                    self.camera_discovery.reset_auto_connect_attempt();
-                } else if snapshot.source == Some(Source::Camera)
-                    && matches!(snapshot.phase, Phase::Idle | Phase::Completed)
-                {
-                    self.camera_discovery.record_auto_connect_failure(
-                        connecting,
-                        camera_discovery::AutoConnectFailureClass::Transient,
-                        now,
-                    );
-                }
+                self.camera_discovery.record_auto_connect_failure(
+                    connecting,
+                    camera_discovery::AutoConnectFailureClass::Transient,
+                    now,
+                );
             }
         }
         if self
@@ -667,22 +666,16 @@ impl CaptureWindow {
     }
 
     fn schedule_camera_auto_connect_retry(&mut self, cx: &mut Context<'_, Self>) {
-        let Some((generation, deadline)) = self.camera_discovery.auto_connect_retry_wake() else {
+        let Some((token, deadline)) = self.camera_discovery.auto_connect_retry_wake() else {
             return;
         };
-        let now = Instant::now();
-        if deadline <= now {
-            self.camera_discovery
-                .clear_auto_connect_retry_wake(generation);
-            return;
-        }
-        let remaining = deadline.duration_since(now);
+        let remaining = deadline.saturating_duration_since(Instant::now());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(remaining).await;
             let _ = this.update(cx, |this, cx| {
-                this.camera_discovery
-                    .clear_auto_connect_retry_wake(generation);
-                this.reconcile_camera_auto_connect(cx);
+                if this.camera_discovery.clear_auto_connect_retry_wake(token) {
+                    this.reconcile_camera_auto_connect(cx);
+                }
             });
         })
         .detach();
