@@ -1,4 +1,5 @@
 use super::*;
+use crate::hardware_requirements::BenchRequirements;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
 
@@ -1190,6 +1191,7 @@ pub enum PendingBenchSetup {
     Desired {
         targets: native_instruments::BenchInstrumentTargets,
         preset: native_instruments::BenchPreset,
+        darken_displays: bool,
     },
 }
 
@@ -1989,6 +1991,103 @@ impl Supervisor {
         !self.bench_setup_targets().is_empty()
     }
 
+    pub fn bench_requirements(&self) -> BenchRequirements {
+        BenchRequirements::new(
+            self.bench_setup_targets(),
+            self.bench_setup_preset(),
+            self.bench_displays_required(),
+        )
+    }
+
+    fn pending_bench_requirements(&self) -> Option<BenchRequirements> {
+        match *self
+            .bench
+            .pending_setup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            PendingBenchSetup::None => None,
+            PendingBenchSetup::Desired {
+                targets,
+                preset,
+                darken_displays,
+            } => Some(BenchRequirements::new(targets, preset, darken_displays)),
+        }
+    }
+
+    fn required_bench_requirements(&self) -> BenchRequirements {
+        self.pending_bench_requirements()
+            .unwrap_or_else(|| self.bench_requirements())
+    }
+
+    fn bench_setup_requirement_matches(&self, requirements: BenchRequirements) -> bool {
+        self.bench_setup_matches(requirements.targets, requirements.preset)
+            && (!requirements.targets.is_empty()
+                || self.bench_setup_preset().approx_eq(&requirements.preset))
+    }
+
+    fn store_pending_bench_requirements(&self, requirements: BenchRequirements) {
+        *self
+            .bench
+            .pending_setup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PendingBenchSetup::Desired {
+            targets: requirements.targets,
+            preset: requirements.preset,
+            darken_displays: requirements.darken_displays,
+        };
+    }
+
+    fn clear_pending_bench_requirements(&self) {
+        *self
+            .bench
+            .pending_setup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PendingBenchSetup::None;
+    }
+
+    fn bench_requirements_blocked(&self) -> bool {
+        if self.is_recording_preparation_active() {
+            return true;
+        }
+        let snapshot = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        is_recording_in_progress(&snapshot)
+    }
+
+    pub fn sync_bench_requirements(&self, requirements: BenchRequirements) {
+        if !requirements.targets.is_empty()
+            && validate_bench_preset_for_targets(requirements.targets, &requirements.preset)
+                .is_err()
+        {
+            return;
+        }
+        let pending = self.pending_bench_requirements();
+        if pending.is_none()
+            && self.bench_setup_requirement_matches(requirements)
+            && self.bench_displays_required() == requirements.darken_displays
+        {
+            return;
+        }
+        if pending == Some(requirements) {
+            return;
+        }
+        if self.bench_requirements_blocked() {
+            self.store_pending_bench_requirements(requirements);
+            return;
+        }
+        self.clear_pending_bench_requirements();
+        let setup_changed = !self.bench_setup_requirement_matches(requirements);
+        if setup_changed {
+            self.apply_bench_auto_setup(requirements.targets, requirements.preset);
+        }
+        if self.bench_displays_required() != requirements.darken_displays {
+            self.apply_bench_displays_required(requirements.darken_displays);
+        }
+    }
+
     pub fn set_bench_auto_setup(
         &self,
         targets: native_instruments::BenchInstrumentTargets,
@@ -1997,21 +2096,17 @@ impl Supervisor {
         if !targets.is_empty() && validate_bench_preset_for_targets(targets, &preset).is_err() {
             return;
         }
-        let snapshot = self.snapshot();
-        if is_recording_in_progress(&snapshot) || self.is_recording_preparation_active() {
-            *self
-                .bench
-                .pending_setup
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                PendingBenchSetup::Desired { targets, preset };
+        self.flush_pending_bench_setup();
+        let darken_displays = self.required_bench_requirements().darken_displays;
+        if self.bench_requirements_blocked() {
+            self.store_pending_bench_requirements(BenchRequirements::new(
+                targets,
+                preset,
+                darken_displays,
+            ));
             return;
         }
-        *self
-            .bench
-            .pending_setup
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = PendingBenchSetup::None;
+        self.clear_pending_bench_requirements();
         self.apply_bench_auto_setup(targets, preset);
     }
 
@@ -2197,8 +2292,19 @@ impl Supervisor {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::replace(&mut *guard, PendingBenchSetup::None)
         };
-        if let PendingBenchSetup::Desired { targets, preset } = pending {
-            self.apply_bench_auto_setup(targets, preset);
+        if let PendingBenchSetup::Desired {
+            targets,
+            preset,
+            darken_displays,
+        } = pending
+        {
+            let requirements = BenchRequirements::new(targets, preset, darken_displays);
+            if !self.bench_setup_requirement_matches(requirements) {
+                self.apply_bench_auto_setup(targets, preset);
+            }
+            if self.bench_displays_required() != darken_displays {
+                self.apply_bench_displays_required(darken_displays);
+            }
         }
     }
 
@@ -2249,24 +2355,41 @@ impl Supervisor {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .state_name();
-            let refresh_displays = {
+            let (refresh_displays, retry_displays) = {
                 let lifecycle = self
                     .bench
                     .lifecycle
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                matches!(
-                    &*lifecycle,
+                match &*lifecycle {
                     BenchLifecycle::Active {
                         desired: BenchDesired::On,
                         ..
+                    } => (true, false),
+                    BenchLifecycle::Failed {
+                        desired: BenchDesired::On,
+                        ..
+                    } => (false, true),
+                    BenchLifecycle::Stopped { .. }
+                    | BenchLifecycle::Starting { .. }
+                    | BenchLifecycle::Failed {
+                        desired: BenchDesired::Off,
+                        ..
                     }
-                )
+                    | BenchLifecycle::Active {
+                        desired: BenchDesired::Off,
+                        ..
+                    } => (false, false),
+                }
             };
             if refresh_displays {
                 self.bench_record_event(BenchEvent::RecheckState);
             }
+            if retry_displays {
+                self.bench_record_event(BenchEvent::SetDesired(BenchDesired::On));
+            }
             if refresh_displays
+                || retry_displays
                 || after_state != before_state
                 || self.bench_setup_targets() != targets
                 || self.bench_setup_preset() != preset
@@ -2537,8 +2660,7 @@ impl Supervisor {
         self.bench_record_event(BenchEvent::CapturesChanged(captured));
     }
 
-    pub fn set_bench_displays_required(&self, required: bool) {
-        self.flush_pending_bench_setup();
+    fn apply_bench_displays_required(&self, required: bool) {
         let before = self.bench_displays_required();
         let desired = if required {
             BenchDesired::On
@@ -2549,6 +2671,22 @@ impl Supervisor {
         if self.bench_displays_required() != before {
             self.notifications.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_bench_displays_required(&self, required: bool) {
+        self.flush_pending_bench_setup();
+        let current = self.required_bench_requirements();
+        let requirements = BenchRequirements {
+            darken_displays: required,
+            ..current
+        };
+        if self.bench_requirements_blocked() {
+            self.store_pending_bench_requirements(requirements);
+            return;
+        }
+        self.clear_pending_bench_requirements();
+        self.apply_bench_displays_required(required);
     }
 
     pub(crate) fn restore_bench_displays_after_recording(&self) {

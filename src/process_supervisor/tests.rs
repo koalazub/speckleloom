@@ -679,6 +679,48 @@ fn preview_texture_uses_gpui_bgra_polarity_colors() {
 }
 
 #[test]
+fn shared_snapshot_read_does_not_flush_pending_bench_setup_or_clone() {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let _control = supervisor.install_test_control_channel(Snapshot {
+        message: "locked".into(),
+        recording_context_locked: true,
+        ..Snapshot::default()
+    });
+    let targets = native_instruments::BenchInstrumentTargets::WavegenOnly;
+    supervisor.sync_bench_requirements(crate::hardware_requirements::BenchRequirements::new(
+        targets,
+        native_instruments::BenchPreset::default(),
+        false,
+    ));
+    let first = supervisor.snapshot_shared();
+    let second = supervisor.snapshot_shared();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.message, "locked");
+    assert!(matches!(
+        *supervisor.bench.pending_setup.lock().unwrap(),
+        PendingBenchSetup::Desired {
+            targets: pending_targets,
+            ..
+        } if pending_targets == targets
+    ));
+    set(&supervisor.inner, &supervisor.notifications, |snapshot| {
+        snapshot.message = "updated".into();
+    });
+    let updated = supervisor.snapshot_shared();
+    assert!(!Arc::ptr_eq(&first, &updated));
+    assert_eq!(first.message, "locked");
+    assert_eq!(updated.message, "updated");
+    assert!(matches!(
+        *supervisor.bench.pending_setup.lock().unwrap(),
+        PendingBenchSetup::Desired {
+            targets: pending_targets,
+            ..
+        } if pending_targets == targets
+    ));
+}
+
+#[test]
 fn synthetic_child_publishes_final_count_and_image_without_output_file() {
     let mut encoded = frame_message(1, &[1, 2]);
     encoded.extend(finished_message(2));
@@ -1625,6 +1667,10 @@ fn preview_is_bounded_under_overflow() {
         .expect("latest frame must survive bounded preview overflow");
     assert_eq!(frame.sequence, 1024);
     assert_eq!((frame.positive_count, frame.negative_count), (1, 1));
+    assert_eq!(
+        frame.image.as_bytes(0).unwrap(),
+        &[255, 205, 0, 255, 0, 184, 255, 255]
+    );
     assert_eq!(done.output_bytes, 0);
 }
 #[test]

@@ -3,6 +3,25 @@ use native_camera::{
     CameraCatalog, CameraDiscoveryError, CameraIdentity, CameraSerial, DiscoveredCamera,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CameraDiscoveryOrigin {
+    Startup,
+    Manual,
+    UsbEvent,
+}
+
+const AUTO_CONNECT_RETRY_BASE_MS: u64 = 500;
+const AUTO_CONNECT_RETRY_MAX_MS: u64 = 8_000;
+
+fn auto_connect_retry_delay(failures: u32) -> Duration {
+    let exponent = failures.saturating_sub(1).min(4);
+    let milliseconds = AUTO_CONNECT_RETRY_BASE_MS
+        .saturating_mul(1_u64 << exponent)
+        .min(AUTO_CONNECT_RETRY_MAX_MS);
+    Duration::from_millis(milliseconds)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CameraDiscoveryState {
@@ -412,38 +431,97 @@ pub enum AutoConnectDecision {
     Idle,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoConnectFailureClass {
+    Transient,
+    Permanent,
+}
+
+#[derive(Clone, Debug)]
+struct AutoConnectAttempt {
+    identity: CameraIdentity,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, Default)]
 enum AutoConnectState {
     #[default]
     Idle,
-    Attempted(CameraIdentity),
     Prompted(CameraAttachNotice),
+    Connecting {
+        attempt: AutoConnectAttempt,
+        failures: u32,
+    },
+    Backoff {
+        attempt: AutoConnectAttempt,
+        failures: u32,
+        failure_class: AutoConnectFailureClass,
+        retry_at: Option<Instant>,
+    },
+    Settled {
+        attempt: AutoConnectAttempt,
+        failures: u32,
+    },
+}
+
+enum AutoConnectStep {
+    Idle,
+    Connect {
+        identity: CameraIdentity,
+        failures: u32,
+    },
+    Prompt(CameraAttachNotice),
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct CameraAutoConnect {
     state: AutoConnectState,
+    next_generation: u64,
+    retry_wake_scheduled_for: Option<u64>,
 }
 
 impl CameraAutoConnect {
     pub fn prompt(&self) -> Option<&CameraAttachNotice> {
         match &self.state {
             AutoConnectState::Prompted(notice) => Some(notice),
-            AutoConnectState::Idle | AutoConnectState::Attempted(_) => None,
+            AutoConnectState::Idle
+            | AutoConnectState::Connecting { .. }
+            | AutoConnectState::Backoff { .. }
+            | AutoConnectState::Settled { .. } => None,
         }
     }
 
     fn attempted(&self) -> Option<&CameraIdentity> {
         match &self.state {
-            AutoConnectState::Attempted(identity) => Some(identity),
             AutoConnectState::Idle | AutoConnectState::Prompted(_) => None,
+            AutoConnectState::Connecting { attempt, .. }
+            | AutoConnectState::Backoff { attempt, .. }
+            | AutoConnectState::Settled { attempt, .. } => Some(&attempt.identity),
         }
     }
 
+    fn next_attempt(&mut self, identity: CameraIdentity) -> AutoConnectAttempt {
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        AutoConnectAttempt {
+            identity,
+            generation: self.next_generation,
+        }
+    }
+
+    #[cfg(test)]
     pub fn update(
         &mut self,
         state: &CameraDiscoveryState,
         availability: CameraAvailability,
+    ) -> AutoConnectDecision {
+        self.update_at(state, availability, Instant::now())
+    }
+
+    pub fn update_at(
+        &mut self,
+        state: &CameraDiscoveryState,
+        availability: CameraAvailability,
+        now: Instant,
     ) -> AutoConnectDecision {
         match state {
             CameraDiscoveryState::Unknown | CameraDiscoveryState::Searching => {
@@ -456,51 +534,255 @@ impl CameraAutoConnect {
                 return AutoConnectDecision::Idle;
             }
             CameraDiscoveryState::NotFound => {
-                self.state = AutoConnectState::Idle;
+                self.reset();
                 return AutoConnectDecision::Idle;
             }
             CameraDiscoveryState::Detected(_) => {}
         }
         let supported = state.supported_cameras();
         if supported.is_empty() {
-            self.state = AutoConnectState::Idle;
+            self.reset();
             return AutoConnectDecision::Idle;
         }
-        if self.attempted().is_some_and(|attempted| {
-            !supported
-                .iter()
-                .any(|camera| camera.identity() == *attempted)
-        }) {
-            self.state = AutoConnectState::Idle;
-        }
         if supported.len() > 1 {
-            if matches!(self.state, AutoConnectState::Prompted(_)) {
-                self.state = AutoConnectState::Idle;
-            }
+            self.reset();
             return AutoConnectDecision::Multiple {
                 supported_count: supported.len(),
             };
         }
         let camera = supported[0].clone();
-        if self.attempted() == Some(&camera.identity()) {
-            self.state = AutoConnectState::Attempted(camera.identity());
-            return AutoConnectDecision::Idle;
+        let identity = camera.identity();
+        if self
+            .attempted()
+            .is_some_and(|attempted| *attempted != identity)
+        {
+            self.reset();
         }
-        if let Some(reason) = availability.busy_reason(CameraConnectScope::Auto) {
-            let notice = CameraAttachNotice { camera, reason };
-            self.state = AutoConnectState::Prompted(notice.clone());
-            return AutoConnectDecision::Prompt(notice);
+        let step = match &self.state {
+            AutoConnectState::Connecting { attempt, .. } if attempt.identity == identity => {
+                AutoConnectStep::Idle
+            }
+            AutoConnectState::Settled { attempt, .. } if attempt.identity == identity => {
+                AutoConnectStep::Idle
+            }
+            AutoConnectState::Backoff {
+                attempt,
+                failures,
+                failure_class,
+                retry_at,
+            } if attempt.identity == identity => match failure_class {
+                AutoConnectFailureClass::Permanent => AutoConnectStep::Idle,
+                AutoConnectFailureClass::Transient => match retry_at {
+                    Some(deadline) if now < *deadline => AutoConnectStep::Idle,
+                    None => AutoConnectStep::Idle,
+                    Some(_) => {
+                        if availability.busy_reason(CameraConnectScope::Auto).is_some() {
+                            AutoConnectStep::Idle
+                        } else {
+                            AutoConnectStep::Connect {
+                                identity: identity.clone(),
+                                failures: *failures,
+                            }
+                        }
+                    }
+                },
+            },
+            AutoConnectState::Idle
+            | AutoConnectState::Prompted(_)
+            | AutoConnectState::Connecting { .. }
+            | AutoConnectState::Backoff { .. }
+            | AutoConnectState::Settled { .. } => {
+                if let Some(reason) = availability.busy_reason(CameraConnectScope::Auto) {
+                    AutoConnectStep::Prompt(CameraAttachNotice {
+                        camera: camera.clone(),
+                        reason,
+                    })
+                } else {
+                    AutoConnectStep::Connect {
+                        identity,
+                        failures: 0,
+                    }
+                }
+            }
+        };
+        match step {
+            AutoConnectStep::Idle => AutoConnectDecision::Idle,
+            AutoConnectStep::Prompt(notice) => {
+                self.state = AutoConnectState::Prompted(notice.clone());
+                self.retry_wake_scheduled_for = None;
+                AutoConnectDecision::Prompt(notice)
+            }
+            AutoConnectStep::Connect { identity, failures } => {
+                let attempt = self.next_attempt(identity);
+                self.retry_wake_scheduled_for = None;
+                self.state = AutoConnectState::Connecting { attempt, failures };
+                AutoConnectDecision::Connect(camera)
+            }
         }
-        self.state = AutoConnectState::Attempted(camera.identity());
-        AutoConnectDecision::Connect(camera)
+    }
+
+    pub fn record_connected(&mut self, generation: u64) -> bool {
+        let update = match &self.state {
+            AutoConnectState::Connecting { attempt, .. } if attempt.generation == generation => {
+                Some(AutoConnectAttempt {
+                    identity: attempt.identity.clone(),
+                    generation: attempt.generation,
+                })
+            }
+            _ => None,
+        };
+        let Some(attempt) = update else {
+            return false;
+        };
+        self.state = AutoConnectState::Settled {
+            attempt,
+            failures: 0,
+        };
+        self.retry_wake_scheduled_for = None;
+        true
+    }
+
+    pub fn record_failure(
+        &mut self,
+        generation: u64,
+        failure_class: AutoConnectFailureClass,
+        now: Instant,
+    ) -> bool {
+        let update = match &self.state {
+            AutoConnectState::Connecting { attempt, failures }
+            | AutoConnectState::Settled { attempt, failures }
+                if attempt.generation == generation =>
+            {
+                Some((
+                    AutoConnectAttempt {
+                        identity: attempt.identity.clone(),
+                        generation: attempt.generation,
+                    },
+                    failures.saturating_add(1),
+                ))
+            }
+            _ => None,
+        };
+        let Some((attempt, failures)) = update else {
+            return false;
+        };
+        let retry_at = match failure_class {
+            AutoConnectFailureClass::Transient => Some(now + auto_connect_retry_delay(failures)),
+            AutoConnectFailureClass::Permanent => None,
+        };
+        self.state = AutoConnectState::Backoff {
+            attempt,
+            failures,
+            failure_class,
+            retry_at,
+        };
+        self.retry_wake_scheduled_for = None;
+        true
+    }
+
+    pub fn connecting_generation(&self) -> Option<u64> {
+        match &self.state {
+            AutoConnectState::Connecting { attempt, .. } => Some(attempt.generation),
+            AutoConnectState::Idle
+            | AutoConnectState::Prompted(_)
+            | AutoConnectState::Backoff { .. }
+            | AutoConnectState::Settled { .. } => None,
+        }
+    }
+
+    pub fn failure_tracking_generation(&self) -> Option<u64> {
+        match &self.state {
+            AutoConnectState::Connecting { attempt, .. }
+            | AutoConnectState::Settled { attempt, .. } => Some(attempt.generation),
+            AutoConnectState::Idle
+            | AutoConnectState::Prompted(_)
+            | AutoConnectState::Backoff { .. } => None,
+        }
+    }
+
+    pub fn retry_deadline(&self) -> Option<(u64, Instant)> {
+        match &self.state {
+            AutoConnectState::Backoff {
+                attempt,
+                retry_at: Some(retry_at),
+                ..
+            } => Some((attempt.generation, *retry_at)),
+            AutoConnectState::Idle
+            | AutoConnectState::Prompted(_)
+            | AutoConnectState::Connecting { .. }
+            | AutoConnectState::Backoff { retry_at: None, .. }
+            | AutoConnectState::Settled { .. } => None,
+        }
+    }
+
+    fn unscheduled_retry_wake(&mut self) -> Option<(u64, Instant)> {
+        let Some((generation, deadline)) = self.retry_deadline() else {
+            self.retry_wake_scheduled_for = None;
+            return None;
+        };
+        if self.retry_wake_scheduled_for == Some(generation) {
+            return None;
+        }
+        self.retry_wake_scheduled_for = Some(generation);
+        Some((generation, deadline))
+    }
+
+    fn clear_retry_wake(&mut self, generation: u64) {
+        if self.retry_wake_scheduled_for == Some(generation) {
+            self.retry_wake_scheduled_for = None;
+        }
     }
 
     pub fn mark_connected(&mut self, identity: CameraIdentity) {
-        self.state = AutoConnectState::Attempted(identity);
+        let existing = match &self.state {
+            AutoConnectState::Connecting { attempt, failures }
+            | AutoConnectState::Backoff {
+                attempt, failures, ..
+            }
+            | AutoConnectState::Settled { attempt, failures }
+                if attempt.identity == identity =>
+            {
+                Some((
+                    AutoConnectAttempt {
+                        identity: attempt.identity.clone(),
+                        generation: attempt.generation,
+                    },
+                    *failures,
+                ))
+            }
+            _ => None,
+        };
+        let (attempt, failures) = existing.unwrap_or_else(|| {
+            self.next_generation = self.next_generation.wrapping_add(1).max(1);
+            (
+                AutoConnectAttempt {
+                    identity,
+                    generation: self.next_generation,
+                },
+                0,
+            )
+        });
+        self.state = AutoConnectState::Settled { attempt, failures };
+        self.retry_wake_scheduled_for = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.state = AutoConnectState::Idle;
+        self.retry_wake_scheduled_for = None;
+    }
+
+    fn reset_for_topology_change(&mut self) {
+        if matches!(
+            self.state,
+            AutoConnectState::Connecting { .. } | AutoConnectState::Settled { .. }
+        ) {
+            return;
+        }
+        self.reset();
     }
 
     pub fn clear(&mut self) {
-        self.state = AutoConnectState::Idle;
+        self.reset();
     }
 }
 
@@ -548,6 +830,8 @@ pub struct CameraDiscovery {
     source: Arc<dyn CameraDiscoverySource>,
     lifecycle: DiscoveryLifecycle,
     auto_connect: CameraAutoConnect,
+    probe_in_flight: bool,
+    pending_probe: Option<(u64, CameraDiscoveryOrigin)>,
 }
 
 static UNKNOWN_DISCOVERY_STATE: CameraDiscoveryState = CameraDiscoveryState::Unknown;
@@ -563,6 +847,8 @@ impl CameraDiscovery {
             source,
             lifecycle: DiscoveryLifecycle::Idle,
             auto_connect: CameraAutoConnect::default(),
+            probe_in_flight: false,
+            pending_probe: None,
         }
     }
 
@@ -589,6 +875,35 @@ impl CameraDiscovery {
         };
         self.lifecycle = DiscoveryLifecycle::Searching { generation };
         generation
+    }
+
+    pub fn begin_probe(
+        &mut self,
+        origin: CameraDiscoveryOrigin,
+    ) -> Option<(u64, CameraDiscoveryOrigin)> {
+        if self.probe_in_flight {
+            let generation = self.begin_search();
+            if !matches!(self.lifecycle, DiscoveryLifecycle::Searching { .. }) {
+                self.pending_probe = None;
+                return None;
+            }
+            self.pending_probe = Some((generation, origin));
+            return None;
+        }
+        let generation = self.begin_search();
+        if !matches!(self.lifecycle, DiscoveryLifecycle::Searching { .. }) {
+            return None;
+        }
+        self.probe_in_flight = true;
+        Some((generation, origin))
+    }
+
+    pub fn next_probe_after_finish(&mut self) -> Option<(u64, CameraDiscoveryOrigin)> {
+        if let Some(next) = self.pending_probe.take() {
+            return Some(next);
+        }
+        self.probe_in_flight = false;
+        None
     }
 
     pub fn finish(
@@ -620,6 +935,7 @@ impl CameraDiscovery {
     pub fn cancel(&mut self) {
         let last_generation = self.lifecycle.last_generation().saturating_add(1);
         self.lifecycle = DiscoveryLifecycle::Cancelled { last_generation };
+        self.pending_probe = None;
         self.auto_connect.clear();
     }
 
@@ -627,13 +943,60 @@ impl CameraDiscovery {
         self.auto_connect.prompt()
     }
 
+    #[cfg(test)]
     pub fn update_auto_connect(&mut self, availability: CameraAvailability) -> AutoConnectDecision {
+        self.update_auto_connect_at(availability, Instant::now())
+    }
+
+    pub fn update_auto_connect_at(
+        &mut self,
+        availability: CameraAvailability,
+        now: Instant,
+    ) -> AutoConnectDecision {
         let state = self.state().clone();
-        self.auto_connect.update(&state, availability)
+        self.auto_connect.update_at(&state, availability, now)
     }
 
     pub fn mark_active_identity(&mut self, identity: CameraIdentity) {
         self.auto_connect.mark_connected(identity);
+    }
+
+    pub fn reset_auto_connect_attempt(&mut self) {
+        self.auto_connect.reset();
+    }
+
+    pub fn reset_auto_connect_for_topology_change(&mut self) {
+        self.auto_connect.reset_for_topology_change();
+    }
+
+    pub fn connecting_auto_connect_generation(&self) -> Option<u64> {
+        self.auto_connect.connecting_generation()
+    }
+
+    pub fn auto_connect_failure_tracking_generation(&self) -> Option<u64> {
+        self.auto_connect.failure_tracking_generation()
+    }
+
+    pub fn record_auto_connect_connected(&mut self, generation: u64) -> bool {
+        self.auto_connect.record_connected(generation)
+    }
+
+    pub fn record_auto_connect_failure(
+        &mut self,
+        generation: u64,
+        failure_class: AutoConnectFailureClass,
+        now: Instant,
+    ) -> bool {
+        self.auto_connect
+            .record_failure(generation, failure_class, now)
+    }
+
+    pub fn auto_connect_retry_wake(&mut self) -> Option<(u64, Instant)> {
+        self.auto_connect.unscheduled_retry_wake()
+    }
+
+    pub fn clear_auto_connect_retry_wake(&mut self, generation: u64) {
+        self.auto_connect.clear_retry_wake(generation);
     }
 
     #[cfg(test)]
@@ -1103,6 +1466,195 @@ mod tests {
         discovery.cancel();
         assert!(discovery.auto_connect_prompt().is_none());
         assert!(!discovery.finish(second, Ok(Vec::new())));
+    }
+
+    #[test]
+    fn auto_connect_transient_failure_retries_after_deadline_with_new_generation() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(attached.clone())
+        );
+        let first_generation = auto_connect
+            .connecting_generation()
+            .expect("connecting attempt generation");
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Idle
+        );
+        assert!(auto_connect.record_failure(
+            first_generation,
+            AutoConnectFailureClass::Transient,
+            start
+        ));
+        let (generation, retry_at) = auto_connect
+            .retry_deadline()
+            .expect("transient failure schedules retry");
+        assert_eq!(generation, first_generation);
+        assert!(retry_at > start);
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                retry_at - Duration::from_millis(1)
+            ),
+            AutoConnectDecision::Idle
+        );
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                retry_at
+            ),
+            AutoConnectDecision::Connect(attached.clone())
+        );
+        let second_generation = auto_connect
+            .connecting_generation()
+            .expect("retry generation");
+        assert!(second_generation > first_generation);
+        assert!(
+            !auto_connect.record_failure(
+                first_generation,
+                AutoConnectFailureClass::Transient,
+                retry_at
+            ),
+            "stale failure from the prior generation must be rejected"
+        );
+    }
+
+    #[test]
+    fn auto_connect_permanent_failure_requires_topology_or_manual_reset() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert!(matches!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(_)
+        ));
+        let generation = auto_connect.connecting_generation().unwrap();
+        assert!(auto_connect.record_failure(generation, AutoConnectFailureClass::Permanent, start));
+        assert_eq!(auto_connect.retry_deadline(), None);
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start + Duration::from_secs(60)
+            ),
+            AutoConnectDecision::Idle
+        );
+        auto_connect.reset();
+        assert!(matches!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start + Duration::from_secs(60)
+            ),
+            AutoConnectDecision::Connect(_)
+        ));
+        auto_connect.mark_connected(attached.identity());
+        assert_eq!(auto_connect.connecting_generation(), None);
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached]),
+                CameraAvailability::default(),
+                start + Duration::from_secs(61)
+            ),
+            AutoConnectDecision::Idle
+        );
+    }
+
+    #[test]
+    fn auto_connect_settled_camera_failure_enters_backoff_and_retries() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert!(matches!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(_)
+        ));
+        let generation = auto_connect.connecting_generation().unwrap();
+        assert!(auto_connect.record_connected(generation));
+        assert_eq!(auto_connect.connecting_generation(), None);
+        assert_eq!(auto_connect.failure_tracking_generation(), Some(generation));
+        assert!(auto_connect.record_failure(
+            generation,
+            AutoConnectFailureClass::Transient,
+            start + Duration::from_secs(1)
+        ));
+        let (_, retry_at) = auto_connect.retry_deadline().expect("retry scheduled");
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                retry_at
+            ),
+            AutoConnectDecision::Connect(attached)
+        );
+    }
+
+    #[test]
+    fn discovery_probes_are_serialized_and_stale_generations_are_rejected() {
+        let mut discovery = CameraDiscovery::new(Arc::new(FixedSource(Vec::new())));
+        let (first_generation, first_origin) = discovery
+            .begin_probe(CameraDiscoveryOrigin::Startup)
+            .expect("first probe starts");
+        assert_eq!(first_origin, CameraDiscoveryOrigin::Startup);
+        assert!(
+            discovery
+                .begin_probe(CameraDiscoveryOrigin::UsbEvent)
+                .is_none()
+        );
+        let (second_generation, second_origin) = discovery
+            .next_probe_after_finish()
+            .expect("queued probe remains serialized");
+        assert_eq!(second_origin, CameraDiscoveryOrigin::UsbEvent);
+        assert!(second_generation > first_generation);
+        assert!(!discovery.finish(first_generation, Ok(Vec::new())));
+        assert!(discovery.state().is_searching());
+        assert!(discovery.finish(second_generation, Ok(Vec::new())));
+        assert_eq!(discovery.state(), &CameraDiscoveryState::NotFound);
+        assert_eq!(discovery.next_probe_after_finish(), None);
+    }
+
+    #[test]
+    fn discovery_probe_bursts_coalesce_to_the_latest_trigger() {
+        let mut discovery = CameraDiscovery::new(Arc::new(FixedSource(Vec::new())));
+        let (_, _) = discovery
+            .begin_probe(CameraDiscoveryOrigin::Startup)
+            .expect("initial probe");
+        assert!(
+            discovery
+                .begin_probe(CameraDiscoveryOrigin::UsbEvent)
+                .is_none()
+        );
+        let older_pending = discovery.pending_probe;
+        assert!(
+            discovery
+                .begin_probe(CameraDiscoveryOrigin::Manual)
+                .is_none()
+        );
+        assert_ne!(discovery.pending_probe, older_pending);
+        let (generation, origin) = discovery.next_probe_after_finish().unwrap();
+        assert_eq!(origin, CameraDiscoveryOrigin::Manual);
+        assert!(discovery.finish(generation, Ok(Vec::new())));
     }
 
     #[test]

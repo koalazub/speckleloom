@@ -429,7 +429,7 @@ pub(crate) fn run() {
                             this.sync_replay_panel(snapshot, cx);
                             this.start_pending_launch(cx);
                             this.resume_camera_discovery(cx);
-                            this.reconcile_camera_auto_connect(cx);
+                            this.reconcile_camera_auto_connect_with_snapshot(snapshot, cx);
                             let telemetry = this.telemetry.clone();
                             telemetry.update(cx, |panel, cx| panel.update_snapshot(snapshot, cx));
                             cx.notify();
@@ -479,6 +479,7 @@ pub(crate) fn run() {
                         camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(),
                         camera_discovery_task: None,
                         camera_usb_event_pending: false,
+                        camera_usb_reconcile_pending: false,
                         calibrated_recording_deadline: None,
                         calibrated_recording_deadline_generation: None,
                         recording_preparation_deadline: None,

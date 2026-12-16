@@ -636,26 +636,41 @@ impl Settings {
         self.needle_soft_limits
     }
 
-    pub(crate) fn active_bench_targets(&self) -> BenchInstrumentTargets {
-        if !self.auto_setup_bench {
+    pub(crate) fn hardware_requirements(
+        &self,
+    ) -> crate::hardware_requirements::HardwareRequirements {
+        let targets = if !self.auto_setup_bench {
             BenchInstrumentTargets::None
         } else {
             BenchInstrumentTargets::from_sections(self.auto_setup_wavegen, self.auto_setup_scope)
-        }
+        };
+        crate::hardware_requirements::HardwareRequirements::new(
+            self.auto_setup_camera_connect,
+            self.auto_setup_bench && self.auto_setup_hot_pixel_calibration,
+            crate::hardware_requirements::BenchRequirements::new(
+                targets,
+                self.bench_preset,
+                self.darken_bench_displays,
+            ),
+        )
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_bench_targets(&self) -> BenchInstrumentTargets {
+        self.hardware_requirements().bench.targets
+    }
+
+    #[cfg(test)]
     pub(crate) fn should_auto_connect_camera(&self) -> bool {
-        self.auto_setup_camera_connect
+        self.hardware_requirements().auto_connect_camera
     }
 
     pub(crate) fn should_auto_calibrate_hot_pixels(&self) -> bool {
-        self.auto_setup_bench && self.auto_setup_hot_pixel_calibration
+        self.hardware_requirements().calibrate_hot_pixels
     }
 
     pub(crate) fn recording_preparation_enabled(&self) -> bool {
-        self.should_auto_calibrate_hot_pixels()
-            || self.darken_bench_displays
-            || !self.active_bench_targets().is_empty()
+        self.hardware_requirements().recording_preparation_enabled()
     }
 
     fn apply_in_place(&mut self, command: &SettingsCommand) {

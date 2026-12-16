@@ -5296,6 +5296,89 @@ fn retry_bench_setup_without_targets_keeps_stopped_state() {
 }
 
 #[test]
+fn sync_bench_requirements_defers_targets_and_darkening_together_during_recording() {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let preset = native_instruments::BenchPreset::default();
+    supervisor.sync_bench_requirements(crate::hardware_requirements::BenchRequirements::new(
+        native_instruments::BenchInstrumentTargets::Both,
+        preset,
+        true,
+    ));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    assert!(supervisor.bench_displays_required());
+    supervisor
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording_context_locked = true;
+    supervisor.sync_bench_requirements(crate::hardware_requirements::BenchRequirements::new(
+        native_instruments::BenchInstrumentTargets::None,
+        preset,
+        false,
+    ));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both,
+        "recording must defer target changes"
+    );
+    assert!(
+        supervisor.bench_displays_required(),
+        "recording must defer display darkening changes in the same requirements model"
+    );
+    supervisor
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording_context_locked = false;
+    let _ = supervisor.bench_state();
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::None
+    );
+    assert!(!supervisor.bench_displays_required());
+}
+
+#[test]
+fn topology_reconcile_retries_darken_only_failed_bench_controls() {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let preset = native_instruments::BenchPreset::default();
+    *supervisor
+        .bench
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = BenchLifecycle::Failed {
+        message: "bench display start failed".to_owned(),
+        desired: BenchDesired::On,
+        setup: BenchSetupDesired::Off { preset },
+        arm_submission: BenchArmSubmission::Idle,
+        persisted: PersistedCapture::Empty,
+    };
+    supervisor.reconcile_bench(BenchReconcileTrigger::UsbTopologyChanged);
+    let lifecycle = supervisor
+        .bench
+        .lifecycle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert!(
+        matches!(
+            &*lifecycle,
+            BenchLifecycle::Starting {
+                desired: BenchDesired::On,
+                setup: BenchSetupDesired::Off { .. },
+                ..
+            }
+        ),
+        "darken-only topology reconciliation must restart failed controls, got {}",
+        lifecycle.state_name()
+    );
+}
+
+#[test]
 fn retry_bench_setup_from_failed_reenters_stage_setup() {
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();

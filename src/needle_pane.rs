@@ -19,8 +19,8 @@ use crate::design_controls::{
 };
 use crate::needle_model::{
     AppliedWaveform, CalibrationDirection, CalibrationPoint, CapturedVoltage, LimitProximity,
-    LvdtHistory, NeedleCalibration, NeedleTravelRange, ScopeReadback, StrokeEnvelope,
-    TARGET_NUDGE_STEP_MM, WaveformSource, WavegenReadback, format_unix_ms_utc,
+    LvdtHistory, NeedleCalibration, NeedleSoftLimits, NeedleTravelRange, ScopeReadback,
+    StrokeEnvelope, TARGET_NUDGE_STEP_MM, WaveformSource, WavegenReadback, format_unix_ms_utc,
     motion_limit_proximity, parse_calibration_separation_mm, plot_window_seconds, resolve_motion,
 };
 use crate::settings::Settings;
@@ -50,6 +50,7 @@ pub(crate) struct NeedleViewState {
     state: NeedleState,
     separation_editor: SeparationEditor,
     mechanics_focus: Option<FocusHandle>,
+    soft_limits: NeedleSoftLimits,
 }
 
 impl Default for NeedleViewState {
@@ -58,6 +59,7 @@ impl Default for NeedleViewState {
             state: NeedleState::default(),
             separation_editor: SeparationEditor::Closed,
             mechanics_focus: None,
+            soft_limits: NeedleSoftLimits::default(),
         }
     }
 }
@@ -110,6 +112,25 @@ impl NeedleViewState {
         active: bool,
     ) {
         self.state.observe_bench(bench, calibration, active);
+        self.sync_target_range_from_bench(bench, calibration);
+    }
+
+    pub(crate) fn set_soft_limits(&mut self, limits: NeedleSoftLimits) {
+        self.soft_limits = limits;
+    }
+
+    fn sync_target_range_from_bench(
+        &mut self,
+        bench: &BenchInstrumentsUpdate,
+        calibration: Option<&NeedleCalibration>,
+    ) {
+        let scope_readback = bench
+            .scope_snapshot
+            .as_ref()
+            .map(ScopeReadback::from_snapshot)
+            .unwrap_or_default();
+        let range = NeedleTravelRange::derive(calibration, &scope_readback, self.soft_limits);
+        self.state.apply(NeedleAction::SyncTargetRange(range));
     }
 
     pub(crate) fn should_request_lvdt(
@@ -189,12 +210,51 @@ impl NeedleViewState {
         }
     }
 
-    pub(crate) fn mechanics_focus(&self) -> Option<FocusHandle> {
-        self.mechanics_focus.clone()
+    pub(crate) fn prepare_ui(
+        needle_state: &Rc<RefCell<NeedleViewState>>,
+        cx: &mut Context<'_, CaptureWindow>,
+    ) -> bool {
+        let mut changed = false;
+        if needle_state.borrow().mechanics_focus.is_none() {
+            let focus = cx.focus_handle();
+            let mut state = needle_state.borrow_mut();
+            if state.mechanics_focus.is_none() {
+                state.mechanics_focus = Some(focus);
+                changed = true;
+            }
+        }
+        let initial_separation = {
+            let state = needle_state.borrow();
+            if state.separation_editing() && state.separation_input().is_none() {
+                Some(format!("{:.3}", state.separation_mm()))
+            } else {
+                None
+            }
+        };
+        if let Some(initial) = initial_separation {
+            let input = cx.new(|cx| ContextTextInput::new("Separation in mm", initial, cx));
+            let subscription = subscribe_separation_input(&input, Rc::clone(needle_state), cx);
+            let mut state = needle_state.borrow_mut();
+            if state.separation_editing() && state.separation_input().is_none() {
+                state.set_separation_input(input, subscription);
+                changed = true;
+            }
+        }
+        changed
     }
 
-    pub(crate) fn set_mechanics_focus(&mut self, focus: FocusHandle) {
-        self.mechanics_focus = Some(focus);
+    pub(crate) fn begin_separation_edit_with_input(
+        needle_state: &Rc<RefCell<NeedleViewState>>,
+        cx: &mut Context<'_, CaptureWindow>,
+    ) {
+        needle_state
+            .borrow_mut()
+            .apply(NeedleAction::BeginSeparationEdit);
+        Self::prepare_ui(needle_state, cx);
+    }
+
+    pub(crate) fn mechanics_focus(&self) -> Option<FocusHandle> {
+        self.mechanics_focus.clone()
     }
 
     pub(crate) fn target_mm(&self) -> f64 {
@@ -232,6 +292,55 @@ impl NeedleViewState {
     pub(crate) fn separation_mm(&self) -> f64 {
         self.state.separation_mm()
     }
+}
+
+fn subscribe_separation_input(
+    input: &Entity<ContextTextInput>,
+    needle_state: Rc<RefCell<NeedleViewState>>,
+    cx: &mut Context<'_, CaptureWindow>,
+) -> Subscription {
+    let input_for_submit = input.clone();
+    cx.subscribe(
+        input,
+        move |_this, _, event: &ContextTextInputEvent, cx: &mut Context<'_, CaptureWindow>| {
+            match event {
+                ContextTextInputEvent::Submit(text) => {
+                    match parse_calibration_separation_mm(text) {
+                        Ok(mm) => {
+                            let mut state = needle_state.borrow_mut();
+                            state.apply(NeedleAction::SetSeparationMm(mm));
+                            state.apply(NeedleAction::EndSeparationEdit);
+                            state.apply(NeedleAction::SetNotice(NeedleNotice::info(format!(
+                                "Separation set to {mm:.3} mm."
+                            ))));
+                            input_for_submit.update(cx, |input, cx| {
+                                input.set_error(None, cx);
+                            });
+                        }
+                        Err(error) => {
+                            needle_state.borrow_mut().apply(NeedleAction::SetNotice(
+                                NeedleNotice::danger(error.clone()),
+                            ));
+                            input_for_submit.update(cx, |input, cx| {
+                                input.set_error(Some(error), cx);
+                            });
+                        }
+                    }
+                }
+                ContextTextInputEvent::Cancel => {
+                    input_for_submit.update(cx, |input, cx| {
+                        input.set_error(None, cx);
+                    });
+                    let mut state = needle_state.borrow_mut();
+                    state.apply(NeedleAction::EndSeparationEdit);
+                    state.apply(NeedleAction::SetNotice(NeedleNotice::info(
+                        "Separation edit cancelled.",
+                    )));
+                }
+            }
+            cx.notify();
+        },
+    )
 }
 
 fn channel_segment_id(channel: ScopeChannel) -> &'static str {
@@ -308,15 +417,7 @@ pub(crate) fn render_needle_pane(
     let duration_ms = (window_seconds * 1_000.0).round().clamp(1.0, 60_000.0) as u64;
     let now_unix_ms = native_instruments::now_unix_ms();
     let usable_range = NeedleTravelRange::derive(calibration.as_ref(), &scope_readback, limits);
-    let existing_focus = needle_state.borrow().mechanics_focus();
-    let mechanics_focus = match existing_focus {
-        Some(focus) => focus,
-        None => {
-            let focus = cx.focus_handle();
-            needle_state.borrow_mut().set_mechanics_focus(focus.clone());
-            focus
-        }
-    };
+    let mechanics_focus = needle_state.borrow().mechanics_focus();
     let reading_matches_channel = bench.lvdt_channel == selected_channel;
     let effective_reading = if reading_matches_channel {
         bench.lvdt.clone()
@@ -346,9 +447,7 @@ pub(crate) fn render_needle_pane(
         notice,
         request_error,
     ) = {
-        let mut state = needle_state.borrow_mut();
-        state.adopt_selected_channel(selected_channel);
-        state.apply(NeedleAction::SyncTargetRange(usable_range));
+        let state = needle_state.borrow();
         let separation_editing = state.separation_editing();
         (
             state.envelope(),
@@ -393,66 +492,7 @@ pub(crate) fn render_needle_pane(
         .draft_calibration(now_unix_ms.max(1))
         .ok();
     let separation_input = if separation_editing {
-        let existing = needle_state.borrow().separation_input();
-        match existing {
-            Some(input) => Some(input),
-            None => {
-                let initial = format!("{separation_mm:.3}");
-                let input = cx.new(|cx| ContextTextInput::new("Separation in mm", initial, cx));
-                let state_for_submit = needle_state.clone();
-                let input_for_submit = input.clone();
-                let subscription = cx.subscribe(
-                    &input,
-                    move |_this,
-                          _,
-                          event: &ContextTextInputEvent,
-                          cx: &mut Context<'_, CaptureWindow>| {
-                        match event {
-                            ContextTextInputEvent::Submit(text) => {
-                                match parse_calibration_separation_mm(text) {
-                                    Ok(mm) => {
-                                        let mut state = state_for_submit.borrow_mut();
-                                        state.apply(NeedleAction::SetSeparationMm(mm));
-                                        state.apply(NeedleAction::EndSeparationEdit);
-                                        state.apply(NeedleAction::SetNotice(NeedleNotice::info(
-                                            format!("Separation set to {mm:.3} mm."),
-                                        )));
-                                        input_for_submit.update(cx, |input, cx| {
-                                            input.set_error(None, cx);
-                                        });
-                                    }
-                                    Err(error) => {
-                                        state_for_submit.borrow_mut().apply(
-                                            NeedleAction::SetNotice(NeedleNotice::danger(
-                                                error.clone(),
-                                            )),
-                                        );
-                                        input_for_submit.update(cx, |input, cx| {
-                                            input.set_error(Some(error), cx);
-                                        });
-                                    }
-                                }
-                            }
-                            ContextTextInputEvent::Cancel => {
-                                input_for_submit.update(cx, |input, cx| {
-                                    input.set_error(None, cx);
-                                });
-                                let mut state = state_for_submit.borrow_mut();
-                                state.apply(NeedleAction::EndSeparationEdit);
-                                state.apply(NeedleAction::SetNotice(NeedleNotice::info(
-                                    "Separation edit cancelled.",
-                                )));
-                            }
-                        }
-                        cx.notify();
-                    },
-                );
-                needle_state
-                    .borrow_mut()
-                    .set_separation_input(input.clone(), subscription);
-                Some(input)
-            }
-        }
+        needle_state.borrow().separation_input()
     } else {
         None
     };
@@ -924,7 +964,7 @@ pub(crate) fn render_needle_pane(
 fn render_mechanics_pane(
     paint_state: &NeedlePaintState,
     needle_state: Rc<RefCell<NeedleViewState>>,
-    focus_handle: FocusHandle,
+    focus_handle: Option<FocusHandle>,
     duration_ms: u64,
     p: Palette,
     cx: &mut Context<'_, CaptureWindow>,
@@ -1204,7 +1244,7 @@ fn interactive_needle_canvas(
     duration_ms: u64,
     paint_state: NeedlePaintState,
     needle_state: Rc<RefCell<NeedleViewState>>,
-    focus_handle: FocusHandle,
+    focus_handle: Option<FocusHandle>,
     p: Palette,
     cx: &mut Context<'_, CaptureWindow>,
 ) -> AnyElement {
@@ -1235,7 +1275,7 @@ fn interactive_needle_canvas(
     let state_for_up_out = needle_state.clone();
     let state_for_key = needle_state.clone();
     let focus_for_down = focus_handle.clone();
-    let canvas_element = div()
+    let mut canvas_element = div()
         .id(gpui::ElementId::Name(debug_id.into()))
         .debug_selector(move || debug_id.to_owned())
         .role(Role::Group)
@@ -1243,8 +1283,11 @@ fn interactive_needle_canvas(
         .aria_value(aria_value)
         .aria_description(
             "Drag the needle assembly or use the left and right arrow keys to move the target displacement handle within the calibrated range.",
-        )
-        .track_focus(&focus_handle)
+        );
+    if let Some(focus_handle) = focus_handle.as_ref() {
+        canvas_element = canvas_element.track_focus(focus_handle);
+    }
+    let canvas_element = canvas_element
         .tab_index(0)
         .tab_stop(true)
         .focus_visible(|style| style.border_color(rgb(p.accent)))
@@ -1261,7 +1304,9 @@ fn interactive_needle_canvas(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |_this, event: &MouseDownEvent, window, cx| {
-                window.focus(&focus_for_down, cx);
+                if let Some(focus) = focus_for_down.as_ref() {
+                    window.focus(focus, cx);
+                }
                 let fraction = geometry_for_down
                     .get()
                     .axis_fraction_at(f32::from(event.position.x));
@@ -1327,38 +1372,40 @@ fn interactive_needle_canvas(
                 }
             }),
         )
-        .on_key_down(cx.listener(move |_this, event: &gpui::KeyDownEvent, _, cx| {
-            if event.is_held {
-                return;
-            }
-            let (changed, locked) = {
-                let mut state = state_for_key.borrow_mut();
-                let action = match event.keystroke.key.as_str() {
-                    "left" => NeedleAction::NudgeTarget {
-                        delta_mm: -TARGET_NUDGE_STEP_MM,
-                        range,
-                    },
-                    "right" => NeedleAction::NudgeTarget {
-                        delta_mm: TARGET_NUDGE_STEP_MM,
-                        range,
-                    },
-                    "home" => NeedleAction::SetTargetMm { mm: 0.0, range },
-                    _ => return,
-                };
-                let changed = state.apply(action);
-                let locked = !changed && !range.calibrated;
-                if locked {
-                    state.apply(NeedleAction::SetNotice(NeedleNotice::warning(format!(
-                        "Calibrate LVDT {} before setting a target in mm.",
-                        channel.label()
-                    ))));
+        .on_key_down(
+            cx.listener(move |_this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.is_held {
+                    return;
                 }
-                (changed, locked)
-            };
-            if changed || locked {
-                cx.notify();
-            }
-        }))
+                let (changed, locked) = {
+                    let mut state = state_for_key.borrow_mut();
+                    let action = match event.keystroke.key.as_str() {
+                        "left" => NeedleAction::NudgeTarget {
+                            delta_mm: -TARGET_NUDGE_STEP_MM,
+                            range,
+                        },
+                        "right" => NeedleAction::NudgeTarget {
+                            delta_mm: TARGET_NUDGE_STEP_MM,
+                            range,
+                        },
+                        "home" => NeedleAction::SetTargetMm { mm: 0.0, range },
+                        _ => return,
+                    };
+                    let changed = state.apply(action);
+                    let locked = !changed && !range.calibrated;
+                    if locked {
+                        state.apply(NeedleAction::SetNotice(NeedleNotice::warning(format!(
+                            "Calibrate LVDT {} before setting a target in mm.",
+                            channel.label()
+                        ))));
+                    }
+                    (changed, locked)
+                };
+                if changed || locked {
+                    cx.notify();
+                }
+            }),
+        )
         .child(
             canvas(
                 move |bounds, window, _| {
@@ -1944,4 +1991,48 @@ fn render_lvdt_pane(
     )
     .child(animated_canvas)
     .child(calibration_section)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calibration() -> NeedleCalibration {
+        NeedleCalibration {
+            zero_voltage_v: 0.0,
+            volts_per_mm: 1.0,
+            calibrated_unix_ms: 1_000,
+            provenance: "fixture".into(),
+        }
+    }
+
+    #[test]
+    fn observe_bench_reconciles_target_range_without_render() {
+        let calibration = calibration();
+        let mut view = NeedleViewState::default();
+        let range = NeedleTravelRange::derive(
+            Some(&calibration),
+            &ScopeReadback::default(),
+            NeedleSoftLimits::default(),
+        );
+        assert!(view.apply(NeedleAction::SetTargetMm { mm: 1.5, range }));
+        assert!((view.target_mm() - 1.5).abs() < 1e-12);
+        view.set_soft_limits(NeedleSoftLimits {
+            min_mm: -0.5,
+            max_mm: 0.5,
+        });
+        view.observe_bench(&BenchInstrumentsUpdate::default(), Some(&calibration), true);
+        assert!((view.target_mm() - 0.5).abs() < 1e-12);
+        view.observe_bench(&BenchInstrumentsUpdate::default(), None, true);
+        assert_eq!(view.target_mm(), 0.0);
+    }
+
+    #[test]
+    fn channel_selection_closes_open_separation_editor() {
+        let mut view = NeedleViewState::default();
+        assert!(view.apply(NeedleAction::BeginSeparationEdit));
+        assert!(view.separation_editing());
+        assert!(view.apply(NeedleAction::SelectChannel(ScopeChannel::Two)));
+        assert!(!view.separation_editing());
+    }
 }

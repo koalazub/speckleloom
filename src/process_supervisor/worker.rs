@@ -274,7 +274,7 @@ fn send_shutdown_command(
 pub struct StopRequest<'a> {
     child_pid: &'a str,
     shutdown_input: Option<&'a mut ControlPipe<std::process::ChildStdin>>,
-    inner: &'a Arc<Mutex<Snapshot>>,
+    inner: &'a Arc<SnapshotStore>,
     notifications: &'a Arc<NotificationRegistry>,
     latch: &'a Arc<EventLatch>,
     watchdog_cancel: &'a mut Option<mpsc::Receiver<()>>,
@@ -332,7 +332,7 @@ pub fn request_stop(request: StopRequest<'_>) {
 
 pub fn run_worker(
     launch: Launch,
-    inner: Arc<Mutex<Snapshot>>,
+    inner: Arc<SnapshotStore>,
     control: Receiver<Control>,
     notifications: Arc<NotificationRegistry>,
     latch: Arc<EventLatch>,

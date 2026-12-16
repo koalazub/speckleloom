@@ -14,6 +14,7 @@ mod device_controls_ui;
 mod display_capabilities;
 mod event_view;
 mod gpui_task;
+mod hardware_requirements;
 mod inline_name_edit;
 mod mcp_server;
 mod native_event_job;
@@ -181,6 +182,7 @@ struct CaptureWindow {
     camera_discovery: camera_discovery::CameraDiscovery,
     camera_discovery_task: Option<Task<()>>,
     camera_usb_event_pending: bool,
+    camera_usb_reconcile_pending: bool,
     calibrated_recording_deadline: Option<Task<()>>,
     calibrated_recording_deadline_generation: Option<u64>,
     recording_preparation_deadline: Option<RecordingPreparationDeadline>,

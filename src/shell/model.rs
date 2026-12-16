@@ -97,8 +97,7 @@ fn cached_capture_snapshot(supervisor: &Supervisor) -> Option<std::sync::Arc<Sna
 }
 
 fn capture_snapshot(supervisor: &Supervisor) -> std::sync::Arc<Snapshot> {
-    cached_capture_snapshot(supervisor)
-        .unwrap_or_else(|| std::sync::Arc::new(supervisor.snapshot()))
+    cached_capture_snapshot(supervisor).unwrap_or_else(|| supervisor.snapshot_shared())
 }
 
 pub(crate) struct CaptureViewModel {
@@ -255,5 +254,25 @@ mod tests {
         let fresh = capture_snapshot(&supervisor);
         assert_eq!(fresh.message, pending.message);
         assert!(!Arc::ptr_eq(&fresh, &applied));
+        assert!(Arc::ptr_eq(&fresh, &supervisor.snapshot_shared()));
+    }
+
+    #[test]
+    fn capture_snapshot_fallback_reads_shared_snapshot_without_flushing_bench_setup() {
+        let supervisor = Supervisor::new();
+        supervisor.suppress_bench_spawn_for_test();
+        let _control = supervisor.install_test_control_channel(Snapshot {
+            recording_context_locked: true,
+            ..Snapshot::default()
+        });
+        supervisor.sync_bench_requirements(crate::hardware_requirements::BenchRequirements::new(
+            native_instruments::BenchInstrumentTargets::WavegenOnly,
+            native_instruments::BenchPreset::default(),
+            false,
+        ));
+        assert!(supervisor.pending_bench_setup_present_for_test());
+        let snapshot = capture_snapshot(&supervisor);
+        assert!(Arc::ptr_eq(&snapshot, &supervisor.snapshot_shared()));
+        assert!(supervisor.pending_bench_setup_present_for_test());
     }
 }

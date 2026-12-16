@@ -109,6 +109,20 @@ struct BridgePumpState {
     last_harvest_discovery: Option<camera_discovery::CameraDiscoveryState>,
 }
 
+fn classify_camera_connect_failure(
+    snapshot: &Snapshot,
+) -> camera_discovery::AutoConnectFailureClass {
+    use session_diagnostics::DiagnosticKind;
+    match session_diagnostics::SessionDiagnostic::primary(&snapshot.session_errors)
+        .map(|diagnostic| diagnostic.kind)
+    {
+        Some(DiagnosticKind::CameraUnsupported | DiagnosticKind::CameraUnavailable) => {
+            camera_discovery::AutoConnectFailureClass::Permanent
+        }
+        _ => camera_discovery::AutoConnectFailureClass::Transient,
+    }
+}
+
 fn pump_needle_measurement<R>(
     needle: &mut needle_view::NeedleViewState,
     bench: &native_instruments::BenchInstrumentsUpdate,
@@ -178,7 +192,7 @@ fn pump_bridge_tick(
     if this.expire_pending_bench_apply(bench_state.updated_unix_ms) {
         changed = true;
     }
-    let (calibration, channel) = {
+    let (calibration, channel, limits) = {
         let preferences = this
             .preferences
             .lock()
@@ -186,6 +200,7 @@ fn pump_bridge_tick(
         (
             preferences.needle_calibration().cloned(),
             preferences.needle_scope_channel(),
+            preferences.needle_soft_limits(),
         )
     };
     let needle_active =
@@ -194,6 +209,7 @@ fn pump_bridge_tick(
     let request_changed = {
         let supervisor = &this.supervisor;
         let mut needle = needle_state.borrow_mut();
+        needle.set_soft_limits(limits);
         pump_needle_measurement(
             &mut needle,
             &bench_state,
@@ -205,6 +221,9 @@ fn pump_bridge_tick(
         )
     };
     if request_changed {
+        changed = true;
+    }
+    if needle_view::NeedleViewState::prepare_ui(&needle_state, cx) {
         changed = true;
     }
     if this.agent_bridge.is_some() {
@@ -425,6 +444,13 @@ impl CaptureWindow {
 
     pub(crate) fn camera_activity(&self) -> camera_discovery::CameraAvailability {
         let snapshot = self.supervisor.snapshot();
+        self.camera_activity_from_snapshot(&snapshot)
+    }
+
+    pub(crate) fn camera_activity_from_snapshot(
+        &self,
+        snapshot: &Snapshot,
+    ) -> camera_discovery::CameraAvailability {
         let session_active = snapshot.phase.is_active();
         let recording_active = self.command_state.recording_active() == Some(true);
         let replay_active = session_active
@@ -468,19 +494,42 @@ impl CaptureWindow {
         if self.close_state.borrow().blocks_actions() {
             return;
         }
-        let generation = self.camera_discovery.begin_search();
+        if let Some((generation, origin)) = self.camera_discovery.begin_probe(origin) {
+            self.spawn_camera_discovery_task(generation, origin, cx);
+        }
         self.wake_event_loop();
+        cx.notify();
+    }
+
+    fn spawn_camera_discovery_task(
+        &mut self,
+        generation: u64,
+        origin: CameraDiscoveryOrigin,
+        cx: &mut Context<'_, Self>,
+    ) {
         let source = self.camera_discovery.source();
         self.camera_discovery_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { source.discover() })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_camera_discovery(generation, origin, result, cx)
-            });
+            let mut generation = generation;
+            let mut origin = origin;
+            loop {
+                let discovery_source = std::sync::Arc::clone(&source);
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { discovery_source.discover() })
+                    .await;
+                let next = this.update(cx, |this, cx| {
+                    this.finish_camera_discovery(generation, origin, result, cx);
+                    this.camera_discovery.next_probe_after_finish()
+                });
+                match next {
+                    Ok(Some((next_generation, next_origin))) => {
+                        generation = next_generation;
+                        origin = next_origin;
+                    }
+                    _ => break,
+                }
+            }
         }));
-        cx.notify();
     }
 
     pub(crate) fn finish_camera_discovery(
@@ -528,28 +577,72 @@ impl CaptureWindow {
     }
 
     pub(crate) fn reconcile_camera_auto_connect(&mut self, cx: &mut Context<'_, Self>) {
+        let snapshot = self.supervisor.snapshot();
+        self.reconcile_camera_auto_connect_with_snapshot(&snapshot, cx);
+    }
+
+    pub(crate) fn reconcile_camera_auto_connect_with_snapshot(
+        &mut self,
+        snapshot: &Snapshot,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.close_state.borrow().blocks_actions() {
             return;
         }
-        let allow_auto_connect = self
-            .preferences
-            .lock()
-            .map(|preferences| preferences.should_auto_connect_camera())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().should_auto_connect_camera());
+        let now = Instant::now();
+        if let Some(generation) = self
+            .camera_discovery
+            .auto_connect_failure_tracking_generation()
+        {
+            if snapshot.source == Some(Source::Camera) && snapshot.phase == Phase::Running {
+                self.camera_discovery
+                    .record_auto_connect_connected(generation);
+            } else if snapshot.phase == Phase::Error
+                && matches!(snapshot.source, Some(Source::Camera) | None)
+            {
+                let failure_class = classify_camera_connect_failure(snapshot);
+                self.camera_discovery
+                    .record_auto_connect_failure(generation, failure_class, now);
+            }
+        }
+        if self
+            .camera_discovery
+            .auto_connect_failure_tracking_generation()
+            .is_none()
+            && snapshot.source == Some(Source::Camera)
+            && snapshot.phase == Phase::Running
+        {
+            let supported = self.camera_discovery.state().supported_cameras();
+            if let [camera] = supported.as_slice() {
+                self.camera_discovery
+                    .mark_active_identity(camera.identity());
+            }
+        }
+        let allow_auto_connect = self.hardware_requirements().auto_connect_camera;
         if !allow_auto_connect {
+            self.camera_discovery.reset_auto_connect_attempt();
             return;
         }
         match self
             .camera_discovery
-            .update_auto_connect(self.camera_activity())
+            .update_auto_connect_at(self.camera_activity_from_snapshot(snapshot), now)
         {
             camera_discovery::AutoConnectDecision::Connect(camera) => {
+                let generation = self.camera_discovery.connecting_auto_connect_generation();
                 self.selected_source = Source::Camera;
-                self.start_camera(cx);
-                self.status = format!(
-                    "{} detected. Starting the camera preview…",
-                    camera.display_name
-                );
+                self.launch_camera(cx);
+                if supervisor_is_active(&self.supervisor) {
+                    self.status = format!(
+                        "{} detected. Starting the camera preview…",
+                        camera.display_name
+                    );
+                } else if let Some(generation) = generation {
+                    self.camera_discovery.record_auto_connect_failure(
+                        generation,
+                        camera_discovery::AutoConnectFailureClass::Transient,
+                        Instant::now(),
+                    );
+                }
             }
             camera_discovery::AutoConnectDecision::Prompt(notice) => {
                 self.status = format!("{}: {}", notice.label(), notice.description());
@@ -561,12 +654,36 @@ impl CaptureWindow {
             }
             camera_discovery::AutoConnectDecision::Idle => {}
         }
+        self.schedule_camera_auto_connect_retry(cx);
+    }
+
+    fn schedule_camera_auto_connect_retry(&mut self, cx: &mut Context<'_, Self>) {
+        let Some((generation, deadline)) = self.camera_discovery.auto_connect_retry_wake() else {
+            return;
+        };
+        let now = Instant::now();
+        if deadline <= now {
+            self.camera_discovery
+                .clear_auto_connect_retry_wake(generation);
+            return;
+        }
+        let remaining = deadline.duration_since(now);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(remaining).await;
+            let _ = this.update(cx, |this, cx| {
+                this.camera_discovery
+                    .clear_auto_connect_retry_wake(generation);
+                this.reconcile_camera_auto_connect(cx);
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn connect_camera(&mut self, cx: &mut Context<'_, Self>) {
         if self.reject_during_close(cx) {
             return;
         }
+        self.camera_discovery.reset_auto_connect_attempt();
         if self.command_state.recording_active() == Some(true) {
             self.status = "Stop Recording before connecting a camera.".into();
             cx.notify();
@@ -590,22 +707,47 @@ impl CaptureWindow {
     ) {
         match event {
             native_usb::UsbEvent::Attached | native_usb::UsbEvent::Detached => {
-                let _ = self.reconcile_hardware_connections(
-                    HardwareReconcileTrigger::UsbTopologyChanged,
-                    cx,
-                );
+                self.camera_discovery
+                    .reset_auto_connect_for_topology_change();
+                if self.camera_usb_reconcile_pending {
+                    return;
+                }
+                self.camera_usb_reconcile_pending = true;
                 self.wake_event_loop();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(USB_TOPOLOGY_COALESCE_DELAY)
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.camera_usb_reconcile_pending {
+                            return;
+                        }
+                        this.camera_usb_reconcile_pending = false;
+                        let _ = this.reconcile_hardware_connections(
+                            HardwareReconcileTrigger::UsbTopologyChanged,
+                            cx,
+                        );
+                        this.wake_event_loop();
+                    });
+                })
+                .detach();
             }
         }
     }
 
-    pub(crate) fn effective_bench_targets(&self) -> native_instruments::BenchInstrumentTargets {
-        let preference_targets = self
-            .preferences
+    pub(crate) fn hardware_requirements(&self) -> hardware_requirements::HardwareRequirements {
+        self.preferences
             .lock()
-            .map(|preferences| preferences.active_bench_targets())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().active_bench_targets());
-        union_bench_targets(preference_targets, self.supervisor.bench_setup_targets())
+            .map(|preferences| preferences.hardware_requirements())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().hardware_requirements())
+    }
+
+    pub(crate) fn effective_bench_requirements(&self) -> hardware_requirements::BenchRequirements {
+        self.supervisor.bench_requirements()
+    }
+
+    pub(crate) fn effective_bench_targets(&self) -> native_instruments::BenchInstrumentTargets {
+        self.effective_bench_requirements().targets
     }
 
     pub(crate) fn dismiss_notification(
@@ -643,7 +785,25 @@ impl CaptureWindow {
             .lock()
             .map(|preferences| preferences.bench_preset())
             .unwrap_or_else(|poisoned| poisoned.into_inner().bench_preset());
-        let targets = union_bench_targets(self.supervisor.bench_setup_targets(), target);
+        let current = self.supervisor.bench_requirements().targets;
+        let targets = match target {
+            native_instruments::BenchInstrumentTargets::None => return,
+            native_instruments::BenchInstrumentTargets::WavegenOnly => {
+                native_instruments::BenchInstrumentTargets::from_sections(
+                    true,
+                    current.includes_scope(),
+                )
+            }
+            native_instruments::BenchInstrumentTargets::ScopeOnly => {
+                native_instruments::BenchInstrumentTargets::from_sections(
+                    current.includes_wavegen(),
+                    true,
+                )
+            }
+            native_instruments::BenchInstrumentTargets::Both => {
+                native_instruments::BenchInstrumentTargets::Both
+            }
+        };
         let stamp = self.supervisor.bench_state().updated_unix_ms;
         self.supervisor.set_bench_auto_setup(targets, preset);
         self.pending_bench_apply = Some((targets, stamp, Instant::now()));
@@ -959,7 +1119,7 @@ impl CaptureWindow {
                 this.sync_voice_listener(VoiceListenerTrigger::Explicit);
                 let snapshot = this.supervisor.snapshot();
                 this.sync_replay_panel(&snapshot, cx);
-                this.reconcile_camera_auto_connect(cx);
+                this.reconcile_camera_auto_connect_with_snapshot(&snapshot, cx);
                 this.reconcile_auto_calibration(&snapshot, cx);
                 this.wake_event_loop();
                 cx.notify();
@@ -1447,6 +1607,7 @@ impl CaptureWindow {
         self.provenance.cancel();
         self.camera_discovery.cancel();
         self.camera_discovery_task = None;
+        self.camera_usb_reconcile_pending = false;
         self.idle_sleep_guard = None;
         self.idle_sleep_task = None;
         self.bridge_command_queue.close();
@@ -1507,30 +1668,8 @@ impl CaptureWindow {
     }
 
     pub(crate) fn sync_bench_setup(&self) {
-        let (targets, preset, darken) = self
-            .preferences
-            .lock()
-            .map(|preferences| {
-                (
-                    preferences.active_bench_targets(),
-                    preferences.bench_preset(),
-                    preferences.darken_bench_displays(),
-                )
-            })
-            .unwrap_or_else(|poisoned| {
-                let preferences = poisoned.into_inner();
-                (
-                    preferences.active_bench_targets(),
-                    preferences.bench_preset(),
-                    preferences.darken_bench_displays(),
-                )
-            });
-        if !self.supervisor.bench_setup_matches(targets, preset) {
-            self.supervisor.set_bench_auto_setup(targets, preset);
-        }
-        if self.supervisor.bench_displays_required() != darken {
-            self.supervisor.set_bench_displays_required(darken);
-        }
+        let requirements = self.hardware_requirements();
+        self.supervisor.sync_bench_requirements(requirements.bench);
         self.wake_event_loop();
     }
 
@@ -2490,9 +2629,10 @@ impl CaptureWindow {
     }
 
     pub(crate) fn retry_camera(&mut self, cx: &mut Context<'_, Self>) {
+        self.camera_discovery.reset_auto_connect_attempt();
         self.show_error_details = false;
         self.show_session_details = false;
-        self.begin(Source::Camera, None, cx);
+        self.start_camera(cx);
     }
 
     pub(crate) fn copy_session_error_details(&self, cx: &mut App) {
@@ -2586,15 +2726,15 @@ impl CaptureWindow {
         let output_path = output.display().to_string();
         let outcome = match self.source {
             Source::Camera | Source::Synthetic => {
+                self.sync_bench_setup();
+                let requirements = prefs.hardware_requirements();
+                let bench = self.supervisor.bench_requirements();
                 let plan = RecordingPreparationPlan {
                     calibrate_hot_pixels: self.source == Source::Camera
-                        && prefs.should_auto_calibrate_hot_pixels(),
-                    darken_displays: prefs.darken_bench_displays(),
-                    instrument_targets: union_bench_targets(
-                        prefs.active_bench_targets(),
-                        self.supervisor.bench_setup_targets(),
-                    ),
-                    preset: prefs.bench_preset(),
+                        && requirements.calibrate_hot_pixels,
+                    darken_displays: bench.darken_displays,
+                    instrument_targets: bench.targets,
+                    preset: bench.preset,
                 };
                 if plan.requires_async_preparation() {
                     let context = RecordingPreparationContext {
@@ -3184,40 +3324,39 @@ impl CaptureWindow {
     }
 
     pub(crate) fn bench_setup_status(&self) -> Option<String> {
-        let (enabled, preference_targets, preset) = self
+        let (auto_setup_bench, requirements) = self
             .preferences
             .lock()
             .map(|preferences| {
                 (
                     preferences.auto_setup_bench(),
-                    preferences.active_bench_targets(),
-                    preferences.bench_preset(),
+                    preferences.hardware_requirements(),
                 )
             })
             .unwrap_or_else(|poisoned| {
                 let preferences = poisoned.into_inner();
                 (
                     preferences.auto_setup_bench(),
-                    preferences.active_bench_targets(),
-                    preferences.bench_preset(),
+                    preferences.hardware_requirements(),
                 )
             });
-        let targets =
-            union_bench_targets(preference_targets, self.supervisor.bench_setup_targets());
-        if !enabled && targets.is_empty() {
+        let bench = self.effective_bench_requirements();
+        if !auto_setup_bench && !bench.active() {
             return None;
         }
-        if targets.is_empty() {
+        if !bench.active() {
             return Some("Bench instruments: wavegen off, scope off.".into());
         }
-        let bench = cached_bench_state(&self.supervisor);
+        let targets = bench.targets;
+        let preset = requirements.bench.preset;
+        let bench_state = cached_bench_state(&self.supervisor);
         let wavegen_text = if targets.includes_wavegen() {
-            instrument_setup_token(&bench.wavegen_setup)
+            instrument_setup_token(&bench_state.wavegen_setup)
         } else {
             "off".to_owned()
         };
         let scope_text = if targets.includes_scope() {
-            scope_setup_token(&bench.scope_setup)
+            scope_setup_token(&bench_state.scope_setup)
         } else {
             "off".to_owned()
         };
@@ -3494,6 +3633,10 @@ impl CaptureWindow {
         self.begin(Source::Synthetic, None, cx);
     }
 
+    fn launch_camera(&mut self, cx: &mut Context<'_, Self>) {
+        self.begin(Source::Camera, None, cx);
+    }
+
     pub(crate) fn start_camera(&mut self, cx: &mut Context<'_, Self>) {
         if supervisor_is_active(&self.supervisor) {
             return;
@@ -3508,7 +3651,7 @@ impl CaptureWindow {
         if let Some(identity) = detected_identity {
             self.camera_discovery.mark_active_identity(identity);
         }
-        self.begin(Source::Camera, None, cx);
+        self.launch_camera(cx);
     }
 
     pub(crate) fn receive_replay_drop(
@@ -3963,8 +4106,11 @@ impl CaptureWindow {
 mod tests {
     use super::{
         NeedleMeasurementPump, PiezoViewState, Supervisor, cached_bench_state,
-        pump_needle_measurement, store_cached_bench_state,
+        classify_camera_connect_failure, pump_needle_measurement, store_cached_bench_state,
     };
+    use crate::camera_discovery::AutoConnectFailureClass;
+    use crate::process_supervisor::Snapshot;
+    use crate::session_diagnostics::{DiagnosticKind, SessionDiagnostic};
     use native_instruments::{
         BenchInstrumentTargets, BenchInstrumentsUpdate, InstrumentSetupState, LvdtReading,
         ScopeChannel,
@@ -4160,6 +4306,38 @@ mod tests {
             },
         ));
         assert_eq!(requests, 2);
+    }
+
+    #[test]
+    fn camera_auto_connect_failure_classification_separates_permanent_and_transient() {
+        let snapshot = |kind| Snapshot {
+            session_errors: vec![SessionDiagnostic::from_kind(kind, "fixture")],
+            ..Snapshot::default()
+        };
+        for permanent in [
+            DiagnosticKind::CameraUnsupported,
+            DiagnosticKind::CameraUnavailable,
+        ] {
+            assert_eq!(
+                classify_camera_connect_failure(&snapshot(permanent)),
+                AutoConnectFailureClass::Permanent
+            );
+        }
+        for transient in [
+            DiagnosticKind::CameraBusy,
+            DiagnosticKind::CameraPermissionDenied,
+            DiagnosticKind::CameraCommunicationFailure,
+            DiagnosticKind::CameraOpenFailure,
+        ] {
+            assert_eq!(
+                classify_camera_connect_failure(&snapshot(transient)),
+                AutoConnectFailureClass::Transient
+            );
+        }
+        assert_eq!(
+            classify_camera_connect_failure(&Snapshot::default()),
+            AutoConnectFailureClass::Transient
+        );
     }
 
     #[test]

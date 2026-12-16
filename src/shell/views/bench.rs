@@ -6,7 +6,7 @@ pub(crate) fn bench_piezo_card(
     p: ui_design::Palette,
     cx: &mut Context<'_, CaptureWindow>,
 ) -> Stateful<Div> {
-    let bench = capture.supervisor.bench_state();
+    let bench = super::super::actions::cached_bench_state(&capture.supervisor);
     let targets = capture.effective_bench_targets();
     let preset = capture
         .preferences

@@ -60,3 +60,20 @@ func existingAttachedDevicesAnnounceAsynchronouslyAndRespectLifecycle() async {
     await Task.yield()
     #expect(usbTestEvents.withLock { $0 }.isEmpty)
 }
+
+private let usbCoalesceEvents = Mutex<[Int32]>([])
+private let usbCoalesceCallback: @convention(c) (Int32) -> Void = { code in
+    usbCoalesceEvents.withLock { $0.append(code) }
+}
+
+@MainActor
+@Test
+func usbNotificationBurstsCoalesceIntoOnePendingDelivery() async {
+    let context = UsbNotificationContext(event: .attached, callback: usbCoalesceCallback)
+    context.announceExistingDevices(count: 1)
+    context.announceExistingDevices(count: 2)
+    context.announceExistingDevices(count: 3)
+    await Task.yield()
+    await Task.yield()
+    #expect(usbCoalesceEvents.withLock { $0 } == [PROPHESEE_APPKIT_USB_EVENT_ATTACHED])
+}

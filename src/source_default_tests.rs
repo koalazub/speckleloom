@@ -98,6 +98,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             camera_discovery: crate::camera_discovery::CameraDiscovery::catalog(),
             camera_discovery_task: None,
             camera_usb_event_pending: false,
+            camera_usb_reconcile_pending: false,
             calibrated_recording_deadline: None,
             calibrated_recording_deadline_generation: None,
             recording_preparation_deadline: None,

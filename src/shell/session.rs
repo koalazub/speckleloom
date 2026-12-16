@@ -11,12 +11,7 @@ pub(crate) fn source_from_default(default_source: settings::DefaultSource) -> So
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CameraDiscoveryOrigin {
-    Startup,
-    Manual,
-    UsbEvent,
-}
+pub(crate) use crate::camera_discovery::CameraDiscoveryOrigin;
 
 pub(crate) fn replay_analysis_failure(source: Source, snapshot: &Snapshot) -> Option<String> {
     if source != Source::Replay || snapshot.phase != Phase::Error {

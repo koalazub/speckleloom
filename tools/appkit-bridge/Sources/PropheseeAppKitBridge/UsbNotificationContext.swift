@@ -11,6 +11,7 @@ final class UsbNotificationContext: Sendable {
     private let event: UsbWatcherEvent
     private let callback: @convention(c) (Int32) -> Void
     private let lifecycle = Mutex<Lifecycle>(.active)
+    private let deliveryPending = Mutex<Bool>(false)
 
     init(event: UsbWatcherEvent, callback: @escaping @convention(c) (Int32) -> Void) {
         self.event = event
@@ -37,8 +38,25 @@ final class UsbNotificationContext: Sendable {
         guard isActive else {
             return
         }
+        let shouldSchedule = deliveryPending.withLock { pending in
+            guard isActive, !pending else {
+                return false
+            }
+            pending = true
+            return true
+        }
+        guard shouldSchedule else {
+            return
+        }
         Task { @MainActor [weak self] in
-            guard let self, self.isActive else {
+            guard let self else {
+                return
+            }
+            let active = self.deliveryPending.withLock { pending in
+                pending = false
+                return self.isActive
+            }
+            guard active else {
                 return
             }
             self.callback(self.event.code)

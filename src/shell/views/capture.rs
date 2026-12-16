@@ -150,11 +150,9 @@ impl Render for CaptureWindow {
         let hardware_label = discovery.hardware_label();
         let hardware_detail = discovery.hardware_detail();
         let bench_state = super::super::actions::cached_bench_state(&self.supervisor);
-        let effective_bench_targets = union_bench_targets(
-            preferences.active_bench_targets(),
-            self.supervisor.bench_setup_targets(),
-        );
-        let bench_preset = preferences.bench_preset();
+        let bench_requirements = self.effective_bench_requirements();
+        let effective_bench_targets = bench_requirements.targets;
+        let bench_preset = bench_requirements.preset;
         let active_centre_panes = self.active_centre_panes();
         let needle_state = self.piezo_view.borrow().needle.clone();
         let discovery_searching = discovery.is_searching();
@@ -1836,7 +1834,7 @@ impl Render for CaptureWindow {
                                             f32::from(event.position.x),
                                             f32::from(event.position.y),
                                         );
-                                        let frame = this.supervisor.snapshot().frame;
+                                        let frame = this.supervisor.snapshot_shared().frame.clone();
                                         let release =
                                             this.preview_view.borrow_mut().end_pointer(pos, frame);
                                         if let PreviewPointerRelease::RoiDraft(Some(roi)) = release
@@ -2464,7 +2462,7 @@ impl Render for CaptureWindow {
         };
         let bench_alert = bench_instrument_alert(
             effective_bench_targets,
-            preferences.darken_bench_displays(),
+            bench_requirements.darken_displays,
             &bench_state,
         );
         let piezo_recording_alert =

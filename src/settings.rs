@@ -453,11 +453,13 @@ impl SettingsWindow {
             matches!(
                 command,
                 SettingsCommand::SetBenchPreset(_)
+                    | SettingsCommand::SetDarkenBenchDisplays(_)
                     | SettingsCommand::SetAutoSetupBench(_)
                     | SettingsCommand::SetAutoSetupWavegen(_)
                     | SettingsCommand::SetAutoSetupScope(_)
                     | SettingsCommand::SetBenchToggle(
-                        BenchToggle::AutoSetupBench
+                        BenchToggle::DarkenBenchDisplays
+                            | BenchToggle::AutoSetupBench
                             | BenchToggle::AutoSetupWavegen
                             | BenchToggle::AutoSetupScope,
                         _,
@@ -2835,6 +2837,26 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn bench_requirement_commands_include_display_darkening_changes() {
+        for command in [
+            SettingsCommand::SetDarkenBenchDisplays(true),
+            SettingsCommand::SetBenchToggle(BenchToggle::DarkenBenchDisplays, true),
+            SettingsCommand::SetAutoSetupBench(true),
+            SettingsCommand::SetAutoSetupWavegen(true),
+            SettingsCommand::SetAutoSetupScope(true),
+            SettingsCommand::SetBenchPreset(BenchPreset::default()),
+        ] {
+            assert!(
+                SettingsWindow::commands_change_bench(std::slice::from_ref(&command)),
+                "command {command:?} must reconcile bench requirements"
+            );
+        }
+        assert!(!SettingsWindow::commands_change_bench(&[
+            SettingsCommand::SetWindowSize(WindowSize::Large)
+        ]));
     }
 
     #[test]

@@ -51,13 +51,114 @@ pub struct PreviewFrame {
 
 const PREVIEW_IMAGE_EDGE_LIMIT: u32 = native_stream_types::MAX_NATIVE_PREVIEW_EDGE;
 const PREVIEW_IMAGE_BYTES_PER_PIXEL: usize = 4;
-const PREVIEW_IMAGE_CHUNK_PIXELS: usize = 1024;
 const PREVIEW_IMAGE_PALETTE: [[u8; 4]; 3] =
     [[0, 0, 0, 255], [255, 205, 0, 255], [0, 184, 255, 255]];
 
+const fn preview_image_palette_lut() -> [[u8; 4]; 256] {
+    let mut lut = [[0, 0, 0, 255]; 256];
+    lut[1] = PREVIEW_IMAGE_PALETTE[1];
+    lut[2] = PREVIEW_IMAGE_PALETTE[2];
+    lut
+}
+
+const PREVIEW_IMAGE_PALETTE_LUT: [[u8; 4]; 256] = preview_image_palette_lut();
+
+pub(crate) struct SnapshotStore {
+    current: Mutex<Arc<Snapshot>>,
+}
+
+pub(crate) struct SnapshotGuard<'a> {
+    guard: std::sync::MutexGuard<'a, Arc<Snapshot>>,
+}
+
+impl std::fmt::Debug for SnapshotGuard<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.guard.fmt(formatter)
+    }
+}
+
+impl std::ops::Deref for SnapshotGuard<'_> {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        self.guard.as_ref()
+    }
+}
+
+impl std::ops::DerefMut for SnapshotGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Snapshot {
+        Arc::make_mut(&mut *self.guard)
+    }
+}
+
+impl SnapshotStore {
+    pub(super) fn new(snapshot: Snapshot) -> Self {
+        Self {
+            current: Mutex::new(Arc::new(snapshot)),
+        }
+    }
+
+    pub(super) fn lock(&self) -> std::sync::LockResult<SnapshotGuard<'_>> {
+        match self.current.lock() {
+            Ok(guard) => Ok(SnapshotGuard { guard }),
+            Err(poisoned) => Err(std::sync::PoisonError::new(SnapshotGuard {
+                guard: poisoned.into_inner(),
+            })),
+        }
+    }
+
+    pub(super) fn shared(&self) -> Arc<Snapshot> {
+        self.current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+pub trait SnapshotCell {
+    fn lock_snapshot(&self) -> SnapshotLock<'_>;
+}
+
+pub enum SnapshotLock<'a> {
+    Plain(std::sync::MutexGuard<'a, Snapshot>),
+    Shared(SnapshotGuard<'a>),
+}
+
+impl std::ops::Deref for SnapshotLock<'_> {
+    type Target = Snapshot;
+
+    fn deref(&self) -> &Snapshot {
+        match self {
+            Self::Plain(guard) => guard,
+            Self::Shared(guard) => guard,
+        }
+    }
+}
+
+impl std::ops::DerefMut for SnapshotLock<'_> {
+    fn deref_mut(&mut self) -> &mut Snapshot {
+        match self {
+            Self::Plain(guard) => guard,
+            Self::Shared(guard) => guard,
+        }
+    }
+}
+
+impl SnapshotCell for Mutex<Snapshot> {
+    fn lock_snapshot(&self) -> SnapshotLock<'_> {
+        SnapshotLock::Plain(self.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
+impl SnapshotCell for SnapshotStore {
+    fn lock_snapshot(&self) -> SnapshotLock<'_> {
+        SnapshotLock::Shared(self.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SnapshotSource {
-    inner: Weak<Mutex<Snapshot>>,
+    inner: Weak<SnapshotStore>,
 }
 
 impl SnapshotSource {
@@ -95,28 +196,17 @@ impl PreviewFrame {
         if pixels.len() != expected {
             return None;
         }
-        let mut bgra = Vec::with_capacity(expected.checked_mul(PREVIEW_IMAGE_BYTES_PER_PIXEL)?);
-        let mut chunk = [0u8; PREVIEW_IMAGE_BYTES_PER_PIXEL * PREVIEW_IMAGE_CHUNK_PIXELS];
+        let byte_len = expected.checked_mul(PREVIEW_IMAGE_BYTES_PER_PIXEL)?;
+        let mut bgra = Vec::with_capacity(byte_len);
         let mut positive_count = 0u64;
         let mut negative_count = 0u64;
-        for block in pixels.chunks(PREVIEW_IMAGE_CHUNK_PIXELS) {
-            let mut written = 0;
-            for pixel in block {
-                let color = match pixel {
-                    1 => {
-                        positive_count += 1;
-                        PREVIEW_IMAGE_PALETTE[1]
-                    }
-                    2 => {
-                        negative_count += 1;
-                        PREVIEW_IMAGE_PALETTE[2]
-                    }
-                    _ => PREVIEW_IMAGE_PALETTE[0],
-                };
-                chunk[written..written + PREVIEW_IMAGE_BYTES_PER_PIXEL].copy_from_slice(&color);
-                written += PREVIEW_IMAGE_BYTES_PER_PIXEL;
+        for &pixel in pixels {
+            match pixel {
+                1 => positive_count += 1,
+                2 => negative_count += 1,
+                _ => {}
             }
-            bgra.extend_from_slice(&chunk[..written]);
+            bgra.extend_from_slice(&PREVIEW_IMAGE_PALETTE_LUT[usize::from(pixel)]);
         }
         let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
         Some((
@@ -656,6 +746,24 @@ mod tests {
                 1
             )
             .is_none()
+        );
+        assert!(
+            PreviewFrame::make_image(
+                &vec![0; PREVIEW_IMAGE_EDGE_LIMIT as usize],
+                PREVIEW_IMAGE_EDGE_LIMIT,
+                1
+            )
+            .is_some()
+        );
+        let max_pixels = vec![1; PREVIEW_IMAGE_EDGE_LIMIT as usize];
+        let (max_image, positive_count, negative_count) =
+            PreviewFrame::make_image(&max_pixels, PREVIEW_IMAGE_EDGE_LIMIT, 1)
+                .expect("edge-limit preview image");
+        assert_eq!(positive_count, u64::from(PREVIEW_IMAGE_EDGE_LIMIT));
+        assert_eq!(negative_count, 0);
+        assert_eq!(
+            max_image.as_bytes(0).expect("edge-limit frame").len(),
+            max_pixels.len() * PREVIEW_IMAGE_BYTES_PER_PIXEL
         );
     }
 

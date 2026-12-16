@@ -48,16 +48,6 @@ pub(crate) fn scope_setup_token(state: &native_instruments::InstrumentSetupState
     }
 }
 
-pub(crate) fn union_bench_targets(
-    left: native_instruments::BenchInstrumentTargets,
-    right: native_instruments::BenchInstrumentTargets,
-) -> native_instruments::BenchInstrumentTargets {
-    native_instruments::BenchInstrumentTargets::from_sections(
-        left.includes_wavegen() || right.includes_wavegen(),
-        left.includes_scope() || right.includes_scope(),
-    )
-}
-
 pub(crate) fn bench_display_token(state: &native_instruments::InstrumentDisplayState) -> String {
     match state {
         native_instruments::InstrumentDisplayState::Unknown => "unknown".to_owned(),

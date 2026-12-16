@@ -13,13 +13,12 @@ where
         let capture_consumer =
             std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::CaptureWindow>();
         while subscription.changed().await {
-            let snapshot = supervisor.snapshot();
+            let snapshot = supervisor.snapshot_shared();
             let result = if capture_consumer {
-                let snapshot = std::sync::Arc::new(snapshot);
                 super::model::store_capture_snapshot(&supervisor, std::sync::Arc::clone(&snapshot));
-                this.update(cx, |view, cx| update(view, &snapshot, cx))
+                this.update(cx, |view, cx| update(view, snapshot.as_ref(), cx))
             } else {
-                this.update(cx, |view, cx| update(view, &snapshot, cx))
+                this.update(cx, |view, cx| update(view, snapshot.as_ref(), cx))
             };
             if result.is_err() {
                 if capture_consumer {

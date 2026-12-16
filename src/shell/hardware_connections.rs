@@ -1,6 +1,8 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::*;
+
+pub(crate) const USB_TOPOLOGY_COALESCE_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HardwareReconcileTrigger {
@@ -132,7 +134,7 @@ impl CaptureWindow {
         }
         let state = HardwareReconcileState {
             camera_worker_active: self.camera_worker_active(),
-            bench_targets_active: !self.effective_bench_targets().is_empty(),
+            bench_targets_active: self.effective_bench_requirements().active(),
         };
         let plan = hardware_reconcile_plan(trigger, state);
         if plan.clear_optional_hardware_dismissals {
@@ -188,10 +190,11 @@ impl CaptureWindow {
     }
 
     fn reconcile_bench_connections(&mut self, trigger: process_supervisor::BenchReconcileTrigger) {
-        let targets = self.effective_bench_targets();
-        if targets.is_empty() {
+        let requirements = self.effective_bench_requirements();
+        if !requirements.active() {
             return;
         }
+        let targets = requirements.targets;
         let stamp = self.supervisor.bench_state().updated_unix_ms;
         match trigger {
             process_supervisor::BenchReconcileTrigger::OperatorRecheck => {
@@ -201,7 +204,9 @@ impl CaptureWindow {
                 self.supervisor.reconcile_bench(trigger);
             }
         }
-        self.pending_bench_apply = Some((targets, stamp, Instant::now()));
+        if !targets.is_empty() {
+            self.pending_bench_apply = Some((targets, stamp, Instant::now()));
+        }
     }
 }
 

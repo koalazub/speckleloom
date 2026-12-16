@@ -72,7 +72,7 @@ impl<T: Default> Drop for AdvanceGuard<'_, T> {
 
 #[derive(Clone)]
 pub struct Supervisor {
-    pub(super) inner: Arc<Mutex<Snapshot>>,
+    pub(super) inner: Arc<SnapshotStore>,
     pub(super) control: Arc<Mutex<Option<SyncSender<Control>>>>,
     pub(super) notifications: Arc<NotificationRegistry>,
     pub(super) event_latch: Arc<Mutex<Option<Arc<EventLatch>>>>,
@@ -109,7 +109,7 @@ impl Supervisor {
 
     pub fn with_bench_state(bench_state_path: PathBuf, persisted: PersistedCapture) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Snapshot::default())),
+            inner: Arc::new(SnapshotStore::new(Snapshot::default())),
             control: Arc::new(Mutex::new(None)),
             notifications: Arc::new(NotificationRegistry::default()),
             event_latch: Arc::new(Mutex::new(None)),
@@ -125,16 +125,29 @@ impl Supervisor {
         self.bench.spawn_suppressed.store(true, Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_bench_setup_present_for_test(&self) -> bool {
+        !matches!(
+            *self
+                .bench
+                .pending_setup
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            PendingBenchSetup::None
+        )
+    }
+
     pub fn subscribe(&self) -> SnapshotSubscription {
         self.notifications.subscribe()
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.flush_pending_bench_setup();
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.snapshot_shared().as_ref().clone()
+    }
+
+    pub fn snapshot_shared(&self) -> Arc<Snapshot> {
+        self.inner.shared()
     }
 
     pub fn bench_state_snapshot(&self) -> native_instruments::BenchInstrumentsUpdate {
@@ -752,15 +765,13 @@ fn validate_recording_start_snapshot(snapshot: &Snapshot) -> Result<(), String> 
     Ok(())
 }
 
-pub fn set(
-    inner: &Arc<Mutex<Snapshot>>,
+pub fn set<T: SnapshotCell>(
+    inner: &Arc<T>,
     notifications: &Arc<NotificationRegistry>,
     f: impl FnOnce(&mut Snapshot),
 ) {
     {
-        let mut s = inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut s = inner.lock_snapshot();
         f(&mut s);
         reconcile_hot_pixel_baseline_readiness(&mut s);
         drop(s);

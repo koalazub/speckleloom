@@ -162,9 +162,7 @@ pub(crate) fn render_calibration_section(
         separation_control = separation_control
             .cursor_pointer()
             .on_click(cx.listener(move |_this, _: &gpui::ClickEvent, _, cx| {
-                separation_label_state
-                    .borrow_mut()
-                    .apply(NeedleAction::BeginSeparationEdit);
+                NeedleViewState::begin_separation_edit_with_input(&separation_label_state, cx);
                 cx.notify();
             }))
             .child(format!("Sep {:.3} mm ✎", state.separation_mm));

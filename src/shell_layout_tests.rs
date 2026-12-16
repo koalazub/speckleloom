@@ -140,6 +140,18 @@ fn sequenced_discovery(results: Vec<Vec<DiscoveredCamera>>) -> CameraDiscovery {
     }))
 }
 
+struct CountingDiscovery {
+    cameras: Vec<DiscoveredCamera>,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CameraDiscoverySource for CountingDiscovery {
+    fn discover(&self) -> Result<Vec<DiscoveredCamera>, CameraDiscoveryError> {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.cameras.clone())
+    }
+}
+
 fn temp_settings_path() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -252,6 +264,7 @@ fn mount(
             camera_discovery: discovery,
             camera_discovery_task: None,
             camera_usb_event_pending: false,
+            camera_usb_reconcile_pending: false,
             calibrated_recording_deadline: None,
             calibrated_recording_deadline_generation: None,
             recording_preparation_deadline: None,
@@ -902,6 +915,10 @@ async fn mounted_usb_events_refresh_detection_and_clear_the_prompt_on_detach(
     capture.update(window_cx, |view, cx| {
         view.handle_usb_event(UsbEvent::Attached, cx)
     });
+    window_cx
+        .cx
+        .executor()
+        .advance_clock(crate::shell::USB_TOPOLOGY_COALESCE_DELAY);
     window_cx.run_until_parked();
     let detected = capture.read_with(window_cx, |view, _| {
         (
@@ -918,6 +935,10 @@ async fn mounted_usb_events_refresh_detection_and_clear_the_prompt_on_detach(
     capture.update(window_cx, |view, cx| {
         view.handle_usb_event(UsbEvent::Detached, cx)
     });
+    window_cx
+        .cx
+        .executor()
+        .advance_clock(crate::shell::USB_TOPOLOGY_COALESCE_DELAY);
     window_cx.run_until_parked();
     let detached = capture.read_with(window_cx, |view, _| {
         (
@@ -928,6 +949,36 @@ async fn mounted_usb_events_refresh_detection_and_clear_the_prompt_on_detach(
     assert_eq!(detached.0, CameraDiscoveryState::NotFound);
     assert!(detached.1.is_none());
     assert_eq!(supervisor.snapshot().phase, Phase::Running);
+}
+
+#[gpui::test]
+async fn mounted_usb_event_burst_coalesces_into_one_discovery_probe(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let discovery = CameraDiscovery::new(Arc::new(CountingDiscovery {
+        cameras: vec![fixture_camera("Workshop Camera", Some("SN-42"), true)],
+        count: Arc::clone(&probes),
+    }));
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor.clone(), discovery);
+    let _control = supervisor.install_test_control_channel(active_snapshot(Source::Synthetic, 5));
+    for event in [
+        UsbEvent::Attached,
+        UsbEvent::Detached,
+        UsbEvent::Attached,
+        UsbEvent::Detached,
+    ] {
+        capture.update(window_cx, |view, cx| view.handle_usb_event(event, cx));
+    }
+    window_cx
+        .cx
+        .executor()
+        .advance_clock(crate::shell::USB_TOPOLOGY_COALESCE_DELAY);
+    window_cx.run_until_parked();
+    assert_eq!(
+        probes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a USB topology burst must coalesce into one serialized probe"
+    );
 }
 
 #[gpui::test]
