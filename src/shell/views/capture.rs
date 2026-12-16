@@ -303,7 +303,7 @@ impl Render for CaptureWindow {
             .child(title_block)
             .when(recording_live, |row| {
                 row.child(observe_layout(
-                    status_chip(
+                    design_controls::status_chip(
                         "recording-state",
                         recording_status_text.clone(),
                         "A recording is active.",
@@ -314,7 +314,7 @@ impl Render for CaptureWindow {
                     self.layout_observations.clone(),
                 ))
                 .child(observe_layout(
-                    status_chip(
+                    design_controls::status_chip(
                         "recording-elapsed",
                         recording_elapsed_label.clone(),
                         "Elapsed recording time.",
@@ -330,11 +330,11 @@ impl Render for CaptureWindow {
             && matches!(s.phase, Phase::Starting | Phase::Running);
         status_row = status_row.when(open_another_replay_visible, |row| {
             row.child(observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "replace-replay",
                     "Open Another…",
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.open_recording(cx)),
                     !self.close_state.borrow().blocks_actions(),
                 )
@@ -385,11 +385,11 @@ impl Render for CaptureWindow {
             self.layout_observations.clone(),
         );
         let connect_camera = observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "connect-camera",
                 connect_camera_label,
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| this.connect_camera(cx)),
                 connect_camera_enabled,
             )
@@ -430,7 +430,7 @@ impl Render for CaptureWindow {
                         .gap_1()
                         .p_2()
                         .rounded_md()
-                        .border(rems(0.0625))
+                        .border(rems(ui_design::HAIRLINE_REM))
                         .border_color(rgb(p.accent))
                         .bg(rgb(p.inset))
                         .child(
@@ -451,11 +451,11 @@ impl Render for CaptureWindow {
                 ))
             });
         let mut primary_capture = observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "primary-capture",
                 primary_label,
                 p,
-                true,
+                ui_design::ButtonTone::Primary,
                 cx.listener(|this, _, _, cx| this.activate_primary(cx)),
                 primary_enabled,
             )
@@ -496,7 +496,7 @@ impl Render for CaptureWindow {
             && (self.command_state.recording_can_start()
                 || self.command_state.recording_can_stop());
         let mut record_toggle = observe_layout(
-            button_toned(
+            design_controls::control_button_listener(
                 "record-toggle",
                 record_label,
                 p,
@@ -533,11 +533,11 @@ impl Render for CaptureWindow {
             self.layout_observations.clone(),
         );
         let cancel_preparation_toggle = preparation_active.then(|| {
-            button(
+            design_controls::control_button_listener(
                 "cancel-preparation-toggle",
                 "Cancel Setup",
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| this.cancel_recording_preparation(cx)),
                 true,
             )
@@ -550,7 +550,7 @@ impl Render for CaptureWindow {
             && !preparation_active
             && (calibrated_active || self.command_state.recording_can_start());
         let calibrate_toggle = observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "calibrate-toggle",
                 if calibrated_active {
                     "Cancel Calibration"
@@ -558,7 +558,7 @@ impl Render for CaptureWindow {
                     "Calibrate Hot Pixels + Record"
                 },
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| {
                     if this.supervisor.calibrated_recording().is_active() {
                         this.cancel_calibrated_recording(cx)
@@ -575,11 +575,11 @@ impl Render for CaptureWindow {
             self.layout_observations.clone(),
         );
         let rerun_toggle = observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "rerun-toggle",
                 self.command_state.rerun_label(),
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| this.toggle_rerun(cx)),
                 matches!(s.phase, Phase::Running)
                     && self.source_mode.session_source() == Source::Camera
@@ -591,11 +591,11 @@ impl Render for CaptureWindow {
         );
         let rail_open = observe_layout(
             observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "open-recording-rail",
                     ui_design::OPEN_RECORDING_LABEL,
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.open_recording(cx)),
                     actions.open_recording.is_enabled(),
                 )
@@ -613,11 +613,11 @@ impl Render for CaptureWindow {
             self.layout_observations.clone(),
         );
         let replay_restart = observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "replay-from-start",
                 ui_design::REPLAY_FROM_START_LABEL,
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| this.replay_from_start(cx)),
                 actions.replay_restart.is_enabled(),
             )
@@ -643,11 +643,11 @@ impl Render for CaptureWindow {
             self.layout_observations.clone(),
         );
         let focus_toggle = observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "preview-focus-toggle",
                 "Enter Focus View",
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, window, cx| {
                     this.preview_focus_mode = true;
                     this.preview_focus_handle.focus(window, cx);
@@ -662,11 +662,11 @@ impl Render for CaptureWindow {
             self.layout_observations.clone(),
         );
         let focus_exit = observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "preview-focus-exit",
                 "Exit Focus View",
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| {
                     this.preview_focus_mode = false;
                     cx.notify();
@@ -1261,7 +1261,7 @@ impl Render for CaptureWindow {
                         .px(rems(ui_design::SPACE_SM_REM))
                         .py(rems(ui_design::SPACE_SM_REM))
                         .rounded_md()
-                        .border(rems(0.0625))
+                        .border(rems(ui_design::HAIRLINE_REM))
                         .border_color(rgb(p.border).opacity(0.65))
                         .bg(rgb(p.inset))
                         .child(
@@ -2249,7 +2249,7 @@ impl Render for CaptureWindow {
                                                 .py_1()
                                                 .rounded_sm()
                                                 .bg(rgb(p.surface))
-                                                .border(rems(0.0625))
+                                                .border(rems(ui_design::HAIRLINE_REM))
                                                 .border_color(rgb(p.accent))
                                                 .text_size(rems(ui_design::CAPTION_TEXT_REM))
                                                 .line_height(rems(
@@ -2433,7 +2433,7 @@ impl Render for CaptureWindow {
             .gap_2()
             .p_2()
             .rounded_md()
-            .border(rems(0.0625))
+            .border(rems(ui_design::HAIRLINE_REM))
             .border_color(rgb(p.control_border))
             .bg(rgb(p.inset))
             .when(can_name_recording && !pending_name_editing, |row| {
@@ -2695,11 +2695,11 @@ impl Render for CaptureWindow {
             )
         });
         let recording_bench_settings = auto_setup_bench_selected.then(|| {
-            button(
+            design_controls::control_button_listener(
                 "recording-bench-settings",
                 "Bench Preset Settings…",
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| {
                     this.open_settings_group(settings::SettingsGroup::BenchInstruments, cx)
                 }),
@@ -2772,7 +2772,7 @@ impl Render for CaptureWindow {
                 .flatten()
                 .map(|tile| {
                     div()
-                        .flex_basis(rems(7.25))
+                        .flex_basis(rems(ui_design::RECORDING_TOGGLE_TILE_BASIS_REM))
                         .flex_grow(1.0)
                         .min_w_0()
                         .child(tile)
@@ -2843,11 +2843,11 @@ impl Render for CaptureWindow {
         })
         .child(calibrate_toggle.w_full())
         .child(
-            button(
+            design_controls::control_button_listener(
                 "reconnect-all",
                 "Reconnect All",
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| this.reconnect_all_hardware(cx)),
                 reconnect_all_enabled,
             )
@@ -2883,22 +2883,22 @@ impl Render for CaptureWindow {
         .child(
             ui_design::action_row()
                 .child(
-                    button(
+                    design_controls::control_button_listener(
                         "choose-folder",
                         "Change Folder",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.choose_output(cx)),
                         !active,
                     )
                     .flex_1(),
                 )
                 .child(
-                    button(
+                    design_controls::control_button_listener(
                         "open-output-folder",
                         "Open Folder",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.output_folder(cx)),
                         true,
                     )
@@ -2955,11 +2955,11 @@ impl Render for CaptureWindow {
                     })),
             )
             .child(div().w_full().flex().justify_end().child(observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "telemetry-details-toggle",
                     telemetry_details_label(self.show_telemetry_details),
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.toggle_telemetry_details(cx)),
                     true,
                 ),
@@ -3064,7 +3064,7 @@ impl Render for CaptureWindow {
             };
             let retry_enabled = diagnostic.can_retry_camera() && !active;
             let details_toggle = observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "session-error-details-toggle",
                     if self.show_error_details {
                         "Hide Details"
@@ -3072,7 +3072,7 @@ impl Render for CaptureWindow {
                         "Show Details"
                     },
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.toggle_error_details(cx)),
                     true,
                 )
@@ -3083,11 +3083,11 @@ impl Render for CaptureWindow {
                 self.layout_observations.clone(),
             );
             let copy_button = observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "session-error-copy",
                     "Copy Details",
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.copy_session_error_details(cx)),
                     true,
                 ),
@@ -3095,11 +3095,11 @@ impl Render for CaptureWindow {
                 self.layout_observations.clone(),
             );
             let retry_button = observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "session-error-retry",
                     "Retry Camera",
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.retry_camera(cx)),
                     retry_enabled,
                 )
@@ -3141,7 +3141,7 @@ impl Render for CaptureWindow {
                     .id("session-error-details")
                     .w_full()
                     .min_w_0()
-                    .max_h(rems(7.5))
+                    .max_h(rems(ui_design::SESSION_DIAGNOSTICS_MAX_HEIGHT_REM))
                     .font_family(ui_design::METRIC_FONT_FAMILY)
                     .text_size(rems(ui_design::CAPTION_TEXT_REM))
                     .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
@@ -3182,11 +3182,11 @@ impl Render for CaptureWindow {
             piezo_reconnect_enabled(camera_running, recording_busy, actions_blocked);
         let details_toggle = session_details_available.then(|| {
             observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "session-details-toggle",
                     session_details_label(self.show_session_details),
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| {
                         this.show_session_details = !this.show_session_details;
                         cx.notify();
@@ -3201,11 +3201,11 @@ impl Render for CaptureWindow {
         });
         let diagnostics_copy = session_details_available.then(|| {
             observe_layout(
-                button(
+                design_controls::control_button_listener(
                     "session-diagnostics-copy",
                     "Copy Diagnostics",
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)),
                     true,
                 ),
@@ -3240,7 +3240,7 @@ impl Render for CaptureWindow {
                         .id("session-details-text")
                         .w_full()
                         .min_w_0()
-                        .max_h(rems(5.5))
+                        .max_h(rems(ui_design::SESSION_GUIDANCE_MAX_HEIGHT_REM))
                         .whitespace_normal()
                         .text_size(rems(ui_design::CAPTION_TEXT_REM))
                         .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
@@ -3261,7 +3261,7 @@ impl Render for CaptureWindow {
                         .debug_selector(|| "session-technical-details".to_owned())
                         .w_full()
                         .min_w_0()
-                        .max_h(rems(7.5))
+                        .max_h(rems(ui_design::SESSION_DIAGNOSTICS_MAX_HEIGHT_REM))
                         .font_family(ui_design::METRIC_FONT_FAMILY)
                         .text_size(rems(ui_design::CAPTION_TEXT_REM))
                         .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
@@ -3273,14 +3273,16 @@ impl Render for CaptureWindow {
                                 .child(technical_detail_text.clone()),
                         ),
                 ))
-                .child(div().flex().flex_wrap().gap_2().child(button(
-                    "session-details-copy",
-                    "Copy Diagnostics",
-                    p,
-                    false,
-                    cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)),
-                    true,
-                )))
+                .child(div().flex().flex_wrap().gap_2().child(
+                    design_controls::control_button_listener(
+                        "session-details-copy",
+                        "Copy Diagnostics",
+                        p,
+                        ui_design::ButtonTone::Secondary,
+                        cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)),
+                        true,
+                    ),
+                ))
                 .when_some(self.layout_observations.clone(), |details, observations| {
                     details.child(layout_marker("session-details-bounds", observations))
                 })
@@ -3348,11 +3350,11 @@ impl Render for CaptureWindow {
             let lower = problem.message.to_ascii_lowercase();
             if !piezo_alert_visible && lower.contains("piezo") {
                 actions.push(
-                    button(
+                    design_controls::control_button_listener(
                         "diagnostics-reconnect-piezo",
                         "Reconnect Piezo",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.reconnect_piezo(cx)),
                         piezo_reconnect_available,
                     )
@@ -3365,11 +3367,11 @@ impl Render for CaptureWindow {
                     .any(|term| lower.contains(term))
             {
                 actions.push(
-                    button(
+                    design_controls::control_button_listener(
                         "diagnostics-recheck-usb",
                         "Recheck USB",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.recheck_bench_usb(cx)),
                         bench_actions_enabled,
                     )
@@ -3377,11 +3379,11 @@ impl Render for CaptureWindow {
                 );
                 if effective_bench_targets.includes_wavegen() {
                     actions.push(
-                        button(
+                        design_controls::control_button_listener(
                             "diagnostics-apply-wavegen",
                             "Apply Wavegen Settings",
                             p,
-                            false,
+                            ui_design::ButtonTone::Secondary,
                             cx.listener(|this, _, _, cx| {
                                 this.apply_bench_instrument(
                                     native_instruments::BenchInstrumentTargets::WavegenOnly,
@@ -3395,11 +3397,11 @@ impl Render for CaptureWindow {
                 }
                 if effective_bench_targets.includes_scope() {
                     actions.push(
-                        button(
+                        design_controls::control_button_listener(
                             "diagnostics-apply-scope",
                             "Apply Scope Settings",
                             p,
-                            false,
+                            ui_design::ButtonTone::Secondary,
                             cx.listener(|this, _, _, cx| {
                                 this.apply_bench_instrument(
                                     native_instruments::BenchInstrumentTargets::ScopeOnly,
@@ -3454,11 +3456,11 @@ impl Render for CaptureWindow {
             let mut actions = Vec::new();
             if !effective_bench_targets.is_empty() {
                 actions.push(
-                    button(
+                    design_controls::control_button_listener(
                         "diagnostics-recheck-usb",
                         "Recheck USB",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.recheck_bench_usb(cx)),
                         bench_actions_enabled,
                     )
@@ -3466,11 +3468,11 @@ impl Render for CaptureWindow {
                 );
                 if effective_bench_targets.includes_wavegen() {
                     actions.push(
-                        button(
+                        design_controls::control_button_listener(
                             "diagnostics-apply-wavegen",
                             "Apply Wavegen Settings",
                             p,
-                            false,
+                            ui_design::ButtonTone::Secondary,
                             cx.listener(|this, _, _, cx| {
                                 this.apply_bench_instrument(
                                     native_instruments::BenchInstrumentTargets::WavegenOnly,
@@ -3484,11 +3486,11 @@ impl Render for CaptureWindow {
                 }
                 if effective_bench_targets.includes_scope() {
                     actions.push(
-                        button(
+                        design_controls::control_button_listener(
                             "diagnostics-apply-scope",
                             "Apply Scope Settings",
                             p,
-                            false,
+                            ui_design::ButtonTone::Secondary,
                             cx.listener(|this, _, _, cx| {
                                 this.apply_bench_instrument(
                                     native_instruments::BenchInstrumentTargets::ScopeOnly,
@@ -3521,11 +3523,11 @@ impl Render for CaptureWindow {
                 alert,
                 Vec::new(),
                 vec![
-                    button(
+                    design_controls::control_button_listener(
                         "diagnostics-reconnect-piezo",
                         "Reconnect Piezo",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.reconnect_piezo(cx)),
                         piezo_reconnect_available,
                     )
@@ -3547,11 +3549,11 @@ impl Render for CaptureWindow {
                 ),
                 Vec::new(),
                 vec![
-                    button(
+                    design_controls::control_button_listener(
                         "settings-warning-open",
                         "Review Settings",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.show_settings(cx)),
                         true,
                     )
@@ -3584,7 +3586,7 @@ impl Render for CaptureWindow {
                 .gap_1()
                 .p_2()
                 .rounded_md()
-                .border(rems(0.0625))
+                .border(rems(ui_design::HAIRLINE_REM))
                 .border_color(rgb(p.border))
                 .bg(rgb(p.inset))
                 .child(
@@ -3726,13 +3728,14 @@ impl Render for CaptureWindow {
             .min_w_0()
             .text_color(rgb(p.text));
         if layout.rails {
-            left_rail = left_rail
-                .w(px(self.layout_state.width(RailSide::Left)))
-                .min_w(rems(ui_design::RAIL_MIN_WIDTH_REM))
-                .flex_shrink(0.0)
-                .h_full()
-                .min_h_0()
-                .overflow_y_scroll();
+            left_rail = design_controls::nested_y_scroll(
+                left_rail
+                    .w(px(self.layout_state.width(RailSide::Left)))
+                    .min_w(rems(ui_design::RAIL_MIN_WIDTH_REM))
+                    .flex_shrink(0.0)
+                    .h_full()
+                    .min_h_0(),
+            );
         } else {
             left_rail = left_rail.w_full();
         }
@@ -3839,13 +3842,14 @@ impl Render for CaptureWindow {
             .min_w_0()
             .text_color(rgb(p.text));
         if layout.rails {
-            right_rail = right_rail
-                .w(px(self.layout_state.width(RailSide::Right)))
-                .min_w(rems(ui_design::RAIL_MIN_WIDTH_REM))
-                .flex_shrink(0.0)
-                .h_full()
-                .min_h_0()
-                .overflow_y_scroll();
+            right_rail = design_controls::nested_y_scroll(
+                right_rail
+                    .w(px(self.layout_state.width(RailSide::Right)))
+                    .min_w(rems(ui_design::RAIL_MIN_WIDTH_REM))
+                    .flex_shrink(0.0)
+                    .h_full()
+                    .min_h_0(),
+            );
         } else {
             right_rail = right_rail.w_full();
         }
@@ -4156,7 +4160,7 @@ impl Render for CaptureWindow {
                     .child(
                         div()
                             .p_6()
-                            .border(rems(0.125))
+                            .border(rems(ui_design::CONTROL_BORDER_REM))
                             .border_color(rgb(p.accent))
                             .rounded_lg()
                             .bg(rgb(p.surface))

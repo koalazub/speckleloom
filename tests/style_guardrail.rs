@@ -1,17 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const LEGACY_ALLOWLIST: &[(&str, &str)] = &[
-    ("src/context_text_input.rs", "thickness: px(1.)"),
-    ("src/context_text_input.rs", "bounds.size.width - px(3.)"),
-    (
-        "src/context_text_input.rs",
-        "size(px(2.), bounds.size.height)",
-    ),
-    ("src/context_text_input.rs", ".line_height(px(26.))"),
-    ("src/shell/bootstrap.rs", "px(24.)"),
-    ("src/needle_paint.rs", "gpui::rgba(0x0000_0000)"),
-];
+const LEGACY_ALLOWLIST: &[(&str, &str)] = &[];
 
 fn rust_sources(root: &Path) -> Vec<PathBuf> {
     fn visit(directory: &Path, sources: &mut Vec<PathBuf>) {
@@ -72,6 +62,16 @@ fn production_lines(source: &str) -> Vec<(usize, &str)> {
         .collect()
 }
 
+fn numeric_token_value(literal: &str) -> f64 {
+    literal
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || matches!(character, '.' | '_'))
+        .filter(|character| *character != '_')
+        .collect::<String>()
+        .parse::<f64>()
+        .unwrap_or(f64::NAN)
+}
+
 fn numeric_px_violation(line: &str) -> Option<String> {
     let bytes = line.as_bytes();
     let mut start = 0;
@@ -91,15 +91,7 @@ fn numeric_px_violation(line: &str) -> Option<String> {
                 .next()
                 .is_some_and(|character| character.is_ascii_digit())
             {
-                let token = literal
-                    .chars()
-                    .take_while(|character| {
-                        character.is_ascii_digit() || matches!(character, '.' | '_')
-                    })
-                    .filter(|character| *character != '_')
-                    .collect::<String>();
-                let value = token.parse::<f64>().unwrap_or(f64::NAN);
-                if value != 0.0 {
+                if numeric_token_value(literal) != 0.0 {
                     let snippet = line[index..]
                         .split(')')
                         .next()
@@ -115,6 +107,83 @@ fn numeric_px_violation(line: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn literal_rem_rems_violation(line: &str) -> Option<String> {
+    let mut start = 0;
+    while let Some(offset) = line[start..].find("rems(") {
+        let index = start + offset;
+        let preceding = line[..index].chars().next_back();
+        let function_call = preceding.is_none_or(|character| {
+            !character.is_ascii_alphanumeric() && character != '_' && character != '.'
+        });
+        let argument_start = index + 5;
+        if function_call {
+            let argument = line[argument_start..].trim_start();
+            let negative = argument.starts_with('-');
+            let literal = if negative { &argument[1..] } else { argument };
+            if literal
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+                && numeric_token_value(literal) != 0.0
+            {
+                let snippet = line[index..]
+                    .split(')')
+                    .next()
+                    .map(|inner| format!("{inner})"))
+                    .unwrap_or_else(|| "rems(".to_owned());
+                return Some(snippet);
+            }
+        }
+        start = argument_start;
+        if start >= line.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn literal_rem_multiplier_violation(line: &str) -> Option<String> {
+    let mut search = 0;
+    while let Some(offset) = line[search..].find("rem") {
+        let index = search + offset;
+        let preceding = line[..index].chars().next_back();
+        let following = line[index + 3..].chars().next();
+        let standalone = preceding
+            .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_')
+            && following
+                .is_none_or(|character| !character.is_ascii_alphanumeric() && character != '_');
+        if standalone {
+            let rest = line[index + 3..].trim_start();
+            if let Some(after_star) = rest.strip_prefix('*') {
+                let argument = after_star.trim_start();
+                let negative = argument.starts_with('-');
+                let literal = if negative { &argument[1..] } else { argument };
+                if literal
+                    .chars()
+                    .next()
+                    .is_some_and(|character| character.is_ascii_digit())
+                    && numeric_token_value(literal) != 0.0
+                {
+                    let end = line[index..]
+                        .find(|character: char| character == ',' || character == ';')
+                        .map(|offset| index + offset + 1)
+                        .unwrap_or(line.len());
+                    return Some(line[index..end].trim().to_owned());
+                }
+            }
+        }
+        search = index + 3;
+        if search >= line.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn literal_rem_violation(line: &str) -> Option<String> {
+    literal_rem_rems_violation(line).or_else(|| literal_rem_multiplier_violation(line))
 }
 
 fn literal_color_violation(line: &str) -> Option<String> {
@@ -153,6 +222,29 @@ fn literal_color_violation(line: &str) -> Option<String> {
     None
 }
 
+fn named_color_violation(line: &str) -> Option<String> {
+    for constructor in ["white(", "black(", "hsla(", "hsl("] {
+        let mut start = 0;
+        while let Some(offset) = line[start..].find(constructor) {
+            let index = start + offset;
+            let preceded_by_identifier = line[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_alphanumeric() || character == '_');
+            if !preceded_by_identifier {
+                let snippet = line[index..]
+                    .split(')')
+                    .next()
+                    .map(|inner| format!("{inner})"))
+                    .unwrap_or_else(|| constructor.to_owned());
+                return Some(snippet);
+            }
+            start = index + constructor.len();
+        }
+    }
+    None
+}
+
 fn literal_font_violation(line: &str) -> Option<String> {
     let offset = line.find("font_family(")?;
     let argument = line[offset + "font_family(".len()..].trim_start();
@@ -179,7 +271,9 @@ fn app_ui_styles_use_rem_tokens_palette_and_font_tokens() {
         for (line_number, line) in production_lines(&source) {
             for rule in [
                 numeric_px_violation(line),
+                literal_rem_violation(line),
                 literal_color_violation(line),
+                named_color_violation(line),
                 literal_font_violation(line),
             ]
             .into_iter()
@@ -208,4 +302,61 @@ fn app_ui_styles_use_rem_tokens_palette_and_font_tokens() {
             LEGACY_ALLOWLIST[index]
         );
     }
+}
+
+#[test]
+fn guardrail_rejects_literal_style_metrics_and_named_colors() {
+    assert_eq!(
+        numeric_px_violation("    .line_height(px(26.))"),
+        Some("px(26.)".to_owned())
+    );
+    assert_eq!(numeric_px_violation("    .line_height(px(0.))"), None);
+    assert_eq!(
+        numeric_px_violation("    point(px(bounds.origin.x), px(0.))"),
+        None
+    );
+    assert_eq!(
+        literal_rem_violation("    .border(rems(0.0625))"),
+        Some("rems(0.0625)".to_owned())
+    );
+    assert_eq!(
+        literal_rem_violation("    .min_h(rems(2.25))"),
+        Some("rems(2.25)".to_owned())
+    );
+    assert_eq!(
+        literal_rem_violation("    let rail = rem * 0.125;"),
+        Some("rem * 0.125;".to_owned())
+    );
+    assert_eq!(
+        literal_rem_violation("    .border(rems(HAIRLINE_REM))"),
+        None
+    );
+    assert_eq!(literal_rem_violation("    .min_h(rems(0.0))"), None);
+    assert_eq!(
+        literal_rem_violation("    let line = rem * ui_design::NEEDLE_STROKE_WIDTH_REM;"),
+        None
+    );
+    assert_eq!(
+        named_color_violation("    .text_color(white())"),
+        Some("white()".to_owned())
+    );
+    assert_eq!(
+        named_color_violation("    .bg(black())"),
+        Some("black()".to_owned())
+    );
+    assert_eq!(
+        named_color_violation("    .bg(hsla(0.5, 0.5, 0.5, 1.0))"),
+        Some("hsla(0.5, 0.5, 0.5, 1.0)".to_owned())
+    );
+    assert_eq!(named_color_violation("    .bg(transparent_black())"), None);
+    assert_eq!(named_color_violation("    .bg(rgb(palette.inset))"), None);
+    assert_eq!(
+        literal_color_violation("    .bg(gpui::rgba(0x0000_0000))"),
+        Some("rgba(0x0000_0000)".to_owned())
+    );
+    assert_eq!(
+        literal_color_violation("    .bg(rgb(255, 255, 255))"),
+        Some("rgb(255, 255, 255)".to_owned())
+    );
+    assert_eq!(literal_color_violation("    .bg(rgb(palette.inset))"), None);
 }

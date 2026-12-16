@@ -141,11 +141,11 @@ pub(crate) fn bench_piezo_card(
     .child(section_label("PIEZO CONTACT", p))
     .child(status_block(piezo_label, piezo_detail, piezo_color))
     .child(
-        button(
+        design_controls::control_button_listener(
             "reconnect-piezo",
             "Reconnect Piezo",
             p,
-            false,
+            ui_design::ButtonTone::Secondary,
             cx.listener(|this, _, _, cx| this.reconnect_piezo(cx)),
             piezo_enabled,
         )
@@ -162,11 +162,11 @@ pub(crate) fn bench_piezo_card(
         wavegen_status.1,
     ))
     .child(
-        button(
+        design_controls::control_button_listener(
             "bench-apply-wavegen",
             "Apply Wavegen Settings",
             p,
-            false,
+            ui_design::ButtonTone::Secondary,
             cx.listener(|this, _, _, cx| {
                 this.apply_bench_instrument(
                     native_instruments::BenchInstrumentTargets::WavegenOnly,
@@ -188,11 +188,11 @@ pub(crate) fn bench_piezo_card(
         scope_status.1,
     ))
     .child(
-        button(
+        design_controls::control_button_listener(
             "bench-apply-scope",
             "Apply Scope Settings",
             p,
-            false,
+            ui_design::ButtonTone::Secondary,
             cx.listener(|this, _, _, cx| {
                 this.apply_bench_instrument(
                     native_instruments::BenchInstrumentTargets::ScopeOnly,
@@ -205,11 +205,11 @@ pub(crate) fn bench_piezo_card(
         .aria_description(bench_description),
     )
     .child(
-        button(
+        design_controls::control_button_listener(
             "recheck-usb-bench",
             "Recheck USB",
             p,
-            false,
+            ui_design::ButtonTone::Secondary,
             cx.listener(|this, _, _, cx| this.recheck_bench_usb(cx)),
             bench_enabled,
         )

@@ -11,8 +11,9 @@ use crate::ui_design::{
     self, ApparatusHealth, ApparatusStatus, BODY_LINE_HEIGHT_REM, BODY_TEXT_REM,
     CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM, CONTROL_BORDER_REM, HAIRLINE_REM,
     KEYCAP_MIN_HEIGHT_REM, METRIC_FONT_FAMILY, METRIC_STAT_MIN_WIDTH_REM,
-    METRIC_STAT_VALUE_TEXT_REM, Palette, RAIL_CONTROL_GAP_REM, SECTION_LINE_HEIGHT_REM,
-    SECTION_TEXT_REM, SETTINGS_ICON_TILE_SIZE_REM, SPACE_SM_REM, STATUS_DROPLET_DOT_SIZE_REM,
+    METRIC_STAT_VALUE_TEXT_REM, Palette, QUIET_CONTROL_MIN_HEIGHT_REM, RAIL_CONTROL_GAP_REM,
+    SECTION_LINE_HEIGHT_REM, SECTION_TEXT_REM, SETTINGS_ICON_TILE_SIZE_REM, SPACE_SM_REM,
+    STATUS_BADGE_PADDING_X_REM, STATUS_BADGE_PADDING_Y_REM, STATUS_DROPLET_DOT_SIZE_REM,
     STATUS_DROPLET_GAP_REM, STATUS_DROPLET_MIN_HEIGHT_REM, STATUS_DROPLET_PADDING_X_REM,
     STATUS_DROPLET_PADDING_Y_REM, STATUS_DROPLET_POPOVER_GAP_REM,
     STATUS_DROPLET_POPOVER_MAX_WIDTH_REM, STATUS_DROPLET_POPOVER_WIDTH_REM, VALUE_BOX_PADDING_REM,
@@ -238,29 +239,31 @@ pub(crate) fn value_box(
     let text = text.into();
     let debug_id = id.to_string();
     let aria_value = text.clone();
-    div()
-        .id(gpui::ElementId::Name(id))
-        .debug_selector(move || format!("{debug_id}-value"))
-        .role(Role::Label)
-        .aria_label(aria_value.clone())
-        .aria_value(aria_value)
-        .w_full()
-        .min_w_0()
-        .px(rems(VALUE_BOX_PADDING_REM))
-        .py(rems(VALUE_BOX_VERTICAL_PADDING_REM))
-        .border(rems(HAIRLINE_REM))
-        .border_color(rgb(if accented { p.accent } else { p.border }))
-        .rounded_md()
-        .bg(rgb(p.inset))
-        .overflow_x_scroll()
-        .child(
-            div()
-                .whitespace_nowrap()
-                .font_family(METRIC_FONT_FAMILY)
-                .text_size(rems(CAPTION_TEXT_REM))
-                .line_height(rems(CAPTION_LINE_HEIGHT_REM))
-                .child(text),
-        )
+    super::scroll::contain_scroll_propagation(
+        div()
+            .id(gpui::ElementId::Name(id))
+            .debug_selector(move || format!("{debug_id}-value"))
+            .role(Role::Label)
+            .aria_label(aria_value.clone())
+            .aria_value(aria_value)
+            .w_full()
+            .min_w_0()
+            .px(rems(VALUE_BOX_PADDING_REM))
+            .py(rems(VALUE_BOX_VERTICAL_PADDING_REM))
+            .border(rems(HAIRLINE_REM))
+            .border_color(rgb(if accented { p.accent } else { p.border }))
+            .rounded_md()
+            .bg(rgb(p.inset))
+            .overflow_x_scroll()
+            .child(
+                div()
+                    .whitespace_nowrap()
+                    .font_family(METRIC_FONT_FAMILY)
+                    .text_size(rems(CAPTION_TEXT_REM))
+                    .line_height(rems(CAPTION_LINE_HEIGHT_REM))
+                    .child(text),
+            ),
+    )
 }
 
 pub(crate) fn keycap(label: impl Into<SharedString>, highlighted: bool, p: Palette) -> Div {
@@ -316,8 +319,8 @@ pub(crate) fn status_badge(
         .debug_selector(move || id.to_owned())
         .role(Role::Status)
         .flex_none()
-        .px(rems(0.375))
-        .py(rems(0.125))
+        .px(rems(STATUS_BADGE_PADDING_X_REM))
+        .py(rems(STATUS_BADGE_PADDING_Y_REM))
         .rounded_full()
         .bg(rgb(color).opacity(0.14))
         .border(rems(HAIRLINE_REM))
@@ -327,6 +330,33 @@ pub(crate) fn status_badge(
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(color))
         .child(label.into())
+}
+
+pub(crate) fn status_chip(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    color: u32,
+    p: Palette,
+) -> Stateful<Div> {
+    let label = label.into();
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .role(Role::Status)
+        .aria_label(label.clone())
+        .aria_description(description)
+        .min_h(rems(QUIET_CONTROL_MIN_HEIGHT_REM))
+        .px_2()
+        .py_1()
+        .flex()
+        .items_center()
+        .border(rems(HAIRLINE_REM))
+        .border_color(rgb(color))
+        .rounded_md()
+        .bg(rgb(p.inset))
+        .text_color(rgb(color))
+        .child(label)
 }
 
 pub(crate) fn row_divider(p: Palette) -> Div {

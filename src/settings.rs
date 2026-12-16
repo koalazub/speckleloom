@@ -1148,20 +1148,21 @@ impl Render for SettingsWindow {
                 let mut body = Vec::new();
                 if recovery_details_expanded {
                     body.push(
-                        div()
-                            .id("settings-recovery-details")
-                            .debug_selector(|| "settings-recovery-details".to_owned())
-                            .role(Role::Label)
-                            .w_full()
-                            .min_w_0()
-                            .max_h(rems(crate::ui_design::RECOVERY_DETAILS_MAX_HEIGHT_REM))
-                            .overflow_y_scroll()
-                            .font_family(crate::ui_design::METRIC_FONT_FAMILY)
-                            .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-                            .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
-                            .text_color(rgb(p.secondary))
-                            .child(warning)
-                            .into_any_element(),
+                        crate::design_controls::nested_y_scroll(
+                            div()
+                                .id("settings-recovery-details")
+                                .debug_selector(|| "settings-recovery-details".to_owned())
+                                .role(Role::Label)
+                                .w_full()
+                                .min_w_0()
+                                .max_h(rems(crate::ui_design::RECOVERY_DETAILS_MAX_HEIGHT_REM))
+                                .font_family(crate::ui_design::METRIC_FONT_FAMILY)
+                                .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                                .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
+                                .text_color(rgb(p.secondary))
+                                .child(warning),
+                        )
+                        .into_any_element(),
                     );
                 }
                 let actions = vec![
@@ -1526,10 +1527,6 @@ impl Render for SettingsWindow {
                                     .min_w_0()
                                     .px_3()
                                     .py_2()
-                                    .rounded_md()
-                                    .border(rems(crate::ui_design::HAIRLINE_REM))
-                                    .border_color(rgb(if capturing { p.accent } else { p.border }))
-                                    .bg(rgb(p.inset))
                                     .child(
                                         crate::ui_design::single_line(action.label())
                                             .flex_1()

@@ -288,13 +288,14 @@ fn detail_row(row: TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div> 
             .text_align(TextAlign::Right)
             .text_color(rgb(palette.text))
             .child(row.value),
-        TelemetryRowKind::Text => value
-            .text_size(rems(CAPTION_TEXT_REM))
-            .max_h(rems(TELEMETRY_DETAIL_TEXT_MAX_HEIGHT_REM))
-            .overflow_y_scroll()
-            .line_height(rems(CAPTION_LINE_HEIGHT_REM))
-            .text_color(rgb(palette.text))
-            .child(row.value),
+        TelemetryRowKind::Text => crate::design_controls::nested_y_scroll(
+            value
+                .text_size(rems(CAPTION_TEXT_REM))
+                .max_h(rems(TELEMETRY_DETAIL_TEXT_MAX_HEIGHT_REM))
+                .line_height(rems(CAPTION_LINE_HEIGHT_REM))
+                .text_color(rgb(palette.text))
+                .child(row.value),
+        ),
     };
     div()
         .id(gpui::ElementId::Name(

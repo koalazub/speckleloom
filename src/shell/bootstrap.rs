@@ -260,11 +260,15 @@ pub(crate) fn run() {
                         let text: SharedString = "Prophesee Capture".into();
                         let line = window.text_system().shape_line(
                             text.clone(),
-                            px(24.),
+                            rems(ui_design::TEXT_DIAGNOSTIC_FONT_SIZE_REM)
+                                .to_pixels(window.rem_size()),
                             &[TextRun {
                                 len: text.len(),
                                 font: font(ui_design::SYSTEM_FONT_FAMILY),
-                                color: white(),
+                                color: rgb(
+                                    ui_design::Palette::for_appearance(window.appearance()).text,
+                                )
+                                .into(),
                                 ..Default::default()
                             }],
                             None,

@@ -1,13 +1,14 @@
 use gpui::prelude::*;
 use gpui::{
-    App, ClickEvent, Context, Div, ElementId, FontWeight, Role, SharedString, Stateful, Window,
-    div, rems, rgb,
+    App, ClickEvent, Context, Div, ElementId, FontWeight, IntoElement, Render, Role, SharedString,
+    Stateful, Window, div, rems, rgb,
 };
 
 use crate::ui_design::{
     BODY_LINE_HEIGHT_REM, BODY_TEXT_REM, ButtonTone, CAPTION_LINE_HEIGHT_REM, CAPTION_TEXT_REM,
     COMPACT_CONTROL_PADDING_REM, CONTROL_BORDER_REM, CONTROL_HORIZONTAL_PADDING_REM,
-    CONTROL_MIN_HEIGHT_REM, HAIRLINE_REM, PRIMARY_CONTROL_MIN_HEIGHT_REM, Palette,
+    CONTROL_MIN_HEIGHT_REM, HAIRLINE_REM, ICON_BUTTON_MIN_SIZE_REM, PRIMARY_CONTROL_MIN_HEIGHT_REM,
+    Palette, SECTION_LINE_HEIGHT_REM, SECTION_TEXT_REM,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,7 +267,7 @@ pub(crate) fn control_button_element(spec: ControlButtonElementSpec, p: Palette)
             BODY_LINE_HEIGHT_REM
         }))
         .font_weight(FontWeight::MEDIUM)
-        .child(label);
+        .child(super::surface::single_line(label));
     if let Some(description) = description {
         button = button.aria_description(description);
     }
@@ -342,6 +343,89 @@ pub(crate) fn bind_control_activation(
             activate(event, window, cx);
         }
     })
+}
+
+pub(crate) fn control_button_listener(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    palette: Palette,
+    tone: ButtonTone,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    enabled: bool,
+) -> Stateful<Div> {
+    let spec = ControlButtonElementSpec::new(id, label, tone).enabled(enabled);
+    bind_control_activation(
+        control_button_element(spec, palette).justify_start(),
+        enabled,
+        click,
+    )
+}
+
+struct TooltipText {
+    label: &'static str,
+    palette: Palette,
+}
+
+impl Render for TooltipText {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border(rems(HAIRLINE_REM))
+            .border_color(rgb(self.palette.border))
+            .bg(rgb(self.palette.inset))
+            .text_size(rems(CAPTION_TEXT_REM))
+            .line_height(rems(CAPTION_LINE_HEIGHT_REM))
+            .text_color(rgb(self.palette.text))
+            .child(self.label)
+    }
+}
+
+pub(crate) fn icon_button(
+    id: &'static str,
+    label: &'static str,
+    glyph: &'static str,
+    p: Palette,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    enabled: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_string())
+        .tab_index(0)
+        .tab_stop(enabled)
+        .role(Role::Button)
+        .aria_label(label)
+        .tooltip(move |window, cx| {
+            let palette = Palette::for_appearance(window.appearance());
+            cx.new(|_| TooltipText { label, palette }).into()
+        })
+        .aria_keyshortcuts("Enter Space")
+        .focus_visible(|style| style.border_color(rgb(p.accent)))
+        .min_w(rems(ICON_BUTTON_MIN_SIZE_REM))
+        .min_h(rems(ICON_BUTTON_MIN_SIZE_REM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border(rems(HAIRLINE_REM))
+        .border_color(rgb(p.control_border))
+        .bg(rgb(p.surface))
+        .text_color(rgb(p.text))
+        .text_size(rems(SECTION_TEXT_REM))
+        .line_height(rems(SECTION_LINE_HEIGHT_REM))
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(|style| style.border_color(rgb(p.accent)))
+        })
+        .child(glyph)
+        .on_click(move |event, window, cx| {
+            if enabled {
+                click(event, window, cx);
+            }
+        })
 }
 
 pub(crate) fn control_button_with_reason<V: 'static>(

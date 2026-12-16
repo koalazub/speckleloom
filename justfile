@@ -82,7 +82,9 @@ error-guardrails:
     ast-grep test --config sgconfig.yml --skip-snapshot-tests
     nu --no-config-file tools/error-guardrails.nu check
 
-check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail
+
+style-guardrail: (rust-test-target "prophesee-gpui" "style_guardrail")
 
 check: check-fast rust-clippy research-clippy test research-test package
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.bundle' 'path:{{justfile_directory()}}#checks.aarch64-darwin.installer'

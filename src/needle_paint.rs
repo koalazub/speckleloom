@@ -3,7 +3,7 @@ use gpui::{Animation, Bounds, Pixels, Window, point, px, rgb, size};
 use crate::needle_model::{
     AppliedWaveform, LVDT_HISTORY_CAPACITY, LimitProximity, WaveformSource, needle_position_mm,
 };
-use crate::ui_design::Palette;
+use crate::ui_design::{self, Palette};
 
 use super::needle_plot::{
     CalibrationGraphState, CombinedPlotState, MechanicsGeometry, NeedlePaintState, PlotRect,
@@ -46,7 +46,7 @@ fn paint_rect(
         gpui::Corners::all(px(radius)),
         color,
         gpui::Edges::all(px(0.)),
-        gpui::rgba(0x0000_0000),
+        gpui::transparent_black(),
         gpui::BorderStyle::Solid,
     ));
 }
@@ -116,7 +116,7 @@ fn paint_dashed_horizontal(
 }
 
 fn paint_grid(window: &mut Window, plot: PlotRect, p: Palette, rem: f32) {
-    let line_width = (rem * 0.04).max(1.0);
+    let line_width = (rem * ui_design::NEEDLE_GRID_LINE_WIDTH_REM).max(1.0);
     for index in 0..=4 {
         let fraction = index as f32 / 4.0;
         paint_rect(
@@ -191,7 +191,7 @@ pub(crate) fn paint_needle_mechanism(
     let range = state.usable_range;
     let x_for_mm = |mm: f64| geometry.x_for_mm(mm, range);
     let rail_color = limit_color(state.proximity, p);
-    let rail_width = (rem * 0.125).max(1.0);
+    let rail_width = (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.0);
     let rail_top = origin_y + height * 0.14;
     let rail_bottom = origin_y + height * 0.9;
     for limit_mm in [range.min_mm, range.max_mm] {
@@ -202,8 +202,8 @@ pub(crate) fn paint_needle_mechanism(
             rail_top,
             rail_bottom,
             rail_width,
-            rem * 0.5,
-            rem * 0.25,
+            rem * ui_design::NEEDLE_RAIL_DASH_REM,
+            rem * ui_design::NEEDLE_RAIL_DASH_GAP_REM,
             rgb(rail_color).opacity(0.85),
         );
     }
@@ -212,22 +212,24 @@ pub(crate) fn paint_needle_mechanism(
         zero_x,
         rail_top,
         rail_bottom,
-        (rem * 0.0625).max(1.0),
-        rem * 0.25,
-        rem * 0.2,
+        (rem * ui_design::HAIRLINE_REM).max(1.0),
+        rem * ui_design::NEEDLE_ZERO_LINE_DASH_REM,
+        rem * ui_design::NEEDLE_ZERO_LINE_DASH_GAP_REM,
         rgb(p.secondary).opacity(0.75),
     );
     let mut membrane_points = [(0.0_f32, 0.0_f32); 25];
     for (index, slot) in membrane_points.iter_mut().enumerate() {
         let fraction = index as f32 / 24.0;
         let y = origin_y + height * 0.12 + fraction * height * 0.78;
-        let wobble = (fraction * std::f32::consts::TAU * 2.4).sin() * rem * 0.14;
+        let wobble = (fraction * std::f32::consts::TAU * 2.4).sin()
+            * rem
+            * ui_design::NEEDLE_MEMBRANE_WOBBLE_REM;
         *slot = (zero_x + wobble, y);
     }
     paint_polyline(
         window,
         &membrane_points,
-        (rem * 0.25).max(2.0),
+        (rem * ui_design::NEEDLE_MEMBRANE_STROKE_WIDTH_REM).max(2.0),
         rgb(p.success).opacity(0.55),
     );
     let body_height = half_height * 0.66;
@@ -239,16 +241,16 @@ pub(crate) fn paint_needle_mechanism(
         body_width,
         body_height,
         rgb(p.surface),
-        rem * 0.25,
+        rem * ui_design::NEEDLE_BODY_RADIUS_REM,
     );
     paint_rect(
         window,
         body_left,
         body_top,
         body_width,
-        (rem * 0.125).max(1.0),
+        (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.0),
         rgb(p.border).opacity(0.8),
-        rem * 0.05,
+        rem * ui_design::NEEDLE_BODY_CAP_RADIUS_REM,
     );
     for index in 0..5 {
         let band_fraction = (index as f32 + 0.7) / 6.0;
@@ -257,11 +259,11 @@ pub(crate) fn paint_needle_mechanism(
         paint_rect(
             window,
             band_x - band_width / 2.0,
-            body_top + rem * 0.25,
+            body_top + rem * ui_design::NEEDLE_BAND_INSET_REM,
             band_width,
-            body_height - rem * 0.5,
+            body_height - rem * ui_design::NEEDLE_BAND_VERTICAL_INSET_REM,
             rgb(p.accent).opacity(0.32),
-            rem * 0.1,
+            rem * ui_design::NEEDLE_BAND_RADIUS_REM,
         );
     }
     let animated_mm = if state.motion.has_mm_travel() {
@@ -275,9 +277,9 @@ pub(crate) fn paint_needle_mechanism(
     } else {
         zero_x
     };
-    let ball_radius = (half_height * 0.07).max(rem * 0.3);
+    let ball_radius = (half_height * 0.07).max(rem * ui_design::NEEDLE_BALL_MIN_RADIUS_REM);
     let shaft_height = half_height * 0.16;
-    let shaft_start = body_right - rem * 0.25;
+    let shaft_start = body_right - rem * ui_design::NEEDLE_SHAFT_OVERLAP_REM;
     let shaft_end = (tip_x - ball_radius * 0.8).max(body_right);
     paint_rect(
         window,
@@ -342,7 +344,7 @@ pub(crate) fn paint_needle_mechanism(
             let x_ext = x_for_mm(extension);
             let x_ret = x_for_mm(retraction);
             let marker_y = center_y - half_height * 0.62;
-            let marker_width = (rem * 0.09).max(1.0);
+            let marker_width = (rem * ui_design::NEEDLE_FINE_STROKE_WIDTH_REM).max(1.0);
             paint_rect(
                 window,
                 x_ret.min(x_ext),
@@ -359,15 +361,15 @@ pub(crate) fn paint_needle_mechanism(
         let target_alpha = if state.target_dragging { 1.0 } else { 0.78 };
         paint_rect(
             window,
-            target_x - (rem * 0.0625).max(1.0) / 2.0,
+            target_x - (rem * ui_design::HAIRLINE_REM).max(1.0) / 2.0,
             rail_top,
-            (rem * 0.0625).max(1.0),
+            (rem * ui_design::HAIRLINE_REM).max(1.0),
             rail_bottom - rail_top,
             rgb(p.accent).opacity(0.32),
             0.0,
         );
-        let handle_width = (rem * 0.28).max(4.0);
-        let handle_height = (half_height * 0.18).max(rem * 0.45);
+        let handle_width = (rem * ui_design::NEEDLE_HANDLE_WIDTH_REM).max(4.0);
+        let handle_height = (half_height * 0.18).max(rem * ui_design::NEEDLE_HANDLE_MIN_HEIGHT_REM);
         let handle_y = center_y + half_height * 0.46;
         paint_rect(
             window,
@@ -382,11 +384,11 @@ pub(crate) fn paint_needle_mechanism(
             window,
             target_x,
             handle_y,
-            (rem * 0.13).max(2.0),
+            (rem * ui_design::NEEDLE_HANDLE_DOT_MIN_RADIUS_REM).max(2.0),
             rgb(p.on_accent).opacity(0.95),
         );
     }
-    let marker_radius = (rem * 0.16).max(1.5);
+    let marker_radius = (rem * ui_design::NEEDLE_MARKER_MIN_RADIUS_REM).max(1.5);
     let marker_x = if state.motion.has_mm_travel() {
         x_for_mm(animated_mm)
     } else {
@@ -424,16 +426,21 @@ pub(crate) fn paint_combined_plot(
         WaveformSource::ScpiReadback => rgb(p.accent),
         WaveformSource::SavedPreset => rgb(p.accent).opacity(0.6),
     };
-    paint_polyline(window, &drive_points, (rem * 0.125).max(1.5), drive_color);
+    paint_polyline(
+        window,
+        &drive_points,
+        (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
+        drive_color,
+    );
     let playhead_x = plot.x(phase);
     paint_dashed_vertical(
         window,
         playhead_x,
         plot.top,
         plot.top + plot.height,
-        (rem * 0.0625).max(1.0),
-        rem * 0.35,
-        rem * 0.2,
+        (rem * ui_design::HAIRLINE_REM).max(1.0),
+        rem * ui_design::NEEDLE_PLAYHEAD_DASH_REM,
+        rem * ui_design::NEEDLE_PLAYHEAD_DASH_GAP_REM,
         rgb(p.accent).opacity(0.55),
     );
     let playhead_voltage = state
@@ -443,7 +450,7 @@ pub(crate) fn paint_combined_plot(
         window,
         playhead_x,
         drive_axis.y(plot, playhead_voltage),
-        rem * 0.18,
+        rem * ui_design::NEEDLE_DOT_RADIUS_REM,
         rgb(p.accent),
     );
     let (lvdt_min, lvdt_max) = state
@@ -461,9 +468,9 @@ pub(crate) fn paint_combined_plot(
                 plot.left,
                 plot.left + plot.width,
                 lvdt_axis.y(plot, value),
-                (rem * 0.0625).max(1.0),
-                rem * 0.3,
-                rem * 0.25,
+                (rem * ui_design::HAIRLINE_REM).max(1.0),
+                rem * ui_design::NEEDLE_THRESHOLD_DASH_REM,
+                rem * ui_design::NEEDLE_THRESHOLD_DASH_GAP_REM,
                 color,
             );
         }
@@ -477,12 +484,18 @@ pub(crate) fn paint_combined_plot(
         paint_polyline(
             window,
             &lvdt_points[..trace.len()],
-            (rem * 0.125).max(1.5),
+            (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
             rgb(p.success),
         );
     }
     if let Some(&(x, y)) = lvdt_points[..trace.len()].last() {
-        paint_disc(window, x, y, rem * 0.2, rgb(p.success));
+        paint_disc(
+            window,
+            x,
+            y,
+            rem * ui_design::NEEDLE_TRACE_END_RADIUS_REM,
+            rgb(p.success),
+        );
     }
     if let Some(voltage) = state.motion.raw_mean_voltage_v() {
         let current_value = match state.calibration.as_ref() {
@@ -497,9 +510,9 @@ pub(crate) fn paint_combined_plot(
                 plot.left,
                 plot.left + plot.width,
                 lvdt_axis.y(plot, value),
-                (rem * 0.0625).max(1.0),
-                rem * 0.2,
-                rem * 0.2,
+                (rem * ui_design::HAIRLINE_REM).max(1.0),
+                rem * ui_design::NEEDLE_CURRENT_VALUE_DASH_REM,
+                rem * ui_design::NEEDLE_CURRENT_VALUE_DASH_GAP_REM,
                 rgb(p.success).opacity(0.6),
             );
         }
@@ -520,15 +533,20 @@ pub(crate) fn paint_drive_plot(
     let axis = ValueAxis::new(min, max);
     let mut points = [(0.0_f32, 0.0_f32); 97];
     fill_waveform_trace(waveform, window_seconds, plot, axis, &mut points);
-    paint_polyline(window, &points, (rem * 0.125).max(1.5), rgb(p.accent));
+    paint_polyline(
+        window,
+        &points,
+        (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
+        rgb(p.accent),
+    );
     paint_dashed_horizontal(
         window,
         plot.left,
         plot.left + plot.width,
         axis.y(plot, waveform.offset_v),
-        (rem * 0.0625).max(1.0),
-        rem * 0.3,
-        rem * 0.25,
+        (rem * ui_design::HAIRLINE_REM).max(1.0),
+        rem * ui_design::NEEDLE_THRESHOLD_DASH_REM,
+        rem * ui_design::NEEDLE_THRESHOLD_DASH_GAP_REM,
         rgb(p.secondary).opacity(0.5),
     );
     let playhead_x = plot.x(phase);
@@ -537,9 +555,9 @@ pub(crate) fn paint_drive_plot(
         playhead_x,
         plot.top,
         plot.top + plot.height,
-        (rem * 0.0625).max(1.0),
-        rem * 0.35,
-        rem * 0.2,
+        (rem * ui_design::HAIRLINE_REM).max(1.0),
+        rem * ui_design::NEEDLE_PLAYHEAD_DASH_REM,
+        rem * ui_design::NEEDLE_PLAYHEAD_DASH_GAP_REM,
         rgb(p.accent).opacity(0.55),
     );
     let value = waveform.value_at_time_v(f64::from(phase) * window_seconds);
@@ -547,7 +565,7 @@ pub(crate) fn paint_drive_plot(
         window,
         playhead_x,
         axis.y(plot, value),
-        rem * 0.18,
+        rem * ui_design::NEEDLE_DOT_RADIUS_REM,
         rgb(p.accent),
     );
 }
@@ -576,9 +594,9 @@ pub(crate) fn paint_lvdt_plot(
                 plot.left,
                 plot.left + plot.width,
                 axis.y(plot, value),
-                (rem * 0.0625).max(1.0),
-                rem * 0.3,
-                rem * 0.25,
+                (rem * ui_design::HAIRLINE_REM).max(1.0),
+                rem * ui_design::NEEDLE_THRESHOLD_DASH_REM,
+                rem * ui_design::NEEDLE_THRESHOLD_DASH_GAP_REM,
                 color,
             );
         }
@@ -592,12 +610,18 @@ pub(crate) fn paint_lvdt_plot(
         paint_polyline(
             window,
             &points[..trace.len()],
-            (rem * 0.125).max(1.5),
+            (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
             rgb(p.success),
         );
     }
     if let Some(&(x, y)) = points[..trace.len()].last() {
-        paint_disc(window, x, y, rem * 0.2, rgb(p.success));
+        paint_disc(
+            window,
+            x,
+            y,
+            rem * ui_design::NEEDLE_TRACE_END_RADIUS_REM,
+            rgb(p.success),
+        );
     }
     let playhead_x = plot.x(phase);
     paint_dashed_vertical(
@@ -605,9 +629,9 @@ pub(crate) fn paint_lvdt_plot(
         playhead_x,
         plot.top,
         plot.top + plot.height,
-        (rem * 0.0625).max(1.0),
-        rem * 0.35,
-        rem * 0.2,
+        (rem * ui_design::HAIRLINE_REM).max(1.0),
+        rem * ui_design::NEEDLE_PLAYHEAD_DASH_REM,
+        rem * ui_design::NEEDLE_PLAYHEAD_DASH_GAP_REM,
         rgb(p.success).opacity(0.45),
     );
 }
@@ -641,9 +665,9 @@ pub(crate) fn paint_calibration_graph(
                 x_for(limit),
                 plot.top,
                 plot.top + plot.height,
-                (rem * 0.09).max(1.0),
-                rem * 0.3,
-                rem * 0.2,
+                (rem * ui_design::NEEDLE_FINE_STROKE_WIDTH_REM).max(1.0),
+                rem * ui_design::NEEDLE_CALIBRATION_DASH_REM,
+                rem * ui_design::NEEDLE_CALIBRATION_DASH_GAP_REM,
                 rgb(p.accent).opacity(0.6),
             );
         }
@@ -653,9 +677,9 @@ pub(crate) fn paint_calibration_graph(
         x_for(0.0),
         plot.top,
         plot.top + plot.height,
-        (rem * 0.0625).max(1.0),
-        rem * 0.3,
-        rem * 0.2,
+        (rem * ui_design::HAIRLINE_REM).max(1.0),
+        rem * ui_design::NEEDLE_CALIBRATION_DASH_REM,
+        rem * ui_design::NEEDLE_CALIBRATION_DASH_GAP_REM,
         rgb(p.secondary).opacity(0.7),
     );
     for limit in [state.limits.min_mm, state.limits.max_mm] {
@@ -664,9 +688,9 @@ pub(crate) fn paint_calibration_graph(
             x_for(limit),
             plot.top,
             plot.top + plot.height,
-            (rem * 0.09).max(1.0),
-            rem * 0.4,
-            rem * 0.2,
+            (rem * ui_design::NEEDLE_FINE_STROKE_WIDTH_REM).max(1.0),
+            rem * ui_design::NEEDLE_CALIBRATION_LIMIT_DASH_REM,
+            rem * ui_design::NEEDLE_CALIBRATION_LIMIT_DASH_GAP_REM,
             rgb(p.warning).opacity(0.4),
         );
     }
@@ -677,7 +701,7 @@ pub(crate) fn paint_calibration_graph(
                 (x_for(point_a.position_mm), y_for(point_a.voltage_v)),
                 (x_for(point_b.position_mm), y_for(point_b.voltage_v)),
             ],
-            (rem * 0.09).max(1.0),
+            (rem * ui_design::NEEDLE_FINE_STROKE_WIDTH_REM).max(1.0),
             rgb(p.accent).opacity(0.4),
         );
     }
@@ -691,7 +715,7 @@ pub(crate) fn paint_calibration_graph(
         paint_polyline(
             window,
             &points,
-            (rem * 0.09).max(1.0),
+            (rem * ui_design::NEEDLE_FINE_STROKE_WIDTH_REM).max(1.0),
             rgb(p.accent).opacity(if state.calibration.is_some() {
                 0.55
             } else {
@@ -706,12 +730,17 @@ pub(crate) fn paint_calibration_graph(
             (x_for(start.0), y_for(start.1)),
             (x_for(end.0), y_for(end.1)),
         ];
-        paint_polyline(window, &points, (rem * 0.125).max(1.5), rgb(p.success));
+        paint_polyline(
+            window,
+            &points,
+            (rem * ui_design::NEEDLE_STROKE_WIDTH_REM).max(1.5),
+            rgb(p.success),
+        );
         paint_disc(
             window,
             x_for(0.0),
             y_for(calibration.zero_voltage_v),
-            rem * 0.18,
+            rem * ui_design::NEEDLE_DOT_RADIUS_REM,
             rgb(p.success),
         );
     }
@@ -721,16 +750,16 @@ pub(crate) fn paint_calibration_graph(
             plot.left,
             plot.left + plot.width,
             y_for(voltage),
-            (rem * 0.0625).max(1.0),
-            rem * 0.25,
-            rem * 0.2,
+            (rem * ui_design::HAIRLINE_REM).max(1.0),
+            rem * ui_design::NEEDLE_CALIBRATION_LIVE_DASH_REM,
+            rem * ui_design::NEEDLE_CALIBRATION_LIVE_DASH_GAP_REM,
             rgb(p.accent).opacity(0.55),
         );
         paint_disc(
             window,
-            plot.left + plot.width - rem * 0.25,
+            plot.left + plot.width - rem * ui_design::NEEDLE_LIVE_MARKER_INSET_REM,
             y_for(voltage),
-            rem * 0.16,
+            rem * ui_design::NEEDLE_LIVE_DOT_RADIUS_REM,
             rgb(p.accent),
         );
     }
@@ -740,7 +769,7 @@ pub(crate) fn paint_calibration_graph(
                 window,
                 x_for(point.position_mm),
                 y_for(point.voltage_v),
-                rem * 0.22,
+                rem * ui_design::NEEDLE_CALIBRATION_POINT_RADIUS_REM,
                 rgb(color),
             );
         }

@@ -1,6 +1,10 @@
 mod text_input_model;
 
-use crate::ui_design::{FONT_SIZE_REM, PRIMARY_CONTROL_MIN_HEIGHT_REM, Palette};
+use crate::ui_design::{
+    CONTEXT_INPUT_CARET_GUTTER_REM, CONTEXT_INPUT_CARET_WIDTH_REM, CONTEXT_INPUT_LINE_HEIGHT_REM,
+    CONTEXT_INPUT_UNDERLINE_THICKNESS_REM, CONTROL_BORDER_REM, FONT_SIZE_REM,
+    PRIMARY_CONTROL_MIN_HEIGHT_REM, Palette,
+};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
@@ -564,7 +568,8 @@ impl Element for InputText {
                     len: marked.end - marked.start,
                     underline: Some(UnderlineStyle {
                         color: Some(run.color),
-                        thickness: px(1.),
+                        thickness: rems(CONTEXT_INPUT_UNDERLINE_THICKNESS_REM)
+                            .to_pixels(window.rem_size()),
                         wavy: false,
                     }),
                     ..run.clone()
@@ -587,7 +592,9 @@ impl Element for InputText {
             None,
         );
         let caret_x = line.x_for_index(buffer.cursor());
-        let available = (bounds.size.width - px(3.)).max(px(0.));
+        let available = (bounds.size.width
+            - rems(CONTEXT_INPUT_CARET_GUTTER_REM).to_pixels(window.rem_size()))
+        .max(px(0.));
         let offset = input
             .geometry
             .horizontal_offset
@@ -614,7 +621,10 @@ impl Element for InputText {
             selection,
             caret: Bounds::new(
                 point(origin.x + caret_x, bounds.top()),
-                size(px(2.), bounds.size.height),
+                size(
+                    rems(CONTEXT_INPUT_CARET_WIDTH_REM).to_pixels(window.rem_size()),
+                    bounds.size.height,
+                ),
             ),
             palette,
             offset,
@@ -696,7 +706,7 @@ impl Render for ContextTextInput {
             .min_h(rems(PRIMARY_CONTROL_MIN_HEIGHT_REM))
             .px_2()
             .py_0()
-            .border(rems(0.125))
+            .border(rems(CONTROL_BORDER_REM))
             .rounded_md()
             .border_color(rgb(if self.error.is_some() {
                 palette.danger
@@ -711,7 +721,7 @@ impl Render for ContextTextInput {
             }))
             .text_color(rgb(palette.text))
             .text_size(rems(FONT_SIZE_REM))
-            .line_height(px(26.))
+            .line_height(rems(CONTEXT_INPUT_LINE_HEIGHT_REM))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))

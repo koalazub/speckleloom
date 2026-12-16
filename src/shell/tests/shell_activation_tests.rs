@@ -1,6 +1,5 @@
-use super::{
-    app_menu, button, replay_loop_presentation, replay_loop_toggle, source_choice, ui_design,
-};
+use super::{app_menu, replay_loop_presentation, replay_loop_toggle, source_choice, ui_design};
+use crate::design_controls::control_button_listener;
 use gpui::{
     Context, Entity, FocusHandle, Focusable, InteractiveElement, KeyDownEvent, KeyUpEvent,
     Keystroke, Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
@@ -60,11 +59,11 @@ impl Render for ActivationFixture {
             .flex()
             .flex_col()
             .gap_2()
-            .child(button(
+            .child(control_button_listener(
                 "primary-capture",
                 "Start Camera Preview",
                 palette,
-                true,
+                ui_design::ButtonTone::Primary,
                 move |_, _, _| primary.set(primary.get() + 1),
                 true,
             ))
@@ -80,11 +79,11 @@ impl Render for ActivationFixture {
             .child(replay_loop_toggle(false, true, palette, move |_, _, _| {
                 replay_loop.set(replay_loop.get() + 1);
             }))
-            .child(button(
+            .child(control_button_listener(
                 "disabled-capture",
                 "Stop Preview",
                 palette,
-                false,
+                ui_design::ButtonTone::Secondary,
                 move |_, _, _| disabled.set(disabled.get() + 1),
                 false,
             ))

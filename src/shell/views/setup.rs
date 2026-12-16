@@ -17,11 +17,11 @@ pub(crate) fn setup_card(
     let hardware_detail = discovery.hardware_detail();
     let hardware_color = hardware_state.color(p);
     let camera_controls = observe_layout(
-        button(
+        design_controls::control_button_listener(
             "camera-controls",
             "Camera Controls",
             p,
-            false,
+            ui_design::ButtonTone::Secondary,
             cx.listener(|this, _, _, cx| this.show_camera_controls(cx)),
             true,
         )
@@ -84,11 +84,11 @@ pub(crate) fn setup_card(
                 ),
         )
         .child(observe_layout(
-            button(
+            design_controls::control_button_listener(
                 "refresh-devices",
                 "Recheck Camera",
                 p,
-                false,
+                ui_design::ButtonTone::Secondary,
                 cx.listener(|this, _, _, cx| this.refresh(cx)),
                 !active,
             )
@@ -148,11 +148,11 @@ pub(crate) fn setup_card(
                         .child(quiet_caption("Attached to next MCAP", p)),
                 )
                 .child(observe_layout(
-                    button(
+                    design_controls::control_button_listener(
                         "recording-context",
                         "Edit Recording Context",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.open_recording_context(cx)),
                         !capture.close_state.borrow().blocks_actions(),
                     )
@@ -183,11 +183,11 @@ pub(crate) fn setup_card(
                         .child(quiet_caption("Read-only MCAP replay", p)),
                 )
                 .child(observe_layout(
-                    button(
+                    design_controls::control_button_listener(
                         "recording-provenance",
                         "Inspect Recording File",
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.choose_recording_provenance(cx)),
                         !capture.close_state.borrow().blocks_actions(),
                     )
@@ -198,11 +198,11 @@ pub(crate) fn setup_card(
         )
         .when(capture.provenance.is_inspecting(), |setup| {
             setup.child(
-                button(
+                design_controls::control_button_listener(
                     "cancel-provenance-inspection",
                     "Cancel Inspection",
                     p,
-                    false,
+                    ui_design::ButtonTone::Secondary,
                     cx.listener(|this, _, _, cx| this.cancel_provenance_inspection(cx)),
                     true,
                 )

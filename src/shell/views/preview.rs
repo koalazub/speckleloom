@@ -97,11 +97,15 @@ impl CaptureWindow {
                     .items_center()
                     .gap_1()
                     .child(
-                        button(
+                        design_controls::control_button_listener(
                             "centre-view-events",
                             "Events",
                             p,
-                            self.centre_view == CentreView::Events,
+                            if self.centre_view == CentreView::Events {
+                                ui_design::ButtonTone::Primary
+                            } else {
+                                ui_design::ButtonTone::Secondary
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.set_centre_view(CentreView::Events);
                                 cx.notify();
@@ -118,11 +122,15 @@ impl CaptureWindow {
                         ),
                     )
                     .child(
-                        button(
+                        design_controls::control_button_listener(
                             "centre-view-split",
                             "Split",
                             p,
-                            self.centre_view == CentreView::Split,
+                            if self.centre_view == CentreView::Split {
+                                ui_design::ButtonTone::Primary
+                            } else {
+                                ui_design::ButtonTone::Secondary
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.set_centre_view(CentreView::Split);
                                 cx.notify();
@@ -133,11 +141,15 @@ impl CaptureWindow {
                         .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM)),
                     )
                     .child(
-                        button(
+                        design_controls::control_button_listener(
                             "centre-view-piezo",
                             "Contact",
                             p,
-                            self.centre_view == CentreView::Piezo,
+                            if self.centre_view == CentreView::Piezo {
+                                ui_design::ButtonTone::Primary
+                            } else {
+                                ui_design::ButtonTone::Secondary
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.set_centre_view(CentreView::Piezo);
                                 cx.notify();
@@ -154,11 +166,15 @@ impl CaptureWindow {
                         ),
                     )
                     .child(
-                        button(
+                        design_controls::control_button_listener(
                             "centre-view-needle",
                             "Needle",
                             p,
-                            self.centre_view == CentreView::Needle,
+                            if self.centre_view == CentreView::Needle {
+                                ui_design::ButtonTone::Primary
+                            } else {
+                                ui_design::ButtonTone::Secondary
+                            },
                             cx.listener(|this, _, _, cx| {
                                 this.set_centre_view(CentreView::Needle);
                                 cx.notify();
@@ -202,11 +218,11 @@ impl CaptureWindow {
             .when(
                 self.source_mode.session_source() != Source::Replay,
                 |footer| {
-                    footer.child(button(
+                    footer.child(design_controls::control_button_listener(
                         "toggle-preview",
                         self.command_state.preview_label(),
                         p,
-                        false,
+                        ui_design::ButtonTone::Secondary,
                         cx.listener(|this, _, _, cx| this.toggle_preview(cx)),
                         matches!(s.phase, Phase::Running)
                             && self.command_state.preview_action_available(),

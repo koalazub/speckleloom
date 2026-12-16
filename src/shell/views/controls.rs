@@ -20,33 +20,6 @@ pub(crate) fn quiet_caption(text: impl IntoElement, p: ui_design::Palette) -> Di
         .child(text)
 }
 
-pub(crate) fn status_chip(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    description: impl Into<SharedString>,
-    color: u32,
-    p: ui_design::Palette,
-) -> Stateful<Div> {
-    let label = label.into();
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .role(Role::Status)
-        .aria_label(label.clone())
-        .aria_description(description)
-        .min_h(rems(ui_design::QUIET_CONTROL_MIN_HEIGHT_REM))
-        .px_2()
-        .py_1()
-        .flex()
-        .items_center()
-        .border(rems(0.0625))
-        .border_color(rgb(color))
-        .rounded_md()
-        .bg(rgb(p.inset))
-        .text_color(rgb(color))
-        .child(label)
-}
-
 pub(crate) fn layout_marker(
     name: &'static str,
     observations: LayoutObservations,
@@ -104,18 +77,29 @@ pub(crate) fn source_choice(
     enabled: bool,
     click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    button(id, label, p, selected, click, enabled)
-        .role(Role::RadioButton)
-        .aria_description(description)
-        .aria_keyshortcuts("Enter Space")
-        .w_full()
-        .min_w_0()
-        .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
-        .aria_toggled(if selected {
-            gpui::Toggled::True
+    design_controls::control_button_listener(
+        id,
+        label,
+        p,
+        if selected {
+            ui_design::ButtonTone::Primary
         } else {
-            gpui::Toggled::False
-        })
+            ui_design::ButtonTone::Secondary
+        },
+        click,
+        enabled,
+    )
+    .role(Role::RadioButton)
+    .aria_description(description)
+    .aria_keyshortcuts("Enter Space")
+    .w_full()
+    .min_w_0()
+    .min_h(rems(ui_design::CONTROL_MIN_HEIGHT_REM))
+    .aria_toggled(if selected {
+        gpui::Toggled::True
+    } else {
+        gpui::Toggled::False
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +141,7 @@ pub(crate) fn replay_loop_toggle(
         .flex_none()
         .items_center()
         .rounded_md()
-        .border(rems(0.125))
+        .border(rems(ui_design::CONTROL_BORDER_REM))
         .border_color(rgb(if !enabled {
             p.disabled
         } else if checked {
@@ -288,8 +272,8 @@ pub(crate) fn split_handle(
             div()
                 .absolute()
                 .top_3()
-                .left(rems(-0.4375))
-                .child(icon_button(
+                .left(rems(-ui_design::RAIL_COLLAPSE_CONTROL_OFFSET_REM))
+                .child(design_controls::icon_button(
                     collapse_id,
                     side.collapse_label(),
                     side.collapse_glyph(),
@@ -340,10 +324,10 @@ pub(crate) fn collapsed_rail(
         .items_center()
         .pt_3()
         .bg(rgb(p.surface))
-        .border(rems(0.0625))
+        .border(rems(ui_design::HAIRLINE_REM))
         .border_color(rgb(p.border))
         .rounded_md()
-        .child(icon_button(
+        .child(design_controls::icon_button(
             button_id,
             side.expand_label(),
             side.expand_glyph(),
@@ -351,174 +335,4 @@ pub(crate) fn collapsed_rail(
             click,
             true,
         ))
-}
-
-pub(crate) struct TooltipText {
-    label: &'static str,
-    palette: ui_design::Palette,
-}
-
-impl Render for TooltipText {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
-        div()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .border(rems(0.0625))
-            .border_color(rgb(self.palette.border))
-            .bg(rgb(self.palette.inset))
-            .text_size(rems(ui_design::CAPTION_TEXT_REM))
-            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-            .text_color(rgb(self.palette.text))
-            .child(self.label)
-    }
-}
-
-pub(crate) fn icon_button(
-    id: &'static str,
-    label: &'static str,
-    glyph: &'static str,
-    p: ui_design::Palette,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    enabled: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .tab_index(0)
-        .tab_stop(enabled)
-        .role(Role::Button)
-        .aria_label(label)
-        .tooltip(move |window, cx| {
-            let palette = ui_design::Palette::for_appearance(window.appearance());
-            cx.new(|_| TooltipText { label, palette }).into()
-        })
-        .aria_keyshortcuts("Enter Space")
-        .focus_visible(|style| style.border_color(rgb(p.accent)))
-        .min_w(rems(ui_design::ICON_BUTTON_MIN_SIZE_REM))
-        .min_h(rems(ui_design::ICON_BUTTON_MIN_SIZE_REM))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .border(rems(0.0625))
-        .border_color(rgb(p.control_border))
-        .bg(rgb(p.surface))
-        .text_color(rgb(p.text))
-        .text_size(rems(ui_design::SECTION_TEXT_REM))
-        .line_height(rems(ui_design::SECTION_LINE_HEIGHT_REM))
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.border_color(rgb(p.accent)))
-        })
-        .child(glyph)
-        .on_click(move |event, window, cx| {
-            if enabled {
-                click(event, window, cx);
-            }
-        })
-}
-
-pub(crate) fn button(
-    id: &'static str,
-    label: &'static str,
-    p: ui_design::Palette,
-    primary: bool,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    enabled: bool,
-) -> Stateful<Div> {
-    button_toned(
-        id,
-        label,
-        p,
-        if primary {
-            ui_design::ButtonTone::Primary
-        } else {
-            ui_design::ButtonTone::Secondary
-        },
-        click,
-        enabled,
-    )
-}
-
-pub(crate) fn button_toned(
-    id: &'static str,
-    label: &'static str,
-    p: ui_design::Palette,
-    tone: ui_design::ButtonTone,
-    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    enabled: bool,
-) -> Stateful<Div> {
-    let (background, foreground) = if !enabled {
-        (p.disabled, p.disabled_text)
-    } else {
-        match tone {
-            ui_design::ButtonTone::Primary => (p.accent, p.on_accent),
-            ui_design::ButtonTone::Secondary => (p.surface, p.text),
-            ui_design::ButtonTone::Danger => (p.danger, p.on_danger),
-        }
-    };
-    let focus_color = match tone {
-        ui_design::ButtonTone::Primary => p.on_accent,
-        ui_design::ButtonTone::Secondary => p.accent,
-        ui_design::ButtonTone::Danger => p.on_danger,
-    };
-    let emphasized = matches!(
-        tone,
-        ui_design::ButtonTone::Primary | ui_design::ButtonTone::Danger
-    );
-    div()
-        .id(id)
-        .debug_selector(move || id.to_string())
-        .tab_index(0)
-        .tab_stop(enabled)
-        .role(Role::Button)
-        .aria_label(label)
-        .aria_keyshortcuts("Enter Space")
-        .focus_visible(|style| style.border_color(rgb(focus_color)))
-        .min_h(rems(if emphasized {
-            ui_design::PRIMARY_CONTROL_MIN_HEIGHT_REM
-        } else {
-            ui_design::CONTROL_MIN_HEIGHT_REM
-        }))
-        .px_3()
-        .py_0()
-        .flex()
-        .flex_none()
-        .items_center()
-        .rounded_md()
-        .border(rems(0.125))
-        .border_color(rgb(if emphasized && enabled {
-            match tone {
-                ui_design::ButtonTone::Primary => p.accent,
-                ui_design::ButtonTone::Danger => p.danger,
-                ui_design::ButtonTone::Secondary => p.control_border,
-            }
-        } else {
-            p.control_border
-        }))
-        .bg(rgb(background))
-        .text_color(rgb(foreground))
-        .text_size(rems(ui_design::BODY_TEXT_REM))
-        .line_height(rems(ui_design::BODY_LINE_HEIGHT_REM))
-        .font_weight(FontWeight::MEDIUM)
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.border_color(rgb(p.accent)))
-        })
-        .child(
-            div()
-                .min_w(rems(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label),
-        )
-        .on_click(move |event, window, cx| {
-            if enabled {
-                click(event, window, cx);
-            }
-        })
 }

@@ -169,6 +169,11 @@ impl CaptureWindow {
                 window.focus(&focus_handle, cx);
                 cx.notify();
             }))
-            .child(div().w(rems(36.0)).flex_none().child(pane))
+            .child(
+                div()
+                    .w(rems(ui_design::COMMAND_PALETTE_WIDTH_REM))
+                    .flex_none()
+                    .child(pane),
+            )
     }
 }
