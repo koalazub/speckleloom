@@ -170,6 +170,114 @@ pub enum CameraConnectScope {
     Auto,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppLifecycleActivity {
+    Running,
+    Closing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingActivity {
+    Inactive,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayActivity {
+    Inactive,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewActivity {
+    Inactive,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaySelection {
+    Empty,
+    Loaded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraActivity {
+    pub lifecycle: AppLifecycleActivity,
+    pub recording: RecordingActivity,
+    pub replay: ReplayActivity,
+    pub preview: PreviewActivity,
+    pub replay_selection: ReplaySelection,
+}
+
+impl Default for CameraActivity {
+    fn default() -> Self {
+        Self {
+            lifecycle: AppLifecycleActivity::Running,
+            recording: RecordingActivity::Inactive,
+            replay: ReplayActivity::Inactive,
+            preview: PreviewActivity::Inactive,
+            replay_selection: ReplaySelection::Empty,
+        }
+    }
+}
+
+impl CameraActivity {
+    pub fn from_boundary_flags(
+        closing: bool,
+        recording_active: bool,
+        replay_active: bool,
+        preview_session: bool,
+        replay_loaded: bool,
+    ) -> Self {
+        Self {
+            lifecycle: if closing {
+                AppLifecycleActivity::Closing
+            } else {
+                AppLifecycleActivity::Running
+            },
+            recording: if recording_active {
+                RecordingActivity::Active
+            } else {
+                RecordingActivity::Inactive
+            },
+            replay: if replay_active {
+                ReplayActivity::Active
+            } else {
+                ReplayActivity::Inactive
+            },
+            preview: if preview_session {
+                PreviewActivity::Active
+            } else {
+                PreviewActivity::Inactive
+            },
+            replay_selection: if replay_loaded {
+                ReplaySelection::Loaded
+            } else {
+                ReplaySelection::Empty
+            },
+        }
+    }
+
+    pub fn availability(self) -> CameraAvailability {
+        match self.lifecycle {
+            AppLifecycleActivity::Closing => CameraAvailability::Closing,
+            AppLifecycleActivity::Running => match self.recording {
+                RecordingActivity::Active => CameraAvailability::Recording,
+                RecordingActivity::Inactive => match self.replay {
+                    ReplayActivity::Active => CameraAvailability::ReplayActive,
+                    ReplayActivity::Inactive => match self.preview {
+                        PreviewActivity::Active => CameraAvailability::PreviewSession,
+                        PreviewActivity::Inactive => match self.replay_selection {
+                            ReplaySelection::Loaded => CameraAvailability::ReplayLoaded,
+                            ReplaySelection::Empty => CameraAvailability::Available,
+                        },
+                    },
+                },
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CameraAvailability {
     Closing,
@@ -189,19 +297,14 @@ impl CameraAvailability {
         preview_session: bool,
         replay_loaded: bool,
     ) -> Self {
-        if closing {
-            Self::Closing
-        } else if recording_active {
-            Self::Recording
-        } else if replay_active {
-            Self::ReplayActive
-        } else if preview_session {
-            Self::PreviewSession
-        } else if replay_loaded {
-            Self::ReplayLoaded
-        } else {
-            Self::Available
-        }
+        CameraActivity::from_boundary_flags(
+            closing,
+            recording_active,
+            replay_active,
+            preview_session,
+            replay_loaded,
+        )
+        .availability()
     }
 
     pub fn busy_reason(self, scope: CameraConnectScope) -> Option<CameraBusyReason> {
@@ -309,15 +412,32 @@ pub enum AutoConnectDecision {
     Idle,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum AutoConnectState {
+    #[default]
+    Idle,
+    Attempted(CameraIdentity),
+    Prompted(CameraAttachNotice),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CameraAutoConnect {
-    attempted: Option<CameraIdentity>,
-    prompt: Option<CameraAttachNotice>,
+    state: AutoConnectState,
 }
 
 impl CameraAutoConnect {
     pub fn prompt(&self) -> Option<&CameraAttachNotice> {
-        self.prompt.as_ref()
+        match &self.state {
+            AutoConnectState::Prompted(notice) => Some(notice),
+            AutoConnectState::Idle | AutoConnectState::Attempted(_) => None,
+        }
+    }
+
+    fn attempted(&self) -> Option<&CameraIdentity> {
+        match &self.state {
+            AutoConnectState::Attempted(identity) => Some(identity),
+            AutoConnectState::Idle | AutoConnectState::Prompted(_) => None,
+        }
     }
 
     pub fn update(
@@ -330,58 +450,57 @@ impl CameraAutoConnect {
                 return AutoConnectDecision::Idle;
             }
             CameraDiscoveryState::Failed(_) => {
-                self.prompt = None;
+                if matches!(self.state, AutoConnectState::Prompted(_)) {
+                    self.state = AutoConnectState::Idle;
+                }
                 return AutoConnectDecision::Idle;
             }
             CameraDiscoveryState::NotFound => {
-                self.attempted = None;
-                self.prompt = None;
+                self.state = AutoConnectState::Idle;
                 return AutoConnectDecision::Idle;
             }
             CameraDiscoveryState::Detected(_) => {}
         }
         let supported = state.supported_cameras();
         if supported.is_empty() {
-            self.attempted = None;
-            self.prompt = None;
+            self.state = AutoConnectState::Idle;
             return AutoConnectDecision::Idle;
         }
-        if self.attempted.as_ref().is_some_and(|attempted| {
+        if self.attempted().is_some_and(|attempted| {
             !supported
                 .iter()
                 .any(|camera| camera.identity() == *attempted)
         }) {
-            self.attempted = None;
+            self.state = AutoConnectState::Idle;
         }
         if supported.len() > 1 {
-            self.prompt = None;
+            if matches!(self.state, AutoConnectState::Prompted(_)) {
+                self.state = AutoConnectState::Idle;
+            }
             return AutoConnectDecision::Multiple {
                 supported_count: supported.len(),
             };
         }
         let camera = supported[0].clone();
-        if self.attempted.as_ref() == Some(&camera.identity()) {
-            self.prompt = None;
+        if self.attempted() == Some(&camera.identity()) {
+            self.state = AutoConnectState::Attempted(camera.identity());
             return AutoConnectDecision::Idle;
         }
         if let Some(reason) = availability.busy_reason(CameraConnectScope::Auto) {
             let notice = CameraAttachNotice { camera, reason };
-            self.prompt = Some(notice.clone());
+            self.state = AutoConnectState::Prompted(notice.clone());
             return AutoConnectDecision::Prompt(notice);
         }
-        self.attempted = Some(camera.identity());
-        self.prompt = None;
+        self.state = AutoConnectState::Attempted(camera.identity());
         AutoConnectDecision::Connect(camera)
     }
 
     pub fn mark_connected(&mut self, identity: CameraIdentity) {
-        self.attempted = Some(identity);
-        self.prompt = None;
+        self.state = AutoConnectState::Attempted(identity);
     }
 
     pub fn clear(&mut self) {
-        self.attempted = None;
-        self.prompt = None;
+        self.state = AutoConnectState::Idle;
     }
 }
 
@@ -398,12 +517,41 @@ impl CameraDiscoverySource for CameraCatalogSource {
     }
 }
 
+enum DiscoveryLifecycle {
+    Idle,
+    Searching {
+        generation: u64,
+    },
+    Cancelled {
+        last_generation: u64,
+    },
+    Finished {
+        state: CameraDiscoveryState,
+        last_generation: u64,
+    },
+}
+
+impl DiscoveryLifecycle {
+    fn last_generation(&self) -> u64 {
+        match self {
+            Self::Idle => 0,
+            Self::Searching { generation } => *generation,
+            Self::Cancelled { last_generation }
+            | Self::Finished {
+                last_generation, ..
+            } => *last_generation,
+        }
+    }
+}
+
 pub struct CameraDiscovery {
     source: Arc<dyn CameraDiscoverySource>,
-    state: CameraDiscoveryState,
-    generation: u64,
+    lifecycle: DiscoveryLifecycle,
     auto_connect: CameraAutoConnect,
 }
+
+static UNKNOWN_DISCOVERY_STATE: CameraDiscoveryState = CameraDiscoveryState::Unknown;
+static SEARCHING_DISCOVERY_STATE: CameraDiscoveryState = CameraDiscoveryState::Searching;
 
 impl CameraDiscovery {
     pub fn catalog() -> Self {
@@ -413,8 +561,7 @@ impl CameraDiscovery {
     pub fn new(source: Arc<dyn CameraDiscoverySource>) -> Self {
         Self {
             source,
-            state: CameraDiscoveryState::Unknown,
-            generation: 0,
+            lifecycle: DiscoveryLifecycle::Idle,
             auto_connect: CameraAutoConnect::default(),
         }
     }
@@ -424,13 +571,24 @@ impl CameraDiscovery {
     }
 
     pub fn state(&self) -> &CameraDiscoveryState {
-        &self.state
+        match &self.lifecycle {
+            DiscoveryLifecycle::Idle | DiscoveryLifecycle::Cancelled { .. } => {
+                &UNKNOWN_DISCOVERY_STATE
+            }
+            DiscoveryLifecycle::Searching { .. } => &SEARCHING_DISCOVERY_STATE,
+            DiscoveryLifecycle::Finished { state, .. } => state,
+        }
     }
 
     pub fn begin_search(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.state = CameraDiscoveryState::Searching;
-        self.generation
+        let Some(generation) = self.lifecycle.last_generation().checked_add(1) else {
+            self.lifecycle = DiscoveryLifecycle::Cancelled {
+                last_generation: u64::MAX,
+            };
+            return u64::MAX;
+        };
+        self.lifecycle = DiscoveryLifecycle::Searching { generation };
+        generation
     }
 
     pub fn finish(
@@ -438,19 +596,30 @@ impl CameraDiscovery {
         generation: u64,
         result: Result<Vec<DiscoveredCamera>, CameraDiscoveryError>,
     ) -> bool {
-        if generation != self.generation {
+        let DiscoveryLifecycle::Searching {
+            generation: active_generation,
+        } = self.lifecycle
+        else {
+            return false;
+        };
+        if generation != active_generation {
             return false;
         }
-        self.state = match result {
+        let state = match result {
             Ok(cameras) if cameras.is_empty() => CameraDiscoveryState::NotFound,
             Ok(cameras) => CameraDiscoveryState::Detected(cameras),
             Err(error) => CameraDiscoveryState::Failed(error.to_string()),
+        };
+        self.lifecycle = DiscoveryLifecycle::Finished {
+            state,
+            last_generation: active_generation,
         };
         true
     }
 
     pub fn cancel(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        let last_generation = self.lifecycle.last_generation().saturating_add(1);
+        self.lifecycle = DiscoveryLifecycle::Cancelled { last_generation };
         self.auto_connect.clear();
     }
 
@@ -459,11 +628,20 @@ impl CameraDiscovery {
     }
 
     pub fn update_auto_connect(&mut self, availability: CameraAvailability) -> AutoConnectDecision {
-        self.auto_connect.update(&self.state, availability)
+        let state = self.state().clone();
+        self.auto_connect.update(&state, availability)
     }
 
     pub fn mark_active_identity(&mut self, identity: CameraIdentity) {
         self.auto_connect.mark_connected(identity);
+    }
+
+    #[cfg(test)]
+    fn force_last_generation_for_test(&mut self, last_generation: u64) {
+        self.lifecycle = DiscoveryLifecycle::Finished {
+            state: CameraDiscoveryState::Unknown,
+            last_generation,
+        };
     }
 }
 
@@ -809,7 +987,7 @@ mod tests {
             ),
             AutoConnectDecision::Idle
         );
-        assert_eq!(auto_connect.attempted.as_ref(), Some(&attached.identity()));
+        assert_eq!(auto_connect.attempted(), Some(&attached.identity()));
         assert_eq!(
             auto_connect.update(
                 &CameraDiscoveryState::Failed("USB enumeration failed".into()),
@@ -817,7 +995,7 @@ mod tests {
             ),
             AutoConnectDecision::Idle
         );
-        assert_eq!(auto_connect.attempted.as_ref(), Some(&attached.identity()));
+        assert_eq!(auto_connect.attempted(), Some(&attached.identity()));
         assert_eq!(
             auto_connect.update(&detected(vec![attached]), CameraAvailability::default()),
             AutoConnectDecision::Idle
@@ -859,7 +1037,72 @@ mod tests {
         );
         let cancelled = discovery.begin_search();
         discovery.cancel();
+        assert_eq!(discovery.state(), &CameraDiscoveryState::Unknown);
+        assert!(!discovery.state().is_searching());
         assert!(!discovery.finish(cancelled, Ok(Vec::new())));
+    }
+
+    #[test]
+    fn camera_activity_typed_model_preserves_availability_priority() {
+        let activity = CameraActivity {
+            lifecycle: AppLifecycleActivity::Closing,
+            recording: RecordingActivity::Active,
+            replay: ReplayActivity::Active,
+            preview: PreviewActivity::Active,
+            replay_selection: ReplaySelection::Loaded,
+        };
+        assert_eq!(activity.availability(), CameraAvailability::Closing);
+        let activity = CameraActivity {
+            lifecycle: AppLifecycleActivity::Running,
+            ..activity
+        };
+        assert_eq!(activity.availability(), CameraAvailability::Recording);
+        let activity = CameraActivity {
+            recording: RecordingActivity::Inactive,
+            ..activity
+        };
+        assert_eq!(activity.availability(), CameraAvailability::ReplayActive);
+        let activity = CameraActivity {
+            replay: ReplayActivity::Inactive,
+            ..activity
+        };
+        assert_eq!(activity.availability(), CameraAvailability::PreviewSession);
+        let activity = CameraActivity {
+            preview: PreviewActivity::Inactive,
+            ..activity
+        };
+        assert_eq!(activity.availability(), CameraAvailability::ReplayLoaded);
+        let activity = CameraActivity {
+            replay_selection: ReplaySelection::Empty,
+            ..activity
+        };
+        assert_eq!(activity.availability(), CameraAvailability::Available);
+    }
+
+    #[test]
+    fn discovery_generation_exhaustion_is_rejected_without_wrapping() {
+        let mut discovery = CameraDiscovery::new(Arc::new(FixedSource(Vec::new())));
+        discovery.force_last_generation_for_test(u64::MAX);
+        assert_eq!(discovery.begin_search(), u64::MAX);
+        assert!(!discovery.state().is_searching());
+        assert!(!discovery.finish(u64::MAX, Ok(Vec::new())));
+    }
+
+    #[test]
+    fn cancel_clears_auto_connect_prompt_and_rejects_late_completion() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut discovery = CameraDiscovery::new(Arc::new(FixedSource(vec![attached.clone()])));
+        let first = discovery.begin_search();
+        assert!(discovery.finish(first, Ok(vec![attached])));
+        assert!(matches!(
+            discovery.update_auto_connect(CameraAvailability::PreviewSession),
+            AutoConnectDecision::Prompt(_)
+        ));
+        assert!(discovery.auto_connect_prompt().is_some());
+        let second = discovery.begin_search();
+        discovery.cancel();
+        assert!(discovery.auto_connect_prompt().is_none());
+        assert!(!discovery.finish(second, Ok(Vec::new())));
     }
 
     #[test]

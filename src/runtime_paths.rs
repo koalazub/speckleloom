@@ -19,20 +19,66 @@ pub(crate) fn resources_for(executable: &Path) -> Option<PathBuf> {
     }
 }
 
-pub fn rerun_app() -> PathBuf {
-    if let Some(resources) = std::env::current_exe()
-        .ok()
-        .and_then(|executable| resources_for(&executable))
-    {
-        let bundled = resources.join("Rerun.app");
-        if bundled.is_dir() {
-            return bundled;
-        }
-    }
-    std::env::var_os("PROPHESEE_RERUN_APP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
+fn bundled_rerun_app(executable: &Path, is_directory: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let bundled = resources_for(executable)?.join("Rerun.app");
+    is_directory(&bundled).then_some(bundled)
+}
+
+fn configured_rerun_app(configured: Option<std::ffi::OsString>) -> PathBuf {
+    configured.map_or_else(
+        || {
             PathBuf::from(SOURCE_ROOT)
                 .join("result/Applications/Prophesee Capture.app/Contents/Resources/Rerun.app")
-        })
+        },
+        PathBuf::from,
+    )
+}
+
+pub fn rerun_app() -> PathBuf {
+    let executable = std::env::current_exe().ok();
+    if let Some(bundled) = executable
+        .as_deref()
+        .and_then(|executable| bundled_rerun_app(executable, |path| path.is_dir()))
+    {
+        return bundled;
+    }
+    configured_rerun_app(std::env::var_os("PROPHESEE_RERUN_APP"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bundled_rerun_app, configured_rerun_app, resources_for};
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+    };
+
+    #[test]
+    fn bundled_rerun_app_follows_relocated_bundle_resources() {
+        let executable = Path::new("/Applications/Moved Capture.app/Contents/MacOS/prophesee-gpui");
+        assert_eq!(
+            bundled_rerun_app(executable, |path| {
+                path == Path::new("/Applications/Moved Capture.app/Contents/Resources/Rerun.app")
+            }),
+            Some(PathBuf::from(
+                "/Applications/Moved Capture.app/Contents/Resources/Rerun.app"
+            ))
+        );
+        assert_eq!(bundled_rerun_app(executable, |_| false), None);
+        assert_eq!(
+            resources_for(executable),
+            Some(PathBuf::from(
+                "/Applications/Moved Capture.app/Contents/Resources"
+            ))
+        );
+    }
+
+    #[test]
+    fn configured_rerun_app_prefers_the_explicit_override() {
+        assert_eq!(
+            configured_rerun_app(Some(OsString::from("/custom/Rerun.app"))),
+            PathBuf::from("/custom/Rerun.app")
+        );
+        assert!(configured_rerun_app(None).ends_with("Rerun.app"));
+    }
 }

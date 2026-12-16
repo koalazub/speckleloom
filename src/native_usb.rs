@@ -19,6 +19,46 @@ impl UsbEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsbWatcherInstall {
+    Installed,
+    AlreadyInstalled,
+    NotMainThread,
+    NotificationPortFailure,
+    NotificationFailure,
+    Unknown(i32),
+}
+
+impl UsbWatcherInstall {
+    fn from_code(code: i32) -> Self {
+        match code {
+            appkit_contract::USB_INSTALL_INSTALLED => Self::Installed,
+            appkit_contract::USB_INSTALL_ALREADY_INSTALLED => Self::AlreadyInstalled,
+            appkit_contract::USB_INSTALL_NOT_MAIN_THREAD => Self::NotMainThread,
+            appkit_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE => Self::NotificationPortFailure,
+            appkit_contract::USB_INSTALL_NOTIFICATION_FAILURE => Self::NotificationFailure,
+            other => Self::Unknown(other),
+        }
+    }
+
+    fn into_result(self) -> Result<(), String> {
+        match self {
+            Self::Installed => Ok(()),
+            Self::AlreadyInstalled => Err("native USB watcher is already installed".into()),
+            Self::NotMainThread => Err("native USB watcher requires the main thread".into()),
+            Self::NotificationPortFailure => {
+                Err("native USB watcher could not create an IOKit notification port".into())
+            }
+            Self::NotificationFailure => {
+                Err("native USB watcher could not install IOKit USB notifications".into())
+            }
+            Self::Unknown(status) => Err(format!(
+                "native USB watcher could not install: status {status}"
+            )),
+        }
+    }
+}
+
 unsafe extern "C" {
     fn prophesee_appkit_install_usb_watcher(callback: extern "C" fn(i32)) -> i32;
     fn prophesee_appkit_remove_usb_watcher() -> i32;
@@ -45,27 +85,14 @@ pub(super) fn install(app: AsyncApp, capture: WeakEntity<CaptureWindow>) -> Resu
         Ok(())
     })?;
     let status = unsafe { prophesee_appkit_install_usb_watcher(usb_event) };
-    if status == appkit_contract::USB_INSTALL_INSTALLED {
+    let outcome = UsbWatcherInstall::from_code(status).into_result();
+    if outcome.is_ok() {
         return Ok(());
     }
     HOOK.with(|slot| {
         slot.borrow_mut().take();
     });
-    Err(match status {
-        appkit_contract::USB_INSTALL_ALREADY_INSTALLED => {
-            "native USB watcher is already installed".into()
-        }
-        appkit_contract::USB_INSTALL_NOT_MAIN_THREAD => {
-            "native USB watcher requires the main thread".into()
-        }
-        appkit_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE => {
-            "native USB watcher could not create an IOKit notification port".into()
-        }
-        appkit_contract::USB_INSTALL_NOTIFICATION_FAILURE => {
-            "native USB watcher could not install IOKit USB notifications".into()
-        }
-        other => format!("native USB watcher could not install: status {other}"),
-    })
+    outcome
 }
 
 pub(super) fn remove() {
@@ -101,7 +128,7 @@ extern "C" fn usb_event(code: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{UsbEvent, appkit_contract};
+    use super::{UsbEvent, UsbWatcherInstall, appkit_contract};
 
     #[test]
     fn bridge_event_codes_match_attach_and_detach() {
@@ -138,5 +165,19 @@ mod tests {
         assert_eq!(appkit_contract::USB_INSTALL_NOT_MAIN_THREAD, 2);
         assert_eq!(appkit_contract::USB_INSTALL_NOTIFICATION_PORT_FAILURE, 3);
         assert_eq!(appkit_contract::USB_INSTALL_NOTIFICATION_FAILURE, 4);
+        assert_eq!(
+            UsbWatcherInstall::from_code(0),
+            UsbWatcherInstall::Installed
+        );
+        assert!(UsbWatcherInstall::from_code(0).into_result().is_ok());
+        assert_eq!(
+            UsbWatcherInstall::from_code(4),
+            UsbWatcherInstall::NotificationFailure
+        );
+        assert_eq!(
+            UsbWatcherInstall::from_code(9),
+            UsbWatcherInstall::Unknown(9)
+        );
+        assert!(UsbWatcherInstall::from_code(9).into_result().is_err());
     }
 }

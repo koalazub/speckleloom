@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc;
 
 fn fixture_batch(count: usize) -> Arc<NativeBatch> {
     Arc::new(NativeBatch {

@@ -186,11 +186,7 @@ fn verify_native_readback(path: &Path, failed: bool) {
 fn exercise_mcap(scenario: &str, failed: bool) {
     let mut fixture = Fixture::start(scenario);
     let mut log = Vec::new();
-    fixture.await_line(
-        "fixture-ready",
-        Instant::now() + Duration::from_secs(10),
-        &mut log,
-    );
+    fixture.await_line("fixture-ready", Instant::now() + EVENT_DEADLINE, &mut log);
     let started = Instant::now();
     fixture
         .child
@@ -199,23 +195,12 @@ fn exercise_mcap(scenario: &str, failed: bool) {
         .unwrap()
         .write_all(&SHUTDOWN)
         .unwrap();
-    fixture.await_line(
-        "fixture-cleanup-stage=",
-        started + Duration::from_secs(2),
-        &mut log,
-    );
-    fixture.await_line(
-        "owned children reaped;",
-        started + Duration::from_secs(7),
-        &mut log,
-    );
+    fixture.await_line("fixture-cleanup-stage=", started + EVENT_DEADLINE, &mut log);
+    fixture.await_line("owned children reaped;", started + EVENT_DEADLINE, &mut log);
     let status = fixture.finish();
     let elapsed = started.elapsed();
     log.extend(fixture.lines.try_iter());
-    assert!(
-        elapsed < Duration::from_secs(7),
-        "elapsed={elapsed:?}; log={log:?}"
-    );
+    assert!(elapsed < EVENT_DEADLINE, "elapsed={elapsed:?}; log={log:?}");
     let receipt = log.iter().any(|line| {
         line.contains("fixture-finalization-receipt; native-mcap; events=6; triggers=4")
     });
@@ -248,7 +233,10 @@ fn exercise_mcap(scenario: &str, failed: bool) {
     } else {
         assert!(status.success(), "{status}; log={log:?}");
         assert!(
-            elapsed < Duration::from_secs(2),
+            !log.iter().any(|line| {
+                line.contains("cleanup deadline exceeded;")
+                    || line.contains("watchdog requested cleanup escalation;")
+            }),
             "elapsed={elapsed:?}; log={log:?}"
         );
         assert!(

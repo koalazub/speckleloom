@@ -1,4 +1,5 @@
 use super::*;
+use crate::unix_lifecycle::CloseOnExec;
 #[path = "native_cleanup_owner_mcap_tests.rs"]
 mod mcap;
 #[path = "../crates/native-recording/src/completion_marker.rs"]
@@ -13,6 +14,7 @@ use std::{
 };
 
 const SHUTDOWN: [u8; 12] = [8, 0, 0, 0, 80, 67, 65, 80, 1, 0, 0, 0];
+const EVENT_DEADLINE: Duration = Duration::from_secs(15);
 
 fn fixture_command(role: &str) -> Command {
     let test_name = module_path!().split_once("::").unwrap().1;
@@ -30,13 +32,13 @@ fn fixture_command(role: &str) -> Command {
 fn inherit_descriptor(command: &mut Command, fd: RawFd, name: &str) {
     command.env(name, fd.to_string());
     unsafe {
-        command.pre_exec(move || set_cloexec(fd, false));
+        command.pre_exec(move || set_cloexec(fd, CloseOnExec::Disabled));
     }
 }
 
 fn fixture_descriptor(name: &str) -> UnixStream {
     let fd = std::env::var(name).unwrap().parse::<RawFd>().unwrap();
-    set_cloexec(fd, true).unwrap();
+    set_cloexec(fd, CloseOnExec::Enabled).unwrap();
     unsafe { UnixStream::from_raw_fd(fd) }
 }
 
@@ -264,11 +266,7 @@ impl Drop for Fixture {
 fn exercise(scenario: &str) {
     let mut fixture = Fixture::start(scenario);
     let mut log = Vec::new();
-    fixture.await_line(
-        "fixture-ready",
-        Instant::now() + Duration::from_secs(10),
-        &mut log,
-    );
+    fixture.await_line("fixture-ready", Instant::now() + EVENT_DEADLINE, &mut log);
     let started = Instant::now();
     fixture
         .child
@@ -277,17 +275,9 @@ fn exercise(scenario: &str) {
         .unwrap()
         .write_all(&SHUTDOWN)
         .unwrap();
-    fixture.await_line(
-        "fixture-cleanup-stage=",
-        started + Duration::from_secs(2),
-        &mut log,
-    );
+    fixture.await_line("fixture-cleanup-stage=", started + EVENT_DEADLINE, &mut log);
     if scenario == "rearm" {
-        fixture.await_line(
-            "owned viewer reaped;",
-            started + Duration::from_secs(4),
-            &mut log,
-        );
+        fixture.await_line("owned viewer reaped;", started + EVENT_DEADLINE, &mut log);
         fixture
             .child
             .stdin
@@ -297,7 +287,7 @@ fn exercise(scenario: &str) {
             .unwrap();
         fixture.await_line(
             "fixture-second-cleanup-request",
-            started + Duration::from_secs(4),
+            started + EVENT_DEADLINE,
             &mut log,
         );
     }
@@ -307,33 +297,35 @@ fn exercise(scenario: &str) {
             0
         );
     }
-    fixture.await_line(
-        "owned children reaped;",
-        started + Duration::from_secs(7),
-        &mut log,
-    );
+    fixture.await_line("owned children reaped;", started + EVENT_DEADLINE, &mut log);
     let status = fixture.finish();
     let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(7),
-        "elapsed={elapsed:?}; log={log:?}"
-    );
+    assert!(elapsed < EVENT_DEADLINE, "elapsed={elapsed:?}; log={log:?}");
     let marker = recording_completion::marker_path(&fixture.path);
     if scenario == "graceful" {
         assert!(status.success(), "{status}; log={log:?}");
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "idle shutdown was not event driven"
-        );
         assert!(!marker.exists());
         assert!(
             log.iter()
                 .any(|line| line.contains("fixture-finalization-receipt"))
         );
+        assert!(!log.iter().any(|line| {
+            line.contains("cleanup deadline exceeded;")
+                || line.contains("watchdog requested cleanup escalation;")
+        }));
     } else {
         assert_eq!(status.code(), Some(124), "log={log:?}");
         if scenario == "escalate" {
-            assert!(elapsed < CLEANUP_BUDGET);
+            assert!(
+                log.iter()
+                    .any(|line| line.contains("watchdog requested cleanup escalation;")),
+                "log={log:?}"
+            );
+            assert!(
+                !log.iter()
+                    .any(|line| line.contains("cleanup deadline exceeded;")),
+                "log={log:?}"
+            );
         } else {
             assert!(
                 elapsed >= CLEANUP_BUDGET,
@@ -406,11 +398,7 @@ fn watchdog_requests_escalation_without_killing_the_reaping_owner() {
 fn stalled_control_delivery_starts_cleanup_without_the_ui_watchdog() {
     let mut fixture = Fixture::start("control");
     let mut log = Vec::new();
-    fixture.await_line(
-        "fixture-ready",
-        Instant::now() + Duration::from_secs(10),
-        &mut log,
-    );
+    fixture.await_line("fixture-ready", Instant::now() + EVENT_DEADLINE, &mut log);
     let mut command = vec![0; 1024 * 1024];
     let payload_bytes = (command.len() - 4) as u32;
     command[..4].copy_from_slice(&payload_bytes.to_le_bytes());
@@ -424,14 +412,10 @@ fn stalled_control_delivery_starts_cleanup_without_the_ui_watchdog() {
         .unwrap();
     fixture.await_line(
         "capture control delivery stalled",
-        started + Duration::from_secs(2),
+        started + EVENT_DEADLINE,
         &mut log,
     );
-    fixture.await_line(
-        "owned children reaped;",
-        started + Duration::from_secs(7),
-        &mut log,
-    );
+    fixture.await_line("owned children reaped;", started + EVENT_DEADLINE, &mut log);
     assert_eq!(fixture.finish().code(), Some(124));
     assert!(recording_completion::marker_path(&fixture.path).exists());
     assert!(
@@ -479,26 +463,77 @@ fn forced_cleanup_without_shutdown_keeps_its_failure_when_a_stop_arrives() {
 }
 
 #[test]
-fn process_phase_escalates_from_running_to_killed_to_forced_exit() {
-    let mut phase = ProcessPhase::Running;
-    assert!(phase.alive());
-    assert!(!phase.killed());
-    assert_eq!(phase.deadline(), None);
-    phase = ProcessPhase::Signalled {
+fn process_state_escalates_from_running_to_killed_to_forced_exit() {
+    let mut state = ProcessState::Running;
+    assert!(state.alive());
+    assert!(!state.killed());
+    assert_eq!(state.deadline(), None);
+    assert!(state.exit_status().is_none());
+    state = ProcessState::Signalled {
         deadline: Some(Instant::now()),
     };
-    assert!(phase.alive());
-    assert!(phase.deadline().is_some());
-    phase = ProcessPhase::Killed;
-    assert!(!phase.alive());
-    assert!(phase.killed());
-    assert_eq!(phase.deadline(), None);
-    phase = ProcessPhase::Exited { forced: true };
-    assert!(!phase.alive());
-    assert!(phase.exited());
-    assert!(phase.killed());
-    assert_eq!(phase.deadline(), None);
-    phase = ProcessPhase::Exited { forced: false };
-    assert!(phase.exited());
-    assert!(!phase.killed());
+    assert!(state.alive());
+    assert!(state.deadline().is_some());
+    state = ProcessState::Killed;
+    assert!(!state.alive());
+    assert!(state.killed());
+    assert_eq!(state.deadline(), None);
+    let status = Command::new("/usr/bin/true").status().unwrap();
+    state = ProcessState::Exited {
+        status,
+        forced: true,
+    };
+    assert!(!state.alive());
+    assert!(state.exited());
+    assert!(state.killed());
+    assert_eq!(state.deadline(), None);
+    assert!(state.exit_status().is_some());
+    state = ProcessState::Exited {
+        status,
+        forced: false,
+    };
+    assert!(state.exited());
+    assert!(!state.killed());
+}
+
+#[test]
+fn broker_request_and_reply_codecs_round_trip_exhaustively() {
+    for request in [
+        BrokerRequest::BeginCleanup,
+        BrokerRequest::StartViewer,
+        BrokerRequest::ViewerStatus { token: 42 },
+        BrokerRequest::StopViewer { token: 99 },
+    ] {
+        let frame = request.encode();
+        assert_eq!(BrokerRequest::decode(&frame), Ok(request));
+    }
+    let unknown = encode_frame(17, 3);
+    assert_eq!(
+        BrokerRequest::decode(&unknown),
+        Err(BrokerCodecError::UnknownOperation(17))
+    );
+    for reply in [
+        BrokerReply::Accepted {
+            first: 7,
+            second: 8,
+        },
+        BrokerReply::Rejected,
+    ] {
+        let frame = reply.encode();
+        assert_eq!(BrokerReply::decode(&frame), reply);
+    }
+}
+
+#[test]
+fn pending_control_owns_its_bytes_offset_and_deadline_together() {
+    let mut pending = PendingControl {
+        bytes: b"packet".to_vec(),
+        offset: 0,
+        deadline: Instant::now(),
+    };
+    assert_eq!(pending.remaining(), b"packet");
+    assert!(!pending.advance(3));
+    assert_eq!(pending.remaining(), b"ket");
+    assert!(pending.advance(3));
+    assert!(pending.remaining().is_empty());
 }

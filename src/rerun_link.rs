@@ -67,7 +67,7 @@ impl LinkLifecycle {
     }
 
     fn configure(&mut self, target: Option<(PathBuf, String)>) {
-        if self.is_closed() {
+        if matches!(&*self, Self::Closed | Self::Unavailable { .. }) {
             return;
         }
         *self = match target {
@@ -164,7 +164,15 @@ impl PlaybackLink {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.generation = state.generation.wrapping_add(1);
+        let Some(generation) = state.generation.checked_add(1) else {
+            state.lifecycle = LinkLifecycle::Unavailable {
+                message: "The playback link generation is exhausted. Restart Prophesee Capture, then link playback again.".into(),
+            };
+            drop(state);
+            self.shared.notifications.notify();
+            return;
+        };
+        state.generation = generation;
         state.pending = None;
         state.last_submitted = None;
         state.last_attempted = None;
@@ -246,17 +254,16 @@ fn run(shared: Arc<Shared>) {
             if state.lifecycle.is_closed() {
                 return;
             }
-            let (source, endpoint) = state
-                .lifecycle
-                .target()
-                .cloned()
-                .expect("active playback target");
-            (
-                state.generation,
-                source,
-                endpoint,
-                state.pending.take().expect("pending clock position"),
-            )
+            let Some((source, endpoint)) = state.lifecycle.target().cloned() else {
+                state.lifecycle.set_status(LinkStatus::Waiting(
+                    "Playback link target is unavailable.".into(),
+                ));
+                continue;
+            };
+            let Some(cursor) = state.pending.take() else {
+                continue;
+            };
+            (state.generation, source, endpoint, cursor)
         };
         if current_generation != generation {
             connection = None;
@@ -271,10 +278,12 @@ fn run(shared: Arc<Shared>) {
             if connection.is_none() {
                 connection = Some(ViewerConnection::connect(&endpoint)?);
             }
-            connection
-                .as_mut()
-                .expect("connected playback client")
-                .seek_source(&source, cursor)
+            let Some(client) = connection.as_mut() else {
+                return Err(ControlError::Source(
+                    "playback client connection is unavailable".into(),
+                ));
+            };
+            client.seek_source(&source, cursor)
         })();
         let retrying_next = match &result {
             Ok(()) => {
@@ -570,6 +579,25 @@ mod tests {
         )));
         assert!(lifecycle.is_closed());
         assert!(!lifecycle.is_linked());
+        assert_eq!(lifecycle.status(), LinkStatus::Independent);
+    }
+
+    #[test]
+    fn unavailable_playback_lifecycle_is_not_overwritten_by_configuration() {
+        let mut lifecycle = LinkLifecycle::Unavailable {
+            message: "worker unavailable".into(),
+        };
+        lifecycle.configure(Some((
+            PathBuf::from("/recordings/source.mcap"),
+            "http://127.0.0.1:9876".into(),
+        )));
+        assert!(!lifecycle.is_linked());
+        assert_eq!(
+            lifecycle.status(),
+            LinkStatus::Waiting("worker unavailable".into())
+        );
+        lifecycle.close();
+        assert!(lifecycle.is_closed());
         assert_eq!(lifecycle.status(), LinkStatus::Independent);
     }
 

@@ -29,10 +29,14 @@ impl HookFixture {
             *slot.borrow_mut() = Some(Hook {
                 cleanup,
                 executor,
-                reply: Arc::new(move |terminal| reply_log.lock().unwrap().push(terminal)),
+                reply: Arc::new(move |terminal| {
+                    reply_log.lock().unwrap().push(terminal);
+                    Ok(())
+                }),
                 schedule_wake: Arc::new(move |delay| {
                     schedule_log.lock().unwrap().push(delay);
                     notifications.notify();
+                    Ok(())
                 }),
             });
         });
@@ -145,7 +149,8 @@ fn shutdown_submission_escalates_window_close_to_quit_in_one_generation() {
     assert_eq!(
         coordinator
             .borrow_mut()
-            .submit(ShutdownIntent::CloseWindow, deadline),
+            .submit(ShutdownIntent::CloseWindow, deadline)
+            .unwrap(),
         ShutdownAdmission::Begin {
             generation: 1,
             deadline
@@ -168,7 +173,8 @@ fn shutdown_submission_escalates_window_close_to_quit_in_one_generation() {
     assert_eq!(
         coordinator
             .borrow_mut()
-            .submit(ShutdownIntent::QuitApplication, deadline),
+            .submit(ShutdownIntent::QuitApplication, deadline)
+            .unwrap(),
         ShutdownAdmission::Waiting { generation: 1 }
     );
     assert!(matches!(
@@ -179,7 +185,6 @@ fn shutdown_submission_escalates_window_close_to_quit_in_one_generation() {
             deadline: waiting_deadline,
         } if waiting_deadline == deadline
     ));
-    assert_eq!(coordinator.borrow().generation, 1);
 
     coordinator
         .borrow()
@@ -209,8 +214,7 @@ fn shutdown_submission_escalates_window_close_to_quit_in_one_generation() {
         ShutdownAction::QuitApplication
     );
     assert!(coordinator.borrow().blocks_actions());
-    assert!(coordinator.borrow().subscription.is_none());
-    assert!(coordinator.borrow().task.is_none());
+    assert!(!coordinator.borrow().has_wait_resources());
 }
 
 #[test]
@@ -219,7 +223,8 @@ fn expired_shutdown_reopens_admission_and_rejects_late_completion() {
     let expired_deadline = Instant::now() - Duration::from_millis(1);
     coordinator
         .borrow_mut()
-        .submit(ShutdownIntent::CloseWindow, expired_deadline);
+        .submit(ShutdownIntent::CloseWindow, expired_deadline)
+        .unwrap();
     coordinator
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -249,7 +254,8 @@ fn expired_shutdown_reopens_admission_and_rejects_late_completion() {
     assert_eq!(
         coordinator
             .borrow_mut()
-            .submit(ShutdownIntent::QuitApplication, deadline),
+            .submit(ShutdownIntent::QuitApplication, deadline)
+            .unwrap(),
         ShutdownAdmission::Begin {
             generation: 2,
             deadline
@@ -296,10 +302,13 @@ fn expired_shutdown_reopens_admission_and_rejects_late_completion() {
 #[test]
 fn appkit_reply_tracks_the_deferred_generation_through_approval_and_expiry() {
     let coordinator = Rc::new(RefCell::new(ShutdownCoordinator::default()));
-    coordinator.borrow_mut().submit(
-        ShutdownIntent::QuitApplication,
-        Instant::now() + CLEANUP_TIMEOUT,
-    );
+    coordinator
+        .borrow_mut()
+        .submit(
+            ShutdownIntent::QuitApplication,
+            Instant::now() + CLEANUP_TIMEOUT,
+        )
+        .unwrap();
     coordinator
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -323,10 +332,13 @@ fn appkit_reply_tracks_the_deferred_generation_through_approval_and_expiry() {
     );
 
     let expiring = Rc::new(RefCell::new(ShutdownCoordinator::default()));
-    expiring.borrow_mut().submit(
-        ShutdownIntent::QuitApplication,
-        Instant::now() + CLEANUP_TIMEOUT,
-    );
+    expiring
+        .borrow_mut()
+        .submit(
+            ShutdownIntent::QuitApplication,
+            Instant::now() + CLEANUP_TIMEOUT,
+        )
+        .unwrap();
     expiring
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -350,10 +362,13 @@ fn appkit_reply_tracks_the_deferred_generation_through_approval_and_expiry() {
 #[test]
 fn approved_close_removes_the_window_without_quitting_the_application() {
     let coordinator = Rc::new(RefCell::new(ShutdownCoordinator::default()));
-    coordinator.borrow_mut().submit(
-        ShutdownIntent::CloseWindow,
-        Instant::now() + WINDOW_CLOSE_TIMEOUT,
-    );
+    coordinator
+        .borrow_mut()
+        .submit(
+            ShutdownIntent::CloseWindow,
+            Instant::now() + WINDOW_CLOSE_TIMEOUT,
+        )
+        .unwrap();
     coordinator
         .borrow_mut()
         .begin_wait(1, Supervisor::new().subscribe());
@@ -367,10 +382,13 @@ fn approved_close_removes_the_window_without_quitting_the_application() {
     assert_eq!(coordinator.borrow().action(), ShutdownAction::RemoveWindow);
 
     assert_eq!(
-        coordinator.borrow_mut().submit(
-            ShutdownIntent::QuitApplication,
-            Instant::now() + CLEANUP_TIMEOUT,
-        ),
+        coordinator
+            .borrow_mut()
+            .submit(
+                ShutdownIntent::QuitApplication,
+                Instant::now() + CLEANUP_TIMEOUT,
+            )
+            .unwrap(),
         ShutdownAdmission::Approved
     );
     assert_eq!(
@@ -678,6 +696,97 @@ fn native_termination_install_requires_the_main_thread(cx: &mut TestAppContext) 
         Err("native termination hook requires the main thread".into())
     );
     assert!(HOOK.with(|slot| slot.borrow().is_none()));
+}
+
+#[test]
+fn shutdown_generation_exhaustion_is_typed_without_wrapping() {
+    let coordinator = Rc::new(RefCell::new(ShutdownCoordinator::default()));
+    coordinator
+        .borrow_mut()
+        .force_rejected_generation_for_test(u64::MAX);
+    let error = coordinator
+        .borrow_mut()
+        .submit(
+            ShutdownIntent::QuitApplication,
+            Instant::now() + WINDOW_CLOSE_TIMEOUT,
+        )
+        .expect_err("exhausted generation must not wrap");
+    assert_eq!(error, ShutdownDiagnostic::GenerationExhausted);
+    assert!(matches!(
+        coordinator.borrow().phase(),
+        ShutdownPhase::Rejected {
+            generation: u64::MAX,
+            reason: ShutdownRejection::DeadlineExpired,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn shutdown_diagnostics_are_typed_and_name_the_retained_failure() {
+    let diagnostic = ShutdownDiagnostic::CleanupIncomplete {
+        intent: ShutdownIntent::QuitApplication,
+    };
+    assert!(
+        diagnostic
+            .to_string()
+            .contains("Native Quit cancelled: owned cleanup did not finish within its deadline")
+    );
+    let capture = ShutdownDiagnostic::CaptureFailure {
+        intent: ShutdownIntent::CloseWindow,
+        message: "capture failure".into(),
+        session_errors: vec!["session detail".into()],
+        stderr: "stderr detail".into(),
+    };
+    let text = capture.to_string();
+    assert!(text.contains("capture failure"));
+    assert!(text.contains("session detail"));
+    assert!(text.contains("stderr detail"));
+}
+
+#[test]
+fn shutdown_finish_records_typed_capture_and_job_diagnostics() {
+    let supervisor = Supervisor::new();
+    let jobs = NativeEventJobManager::default();
+    let coordinator = Rc::new(RefCell::new(ShutdownCoordinator::default()));
+    let cleanup = ShutdownCleanup::new(supervisor, jobs, coordinator.clone());
+    let snapshot = Snapshot {
+        phase: Phase::Error,
+        message: "capture failed".into(),
+        stderr: "capture stderr".into(),
+        ..Default::default()
+    };
+    let job = NativeEventJobSnapshot {
+        status: NativeEventJobStatus::Failed {
+            message: "job failed".into(),
+        },
+        diagnostics: "job diagnostics".into(),
+        ..Default::default()
+    };
+    cleanup.finish(
+        ShutdownIntent::QuitApplication,
+        &CleanupResult {
+            terminal: false,
+            capture: snapshot,
+            job,
+        },
+    );
+    let diagnostics = coordinator.borrow().diagnostics();
+    assert!(
+        diagnostics.contains(&ShutdownDiagnostic::CleanupIncomplete {
+            intent: ShutdownIntent::QuitApplication,
+        })
+    );
+    assert!(diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic,
+        ShutdownDiagnostic::CaptureFailure { message, stderr, .. }
+            if message == "capture failed" && stderr == "capture stderr"
+    )));
+    assert!(diagnostics.iter().any(|diagnostic| matches!(
+        diagnostic,
+        ShutdownDiagnostic::JobFailure { diagnostics, .. }
+            if diagnostics == "job diagnostics"
+    )));
 }
 
 #[test]

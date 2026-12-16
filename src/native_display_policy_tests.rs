@@ -4,7 +4,7 @@ use sha2::Digest;
 #[test]
 fn native_display_diagnostics_stay_absent_until_applied_and_preserve_missing_statistics() {
     let mut stats = crate::StreamStats::default();
-    let absent = crate::diagnostics_packet(&stats, 0, 1, 1);
+    let absent = crate::output::diagnostics_packet(&stats, 0, 1, 1);
     assert!(
         wire::size_prefixed_root_as_envelope(&absent)
             .unwrap()
@@ -23,7 +23,7 @@ fn native_display_diagnostics_stay_absent_until_applied_and_preserve_missing_sta
         let controller = AutomaticDisplayController::new(settings.clone()).unwrap();
         stats.preview.applied_settings = Some(settings);
         stats.preview.display_policy = Some(controller.applied());
-        let packet = crate::diagnostics_packet(&stats, 0, 1, 1);
+        let packet = crate::output::diagnostics_packet(&stats, 0, 1, 1);
         let preview = wire::size_prefixed_root_as_envelope(&packet)
             .unwrap()
             .payload_as_diagnostics()
@@ -123,9 +123,9 @@ fn native_display_dense_and_sparse_batches_obey_each_typed_policy() {
             let input = batch(count, 0, 1_000);
             let result = controller.observe(&input, Instant::now()).unwrap();
             assert_eq!(result.accumulation_ms, expected);
-            assert_eq!(result.reason, reason);
-            assert_eq!(result.provenance, PolicyProvenance::EventBatchSensorClock);
-            assert_eq!(result.observed_batches, 1);
+            assert_eq!(result.reason(), reason);
+            assert_eq!(result.provenance(), PolicyProvenance::EventBatchSensorClock);
+            assert_eq!(result.observed_batches(), 1);
         }
     }
 }
@@ -144,7 +144,7 @@ fn native_display_missing_single_and_tied_timestamps_do_not_invent_rates() {
     }
     assert!(controller.rates.is_empty());
     assert_eq!(
-        controller.applied().reason,
+        controller.applied().reason(),
         DisplayReason::AwaitingStatistics
     );
     assert_eq!(controller.applied().accumulation_ms, 50);
@@ -166,7 +166,7 @@ fn native_display_gaps_and_large_sensor_epochs_use_only_intra_batch_span() {
             .observe(&batch(1_001, start, 1_000), now)
             .unwrap();
         assert_eq!(result.accumulation_ms, 5);
-        assert_eq!(result.median_events_per_us, Some(1.001));
+        assert_eq!(result.median_events_per_us(), Some(1.001));
     }
     let mut controller =
         AutomaticDisplayController::new(settings(wire::DisplayPreset::Balanced, 50)).unwrap();
@@ -208,7 +208,7 @@ fn native_display_even_median_and_bankers_rounding_match_policy() {
     let result = controller
         .observe(&batch(150, 2_000, 1_000), now + Duration::from_millis(1))
         .unwrap();
-    assert_eq!(result.median_events_per_us, Some(0.1));
+    assert_eq!(result.median_events_per_us(), Some(0.1));
     assert_eq!(result.accumulation_ms, 50);
     for (span, expected) in [(7_500, 5), (12_500, 15)] {
         let mut controller =
@@ -302,7 +302,7 @@ fn native_display_clock_regression_resets_history_without_bypassing_host_budget(
         let result = controller
             .observe(&batch(count, 100_000 - index as u64 * 2_000, 1_000), now)
             .unwrap();
-        assert_eq!(result.observed_batches, 1);
+        assert_eq!(result.observed_batches(), 1);
     }
     assert_eq!(controller.host_updates.len(), UPDATE_LIMIT);
     assert!(controller.observe(&batch(1_001, 0, 1_000), now).is_none());
@@ -332,9 +332,9 @@ fn native_display_manual_override_and_new_source_discard_policy_history() {
     controller = AutomaticDisplayController::new(manual.clone()).unwrap();
     assert!(controller.observe(&batch(2, 2_000, 1_000), now).is_none());
     assert_eq!(controller.applied().accumulation_ms, 25);
-    assert_eq!(controller.applied().reason, DisplayReason::Manual);
+    assert_eq!(controller.applied().reason(), DisplayReason::Manual);
     assert_eq!(
-        controller.applied().provenance,
+        controller.applied().provenance(),
         PolicyProvenance::ManualRequest
     );
     assert!(controller.rates.is_empty());
@@ -356,7 +356,7 @@ fn native_display_manual_override_and_new_source_discard_policy_history() {
     assert_eq!(controller.applied().accumulation_ms, 250);
     controller = AutomaticDisplayController::new(VisualizationSettings::default()).unwrap();
     assert_eq!(controller.applied().accumulation_ms, 50);
-    assert_eq!(controller.applied().reason, DisplayReason::Manual);
+    assert_eq!(controller.applied().reason(), DisplayReason::Manual);
     assert!(controller.observe(&batch(1_001, 0, 1_000), now).is_none());
 }
 
@@ -386,7 +386,7 @@ fn configuration_state() -> crate::configuration::ConfigurationState {
 }
 
 struct PreviewHarness {
-    input: Arc<native_preview::LatestSlot<crate::PreviewInput>>,
+    input: Arc<native_preview::LatestSlot<crate::preview::PreviewInput>>,
     stats: Arc<Mutex<crate::StreamStats>>,
     bus: Arc<crate::OutputBus>,
     wake: mpsc::Receiver<()>,
@@ -406,7 +406,9 @@ impl PreviewHarness {
             let input = Arc::clone(&input);
             let stats = Arc::clone(&stats);
             let bus = Arc::clone(&bus);
-            thread::spawn(move || crate::preview_worker(input, (8, 8), 50, 120, stats, bus))
+            thread::spawn(move || {
+                crate::preview::preview_worker(input, (8, 8), 50, 120, stats, bus)
+            })
         };
         Self {
             input,
@@ -420,20 +422,20 @@ impl PreviewHarness {
     fn wait_frame(&self) {
         loop {
             match self.bus.wait_next().expect("preview output") {
-                crate::OutputItem::Packet(packet) => {
+                crate::output::OutputItem::Packet(packet) => {
                     let envelope = wire::size_prefixed_root_as_envelope(&packet).unwrap();
                     assert_ne!(envelope.payload_type(), wire::Payload::SessionError);
                     if envelope.payload_type() == wire::Payload::Frame {
                         return;
                     }
                 }
-                crate::OutputItem::Diagnostics(_) => {}
+                crate::output::OutputItem::Diagnostics(_) => {}
             }
         }
     }
 
-    fn apply(&self, settings: &crate::PreviewSettings) {
-        crate::update_preview_slot(&self.input, &self.stats, &self.bus, settings, None);
+    fn apply(&self, settings: &crate::preview::PreviewSettings) {
+        crate::preview::update_preview_slot(&self.input, &self.stats, &self.bus, settings, None);
         while self.stats.lock().unwrap().preview.applied_generation != settings.generation {
             self.wake
                 .recv_timeout(Duration::from_secs(5))
@@ -462,7 +464,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
     let mut requested = original.clone();
     requested.request_id += 1;
     requested.visualization.display_mode = wire::DisplayMode::Automatic;
-    let mut pending = Some(crate::PendingDisplayConfiguration {
+    let mut pending = Some(crate::camera_configuration::PendingDisplayConfiguration {
         generation: 1,
         requested: requested.clone(),
         previous: original.clone(),
@@ -471,7 +473,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
         requested.clone(),
         &original,
     ));
-    let mut preview_settings = crate::PreviewSettings {
+    let mut preview_settings = crate::preview::PreviewSettings {
         accumulation_ms: 50,
         target_fps: 120,
         paused: false,
@@ -481,10 +483,11 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
     };
     let mut recording_requested = false;
     let mut diagnostic_clock = 0;
-    let mut hot_pixel =
-        Some(crate::HotPixelDetector::new(native_stream_types::EVK4_HOT_PIXEL_PROFILE).unwrap());
+    let mut hot_pixel = Some(
+        native_camera::HotPixelDetector::new(native_stream_types::EVK4_HOT_PIXEL_PROFILE).unwrap(),
+    );
     let first = Arc::new(batch(1_001, 0, 1_000));
-    crate::CameraReadRouter {
+    crate::acquisition::CameraReadRouter {
         stats: &harness.stats,
         bus: &harness.bus,
         preview_slot: &harness.input,
@@ -495,12 +498,12 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
         last_diagnostic_clock_us: &mut diagnostic_clock,
         hot_pixel: &mut hot_pixel,
     }
-    .route(Ok(crate::NativeCameraRead::Batch(first)))
+    .route(Ok(native_camera::NativeCameraRead::Batch(first)))
     .unwrap();
     harness.wait_frame();
     assert!(!path.exists());
     assert_eq!(queue.pending_bytes(), 0);
-    crate::reconcile_display_configuration(
+    crate::camera_configuration::reconcile_display_configuration(
         &mut pending,
         &mut current,
         &harness.stats,
@@ -516,7 +519,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
     {
         let stats = harness.stats.lock().unwrap();
         assert_eq!(stats.preview.accumulation_ms, 5);
-        let packet = crate::diagnostics_packet(&stats, 0, 1, 1);
+        let packet = crate::output::diagnostics_packet(&stats, 0, 1, 1);
         let envelope = wire::size_prefixed_root_as_envelope(&packet).unwrap();
         assert_eq!(
             envelope
@@ -528,7 +531,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
             5
         );
         assert_eq!(
-            stats.preview.display_policy.unwrap().reason,
+            stats.preview.display_policy.unwrap().reason(),
             DisplayReason::MinimumWindow
         );
         let adjustment = envelope
@@ -552,7 +555,15 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
         assert_eq!(adjustment.observed_batches(), Some(1));
         assert_eq!(adjustment.median_events_per_us(), Some(1.001));
     }
-    crate::queue_recording_start(&queue, &path, &None, current.as_ref(), None, false).unwrap();
+    crate::recorder_worker::queue_recording_start(
+        &queue,
+        &path,
+        &None,
+        current.as_ref(),
+        None,
+        false,
+    )
+    .unwrap();
     let frozen = {
         let state = queue.state.lock().unwrap();
         let crate::RecorderInput::Start(_, configuration) = state.items.front().unwrap() else {
@@ -566,8 +577,9 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
         Arc::new(batch(1_001, 4_000, 1_000)),
         Arc::new(batch(2, 6_000, 1_000)),
     ];
-    let mut hot_pixel =
-        Some(crate::HotPixelDetector::new(native_stream_types::EVK4_HOT_PIXEL_PROFILE).unwrap());
+    let mut hot_pixel = Some(
+        native_camera::HotPixelDetector::new(native_stream_types::EVK4_HOT_PIXEL_PROFILE).unwrap(),
+    );
     for (index, batch) in batches.iter().enumerate() {
         if index == 1 {
             preview_settings.display_mode = wire::DisplayMode::Manual;
@@ -577,13 +589,13 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
             let mut requested = previous.clone();
             requested.request_id += 1;
             requested.visualization = preview_settings.visualization();
-            pending = Some(crate::PendingDisplayConfiguration {
+            pending = Some(crate::camera_configuration::PendingDisplayConfiguration {
                 generation: preview_settings.generation,
                 requested,
                 previous,
             });
             harness.apply(&preview_settings);
-            crate::reconcile_display_configuration(
+            crate::camera_configuration::reconcile_display_configuration(
                 &mut pending,
                 &mut current,
                 &harness.stats,
@@ -597,7 +609,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
             preview_settings.generation += 1;
             harness.apply(&preview_settings);
         }
-        crate::CameraReadRouter {
+        crate::acquisition::CameraReadRouter {
             stats: &harness.stats,
             bus: &harness.bus,
             preview_slot: &harness.input,
@@ -608,7 +620,9 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
             last_diagnostic_clock_us: &mut diagnostic_clock,
             hot_pixel: &mut hot_pixel,
         }
-        .route(Ok(crate::NativeCameraRead::Batch(Arc::clone(batch))))
+        .route(Ok(native_camera::NativeCameraRead::Batch(Arc::clone(
+            batch,
+        ))))
         .unwrap();
         if !preview_settings.paused {
             harness.wait_frame();
@@ -623,7 +637,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
         let stats = harness.stats.lock().unwrap();
         assert_eq!(stats.preview.accumulation_ms, 25);
         assert_eq!(
-            stats.preview.display_policy.unwrap().reason,
+            stats.preview.display_policy.unwrap().reason(),
             DisplayReason::Manual
         );
         assert!(stats.preview.paused);
@@ -749,7 +763,7 @@ fn native_display_failed_application_keeps_acknowledged_display_and_sensor_shado
         requested.clone(),
         &previous,
     ));
-    let mut pending = Some(crate::PendingDisplayConfiguration {
+    let mut pending = Some(crate::camera_configuration::PendingDisplayConfiguration {
         generation: 1,
         requested,
         previous: previous.clone(),
@@ -757,7 +771,13 @@ fn native_display_failed_application_keeps_acknowledged_display_and_sensor_shado
     let stats = Mutex::new(crate::StreamStats::default());
     stats.lock().unwrap().preview.error = Some("preview settings failure fixture".into());
     let bus = crate::OutputBus::default();
-    crate::reconcile_display_configuration(&mut pending, &mut current, &stats, &bus).unwrap();
+    crate::camera_configuration::reconcile_display_configuration(
+        &mut pending,
+        &mut current,
+        &stats,
+        &bus,
+    )
+    .unwrap();
     let response = current.unwrap();
     assert_eq!(response.apply_status, wire::ApplyStatus::Failed);
     assert_eq!(response.visualization, previous.visualization);
@@ -778,7 +798,7 @@ fn native_display_pause_does_not_strand_an_automatic_acknowledgement() {
     let mut requested = previous.clone();
     requested.request_id += 1;
     requested.visualization.display_preset = wire::DisplayPreset::Context;
-    let mut pending = Some(crate::PendingDisplayConfiguration {
+    let mut pending = Some(crate::camera_configuration::PendingDisplayConfiguration {
         generation: 1,
         requested: requested.clone(),
         previous: previous.clone(),
@@ -786,7 +806,7 @@ fn native_display_pause_does_not_strand_an_automatic_acknowledgement() {
     let mut current = Some(crate::native_configuration::pending_state(
         requested, &previous,
     ));
-    let paused = crate::PreviewSettings {
+    let paused = crate::preview::PreviewSettings {
         accumulation_ms: 50,
         target_fps: 120,
         paused: true,
@@ -795,7 +815,7 @@ fn native_display_pause_does_not_strand_an_automatic_acknowledgement() {
         display_preset: wire::DisplayPreset::Context,
     };
     harness.apply(&paused);
-    crate::reconcile_display_configuration(
+    crate::camera_configuration::reconcile_display_configuration(
         &mut pending,
         &mut current,
         &harness.stats,
@@ -838,4 +858,57 @@ fn native_display_regressed_host_clock_does_not_replenish_the_update_budget() {
             .accumulation_ms,
         5
     );
+}
+
+#[test]
+fn native_display_pure_rate_math_and_typed_policy_errors_are_total() {
+    let mut empty: [f64; 0] = [];
+    assert_eq!(median_rate(&mut empty), None);
+    assert_eq!(median_rate(&mut [1.0]), Some(1.0));
+    assert_eq!(median_rate(&mut [4.0, 1.0, 3.0]), Some(3.0));
+    assert_eq!(median_rate(&mut [4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    let policy = DisplayPolicy::for_preset(wire::DisplayPreset::Balanced).unwrap();
+    let window = desired_accumulation(1.0, policy.objective, policy.bounds).expect("valid rate");
+    assert_eq!(window.accumulation_ms, 5);
+    assert_eq!(window.reason, AdjustmentReason::MinimumWindow);
+    assert_eq!(
+        desired_accumulation(0.0, policy.objective, policy.bounds),
+        Err(DisplayPolicyError::InvalidRate)
+    );
+    assert_eq!(
+        desired_accumulation(f64::NAN, policy.objective, policy.bounds),
+        Err(DisplayPolicyError::InvalidRate)
+    );
+    assert_eq!(
+        desired_accumulation(
+            1.0,
+            DisplayObjective::TargetEventsPerWindow(0),
+            policy.bounds
+        ),
+        Err(DisplayPolicyError::InvalidObjective)
+    );
+    assert_eq!(
+        desired_accumulation(
+            1.0,
+            policy.objective,
+            DisplayWindowBounds {
+                minimum_ms: 500,
+                maximum_ms: 5,
+                step_ms: 5,
+                provenance: PolicyProvenance::ApplicationPolicy,
+            }
+        ),
+        Err(DisplayPolicyError::InvalidBounds)
+    );
+    assert!(within_deadband(50, 52, policy.bounds));
+    assert!(!within_deadband(50, 500, policy.bounds));
+    assert!(!within_deadband(0, 50, policy.bounds));
+    let settings = VisualizationSettings {
+        accumulation_ms: 0,
+        ..Default::default()
+    };
+    assert!(matches!(
+        AutomaticDisplayController::try_new(settings),
+        Err(DisplayPolicyError::InvalidSettings(_))
+    ));
 }

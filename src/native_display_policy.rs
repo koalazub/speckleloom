@@ -2,6 +2,8 @@ use crate::{configuration::VisualizationSettings, wire};
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch};
 use std::{
     collections::VecDeque,
+    fmt::{Display, Formatter},
+    ops::Deref,
     time::{Duration, Instant},
 };
 
@@ -36,13 +38,50 @@ pub struct DisplayPolicy {
     pub objective: DisplayObjective,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayPolicyError {
+    UnknownPreset,
+    InvalidSettings(String),
+    InvalidBounds,
+    InvalidObjective,
+    InvalidRate,
+    AccumulationOverflow,
+}
+
+impl Display for DisplayPolicyError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownPreset => formatter.write_str("unknown native display preset"),
+            Self::InvalidSettings(message) => formatter.write_str(message),
+            Self::InvalidBounds => formatter.write_str("native display window bounds are invalid"),
+            Self::InvalidObjective => formatter.write_str("native display objective is invalid"),
+            Self::InvalidRate => formatter.write_str("native display event rate is invalid"),
+            Self::AccumulationOverflow => {
+                formatter.write_str("native display accumulation window overflowed")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DisplayPolicyError {}
+
+impl From<DisplayPolicyError> for String {
+    fn from(error: DisplayPolicyError) -> Self {
+        error.to_string()
+    }
+}
+
 impl DisplayPolicy {
     pub fn for_preset(preset: wire::DisplayPreset) -> Result<Self, String> {
+        Self::try_for_preset(preset).map_err(String::from)
+    }
+
+    pub fn try_for_preset(preset: wire::DisplayPreset) -> Result<Self, DisplayPolicyError> {
         let (minimum_ms, maximum_ms, step_ms, target_events) = match preset {
             wire::DisplayPreset::Balanced => (5, 500, 5, 5_000),
             wire::DisplayPreset::Detail => (5, 250, 5, 2_500),
             wire::DisplayPreset::Context => (10, 1_000, 10, 7_500),
-            _ => return Err("unknown native display preset".into()),
+            _ => return Err(DisplayPolicyError::UnknownPreset),
         };
         Ok(Self {
             bounds: DisplayWindowBounds {
@@ -65,16 +104,142 @@ pub enum DisplayReason {
     MaximumWindow,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdjustmentReason {
+    TargetEventCount,
+    MinimumWindow,
+    MaximumWindow,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AppliedDisplay {
+pub struct AppliedWindow {
     pub accumulation_ms: u32,
-    pub reason: DisplayReason,
-    pub provenance: PolicyProvenance,
-    pub observed_batches: usize,
-    pub median_events_per_us: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ManualDisplay {
+    pub window: AppliedWindow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AutomaticDisplayState {
+    AwaitingStatistics,
+    Adjusted {
+        reason: AdjustmentReason,
+        observed_batches: usize,
+        median_events_per_us: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutomaticDisplay {
+    pub window: AppliedWindow,
+    pub state: AutomaticDisplayState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AppliedDisplay {
+    Manual(ManualDisplay),
+    Automatic(AutomaticDisplay),
 }
 
 impl AppliedDisplay {
+    fn manual(accumulation_ms: u32) -> Self {
+        Self::Manual(ManualDisplay {
+            window: AppliedWindow { accumulation_ms },
+        })
+    }
+
+    fn awaiting(accumulation_ms: u32) -> Self {
+        Self::Automatic(AutomaticDisplay {
+            window: AppliedWindow { accumulation_ms },
+            state: AutomaticDisplayState::AwaitingStatistics,
+        })
+    }
+
+    fn adjusted(
+        accumulation_ms: u32,
+        reason: AdjustmentReason,
+        observed_batches: usize,
+        median_events_per_us: f64,
+    ) -> Self {
+        Self::Automatic(AutomaticDisplay {
+            window: AppliedWindow { accumulation_ms },
+            state: AutomaticDisplayState::Adjusted {
+                reason,
+                observed_batches,
+                median_events_per_us,
+            },
+        })
+    }
+
+    pub fn reason(self) -> DisplayReason {
+        match self {
+            Self::Manual(_) => DisplayReason::Manual,
+            Self::Automatic(AutomaticDisplay {
+                state: AutomaticDisplayState::AwaitingStatistics,
+                ..
+            }) => DisplayReason::AwaitingStatistics,
+            Self::Automatic(AutomaticDisplay {
+                state: AutomaticDisplayState::Adjusted { reason, .. },
+                ..
+            }) => match reason {
+                AdjustmentReason::TargetEventCount => DisplayReason::TargetEventCount,
+                AdjustmentReason::MinimumWindow => DisplayReason::MinimumWindow,
+                AdjustmentReason::MaximumWindow => DisplayReason::MaximumWindow,
+            },
+        }
+    }
+
+    pub fn provenance(self) -> PolicyProvenance {
+        match self {
+            Self::Manual(_) => PolicyProvenance::ManualRequest,
+            Self::Automatic(AutomaticDisplay {
+                state: AutomaticDisplayState::AwaitingStatistics,
+                ..
+            }) => PolicyProvenance::ApplicationPolicy,
+            Self::Automatic(AutomaticDisplay {
+                state: AutomaticDisplayState::Adjusted { .. },
+                ..
+            }) => PolicyProvenance::EventBatchSensorClock,
+        }
+    }
+
+    pub fn observed_batches(self) -> usize {
+        match self {
+            Self::Automatic(AutomaticDisplay {
+                state:
+                    AutomaticDisplayState::Adjusted {
+                        observed_batches, ..
+                    },
+                ..
+            }) => observed_batches,
+            Self::Manual(_)
+            | Self::Automatic(AutomaticDisplay {
+                state: AutomaticDisplayState::AwaitingStatistics,
+                ..
+            }) => 0,
+        }
+    }
+
+    pub fn median_events_per_us(self) -> Option<f64> {
+        match self {
+            Self::Automatic(AutomaticDisplay {
+                state:
+                    AutomaticDisplayState::Adjusted {
+                        median_events_per_us,
+                        ..
+                    },
+                ..
+            }) => Some(median_events_per_us),
+            Self::Manual(_)
+            | Self::Automatic(AutomaticDisplay {
+                state: AutomaticDisplayState::AwaitingStatistics,
+                ..
+            }) => None,
+        }
+    }
+
     pub fn diagnostic_args(
         self,
         settings: &VisualizationSettings,
@@ -83,7 +248,7 @@ impl AppliedDisplay {
             applied_accumulation_ms: self.accumulation_ms,
             mode: settings.display_mode,
             preset: settings.display_preset,
-            reason: match self.reason {
+            reason: match self.reason() {
                 DisplayReason::Manual => wire::DisplayAdjustmentReason::Manual,
                 DisplayReason::AwaitingStatistics => {
                     wire::DisplayAdjustmentReason::AwaitingStatistics
@@ -92,7 +257,7 @@ impl AppliedDisplay {
                 DisplayReason::MinimumWindow => wire::DisplayAdjustmentReason::MinimumWindow,
                 DisplayReason::MaximumWindow => wire::DisplayAdjustmentReason::MaximumWindow,
             },
-            provenance: match self.provenance {
+            provenance: match self.provenance() {
                 PolicyProvenance::ApplicationPolicy => {
                     wire::DisplayAdjustmentProvenance::ApplicationPolicy
                 }
@@ -101,10 +266,90 @@ impl AppliedDisplay {
                 }
                 PolicyProvenance::ManualRequest => wire::DisplayAdjustmentProvenance::ManualRequest,
             },
-            observed_batches: u32::try_from(self.observed_batches).ok(),
-            median_events_per_us: self.median_events_per_us,
+            observed_batches: u32::try_from(self.observed_batches()).ok(),
+            median_events_per_us: self.median_events_per_us(),
         }
     }
+}
+
+impl Deref for AppliedDisplay {
+    type Target = AppliedWindow;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Manual(display) => &display.window,
+            Self::Automatic(display) => &display.window,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DesiredWindow {
+    accumulation_ms: u32,
+    reason: AdjustmentReason,
+}
+
+fn median_rate(rates: &mut [f64]) -> Option<f64> {
+    if rates.is_empty() {
+        return None;
+    }
+    rates.sort_unstable_by(f64::total_cmp);
+    let middle = rates.len() / 2;
+    Some(if rates.len().is_multiple_of(2) {
+        (rates[middle - 1] + rates[middle]) / 2.0
+    } else {
+        rates[middle]
+    })
+}
+
+fn desired_accumulation(
+    rate: f64,
+    objective: DisplayObjective,
+    bounds: DisplayWindowBounds,
+) -> Result<DesiredWindow, DisplayPolicyError> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return Err(DisplayPolicyError::InvalidRate);
+    }
+    if bounds.minimum_ms > bounds.maximum_ms || bounds.step_ms == 0 {
+        return Err(DisplayPolicyError::InvalidBounds);
+    }
+    let target_events = match objective {
+        DisplayObjective::TargetEventsPerWindow(target_events) if target_events > 0 => {
+            target_events
+        }
+        DisplayObjective::TargetEventsPerWindow(_) => {
+            return Err(DisplayPolicyError::InvalidObjective);
+        }
+    };
+    let raw_ms = f64::from(target_events) / rate / 1_000.0;
+    let bounded_ms = raw_ms.clamp(f64::from(bounds.minimum_ms), f64::from(bounds.maximum_ms));
+    let steps =
+        ((bounded_ms - f64::from(bounds.minimum_ms)) / f64::from(bounds.step_ms)).round_ties_even();
+    if !steps.is_finite() || steps < 0.0 || steps > f64::from(u32::MAX) {
+        return Err(DisplayPolicyError::AccumulationOverflow);
+    }
+    let scaled = (steps as u32)
+        .checked_mul(bounds.step_ms)
+        .and_then(|value| bounds.minimum_ms.checked_add(value))
+        .ok_or(DisplayPolicyError::AccumulationOverflow)?;
+    let accumulation_ms = scaled.clamp(bounds.minimum_ms, bounds.maximum_ms);
+    let reason = if raw_ms <= f64::from(bounds.minimum_ms) {
+        AdjustmentReason::MinimumWindow
+    } else if raw_ms >= f64::from(bounds.maximum_ms) {
+        AdjustmentReason::MaximumWindow
+    } else {
+        AdjustmentReason::TargetEventCount
+    };
+    Ok(DesiredWindow {
+        accumulation_ms,
+        reason,
+    })
+}
+
+fn within_deadband(current_ms: u32, desired_ms: u32, bounds: DisplayWindowBounds) -> bool {
+    let deadband_us = (u64::from(bounds.step_ms) * 1_000).max(u64::from(current_ms) * 1_000 / 5);
+    (bounds.minimum_ms..=bounds.maximum_ms).contains(&current_ms)
+        && u64::from(desired_ms.abs_diff(current_ms)) * 1_000 < deadband_us
 }
 
 pub struct AutomaticDisplayController {
@@ -119,31 +364,26 @@ pub struct AutomaticDisplayController {
 
 impl AutomaticDisplayController {
     pub fn new(settings: VisualizationSettings) -> Result<Self, String> {
-        crate::native_configuration::validate_visualization_settings(&settings)?;
-        let policy = DisplayPolicy::for_preset(settings.display_preset)?;
-        let automatic = settings.display_mode == wire::DisplayMode::Automatic;
+        Self::try_new(settings).map_err(String::from)
+    }
+
+    pub fn try_new(settings: VisualizationSettings) -> Result<Self, DisplayPolicyError> {
+        crate::native_configuration::validate_visualization_settings(&settings)
+            .map_err(DisplayPolicyError::InvalidSettings)?;
+        let policy = DisplayPolicy::try_for_preset(settings.display_preset)?;
+        let applied = if settings.display_mode == wire::DisplayMode::Automatic {
+            AppliedDisplay::awaiting(settings.accumulation_ms)
+        } else {
+            AppliedDisplay::manual(settings.accumulation_ms)
+        };
         Ok(Self {
-            applied: AppliedDisplay {
-                accumulation_ms: settings.accumulation_ms,
-                reason: if automatic {
-                    DisplayReason::AwaitingStatistics
-                } else {
-                    DisplayReason::Manual
-                },
-                provenance: if automatic {
-                    PolicyProvenance::ApplicationPolicy
-                } else {
-                    PolicyProvenance::ManualRequest
-                },
-                observed_batches: 0,
-                median_events_per_us: None,
-            },
             settings,
             policy,
             rates: VecDeque::with_capacity(HISTORY_LIMIT),
             sensor_updates: VecDeque::with_capacity(UPDATE_LIMIT),
             host_updates: VecDeque::with_capacity(UPDATE_LIMIT),
             last_sensor_time_us: None,
+            applied,
         })
     }
 
@@ -151,18 +391,18 @@ impl AutomaticDisplayController {
         self.applied
     }
 
-    pub fn observe(&mut self, batch: &NativeBatch, now: Instant) -> Option<AppliedDisplay> {
-        if self.settings.display_mode != wire::DisplayMode::Automatic {
-            return None;
-        }
+    fn track_sensor_clock(&mut self, sensor_clock_us: u64) {
         if self
             .last_sensor_time_us
-            .is_some_and(|last| batch.sensor_clock_us < last)
+            .is_some_and(|last| sensor_clock_us < last)
         {
             self.rates.clear();
             self.sensor_updates.clear();
         }
-        self.last_sensor_time_us = Some(batch.sensor_clock_us);
+        self.last_sensor_time_us = Some(sensor_clock_us);
+    }
+
+    fn observe_rate(&mut self, batch: &NativeBatch) -> Option<(u64, f64)> {
         if !(2..=MAX_NATIVE_BATCH_EVENTS).contains(&batch.events.len()) {
             return None;
         }
@@ -181,33 +421,16 @@ impl AutomaticDisplayController {
         for (target, rate) in sorted.iter_mut().zip(&self.rates) {
             *target = *rate;
         }
-        let sorted = &mut sorted[..self.rates.len()];
-        sorted.sort_unstable_by(f64::total_cmp);
-        let middle = sorted.len() / 2;
-        let rate = if sorted.len().is_multiple_of(2) {
-            (sorted[middle - 1] + sorted[middle]) / 2.0
-        } else {
-            sorted[middle]
-        };
-        let DisplayObjective::TargetEventsPerWindow(target_events) = self.policy.objective;
-        let bounds = self.policy.bounds;
-        let raw_ms = f64::from(target_events) / rate / 1_000.0;
-        let bounded_ms = raw_ms.clamp(f64::from(bounds.minimum_ms), f64::from(bounds.maximum_ms));
-        let steps = ((bounded_ms - f64::from(bounds.minimum_ms)) / f64::from(bounds.step_ms))
-            .round_ties_even() as u32;
-        let accumulation_ms = (bounds.minimum_ms + steps * bounds.step_ms)
-            .clamp(bounds.minimum_ms, bounds.maximum_ms);
-        let current_ms = self.applied.accumulation_ms;
-        let deadband_us =
-            (u64::from(bounds.step_ms) * 1_000).max(u64::from(current_ms) * 1_000 / 5);
-        if (bounds.minimum_ms..=bounds.maximum_ms).contains(&current_ms)
-            && u64::from(accumulation_ms.abs_diff(current_ms)) * 1_000 < deadband_us
+        let rate = median_rate(&mut sorted[..self.rates.len()])?;
+        Some((batch.sensor_clock_us, rate))
+    }
+
+    fn admit_update(&mut self, sensor_clock_us: u64, now: Instant) -> bool {
+        while self
+            .sensor_updates
+            .front()
+            .is_some_and(|previous| sensor_clock_us.saturating_sub(*previous) >= UPDATE_SPAN_US)
         {
-            return None;
-        }
-        while self.sensor_updates.front().is_some_and(|previous| {
-            batch.sensor_clock_us.saturating_sub(*previous) >= UPDATE_SPAN_US
-        }) {
             self.sensor_updates.pop_front();
         }
         while self.host_updates.front().is_some_and(|previous| {
@@ -217,23 +440,33 @@ impl AutomaticDisplayController {
             self.host_updates.pop_front();
         }
         if self.sensor_updates.len() == UPDATE_LIMIT || self.host_updates.len() == UPDATE_LIMIT {
+            return false;
+        }
+        self.sensor_updates.push_back(sensor_clock_us);
+        self.host_updates.push_back(now);
+        true
+    }
+
+    pub fn observe(&mut self, batch: &NativeBatch, now: Instant) -> Option<AppliedDisplay> {
+        if self.settings.display_mode != wire::DisplayMode::Automatic {
             return None;
         }
-        self.sensor_updates.push_back(batch.sensor_clock_us);
-        self.host_updates.push_back(now);
-        self.applied = AppliedDisplay {
-            accumulation_ms,
-            reason: if raw_ms <= f64::from(bounds.minimum_ms) {
-                DisplayReason::MinimumWindow
-            } else if raw_ms >= f64::from(bounds.maximum_ms) {
-                DisplayReason::MaximumWindow
-            } else {
-                DisplayReason::TargetEventCount
-            },
-            provenance: PolicyProvenance::EventBatchSensorClock,
-            observed_batches: self.rates.len(),
-            median_events_per_us: Some(rate),
-        };
+        self.track_sensor_clock(batch.sensor_clock_us);
+        let (sensor_clock_us, rate) = self.observe_rate(batch)?;
+        let desired = desired_accumulation(rate, self.policy.objective, self.policy.bounds).ok()?;
+        let current_ms = self.applied.accumulation_ms;
+        if within_deadband(current_ms, desired.accumulation_ms, self.policy.bounds) {
+            return None;
+        }
+        if !self.admit_update(sensor_clock_us, now) {
+            return None;
+        }
+        self.applied = AppliedDisplay::adjusted(
+            desired.accumulation_ms,
+            desired.reason,
+            self.rates.len(),
+            rate,
+        );
         Some(self.applied)
     }
 }

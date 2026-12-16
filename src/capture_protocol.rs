@@ -2,15 +2,19 @@
 pub use capture_protocol_core::{
     AcquisitionDiagnostics, CommonMessage, DerivedMcapDiagnostics, DeviceIdentity, DeviceStatus,
     Diagnostics, DisplayAdjustmentDiagnostics, FrameData, HotPixelBaselineReport,
-    HotPixelCandidateReport, HotPixelProfileState, MAX_ENVELOPE_BYTES, PreviewDiagnostics,
-    ProtocolError, RawEvidenceDiagnostics, RecordingDiagnostics, Source, VisualizationDiagnostics,
-    configuration, encode_command, encode_hot_pixel_baseline_command, encode_packet_bounded,
+    HotPixelCandidateReport, HotPixelProfileState, MAX_ENVELOPE_BYTES, PiezoDiagnostics,
+    PreviewDiagnostics, ProtocolError, RawEvidenceDiagnostics, RecordingDiagnostics,
+    RepresentativeEventWindowBucketDiagnostics, RepresentativeEventWindowDiagnostics, Source,
+    VisualizationDiagnostics, configuration, encode_command, encode_hot_pixel_baseline_command,
     recording_context, wire,
 };
 
 pub use capture_protocol_core::CommandKind as UiCommand;
 
 use std::io::{self, Read};
+
+#[path = "capture_protocol/replay_wire.rs"]
+pub(crate) mod replay_wire;
 
 #[cfg(test)]
 #[path = "capture_protocol/configuration_tests.rs"]
@@ -87,32 +91,63 @@ impl From<CommonMessage> for Message {
     }
 }
 
+struct PrefixCapturingReader<'a, R> {
+    inner: &'a mut R,
+    prefix: [u8; std::mem::size_of::<u32>()],
+    captured: usize,
+    truncated_prefix: bool,
+}
+
+impl<R: Read> Read for PrefixCapturingReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        if self.captured < self.prefix.len() {
+            if count == 0 && self.captured > 0 {
+                self.truncated_prefix = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "capture protocol truncated prefix",
+                ));
+            }
+            let available = count.min(self.prefix.len() - self.captured);
+            self.prefix[self.captured..self.captured + available]
+                .copy_from_slice(&buffer[..available]);
+            self.captured += available;
+        }
+        Ok(count)
+    }
+}
+
 pub fn read_message<R: Read>(
     reader: &mut R,
     last_sequence: &mut u64,
 ) -> io::Result<Option<Result<Message, ProtocolError>>> {
-    let mut prefix = [0_u8; std::mem::size_of::<u32>()];
-    let mut got = 0;
-    while got < prefix.len() {
-        match reader.read(&mut prefix[got..])? {
-            0 if got == 0 => return Ok(None),
-            0 => return Ok(Some(Err(ProtocolError::TruncatedPrefix))),
-            count => got += count,
+    let mut recording = PrefixCapturingReader {
+        inner: reader,
+        prefix: [0_u8; std::mem::size_of::<u32>()],
+        captured: 0,
+        truncated_prefix: false,
+    };
+    match capture_protocol_core::read_packet(&mut recording) {
+        Ok(None) => Ok(None),
+        Ok(Some(packet)) => Ok(Some(decode_size_prefixed(&packet, last_sequence))),
+        Err(error) => {
+            if recording.truncated_prefix {
+                return Ok(Some(Err(ProtocolError::TruncatedPrefix)));
+            }
+            if recording.captured < recording.prefix.len() {
+                return Err(error);
+            }
+            let length = u32::from_le_bytes(recording.prefix) as usize;
+            if length < 8 {
+                return Ok(Some(Err(ProtocolError::InvalidLength)));
+            }
+            if length > MAX_ENVELOPE_BYTES {
+                return Ok(Some(Err(ProtocolError::TooLarge)));
+            }
+            Ok(Some(Err(ProtocolError::LengthMismatch)))
         }
     }
-    let length = u32::from_le_bytes(prefix) as usize;
-    if length < 8 {
-        return Ok(Some(Err(ProtocolError::InvalidLength)));
-    }
-    if length > MAX_ENVELOPE_BYTES {
-        return Ok(Some(Err(ProtocolError::TooLarge)));
-    }
-    let mut packet = vec![0_u8; length + prefix.len()];
-    packet[..prefix.len()].copy_from_slice(&prefix);
-    if reader.read_exact(&mut packet[prefix.len()..]).is_err() {
-        return Ok(Some(Err(ProtocolError::LengthMismatch)));
-    }
-    Ok(Some(decode_size_prefixed(&packet, last_sequence)))
 }
 
 pub fn decode_size_prefixed(
@@ -131,42 +166,30 @@ fn decode_extension(
     payload_type: wire::Payload,
     envelope: &wire::Envelope<'_>,
 ) -> Result<Message, ProtocolError> {
-    let message = match payload_type {
-        wire::Payload::ReplayAnalysisReady => Message::ReplayAnalysisReady(
-            crate::replay_analysis_wire::decode_ready_envelope(envelope).map_err(|message| {
-                ProtocolError::Extension {
-                    payload_type,
-                    message,
-                }
-            })?,
-        ),
-        wire::Payload::ReplayAnalysisProgressEvent => Message::ReplayAnalysisProgressEvent(
-            crate::replay_analysis_wire::decode_progress_envelope(envelope).map_err(|message| {
-                ProtocolError::Extension {
-                    payload_type,
-                    message,
-                }
-            })?,
-        ),
-        wire::Payload::ReplayAnalysisResult => Message::ReplayAnalysisResult(
-            crate::replay_analysis_wire::decode_result_envelope(envelope).map_err(|message| {
-                ProtocolError::Extension {
-                    payload_type,
-                    message,
-                }
-            })?,
-        ),
-        other => {
-            return Err(ProtocolError::UnsupportedPayload(other));
-        }
-    };
-    Ok(message)
+    match payload_type {
+        wire::Payload::ReplayAnalysisReady => replay_wire::wrap_extension(
+            payload_type,
+            crate::replay_analysis_wire::decode_ready_envelope(envelope),
+        )
+        .map(Message::ReplayAnalysisReady),
+        wire::Payload::ReplayAnalysisProgressEvent => replay_wire::wrap_extension(
+            payload_type,
+            crate::replay_analysis_wire::decode_progress_envelope(envelope),
+        )
+        .map(Message::ReplayAnalysisProgressEvent),
+        wire::Payload::ReplayAnalysisResult => replay_wire::wrap_extension(
+            payload_type,
+            crate::replay_analysis_wire::decode_result_envelope(envelope),
+        )
+        .map(Message::ReplayAnalysisResult),
+        other => Err(ProtocolError::UnsupportedPayload(other)),
+    }
 }
 
 #[cfg(test)]
 mod hot_pixel_protocol_tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{self, Cursor, Read};
 
     fn report() -> HotPixelBaselineReport {
         let mut pixel_mask = vec![0_u64; native_stream_types::EVK4_PIXEL_MASK_PROFILE.word_count];
@@ -268,5 +291,34 @@ mod hot_pixel_protocol_tests {
             read_message(&mut prefix.as_slice(), &mut 0).unwrap(),
             Some(Err(ProtocolError::TruncatedPrefix))
         );
+    }
+
+    #[test]
+    fn framing_preserves_invalid_length_and_short_payload_errors() {
+        let short_length = 7_u32.to_le_bytes();
+        assert_eq!(
+            read_message(&mut short_length.as_slice(), &mut 0).unwrap(),
+            Some(Err(ProtocolError::InvalidLength))
+        );
+        let mut packet = capture_protocol_core::encode_command(UiCommand::Shutdown, "", 0);
+        packet.pop();
+        assert_eq!(
+            read_message(&mut packet.as_slice(), &mut 0).unwrap(),
+            Some(Err(ProtocolError::LengthMismatch))
+        );
+    }
+
+    #[test]
+    fn framing_propagates_source_errors() {
+        struct FailingReader;
+        impl Read for FailingReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "fixture source failed",
+                ))
+            }
+        }
+        assert!(read_message(&mut FailingReader, &mut 0).is_err());
     }
 }

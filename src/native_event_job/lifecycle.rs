@@ -269,6 +269,24 @@ pub(super) fn run(
     }
 }
 
+#[derive(Clone, Copy)]
+enum CancellationProgress {
+    NotRequested,
+    Interrupted { kill_deadline: Instant },
+    Killed,
+}
+
+#[derive(Clone, Copy)]
+enum ChildState {
+    Running {
+        cancellation: CancellationProgress,
+    },
+    Exited {
+        status: ExitStatus,
+        drain_deadline: Instant,
+    },
+}
+
 fn monitor(
     child: &mut Child,
     cancellation: &Cancellation,
@@ -291,8 +309,8 @@ fn monitor(
         OutputStream::Stderr,
         cancellation,
     )?;
-    let mut status = child.try_wait()?;
-    if status.is_none()
+    let mut initial_status = child.try_wait()?;
+    if initial_status.is_none()
         && let Err(error) = cancellation.register(&[event(
             child.id() as usize,
             libc::EVFILT_PROC,
@@ -300,65 +318,99 @@ fn monitor(
             libc::NOTE_EXIT,
         )])
     {
-        status = child.try_wait()?;
-        if status.is_none() || error.raw_os_error() != Some(libc::ESRCH) {
+        initial_status = child.try_wait()?;
+        if initial_status.is_none() || error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
         }
     }
-    let mut kill_deadline = None;
-    let mut drain_deadline = None;
-    let mut killed = false;
+    let mut state = match initial_status {
+        Some(status) => ChildState::Exited {
+            status,
+            drain_deadline: Instant::now() + timeouts.pipe_drain_grace,
+        },
+        None => ChildState::Running {
+            cancellation: CancellationProgress::NotRequested,
+        },
+    };
     loop {
-        if status.is_none() {
-            status = child.try_wait()?;
-        }
         let now = Instant::now();
-        if status.is_some() {
-            let deadline = drain_deadline.get_or_insert(now + timeouts.pipe_drain_grace);
-            if now >= *deadline {
-                stdout.interrupt(output);
-                stderr.interrupt(output);
-            }
-        } else if cancellation.requested() {
-            if kill_deadline.is_none() {
-                let result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-                if result < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        return Err(error);
+        state = match state {
+            ChildState::Running {
+                cancellation: progress,
+            } => match child.try_wait()? {
+                Some(status) => ChildState::Exited {
+                    status,
+                    drain_deadline: now + timeouts.pipe_drain_grace,
+                },
+                None => {
+                    let progress = match progress {
+                        CancellationProgress::NotRequested if cancellation.requested() => {
+                            let result =
+                                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
+                            if result < 0 {
+                                let error = io::Error::last_os_error();
+                                if error.raw_os_error() != Some(libc::ESRCH) {
+                                    return Err(error);
+                                }
+                            }
+                            CancellationProgress::Interrupted {
+                                kill_deadline: now + timeouts.interrupt_grace,
+                            }
+                        }
+                        CancellationProgress::Interrupted { kill_deadline }
+                            if now >= kill_deadline =>
+                        {
+                            child.kill()?;
+                            output(
+                                OutputStream::Stderr,
+                                OutputLine {
+                                    text: "Native event CLI did not exit within the interrupt grace period; killed only the owned CLI with SIGKILL.".into(),
+                                    truncated: false,
+                                },
+                            );
+                            CancellationProgress::Killed
+                        }
+                        progress => progress,
+                    };
+                    ChildState::Running {
+                        cancellation: progress,
                     }
                 }
-                kill_deadline = Some(now + timeouts.interrupt_grace);
-            } else if kill_deadline.is_some_and(|deadline| now >= deadline) && !killed {
-                child.kill()?;
-                killed = true;
-                output(
-                    OutputStream::Stderr,
-                    OutputLine {
-                        text: "Native event CLI did not exit within the interrupt grace period; killed only the owned CLI with SIGKILL.".into(),
-                        truncated: false,
-                    },
-                );
+            },
+            ChildState::Exited {
+                status,
+                drain_deadline,
+            } => {
+                if now >= drain_deadline {
+                    stdout.interrupt(output);
+                    stderr.interrupt(output);
+                }
+                ChildState::Exited {
+                    status,
+                    drain_deadline,
+                }
             }
-        }
+        };
         stdout.drain(output);
         stderr.drain(output);
-        if let Some(status) = status
-            && stdout.pipe.is_none()
-            && stderr.pipe.is_none()
-        {
-            return Ok(Completion {
+        let deadline = match state {
+            ChildState::Exited {
                 status,
-                stdout_result: stdout.result,
-                stderr_result: stderr.result,
-            });
-        }
-        let deadline = if status.is_some() {
-            drain_deadline
-        } else if killed {
-            None
-        } else {
-            kill_deadline
+                drain_deadline,
+            } => {
+                if stdout.pipe.is_none() && stderr.pipe.is_none() {
+                    return Ok(Completion {
+                        status,
+                        stdout_result: stdout.result,
+                        stderr_result: stderr.result,
+                    });
+                }
+                Some(drain_deadline)
+            }
+            ChildState::Running { cancellation } => match cancellation {
+                CancellationProgress::Interrupted { kill_deadline } => Some(kill_deadline),
+                CancellationProgress::NotRequested | CancellationProgress::Killed => None,
+            },
         };
         cancellation.wait(deadline)?;
     }

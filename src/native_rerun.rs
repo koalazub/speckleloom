@@ -135,17 +135,72 @@ struct SessionStatus {
 
 type Status = Arc<SessionStatus>;
 
+impl SessionStatus {
+    fn disable(&self) {
+        let mut snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if snapshot.phase != Phase::Failed {
+            snapshot.phase = Phase::Disabled;
+        }
+        self.changed.notify_all();
+    }
+
+    fn mark_recording_finalized(&self) {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .recording_state = RecordingState::Finalized;
+    }
+}
+
 struct RerunWork {
     batch: Arc<NativeBatch>,
     skipped_batches: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputLifecycle {
+    Open { target_fps: u16 },
+    Closed { target_fps: u16 },
+}
+
+impl InputLifecycle {
+    fn target_fps(self) -> u16 {
+        match self {
+            Self::Open { target_fps } | Self::Closed { target_fps } => target_fps,
+        }
+    }
+
+    fn is_closed(self) -> bool {
+        matches!(self, Self::Closed { .. })
+    }
+
+    fn set_target_fps(&mut self, target_fps: u16) {
+        match self {
+            Self::Open {
+                target_fps: current,
+            }
+            | Self::Closed {
+                target_fps: current,
+            } => {
+                *current = target_fps;
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        let target_fps = self.target_fps();
+        *self = Self::Closed { target_fps };
+    }
 }
 
 struct RerunInputState {
     pending: Option<Arc<NativeBatch>>,
     pending_piezo: Option<Arc<PiezoBatch>>,
     skipped_batches: u64,
-    target_fps: u16,
-    closed: bool,
+    lifecycle: InputLifecycle,
 }
 
 struct RerunInput {
@@ -161,8 +216,7 @@ impl RerunInput {
                 pending: None,
                 pending_piezo: None,
                 skipped_batches: 0,
-                target_fps: 120,
-                closed: false,
+                lifecycle: InputLifecycle::Open { target_fps: 120 },
             }),
             changed: Condvar::new(),
             closed: Condvar::new(),
@@ -171,7 +225,7 @@ impl RerunInput {
 
     fn publish(&self, batch: Arc<NativeBatch>) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.closed {
+        if state.lifecycle.is_closed() {
             return;
         }
         if state.pending.replace(batch).is_some() {
@@ -182,7 +236,7 @@ impl RerunInput {
 
     fn publish_piezo(&self, batch: Arc<PiezoBatch>) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.closed {
+        if state.lifecycle.is_closed() {
             return;
         }
         state.pending_piezo = Some(batch);
@@ -198,17 +252,19 @@ impl RerunInput {
         let end = Instant::now() + timeout;
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
-            if state.target_fps != target_fps {
+            if state.lifecycle.target_fps() != target_fps {
                 return None;
             }
+            let closed = state.lifecycle.is_closed();
             let now = Instant::now();
-            if state.pending.is_some() && (now >= deadline || state.closed) {
+            if state.pending.is_some() && (now >= deadline || closed) {
+                let batch = state.pending.take()?;
                 return Some(RerunWork {
-                    batch: state.pending.take().expect("pending Rerun batch"),
+                    batch,
                     skipped_batches: state.skipped_batches,
                 });
             }
-            if state.closed || now >= end {
+            if closed || now >= end {
                 return None;
             }
             let wake_at = if state.pending.is_some() {
@@ -238,8 +294,8 @@ impl RerunInput {
                         .map_or(0, |batch| batch.retained_bytes()),
                 ),
             state.skipped_batches,
-            state.closed,
-            state.target_fps,
+            state.lifecycle.is_closed(),
+            state.lifecycle.target_fps(),
         )
     }
 
@@ -247,7 +303,8 @@ impl RerunInput {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .target_fps = target_fps;
+            .lifecycle
+            .set_target_fps(target_fps);
         self.changed.notify_one();
     }
 
@@ -255,7 +312,8 @@ impl RerunInput {
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .closed = true;
+            .lifecycle
+            .close();
         self.changed.notify_all();
         self.closed.notify_all();
     }
@@ -263,10 +321,11 @@ impl RerunInput {
     fn wait_closed(&self, timeout: Duration) -> bool {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         self.closed
-            .wait_timeout_while(state, timeout, |state| !state.closed)
+            .wait_timeout_while(state, timeout, |state| !state.lifecycle.is_closed())
             .unwrap_or_else(|error| error.into_inner())
             .0
-            .closed
+            .lifecycle
+            .is_closed()
     }
 }
 
@@ -444,16 +503,7 @@ impl NativeRerun {
 
     pub fn request_shutdown(&self) {
         self.input.close();
-        let mut snapshot = self
-            .status
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if snapshot.phase != Phase::Failed {
-            snapshot.phase = Phase::Disabled;
-        }
-        self.status.changed.notify_all();
-        drop(snapshot);
+        self.status.disable();
         (self.status.wake)();
     }
 
@@ -727,8 +777,6 @@ fn run_session(
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         snapshot.sampled_events = snapshot.sampled_events.saturating_add(sampled as u64);
-        snapshot.queue_bytes = input.snapshot().0;
-        snapshot.skipped_batches = work.skipped_batches;
         status.changed.notify_all();
     }
     input.close();
@@ -749,11 +797,7 @@ fn run_session(
         (&kind, reservation.as_deref(), file_sink)
     {
         finalize_rrd(path, marker, sink.finish())?;
-        status
-            .snapshot
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .recording_state = RecordingState::Finalized;
+        status.mark_recording_finalized();
     }
     if let Some(viewer) = viewer.as_mut() {
         viewer.stop();
@@ -761,15 +805,7 @@ fn run_session(
     if let Some(error) = viewer.as_ref().and_then(ViewerOwner::failure) {
         return Err(error);
     }
-    let mut snapshot = status
-        .snapshot
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if snapshot.phase != Phase::Failed {
-        snapshot.phase = Phase::Disabled;
-    }
-    snapshot.queue_bytes = 0;
-    status.changed.notify_all();
+    status.disable();
     Ok(())
 }
 
@@ -1628,10 +1664,13 @@ impl NativeRrdSink {
         if matches!(&state.state, RrdWriterState::Finished) {
             return Ok(());
         }
-        let RrdWriterState::Writing(mut encoder) =
-            std::mem::replace(&mut state.state, RrdWriterState::Finished)
-        else {
-            unreachable!("native RRD writer state checked above");
+        let mut encoder = match std::mem::replace(&mut state.state, RrdWriterState::Finished) {
+            RrdWriterState::Writing(encoder) => encoder,
+            RrdWriterState::Failed(error) => {
+                state.state = RrdWriterState::Failed(error.clone());
+                return Err(error);
+            }
+            RrdWriterState::Finished => return Ok(()),
         };
         let result = encoder
             .finish()
