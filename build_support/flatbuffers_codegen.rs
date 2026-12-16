@@ -1,14 +1,58 @@
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-struct Contract {
-    version: String,
-    schema: PathBuf,
-    include_dirs: Vec<PathBuf>,
-    rust_flags: Vec<String>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContractKey {
+    Version,
+    Schema,
+    IncludeDirs,
+    RustFlags,
+}
+
+impl ContractKey {
+    pub const ALL: [Self; 4] = [
+        Self::Version,
+        Self::Schema,
+        Self::IncludeDirs,
+        Self::RustFlags,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Schema => "schema",
+            Self::IncludeDirs => "include_dirs",
+            Self::RustFlags => "rust_flags",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        for key in Self::ALL {
+            if key.name() == value {
+                return Ok(key);
+            }
+        }
+        Err(format!("unknown FlatBuffers contract key {value}"))
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Version => 0,
+            Self::Schema => 1,
+            Self::IncludeDirs => 2,
+            Self::RustFlags => 3,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodegenContract {
+    pub version: String,
+    pub schema: PathBuf,
+    pub include_dirs: Vec<PathBuf>,
+    pub rust_flags: Vec<String>,
 }
 
 fn relative_path(value: &str, field: &str) -> Result<PathBuf, String> {
@@ -25,52 +69,41 @@ fn relative_path(value: &str, field: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn read_contract(root: &Path) -> Result<Contract, String> {
-    let path = root.join("tools/flatbuffers-codegen.conf");
-    let contents = fs::read_to_string(&path).map_err(|error| {
-        format!(
-            "read FlatBuffers codegen contract {}: {error}",
-            path.display()
-        )
-    })?;
-    let mut values = BTreeMap::new();
+pub fn parse_contract(contents: &str) -> Result<CodegenContract, String> {
+    let mut values: [Option<String>; 4] = std::array::from_fn(|_| None);
     for line in contents.lines().filter(|line| !line.trim().is_empty()) {
         let (key, value) = line
             .split_once('=')
             .ok_or("FlatBuffers contract lines must be key=value")?;
-        if values
-            .insert(key.trim().to_owned(), value.trim().to_owned())
-            .is_some()
-        {
-            return Err(format!("duplicate FlatBuffers contract key {key}"));
+        let key = ContractKey::parse(key.trim())?;
+        let slot = &mut values[key.index()];
+        if slot.is_some() {
+            return Err(format!("duplicate FlatBuffers contract key {}", key.name()));
+        }
+        *slot = Some(value.trim().to_owned());
+    }
+    for key in ContractKey::ALL {
+        if values[key.index()].is_none() {
+            return Err(format!("missing FlatBuffers contract key {}", key.name()));
         }
     }
-    let expected = ["version", "schema", "include_dirs", "rust_flags"];
-    if values.len() != expected.len() {
-        return Err("FlatBuffers codegen contract has missing or unknown keys".into());
-    }
-    for key in expected {
-        if !values.contains_key(key) {
-            return Err(format!("missing FlatBuffers contract key {key}"));
-        }
-    }
-    let version = values
-        .remove("version")
+    let version = values[ContractKey::Version.index()]
+        .take()
         .ok_or("missing FlatBuffers contract version")?;
     let schema = relative_path(
-        &values
-            .remove("schema")
+        &values[ContractKey::Schema.index()]
+            .take()
             .ok_or("missing FlatBuffers contract schema")?,
         "schema",
     )?;
-    let include_dirs = values
-        .remove("include_dirs")
+    let include_dirs = values[ContractKey::IncludeDirs.index()]
+        .take()
         .ok_or("missing FlatBuffers contract include_dirs")?
         .split_whitespace()
         .map(|value| relative_path(value, "include_dirs"))
         .collect::<Result<Vec<_>, _>>()?;
-    let rust_flags = values
-        .remove("rust_flags")
+    let rust_flags = values[ContractKey::RustFlags.index()]
+        .take()
         .ok_or("missing FlatBuffers contract rust_flags")?
         .split_whitespace()
         .map(str::to_owned)
@@ -84,12 +117,23 @@ fn read_contract(root: &Path) -> Result<Contract, String> {
     if rust_flags.is_empty() {
         return Err("FlatBuffers Rust flags are empty".into());
     }
-    Ok(Contract {
+    Ok(CodegenContract {
         version,
         schema,
         include_dirs,
         rust_flags,
     })
+}
+
+fn read_contract(root: &Path) -> Result<CodegenContract, String> {
+    let path = root.join("tools/flatbuffers-codegen.conf");
+    let contents = fs::read_to_string(&path).map_err(|error| {
+        format!(
+            "read FlatBuffers codegen contract {}: {error}",
+            path.display()
+        )
+    })?;
+    parse_contract(&contents)
 }
 
 fn resolve_compiler(version: &str) -> Result<PathBuf, String> {
@@ -258,4 +302,85 @@ pub fn generate_rust(root: &Path, output: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = "version=25.12.19\nschema=protocol/capture.fbs\ninclude_dirs=protocol\nrust_flags=--rust --filename-suffix _generated --gen-all\n";
+
+    #[test]
+    fn codegen_contract_parses_typed_fields_and_preserves_order() {
+        let contract = parse_contract(VALID).unwrap();
+        assert_eq!(contract.version, "25.12.19");
+        assert_eq!(contract.schema, PathBuf::from("protocol/capture.fbs"));
+        assert_eq!(contract.include_dirs, vec![PathBuf::from("protocol")]);
+        assert_eq!(
+            contract.rust_flags,
+            vec!["--rust", "--filename-suffix", "_generated", "--gen-all"]
+        );
+        for key in ContractKey::ALL {
+            assert_eq!(ContractKey::parse(key.name()), Ok(key));
+        }
+    }
+
+    #[test]
+    fn codegen_contract_rejects_duplicate_unknown_and_missing_keys() {
+        let duplicate = format!("{VALID}version=25.12.19\n");
+        assert_eq!(
+            parse_contract(&duplicate),
+            Err("duplicate FlatBuffers contract key version".into())
+        );
+        let unknown = VALID.replace(
+            "include_dirs=protocol",
+            "include_dirs=protocol\nmystery=value",
+        );
+        assert_eq!(
+            parse_contract(&unknown),
+            Err("unknown FlatBuffers contract key mystery".into())
+        );
+        let missing = VALID.replace(
+            "rust_flags=--rust --filename-suffix _generated --gen-all\n",
+            "",
+        );
+        assert_eq!(
+            parse_contract(&missing),
+            Err("missing FlatBuffers contract key rust_flags".into())
+        );
+        assert_eq!(
+            parse_contract("not-a-pair"),
+            Err("FlatBuffers contract lines must be key=value".into())
+        );
+    }
+
+    #[test]
+    fn codegen_contract_rejects_unsafe_paths_and_empty_values() {
+        for invalid in ["../outside.fbs", "/absolute.fbs", "."] {
+            let contents =
+                VALID.replace("schema=protocol/capture.fbs", &format!("schema={invalid}"));
+            assert_eq!(
+                parse_contract(&contents),
+                Err("FlatBuffers contract path schema must stay inside the repository".into())
+            );
+        }
+        let empty_version = VALID.replace("version=25.12.19", "version=");
+        assert_eq!(
+            parse_contract(&empty_version),
+            Err("FlatBuffers compiler version is empty".into())
+        );
+        let empty_include = VALID.replace("include_dirs=protocol", "include_dirs=");
+        assert_eq!(
+            parse_contract(&empty_include),
+            Err("FlatBuffers include directories are empty".into())
+        );
+        let empty_flags = VALID.replace(
+            "rust_flags=--rust --filename-suffix _generated --gen-all",
+            "rust_flags=",
+        );
+        assert_eq!(
+            parse_contract(&empty_flags),
+            Err("FlatBuffers Rust flags are empty".into())
+        );
+    }
 }
