@@ -4,7 +4,11 @@ pub use native_stream_types::{
     PixelMaskProfile, PixelMaskProfileError, PixelMaskSupport,
 };
 mod catalog;
+mod configuration;
 pub use catalog::*;
+use configuration::{
+    ConfigurationSession, ValidatedConfigurationTicket, ValidatedSensorConfiguration,
+};
 use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeDriverHealth};
 use neuromorphic_drivers::{devices::prophesee_evk4, flag::Flag, usb::Overflow};
 use std::{
@@ -12,7 +16,7 @@ use std::{
     collections::{BinaryHeap, VecDeque},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -76,6 +80,7 @@ const _: () = assert!(
 );
 const DRIVER_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_QUEUED_BATCHES: usize = 1;
+const MAX_QUEUED_RECORDING_BATCHES: usize = 32;
 pub const CONFIGURATION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +129,7 @@ struct ActiveHotPixelBaseline {
     generation: u64,
     start_sensor_time_us: u64,
     end_sensor_time_us: u64,
+    anchored: bool,
     sampled_event_count: u64,
 }
 
@@ -234,6 +240,18 @@ impl HotPixelDetector {
     }
 
     pub fn start(&mut self, generation: u64, sensor_clock_us: u64) -> HotPixelBaselineReport {
+        self.start_internal(generation, Some(sensor_clock_us))
+    }
+
+    pub fn start_unanchored(&mut self, generation: u64) -> HotPixelBaselineReport {
+        self.start_internal(generation, None)
+    }
+
+    fn start_internal(
+        &mut self,
+        generation: u64,
+        sensor_clock_us: Option<u64>,
+    ) -> HotPixelBaselineReport {
         if generation == 0 || generation <= self.last_generation {
             return self
                 .rejection_report(HotPixelBaselineStatus::RejectedStaleGeneration, generation);
@@ -243,25 +261,36 @@ impl HotPixelDetector {
                 .rejection_report(HotPixelBaselineStatus::RejectedAlreadyRunning, generation);
         }
         self.counts.fill(0);
+        let start = sensor_clock_us.unwrap_or(0);
         self.active = Some(ActiveHotPixelBaseline {
             generation,
-            start_sensor_time_us: sensor_clock_us,
-            end_sensor_time_us: sensor_clock_us,
+            start_sensor_time_us: start,
+            end_sensor_time_us: start,
+            anchored: sensor_clock_us.is_some(),
             sampled_event_count: 0,
         });
         self.last_generation = generation;
-        self.empty_report(
-            HotPixelBaselineStatus::Running,
-            generation,
-            sensor_clock_us,
-            sensor_clock_us,
-        )
+        self.empty_report(HotPixelBaselineStatus::Running, generation, start, start)
     }
 
     pub fn observe(&mut self, batch: &NativeBatch) {
         let Some(active) = self.active.as_mut() else {
             return;
         };
+        if !active.anchored {
+            active.anchored = true;
+            active.start_sensor_time_us = batch
+                .events
+                .first()
+                .map_or(batch.sensor_clock_us, |event| event.t_us);
+            active.end_sensor_time_us = batch
+                .events
+                .last()
+                .map_or(batch.sensor_clock_us, |event| event.t_us)
+                .max(batch.sensor_clock_us);
+        } else {
+            active.end_sensor_time_us = active.end_sensor_time_us.max(batch.sensor_clock_us);
+        }
         let width = self.width;
         let height = self.height;
         for event in &batch.events {
@@ -273,7 +302,6 @@ impl HotPixelDetector {
                 }
             }
         }
-        active.end_sensor_time_us = active.end_sensor_time_us.max(batch.sensor_clock_us);
     }
 
     pub fn finish(&mut self, generation: u64) -> HotPixelBaselineReport {
@@ -460,12 +488,11 @@ fn median_event_count(counts: &mut [u64]) -> f64 {
 fn hot_pixel_mask(profile: &PixelMaskProfile, candidates: &[HotPixelCandidate]) -> Vec<u64> {
     let mut mask = vec![0_u64; profile.word_count];
     for (ordinal, candidate) in candidates.iter().enumerate() {
-        match profile.place_pixel(&mut mask, ordinal, candidate.x, candidate.y) {
-            Ok(()) => {}
-            Err(PixelMaskProfileError::EntryBeyondMask { .. }) => break,
-            Err(error) => {
-                panic!("validated pixel-mask profile rejects a detected candidate: {error}")
-            }
+        if profile
+            .place_pixel(&mut mask, ordinal, candidate.x, candidate.y)
+            .is_err()
+        {
+            break;
         }
     }
     mask
@@ -564,11 +591,12 @@ impl CameraOpenError {
     }
 }
 
-fn classify_libusb_error(debug_name: &str) -> CameraOpenErrorKind {
-    match debug_name {
-        "Access" => CameraOpenErrorKind::PermissionDenied,
-        "Busy" => CameraOpenErrorKind::Busy,
-        "NoDevice" | "NotFound" => CameraOpenErrorKind::Unavailable,
+fn classify_libusb_error(error: neuromorphic_drivers::rusb::Error) -> CameraOpenErrorKind {
+    use neuromorphic_drivers::rusb::Error as RusbError;
+    match error {
+        RusbError::Access => CameraOpenErrorKind::PermissionDenied,
+        RusbError::Busy => CameraOpenErrorKind::Busy,
+        RusbError::NoDevice | RusbError::NotFound => CameraOpenErrorKind::Unavailable,
         _ => CameraOpenErrorKind::Communication,
     }
 }
@@ -582,9 +610,8 @@ fn classify_usb_error(error: &neuromorphic_drivers::usb::Error) -> CameraOpenErr
         UsbError::Busy => CameraOpenErrorKind::Busy,
         UsbError::BusNumberAndAddressUnsupportedDevice { .. }
         | UsbError::BusNumberAndAddressUnexpectedIds { .. } => CameraOpenErrorKind::Unsupported,
-        UsbError::Rusb(error) | UsbError::BusNumberAndAddressAccessError { error, .. } => {
-            classify_libusb_error(&format!("{error:?}"))
-        }
+        UsbError::Rusb(error) => classify_libusb_error(*error),
+        UsbError::BusNumberAndAddressAccessError { error, .. } => classify_libusb_error(*error),
         _ => CameraOpenErrorKind::Communication,
     }
 }
@@ -689,11 +716,8 @@ impl NativeSensorConfiguration {
         self.validate()
     }
 
-    pub(crate) fn to_driver_configuration(
-        &self,
-    ) -> Result<prophesee_evk4::Configuration, NativeConfigurationValidationError> {
-        self.validate()?;
-        Ok(prophesee_evk4::Configuration {
+    pub(crate) fn driver_configuration(&self) -> prophesee_evk4::Configuration {
+        prophesee_evk4::Configuration {
             biases: self.biases.clone(),
             x_mask: self.x_mask,
             y_mask: self.y_mask,
@@ -703,7 +727,14 @@ impl NativeSensorConfiguration {
             clock: self.clock.clone(),
             rate_limiter: self.rate_limiter.clone(),
             enable_output: self.enable_output,
-        })
+        }
+    }
+
+    pub(crate) fn to_driver_configuration(
+        &self,
+    ) -> Result<prophesee_evk4::Configuration, NativeConfigurationValidationError> {
+        self.validate()?;
+        Ok(self.driver_configuration())
     }
 }
 
@@ -768,7 +799,7 @@ pub enum NativeConfigurationError {
 
 struct NativeConfigurationCommand {
     ticket: NativeConfigurationTicket,
-    configuration: NativeSensorConfiguration,
+    configuration: ValidatedSensorConfiguration,
 }
 
 struct NativeConfigurationQueueSender {
@@ -791,17 +822,25 @@ fn native_configuration_queue() -> (
 }
 
 impl NativeConfigurationQueueSender {
+    #[cfg(test)]
     fn submit(
         &self,
         ticket: NativeConfigurationTicket,
         configuration: &NativeSensorConfiguration,
     ) -> Result<(), NativeConfigurationError> {
-        if ticket.session_generation == 0 || ticket.request_id == 0 {
-            return Err(NativeConfigurationError::ZeroTicketIdentifier);
-        }
+        let ticket = ValidatedConfigurationTicket::try_from_ticket(ticket)?;
+        let configuration = ValidatedSensorConfiguration::try_new(configuration.clone())?;
+        self.submit_validated(ticket, configuration)
+    }
+
+    fn submit_validated(
+        &self,
+        ticket: ValidatedConfigurationTicket,
+        configuration: ValidatedSensorConfiguration,
+    ) -> Result<(), NativeConfigurationError> {
         match self.sender.try_send(NativeConfigurationCommand {
-            ticket,
-            configuration: configuration.clone(),
+            ticket: ticket.ticket(),
+            configuration,
         }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(NativeConfigurationError::QueueFull),
@@ -827,7 +866,46 @@ pub struct NativeTransportTelemetry {
     pub decoded_batch_wait_high_water_us: u64,
     pub decoded_batches_dropped: u64,
     pub decoded_events_dropped: u64,
+    pub decoded_triggers_dropped: u64,
     pub decoded_batch_high_water_batches: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeRawRecordingEpoch(u64);
+
+impl NativeRawRecordingEpoch {
+    pub const fn from_sequence(sequence: u64) -> Self {
+        Self(sequence)
+    }
+
+    pub fn sequence(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeRawMembership {
+    Unrecorded,
+    RawRecording { epoch: NativeRawRecordingEpoch },
+}
+
+impl NativeRawMembership {
+    pub fn is_raw(self) -> bool {
+        matches!(self, Self::RawRecording { .. })
+    }
+
+    pub fn epoch(self) -> Option<NativeRawRecordingEpoch> {
+        match self {
+            Self::Unrecorded => None,
+            Self::RawRecording { epoch } => Some(epoch),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct NativeCameraRecordedBatch {
+    pub batch: Arc<NativeBatch>,
+    pub raw_membership: NativeRawMembership,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -996,7 +1074,7 @@ impl TransportTelemetryRecorder {
             .max(element_count(depth));
     }
 
-    fn observe_dropped_batches(&self, batches: usize, events: usize) {
+    fn observe_dropped_batches(&self, batches: usize, events: usize, triggers: usize) {
         let mut telemetry = self.lock();
         telemetry.decoded_batches_dropped = telemetry
             .decoded_batches_dropped
@@ -1004,6 +1082,9 @@ impl TransportTelemetryRecorder {
         telemetry.decoded_events_dropped = telemetry
             .decoded_events_dropped
             .saturating_add(element_count(events));
+        telemetry.decoded_triggers_dropped = telemetry
+            .decoded_triggers_dropped
+            .saturating_add(element_count(triggers));
     }
 }
 
@@ -1040,24 +1121,44 @@ impl RawSinkReceiptIssuer {
     }
 }
 
+struct InstalledRawSink {
+    sink: Arc<dyn NativeRawBlockSink>,
+    epoch: NativeRawRecordingEpoch,
+}
+
 struct RawSinkBoundary {
-    installed: RwLock<Option<Arc<dyn NativeRawBlockSink>>>,
+    installed: RwLock<Option<InstalledRawSink>>,
     failure: Mutex<Option<NativeRawAdmissionFailure>>,
     telemetry: Mutex<NativeRawSinkTelemetry>,
     receipts: RawSinkReceiptIssuer,
+    recording_active: Arc<AtomicBool>,
+    next_epoch: AtomicU64,
 }
 
 impl RawSinkBoundary {
+    #[cfg(test)]
     fn new(receipts: RawSinkReceiptIssuer) -> Self {
+        Self::with_recording_flag(receipts, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn with_recording_flag(
+        receipts: RawSinkReceiptIssuer,
+        recording_active: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             installed: RwLock::new(None),
             failure: Mutex::new(None),
             telemetry: Mutex::new(NativeRawSinkTelemetry::default()),
             receipts,
+            recording_active,
+            next_epoch: AtomicU64::new(0),
         }
     }
 
-    fn install(&self, sink: Arc<dyn NativeRawBlockSink>) -> Result<(), NativeRawSinkError> {
+    fn install(
+        &self,
+        sink: Arc<dyn NativeRawBlockSink>,
+    ) -> Result<NativeRawRecordingEpoch, NativeRawSinkError> {
         let mut installed = self
             .installed
             .write()
@@ -1065,7 +1166,12 @@ impl RawSinkBoundary {
         if installed.is_some() {
             return Err(NativeRawSinkError::AlreadyInstalled);
         }
-        *installed = Some(sink);
+        let epoch = NativeRawRecordingEpoch(
+            self.next_epoch
+                .fetch_add(1, AtomicOrdering::Relaxed)
+                .saturating_add(1),
+        );
+        *installed = Some(InstalledRawSink { sink, epoch });
         *self
             .failure
             .lock()
@@ -1074,14 +1180,20 @@ impl RawSinkBoundary {
             .telemetry
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = NativeRawSinkTelemetry::default();
-        Ok(())
+        self.recording_active.store(true, AtomicOrdering::Release);
+        Ok(epoch)
     }
 
     fn remove(&self) -> Option<Arc<dyn NativeRawBlockSink>> {
-        self.installed
+        let removed = self
+            .installed
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
+            .take();
+        if removed.is_some() {
+            self.recording_active.store(false, AtomicOrdering::Release);
+        }
+        removed.map(|installed| installed.sink)
     }
 
     fn failure(&self) -> Option<NativeRawAdmissionFailure> {
@@ -1098,21 +1210,25 @@ impl RawSinkBoundary {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn admit(&self, received_at: Instant, bytes: &[u8]) {
-        let installed = self
-            .installed
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(sink) = installed.as_ref() else {
-            return;
+    fn admit(&self, received_at: Instant, bytes: &[u8]) -> NativeRawMembership {
+        let (epoch, result) = {
+            let installed = self
+                .installed
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(active) = installed.as_ref() else {
+                return NativeRawMembership::Unrecorded;
+            };
+            let Some(receipt) = self.receipts.receipt_at(received_at) else {
+                drop(installed);
+                self.record_failure(NativeRawAdmissionFailure::failure(
+                    "host receipt UNIX anchor is unavailable: system clock precedes the UNIX epoch",
+                ));
+                return NativeRawMembership::Unrecorded;
+            };
+            (active.epoch, active.sink.try_admit_block(receipt, bytes))
         };
-        let Some(receipt) = self.receipts.receipt_at(received_at) else {
-            self.record_failure(NativeRawAdmissionFailure::failure(
-                "host receipt UNIX anchor is unavailable: system clock precedes the UNIX epoch",
-            ));
-            return;
-        };
-        match sink.try_admit_block(receipt, bytes) {
+        match result {
             Ok(()) => {
                 let mut telemetry = self
                     .telemetry
@@ -1122,8 +1238,12 @@ impl RawSinkBoundary {
                 telemetry.raw_bytes_admitted = telemetry
                     .raw_bytes_admitted
                     .saturating_add(byte_count(bytes.len()));
+                NativeRawMembership::RawRecording { epoch }
             }
-            Err(failure) => self.record_failure(failure),
+            Err(failure) => {
+                self.record_failure(failure);
+                NativeRawMembership::Unrecorded
+            }
         }
     }
 
@@ -1186,6 +1306,10 @@ pub enum NativeAcquisitionError {
     PacketUnaligned { length: usize },
     #[error("event conversion exceeded the native batch element limit")]
     ConversionExceededBatchLimit,
+    #[error(
+        "decoded camera batch queue overflowed while recording with {capacity} batches retained"
+    )]
+    DecodedQueueOverflow { capacity: usize },
     #[error("{0}")]
     Configuration(#[from] NativeConfigurationError),
 }
@@ -1196,7 +1320,8 @@ impl NativeAcquisitionError {
             Self::Driver { .. } | Self::TransportOverflow => "camera_read",
             Self::PacketExceedsDriverBuffer { .. }
             | Self::PacketUnaligned { .. }
-            | Self::ConversionExceededBatchLimit => "camera_decode",
+            | Self::ConversionExceededBatchLimit
+            | Self::DecodedQueueOverflow { .. } => "camera_decode",
             Self::Configuration(_) => "camera_configuration",
         }
     }
@@ -1206,11 +1331,17 @@ impl NativeAcquisitionError {
 pub enum NativeCameraRead {
     Wake,
     Batch(Arc<NativeBatch>),
+    Recorded(NativeCameraRecordedBatch),
     Finished,
 }
 
+struct QueuedDecodedBatch {
+    batch: Arc<NativeBatch>,
+    raw_membership: NativeRawMembership,
+}
+
 struct BatchQueueState {
-    batches: VecDeque<Arc<NativeBatch>>,
+    batches: VecDeque<QueuedDecodedBatch>,
     wake_pending: bool,
     cancelled: bool,
     finished: bool,
@@ -1223,15 +1354,22 @@ struct BatchQueue {
     batch_available: Condvar,
     consumer_waiters_changed: Condvar,
     telemetry: Arc<TransportTelemetryRecorder>,
+    recording_active: Arc<AtomicBool>,
 }
 
 impl BatchQueue {
     #[cfg(test)]
     fn new() -> Self {
-        Self::with_telemetry(Arc::new(TransportTelemetryRecorder::default()))
+        Self::with_recording_flag(
+            Arc::new(TransportTelemetryRecorder::default()),
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
-    fn with_telemetry(telemetry: Arc<TransportTelemetryRecorder>) -> Self {
+    fn with_recording_flag(
+        telemetry: Arc<TransportTelemetryRecorder>,
+        recording_active: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             state: Mutex::new(BatchQueueState {
                 batches: VecDeque::with_capacity(MAX_QUEUED_BATCHES),
@@ -1244,6 +1382,7 @@ impl BatchQueue {
             batch_available: Condvar::new(),
             consumer_waiters_changed: Condvar::new(),
             telemetry,
+            recording_active,
         }
     }
 
@@ -1279,31 +1418,72 @@ impl BatchQueue {
         self.lock_state().cancelled
     }
 
+    #[cfg(test)]
     fn push(&self, batch: Arc<NativeBatch>) -> bool {
+        self.push_recorded(batch, NativeRawMembership::Unrecorded)
+    }
+
+    fn push_recorded(&self, batch: Arc<NativeBatch>, raw_membership: NativeRawMembership) -> bool {
         let mut state = self.lock_state();
         if state.cancelled || state.finished {
             return false;
         }
+        let preserve_recorded = self.recording_active.load(AtomicOrdering::Acquire)
+            || raw_membership.is_raw()
+            || state
+                .batches
+                .iter()
+                .any(|entry| entry.raw_membership.is_raw());
+        if preserve_recorded && state.batches.len() >= MAX_QUEUED_RECORDING_BATCHES {
+            state.error = Some(NativeAcquisitionError::DecodedQueueOverflow {
+                capacity: MAX_QUEUED_RECORDING_BATCHES,
+            });
+            drop(state);
+            self.telemetry
+                .observe_decoded_batch_depth(MAX_QUEUED_RECORDING_BATCHES);
+            self.batch_available.notify_all();
+            self.consumer_waiters_changed.notify_all();
+            return false;
+        }
         let mut dropped_batches = 0;
         let mut dropped_events = 0;
+        let mut dropped_triggers = 0;
         let mut dropped = Vec::new();
-        while state.batches.len() >= MAX_QUEUED_BATCHES {
-            let Some(oldest) = state.batches.pop_front() else {
-                break;
-            };
-            dropped_batches += 1;
-            dropped_events += oldest.events.len();
-            dropped.push(oldest);
+        if !preserve_recorded {
+            while state.batches.len() >= MAX_QUEUED_BATCHES {
+                let Some(oldest) = state.batches.pop_front() else {
+                    break;
+                };
+                dropped_batches += 1;
+                dropped_events += oldest.batch.events.len();
+                dropped_triggers += oldest.batch.triggers.len();
+                dropped.push(oldest.batch);
+            }
         }
-        state.batches.push_back(batch);
+        state.batches.push_back(QueuedDecodedBatch {
+            batch,
+            raw_membership,
+        });
         let depth = state.batches.len();
         drop(state);
         drop(dropped);
         self.telemetry
-            .observe_dropped_batches(dropped_batches, dropped_events);
+            .observe_dropped_batches(dropped_batches, dropped_events, dropped_triggers);
         self.telemetry.observe_decoded_batch_depth(depth);
         self.batch_available.notify_one();
         true
+    }
+
+    fn drain_pending(&self) -> Vec<NativeCameraRecordedBatch> {
+        let mut state = self.lock_state();
+        let mut drained = Vec::with_capacity(state.batches.len());
+        while let Some(entry) = state.batches.pop_front() {
+            drained.push(NativeCameraRecordedBatch {
+                batch: entry.batch,
+                raw_membership: entry.raw_membership,
+            });
+        }
+        drained
     }
 
     fn finish(&self, error: Option<NativeAcquisitionError>) {
@@ -1332,8 +1512,11 @@ impl BatchQueue {
                 state.wake_pending = false;
                 return Ok(NativeCameraRead::Wake);
             }
-            if let Some(batch) = state.batches.pop_front() {
-                return Ok(NativeCameraRead::Batch(batch));
+            if let Some(entry) = state.batches.pop_front() {
+                return Ok(NativeCameraRead::Recorded(NativeCameraRecordedBatch {
+                    batch: entry.batch,
+                    raw_membership: entry.raw_membership,
+                }));
             }
             if let Some(error) = &state.error {
                 return Err(error.clone());
@@ -1403,14 +1586,8 @@ pub struct NativeCamera {
     cancel: CameraCancelHandle,
     telemetry: Arc<TransportTelemetryRecorder>,
     raw_sink: Arc<RawSinkBoundary>,
-    configuration_sender: NativeConfigurationQueueSender,
-    configuration_submissions: Receiver<NativeConfigurationTicket>,
-    configuration_generation: Option<u64>,
-    last_configuration_request_id: u64,
-    configuration_call: NativeConfigurationCall,
-    configuration_timeout: Duration,
-    accepted_sensor_configuration: Option<NativeSensorConfiguration>,
-    recording_requires_reopen: bool,
+    acquisition_anchor: Arc<Mutex<Option<NativeEvt3State>>>,
+    configuration: ConfigurationSession,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -1436,22 +1613,19 @@ impl NativeCamera {
     }
 
     pub fn initial_sensor_configuration(&self) -> Option<NativeSensorConfiguration> {
-        self.accepted_sensor_configuration.clone()
+        self.configuration.initial_configuration()
     }
 
     pub fn recording_requires_reopen(&self) -> bool {
-        self.recording_requires_reopen
+        self.configuration.recording_requires_reopen()
     }
 
     pub fn configuration_call(&self) -> NativeConfigurationCall {
-        self.configuration_call
+        self.configuration.call()
     }
 
     pub fn configuration_call_deadline(&self) -> Option<Instant> {
-        match self.configuration_call {
-            NativeConfigurationCall::Awaiting { deadline, .. } => Some(deadline),
-            _ => None,
-        }
+        self.configuration.call_deadline()
     }
 
     pub fn submit_sensor_configuration(
@@ -1468,43 +1642,13 @@ impl NativeCamera {
         configuration: &NativeSensorConfiguration,
         now: Instant,
     ) -> Result<(), NativeConfigurationError> {
-        if !self.capabilities.configuration.live_update {
-            return Err(NativeConfigurationError::UnsupportedModel);
-        }
-        if ticket.session_generation == 0 || ticket.request_id == 0 {
-            return Err(NativeConfigurationError::ZeroTicketIdentifier);
-        }
-        if self.queue.is_closed() {
-            return Err(NativeConfigurationError::AcquisitionClosed);
-        }
-        if let Some(generation) = self.configuration_generation
-            && generation != ticket.session_generation
-        {
-            return Err(NativeConfigurationError::StaleSessionGeneration);
-        }
-        if ticket.request_id <= self.last_configuration_request_id {
-            return Err(NativeConfigurationError::StaleRequestId);
-        }
-        if matches!(
-            self.configuration_call,
-            NativeConfigurationCall::Awaiting { .. }
-        ) {
-            return Err(NativeConfigurationError::CallOutstanding);
-        }
-        let previous = self
-            .accepted_sensor_configuration
-            .as_ref()
-            .ok_or(NativeConfigurationError::InitialConfigurationUnavailable)?;
-        configuration.validate_live_update_from(previous)?;
-        self.configuration_sender.submit(ticket, configuration)?;
-        self.configuration_generation = Some(ticket.session_generation);
-        self.last_configuration_request_id = ticket.request_id;
-        self.configuration_call = NativeConfigurationCall::Awaiting {
+        self.configuration.submit_at(
             ticket,
-            deadline: now + self.configuration_timeout,
-        };
-        self.accepted_sensor_configuration = Some(configuration.clone());
-        self.recording_requires_reopen = true;
+            configuration,
+            self.capabilities.configuration.live_update,
+            self.queue.is_closed(),
+            now,
+        )?;
         self.cancel.wake();
         Ok(())
     }
@@ -1513,47 +1657,13 @@ impl NativeCamera {
         &mut self,
         now: Instant,
     ) -> Option<NativeConfigurationSubmission> {
-        let NativeConfigurationCall::Awaiting { ticket, deadline } = self.configuration_call else {
-            return None;
-        };
-        if now < deadline {
-            return None;
-        }
-        self.configuration_call = NativeConfigurationCall::Failed { ticket };
-        Some(NativeConfigurationSubmission {
-            ticket,
-            status: NativeConfigurationCallStatus::NotificationLost,
-        })
+        self.configuration.expire(now)
     }
 
     pub fn try_next_configuration_submission(
         &mut self,
     ) -> Result<Option<NativeConfigurationSubmission>, NativeConfigurationError> {
-        match self.configuration_submissions.try_recv() {
-            Ok(ticket)
-                if matches!(
-                    self.configuration_call,
-                    NativeConfigurationCall::Awaiting {
-                        ticket: pending,
-                        ..
-                    } if pending == ticket
-                ) =>
-            {
-                self.configuration_call = NativeConfigurationCall::Returned { ticket };
-                Ok(Some(NativeConfigurationSubmission {
-                    ticket,
-                    status: NativeConfigurationCallStatus::DriverCallReturned,
-                }))
-            }
-            Ok(ticket) => Ok(Some(NativeConfigurationSubmission {
-                ticket,
-                status: NativeConfigurationCallStatus::DriverCallReturned,
-            })),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => {
-                Err(NativeConfigurationError::SubmissionNotificationsClosed)
-            }
-        }
+        self.configuration.try_next_submission()
     }
 
     pub fn next_batch(&mut self) -> Result<NativeCameraRead, NativeAcquisitionError> {
@@ -1592,10 +1702,49 @@ impl NativeCamera {
         if self.queue.is_closed() {
             return Err(NativeRawSinkError::AcquisitionClosed);
         }
-        self.raw_sink.install(sink)
+        let _anchor = self
+            .acquisition_anchor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.raw_sink.install(sink).map(|_| ())
+    }
+
+    pub fn drain_pending_batches(&self) -> Vec<NativeCameraRecordedBatch> {
+        self.queue.drain_pending()
+    }
+
+    pub fn reserve_raw_recording(
+        &self,
+    ) -> Result<NativeRawRecordingReservation<'_>, NativeRawSinkError> {
+        if self.queue.is_closed() {
+            return Err(NativeRawSinkError::AcquisitionClosed);
+        }
+        if self
+            .raw_sink
+            .installed
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+        {
+            return Err(NativeRawSinkError::AlreadyInstalled);
+        }
+        let guard = self
+            .acquisition_anchor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let evt3_state = *guard;
+        Ok(NativeRawRecordingReservation {
+            boundary: &self.raw_sink,
+            guard,
+            evt3_state,
+        })
     }
 
     pub fn remove_raw_block_sink(&self) -> Option<Arc<dyn NativeRawBlockSink>> {
+        let _anchor = self
+            .acquisition_anchor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.raw_sink.remove()
     }
 
@@ -1605,6 +1754,27 @@ impl NativeCamera {
 
     pub fn raw_sink_telemetry(&self) -> NativeRawSinkTelemetry {
         self.raw_sink.telemetry()
+    }
+}
+
+pub struct NativeRawRecordingReservation<'a> {
+    boundary: &'a RawSinkBoundary,
+    guard: MutexGuard<'a, Option<NativeEvt3State>>,
+    evt3_state: Option<NativeEvt3State>,
+}
+
+impl NativeRawRecordingReservation<'_> {
+    pub fn evt3_state(&self) -> Option<NativeEvt3State> {
+        self.evt3_state
+    }
+
+    pub fn install(
+        self,
+        sink: Arc<dyn NativeRawBlockSink>,
+    ) -> Result<NativeRawRecordingEpoch, NativeRawSinkError> {
+        let epoch = self.boundary.install(sink)?;
+        drop(self.guard);
+        Ok(epoch)
     }
 }
 
@@ -1656,15 +1826,31 @@ impl NativeCamera {
             height: info.height,
         })?;
         let telemetry = Arc::new(TransportTelemetryRecorder::default());
-        let queue = Arc::new(BatchQueue::with_telemetry(Arc::clone(&telemetry)));
-        let raw_sink = Arc::new(RawSinkBoundary::new(RawSinkReceiptIssuer::capture()));
+        let recording_active = Arc::new(AtomicBool::new(false));
+        let acquisition_anchor = Arc::new(Mutex::new(None));
+        let queue = Arc::new(BatchQueue::with_recording_flag(
+            Arc::clone(&telemetry),
+            Arc::clone(&recording_active),
+        ));
+        let raw_sink = Arc::new(RawSinkBoundary::with_recording_flag(
+            RawSinkReceiptIssuer::capture(),
+            recording_active,
+        ));
         let cancel = CameraCancelHandle {
             queue: queue.clone(),
         };
         let (configuration_sender, configuration_receiver) = native_configuration_queue();
         let (submission_sender, configuration_submissions) = mpsc::channel();
+        let configuration = ConfigurationSession::new(
+            configuration_sender,
+            configuration_submissions,
+            CONFIGURATION_COMPLETION_TIMEOUT,
+            initial_configuration,
+        )
+        .map_err(CameraOpenError::Configuration)?;
         let reader_queue = queue.clone();
         let reader_raw_sink = Arc::clone(&raw_sink);
+        let reader_anchor = Arc::clone(&acquisition_anchor);
         let reader = thread::Builder::new()
             .name("native-camera-acquisition".to_owned())
             .spawn(move || {
@@ -1676,6 +1862,7 @@ impl NativeCamera {
                     configuration_receiver,
                     submission_sender,
                     reader_raw_sink,
+                    reader_anchor,
                 )
             })
             .map_err(|source| CameraOpenError::ReaderSpawn { source })?;
@@ -1689,14 +1876,8 @@ impl NativeCamera {
             cancel,
             telemetry,
             raw_sink,
-            configuration_sender,
-            configuration_submissions,
-            configuration_generation: None,
-            last_configuration_request_id: 1,
-            configuration_call: NativeConfigurationCall::Idle,
-            configuration_timeout: CONFIGURATION_COMPLETION_TIMEOUT,
-            accepted_sensor_configuration: initial_configuration,
-            recording_requires_reopen: false,
+            acquisition_anchor,
+            configuration,
             reader: Some(reader),
         })
     }
@@ -1733,6 +1914,7 @@ pub fn open_camera_by_identity(
     Ok((camera, discovered))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_acquisition(
     runtime: Box<dyn CameraRuntime>,
     decoder: Box<dyn CameraDecoder>,
@@ -1741,6 +1923,7 @@ fn run_acquisition(
     configuration_receiver: NativeConfigurationQueueReceiver,
     submission_sender: mpsc::Sender<NativeConfigurationTicket>,
     raw_sink: Arc<RawSinkBoundary>,
+    acquisition_anchor: Arc<Mutex<Option<NativeEvt3State>>>,
 ) {
     let mut decoder = decoder;
     let result = acquisition_loop(
@@ -1751,6 +1934,7 @@ fn run_acquisition(
         &configuration_receiver,
         &submission_sender,
         &raw_sink,
+        &acquisition_anchor,
     );
     drop(submission_sender);
     queue.finish(result.err());
@@ -1773,13 +1957,16 @@ fn service_configuration_commands(
     receiver: &NativeConfigurationQueueReceiver,
     submission_sender: &mpsc::Sender<NativeConfigurationTicket>,
     queue: &BatchQueue,
-) -> Result<(), NativeConfigurationError> {
+    flag: &CameraFlag,
+) -> Result<(), NativeAcquisitionError> {
     loop {
         let command = match receiver.receiver.try_recv() {
             Ok(command) => command,
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Ok(()),
         };
-        runtime.update_configuration(command.configuration)?;
+        runtime.update_configuration(command.configuration.into_inner())?;
+        flag.load_error()
+            .map_err(|source| NativeAcquisitionError::Driver { source })?;
         publish_configuration_submission(submission_sender, command.ticket, queue)?;
     }
 }
@@ -1791,6 +1978,11 @@ enum BlockIngest {
     Interrupted,
 }
 
+struct AdmittedBlock {
+    decoded: Option<NativeBatch>,
+    raw_membership: NativeRawMembership,
+}
+
 fn admit_driver_block(
     decoder: &mut dyn CameraDecoder,
     bytes: &[u8],
@@ -1799,21 +1991,25 @@ fn admit_driver_block(
     backlog: BlockBacklog,
     telemetry: &TransportTelemetryRecorder,
     raw_sink: &RawSinkBoundary,
-) -> Result<Option<NativeBatch>, NativeAcquisitionError> {
+) -> Result<AdmittedBlock, NativeAcquisitionError> {
     telemetry.observe_received(bytes.len(), backlog);
     telemetry.observe_admitted(bytes.len());
-    raw_sink.admit(received_at, bytes);
-    decoder.decode(bytes, received_at, health)
+    let raw_membership = raw_sink.admit(received_at, bytes);
+    let decoded = decoder.decode(bytes, received_at, health)?;
+    Ok(AdmittedBlock {
+        decoded,
+        raw_membership,
+    })
 }
 
 fn deliver_decoded_block(
     queue: &BatchQueue,
     raw_bytes: usize,
-    decoded: Option<NativeBatch>,
+    admitted: AdmittedBlock,
 ) -> BlockIngest {
-    match decoded {
+    match admitted.decoded {
         Some(batch) => {
-            if !queue.push(Arc::new(batch)) {
+            if !queue.push_recorded(Arc::new(batch), admitted.raw_membership) {
                 return BlockIngest::Interrupted;
             }
             queue.telemetry().observe_written(raw_bytes);
@@ -1826,6 +2022,7 @@ fn deliver_decoded_block(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn acquisition_loop(
     runtime: &dyn CameraRuntime,
     decoder: &mut dyn CameraDecoder,
@@ -1834,6 +2031,7 @@ fn acquisition_loop(
     configuration_receiver: &NativeConfigurationQueueReceiver,
     submission_sender: &mpsc::Sender<NativeConfigurationTicket>,
     raw_sink: &RawSinkBoundary,
+    acquisition_anchor: &Mutex<Option<NativeEvt3State>>,
 ) -> Result<(), NativeAcquisitionError> {
     let telemetry = queue.telemetry();
     let mut overflow_observed = false;
@@ -1845,7 +2043,13 @@ fn acquisition_loop(
             return Err(NativeAcquisitionError::Driver { source });
         }
         overflow_observed |= flag.load_warning().is_some();
-        service_configuration_commands(runtime, configuration_receiver, submission_sender, queue)?;
+        service_configuration_commands(
+            runtime,
+            configuration_receiver,
+            submission_sender,
+            queue,
+            flag,
+        )?;
         let Some(buffer) = runtime.next_with_timeout(&DRIVER_READ_TIMEOUT) else {
             continue;
         };
@@ -1864,20 +2068,29 @@ fn acquisition_loop(
             dropped_packets: None,
             delivery_latency_ms: oldest_block_age.as_secs_f64() * 1000.0,
         });
-        let admitted = admit_driver_block(
-            decoder,
-            buffer.slice,
-            received_at,
-            health,
-            BlockBacklog {
-                blocks: backlog_blocks,
-                oldest_age: oldest_block_age,
-            },
-            telemetry.as_ref(),
-            raw_sink,
-        );
+        let outcome = {
+            let mut anchor = acquisition_anchor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let admitted = admit_driver_block(
+                decoder,
+                buffer.slice,
+                received_at,
+                health,
+                BlockBacklog {
+                    blocks: backlog_blocks,
+                    oldest_age: oldest_block_age,
+                },
+                telemetry.as_ref(),
+                raw_sink,
+            );
+            if let Some(state) = decoder.evt3_state() {
+                *anchor = Some(state);
+            }
+            admitted.map(|admitted| deliver_decoded_block(queue, raw_bytes, admitted))
+        };
         drop(buffer);
-        if deliver_decoded_block(queue, raw_bytes, admitted?) == BlockIngest::Interrupted {
+        if outcome? == BlockIngest::Interrupted {
             return Ok(());
         }
     }
@@ -1939,15 +2152,15 @@ mod tests {
             "camera_unsupported"
         );
         assert_eq!(
-            classify_libusb_error("Access"),
+            classify_libusb_error(neuromorphic_drivers::rusb::Error::Access),
             CameraOpenErrorKind::PermissionDenied
         );
         assert_eq!(
-            classify_libusb_error("NoDevice"),
+            classify_libusb_error(neuromorphic_drivers::rusb::Error::NoDevice),
             CameraOpenErrorKind::Unavailable
         );
         assert_eq!(
-            classify_libusb_error("Io"),
+            classify_libusb_error(neuromorphic_drivers::rusb::Error::Io),
             CameraOpenErrorKind::Communication
         );
 
@@ -1985,6 +2198,13 @@ mod tests {
 
     fn test_telemetry() -> TransportTelemetryRecorder {
         TransportTelemetryRecorder::default()
+    }
+
+    fn recorded_batch(read: NativeCameraRead) -> Arc<NativeBatch> {
+        let NativeCameraRead::Recorded(recorded) = read else {
+            panic!("expected a recorded decoded batch, got {read:?}");
+        };
+        recorded.batch
     }
 
     fn no_raw_sink() -> RawSinkBoundary {
@@ -2158,9 +2378,7 @@ mod tests {
         assert!(!queue.is_closed());
         let batch = empty_batch();
         assert!(queue.push(Arc::clone(&batch)));
-        let NativeCameraRead::Batch(received) = queue.next_batch().unwrap() else {
-            panic!("expected the queued batch");
-        };
+        let received = recorded_batch(queue.next_batch().unwrap());
         assert!(Arc::ptr_eq(&batch, &received));
     }
 
@@ -2179,7 +2397,7 @@ mod tests {
         assert!(queue.push(empty_batch()));
         assert!(matches!(
             queue.next_batch().unwrap(),
-            NativeCameraRead::Batch(_)
+            NativeCameraRead::Recorded(_)
         ));
     }
 
@@ -2243,9 +2461,7 @@ mod tests {
                     queue.next_batch().unwrap(),
                     NativeCameraRead::Wake
                 ));
-                let NativeCameraRead::Batch(received) = queue.next_batch().unwrap() else {
-                    panic!("terminal state discarded the accepted sensor batch");
-                };
+                let received = recorded_batch(queue.next_batch().unwrap());
                 assert!(Arc::ptr_eq(&received, &expected));
                 assert_eq!(received.events, expected.events);
                 assert_eq!(received.triggers, expected.triggers);
@@ -2281,7 +2497,7 @@ mod tests {
         queue.finish(Some(NativeAcquisitionError::PacketUnaligned { length: 3 }));
         assert!(matches!(
             queue.next_batch().unwrap(),
-            NativeCameraRead::Batch(_)
+            NativeCameraRead::Recorded(_)
         ));
         let error = queue.next_batch().unwrap_err();
         assert!(matches!(
@@ -2300,9 +2516,7 @@ mod tests {
         let batch = empty_batch();
         let expected = Arc::clone(&batch);
         assert!(queue.push(batch));
-        let NativeCameraRead::Batch(received) = queue.next_batch().unwrap() else {
-            panic!("expected the queued batch");
-        };
+        let received = recorded_batch(queue.next_batch().unwrap());
         assert!(Arc::ptr_eq(&expected, &received));
     }
 
@@ -2337,14 +2551,14 @@ mod tests {
             cancel,
             telemetry,
             raw_sink: Arc::new(RawSinkBoundary::new(RawSinkReceiptIssuer::capture())),
-            configuration_sender,
-            configuration_submissions,
-            configuration_generation: None,
-            last_configuration_request_id: 1,
-            configuration_call: NativeConfigurationCall::Idle,
-            configuration_timeout: CONFIGURATION_COMPLETION_TIMEOUT,
-            accepted_sensor_configuration: Some(NativeSensorConfiguration::evk4_default()),
-            recording_requires_reopen: false,
+            acquisition_anchor: Arc::new(Mutex::new(None)),
+            configuration: ConfigurationSession::new(
+                configuration_sender,
+                configuration_submissions,
+                CONFIGURATION_COMPLETION_TIMEOUT,
+                Some(NativeSensorConfiguration::evk4_default()),
+            )
+            .unwrap(),
             reader: None,
         };
         (camera, configuration_receiver, submission_sender)
@@ -2364,7 +2578,7 @@ mod tests {
                 .submit_sensor_configuration(ticket, &invalid)
                 .is_err()
         );
-        assert_eq!(camera.configuration_call, NativeConfigurationCall::Idle);
+        assert_eq!(camera.configuration_call(), NativeConfigurationCall::Idle);
         assert!(matches!(
             configuration_receiver.receiver.try_recv(),
             Err(TryRecvError::Empty)
@@ -2374,7 +2588,7 @@ mod tests {
         valid.biases.fo = valid.biases.fo.saturating_add(1);
         camera.submit_sensor_configuration(ticket, &valid).unwrap();
         assert!(matches!(
-            camera.configuration_call,
+            camera.configuration_call(),
             NativeConfigurationCall::Awaiting { ticket: pending, .. } if pending == ticket
         ));
         assert!(camera.queue.lock_state().wake_pending);
@@ -2390,20 +2604,24 @@ mod tests {
             session_generation: 73,
             request_id: 2,
         };
-        camera.configuration_call = NativeConfigurationCall::Awaiting {
-            ticket: pending,
-            deadline: Instant::now() + CONFIGURATION_COMPLETION_TIMEOUT,
-        };
+        camera
+            .configuration
+            .set_call_for_test(NativeConfigurationCall::Awaiting {
+                ticket: pending,
+                deadline: Instant::now() + CONFIGURATION_COMPLETION_TIMEOUT,
+            });
         let stale = NativeConfigurationTicket {
             session_generation: 72,
             request_id: 2,
         };
 
         completion_sender.send(stale).unwrap();
-        let stale_result = camera.try_next_configuration_submission().unwrap().unwrap();
-        assert_eq!(stale_result.ticket, stale);
+        assert_eq!(
+            camera.try_next_configuration_submission(),
+            Err(NativeConfigurationError::StaleSessionGeneration)
+        );
         assert!(matches!(
-            camera.configuration_call,
+            camera.configuration_call(),
             NativeConfigurationCall::Awaiting { ticket, .. } if ticket == pending
         ));
 
@@ -2411,15 +2629,17 @@ mod tests {
         let completed = camera.try_next_configuration_submission().unwrap().unwrap();
         assert_eq!(completed.ticket, pending);
         assert_eq!(
-            camera.configuration_call,
+            camera.configuration_call(),
             NativeConfigurationCall::Returned { ticket: pending }
         );
 
         completion_sender.send(pending).unwrap();
-        let duplicate = camera.try_next_configuration_submission().unwrap().unwrap();
-        assert_eq!(duplicate.ticket, pending);
         assert_eq!(
-            camera.configuration_call,
+            camera.try_next_configuration_submission(),
+            Err(NativeConfigurationError::StaleRequestId)
+        );
+        assert_eq!(
+            camera.configuration_call(),
             NativeConfigurationCall::Returned { ticket: pending }
         );
     }
@@ -2802,7 +3022,7 @@ mod tests {
         assert_eq!(lost.ticket, ticket);
         assert_eq!(lost.status, NativeConfigurationCallStatus::NotificationLost);
         assert_eq!(
-            camera.configuration_call,
+            camera.configuration_call(),
             NativeConfigurationCall::Failed { ticket }
         );
         assert!(camera.recording_requires_reopen());
@@ -2821,7 +3041,7 @@ mod tests {
             .try_recv()
             .expect("queued retry configuration");
         assert!(matches!(
-            camera.configuration_call,
+            camera.configuration_call(),
             NativeConfigurationCall::Awaiting { ticket: pending, .. } if pending == retry
         ));
     }
@@ -2892,7 +3112,7 @@ mod tests {
             NativeConfigurationCallStatus::DriverCallReturned
         );
         assert_eq!(
-            camera.configuration_call,
+            camera.configuration_call(),
             NativeConfigurationCall::Returned { ticket }
         );
         assert!(camera.recording_requires_reopen());
@@ -3642,7 +3862,7 @@ mod tests {
         let block = dense_evt3_storm_block();
         let backlog_blocks = 7;
         let oldest_block_age = Duration::from_millis(3);
-        let decoded = admit_driver_block(
+        let admitted = admit_driver_block(
             &mut decoder,
             &block,
             Instant::now(),
@@ -3654,11 +3874,15 @@ mod tests {
             telemetry.as_ref(),
             &no_raw_sink(),
         )
-        .expect("dense synthetic block is valid EVT3")
-        .expect("dense synthetic block contains events");
-        let decoded_events = decoded.events.len() as u64;
+        .expect("dense synthetic block is valid EVT3");
+        let decoded_events = admitted
+            .decoded
+            .as_ref()
+            .expect("dense synthetic block contains events")
+            .events
+            .len() as u64;
         assert_eq!(
-            deliver_decoded_block(&queue, block.len(), Some(decoded)),
+            deliver_decoded_block(&queue, block.len(), admitted),
             BlockIngest::Delivered
         );
         let snapshot = telemetry.snapshot();
@@ -3672,9 +3896,7 @@ mod tests {
         assert!(snapshot.oldest_queued_block_age_high_water_us >= 3_000);
         assert_eq!(snapshot.transport_overflow_count, 0);
         assert!(decoded_events > 0);
-        let NativeCameraRead::Batch(batch) = queue.next_batch().unwrap() else {
-            panic!("the delivered block must reach the consumer");
-        };
+        let batch = recorded_batch(queue.next_batch().unwrap());
         assert_eq!(batch.events.len() as u64, decoded_events);
     }
 
@@ -3740,6 +3962,7 @@ mod tests {
             &boundary,
         )
         .unwrap()
+        .decoded
         .expect("the first block decodes events and triggers");
         let second = admit_driver_block(
             &mut decoder,
@@ -3754,6 +3977,7 @@ mod tests {
             &boundary,
         )
         .unwrap()
+        .decoded
         .expect("the second block decodes events and triggers");
 
         assert_eq!(first.events.len(), 2);
@@ -3871,7 +4095,7 @@ mod tests {
         let sink = Arc::new(CapturingRawSink::default());
         camera.install_raw_block_sink(sink.clone()).unwrap();
         for (index, block) in [second_block, third_block].iter().enumerate() {
-            let decoded = admit_driver_block(
+            let admitted = admit_driver_block(
                 &mut decoder,
                 block,
                 Instant::now(),
@@ -3883,8 +4107,8 @@ mod tests {
                 telemetry.as_ref(),
                 &boundary,
             )
-            .unwrap()
-            .expect("decode continues without a UNIX anchor");
+            .unwrap();
+            assert!(admitted.decoded.is_some());
             assert!(sink.captured().is_empty());
             let failure = camera
                 .raw_admission_failure()
@@ -3904,12 +4128,10 @@ mod tests {
                 }
             );
             assert_eq!(
-                deliver_decoded_block(&camera.queue, block.len(), Some(decoded)),
+                deliver_decoded_block(&camera.queue, block.len(), admitted),
                 BlockIngest::Delivered
             );
-            let NativeCameraRead::Batch(batch) = camera.queue.next_batch().unwrap() else {
-                panic!("the decoded batch must reach the consumer without a UNIX anchor");
-            };
+            let batch = recorded_batch(camera.queue.next_batch().unwrap());
             assert_eq!(batch.events.len(), 2);
             assert_eq!(batch.triggers.len(), 0);
         }
@@ -4050,7 +4272,7 @@ mod tests {
         ];
 
         for (index, block) in blocks.iter().enumerate() {
-            let decoded = admit_driver_block(
+            let admitted = admit_driver_block(
                 &mut decoder,
                 block,
                 Instant::now(),
@@ -4062,16 +4284,14 @@ mod tests {
                 telemetry.as_ref(),
                 &boundary,
             )
-            .unwrap()
-            .expect("decode continues after raw admission failure");
+            .unwrap();
+            assert!(admitted.decoded.is_some());
             assert_eq!(camera.raw_admission_failure(), Some(first_failure.clone()));
             assert_eq!(
-                deliver_decoded_block(&camera.queue, block.len(), Some(decoded)),
+                deliver_decoded_block(&camera.queue, block.len(), admitted),
                 BlockIngest::Delivered
             );
-            let NativeCameraRead::Batch(batch) = camera.queue.next_batch().unwrap() else {
-                panic!("the decoded batch must reach the consumer");
-            };
+            let batch = recorded_batch(camera.queue.next_batch().unwrap());
             assert_eq!(batch.events.len(), 2);
             assert_eq!(batch.triggers.len(), 0);
             let snapshot = camera.raw_sink_telemetry();
@@ -4127,6 +4347,7 @@ mod tests {
                     boundary,
                 )
                 .unwrap()
+                .decoded
                 .expect("valid EVT3 block decodes events");
                 (batch.events, batch.triggers, batch.sensor_clock_us)
             })
@@ -4165,7 +4386,7 @@ mod tests {
         queue.wait_for_consumer();
         thread::sleep(Duration::from_millis(25));
         assert!(queue.push(empty_batch()));
-        let NativeCameraRead::Batch(_) = consumer.join().unwrap().unwrap() else {
+        let NativeCameraRead::Recorded(_) = consumer.join().unwrap().unwrap() else {
             panic!("the consumer must receive the queued batch");
         };
         let waited = telemetry.snapshot();
@@ -4210,9 +4431,7 @@ mod tests {
         assert_eq!(snapshot.decoded_batches_dropped, 63);
         assert_eq!(snapshot.decoded_events_dropped, 63);
         assert_eq!(snapshot.decoded_batch_high_water_batches, 1);
-        let NativeCameraRead::Batch(batch) = queue.next_batch().unwrap() else {
-            panic!("the newest admitted batch must remain queued");
-        };
+        let batch = recorded_batch(queue.next_batch().unwrap());
         assert_eq!(batch.sensor_clock_us, 63);
         assert_eq!(batch.events.len(), 1);
         assert_eq!(batch.events[0].t_us, 63);
@@ -4221,7 +4440,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_consumer_preserves_raw_blocks_while_decoded_batches_coalesce() {
+    fn slow_consumer_preserves_raw_blocks_while_decoded_batches_overflow_visibly() {
         let queue = Arc::new(BatchQueue::new());
         let telemetry = queue.telemetry();
         let boundary = RawSinkBoundary::new(RawSinkReceiptIssuer::capture());
@@ -4229,8 +4448,8 @@ mod tests {
         boundary.install(sink.clone()).unwrap();
         let mut decoder = Evt3Decoder::new(STORM_WIDTH, STORM_HEIGHT, DRIVER_BUFFER_BYTES);
         let block = raw_sink_test_block(5, 9, 17, 18);
-        for _ in 0..64 {
-            let decoded = admit_driver_block(
+        for index in 0..64 {
+            let admitted = admit_driver_block(
                 &mut decoder,
                 &block,
                 Instant::now(),
@@ -4243,22 +4462,347 @@ mod tests {
                 &boundary,
             )
             .unwrap();
-            assert_eq!(
-                deliver_decoded_block(&queue, block.len(), decoded),
+            let expected = if index < MAX_QUEUED_RECORDING_BATCHES {
                 BlockIngest::Delivered
+            } else {
+                BlockIngest::Interrupted
+            };
+            assert_eq!(
+                deliver_decoded_block(&queue, block.len(), admitted),
+                expected
             );
         }
         assert_eq!(sink.captured().len(), 64);
         let snapshot = telemetry.snapshot();
         assert_eq!(snapshot.raw_blocks_received, 64);
         assert_eq!(snapshot.raw_blocks_admitted, 64);
-        assert_eq!(snapshot.raw_blocks_written, 64);
-        assert_eq!(snapshot.decoded_batches_dropped, 63);
-        assert_eq!(snapshot.decoded_batch_high_water_batches, 1);
-        let NativeCameraRead::Batch(batch) = queue.next_batch().unwrap() else {
-            panic!("the newest decoded batch must remain queued");
+        assert_eq!(
+            snapshot.raw_blocks_written,
+            MAX_QUEUED_RECORDING_BATCHES as u64
+        );
+        assert_eq!(snapshot.decoded_batches_dropped, 0);
+        assert_eq!(
+            snapshot.decoded_batch_high_water_batches,
+            MAX_QUEUED_RECORDING_BATCHES as u64
+        );
+        let drained = queue.drain_pending();
+        assert_eq!(drained.len(), MAX_QUEUED_RECORDING_BATCHES);
+        assert!(
+            drained
+                .iter()
+                .all(|recorded| recorded.raw_membership.is_raw())
+        );
+        assert_eq!(drained[0].batch.events.len(), 2);
+        assert_eq!(drained[0].batch.triggers.len(), 0);
+        assert!(matches!(
+            queue.next_batch(),
+            Err(NativeAcquisitionError::DecodedQueueOverflow {
+                capacity: MAX_QUEUED_RECORDING_BATCHES
+            })
+        ));
+    }
+
+    #[test]
+    fn decoded_queue_replacement_accounts_for_dropped_triggers() {
+        let queue = BatchQueue::new();
+        let telemetry = queue.telemetry();
+        let batch = |clock: u64| {
+            Arc::new(NativeBatch {
+                events: vec![NativeEvent {
+                    t_us: clock,
+                    x: 1,
+                    y: 2,
+                    on: true,
+                }],
+                triggers: vec![
+                    NativeTrigger {
+                        t_us: clock,
+                        id: 1,
+                        rising: true,
+                    },
+                    NativeTrigger {
+                        t_us: clock,
+                        id: 2,
+                        rising: false,
+                    },
+                ],
+                sensor_clock_us: clock,
+                received_at: Instant::now(),
+                health: None,
+            })
         };
-        assert_eq!(batch.events.len(), 2);
-        assert_eq!(batch.triggers.len(), 0);
+        assert!(queue.push(batch(1)));
+        assert!(queue.push(batch(2)));
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.decoded_batches_dropped, 1);
+        assert_eq!(snapshot.decoded_events_dropped, 1);
+        assert_eq!(snapshot.decoded_triggers_dropped, 2);
+        assert_eq!(snapshot.decoded_batch_high_water_batches, 1);
+        let kept = recorded_batch(queue.next_batch().unwrap());
+        assert_eq!(kept.sensor_clock_us, 2);
+    }
+
+    #[test]
+    fn recording_batch_queue_overflow_fails_visibly_without_dropping_retained_batches() {
+        let queue = BatchQueue::new();
+        queue.recording_active.store(true, AtomicOrdering::Release);
+        let telemetry = queue.telemetry();
+        let batch = |clock: u64| {
+            Arc::new(NativeBatch {
+                events: vec![NativeEvent {
+                    t_us: clock,
+                    x: 0,
+                    y: 0,
+                    on: true,
+                }],
+                triggers: vec![NativeTrigger {
+                    t_us: clock,
+                    id: 3,
+                    rising: true,
+                }],
+                sensor_clock_us: clock,
+                received_at: Instant::now(),
+                health: None,
+            })
+        };
+        for clock in 0..MAX_QUEUED_RECORDING_BATCHES as u64 {
+            assert!(queue.push(batch(clock)));
+        }
+        assert!(!queue.push(batch(999)));
+        let snapshot = telemetry.snapshot();
+        assert_eq!(snapshot.decoded_batches_dropped, 0);
+        assert_eq!(snapshot.decoded_events_dropped, 0);
+        assert_eq!(snapshot.decoded_triggers_dropped, 0);
+        assert_eq!(
+            snapshot.decoded_batch_high_water_batches,
+            MAX_QUEUED_RECORDING_BATCHES as u64
+        );
+        for clock in 0..MAX_QUEUED_RECORDING_BATCHES as u64 {
+            let kept = recorded_batch(queue.next_batch().unwrap());
+            assert_eq!(kept.sensor_clock_us, clock);
+        }
+        let error = queue
+            .next_batch()
+            .expect_err("recording queue overflow must be terminal");
+        assert!(matches!(
+            error,
+            NativeAcquisitionError::DecodedQueueOverflow { capacity }
+                if capacity == MAX_QUEUED_RECORDING_BATCHES
+        ));
+        assert_eq!(error.category(), "camera_decode");
+    }
+
+    #[test]
+    fn raw_membership_epoch_tags_only_blocks_admitted_between_install_and_detach() {
+        let queue = BatchQueue::new();
+        let telemetry = queue.telemetry();
+        let boundary = RawSinkBoundary::new(RawSinkReceiptIssuer::capture());
+        let mut decoder = Evt3Decoder::new(STORM_WIDTH, STORM_HEIGHT, DRIVER_BUFFER_BYTES);
+        let block = raw_sink_test_block(5, 9, 17, 18);
+        let admit = |decoder: &mut Evt3Decoder, boundary: &RawSinkBoundary| {
+            let admitted = admit_driver_block(
+                decoder,
+                &block,
+                Instant::now(),
+                None,
+                BlockBacklog {
+                    blocks: 0,
+                    oldest_age: Duration::ZERO,
+                },
+                telemetry.as_ref(),
+                boundary,
+            )
+            .unwrap();
+            assert_eq!(
+                deliver_decoded_block(&queue, block.len(), admitted),
+                BlockIngest::Delivered
+            );
+        };
+
+        admit(&mut decoder, &boundary);
+        let sink = Arc::new(CapturingRawSink::default());
+        let epoch = boundary.install(sink).unwrap();
+        admit(&mut decoder, &boundary);
+        admit(&mut decoder, &boundary);
+        assert!(boundary.remove().is_some());
+        admit(&mut decoder, &boundary);
+
+        let drained = queue.drain_pending();
+        assert_eq!(drained.len(), 4);
+        assert_eq!(drained[0].raw_membership, NativeRawMembership::Unrecorded);
+        assert_eq!(
+            drained[1].raw_membership,
+            NativeRawMembership::RawRecording { epoch }
+        );
+        assert_eq!(
+            drained[2].raw_membership,
+            NativeRawMembership::RawRecording { epoch }
+        );
+        assert_eq!(drained[3].raw_membership, NativeRawMembership::Unrecorded);
+        assert!(queue.drain_pending().is_empty());
+
+        let second_epoch = boundary
+            .install(Arc::new(CapturingRawSink::default()))
+            .unwrap();
+        assert_ne!(second_epoch, epoch);
+        assert_eq!(second_epoch.sequence(), epoch.sequence() + 1);
+    }
+
+    #[test]
+    fn raw_detach_waits_for_the_acquisition_boundary_and_stops_late_membership() {
+        let (camera, _configuration_receiver, _submission_sender) = configuration_test_camera();
+        camera
+            .install_raw_block_sink(Arc::new(CapturingRawSink::default()))
+            .unwrap();
+        let boundary = Arc::clone(&camera.raw_sink);
+        let telemetry = Arc::clone(&camera.telemetry);
+        let anchor = Arc::clone(&camera.acquisition_anchor);
+        let guard = anchor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sender, receiver) = mpsc::channel();
+        thread::scope(|scope| {
+            let detached = scope.spawn(move || {
+                let removed = camera.remove_raw_block_sink();
+                sender.send(removed.is_some()).unwrap();
+            });
+            assert!(
+                receiver.recv_timeout(Duration::from_millis(25)).is_err(),
+                "detach must wait for the acquisition anchor"
+            );
+            drop(guard);
+            assert!(receiver.recv_timeout(Duration::from_secs(5)).unwrap());
+            detached.join().unwrap();
+        });
+        let mut decoder = Evt3Decoder::new(STORM_WIDTH, STORM_HEIGHT, DRIVER_BUFFER_BYTES);
+        let admitted = admit_driver_block(
+            &mut decoder,
+            &raw_sink_test_block(6, 10, 19, 20),
+            Instant::now(),
+            None,
+            BlockBacklog {
+                blocks: 0,
+                oldest_age: Duration::ZERO,
+            },
+            telemetry.as_ref(),
+            &boundary,
+        )
+        .unwrap();
+        assert_eq!(admitted.raw_membership, NativeRawMembership::Unrecorded);
+    }
+
+    #[test]
+    fn hot_pixel_unanchored_start_binds_to_the_first_observed_batch() {
+        let mut detector = HotPixelDetector::new(hot_pixel_profile(4, 4)).unwrap();
+        let started = detector.start_unanchored(1);
+        assert_eq!(started.status, HotPixelBaselineStatus::Running);
+        assert_eq!(started.start_sensor_time_us, 0);
+        assert_eq!(started.end_sensor_time_us, 0);
+        let mut events = (0..101)
+            .map(|index| hot_pixel_event(3, 3, 100 + index))
+            .collect::<Vec<_>>();
+        events.push(hot_pixel_event(0, 0, 150));
+        detector.observe(&hot_pixel_batch(500, events));
+        let report = detector.finish(1);
+        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
+        assert_eq!(report.start_sensor_time_us, 100);
+        assert_eq!(report.end_sensor_time_us, 500);
+        assert_eq!(report.window_duration_us, 400);
+        assert_eq!(report.candidate_count, 2);
+        assert_eq!(report.candidates[0].x, 3);
+        assert_eq!(report.candidates[0].y, 3);
+        assert_eq!(report.candidates[0].event_count, 101);
+        assert!((report.candidates[0].rate_hz - 252_500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn raw_recording_reservation_snapshots_evt3_state_under_the_acquisition_anchor_lock() {
+        let (camera, _configuration_receiver, _submission_sender) = configuration_test_camera();
+        let state = NativeEvt3State {
+            sensor_time_us: 43_444_008,
+            overflows: 2,
+            previous_msb_t: 0x96E,
+            previous_lsb_t: 0x62,
+            x: 17,
+            y: 9,
+            polarity_on: true,
+        };
+        *camera
+            .acquisition_anchor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
+        let reservation = camera.reserve_raw_recording().unwrap();
+        assert_eq!(reservation.evt3_state(), Some(state));
+        assert!(
+            camera.acquisition_anchor.try_lock().is_err(),
+            "reservation must keep the acquisition anchor lock until the sink is installed"
+        );
+        reservation
+            .install(Arc::new(CapturingRawSink::default()))
+            .unwrap();
+        assert!(camera.acquisition_anchor.try_lock().is_ok());
+        assert_eq!(
+            camera.reserve_raw_recording().err(),
+            Some(NativeRawSinkError::AlreadyInstalled)
+        );
+        assert!(camera.remove_raw_block_sink().is_some());
+        let next = camera.reserve_raw_recording().unwrap();
+        assert_eq!(next.evt3_state(), Some(state));
+    }
+
+    #[test]
+    fn evt3_decoder_state_matches_the_converted_stream_for_derivation_seeding() {
+        let mut decoder = Evt3Decoder::new(1280, 720, DRIVER_BUFFER_BYTES);
+        let bytes = encode_words(&[0x6005, 0x0009, 0x2811, 0x2012, 0xA301, 0xA500]);
+        decoder.decode(&bytes, Instant::now(), None).unwrap();
+        let state = decoder.evt3_state().unwrap();
+        assert_eq!(state.sensor_time_us, 5);
+        assert_eq!(state.overflows, 0);
+        assert_eq!(state.previous_msb_t, 0);
+        assert_eq!(state.previous_lsb_t, 5);
+        assert_eq!(state.x, 18);
+        assert_eq!(state.y, 9);
+        assert!(!state.polarity_on);
+    }
+
+    #[test]
+    fn driver_configuration_updater_waits_for_register_application_before_returning() {
+        let (started_sender, started_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        let applied = Arc::new(AtomicU64::new(0));
+        let updater = neuromorphic_drivers::configuration::Updater::new(
+            0_u64,
+            (started_sender, release_receiver, Arc::clone(&applied)),
+            |(started, release, applied), previous, next| {
+                started.send((*previous, *next)).unwrap();
+                release.recv_timeout(Duration::from_secs(2)).unwrap();
+                applied.store(*next, AtomicOrdering::SeqCst);
+                (started, release, applied)
+            },
+        );
+        let (returned_sender, returned_receiver) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                updater.update(7);
+                returned_sender.send(()).unwrap();
+            });
+            assert_eq!(
+                started_receiver
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap(),
+                (0, 7)
+            );
+            assert!(matches!(
+                returned_receiver.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            release_sender.send(()).unwrap();
+            returned_receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(applied.load(AtomicOrdering::SeqCst), 7);
+            assert_eq!(updater.current_configuration(), 7);
+            assert!(!updater.updater_failed());
+        });
     }
 }

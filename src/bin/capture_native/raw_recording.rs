@@ -1,0 +1,794 @@
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use capture_protocol_core::wire;
+use native_camera::{
+    CameraModelId, NativeEvt3State, NativeRawAdmissionFailure, NativeRawAdmissionFailureKind,
+    NativeRawBlockReceipt, NativeRawBlockSink, NativeRawSinkTelemetry,
+};
+use native_raw_evt3::{
+    AdmissionError, AttachmentKind, Evt3InitialState, HostReceipt, IncompleteReason, ManifestEntry,
+    RawEvt3Attachment, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Spec,
+    RawEvt3Writer, SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+};
+use native_recording::NativeRecordingConfiguration;
+use native_stream_types::{NativeDeviceInfo, PiezoBatch, encode_piezo_batch};
+use prophesee_events::raw_evt3::{checkpoint_sidecar_path, derive_raw_evt3_container_with_piezo};
+use sha2::{Digest, Sha256};
+
+use super::{
+    output::{OutputBus, publish_error},
+    recorder_queue::{RecorderInput, RecorderQueue},
+    state::{RawTrialState, StreamStats},
+};
+
+pub(super) fn raw_evidence_path(recording_path: &Path) -> Result<PathBuf, String> {
+    if recording_path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("evt3"))
+    {
+        return Err(
+            "the recording destination already uses the raw EVT3 evidence extension; choose an MCAP destination"
+                .into(),
+        );
+    }
+    let raw_path = recording_path.with_extension("evt3");
+    if raw_path == recording_path {
+        return Err("the raw EVT3 evidence path collides with the recording destination".into());
+    }
+    Ok(raw_path)
+}
+
+pub(super) fn piezo_spool_path(recording_path: &Path) -> PathBuf {
+    let mut path = recording_path.as_os_str().to_os_string();
+    path.push(".piezo.partial");
+    PathBuf::from(path)
+}
+
+pub(super) fn remove_piezo_spool(recording_path: &Path) {
+    let _ = std::fs::remove_file(piezo_spool_path(recording_path));
+}
+
+struct SpoolFile {
+    file: File,
+    #[cfg(test)]
+    sync_failure: Option<String>,
+}
+
+impl SpoolFile {
+    fn sync_all(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(message) = &self.sync_failure {
+            return Err(io::Error::other(message.clone()));
+        }
+        self.file.sync_all()
+    }
+}
+
+impl Write for SpoolFile {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.file.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+pub(super) struct PiezoSpoolWriter {
+    path: PathBuf,
+    writer: BufWriter<SpoolFile>,
+}
+
+impl PiezoSpoolWriter {
+    pub(super) fn open(recording_path: &Path) -> Result<Self, String> {
+        let path = piezo_spool_path(recording_path);
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| format!("cannot open piezo spool {}: {error}", path.display()))?;
+        Ok(Self {
+            path,
+            writer: BufWriter::new(SpoolFile {
+                file,
+                #[cfg(test)]
+                sync_failure: None,
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_sync_failure(&mut self, message: &str) {
+        self.writer.get_mut().sync_failure = Some(message.to_owned());
+    }
+
+    pub(super) fn append(&mut self, batch: &PiezoBatch) -> Result<(), String> {
+        if batch.samples.is_empty() {
+            return Ok(());
+        }
+        let encoded = encode_piezo_batch(batch)
+            .map_err(|error| format!("cannot encode piezo spool batch: {error}"))?;
+        let length = u32::try_from(encoded.len())
+            .map_err(|_| "piezo spool record exceeds uint32".to_owned())?;
+        self.writer
+            .write_all(&length.to_le_bytes())
+            .and_then(|()| self.writer.write_all(&encoded))
+            .map_err(|error| format!("cannot write piezo spool: {error}"))
+    }
+
+    pub(super) fn finish(mut self) -> Result<(), String> {
+        self.writer
+            .flush()
+            .and_then(|()| self.writer.get_ref().sync_all())
+            .map_err(|error| format!("cannot finalize piezo spool: {error}"))
+    }
+
+    pub(super) fn preserve(self) {
+        let PiezoSpoolWriter { writer, .. } = self;
+        drop(writer);
+    }
+
+    pub(super) fn discard(self) {
+        let PiezoSpoolWriter { path, writer } = self;
+        drop(writer);
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub(super) fn raw_destination_available(raw_path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(raw_path) {
+        Ok(_) => Err(format!(
+            "raw EVT3 evidence already exists and will not be overwritten: {}",
+            raw_path.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "could not inspect the raw EVT3 evidence destination {}: {error}",
+            raw_path.display()
+        )),
+    }
+}
+
+pub(super) fn recording_destination_available(recording_path: &Path) -> Result<(), String> {
+    if !recording_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcap"))
+    {
+        return Err("the recording destination must use the .mcap extension".into());
+    }
+    match std::fs::symlink_metadata(recording_path) {
+        Ok(_) => Err(format!(
+            "recording destination already exists and will not be overwritten: {}",
+            recording_path.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "could not inspect the recording destination {}: {error}",
+            recording_path.display()
+        )),
+    }
+}
+
+fn unix_time_ns() -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+        .filter(|timestamp| *timestamp != 0)
+        .ok_or_else(|| {
+            "system clock is before the UNIX epoch; raw evidence timestamps are unavailable"
+                .to_owned()
+        })
+}
+
+fn raw_session_id(raw_path: &Path, created_unix_ns: u64, info: &NativeDeviceInfo) -> [u8; 16] {
+    static RAW_SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let sequence = RAW_SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut digest = Sha256::new();
+    digest.update(b"prophesee-capture-raw-evt3-session-v1");
+    digest.update(info.name.as_bytes());
+    digest.update([0]);
+    digest.update(info.serial.as_bytes());
+    digest.update([0]);
+    digest.update(raw_path.as_os_str().as_encoded_bytes());
+    digest.update(created_unix_ns.to_le_bytes());
+    digest.update(std::process::id().to_le_bytes());
+    digest.update(sequence.to_le_bytes());
+    let digest = digest.finalize();
+    let mut session = [0_u8; 16];
+    session.copy_from_slice(&digest[..16]);
+    if session == [0_u8; 16] {
+        session[0] = 1;
+    }
+    session
+}
+
+fn raw_source_model(model: &CameraModelId) -> SourceModel {
+    match model.as_str() {
+        "prophesee_evk4" => SourceModel::PropheseeEvk4,
+        "prophesee_evk3_hd" => SourceModel::PropheseeEvk3Hd,
+        _ => SourceModel::Unknown,
+    }
+}
+
+fn raw_manifest_entries(
+    configuration: &NativeRecordingConfiguration,
+) -> Result<Vec<ManifestEntry>, String> {
+    let mut entries = Vec::with_capacity(configuration.metadata.len());
+    for (key, value) in &configuration.metadata {
+        let value = if value.is_empty() {
+            if key.starts_with(native_stream_types::recording_context::CONTEXT_METADATA_PREFIX) {
+                native_raw_evt3::EMPTY_MANIFEST_VALUE.to_owned()
+            } else {
+                continue;
+            }
+        } else {
+            value.clone()
+        };
+        if value.len() > 4096 {
+            return Err(format!(
+                "recording configuration metadata {key:?} exceeds the raw EVT3 manifest value bound"
+            ));
+        }
+        entries.push(ManifestEntry::new(key.clone(), value));
+    }
+    Ok(entries)
+}
+
+fn raw_attachments(
+    configuration: &NativeRecordingConfiguration,
+) -> Result<Vec<RawEvt3Attachment>, String> {
+    let mut attachments = Vec::with_capacity(configuration.attachments.len());
+    for (name, _media_type, payload) in &configuration.attachments {
+        let kind = match name.as_str() {
+            "configuration-state.pcapmsg" => AttachmentKind::ConfigurationState,
+            "device-capabilities.pcapmsg" => AttachmentKind::DeviceCapabilities,
+            other => {
+                return Err(format!(
+                    "recording configuration attachment {other:?} has no raw EVT3 evidence kind"
+                ));
+            }
+        };
+        attachments.push(RawEvt3Attachment::new(kind, name.clone(), payload.clone()));
+    }
+    Ok(attachments)
+}
+
+fn raw_evt3_initial_state(
+    state: Option<NativeEvt3State>,
+) -> (Option<SensorClockStartMicros>, Option<Evt3InitialState>) {
+    let Some(state) = state else {
+        return (None, None);
+    };
+    (
+        SensorClockStartMicros::new(state.sensor_time_us),
+        Some(Evt3InitialState {
+            sensor_time_us: state.sensor_time_us,
+            overflows: state.overflows,
+            previous_msb_t: state.previous_msb_t,
+            previous_lsb_t: state.previous_lsb_t,
+            x: state.x,
+            y: state.y,
+            polarity_on: state.polarity_on,
+        }),
+    )
+}
+
+pub(super) struct RawEvidenceInput<'a> {
+    pub(super) recording_path: &'a Path,
+    pub(super) info: &'a NativeDeviceInfo,
+    pub(super) model: &'a CameraModelId,
+    pub(super) configuration: &'a NativeRecordingConfiguration,
+    pub(super) evt3_state: Option<NativeEvt3State>,
+}
+
+pub(super) fn raw_evt3_spec(input: RawEvidenceInput<'_>) -> Result<(PathBuf, RawEvt3Spec), String> {
+    let raw_path = raw_evidence_path(input.recording_path)?;
+    let created_unix_ns = unix_time_ns()?;
+    let source = SourceIdentity::new(
+        SourceKind::Camera,
+        raw_source_model(input.model),
+        input.info.name.clone(),
+        input.info.serial.clone(),
+    )
+    .map_err(|error| error.to_string())?;
+    let geometry = SensorGeometry::new(input.info.width, input.info.height)
+        .map_err(|error| error.to_string())?;
+    let (sensor_clock_start, evt3_initial_state) = raw_evt3_initial_state(input.evt3_state);
+    let spec = RawEvt3Spec::new(
+        source,
+        geometry,
+        created_unix_ns,
+        raw_session_id(&raw_path, created_unix_ns, input.info),
+    )
+    .with_sensor_clock_start(sensor_clock_start)
+    .with_evt3_initial_state(evt3_initial_state)
+    .with_manifest_entries(raw_manifest_entries(input.configuration)?)
+    .with_attachments(raw_attachments(input.configuration)?);
+    Ok((raw_path, spec))
+}
+
+pub(super) fn native_raw_admission_failure(error: AdmissionError) -> NativeRawAdmissionFailure {
+    match error {
+        AdmissionError::Closed => NativeRawAdmissionFailure::failure(
+            "raw EVT3 writer is no longer accepting driver blocks",
+        ),
+        AdmissionError::Incomplete(reason) => match reason {
+            IncompleteReason::PoolExhausted { slots } => NativeRawAdmissionFailure::overflow(
+                format!("raw EVT3 block pool with {slots} slots was exhausted"),
+            ),
+            reason => NativeRawAdmissionFailure::failure(format!(
+                "raw EVT3 driver block admission failed: {reason}"
+            )),
+        },
+    }
+}
+
+pub(super) fn native_raw_admission_message(failure: &NativeRawAdmissionFailure) -> String {
+    match failure.kind() {
+        NativeRawAdmissionFailureKind::Overflow => {
+            format!("raw EVT3 admission overflow: {}", failure.message())
+        }
+        NativeRawAdmissionFailureKind::Failure => {
+            format!("raw EVT3 admission failure: {}", failure.message())
+        }
+    }
+}
+
+struct RawEvt3BlockSink {
+    writer: Arc<Mutex<Option<RawEvt3Writer>>>,
+}
+
+impl NativeRawBlockSink for RawEvt3BlockSink {
+    fn try_admit_block(
+        &self,
+        receipt: NativeRawBlockReceipt,
+        bytes: &[u8],
+    ) -> Result<(), NativeRawAdmissionFailure> {
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(writer) = writer.as_ref() else {
+            return Err(NativeRawAdmissionFailure::failure(
+                "raw EVT3 writer is closed",
+            ));
+        };
+        writer
+            .admit_block(
+                HostReceipt {
+                    unix_ns: receipt.unix_ns,
+                    monotonic_ns: receipt.monotonic_ns,
+                },
+                bytes,
+            )
+            .map(|_| ())
+            .map_err(native_raw_admission_failure)
+    }
+}
+
+pub(super) struct RawRecordingSession {
+    path: PathBuf,
+    pub(super) writer: Arc<Mutex<Option<RawEvt3Writer>>>,
+}
+
+impl RawRecordingSession {
+    pub(super) fn create(input: RawEvidenceInput<'_>) -> Result<Self, String> {
+        let recording_path = input.recording_path;
+        let (raw_path, spec) = raw_evt3_spec(input)?;
+        raw_destination_available(&raw_path)?;
+        let spool_path = piezo_spool_path(recording_path);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&spool_path)
+            .map_err(|error| {
+                format!(
+                    "cannot create piezo spool {}: {error}",
+                    spool_path.display()
+                )
+            })?;
+        let writer = match RawEvt3Writer::create(&raw_path, spec, RawEvt3PoolConfig::default()) {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = std::fs::remove_file(&spool_path);
+                return Err(error.to_string());
+            }
+        };
+        Ok(Self {
+            path: raw_path,
+            writer: Arc::new(Mutex::new(Some(writer))),
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn sink(&self) -> Arc<dyn NativeRawBlockSink> {
+        Arc::new(RawEvt3BlockSink {
+            writer: Arc::clone(&self.writer),
+        })
+    }
+
+    pub(super) fn stop(
+        self,
+        detach_sink: impl FnOnce() -> bool,
+        evidence: impl FnOnce() -> (NativeRawSinkTelemetry, Option<NativeRawAdmissionFailure>),
+        abort: Option<RawAbort>,
+    ) -> RawRecordingStop {
+        let sink_detached = detach_sink();
+        let (telemetry, admission_failure) = evidence();
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        RawRecordingStop {
+            path: self.path,
+            sink_detached,
+            telemetry,
+            admission_failure,
+            abort,
+            writer,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RawAbort {
+    Operator(String),
+    Failure(String),
+}
+
+impl RawAbort {
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::Operator(message) | Self::Failure(message) => message,
+        }
+    }
+}
+
+pub(super) struct RawRecordingStop {
+    path: PathBuf,
+    sink_detached: bool,
+    telemetry: NativeRawSinkTelemetry,
+    admission_failure: Option<NativeRawAdmissionFailure>,
+    abort: Option<RawAbort>,
+    writer: Option<RawEvt3Writer>,
+}
+
+pub(super) struct RawStopReport {
+    pub(super) path: PathBuf,
+    pub(super) sink_detached: bool,
+    pub(super) telemetry: NativeRawSinkTelemetry,
+    pub(super) admission_failure: Option<NativeRawAdmissionFailure>,
+    pub(super) abort: Option<RawAbort>,
+    pub(super) receipt: Option<RawEvt3Receipt>,
+}
+
+impl RawRecordingStop {
+    pub(super) fn finish(self) -> RawStopReport {
+        let admission_failure = self.admission_failure;
+        let abort = self.abort;
+        let cancel = admission_failure.is_some() || abort.is_some();
+        let receipt = self.writer.map(|writer| {
+            if cancel {
+                writer.cancel();
+            }
+            writer.finish()
+        });
+        RawStopReport {
+            path: self.path,
+            sink_detached: self.sink_detached,
+            telemetry: self.telemetry,
+            admission_failure,
+            abort,
+            receipt,
+        }
+    }
+}
+
+fn raw_incomplete_message(
+    abort_message: Option<&str>,
+    reason: Option<&IncompleteReason>,
+    failure: Option<&NativeRawAdmissionFailure>,
+) -> String {
+    let mut message = abort_message
+        .map(str::to_owned)
+        .unwrap_or_else(|| "raw EVT3 evidence is incomplete".to_owned());
+    if let Some(reason) = reason {
+        message.push_str(&format!("; {reason}"));
+    }
+    if let Some(failure) = failure {
+        message.push_str("; ");
+        message.push_str(&native_raw_admission_message(failure));
+    }
+    message
+}
+
+pub(super) fn apply_raw_stop(
+    report: &RawStopReport,
+    stats: &Arc<Mutex<StreamStats>>,
+    bus: &OutputBus,
+) -> Option<String> {
+    let mut failure = None;
+    {
+        let mut stats = stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recording = &mut stats.recording;
+        let path = report.path.to_string_lossy().into_owned();
+        let previous_bytes = recording.raw.bytes_written();
+        let previous_blocks_written = recording.raw.blocks_written();
+        let blocks_admitted = report.telemetry.raw_blocks_admitted;
+        let (bytes_written, blocks_written, reason) = match &report.receipt {
+            Some(receipt) => {
+                let reason = match &receipt.outcome {
+                    RawEvt3Outcome::Complete(_) => None,
+                    RawEvt3Outcome::Incomplete(reason) => Some(reason.clone()),
+                };
+                (receipt.file_bytes_written, receipt.blocks_written, reason)
+            }
+            None => (
+                previous_bytes,
+                previous_blocks_written,
+                Some(IncompleteReason::SinkFailure {
+                    operation: "finalize".to_owned(),
+                    message: "raw EVT3 writer handle was unavailable".to_owned(),
+                }),
+            ),
+        };
+        let sink_lost = !report.sink_detached;
+        if reason.is_none()
+            && report.admission_failure.is_none()
+            && report.abort.is_none()
+            && !sink_lost
+        {
+            recording.raw = RawTrialState::Complete {
+                path,
+                bytes_written,
+                blocks_admitted,
+                blocks_written,
+            };
+        } else {
+            let sink_reason = IncompleteReason::SinkFailure {
+                operation: "detach_sink".to_owned(),
+                message: "raw EVT3 block sink was not installed when recording stopped".to_owned(),
+            };
+            let operator_abort = matches!(&report.abort, Some(RawAbort::Operator(_)));
+            let execution_failure = matches!(&report.abort, Some(RawAbort::Failure(_)));
+            let failed = report.admission_failure.is_some() || execution_failure;
+            let cancelled = matches!(&reason, Some(IncompleteReason::Cancelled));
+            let reported_reason =
+                if execution_failure && report.admission_failure.is_none() && cancelled {
+                    None
+                } else {
+                    reason
+                };
+            let message = raw_incomplete_message(
+                report.abort.as_ref().map(RawAbort::message),
+                reported_reason
+                    .as_ref()
+                    .or(sink_lost.then_some(&sink_reason)),
+                report.admission_failure.as_ref(),
+            );
+            let outcome = if !failed && operator_abort && cancelled && !sink_lost {
+                wire::RecordingOutcome::AbortedIncomplete
+            } else {
+                wire::RecordingOutcome::FailedIncomplete
+            };
+            recording.raw = RawTrialState::Incomplete {
+                path,
+                bytes_written,
+                blocks_admitted,
+                blocks_written,
+                outcome,
+                error: message.clone(),
+            };
+            failure = Some(message);
+        }
+    }
+    bus.force_diagnostics();
+    failure
+}
+
+pub(super) fn request_derived_recording_stop(
+    raw_failure: Option<&str>,
+    queue: &RecorderQueue,
+    bus: &OutputBus,
+) {
+    let request = match raw_failure {
+        Some(message) => RecorderInput::Abort(message.to_owned()),
+        None => RecorderInput::Stop,
+    };
+    if let Err(error) = queue.push_control(request) {
+        publish_error(
+            bus,
+            "recording_derived_stop",
+            &format!(
+                "could not stop the derived event MCAP after raw evidence finalization: {error}"
+            ),
+        );
+    }
+}
+
+pub(super) fn finish_raw_recording(
+    stop: RawRecordingStop,
+    stats: &Arc<Mutex<StreamStats>>,
+    queue: &Arc<RecorderQueue>,
+    bus: &Arc<OutputBus>,
+) {
+    let report = stop.finish();
+    let failure = apply_raw_stop(&report, stats, bus);
+    request_derived_recording_stop(failure.as_deref(), queue, bus);
+}
+
+pub(super) fn stop_raw_recording(
+    camera: &native_camera::NativeCamera,
+    session: RawRecordingSession,
+    abort: Option<RawAbort>,
+) -> RawRecordingStop {
+    session.stop(
+        || camera.remove_raw_block_sink().is_some(),
+        || (camera.raw_sink_telemetry(), camera.raw_admission_failure()),
+        abort,
+    )
+}
+
+pub(super) fn spawn_raw_finalization(
+    stop: RawRecordingStop,
+    stats: Arc<Mutex<StreamStats>>,
+    queue: Arc<RecorderQueue>,
+    bus: Arc<OutputBus>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || finish_raw_recording(stop, &stats, &queue, &bus))
+}
+
+pub(super) fn fail_raw_finalization_panic(
+    stats: &Arc<Mutex<StreamStats>>,
+    queue: &RecorderQueue,
+    bus: &OutputBus,
+) -> Option<String> {
+    let message = {
+        let mut stats = stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let message =
+            "raw EVT3 evidence finalization worker panicked; the completion marker is unconfirmed"
+                .to_owned();
+        if !stats.recording.raw.fail_finalization(message.clone()) {
+            return None;
+        }
+        message
+    };
+    bus.force_diagnostics();
+    if let Err(error) = queue.push_control(RecorderInput::Abort(message.clone())) {
+        publish_error(bus, "recording_raw_finalize", &error);
+    }
+    Some(message)
+}
+
+pub(super) fn recover_derived_mcap(
+    stats: &Arc<Mutex<StreamStats>>,
+    bus: &Arc<OutputBus>,
+) -> Result<prophesee_events::raw_evt3::RawDerivationReport, String> {
+    let (mcap_path, raw_path) = {
+        let stats = stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recording = &stats.recording;
+        if recording.raw.phase() != super::state::RawTrialPhase::Complete {
+            return Err("derived event MCAP recovery requires complete raw EVT3 evidence".into());
+        }
+        let mcap_path = recording
+            .path
+            .clone()
+            .ok_or_else(|| "the recording destination is unavailable".to_owned())?;
+        let raw_path = recording
+            .raw
+            .path()
+            .map(str::to_owned)
+            .ok_or_else(|| "the raw EVT3 evidence path is unavailable".to_owned())?;
+        (PathBuf::from(mcap_path), PathBuf::from(raw_path))
+    };
+    super::state::update_recording_stats(stats, bus, |recording| {
+        recording.error = None;
+        recording.derived.begin_derivation();
+    });
+    if !mcap_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mcap"))
+    {
+        return Err("derived event MCAP recovery requires an .mcap destination".into());
+    }
+    if raw_evidence_path(&mcap_path).ok().as_deref() != Some(raw_path.as_path()) {
+        return Err("the raw EVT3 evidence path does not match the recording destination".into());
+    }
+    native_recording::discard_incomplete_output(&mcap_path)
+        .map_err(|error| format!("cannot discard the incomplete derived MCAP: {error}"))?;
+    let sidecar = checkpoint_sidecar_path(&mcap_path);
+    match std::fs::remove_file(&sidecar) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot discard the derived MCAP checkpoint sidecar {}: {error}",
+                sidecar.display()
+            ));
+        }
+    }
+    let derivation_started = std::time::Instant::now();
+    let spool_path = piezo_spool_path(&mcap_path);
+    let report = derive_raw_evt3_container_with_piezo(
+        &raw_path,
+        &mcap_path,
+        &prophesee_events::raw_evt3::DerivationOptions::default(),
+        Some(&spool_path),
+    )
+    .map_err(|error| format!("cannot derive the event MCAP from raw EVT3 evidence: {error}"))?;
+    let elapsed_ms = u64::try_from(derivation_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    super::state::update_recording_stats(stats, bus, |recording| {
+        recording.derived.derivation_elapsed_ms = elapsed_ms;
+    });
+    Ok(report)
+}
+
+pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &Arc<OutputBus>) {
+    if stats
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording
+        .derived
+        .is_complete()
+    {
+        return;
+    }
+    match recover_derived_mcap(stats, bus) {
+        Ok(report) => {
+            let mcap_path = stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recording
+                .path
+                .clone();
+            super::state::update_recording_stats(stats, bus, |recording| {
+                recording.derived.derivation_complete(&report);
+                recording.error = None;
+            });
+            if let Some(mcap_path) = mcap_path {
+                remove_piezo_spool(Path::new(&mcap_path));
+            }
+        }
+        Err(error) => {
+            let raw_path = stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recording
+                .raw
+                .path()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "the raw EVT3 evidence path".into());
+            let warning = format!(
+                "Raw EVT3 evidence is complete at {raw_path}. Derived event MCAP unavailable: {error}"
+            );
+            super::state::update_recording_stats(stats, bus, |recording| {
+                recording.derived.derivation_failed(error);
+                recording.error = Some(warning.clone());
+            });
+        }
+    }
+    bus.force_diagnostics();
+}

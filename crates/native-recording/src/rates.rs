@@ -4,8 +4,9 @@ use native_stream_types::{NativeEvent, NativeTrigger};
 
 pub(crate) const WINDOW_US: u64 = 10_000;
 pub(crate) const MAX_ROWS: usize = 4096;
-pub(crate) const ROW_BYTES: usize = 24;
-pub(crate) const MAX_PAYLOAD_BYTES: usize = 8 + MAX_ROWS * ROW_BYTES;
+pub(crate) const RATE_HEADER_BYTES: usize = 8;
+pub(crate) const ROW_BYTES: usize = native_stream_types::mcap_contract::RATE_RECORD_BYTES;
+pub(crate) const MAX_PAYLOAD_BYTES: usize = RATE_HEADER_BYTES + MAX_ROWS * ROW_BYTES;
 pub(crate) const STATE_RESERVE_BYTES: usize =
     4 * size_of::<DerivedRates>() + size_of::<EncodedRates>();
 
@@ -133,7 +134,7 @@ impl Accumulator {
             let index = match (event_bin, trigger_bin) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => unreachable!(),
+                (None, None) => break,
             };
             let mut counts = Counts::default();
             while let Some(event) = events.get(event_index)

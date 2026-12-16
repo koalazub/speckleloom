@@ -286,7 +286,18 @@ pub trait CameraRuntime: Send {
     fn update_configuration(
         &self,
         configuration: NativeSensorConfiguration,
-    ) -> Result<(), NativeConfigurationError>;
+    ) -> Result<(), NativeAcquisitionError>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeEvt3State {
+    pub sensor_time_us: u64,
+    pub overflows: u32,
+    pub previous_msb_t: u16,
+    pub previous_lsb_t: u16,
+    pub x: u16,
+    pub y: u16,
+    pub polarity_on: bool,
 }
 
 pub trait CameraDecoder: Send {
@@ -296,6 +307,10 @@ pub trait CameraDecoder: Send {
         received_at: Instant,
         health: Option<NativeDriverHealth>,
     ) -> Result<Option<NativeBatch>, NativeAcquisitionError>;
+
+    fn evt3_state(&self) -> Option<NativeEvt3State> {
+        None
+    }
 }
 
 pub struct Evt3Decoder {
@@ -391,6 +406,19 @@ impl CameraDecoder for Evt3Decoder {
             health,
         }))
     }
+
+    fn evt3_state(&self) -> Option<NativeEvt3State> {
+        let state = self.adapter.state();
+        Some(NativeEvt3State {
+            sensor_time_us: state.t,
+            overflows: state.overflows,
+            previous_msb_t: state.previous_msb_t,
+            previous_lsb_t: state.previous_lsb_t,
+            x: state.x,
+            y: state.y,
+            polarity_on: state.polarity == Polarity::On,
+        })
+    }
 }
 
 pub struct CameraOpenContext {
@@ -485,6 +513,14 @@ fn device_error_kind(error: &devices::Error) -> CameraOpenErrorKind {
     }
 }
 
+fn map_driver_update_result(
+    result: Result<(), prophesee_evk4::Error>,
+) -> Result<(), NativeAcquisitionError> {
+    result
+        .map_err(neuromorphic_drivers::Error::from)
+        .map_err(|source| NativeAcquisitionError::Driver { source })
+}
+
 struct Evk4Runtime {
     device: Box<prophesee_evk4::Device>,
 }
@@ -501,10 +537,11 @@ impl CameraRuntime for Evk4Runtime {
     fn update_configuration(
         &self,
         configuration: NativeSensorConfiguration,
-    ) -> Result<(), NativeConfigurationError> {
-        self.device
-            .update_configuration(configuration.to_driver_configuration()?);
-        Ok(())
+    ) -> Result<(), NativeAcquisitionError> {
+        let driver_configuration = configuration
+            .to_driver_configuration()
+            .map_err(NativeConfigurationError::from)?;
+        map_driver_update_result(self.device.update_configuration(driver_configuration))
     }
 }
 
@@ -524,8 +561,10 @@ impl CameraRuntime for Evk3HdRuntime {
     fn update_configuration(
         &self,
         _configuration: NativeSensorConfiguration,
-    ) -> Result<(), NativeConfigurationError> {
-        Err(NativeConfigurationError::UnsupportedModel)
+    ) -> Result<(), NativeAcquisitionError> {
+        Err(NativeAcquisitionError::Configuration(
+            NativeConfigurationError::UnsupportedModel,
+        ))
     }
 }
 
@@ -928,7 +967,7 @@ mod tests {
         fn update_configuration(
             &self,
             _configuration: NativeSensorConfiguration,
-        ) -> Result<(), NativeConfigurationError> {
+        ) -> Result<(), NativeAcquisitionError> {
             Ok(())
         }
     }
@@ -1286,6 +1325,23 @@ mod tests {
         assert!(matches!(
             multiple.open_unique(None),
             Err(CameraOpenError::MultipleDevices { count: 2 })
+        ));
+    }
+
+    #[test]
+    fn evk4_update_maps_driver_failure_to_native_driver_error() {
+        let result = map_driver_update_result(Err(prophesee_evk4::Error::ConfigurationUpdater(
+            neuromorphic_drivers::configuration::UpdateError::Failed,
+        )));
+        assert!(matches!(
+            result,
+            Err(NativeAcquisitionError::Driver {
+                source: neuromorphic_drivers::Error::PropheseeEvk4(
+                    prophesee_evk4::Error::ConfigurationUpdater(
+                        neuromorphic_drivers::configuration::UpdateError::Failed
+                    )
+                )
+            })
         ));
     }
 }
