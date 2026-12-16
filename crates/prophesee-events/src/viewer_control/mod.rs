@@ -6,14 +6,12 @@ use std::{
 };
 
 use re_protos::{
-    common::v1alpha1::{TimeType, Timeline, TimelineTime},
-    viewer_control::v1alpha1::{
-        GetStateRequest, GetStateResponse, PlayState, SetTimeCursorRequest, ViewerControlOp,
-        ViewerControlRequest, ViewerRecording,
-        viewer_control_service_client::ViewerControlServiceClient,
-    },
+    common::v1alpha1::TimeType,
+    viewer_control::v1alpha1::{GetStateResponse, ViewerRecording},
 };
-use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::transport::Uri;
+
+mod client;
 
 pub const SENSOR_TIMELINE: &str = "sensor_time";
 pub const SENSOR_MICROSECONDS: &str = "sensor_time_us";
@@ -155,46 +153,18 @@ fn local_endpoint(raw: &str) -> Result<Uri, ControlError> {
 }
 
 pub struct ViewerConnection {
-    runtime: tokio::runtime::Runtime,
-    client: ViewerControlServiceClient<Channel>,
+    client: client::ViewerClient,
 }
 
 impl ViewerConnection {
     pub fn connect(endpoint: &str) -> Result<Self, ControlError> {
-        let endpoint = local_endpoint(endpoint)?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(ControlError::Runtime)?;
-        let channel = runtime
-            .block_on(
-                Endpoint::from(endpoint)
-                    .connect_timeout(Duration::from_secs(2))
-                    .connect(),
-            )
-            .map_err(ControlError::Transport)?;
         Ok(Self {
-            runtime,
-            client: ViewerControlServiceClient::new(channel),
+            client: client::ViewerClient::connect(endpoint)?,
         })
     }
 
     pub fn state(&mut self) -> Result<GetStateResponse, ControlError> {
-        let response = self
-            .runtime
-            .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.client
-                        .viewer_control(ViewerControlRequest::from(GetStateRequest {})),
-                )
-                .await
-            })
-            .map_err(ControlError::Timeout)?
-            .map_err(ControlError::Rpc)?
-            .into_inner();
-        GetStateRequest::from_envelope(response)
-            .map_err(|error| ControlError::Rpc(tonic::Status::internal(error.to_string())))
+        self.client.state()
     }
 
     pub fn seek_source_when_ready(
@@ -280,30 +250,9 @@ impl ViewerConnection {
         if sensor_time_ns < range.start || sensor_time_ns > range.end {
             return Err(ControlError::NotLoaded);
         }
-        let response = self
-            .runtime
-            .block_on(async {
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.client
-                        .viewer_control(ViewerControlRequest::from(SetTimeCursorRequest {
-                            store_id: Some(active.to_owned()),
-                            timeline: Some(Timeline {
-                                name: SENSOR_TIMELINE.into(),
-                            }),
-                            time: Some(TimelineTime {
-                                time: sensor_time_ns,
-                            }),
-                            play_state: Some(play_state(cursor.playing) as i32),
-                        })),
-                )
-                .await
-            })
-            .map_err(ControlError::Timeout)?
-            .map_err(ControlError::Rpc)?
-            .into_inner();
-        let response = SetTimeCursorRequest::from_envelope(response)
-            .map_err(|error| ControlError::Rpc(tonic::Status::internal(error.to_string())))?;
+        let response =
+            self.client
+                .seek_with_timeline(active.to_owned(), sensor_time_ns, cursor.playing)?;
         if response.store_id != active
             || response
                 .timeline
@@ -321,22 +270,14 @@ impl ViewerConnection {
     }
 }
 
-fn play_state(playing: bool) -> PlayState {
-    if playing {
-        PlayState::Playing
-    } else {
-        PlayState::Paused
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn viewer_acknowledges_source_only_with_sensor_time_data() {
-        use re_protos::common::v1alpha1::TimeRange;
-        use re_protos::viewer_control::v1alpha1::ViewerTimeline;
+        use re_protos::common::v1alpha1::{TimeRange, Timeline};
+        use re_protos::viewer_control::v1alpha1::{PlayState, ViewerTimeline};
 
         let recording = |application: &str, range: Option<(i64, i64)>| ViewerRecording {
             store_id: format!("Recording:{application}:recording"),

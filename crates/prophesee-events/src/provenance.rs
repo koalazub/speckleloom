@@ -10,7 +10,13 @@ use native_stream_types::recording_context::{
     CONTEXT_METADATA_NAME, MAX_CONTEXT_FIELDS, MAX_CONTEXT_TEXT_BYTES, RecordingContext,
 };
 
-use super::{ScanContext, SensorRecord, observation_scan::ScanVisitor};
+use crate::cancellation::Cancellation;
+use crate::mcap::{
+    MAX_MCAP_RECORD_BYTES, MAX_RECORDING_CONFIGURATION_BYTES, MAX_RECORDING_CONFIGURATION_FIELDS,
+    MAX_RECORDING_CONFIGURATION_TEXT_BYTES, RecordingCompletion,
+};
+use crate::observation_scan::ScanVisitor;
+use crate::{ScanContext, SensorRecord};
 
 const MAX_BENCH_FIELDS: usize = 64;
 const MAX_BENCH_TEXT_BYTES: usize = 4096;
@@ -180,7 +186,13 @@ fn inspect_with_checkpoint(
         checkpoint_hook,
         failure: None,
     };
-    let scan = match super::scan_mcap_visiting(&mut file, &mut visitor, "provenance", None) {
+    let scan = match super::scan_mcap_visiting(
+        &mut file,
+        &mut visitor,
+        "provenance",
+        None,
+        Cancellation::none(),
+    ) {
         Ok(scan) => scan,
         Err(message) => {
             return Err(visitor
@@ -199,8 +211,8 @@ fn inspect_with_checkpoint(
         .transpose()
         .map_err(|message| ProvenanceError::Metadata { message })?;
     let completion = match &scan.stats.recording_completion {
-        super::RecordingCompletion::Verified(_) => CompletionClassification::Verified,
-        super::RecordingCompletion::LegacyUnknown => CompletionClassification::LegacyUnknown,
+        RecordingCompletion::Verified(_) => CompletionClassification::Verified,
+        RecordingCompletion::LegacyUnknown => CompletionClassification::LegacyUnknown,
     };
     let mut notices = Vec::new();
     if recording_context.is_none() {
@@ -253,14 +265,14 @@ pub(crate) fn bounded_metadata(
         return Ok(None);
     }
     let mut remaining = data;
-    let name = take_text(&mut remaining, super::MAX_MCAP_RECORD_BYTES)?;
+    let name = take_text(&mut remaining, MAX_MCAP_RECORD_BYTES)?;
     let (max_fields, max_key, max_value, max_bytes) = match name.as_str() {
         CONTEXT_METADATA_NAME => (MAX_CONTEXT_FIELDS, 64, MAX_CONTEXT_TEXT_BYTES, 16 * 1024),
         "recording_configuration" => (
-            super::MAX_RECORDING_CONFIGURATION_FIELDS,
-            super::MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
-            super::MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
-            super::MAX_RECORDING_CONFIGURATION_BYTES,
+            MAX_RECORDING_CONFIGURATION_FIELDS,
+            MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
+            MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
+            MAX_RECORDING_CONFIGURATION_BYTES,
         ),
         "bench" => (
             MAX_BENCH_FIELDS,
@@ -306,7 +318,9 @@ fn take_u32(data: &mut &[u8]) -> Result<u32, ProvenanceError> {
     let bytes = data.get(..4).ok_or_else(|| ProvenanceError::Metadata {
         message: "truncated MCAP metadata length".into(),
     })?;
-    let value = u32::from_le_bytes(bytes.try_into().expect("four-byte metadata length"));
+    let value = u32::from_le_bytes(bytes.try_into().map_err(|_| ProvenanceError::Metadata {
+        message: "invalid MCAP metadata length width".into(),
+    })?);
     *data = &data[4..];
     Ok(value)
 }
@@ -377,7 +391,6 @@ mod tests {
         let path = directory.path().join("cancel.mcap");
         fixture(&path);
         let original = fs::read(&path).unwrap();
-        let global_before = crate::INTERRUPTED.load(Ordering::SeqCst);
         let cancelled = AtomicBool::new(false);
         let mut checkpoints = 0;
         let error = inspect_with_checkpoint(&path, &cancelled, || {
@@ -427,7 +440,6 @@ mod tests {
             inspect(&path, &AtomicBool::new(false)).unwrap().event_count,
             1
         );
-        assert_eq!(crate::INTERRUPTED.load(Ordering::SeqCst), global_before);
         assert_eq!(fs::read(&path).unwrap(), original);
     }
 

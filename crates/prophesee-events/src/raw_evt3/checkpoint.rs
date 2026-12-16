@@ -1,3 +1,5 @@
+use native_raw_evt3::{Evt3TimestampStateError, validate_evt3_timestamp_state};
+
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"PCAPCKP1";
 pub const CHECKPOINT_FORMAT_VERSION: u16 = 2;
 pub const CHECKPOINT_HEADER_BYTES: usize = 96;
@@ -6,6 +8,25 @@ const CHECKPOINT_LOCKED_FLAG: u8 = 1;
 const CHECKPOINT_RESYNCHRONISING_FLAG: u8 = 2;
 const CHECKPOINT_TIME_BASIS_CARRIED_FLAG: u8 = 4;
 const CHECKPOINT_FOLLOWS_DISCONTINUITY_FLAG: u8 = 8;
+
+fn u16_at(bytes: &[u8], offset: usize) -> Result<u16, CheckpointError> {
+    array_at(bytes, offset).map(u16::from_le_bytes)
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> Result<u32, CheckpointError> {
+    array_at(bytes, offset).map(u32::from_le_bytes)
+}
+
+fn u64_at(bytes: &[u8], offset: usize) -> Result<u64, CheckpointError> {
+    array_at(bytes, offset).map(u64::from_le_bytes)
+}
+
+fn array_at<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], CheckpointError> {
+    bytes
+        .get(offset..offset + N)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or(CheckpointError::Truncated)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointError {
@@ -58,6 +79,18 @@ pub enum CheckpointError {
         #[source]
         source: std::num::TryFromIntError,
     },
+    #[error("raw EVT3 checkpoint timestamp state is invalid: {source}")]
+    InvalidTimestampState {
+        #[source]
+        source: Evt3TimestampStateError,
+    },
+    #[error(
+        "raw EVT3 checkpoint sensor time {sensor_time_us} disagrees with its decoder state time {state_time_us}"
+    )]
+    InconsistentSensorTime {
+        sensor_time_us: u64,
+        state_time_us: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +111,21 @@ pub struct Evt3State {
     pub on: bool,
 }
 
+impl Evt3State {
+    fn validate(&self) -> Result<(), CheckpointError> {
+        if self.x > 0x07ff || self.y > 0x07ff {
+            return Err(CheckpointError::CoordinatesOutOfRange);
+        }
+        validate_evt3_timestamp_state(
+            self.t_us,
+            self.overflows,
+            self.previous_msb_t,
+            self.previous_lsb_t,
+        )
+        .map_err(|source| CheckpointError::InvalidTimestampState { source })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Evt3Checkpoint {
     pub next_block_sequence: u64,
@@ -93,6 +141,17 @@ pub struct Evt3Checkpoint {
 }
 
 impl Evt3Checkpoint {
+    pub(crate) fn validate(&self) -> Result<(), CheckpointError> {
+        self.state.validate()?;
+        if self.sensor_time_us != self.state.t_us {
+            return Err(CheckpointError::InconsistentSensorTime {
+                sensor_time_us: self.sensor_time_us,
+                state_time_us: self.state.t_us,
+            });
+        }
+        Ok(())
+    }
+
     fn flags(&self) -> u8 {
         let mut flags = 0_u8;
         if self.locked {
@@ -192,9 +251,7 @@ impl CheckpointIndex {
     }
 
     pub fn push(&mut self, checkpoint: Evt3Checkpoint) -> Result<(), CheckpointError> {
-        if checkpoint.state.x > 0x07ff || checkpoint.state.y > 0x07ff {
-            return Err(CheckpointError::CoordinatesOutOfRange);
-        }
+        checkpoint.validate()?;
         if let Some(previous) = self.entries.last() {
             if checkpoint.next_block_sequence <= previous.next_block_sequence {
                 return Err(CheckpointError::UnorderedSequence);
@@ -274,49 +331,36 @@ impl CheckpointIndex {
         if bytes[..8] != CHECKPOINT_MAGIC {
             return Err(CheckpointError::InvalidMagic);
         }
-        let version = u16::from_le_bytes(bytes[8..10].try_into().expect("checkpoint version"));
+        let version = u16_at(bytes, 8)?;
         if version != CHECKPOINT_FORMAT_VERSION {
             return Err(CheckpointError::UnsupportedVersion { version });
         }
-        let header_bytes =
-            u16::from_le_bytes(bytes[10..12].try_into().expect("checkpoint header length"))
-                as usize;
+        let header_bytes = u16_at(bytes, 10)? as usize;
         if header_bytes != CHECKPOINT_HEADER_BYTES {
             return Err(CheckpointError::InvalidHeaderLength);
         }
-        let sensor_width = u16::from_le_bytes(bytes[12..14].try_into().expect("checkpoint width"));
-        let sensor_height =
-            u16::from_le_bytes(bytes[14..16].try_into().expect("checkpoint height"));
-        let count =
-            u32::from_le_bytes(bytes[16..20].try_into().expect("checkpoint count")) as usize;
-        let entry_bytes =
-            u16::from_le_bytes(bytes[20..22].try_into().expect("checkpoint entry length")) as usize;
+        let sensor_width = u16_at(bytes, 12)?;
+        let sensor_height = u16_at(bytes, 14)?;
+        let count = u32_at(bytes, 16)? as usize;
+        let entry_bytes = u16_at(bytes, 20)? as usize;
         if entry_bytes != CHECKPOINT_ENTRY_BYTES {
             return Err(CheckpointError::InvalidEntryLength);
         }
         if bytes[22..24] != [0, 0] || bytes[88..96] != [0, 0, 0, 0, 0, 0, 0, 0] {
             return Err(CheckpointError::ReservedHeaderBytes);
         }
-        let stored_header_crc =
-            u32::from_le_bytes(bytes[28..32].try_into().expect("checkpoint header crc"));
+        let stored_header_crc = u32_at(bytes, 28)?;
         let mut header_hasher = crc32fast::Hasher::new();
         header_hasher.update(&bytes[..28]);
         header_hasher.update(&bytes[32..CHECKPOINT_HEADER_BYTES]);
         if header_hasher.finalize() != stored_header_crc {
             return Err(CheckpointError::InvalidHeaderCrc);
         }
-        let interval_blocks =
-            u32::from_le_bytes(bytes[24..28].try_into().expect("checkpoint interval"));
+        let interval_blocks = u32_at(bytes, 24)?;
         let binding = CheckpointBinding {
-            container_bytes: u64::from_le_bytes(
-                bytes[32..40]
-                    .try_into()
-                    .expect("checkpoint container length"),
-            ),
-            container_sha256: bytes[40..72].try_into().expect("checkpoint container hash"),
-            session_id: bytes[72..88]
-                .try_into()
-                .expect("checkpoint session identity"),
+            container_bytes: u64_at(bytes, 32)?,
+            container_sha256: array_at(bytes, 40)?,
+            session_id: array_at(bytes, 72)?,
         };
         if binding.container_bytes == 0 {
             return Err(CheckpointError::ZeroContainerBytes);
@@ -337,7 +381,7 @@ impl CheckpointIndex {
             .as_chunks::<CHECKPOINT_ENTRY_BYTES>()
             .0
         {
-            let crc = u32::from_le_bytes(entry[64..68].try_into().expect("checkpoint entry crc"));
+            let crc = u32_at(entry, 64)?;
             if crc != crc32fast::hash(&entry[..64]) {
                 return Err(CheckpointError::InvalidCrc);
             }
@@ -350,34 +394,18 @@ impl CheckpointIndex {
             let (locked, resynchronising, time_basis_carried, follows_discontinuity) =
                 Evt3Checkpoint::from_flags(entry[61])?;
             let checkpoint = Evt3Checkpoint {
-                next_block_sequence: u64::from_le_bytes(
-                    entry[0..8].try_into().expect("checkpoint sequence"),
-                ),
-                next_block_offset: u64::from_le_bytes(
-                    entry[8..16].try_into().expect("checkpoint offset"),
-                ),
-                sensor_time_us: u64::from_le_bytes(
-                    entry[16..24].try_into().expect("checkpoint sensor time"),
-                ),
-                events_total: u64::from_le_bytes(
-                    entry[24..32].try_into().expect("checkpoint event total"),
-                ),
-                triggers_total: u64::from_le_bytes(
-                    entry[32..40].try_into().expect("checkpoint trigger total"),
-                ),
+                next_block_sequence: u64_at(entry, 0)?,
+                next_block_offset: u64_at(entry, 8)?,
+                sensor_time_us: u64_at(entry, 16)?,
+                events_total: u64_at(entry, 24)?,
+                triggers_total: u64_at(entry, 32)?,
                 state: Evt3State {
-                    t_us: u64::from_le_bytes(entry[40..48].try_into().expect("checkpoint state t")),
-                    overflows: u32::from_le_bytes(
-                        entry[48..52].try_into().expect("checkpoint overflows"),
-                    ),
-                    previous_msb_t: u16::from_le_bytes(
-                        entry[52..54].try_into().expect("checkpoint msb"),
-                    ),
-                    previous_lsb_t: u16::from_le_bytes(
-                        entry[54..56].try_into().expect("checkpoint lsb"),
-                    ),
-                    x: u16::from_le_bytes(entry[56..58].try_into().expect("checkpoint x")),
-                    y: u16::from_le_bytes(entry[58..60].try_into().expect("checkpoint y")),
+                    t_us: u64_at(entry, 40)?,
+                    overflows: u32_at(entry, 48)?,
+                    previous_msb_t: u16_at(entry, 52)?,
+                    previous_lsb_t: u16_at(entry, 54)?,
+                    x: u16_at(entry, 56)?,
+                    y: u16_at(entry, 58)?,
                     on: entry[60] != 0,
                 },
                 locked,
@@ -396,14 +424,15 @@ mod tests {
     use super::*;
 
     fn checkpoint(sequence: u64) -> Evt3Checkpoint {
+        let sensor_time_us = ((2_u64 << 24) | (0x123_u64 << 12) | 0x456) + sequence * 100;
         Evt3Checkpoint {
             next_block_sequence: sequence,
             next_block_offset: sequence * 1024,
-            sensor_time_us: sequence * 100,
+            sensor_time_us,
             events_total: sequence * 10,
             triggers_total: sequence,
             state: Evt3State {
-                t_us: sequence * 100,
+                t_us: sensor_time_us,
                 overflows: 2,
                 previous_msb_t: 0x123,
                 previous_lsb_t: 0x456,
@@ -516,5 +545,61 @@ mod tests {
         assert!(index.push(checkpoint(2)).is_ok());
         assert!(index.push(checkpoint(1)).is_err());
         assert!(CheckpointIndex::new(1280, 720, 0).is_err());
+    }
+
+    #[test]
+    fn checkpoint_index_rejects_impossible_timestamp_state_and_time_mismatch() {
+        let mut index = CheckpointIndex::new(1280, 720, 256).unwrap();
+        let mut below_minimum = checkpoint(1);
+        below_minimum.sensor_time_us = 0;
+        below_minimum.state.t_us = 0;
+        assert!(matches!(
+            index.push(below_minimum).unwrap_err(),
+            CheckpointError::InvalidTimestampState { .. }
+        ));
+        let mut mismatched = checkpoint(1);
+        mismatched.sensor_time_us += 1;
+        assert!(matches!(
+            index.push(mismatched).unwrap_err(),
+            CheckpointError::InconsistentSensorTime { .. }
+        ));
+        let mut msb_out_of_range = checkpoint(1);
+        msb_out_of_range.state.previous_msb_t = 1 << 12;
+        assert!(matches!(
+            index.push(msb_out_of_range).unwrap_err(),
+            CheckpointError::InvalidTimestampState { .. }
+        ));
+        let mut lsb_out_of_range = checkpoint(1);
+        lsb_out_of_range.state.previous_lsb_t = 1 << 12;
+        assert!(matches!(
+            index.push(lsb_out_of_range).unwrap_err(),
+            CheckpointError::InvalidTimestampState { .. }
+        ));
+        let mut time_out_of_range = checkpoint(1);
+        time_out_of_range.sensor_time_us = 1_u64 << 56;
+        time_out_of_range.state.t_us = 1_u64 << 56;
+        assert!(matches!(
+            index.push(time_out_of_range).unwrap_err(),
+            CheckpointError::InvalidTimestampState { .. }
+        ));
+        let mut coords_out_of_range = checkpoint(1);
+        coords_out_of_range.state.x = 1 << 11;
+        assert!(matches!(
+            index.push(coords_out_of_range).unwrap_err(),
+            CheckpointError::CoordinatesOutOfRange
+        ));
+
+        let valid = bound_index();
+        let mut encoded = valid.encode().unwrap();
+        let entry =
+            &mut encoded[CHECKPOINT_HEADER_BYTES..CHECKPOINT_HEADER_BYTES + CHECKPOINT_ENTRY_BYTES];
+        entry[16..24].copy_from_slice(&0_u64.to_le_bytes());
+        entry[40..48].copy_from_slice(&0_u64.to_le_bytes());
+        let crc = crc32fast::hash(&entry[..64]);
+        entry[64..68].copy_from_slice(&crc.to_le_bytes());
+        assert!(matches!(
+            CheckpointIndex::decode(&encoded).unwrap_err(),
+            CheckpointError::InvalidTimestampState { .. }
+        ));
     }
 }

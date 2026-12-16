@@ -1,6 +1,6 @@
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -268,7 +268,12 @@ impl RrdOutput {
             let parent = self
                 .staging
                 .parent()
-                .expect("staging directory has a parent");
+                .ok_or_else(|| RrdOutputError::InspectOutput {
+                    source: io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "Rerun staging directory has no parent",
+                    ),
+                })?;
             match self.publication {
                 Publication::Staged => {
                     sync_directory(parent)
@@ -278,7 +283,7 @@ impl RrdOutput {
                     self.publication = Publication::Linked { bytes };
                 }
                 Publication::Linked { bytes } => self.require_owned_publication(bytes)?,
-                Publication::Committed { .. } => unreachable!(),
+                Publication::Committed { .. } => return Err(RrdOutputError::PublicationChanged),
             }
             sync_directory(parent).map_err(|source| RrdOutputError::SyncDirectory { source })?;
             self.require_owned_marker()?;

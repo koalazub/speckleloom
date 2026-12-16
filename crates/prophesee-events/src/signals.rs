@@ -595,8 +595,10 @@ impl SignalAccumulator {
             return Ok(());
         }
         while self.open.as_ref().is_some_and(|open| open.end_us <= now_us) {
-            let end_us = self.open.as_ref().expect("open bin exists").end_us;
-            let open = self.open.take().expect("open bin exists");
+            let Some(open) = self.open.take() else {
+                break;
+            };
+            let end_us = open.end_us;
             self.closed.push_back(open);
             let next_start = end_us;
             self.open = Some(SignalBin::new(

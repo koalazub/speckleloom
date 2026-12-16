@@ -1,4 +1,4 @@
-use native_raw_evt3::SensorClockStartMicros;
+use native_raw_evt3::{MAX_EVT3_SENSOR_TIME_US, SensorClockStartMicros};
 use native_stream_types::{NativeEvent, NativeTrigger};
 use neuromorphic_drivers::{
     adapters::evt3,
@@ -15,6 +15,7 @@ const MAX_DECODED_BLOCK_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SensorClockSeed {
     Manifest(SensorClockStartMicros),
+    ManifestZero,
     FirstBlock(SensorClockStartMicros),
     None,
 }
@@ -23,13 +24,21 @@ impl SensorClockSeed {
     pub fn value(self) -> Option<SensorClockStartMicros> {
         match self {
             Self::Manifest(start) | Self::FirstBlock(start) => Some(start),
+            Self::ManifestZero | Self::None => None,
+        }
+    }
+
+    pub fn value_us(self) -> Option<u64> {
+        match self {
+            Self::Manifest(start) | Self::FirstBlock(start) => Some(start.get()),
+            Self::ManifestZero => Some(0),
             Self::None => None,
         }
     }
 
     pub fn source(self) -> &'static str {
         match self {
-            Self::Manifest(_) => "manifest",
+            Self::Manifest(_) | Self::ManifestZero => "manifest",
             Self::FirstBlock(_) => "first_block",
             Self::None => "none",
         }
@@ -92,6 +101,13 @@ pub enum Evt3DecodeError {
     SuppressedTriggerTotalOverflow,
     #[error("raw EVT3 block total exceeds uint64")]
     BlockTotalOverflow,
+    #[error("raw EVT3 initial state is invalid: {source}")]
+    InvalidInitialState {
+        #[source]
+        source: native_raw_evt3::RawEvt3Error,
+    },
+    #[error("raw EVT3 sensor clock seed {sensor_time_us} is outside the supported timestamp range")]
+    SensorClockOutOfRange { sensor_time_us: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +196,7 @@ impl Evt3Decoder {
         checkpoint: &Evt3Checkpoint,
         checkpoint_interval_blocks: u32,
     ) -> Result<Self, Evt3DecodeError> {
+        checkpoint.validate()?;
         let mut decoder = Self::new(width, height, checkpoint_interval_blocks)?;
         decoder.mode = if checkpoint.locked && !checkpoint.resynchronising {
             DecoderMode::Synchronised
@@ -210,6 +227,37 @@ impl Evt3Decoder {
         decoder.time_basis_carried = checkpoint.time_basis_carried;
         decoder.blocks_since_checkpoint = checkpoint_interval_blocks.saturating_sub(1);
         decoder.checkpoints.push(*checkpoint)?;
+        Ok(decoder)
+    }
+
+    pub fn with_initial_state(
+        width: u16,
+        height: u16,
+        checkpoint_interval_blocks: u32,
+        state: native_raw_evt3::Evt3InitialState,
+    ) -> Result<Self, Evt3DecodeError> {
+        state
+            .validate()
+            .map_err(|source| Evt3DecodeError::InvalidInitialState { source })?;
+        let mut decoder = Self::new(width, height, checkpoint_interval_blocks)?;
+        decoder.adapter = evt3::Adapter::from_dimensions_and_state(
+            width,
+            height,
+            evt3::State {
+                t: state.sensor_time_us,
+                overflows: state.overflows,
+                previous_msb_t: state.previous_msb_t,
+                previous_lsb_t: state.previous_lsb_t,
+                x: state.x,
+                y: state.y,
+                polarity: if state.polarity_on {
+                    Polarity::On
+                } else {
+                    Polarity::Off
+                },
+            },
+        );
+        decoder.time_basis_carried = true;
         Ok(decoder)
     }
 
@@ -285,7 +333,7 @@ impl Evt3Decoder {
     ) -> Result<Self, Evt3DecodeError> {
         let mut decoder = Self::new(width, height, checkpoint_interval_blocks)?;
         if let Some(seed) = seed {
-            decoder.set_time_basis(seed.get());
+            decoder.set_time_basis(seed.get())?;
         }
         Ok(decoder)
     }
@@ -301,17 +349,22 @@ impl Evt3Decoder {
         else {
             return Ok(None);
         };
-        self.set_time_basis(start.get());
+        self.set_time_basis(start.get())?;
         Ok(Some(start))
     }
 
-    fn set_time_basis(&mut self, sensor_time_us: u64) {
+    fn set_time_basis(&mut self, sensor_time_us: u64) -> Result<(), Evt3DecodeError> {
+        if sensor_time_us == 0 || sensor_time_us > MAX_EVT3_SENSOR_TIME_US {
+            return Err(Evt3DecodeError::SensorClockOutOfRange { sensor_time_us });
+        }
+        let overflows = u32::try_from(sensor_time_us >> 24)
+            .map_err(|_| Evt3DecodeError::SensorClockOutOfRange { sensor_time_us })?;
         self.adapter = evt3::Adapter::from_dimensions_and_state(
             self.width,
             self.height,
             evt3::State {
                 t: sensor_time_us,
-                overflows: u32::try_from(sensor_time_us >> 24).unwrap_or(u32::MAX),
+                overflows,
                 previous_msb_t: ((sensor_time_us >> 12) & 0x0FFF) as u16,
                 previous_lsb_t: (sensor_time_us & 0x0FFF) as u16,
                 x: 0,
@@ -320,6 +373,7 @@ impl Evt3Decoder {
             },
         );
         self.time_basis_carried = true;
+        Ok(())
     }
 
     pub fn checkpoint_index(&self) -> &CheckpointIndex {
@@ -799,6 +853,110 @@ mod tests {
         assert_eq!(recovered.resynchronisations(), 1);
         assert_eq!(recovered.suppressed_events(), 2);
         assert!(recovered.time_basis_carried());
+    }
+
+    #[test]
+    fn initial_state_validation_rejects_inconsistent_timestamp_states() {
+        let base = native_raw_evt3::Evt3InitialState {
+            sensor_time_us: 1_000,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 1_000,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        };
+        let cases = [
+            base,
+            native_raw_evt3::Evt3InitialState {
+                sensor_time_us: 0,
+                previous_lsb_t: 1,
+                ..base
+            },
+            native_raw_evt3::Evt3InitialState {
+                sensor_time_us: 999,
+                ..base
+            },
+            native_raw_evt3::Evt3InitialState {
+                sensor_time_us: 100,
+                overflows: 1,
+                previous_lsb_t: 0,
+                ..base
+            },
+            native_raw_evt3::Evt3InitialState {
+                sensor_time_us: 100,
+                previous_msb_t: 1,
+                previous_lsb_t: 0,
+                ..base
+            },
+            native_raw_evt3::Evt3InitialState {
+                sensor_time_us: MAX_EVT3_SENSOR_TIME_US + 1,
+                ..base
+            },
+        ];
+        for (index, state) in cases.into_iter().enumerate() {
+            if index == 0 {
+                assert!(Evt3Decoder::with_initial_state(32, 24, 1, state).is_ok());
+            } else {
+                assert!(matches!(
+                    Evt3Decoder::with_initial_state(32, 24, 1, state),
+                    Err(Evt3DecodeError::InvalidInitialState { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_time_initial_state_decodes_zero_time_events() {
+        let state = native_raw_evt3::Evt3InitialState {
+            sensor_time_us: 0,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        };
+        let mut decoder = Evt3Decoder::with_initial_state(32, 24, 1, state).unwrap();
+        let (events, triggers, summary) = decode(&mut decoder, block(0, words(&[0x0009, 0x2811])));
+        assert_eq!(summary.sensor_clock_us, 0);
+        assert_eq!(
+            events,
+            vec![NativeEvent {
+                t_us: 0,
+                x: 17,
+                y: 9,
+                on: true
+            }]
+        );
+        assert!(triggers.is_empty());
+        assert!(decoder.time_basis_carried());
+        assert_eq!(SensorClockSeed::ManifestZero.source(), "manifest");
+        assert_eq!(SensorClockSeed::ManifestZero.value_us(), Some(0));
+        assert_eq!(SensorClockSeed::None.source(), "none");
+        assert_eq!(SensorClockSeed::None.value_us(), None);
+    }
+
+    #[test]
+    fn sensor_clock_seed_must_fit_the_evt3_timestamp_domain() {
+        let rejected = match Evt3Decoder::with_sensor_clock(
+            32,
+            24,
+            1,
+            SensorClockStartMicros::new(u64::MAX),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("decoder accepted a sensor clock seed outside the EVT3 domain"),
+        };
+        assert!(matches!(
+            rejected,
+            Evt3DecodeError::SensorClockOutOfRange { .. }
+        ));
+        let maximum = SensorClockStartMicros::new(MAX_EVT3_SENSOR_TIME_US).unwrap();
+        let mut decoder = Evt3Decoder::with_sensor_clock(32, 24, 1, Some(maximum)).unwrap();
+        let (events, _, summary) = decode(&mut decoder, block(1, words(&[0x0009, 0x2811])));
+        assert_eq!(summary.sensor_clock_us, MAX_EVT3_SENSOR_TIME_US);
+        assert_eq!(events[0].t_us, MAX_EVT3_SENSOR_TIME_US);
     }
 
     #[test]

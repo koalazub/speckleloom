@@ -14,8 +14,9 @@ use mcap::{
     Summary, parse_record,
     records::{ChunkIndex, MessageIndexEntry, Record, op},
 };
-use memmap2::Mmap;
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+
+use crate::checked_mmap::{CheckedMmapError, map_file};
 
 use native_stream_types::mcap_contract::{
     EVENT_CHANNEL, FRAME_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
@@ -40,6 +41,34 @@ const ACTIVITY_BIN_COUNT: usize = 256;
 const ACTIVITY_BUCKET_US: u64 = 10_000;
 const MAX_ACTIVITY_BUCKETS: usize = 1_000_000;
 const MIN_MCAP_BYTES: usize = 8 + 20;
+
+fn u16_at(data: &[u8], offset: usize, label: &str) -> Result<u16, String> {
+    data.get(offset..offset + 2)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u16::from_le_bytes)
+        .ok_or_else(|| format!("truncated {label}"))
+}
+
+fn u32_at(data: &[u8], offset: usize, label: &str) -> Result<u32, String> {
+    data.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or_else(|| format!("truncated {label}"))
+}
+
+fn u64_at(data: &[u8], offset: usize, label: &str) -> Result<u64, String> {
+    data.get(offset..offset + 8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes)
+        .ok_or_else(|| format!("truncated {label}"))
+}
+
+fn f32_at(data: &[u8], offset: usize, label: &str) -> Result<f32, String> {
+    data.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(f32::from_le_bytes)
+        .ok_or_else(|| format!("truncated {label}"))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReplayIndexError {
@@ -217,10 +246,14 @@ pub fn build_replay_index(
 ) -> Result<ReplayIndexReport, ReplayIndexError> {
     let process_start = Instant::now();
     let identity = source_identity(input)?;
-    let file = File::open(input).map_err(|source| ReplayIndexError::OpenSource { source })?;
-    let mmap =
-        unsafe { Mmap::map(&file) }.map_err(|source| ReplayIndexError::MapSource { source })?;
-    if mmap.len() as u64 != identity.size {
+    let mapped = map_file(input).map_err(|error| match error {
+        CheckedMmapError::Inspect(source) => ReplayIndexError::InspectSource { source },
+        CheckedMmapError::Open(source) => ReplayIndexError::OpenSource { source },
+        CheckedMmapError::Map(source) => ReplayIndexError::MapSource { source },
+        CheckedMmapError::LengthMismatch => ReplayIndexError::LengthMismatch,
+    })?;
+    let mmap = &mapped.map;
+    if mmap.len() as u64 != identity.size || mapped.file_bytes != identity.size {
         return Err(ReplayIndexError::LengthMismatch);
     }
     if mmap.len() < MIN_MCAP_BYTES {
@@ -231,7 +264,7 @@ pub fn build_replay_index(
             ),
         });
     }
-    let inspection = inspect_source(&mmap, identity.size)?;
+    let inspection = inspect_source(mmap, identity.size)?;
     let workers = std::thread::available_parallelism()
         .map_err(|source| ReplayIndexError::InspectSource { source })?
         .get();
@@ -241,7 +274,7 @@ pub fn build_replay_index(
         .map_err(|error| ReplayIndexError::Detail {
             message: format!("cannot create replay index thread pool: {error}"),
         })?;
-    let decoded = decode_and_validate(input, &mmap, &inspection, &pool)?;
+    let decoded = decode_and_validate(input, mmap, &inspection, &pool)?;
     if source_identity(input)? != identity {
         return Err(ReplayIndexError::SourceChanged);
     }
@@ -354,19 +387,11 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
             message: "MCAP summary does not follow a DataEnd record".into(),
         });
     }
-    let data_end_length = u64::from_le_bytes(
-        mmap[data_end_start + 1..data_end_start + 9]
-            .try_into()
-            .expect("nine-byte record header"),
-    );
+    let data_end_length = u64_at(mmap, data_end_start + 1, "MCAP DataEnd record header")?;
     if data_end_length != 4 {
         return Err("MCAP DataEnd record has an invalid length".into());
     }
-    let declared_crc = u32::from_le_bytes(
-        mmap[data_end_start + 9..data_end_start + 13]
-            .try_into()
-            .expect("four-byte data section CRC"),
-    );
+    let declared_crc = u32_at(mmap, data_end_start + 9, "MCAP data-section CRC")?;
     let metadata = read_metadata(mmap, &summary)?;
     let run_stats = metadata
         .get("run_stats")
@@ -825,11 +850,7 @@ fn read_metadata(
             return Err("metadata index points outside the file".into());
         }
         let opcode = mmap[header_start];
-        let length = u64::from_le_bytes(
-            mmap[header_start + 1..body_start]
-                .try_into()
-                .expect("nine-byte record header"),
-        );
+        let length = u64_at(mmap, header_start + 1, "MCAP metadata record header")?;
         let record_end = body_start
             .checked_add(usize::try_from(length).map_err(|error| error.to_string())?)
             .ok_or("metadata record length overflows usize")?;
@@ -1082,10 +1103,14 @@ fn decode_chunk(
     let observed_bounds = if result.message_count == 0 {
         (0, 0)
     } else {
-        (
-            log_start.expect("messages produced a log start"),
-            log_end.expect("messages produced a log end"),
-        )
+        match (log_start, log_end) {
+            (Some(start), Some(end)) => (start, end),
+            _ => {
+                return Err(format!(
+                    "chunk {ordinal} message log bounds are unavailable"
+                ));
+            }
+        }
     };
     if observed_bounds != (index.message_start_time, index.message_end_time) {
         return Err(format!(
@@ -1112,11 +1137,7 @@ fn validate_chunk_record(mmap: &[u8], index: &ChunkIndex) -> Result<(), String> 
     if mmap[start] != op::CHUNK {
         return Err("chunk index does not point to a chunk record".into());
     }
-    let length = u64::from_le_bytes(
-        mmap[start + 1..start + RECORD_HEADER_BYTES]
-            .try_into()
-            .expect("nine-byte record header"),
-    );
+    let length = u64_at(mmap, start + 1, "MCAP chunk record header")?;
     if length + RECORD_HEADER_BYTES as u64 != index.chunk_length {
         return Err("chunk index length disagrees with the chunk record".into());
     }
@@ -1143,7 +1164,7 @@ fn decode_event_batch(
     if data.len() < 16 || &data[..4] != b"EVB1" {
         return Err("invalid EVB1 event payload header".into());
     }
-    let count = u32::from_le_bytes(data[4..8].try_into().expect("four-byte event count"));
+    let count = u32_at(data, 4, "EVB1 event count")?;
     let count =
         usize::try_from(count).map_err(|error| format!("event count is invalid: {error}"))?;
     if count > MAX_BATCH_EVENTS {
@@ -1161,7 +1182,7 @@ fn decode_event_batch(
             data.len()
         ));
     }
-    let base_us = u64::from_le_bytes(data[8..16].try_into().expect("eight-byte event base"));
+    let base_us = u64_at(data, 8, "EVB1 event timestamp base")?;
     if count == 0 {
         if base_us != 0 {
             return Err("empty EVB1 event batch has a nonzero timestamp base".into());
@@ -1179,9 +1200,9 @@ fn decode_event_batch(
     let mut activity_on = 0_u64;
     let mut activity_off = 0_u64;
     for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
-        let delta = u32::from_le_bytes(record[0..4].try_into().expect("four-byte event delta"));
-        let x = u16::from_le_bytes(record[4..6].try_into().expect("two-byte event x"));
-        let y = u16::from_le_bytes(record[6..8].try_into().expect("two-byte event y"));
+        let delta = u32_at(record, 0, "EVB1 event delta")?;
+        let x = u16_at(record, 4, "EVB1 event x coordinate")?;
+        let y = u16_at(record, 6, "EVB1 event y coordinate")?;
         let polarity = record[8];
         let padding = record[9];
         if polarity > 1 || padding != 0 {
@@ -1247,7 +1268,7 @@ fn decode_trigger_batch(data: &[u8]) -> Result<Option<TriggerBatchSummary>, Stri
     if data.len() < 8 || &data[..4] != b"TRG1" {
         return Err("invalid TRG1 trigger payload header".into());
     }
-    let count = u32::from_le_bytes(data[4..8].try_into().expect("four-byte trigger count"));
+    let count = u32_at(data, 4, "TRG1 trigger count")?;
     let count =
         usize::try_from(count).map_err(|error| format!("trigger count is invalid: {error}"))?;
     if count > MAX_BATCH_EVENTS {
@@ -1273,11 +1294,7 @@ fn decode_trigger_batch(data: &[u8]) -> Result<Option<TriggerBatchSummary>, Stri
     let mut first_us = 0_u64;
     let mut last_us = 0_u64;
     for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
-        let timestamp_us = u64::from_le_bytes(
-            record[0..8]
-                .try_into()
-                .expect("eight-byte trigger timestamp"),
-        );
+        let timestamp_us = u64_at(record, 0, "TRG1 trigger timestamp")?;
         let rising = record[9];
         if rising > 1 {
             return Err("TRG1 trigger has invalid rising edge value".into());
@@ -1302,7 +1319,7 @@ fn validate_rate_batch(data: &[u8]) -> Result<(), String> {
     if data.len() < 8 || &data[..4] != b"RTE1" {
         return Err("invalid RTE1 rate payload header".into());
     }
-    let count = u32::from_le_bytes(data[4..8].try_into().expect("four-byte rate count"));
+    let count = u32_at(data, 4, "RTE1 rate count")?;
     let count =
         usize::try_from(count).map_err(|error| format!("rate count is invalid: {error}"))?;
     if count > MAX_BATCH_EVENTS {
@@ -1319,11 +1336,7 @@ fn validate_rate_batch(data: &[u8]) -> Result<(), String> {
     }
     for record in data[8..].as_chunks::<24>().0 {
         for offset in [8, 12, 16, 20] {
-            let value = f32::from_le_bytes(
-                record[offset..offset + 4]
-                    .try_into()
-                    .expect("four-byte rate"),
-            );
+            let value = f32_at(record, offset, "RTE1 rate value")?;
             if !value.is_finite() || value < 0.0 {
                 return Err("RTE1 rate contains an invalid value".into());
             }
@@ -1336,8 +1349,8 @@ fn validate_frame_batch(data: &[u8], geometry: Geometry) -> Result<(), String> {
     if data.len() < 16 || &data[..4] != b"FRM1" {
         return Err("invalid FRM1 frame payload header".into());
     }
-    let width = u16::from_le_bytes(data[12..14].try_into().expect("two-byte frame width"));
-    let height = u16::from_le_bytes(data[14..16].try_into().expect("two-byte frame height"));
+    let width = u16_at(data, 12, "FRM1 frame width")?;
+    let height = u16_at(data, 14, "FRM1 frame height")?;
     if width == 0
         || height == 0
         || u32::from(width) > geometry.width

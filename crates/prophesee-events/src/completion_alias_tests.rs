@@ -1,7 +1,13 @@
-use super::*;
+use crate::files::file_identity;
+use crate::mcap::scan_mcap;
+use crate::verify_input_unchanged;
 use native_recording::{NativeRecorder, SOURCE_KIND_METADATA_KEY};
 use native_stream_types::{NativeDeviceInfo, NativeRecordingConfiguration};
-use std::os::unix::fs::symlink;
+use std::{
+    fs::{self, File},
+    os::unix::fs::symlink,
+    path::PathBuf,
+};
 
 #[test]
 fn completion_alias_markers_after_open_and_at_eof_veto_descriptor_confirmation() {

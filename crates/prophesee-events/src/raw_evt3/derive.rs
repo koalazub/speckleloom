@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -18,7 +18,7 @@ use native_raw_evt3::{
     RawEvt3StreamSummary, SourceKind,
 };
 use native_stream_types::{
-    MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger,
+    MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger, decode_piezo_batch,
     recording_context::{CONTEXT_METADATA_NAME, ContextValue, RecordingContext},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -35,7 +35,7 @@ use super::{
 
 use native_stream_types::mcap_contract::{
     EVENT_CHANNEL, EVENT_HEADER_BYTES, EVENT_RECORD_BYTES, FRAME_CHANNEL, MESSAGE_ENCODING,
-    RATE_CHANNEL, TRIGGER_CHANNEL,
+    PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
 
 const EVENT_SCHEMA_NAME: &str = EVENT_CHANNEL.schema_name;
@@ -46,6 +46,9 @@ const EVENT_SCHEMA_DATA: &[u8] = EVENT_CHANNEL.schema;
 const TRIGGER_SCHEMA_DATA: &[u8] = TRIGGER_CHANNEL.schema;
 const RATE_SCHEMA_DATA: &[u8] = RATE_CHANNEL.schema;
 const FRAME_SCHEMA_DATA: &[u8] = FRAME_CHANNEL.schema;
+const PIEZO_SCHEMA_NAME: &str = PIEZO_CHANNEL.schema_name;
+const PIEZO_SCHEMA_DATA: &[u8] = PIEZO_CHANNEL.schema;
+const MAX_PIEZO_SPOOL_RECORD_BYTES: usize = 1024 * 1024;
 const CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
 pub const DERIVATION_VERSION: &str = "raw-evt3-to-mcap-v1";
 const DECODER_IDENTITY: &str = "neuromorphic-drivers-0.17.0-evt3";
@@ -234,6 +237,7 @@ pub struct RawDerivationReport {
     pub suppressed_triggers: u64,
     pub sensor_clock_seed_source: &'static str,
     pub sensor_clock_seed_us: Option<u64>,
+    pub piezo_sample_count: u64,
     pub output_bytes: u64,
 }
 
@@ -265,12 +269,22 @@ struct ChannelIds {
     events: u16,
     triggers: u16,
     rates: u16,
+    piezo: Option<u16>,
 }
 
 pub fn derive_raw_evt3_container(
     container: &Path,
     output: &Path,
     options: &DerivationOptions,
+) -> Result<RawDerivationReport, DerivationError> {
+    derive_raw_evt3_container_with_piezo(container, output, options, None)
+}
+
+pub fn derive_raw_evt3_container_with_piezo(
+    container: &Path,
+    output: &Path,
+    options: &DerivationOptions,
+    piezo_spool: Option<&Path>,
 ) -> Result<RawDerivationReport, DerivationError> {
     if options.checkpoint_interval_blocks == 0 {
         return Err(DerivationError::ZeroCheckpointInterval);
@@ -299,8 +313,15 @@ pub fn derive_raw_evt3_container(
     let source_sha256 = hash_file(container)?;
     let header = stream.header().clone();
     let (mut guard, file) = OutputReservation::reserve(output)?;
-    let (mut report, committed_file) =
-        write_derivation(&header, stream, source_sha256, &provenance, options, file)?;
+    let (mut report, committed_file) = write_derivation(
+        &header,
+        stream,
+        source_sha256,
+        &provenance,
+        options,
+        file,
+        piezo_spool,
+    )?;
     committed_file
         .sync_all()
         .map_err(|error| format!("cannot sync derived MCAP output: {error}"))?;
@@ -383,6 +404,7 @@ fn write_derivation(
     provenance: &DerivedProvenance,
     options: &DerivationOptions,
     file: File,
+    piezo_spool: Option<&Path>,
 ) -> Result<(RawDerivationReport, File), DerivationError> {
     let width = u16::try_from(header.geometry.width_px)
         .map_err(|_| DerivationError::SensorWidthOverflow)?;
@@ -390,17 +412,50 @@ fn write_derivation(
         .map_err(|_| DerivationError::SensorHeightOverflow)?;
     let mut writer = McapWriter::with_options(file, writer_options())
         .map_err(|error| format!("cannot initialize derived MCAP writer: {error}"))?;
-    let channels = write_initial_records(&mut writer, provenance, header.created_unix_ns)?;
-    let manifest_sensor_clock = stream.manifest().sensor_clock_start()?;
-    let mut decoder = Evt3Decoder::with_sensor_clock(
-        width,
-        height,
-        options.checkpoint_interval_blocks,
-        manifest_sensor_clock,
+    let channels = write_initial_records(
+        &mut writer,
+        provenance,
+        header.created_unix_ns,
+        piezo_spool.is_some(),
     )?;
-    let mut time_basis = match manifest_sensor_clock {
-        Some(start) => TimeBasis::Seeded(SensorClockSeed::Manifest(start)),
-        None => TimeBasis::AwaitingFirstBlock,
+    let manifest_sensor_clock = stream.manifest().sensor_clock_start()?;
+    let manifest_initial_state = stream.manifest().evt3_initial_state()?;
+    let (mut decoder, mut time_basis) = match manifest_initial_state {
+        Some(state) => {
+            if manifest_sensor_clock.is_some_and(|start| start.get() != state.sensor_time_us) {
+                return Err(DerivationError::detail(
+                    "manifest EVT3 initial state disagrees with its sensor clock start",
+                ));
+            }
+            let decoder = Evt3Decoder::with_initial_state(
+                width,
+                height,
+                options.checkpoint_interval_blocks,
+                state,
+            )?;
+            let seed = if state.sensor_time_us == 0 {
+                TimeBasis::Seeded(SensorClockSeed::ManifestZero)
+            } else {
+                TimeBasis::Seeded(SensorClockSeed::Manifest(
+                    native_raw_evt3::SensorClockStartMicros::new(state.sensor_time_us)
+                        .ok_or_else(|| "EVT3 initial state sensor time overflowed".to_string())?,
+                ))
+            };
+            (decoder, seed)
+        }
+        None => {
+            let decoder = Evt3Decoder::with_sensor_clock(
+                width,
+                height,
+                options.checkpoint_interval_blocks,
+                manifest_sensor_clock,
+            )?;
+            let time_basis = match manifest_sensor_clock {
+                Some(start) => TimeBasis::Seeded(SensorClockSeed::Manifest(start)),
+                None => TimeBasis::AwaitingFirstBlock,
+            };
+            (decoder, time_basis)
+        }
     };
     let mut events = Vec::new();
     let mut triggers = Vec::new();
@@ -470,6 +525,13 @@ fn write_derivation(
             last_log_time,
         )
     })?;
+    let piezo_sample_count = write_piezo_spool(
+        &mut writer,
+        channels.piezo,
+        piezo_spool,
+        &mut sequence,
+        last_log_time,
+    )?;
     let event_count = decoder.events_total();
     let trigger_count = decoder.triggers_total();
     let mut run_stats = BTreeMap::new();
@@ -529,9 +591,7 @@ fn write_derivation(
             TimeBasis::AwaitingFirstBlock => SensorClockSeed::None.source(),
         },
         sensor_clock_seed_us: match time_basis {
-            TimeBasis::Seeded(seed) => seed
-                .value()
-                .map(native_raw_evt3::SensorClockStartMicros::get),
+            TimeBasis::Seeded(seed) => seed.value_us(),
             TimeBasis::AwaitingFirstBlock => None,
         },
         container_name: ContainerVersion::from_code(header.version).map_or_else(
@@ -574,6 +634,7 @@ fn write_derivation(
         resynchronisations: decoder.resynchronisations(),
         suppressed_events: decoder.suppressed_events(),
         suppressed_triggers: decoder.suppressed_triggers(),
+        piezo_sample_count,
         output_bytes: 0,
     };
     Ok((report, file))
@@ -654,14 +715,14 @@ fn build_provenance(
     if configuration.len() > 32 {
         return Err("raw EVT3 recording configuration exceeds 32 fields".into());
     }
-    let width = header.geometry.width_px.to_string();
-    let height = header.geometry.height_px.to_string();
-    for (key, expected) in [("sensor_width", width), ("sensor_height", height)] {
+    for (key, expected) in [
+        ("sensor_width", header.geometry.width_px),
+        ("sensor_height", header.geometry.height_px),
+    ] {
         if let Some(value) = bench.get(key) {
             let parsed = value
                 .parse::<u32>()
                 .map_err(|error| format!("raw EVT3 bench {key} is invalid: {error}"))?;
-            let expected = expected.parse::<u32>().expect("geometry text");
             if parsed != expected {
                 return Err(format!(
                     "raw EVT3 bench {key} {parsed} disagrees with container geometry {expected}"
@@ -669,7 +730,7 @@ fn build_provenance(
                 .into());
             }
         } else {
-            bench.insert(key.to_owned(), expected);
+            bench.insert(key.to_owned(), expected.to_string());
         }
     }
     for (key, expected) in [
@@ -698,7 +759,9 @@ fn build_provenance(
         None
     } else {
         let context = RecordingContext::from_metadata(&context_fields)?;
-        context.validate()?;
+        context
+            .validate()
+            .map_err(|error| DerivationError::detail(error.to_string()))?;
         mirror_context(&mut bench, &context);
         Some(context_fields)
     };
@@ -918,10 +981,10 @@ fn declared_quantity_setting(
     };
     let value = format!("{:?}", quantity.value);
     let value = match value.split_once('e') {
-        Some((mantissa, exponent)) => {
-            let exponent: i32 = exponent.parse().expect("formatted finite float exponent");
-            format!("{mantissa}e{exponent:+03}")
-        }
+        Some((mantissa, exponent)) => exponent.parse::<i32>().map_or_else(
+            |_| value.clone(),
+            |exponent| format!("{mantissa}e{exponent:+03}"),
+        ),
         None => value,
     };
     format!("{value} {}", quantity.unit.as_str())
@@ -977,17 +1040,23 @@ fn write_initial_records(
     writer: &mut McapWriter<File>,
     provenance: &DerivedProvenance,
     log_time: u64,
+    include_piezo: bool,
 ) -> Result<ChannelIds, String> {
     let schemas = [
         ("/events", EVENT_SCHEMA_NAME, EVENT_SCHEMA_DATA),
         ("/triggers", TRIGGER_SCHEMA_NAME, TRIGGER_SCHEMA_DATA),
         ("/dsp/rates", RATE_SCHEMA_NAME, RATE_SCHEMA_DATA),
         ("/dsp/frames", FRAME_SCHEMA_NAME, FRAME_SCHEMA_DATA),
+        ("/piezo/samples", PIEZO_SCHEMA_NAME, PIEZO_SCHEMA_DATA),
     ];
     let mut events = None;
     let mut triggers = None;
     let mut rates = None;
+    let mut piezo = None;
     for (topic, schema_name, schema_data) in schemas {
+        if topic == "/piezo/samples" && !include_piezo {
+            continue;
+        }
         let schema_id = writer
             .add_schema(schema_name, MESSAGE_ENCODING, schema_data)
             .map_err(|error| error.to_string())?;
@@ -998,6 +1067,7 @@ fn write_initial_records(
             "/events" => events = Some(channel_id),
             "/triggers" => triggers = Some(channel_id),
             "/dsp/rates" => rates = Some(channel_id),
+            "/piezo/samples" => piezo = Some(channel_id),
             _ => {}
         }
     }
@@ -1054,7 +1124,91 @@ fn write_initial_records(
         triggers: triggers
             .ok_or_else(|| "derived /triggers channel was not registered".to_string())?,
         rates: rates.ok_or_else(|| "derived /dsp/rates channel was not registered".to_string())?,
+        piezo,
     })
+}
+
+fn write_piezo_spool(
+    writer: &mut McapWriter<File>,
+    channel_id: Option<u16>,
+    spool_path: Option<&Path>,
+    sequence: &mut u32,
+    log_time: u64,
+) -> Result<u64, DerivationError> {
+    let Some(spool_path) = spool_path else {
+        return Ok(0);
+    };
+    let Some(channel_id) = channel_id else {
+        return Err(DerivationError::detail(
+            "derived piezo channel was not registered",
+        ));
+    };
+    let mut file = File::open(spool_path)
+        .map_err(|error| format!("cannot open piezo spool {}: {error}", spool_path.display()))?;
+    let mut header = [0_u8; 4];
+    let mut last_device_us = None;
+    let mut last_host_mono_ns = None;
+    let mut total_samples = 0_u64;
+    loop {
+        let mut header_bytes = 0_usize;
+        while header_bytes < header.len() {
+            match file.read(&mut header[header_bytes..]) {
+                Ok(0) if header_bytes == 0 => break,
+                Ok(0) => {
+                    return Err(DerivationError::detail(format!(
+                        "piezo spool {} ends inside a record header",
+                        spool_path.display()
+                    )));
+                }
+                Ok(read) => header_bytes += read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    return Err(DerivationError::detail(format!(
+                        "cannot read piezo spool {}: {error}",
+                        spool_path.display()
+                    )));
+                }
+            }
+        }
+        if header_bytes == 0 {
+            break;
+        }
+        let length = u32::from_le_bytes(header) as usize;
+        if length == 0 || length > MAX_PIEZO_SPOOL_RECORD_BYTES {
+            return Err(DerivationError::detail(format!(
+                "piezo spool {} has invalid record length {length}",
+                spool_path.display()
+            )));
+        }
+        let mut payload = vec![0_u8; length];
+        file.read_exact(&mut payload).map_err(|error| {
+            format!(
+                "cannot read piezo spool {} record: {error}",
+                spool_path.display()
+            )
+        })?;
+        let batch = decode_piezo_batch(&payload).map_err(|error| {
+            DerivationError::detail(format!(
+                "piezo spool {} payload is invalid: {error}",
+                spool_path.display()
+            ))
+        })?;
+        for sample in &batch.samples {
+            if last_device_us.is_some_and(|previous| sample.device_us < previous)
+                || last_host_mono_ns.is_some_and(|previous| sample.host_mono_ns < previous)
+            {
+                return Err(DerivationError::detail(format!(
+                    "piezo spool {} timestamps regress",
+                    spool_path.display()
+                )));
+            }
+            last_device_us = Some(sample.device_us);
+            last_host_mono_ns = Some(sample.host_mono_ns);
+        }
+        total_samples = total_samples.saturating_add(batch.samples.len() as u64);
+        write_message(writer, channel_id, &payload, sequence, log_time)?;
+    }
+    Ok(total_samples)
 }
 
 fn raw_manifest_chunks(
@@ -1071,10 +1225,9 @@ fn raw_manifest_chunks(
                 {
                     chunks.push(BTreeMap::new());
                 }
-                chunks
-                    .last_mut()
-                    .expect("chunk was just created")
-                    .insert(key.clone(), value.clone());
+                if let Some(chunk) = chunks.last_mut() {
+                    chunk.insert(key.clone(), value.clone());
+                }
                 chunks
             },
         )
@@ -1375,12 +1528,7 @@ fn encode_session_finished(total_events: u64, elapsed_seconds: f64) -> Result<Ve
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut output, "{byte:02x}").expect("writing into a String cannot fail");
-    }
-    output
+    crate::files::hex_bytes(bytes)
 }
 
 struct OutputReservation {
@@ -1532,4 +1680,95 @@ fn sync_parent(path: &Path) -> Result<(), OutputReservationError> {
     File::open(parent)
         .and_then(|directory| directory.sync_all())
         .map_err(|source| OutputReservationError::DirectorySync { source })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use native_raw_evt3::{
+        Evt3InitialState, HostReceipt, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec,
+        RawEvt3Writer, SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceModel,
+    };
+
+    fn words(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    fn write_raw_container(
+        path: &Path,
+        initial_state: Option<Evt3InitialState>,
+        sensor_clock_start: Option<SensorClockStartMicros>,
+        payload: &[u8],
+    ) {
+        let spec = RawEvt3Spec::new(
+            SourceIdentity::new(
+                SourceKind::Synthetic,
+                SourceModel::Unknown,
+                "synthetic-zero-seed",
+                "zero-seed-test",
+            )
+            .unwrap(),
+            SensorGeometry::new(32, 24).unwrap(),
+            1_700_000_000_000_000_000,
+            [0xce; 16],
+        )
+        .with_sensor_clock_start(sensor_clock_start)
+        .with_evt3_initial_state(initial_state);
+        let writer =
+            RawEvt3Writer::create(path, spec, RawEvt3PoolConfig::new(8, 64 * 1024).unwrap())
+                .unwrap();
+        writer
+            .admit_block(
+                HostReceipt {
+                    unix_ns: 1_700_000_000_000_000_001,
+                    monotonic_ns: 1_000,
+                },
+                payload,
+            )
+            .unwrap();
+        assert!(matches!(
+            writer.finish().outcome,
+            RawEvt3Outcome::Complete(_)
+        ));
+    }
+
+    #[test]
+    fn zero_time_manifest_initial_state_preserves_manifest_seed_provenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let raw_path = directory.path().join("zero-seed.evt3");
+        let output_path = directory.path().join("zero-seed.mcap");
+        let state = Evt3InitialState {
+            sensor_time_us: 0,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        };
+        write_raw_container(&raw_path, Some(state), None, &words(&[0x0009, 0x2811]));
+        let report =
+            derive_raw_evt3_container(&raw_path, &output_path, &DerivationOptions::default())
+                .unwrap();
+        assert_eq!(report.sensor_clock_seed_source, "manifest");
+        assert_eq!(report.sensor_clock_seed_us, Some(0));
+        assert_eq!(report.event_count, 1);
+        assert_eq!(report.first_event_us, Some(0));
+        assert_eq!(report.last_event_us, Some(0));
+    }
+
+    #[test]
+    fn unseeded_container_without_timestamp_remains_distinct_from_zero_manifest_seed() {
+        let directory = tempfile::tempdir().unwrap();
+        let raw_path = directory.path().join("unseeded.evt3");
+        let output_path = directory.path().join("unseeded.mcap");
+        write_raw_container(&raw_path, None, None, &words(&[0x0009, 0x2811]));
+        let report =
+            derive_raw_evt3_container(&raw_path, &output_path, &DerivationOptions::default())
+                .unwrap();
+        assert_eq!(report.sensor_clock_seed_source, "none");
+        assert_eq!(report.sensor_clock_seed_us, None);
+        assert_eq!(report.event_count, 1);
+        assert_eq!(report.first_event_us, Some(0));
+    }
 }

@@ -19,10 +19,11 @@ use crate::format::{
 use crate::writer::EvidenceSink;
 use crate::{
     AdmissionError, AttachmentKind, CONTAINER_NAME, CONTAINER_NAME_LEGACY, CONTAINER_VERSION,
-    ContainerVersion, Evt3Encoding, HostReceipt, IncompleteReason, ManifestEntry,
+    ContainerVersion, Evt3Encoding, Evt3InitialState, HostReceipt, IncompleteReason, ManifestEntry,
     RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Receipt,
     RawEvt3Spec, RawEvt3Stream, RawEvt3StreamItem, RawEvt3Writer, RecoveredRecording,
-    RecoveryIssue, RecoveryOutcome, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+    RecoveryIssue, RecoveryOutcome, SensorClockStartMicros, SensorGeometry, SourceIdentity,
+    SourceKind, SourceModel,
 };
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -116,6 +117,291 @@ fn incomplete_reason(receipt: &RawEvt3Receipt) -> &IncompleteReason {
     match &receipt.outcome {
         RawEvt3Outcome::Complete(_) => panic!("expected an incomplete receipt"),
         RawEvt3Outcome::Incomplete(reason) => reason,
+    }
+}
+
+#[test]
+fn initial_evt3_state_roundtrips_with_a_matching_sensor_clock_seed() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("initial-state.evt3");
+    let state = Evt3InitialState {
+        sensor_time_us: 43_444_008,
+        overflows: 2,
+        previous_msb_t: 0x96E,
+        previous_lsb_t: 0x62,
+        x: 17,
+        y: 9,
+        polarity_on: true,
+    };
+    let spec = spec()
+        .with_sensor_clock_start(SensorClockStartMicros::new(state.sensor_time_us))
+        .with_evt3_initial_state(Some(state));
+    let writer = RawEvt3Writer::create(&path, spec.clone(), pool(4, 64)).unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    writer.finish();
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(
+        recovered.manifest.evt3_initial_state().unwrap(),
+        Some(state)
+    );
+    assert_eq!(
+        recovered.manifest.sensor_clock_start().unwrap(),
+        SensorClockStartMicros::new(state.sensor_time_us)
+    );
+
+    let mut mismatch = state;
+    mismatch.sensor_time_us += 1;
+    let rejected = RawEvt3Writer::create(
+        directory.path().join("mismatch.evt3"),
+        spec.with_evt3_initial_state(Some(mismatch)),
+        pool(4, 64),
+    )
+    .err()
+    .expect("mismatched initial state and clock must be refused");
+    assert!(matches!(rejected, RawEvt3Error::InvalidConfiguration(_)));
+    assert!(!directory.path().join("mismatch.evt3").exists());
+}
+
+#[test]
+fn initial_evt3_state_validation_rejects_impossible_timestamp_states() {
+    let inconsistent = [
+        Evt3InitialState {
+            sensor_time_us: 0,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 1,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
+        Evt3InitialState {
+            sensor_time_us: 100,
+            overflows: 1,
+            previous_msb_t: 0,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
+        Evt3InitialState {
+            sensor_time_us: 0,
+            overflows: 300,
+            previous_msb_t: 0,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
+        Evt3InitialState {
+            sensor_time_us: 100,
+            overflows: 0,
+            previous_msb_t: 1,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
+        Evt3InitialState {
+            sensor_time_us: 255,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 256,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
+        Evt3InitialState {
+            sensor_time_us: 1_u64 << 56,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
+    ];
+    let directory = TestDirectory::new();
+    for (index, state) in inconsistent.into_iter().enumerate() {
+        assert!(matches!(
+            state.validate(),
+            Err(RawEvt3Error::InvalidConfiguration(_))
+        ));
+        assert!(matches!(
+            Evt3InitialState::decode(&state.encode()),
+            Err(RawEvt3Error::InvalidContainer(_))
+        ));
+        let path = directory.path().join(format!("inconsistent-{index}.evt3"));
+        match RawEvt3Writer::create(
+            &path,
+            spec().with_evt3_initial_state(Some(state)),
+            pool(4, 64),
+        ) {
+            Err(RawEvt3Error::InvalidConfiguration(_)) => {}
+            Err(other) => panic!("case {index}: unexpected rejection {other}"),
+            Ok(_) => panic!("case {index}: writer accepted an inconsistent initial state"),
+        }
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn initial_evt3_state_validation_accepts_zero_and_exact_implied_minimum() {
+    let zero = Evt3InitialState {
+        sensor_time_us: 0,
+        overflows: 0,
+        previous_msb_t: 0,
+        previous_lsb_t: 0,
+        x: 0,
+        y: 0,
+        polarity_on: false,
+    };
+    assert!(zero.validate().is_ok());
+    assert_eq!(Evt3InitialState::decode(&zero.encode()).unwrap(), zero);
+
+    let overflows = 300_u32;
+    let previous_msb_t = 0xABC_u16;
+    let previous_lsb_t = 0xDEF_u16;
+    let minimum_us = (u64::from(overflows) << 24)
+        | (u64::from(previous_msb_t) << 12)
+        | u64::from(previous_lsb_t);
+    let boundary = Evt3InitialState {
+        sensor_time_us: minimum_us,
+        overflows,
+        previous_msb_t,
+        previous_lsb_t,
+        x: 2047,
+        y: 1023,
+        polarity_on: true,
+    };
+    assert!(boundary.validate().is_ok());
+    assert_eq!(
+        Evt3InitialState::decode(&boundary.encode()).unwrap(),
+        boundary
+    );
+
+    let directory = TestDirectory::new();
+    for (name, state) in [("boundary", boundary), ("zero", zero)] {
+        let path = directory.path().join(format!("{name}-initial.evt3"));
+        let writer = RawEvt3Writer::create(
+            &path,
+            spec().with_evt3_initial_state(Some(state)),
+            pool(4, 64),
+        )
+        .unwrap();
+        writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+        assert!(matches!(
+            writer.finish().outcome,
+            RawEvt3Outcome::Complete(_)
+        ));
+        let recovered = RecoveredRecording::read(&path).unwrap();
+        assert_eq!(
+            recovered.manifest.evt3_initial_state().unwrap(),
+            Some(state)
+        );
+    }
+}
+
+#[test]
+fn initial_state_decode_rejects_malformed_and_inconsistent_encodings() {
+    for value in [
+        "v1,0,0,0,1,0,0,0",
+        "v1,100,1,0,0,0,0,0",
+        "v1,100,0,1,0,0,0,0",
+        "v1,72057594037927936,0,0,0,0,0,0",
+        "v1,0,0,4096,0,0,0,0",
+        "v1,0,0,0,0,2048,0,0",
+        "v1,0,0,0,0,0,0,2",
+        "v1,0,0,0,0,0,0",
+        "v1,0,0,0,0,0,0,0,0",
+        "v1,18446744073709551616,0,0,0,0,0,0",
+        "v2,0,0,0,0,0,0,0",
+    ] {
+        assert!(matches!(
+            Evt3InitialState::decode(value),
+            Err(RawEvt3Error::InvalidContainer(_))
+        ));
+    }
+}
+
+#[test]
+fn persisted_manifest_with_inconsistent_initial_state_is_refused() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("inconsistent-manifest.evt3");
+    let state = Evt3InitialState {
+        sensor_time_us: 1_000,
+        overflows: 0,
+        previous_msb_t: 0,
+        previous_lsb_t: 1_000,
+        x: 0,
+        y: 0,
+        polarity_on: false,
+    };
+    let writer = RawEvt3Writer::create(
+        &path,
+        spec().with_evt3_initial_state(Some(state)),
+        pool(4, 64),
+    )
+    .unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    assert!(matches!(
+        writer.finish().outcome,
+        RawEvt3Outcome::Complete(_)
+    ));
+    let encoded = state.encode();
+    let forged = encoded.replacen("1000", "0999", 1);
+    assert_eq!(encoded.len(), forged.len());
+    let mut bytes = fs::read(&path).unwrap();
+    rewrite_manifest_value(&mut bytes, "config.evt3.initial_state", &forged);
+    fs::write(&path, &bytes).unwrap();
+    match RecoveredRecording::read(&path) {
+        Err(RawEvt3Error::InvalidContainer(message)) => {
+            assert!(message.contains("precedes"), "{message}");
+        }
+        other => panic!("unexpected recovery result: {other:?}"),
+    }
+}
+
+#[test]
+fn sensor_clock_start_outside_the_timestamp_domain_is_rejected() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("clock-domain.evt3");
+    let start = SensorClockStartMicros::new(1_u64 << 56).unwrap();
+    match RawEvt3Writer::create(
+        &path,
+        spec().with_sensor_clock_start(Some(start)),
+        pool(4, 64),
+    ) {
+        Err(RawEvt3Error::InvalidConfiguration(_)) => {}
+        Err(other) => panic!("unexpected rejection {other}"),
+        Ok(_) => panic!("writer accepted a sensor clock start outside the EVT3 domain"),
+    }
+    assert!(!path.exists());
+
+    let persisted = directory.path().join("clock-domain-persisted.evt3");
+    let start = SensorClockStartMicros::new(10_000_000_000_000_000).unwrap();
+    let writer = RawEvt3Writer::create(
+        &persisted,
+        spec().with_sensor_clock_start(Some(start)),
+        pool(4, 64),
+    )
+    .unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    assert!(matches!(
+        writer.finish().outcome,
+        RawEvt3Outcome::Complete(_)
+    ));
+    let mut bytes = fs::read(&persisted).unwrap();
+    rewrite_manifest_value(
+        &mut bytes,
+        "config.sensor.clock_start_us",
+        "99999999999999999",
+    );
+    fs::write(&persisted, &bytes).unwrap();
+    match RecoveredRecording::read(&persisted) {
+        Err(RawEvt3Error::InvalidContainer(message)) => {
+            assert!(message.contains("domain"), "{message}");
+        }
+        other => panic!("unexpected recovery result: {other:?}"),
     }
 }
 
@@ -394,6 +680,10 @@ impl EvidenceSink for BlockingSink {
     fn sync_all(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    fn truncate_tail(&mut self, _bytes: u64) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn wait_for_blocked_writer(state: &Arc<(Mutex<BlockingState>, Condvar)>) {
@@ -497,6 +787,11 @@ impl EvidenceSink for FailingFileSink {
     fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()
     }
+
+    fn truncate_tail(&mut self, bytes: u64) -> io::Result<()> {
+        let length = self.file.metadata()?.len().saturating_sub(bytes);
+        self.file.set_len(length)
+    }
 }
 
 #[test]
@@ -568,6 +863,11 @@ impl EvidenceSink for FailingSyncSink {
         }
         self.file.sync_all()
     }
+
+    fn truncate_tail(&mut self, bytes: u64) -> io::Result<()> {
+        let length = self.file.metadata()?.len().saturating_sub(bytes);
+        self.file.set_len(length)
+    }
 }
 
 #[test]
@@ -581,6 +881,32 @@ fn sync_failure_latches_incomplete_without_a_completion_marker() {
     match incomplete_reason(&finish) {
         IncompleteReason::SinkFailure { operation, message } => {
             assert_eq!(operation, "sync_container_data");
+            assert!(message.contains("injected sync failure"));
+        }
+        other => panic!("unexpected incomplete reason {other}"),
+    }
+    assert_eq!(finish.blocks_written, 1);
+
+    let recovered = RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert_eq!(recovered.blocks[0].payload, payload(8, 1));
+    assert!(matches!(
+        recovered.outcome,
+        RecoveryOutcome::Incomplete(RecoveryIssue::MissingCompletion)
+    ));
+}
+
+#[test]
+fn post_marker_sync_failure_removes_the_unacknowledged_completion_marker() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("post-marker-sync-failure.evt3");
+    let sink = FailingSyncSink::new(&path, 3, io::ErrorKind::StorageFull).unwrap();
+    let writer = RawEvt3Writer::create_with_sink(spec(), pool(4, 64), Box::new(sink)).unwrap();
+    writer.admit_block(receipt(0), &payload(8, 1)).unwrap();
+    let finish = writer.finish();
+    match incomplete_reason(&finish) {
+        IncompleteReason::SinkFailure { operation, message } => {
+            assert_eq!(operation, "sync_completion");
             assert!(message.contains("injected sync failure"));
         }
         other => panic!("unexpected incomplete reason {other}"),

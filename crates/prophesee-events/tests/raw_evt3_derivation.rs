@@ -10,23 +10,25 @@ use std::{
 
 use mcap::{Attachment, Summary};
 use native_raw_evt3::{
-    AttachmentKind, ContainerVersion, HostReceipt, ManifestEntry, RawEvt3Attachment, RawEvt3Error,
-    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer, RecoveredRecording,
-    RecoveryIssue, RecoveryOutcome, SensorClockStartMicros, SensorGeometry, SourceIdentity,
-    SourceKind, SourceModel,
+    AttachmentKind, ContainerVersion, Evt3InitialState, HostReceipt, ManifestEntry,
+    RawEvt3Attachment, RawEvt3Error, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer,
+    RecoveredRecording, RecoveryIssue, RecoveryOutcome, SensorClockStartMicros, SensorGeometry,
+    SourceIdentity, SourceKind, SourceModel,
 };
 use native_recording::NativeRecorder;
 use native_replay::NativeReplayReader;
 use native_stream_types::{
     NativeBatch, NativeDeviceInfo, NativeEvent, NativeRecordingConfiguration, NativeTrigger,
+    PiezoBatch, PiezoSample, decode_piezo_batch, encode_piezo_batch,
 };
 use prophesee_events::{
     provenance::CompletionClassification,
     raw_evt3::{
         CheckpointError, CheckpointSidecarError, DerivationError, DerivationOptions, Evt3Decoder,
         RawEvt3ReadError, RawEvt3Recording, RawSeekError, checkpoint_sidecar_path,
-        derivation_cache_fingerprint, derive_raw_evt3_container, read_checkpoint_sidecar,
-        seek_evt3_tail, seek_raw_evt3_tail, sequential_tail_digest,
+        derivation_cache_fingerprint, derive_raw_evt3_container,
+        derive_raw_evt3_container_with_piezo, read_checkpoint_sidecar, seek_evt3_tail,
+        seek_raw_evt3_tail, sequential_tail_digest,
     },
 };
 use sha2::{Digest, Sha256};
@@ -810,6 +812,152 @@ fn derivation_cache_fingerprint_tracks_the_checkpoint_layout() {
                 .to_string()
         )
     );
+}
+
+#[test]
+fn derivation_uses_manifest_evt3_state_for_packed_prefix_events() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let raw_path = directory.path().join("initial-state.evt3");
+    let derived_path = directory.path().join("initial-state.mcap");
+    let state = Evt3InitialState {
+        sensor_time_us: 1_000,
+        overflows: 0,
+        previous_msb_t: 0,
+        previous_lsb_t: 1_000,
+        x: 10,
+        y: 5,
+        polarity_on: true,
+    };
+    let (entries, _) = manifest_entries_for_empty(&directory);
+    let spec = RawEvt3Spec::new(
+        SourceIdentity::new(
+            SourceKind::Synthetic,
+            SourceModel::Unknown,
+            device().name,
+            device().serial,
+        )
+        .unwrap(),
+        SensorGeometry::new(device().width, device().height).unwrap(),
+        CREATED_NS,
+        [0xce; 16],
+    )
+    .with_manifest_entries(entries)
+    .with_sensor_clock_start(SensorClockStartMicros::new(state.sensor_time_us))
+    .with_evt3_initial_state(Some(state));
+    let writer = RawEvt3Writer::create(
+        &raw_path,
+        spec,
+        RawEvt3PoolConfig::new(8, 64 * 1024).unwrap(),
+    )
+    .unwrap();
+    let payload: Vec<u8> = [0x4003u16]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    writer
+        .admit_block(
+            HostReceipt {
+                unix_ns: CREATED_NS + 1_000,
+                monotonic_ns: 1_000,
+            },
+            &payload,
+        )
+        .unwrap();
+    assert!(matches!(
+        writer.finish().outcome,
+        RawEvt3Outcome::Complete(_)
+    ));
+    let report = derive_raw_evt3_container(&raw_path, &derived_path, &DerivationOptions::default())
+        .expect("derive from captured EVT3 state");
+    assert_eq!(report.sensor_clock_seed_source, "manifest");
+    assert_eq!(report.sensor_clock_seed_us, Some(1_000));
+    let (events, triggers) = read_replay(&derived_path);
+    assert!(triggers.is_empty());
+    assert_eq!(
+        events,
+        vec![
+            NativeEvent {
+                t_us: 1_000,
+                x: 10,
+                y: 5,
+                on: true
+            },
+            NativeEvent {
+                t_us: 1_000,
+                x: 11,
+                y: 5,
+                on: true
+            }
+        ]
+    );
+}
+
+fn manifest_entries_for_empty(directory: &tempfile::TempDir) -> (Vec<ManifestEntry>, ()) {
+    let native_path = directory.path().join("native-empty.mcap");
+    write_native_fixture(&native_path);
+    (manifest_entries(&native_path).0, ())
+}
+
+#[test]
+fn derived_mcap_copies_piezo_spool_samples_and_rejects_truncated_records() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let native_path = directory.path().join("native-fixture.mcap");
+    write_native_fixture(&native_path);
+    let raw_path = directory.path().join("with-piezo.evt3");
+    write_raw_fixture(&raw_path, &native_path);
+    let spool = directory.path().join("with-piezo.piezo.partial");
+    let batch = PiezoBatch {
+        samples: vec![
+            PiezoSample {
+                device_us: 500,
+                raw: 1_000,
+                host_mono_ns: 1_000_000,
+            },
+            PiezoSample {
+                device_us: 1_500,
+                raw: 1_100,
+                host_mono_ns: 2_000_000,
+            },
+        ],
+    };
+    let encoded = encode_piezo_batch(&batch).unwrap();
+    let mut spool_bytes = (encoded.len() as u32).to_le_bytes().to_vec();
+    spool_bytes.extend_from_slice(&encoded);
+    fs::write(&spool, &spool_bytes).unwrap();
+    let derived_path = directory.path().join("with-piezo.mcap");
+    let report = derive_raw_evt3_container_with_piezo(
+        &raw_path,
+        &derived_path,
+        &DerivationOptions::default(),
+        Some(&spool),
+    )
+    .expect("derive with piezo spool");
+    assert_eq!(report.piezo_sample_count, 2);
+    let derived_bytes = fs::read(&derived_path).unwrap();
+    let messages: Vec<_> = mcap::MessageStream::new(&derived_bytes)
+        .unwrap()
+        .map(|message| message.expect("derived message"))
+        .collect();
+    let piezo: Vec<_> = messages
+        .iter()
+        .filter(|message| message.channel.topic == "/piezo/samples")
+        .collect();
+    assert_eq!(piezo.len(), 1);
+    assert_eq!(piezo[0].data.as_ref(), encoded.as_slice());
+    assert_eq!(decode_piezo_batch(piezo[0].data.as_ref()).unwrap(), batch);
+
+    let truncated_spool = directory.path().join("truncated.piezo.partial");
+    fs::write(&truncated_spool, [1_u8, 2, 3]).unwrap();
+    let failed_path = directory.path().join("truncated.mcap");
+    let error = derive_raw_evt3_container_with_piezo(
+        &raw_path,
+        &failed_path,
+        &DerivationOptions::default(),
+        Some(&truncated_spool),
+    )
+    .expect_err("a truncated piezo header must be refused");
+    assert!(error.to_string().contains("ends inside a record header"));
+    assert!(!failed_path.exists());
 }
 
 #[test]

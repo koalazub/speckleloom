@@ -11,6 +11,7 @@ use super::super::{
     scan_mcap_visiting, verify_input_unchanged, verify_recording_completion_markers,
 };
 use super::{MAX_DISPLAYED_EVENTS_PER_POLARITY, SENSOR_MICROSECONDS, SENSOR_TIMELINE, times};
+use crate::cancellation::Cancellation;
 
 const MAX_KYMOGRAPH_TIME_BINS: usize = 512;
 const MIN_KYMOGRAPH_BIN_US: u64 = 250;
@@ -259,7 +260,13 @@ pub fn list_triggers(input: &Path) -> Result<TriggerInventory, String> {
         origin_us: None,
         triggers: Vec::new(),
     };
-    let scan = scan_mcap_visiting(&mut file, &mut visitor, "triggers", None)?;
+    let scan = scan_mcap_visiting(
+        &mut file,
+        &mut visitor,
+        "triggers",
+        None,
+        Cancellation::none(),
+    )?;
     verify_input_unchanged(input, &file, &identity)?;
     Ok(TriggerInventory {
         origin_us: visitor.origin_us,

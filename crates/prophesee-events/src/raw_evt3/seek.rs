@@ -356,12 +356,7 @@ fn hex_digest(hasher: Sha256) -> String {
 }
 
 fn hex_text(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        write!(&mut output, "{byte:02x}").expect("writing into a String cannot fail");
-    }
-    output
+    crate::files::hex_bytes(bytes)
 }
 
 #[cfg(test)]

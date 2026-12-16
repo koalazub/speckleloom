@@ -269,7 +269,10 @@ mod tests {
                 sensor_time_us: 10,
                 events_total: 2,
                 triggers_total: 1,
-                state: Evt3State::default(),
+                state: Evt3State {
+                    t_us: 10,
+                    ..Evt3State::default()
+                },
                 locked: true,
                 resynchronising: false,
                 time_basis_carried: false,

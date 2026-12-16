@@ -1,10 +1,6 @@
-use std::sync::Mutex;
-
 use super::{FileIdentity, ScanContext, SensorRecord, TimeStats};
 
 const MAX_CACHED_BATCHES: usize = 16_384;
-
-static VALIDATED_SOURCE: Mutex<Option<ValidatedSource>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 pub(crate) struct SensorInterval {
@@ -38,7 +34,7 @@ pub(crate) trait ScanVisitor {
     }
 
     fn check_cancelled(&self) -> Result<(), String> {
-        super::check_interrupted()
+        Ok(())
     }
 }
 
@@ -103,36 +99,44 @@ struct ValidatedSource {
     batches: Vec<ValidatedBatch>,
 }
 
-pub(crate) struct BatchCache {
-    source: ValidatedSource,
-    cursor: usize,
-    confirmed: bool,
-    pub reused_batches: u64,
-    pub decoded_batches: u64,
+pub(crate) struct ValidationCache {
+    source: Option<ValidatedSource>,
 }
 
-impl BatchCache {
-    pub fn open(identity: FileIdentity) -> Self {
-        let cached = VALIDATED_SOURCE
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take());
-        let source = cached
-            .filter(|source| source.identity == identity)
-            .unwrap_or_else(|| ValidatedSource {
+impl ValidationCache {
+    pub(crate) fn new() -> Self {
+        Self { source: None }
+    }
+
+    pub(crate) fn begin(&mut self, identity: FileIdentity) -> BatchCache<'_> {
+        let source = match self.source.take() {
+            Some(source) if source.identity == identity => source,
+            _ => ValidatedSource {
                 identity,
                 sha256: None,
                 batches: Vec::new(),
-            });
-        Self {
-            source,
+            },
+        };
+        self.source = Some(source);
+        BatchCache {
+            cache: self,
             cursor: 0,
             confirmed: false,
             reused_batches: 0,
             decoded_batches: 0,
         }
     }
+}
 
+pub(crate) struct BatchCache<'a> {
+    cache: &'a mut ValidationCache,
+    cursor: usize,
+    confirmed: bool,
+    pub reused_batches: u64,
+    pub decoded_batches: u64,
+}
+
+impl BatchCache<'_> {
     pub fn skipped_batch(
         &mut self,
         payload_bytes: usize,
@@ -140,8 +144,9 @@ impl BatchCache {
         kind: BatchKind,
         interval: SensorInterval,
     ) -> Option<BatchSummary> {
-        self.source.sha256?;
-        let batch = self.source.batches.get(self.cursor)?;
+        let source = self.cache.source.as_mut()?;
+        source.sha256?;
+        let batch = source.batches.get(self.cursor)?;
         if batch.payload_bytes != payload_bytes
             || batch.context != context
             || batch.summary.kind != kind
@@ -155,16 +160,21 @@ impl BatchCache {
     }
 
     pub fn decoded(&mut self, payload_bytes: usize, context: ScanContext, summary: BatchSummary) {
+        let Some(source) = self.cache.source.as_mut() else {
+            self.cursor = self.cursor.saturating_add(1);
+            self.decoded_batches += 1;
+            return;
+        };
         if self.cursor < MAX_CACHED_BATCHES {
             let batch = ValidatedBatch {
                 payload_bytes,
                 context,
                 summary,
             };
-            if self.cursor < self.source.batches.len() {
-                self.source.batches[self.cursor] = batch;
+            if self.cursor < source.batches.len() {
+                source.batches[self.cursor] = batch;
             } else {
-                self.source.batches.push(batch);
+                source.batches.push(batch);
             }
         }
         self.cursor = self.cursor.saturating_add(1);
@@ -173,25 +183,23 @@ impl BatchCache {
 
     pub fn confirm_source_fingerprint(&mut self, sha256: [u8; 32]) -> Result<(), String> {
         self.confirmed = false;
-        if self
-            .source
-            .sha256
-            .is_some_and(|expected| expected != sha256)
-        {
+        let Some(source) = self.cache.source.as_mut() else {
+            return Err("validation cache source is unavailable".into());
+        };
+        if source.sha256.is_some_and(|expected| expected != sha256) {
             return Err("MCAP source fingerprint changed while reusing validated batches".into());
         }
-        self.source.sha256 = Some(sha256);
+        source.sha256 = Some(sha256);
         self.confirmed = true;
         Ok(())
     }
 
-    pub fn commit(mut self) {
+    pub fn commit(self) {
         if !self.confirmed {
             return;
         }
-        self.source.batches.truncate(self.cursor);
-        if let Ok(mut slot) = VALIDATED_SOURCE.lock() {
-            *slot = Some(self.source);
+        if let Some(source) = self.cache.source.as_mut() {
+            source.batches.truncate(self.cursor);
         }
     }
 }
@@ -248,19 +256,9 @@ mod tests {
         }
     }
 
-    fn cache() -> BatchCache {
+    fn cache<'a>(validation: &'a mut ValidationCache) -> BatchCache<'a> {
         let file = tempfile::tempfile().unwrap();
-        BatchCache {
-            source: ValidatedSource {
-                identity: super::super::file_identity(&file.metadata().unwrap()),
-                sha256: None,
-                batches: Vec::new(),
-            },
-            cursor: 0,
-            confirmed: false,
-            reused_batches: 0,
-            decoded_batches: 0,
-        }
+        validation.begin(super::super::file_identity(&file.metadata().unwrap()))
     }
 
     fn summary() -> BatchSummary {
@@ -277,7 +275,8 @@ mod tests {
 
     #[test]
     fn batch_cache_requires_matching_size_context_kind_interval_and_complete_source_hash() {
-        let mut cache = cache();
+        let mut validation = ValidationCache::new();
+        let mut cache = cache(&mut validation);
         cache.decoded(36, context(), summary());
         cache.confirm_source_fingerprint([1; 32]).unwrap();
         cache.cursor = 0;
@@ -383,42 +382,57 @@ mod tests {
             }))
             .unwrap();
         recorder.finish().unwrap();
-        let mut file = File::open(source).unwrap();
-        let mut cache = BatchCache::open(super::super::file_identity(&file.metadata().unwrap()));
-        super::super::scan_mcap_visiting(
-            &mut file,
-            &mut ExcludedInterval,
-            "test",
-            Some(&mut cache),
-        )
-        .unwrap();
-        assert!(cache.confirmed);
-        cache.cursor = 0;
-        cache.confirmed = false;
-        cache.source.sha256 = Some([0; 32]);
-        let error = super::super::scan_mcap_visiting(
-            &mut file,
-            &mut ExcludedInterval,
-            "test",
-            Some(&mut cache),
-        )
-        .unwrap_err();
-        assert!(error.contains("source fingerprint changed"), "{error}");
-        assert_eq!(cache.reused_batches, 1);
-        assert!(!cache.confirmed);
+        let mut file = File::open(&source).unwrap();
+        let mut validation = ValidationCache::new();
+        {
+            let mut cache =
+                validation.begin(super::super::file_identity(&file.metadata().unwrap()));
+            super::super::scan_mcap_visiting(
+                &mut file,
+                &mut ExcludedInterval,
+                "test",
+                Some(&mut cache),
+                crate::Cancellation::none(),
+            )
+            .unwrap();
+            assert!(cache.confirmed);
+        }
+        {
+            let mut cache =
+                validation.begin(super::super::file_identity(&file.metadata().unwrap()));
+            cache.confirmed = false;
+            cache.cache.source.as_mut().unwrap().sha256 = Some([0; 32]);
+            let error = super::super::scan_mcap_visiting(
+                &mut file,
+                &mut ExcludedInterval,
+                "test",
+                Some(&mut cache),
+                crate::Cancellation::none(),
+            )
+            .unwrap_err();
+            assert!(error.contains("source fingerprint changed"), "{error}");
+            assert_eq!(cache.reused_batches, 1);
+            assert!(!cache.confirmed);
+        }
     }
 
     #[test]
     fn batch_cache_has_a_fixed_allocation_limit_and_continues_sequentially() {
-        let mut cache = cache();
+        let mut validation = ValidationCache::new();
+        let mut cache = cache(&mut validation);
         for _ in 0..MAX_CACHED_BATCHES + 10 {
             cache.decoded(36, context(), summary());
         }
-        assert_eq!(cache.source.batches.len(), MAX_CACHED_BATCHES);
+        assert_eq!(
+            cache.cache.source.as_ref().unwrap().batches.len(),
+            MAX_CACHED_BATCHES
+        );
         assert!(
-            cache.source.batches.capacity() * std::mem::size_of::<ValidatedBatch>()
+            cache.cache.source.as_ref().unwrap().batches.capacity()
+                * std::mem::size_of::<ValidatedBatch>()
                 <= 4 * 1024 * 1024
         );
+        cache.cursor = 0;
         assert!(
             cache
                 .skipped_batch(
@@ -433,5 +447,59 @@ mod tests {
                 .is_none()
         );
         assert_eq!(cache.decoded_batches, (MAX_CACHED_BATCHES + 10) as u64);
+    }
+
+    #[test]
+    fn independent_validation_caches_do_not_share_or_destroy_each_others_state() {
+        let file = tempfile::tempfile().unwrap();
+        let identity = super::super::file_identity(&file.metadata().unwrap());
+        let mut first = ValidationCache::new();
+        let mut second = ValidationCache::new();
+        {
+            let mut cache = first.begin(identity.clone());
+            cache.decoded(36, context(), summary());
+            cache.confirm_source_fingerprint([1; 32]).unwrap();
+            cache.commit();
+        }
+        {
+            let mut cache = second.begin(identity.clone());
+            cache.decoded(36, context(), summary());
+            cache.confirm_source_fingerprint([2; 32]).unwrap();
+            cache.commit();
+        }
+        {
+            let mut cache = first.begin(identity.clone());
+            assert!(
+                cache
+                    .skipped_batch(
+                        36,
+                        context(),
+                        BatchKind::Events,
+                        SensorInterval {
+                            start_us: 0,
+                            end_us_exclusive: 1,
+                        }
+                    )
+                    .is_some()
+            );
+            cache.confirm_source_fingerprint([1; 32]).unwrap();
+        }
+        {
+            let mut cache = second.begin(identity);
+            assert!(
+                cache
+                    .skipped_batch(
+                        36,
+                        context(),
+                        BatchKind::Events,
+                        SensorInterval {
+                            start_us: 0,
+                            end_us_exclusive: 1,
+                        }
+                    )
+                    .is_some()
+            );
+            cache.confirm_source_fingerprint([2; 32]).unwrap();
+        }
     }
 }

@@ -137,7 +137,7 @@ impl Accumulator {
             let index = match (event_bin, trigger_bin) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => unreachable!(),
+                (None, None) => break,
             };
             let mut counts = Counts::default();
             while let Some(event) = events.get(event_index)
