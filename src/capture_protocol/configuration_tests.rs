@@ -1,8 +1,6 @@
 use crate::capture_protocol::configuration::*;
 use crate::capture_protocol::wire;
 
-use std::collections::BTreeMap;
-
 fn attribute(
     descriptor: &Evk4DeviceCapabilities,
     id: wire::AttributeId,
@@ -190,11 +188,18 @@ fn rejects_mask_bounds_generation_ack_type_and_version_errors() {
             "rate_limiter.reference_period_us"
         ))
     );
-    let mut bounds = BTreeMap::new();
-    bounds.insert("pr", (-2, 2));
+    let mut bounds = BiasBoundsTable::new();
+    bounds.insert(BiasField::Pr, BiasBounds::new(-2, 2).unwrap());
     assert_eq!(
         validate_sensor_configuration(&fixture().requested, Some(&bounds)),
-        Err(ConfigurationError::BoundsViolation("bias"))
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::Bias(BiasField::Pr),
+            FieldProblem::OutOfBounds {
+                minimum: -2,
+                maximum: 2,
+                actual: 7,
+            },
+        )))
     );
     let mut invalid = fixture();
     invalid.session_generation = 42;
@@ -284,10 +289,7 @@ fn evk4_capabilities_publish_actual_factory_bias_register_defaults() {
         (BiasField::Unknown2, 81),
     ];
     for field in BiasField::ALL {
-        let attribute = attribute(
-            &descriptor,
-            wire::AttributeId::from_raw(field.attribute_number()).unwrap(),
-        );
+        let attribute = attribute(&descriptor, field.id());
         let expected_value = expected
             .iter()
             .find(|(expected_field, _)| *expected_field == field)
@@ -432,8 +434,8 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
         system_time.readback_mode,
         wire::ReadbackMode::DeviceReadback
     );
-    let mut reported_bias_bounds = std::collections::BTreeMap::new();
-    reported_bias_bounds.insert("pr", (-12i16, 21i16));
+    let mut reported_bias_bounds = BiasBoundsTable::new();
+    reported_bias_bounds.insert(BiasField::Pr, BiasBounds::new(-12, 21).unwrap());
     let bounded =
         evk4_device_capabilities(PYTHON_DRIVER_VERSION, Some(&reported_bias_bounds)).unwrap();
     let bounded_packet = encode_device_capabilities(&bounded).unwrap();

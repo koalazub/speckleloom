@@ -167,13 +167,9 @@ fn preset_rejects_read_only_biases_and_requires_current_expert_opt_in() {
     let mut original = DeviceControlsController::default();
     original.sync(&snapshot);
     let checkpoint = original.preset_checkpoint(&snapshot).unwrap();
-    for id in [
-        wire::AttributeId::BiasPr,
-        wire::AttributeId::BiasDiff,
-        wire::AttributeId::BiasFo,
-    ] {
+    for field in [BiasField::Pr, BiasField::Diff, BiasField::Fo] {
         let mut candidate = checkpoint.draft.clone();
-        set_bias_value(&mut candidate, id, 1).unwrap();
+        field.set(&mut candidate.biases, 1);
         let preset = preset_for(&snapshot, candidate);
         let mut controller = original.clone();
         assert!(

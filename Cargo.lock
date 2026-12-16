@@ -4288,6 +4288,7 @@ dependencies = [
 name = "native-camera"
 version = "0.1.0"
 dependencies = [
+ "capture-protocol",
  "native-stream-types",
  "neuromorphic-drivers",
  "thiserror 2.0.21",

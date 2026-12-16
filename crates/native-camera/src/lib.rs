@@ -5,6 +5,7 @@ pub use native_stream_types::{
 };
 mod catalog;
 mod configuration;
+use capture_protocol_core::configuration::BiasField;
 pub use catalog::*;
 use configuration::{
     ConfigurationSession, ValidatedConfigurationTicket, ValidatedSensorConfiguration,
@@ -628,6 +629,24 @@ pub use neuromorphic_drivers::devices::prophesee_evk4::{
     Biases as NativeSensorBiases, Clock as NativeSensorClock, RateLimiter as NativeRateLimiter,
 };
 
+fn native_bias_value(biases: &NativeSensorBiases, field: BiasField) -> i16 {
+    i16::from(match field {
+        BiasField::Pr => biases.pr,
+        BiasField::Fo => biases.fo,
+        BiasField::Hpf => biases.hpf,
+        BiasField::DiffOn => biases.diff_on,
+        BiasField::Diff => biases.diff,
+        BiasField::DiffOff => biases.diff_off,
+        BiasField::Inv => biases.inv,
+        BiasField::Refr => biases.refr,
+        BiasField::Reqpuy => biases.reqpuy,
+        BiasField::Reqpux => biases.reqpux,
+        BiasField::Sendreqpdy => biases.sendreqpdy,
+        BiasField::Unknown1 => biases.unknown_1,
+        BiasField::Unknown2 => biases.unknown_2,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeConfigurationValidationError {
     #[error("EVK4 y_mask selects rows beyond its 720-pixel geometry")]
@@ -642,8 +661,8 @@ pub enum NativeConfigurationValidationError {
     RateLimiterEventCount,
     #[error("EVK4 external trigger, clock and event-rate control require reopen")]
     RequiresReopen,
-    #[error("EVK4 BiasPr is unqualified for this sensor and is not user-writable")]
-    BiasPrNotWritable,
+    #[error("EVK4 {field:?} bias is not user-writable")]
+    BiasNotWritable { field: BiasField },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -721,8 +740,13 @@ impl NativeSensorConfiguration {
         {
             return Err(NativeConfigurationValidationError::RequiresReopen);
         }
-        if self.biases.pr != previous.biases.pr {
-            return Err(NativeConfigurationValidationError::BiasPrNotWritable);
+        for field in BiasField::ALL {
+            if !field.writability().is_writable()
+                && native_bias_value(&self.biases, field)
+                    != native_bias_value(&previous.biases, field)
+            {
+                return Err(NativeConfigurationValidationError::BiasNotWritable { field });
+            }
         }
         self.validate()
     }
@@ -2831,7 +2855,17 @@ mod tests {
         bias_change.biases.pr = bias_change.biases.pr.wrapping_add(1);
         assert_eq!(
             bias_change.validate_live_update_from(&previous),
-            Err(NativeConfigurationValidationError::BiasPrNotWritable)
+            Err(NativeConfigurationValidationError::BiasNotWritable {
+                field: BiasField::Pr
+            })
+        );
+        let mut diff_change = previous.clone();
+        diff_change.biases.diff = diff_change.biases.diff.wrapping_add(1);
+        assert_eq!(
+            diff_change.validate_live_update_from(&previous),
+            Err(NativeConfigurationValidationError::BiasNotWritable {
+                field: BiasField::Diff
+            })
         );
     }
 

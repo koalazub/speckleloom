@@ -2525,8 +2525,11 @@ fn unknown_reported_bias_bounds_reject_only_changed_biases() {
             .unwrap_err()
             .contains("bounds are unavailable")
     );
-    let mut bounds = std::collections::BTreeMap::new();
-    bounds.insert("fo", (0, 2));
+    let mut bounds = configuration::BiasBoundsTable::new();
+    bounds.insert(
+        configuration::BiasField::Fo,
+        configuration::BiasBounds::new(0, 2).unwrap(),
+    );
     let known = configuration::evk4_device_capabilities("fixture", Some(&bounds)).unwrap();
     assert!(validate_live_sensor_changes(&before, &after, Some(&known)).is_ok());
     after.biases.fo = 3;

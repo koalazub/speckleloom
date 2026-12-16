@@ -1,6 +1,6 @@
 use crate::configuration::{
-    self, Biases, ConfigurationState, DeviceSensorConfiguration, RateLimiter, RecordingState,
-    TransportOptions, VisualizationSettings,
+    self, BiasBounds, BiasField, Biases, ConfigurationState, DeviceSensorConfiguration,
+    RateLimiter, RecordingState, TransportOptions, VisualizationSettings,
 };
 use crate::wire;
 use native_camera::{
@@ -16,9 +16,8 @@ use std::{
 mod device_profile;
 
 use device_profile::{
-    DRIVER_NAME, DRIVER_VERSION, MAX_BIAS_REGISTER, MAX_RATE_LIMITER_EVENTS,
-    MAX_RATE_LIMITER_PERIOD_US, MIN_BIAS_REGISTER, MIN_RATE_LIMITER_PERIOD_US, PIXEL_MASK_WORDS,
-    X_MASK_WORDS, Y_MASK_WORDS,
+    DRIVER_NAME, DRIVER_VERSION, MAX_RATE_LIMITER_EVENTS, MAX_RATE_LIMITER_PERIOD_US,
+    MIN_RATE_LIMITER_PERIOD_US, PIXEL_MASK_WORDS, X_MASK_WORDS, Y_MASK_WORDS,
 };
 
 const MIN_DISPLAY_TARGET_FPS: u16 = 1;
@@ -30,7 +29,7 @@ const MAX_DISPLAY_ACCUMULATION_MS: u32 = native_preview::MAX_ACCUMULATION_MS;
 pub enum ConfigurationError {
     InvalidSensorConfiguration(configuration::ConfigurationError),
     RegisterOutOfRange {
-        field: &'static str,
+        field: BiasField,
     },
     MaskWordCount {
         field: &'static str,
@@ -64,7 +63,8 @@ impl fmt::Display for ConfigurationError {
             }
             Self::RegisterOutOfRange { field } => write!(
                 formatter,
-                "invalid native sensor configuration: {field} raw register value must fit u8 (0..=255)"
+                "invalid native sensor configuration: {} raw register value must fit u8 (0..=255)",
+                field.path()
             ),
             Self::MaskWordCount { field, expected } => {
                 write!(formatter, "{field} requires exactly {expected} 64-bit words")
@@ -144,11 +144,14 @@ pub fn next_session_generation(previous: u64) -> Result<u64, String> {
     next_session_generation_checked(previous).map_err(String::from)
 }
 
-fn register_value(name: &'static str, value: i16) -> Result<u8, ConfigurationError> {
-    if !(MIN_BIAS_REGISTER..=MAX_BIAS_REGISTER).contains(&value) {
-        return Err(ConfigurationError::RegisterOutOfRange { field: name });
+fn register_value(field: BiasField, value: i16) -> Result<u8, ConfigurationError> {
+    if !BiasBounds::unsigned_byte().contains(value) {
+        return Err(ConfigurationError::RegisterOutOfRange { field });
     }
-    u8::try_from(value).map_err(|_| ConfigurationError::RegisterOutOfRange { field: name })
+    match u8::try_from(value) {
+        Ok(register) => Ok(register),
+        Err(_) => Err(ConfigurationError::RegisterOutOfRange { field }),
+    }
 }
 
 fn fixed_words<const N: usize>(
@@ -163,22 +166,51 @@ fn fixed_words<const N: usize>(
         })
 }
 
-fn application_biases(biases: &NativeSensorBiases) -> Biases {
-    Biases {
-        pr: i16::from(biases.pr),
-        fo: i16::from(biases.fo),
-        hpf: i16::from(biases.hpf),
-        diff_on: i16::from(biases.diff_on),
-        diff: i16::from(biases.diff),
-        diff_off: i16::from(biases.diff_off),
-        inv: i16::from(biases.inv),
-        refr: i16::from(biases.refr),
-        reqpuy: i16::from(biases.reqpuy),
-        reqpux: i16::from(biases.reqpux),
-        sendreqpdy: i16::from(biases.sendreqpdy),
-        unknown_1: i16::from(biases.unknown_1),
-        unknown_2: i16::from(biases.unknown_2),
+fn native_bias_value(biases: &NativeSensorBiases, field: BiasField) -> u8 {
+    match field {
+        BiasField::Pr => biases.pr,
+        BiasField::Fo => biases.fo,
+        BiasField::Hpf => biases.hpf,
+        BiasField::DiffOn => biases.diff_on,
+        BiasField::Diff => biases.diff,
+        BiasField::DiffOff => biases.diff_off,
+        BiasField::Inv => biases.inv,
+        BiasField::Refr => biases.refr,
+        BiasField::Reqpuy => biases.reqpuy,
+        BiasField::Reqpux => biases.reqpux,
+        BiasField::Sendreqpdy => biases.sendreqpdy,
+        BiasField::Unknown1 => biases.unknown_1,
+        BiasField::Unknown2 => biases.unknown_2,
     }
+}
+
+fn set_native_bias(biases: &mut NativeSensorBiases, field: BiasField, value: u8) {
+    match field {
+        BiasField::Pr => biases.pr = value,
+        BiasField::Fo => biases.fo = value,
+        BiasField::Hpf => biases.hpf = value,
+        BiasField::DiffOn => biases.diff_on = value,
+        BiasField::Diff => biases.diff = value,
+        BiasField::DiffOff => biases.diff_off = value,
+        BiasField::Inv => biases.inv = value,
+        BiasField::Refr => biases.refr = value,
+        BiasField::Reqpuy => biases.reqpuy = value,
+        BiasField::Reqpux => biases.reqpux = value,
+        BiasField::Sendreqpdy => biases.sendreqpdy = value,
+        BiasField::Unknown1 => biases.unknown_1 = value,
+        BiasField::Unknown2 => biases.unknown_2 = value,
+    }
+}
+
+fn application_biases(biases: &NativeSensorBiases) -> Biases {
+    let mut application = Biases::default();
+    for field in BiasField::ALL {
+        field.set(
+            &mut application,
+            i16::from(native_bias_value(biases, field)),
+        );
+    }
+    application
 }
 
 fn native_sensor_configuration_checked(
@@ -201,23 +233,13 @@ fn native_sensor_configuration_checked(
     {
         return Err(ConfigurationError::RateLimiterExceedsRegister);
     }
-    let biases = &configuration.biases;
+    let mut native_biases = NativeSensorConfiguration::evk4_default().biases;
+    for field in BiasField::ALL {
+        let value = register_value(field, field.value(&configuration.biases))?;
+        set_native_bias(&mut native_biases, field, value);
+    }
     Ok(NativeSensorConfiguration {
-        biases: NativeSensorBiases {
-            pr: register_value("biases.pr", biases.pr)?,
-            fo: register_value("biases.fo", biases.fo)?,
-            hpf: register_value("biases.hpf", biases.hpf)?,
-            diff_on: register_value("biases.diff_on", biases.diff_on)?,
-            diff: register_value("biases.diff", biases.diff)?,
-            diff_off: register_value("biases.diff_off", biases.diff_off)?,
-            inv: register_value("biases.inv", biases.inv)?,
-            refr: register_value("biases.refr", biases.refr)?,
-            reqpuy: register_value("biases.reqpuy", biases.reqpuy)?,
-            reqpux: register_value("biases.reqpux", biases.reqpux)?,
-            sendreqpdy: register_value("biases.sendreqpdy", biases.sendreqpdy)?,
-            unknown_1: register_value("biases.unknown_1", biases.unknown_1)?,
-            unknown_2: register_value("biases.unknown_2", biases.unknown_2)?,
-        },
+        biases: native_biases,
         x_mask: fixed_words::<X_MASK_WORDS>("x_mask", &configuration.x_mask)?,
         y_mask: fixed_words::<Y_MASK_WORDS>("y_mask", &configuration.y_mask)?,
         pixel_mask: fixed_words::<PIXEL_MASK_WORDS>("pixel_mask", &configuration.pixel_mask)?,
@@ -629,7 +651,9 @@ mod tests {
         invalid_register.biases.fo = -1;
         assert_eq!(
             native_sensor_configuration_checked(&invalid_register),
-            Err(ConfigurationError::RegisterOutOfRange { field: "biases.fo" })
+            Err(ConfigurationError::RegisterOutOfRange {
+                field: BiasField::Fo
+            })
         );
         assert!(
             native_sensor_configuration(&invalid_register)

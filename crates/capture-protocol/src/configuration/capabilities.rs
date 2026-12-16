@@ -1,17 +1,15 @@
-use std::collections::BTreeMap;
-
 use flatbuffers::FlatBufferBuilder;
 use native_stream_types::{
     EVK4_HOT_PIXEL_DETECTION_PROFILE, EVK4_HOT_PIXEL_PROFILE, EVK4_PIXEL_MASK_PROFILE,
     PixelMaskEncoding, PixelMaskProfile,
 };
 
+use crate::configuration::bias::{BiasBoundsTable, BiasDescriptorBounds, BiasField};
 use crate::configuration::model::{
     AttributeCapabilityDescriptor, Biases, CapabilityBounds, CapabilityValue, CapabilityValueKind,
     ConfigurationError, DeviceCapabilities, Evk4DeviceCapabilities, FieldError, FieldIdentity,
     FieldProblem,
 };
-use crate::configuration::validation::BiasField;
 use crate::pixel_profile::{self, HotPixelProfileState};
 use crate::wire;
 
@@ -90,39 +88,6 @@ fn known_tuple_bounds(length: u16) -> CapabilityBounds {
     }
 }
 
-fn raw_threshold_representation_bounds() -> CapabilityBounds {
-    CapabilityBounds {
-        knowledge: wire::ConstraintKnowledge::Known,
-        provenance: wire::ConstraintProvenance::WireType,
-        minimum: Some(CapabilityValue::Int16(0)),
-        maximum: Some(CapabilityValue::Int16(i16::from(u8::MAX))),
-        tuple_length: 0,
-        minimum_provenance: wire::ConstraintProvenance::WireType,
-        maximum_provenance: wire::ConstraintProvenance::WireType,
-    }
-}
-
-fn bias_bounds_descriptor(
-    bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
-    name: &'static str,
-) -> Result<CapabilityBounds, ConfigurationError> {
-    let Some((minimum, maximum)) = bounds.and_then(|map| map.get(name)) else {
-        return Ok(unknown_bounds());
-    };
-    if minimum > maximum {
-        return Err(ConfigurationError::InvalidField("bias bounds"));
-    }
-    Ok(CapabilityBounds {
-        knowledge: wire::ConstraintKnowledge::Known,
-        provenance: wire::ConstraintProvenance::DeviceReadback,
-        minimum: Some(CapabilityValue::Int16(*minimum)),
-        maximum: Some(CapabilityValue::Int16(*maximum)),
-        tuple_length: 0,
-        minimum_provenance: wire::ConstraintProvenance::DeviceReadback,
-        maximum_provenance: wire::ConstraintProvenance::DeviceReadback,
-    })
-}
-
 pub(crate) fn capability_profile_supported(
     model: wire::DeviceModel,
     driver_name: &str,
@@ -143,7 +108,7 @@ pub(crate) fn capability_profile_supported(
 
 fn build_evk4_device_capabilities(
     driver_version: &str,
-    reported_bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    reported_bias_bounds: Option<&BiasBoundsTable>,
 ) -> Result<Evk4DeviceCapabilities, ConfigurationError> {
     if driver_version.is_empty() || driver_version.len() > 128 {
         return Err(ConfigurationError::InvalidField("driver_version"));
@@ -153,7 +118,6 @@ fn build_evk4_device_capabilities(
         driver_version,
         PYTHON_DRIVER_VERSION | PATCHED_PYTHON_DRIVER_VERSION
     );
-    let native_bias_defaults = [124, 83, 0, 102, 77, 73, 91, 20, 140, 124, 148, 116, 81];
     let driver_default_provenance = if native_driver_0_17 {
         wire::DefaultProvenance::DriverCompiledConfiguration
     } else if python_driver_0_18 {
@@ -162,99 +126,30 @@ fn build_evk4_device_capabilities(
         wire::DefaultProvenance::Unknown
     };
     let mut attributes = Vec::with_capacity(43);
-    let bias_fields = [
-        (wire::AttributeId::BiasPr, "biases.pr", "pr"),
-        (wire::AttributeId::BiasFo, "biases.fo", "fo"),
-        (wire::AttributeId::BiasHpf, "biases.hpf", "hpf"),
-        (wire::AttributeId::BiasDiffOn, "biases.diff_on", "diff_on"),
-        (wire::AttributeId::BiasDiff, "biases.diff", "diff"),
-        (
-            wire::AttributeId::BiasDiffOff,
-            "biases.diff_off",
-            "diff_off",
-        ),
-        (wire::AttributeId::BiasInv, "biases.inv", "inv"),
-        (wire::AttributeId::BiasRefr, "biases.refr", "refr"),
-        (wire::AttributeId::BiasReqpuy, "biases.reqpuy", "reqpuy"),
-        (wire::AttributeId::BiasReqpux, "biases.reqpux", "reqpux"),
-        (
-            wire::AttributeId::BiasSendreqpdy,
-            "biases.sendreqpdy",
-            "sendreqpdy",
-        ),
-        (
-            wire::AttributeId::BiasUnknown1,
-            "biases.unknown_1",
-            "unknown_1",
-        ),
-        (
-            wire::AttributeId::BiasUnknown2,
-            "biases.unknown_2",
-            "unknown_2",
-        ),
-    ];
-    let supported_biases = [
-        wire::AttributeId::BiasFo,
-        wire::AttributeId::BiasHpf,
-        wire::AttributeId::BiasDiffOn,
-        wire::AttributeId::BiasDiff,
-        wire::AttributeId::BiasDiffOff,
-        wire::AttributeId::BiasInv,
-        wire::AttributeId::BiasRefr,
-        wire::AttributeId::BiasReqpuy,
-        wire::AttributeId::BiasReqpux,
-        wire::AttributeId::BiasSendreqpdy,
-        wire::AttributeId::BiasUnknown1,
-        wire::AttributeId::BiasUnknown2,
-    ];
-    for (index, (id, path, name)) in bias_fields.into_iter().enumerate() {
+    for field in BiasField::ALL {
+        let descriptor = field.descriptor();
         let default_value = if native_driver_0_17 {
-            Some(CapabilityValue::Int16(native_bias_defaults[index]))
+            Some(CapabilityValue::Int16(field.native_evk4_default()))
         } else if python_driver_0_18 {
             Some(CapabilityValue::Int16(0))
         } else {
             None
         };
-        let writable = python_driver_0_18 || supported_biases.contains(&id);
+        let writable = descriptor.writability.is_writable();
         let dependency = if python_driver_0_18 {
             "int16 is the serialization type, not an operational range; apply only with device-reported bounds and freeze during recording"
         } else {
-            match name {
-                "pr" => {
-                    "Raw BiasPr register exists in the driver, but IMX636 applicability is unqualified; no control is exposed"
-                }
-                "diff_on" | "diff_off" => {
-                    "Unsigned 8-bit raw register representation only (0..=255); not a sensor-qualified safe range or calibrated contrast percentage"
-                }
-                "diff" => "Raw 8-bit register; SDK recommends not changing this value",
-                "fo" => {
-                    "Raw 8-bit bandwidth bias register; no calibrated unit or bound is available"
-                }
-                "hpf" => {
-                    "Raw 8-bit high-pass bias register; no calibrated unit or bound is available"
-                }
-                "refr" => "Raw 8-bit refractory bias register; not a time value",
-                _ => {
-                    "Raw 8-bit register exposed by the pinned driver; user-facing sensor semantics are undocumented"
-                }
-            }
+            field.native_dependency()
         };
-        let bounds = if native_driver_0_17 && matches!(name, "diff_on" | "diff_off") {
-            if reported_bias_bounds
-                .and_then(|bounds| bounds.get(name))
-                .is_some()
-            {
-                return Err(ConfigurationError::InvalidField(
-                    "native threshold bounds cannot conflate safe range and wire representation",
-                ));
-            }
-            raw_threshold_representation_bounds()
-        } else {
-            bias_bounds_descriptor(reported_bias_bounds, name)?
-        };
+        let policy = field.bounds_policy_for(
+            wire::DeviceModel::PropheseeEvk4,
+            NATIVE_DRIVER_NAME,
+            driver_version,
+        );
+        let bounds = policy.capability_bounds(field, reported_bias_bounds)?;
         attributes.push(make_capability(
-            id,
-            path,
+            descriptor.id,
+            descriptor.path,
             CapabilityValueKind::Int16,
             wire::AttributeUnit::Unspecified,
             false,
@@ -765,29 +660,21 @@ fn build_evk3_hd_device_capabilities(
 ) -> Result<DeviceCapabilities, ConfigurationError> {
     let mut descriptor = build_evk4_device_capabilities(driver_version, None)?;
     descriptor.model = wire::DeviceModel::PropheseeEvk3Hd;
-    let bias_defaults = [
-        (wire::AttributeId::BiasPr, Some(0x69)),
-        (wire::AttributeId::BiasFo, None),
-        (wire::AttributeId::BiasHpf, Some(0x00)),
-        (wire::AttributeId::BiasDiffOn, Some(0x73)),
-        (wire::AttributeId::BiasDiff, Some(0x50)),
-        (wire::AttributeId::BiasDiffOff, Some(0x34)),
-        (wire::AttributeId::BiasInv, None),
-        (wire::AttributeId::BiasRefr, Some(0x44)),
-        (wire::AttributeId::BiasReqpuy, Some(0x94)),
-        (wire::AttributeId::BiasReqpux, None),
-        (wire::AttributeId::BiasSendreqpdy, None),
-        (wire::AttributeId::BiasUnknown1, None),
-        (wire::AttributeId::BiasUnknown2, None),
-    ];
-    for (id, default) in bias_defaults {
+    for field in BiasField::ALL {
+        let field_descriptor = field.descriptor();
+        let default = field.evk3_default();
+        let bounds = field
+            .bounds_policy_for(
+                descriptor.model,
+                &descriptor.driver_name,
+                &descriptor.driver_version,
+            )
+            .capability_bounds(field, None)?;
         let attribute = descriptor
             .attributes
             .iter_mut()
-            .find(|attribute| attribute.id == id)
-            .ok_or(ConfigurationError::InvalidField(
-                "missing EVK3 bias capability",
-            ))?;
+            .find(|attribute| attribute.id == field_descriptor.id)
+            .ok_or_else(|| field.field_error(FieldProblem::Missing))?;
         attribute.writable = false;
         attribute.change_mode = wire::ChangeMode::Unknown;
         attribute.readback_mode = wire::ReadbackMode::Unavailable;
@@ -798,16 +685,8 @@ fn build_evk3_hd_device_capabilities(
         } else {
             wire::DefaultProvenance::NoDefault
         };
-        attribute.bounds = unknown_bounds();
-        attribute.dependency = Some(match id {
-            wire::AttributeId::BiasFo => "EVK3 uses separate fo_p and fo_n registers; no canonical shared BiasFo mapping exists",
-            wire::AttributeId::BiasPr => "EVK3 driver profile contains a raw PR register, but user-facing applicability is unqualified",
-            wire::AttributeId::BiasDiffOn | wire::AttributeId::BiasDiffOff => "Raw ON/OFF threshold registers; not calibrated contrast percentages",
-            wire::AttributeId::BiasDiff => "Raw register; SDK recommends not changing this value",
-            wire::AttributeId::BiasInv | wire::AttributeId::BiasReqpuy => "EVK3 profile exists but the native adapter has no model-specific configuration route",
-            _ if default.is_some() => "EVK3 driver compiled profile; this worker does not expose an EVK3 configuration route",
-            _ => "Field has no corresponding EVK3 configuration value",
-        }.into());
+        attribute.bounds = bounds;
+        attribute.dependency = Some(field.evk3_dependency().into());
     }
     for id in [
         wire::AttributeId::XMask,
@@ -876,7 +755,7 @@ pub fn evk3_hd_device_capabilities(
 
 pub fn evk4_device_capabilities(
     driver_version: &str,
-    reported_bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    reported_bias_bounds: Option<&BiasBoundsTable>,
 ) -> Result<Evk4DeviceCapabilities, ConfigurationError> {
     let descriptor = build_evk4_device_capabilities(driver_version, reported_bias_bounds)?;
     if capability_profile_supported(
@@ -893,7 +772,7 @@ pub fn evk4_device_capabilities(
 
 pub fn evk4_device_capabilities_with_bias_defaults(
     driver_version: &str,
-    reported_bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    reported_bias_bounds: Option<&BiasBoundsTable>,
     defaults: &Biases,
 ) -> Result<Evk4DeviceCapabilities, ConfigurationError> {
     let descriptor = build_evk4_device_capabilities(driver_version, reported_bias_bounds)?;
@@ -901,12 +780,13 @@ pub fn evk4_device_capabilities_with_bias_defaults(
         let attribute = descriptor
             .attributes
             .iter()
-            .find(|attribute| attribute.id.raw_value() == field.attribute_number())
-            .ok_or(ConfigurationError::InvalidField("missing bias default"))?;
+            .find(|attribute| attribute.id == field.id())
+            .ok_or_else(|| field.field_error(FieldProblem::Missing))?;
         if attribute.default_value != Some(CapabilityValue::Int16(field.value(defaults))) {
-            return Err(ConfigurationError::InvalidField(
-                "bias defaults differ from driver profile",
-            ));
+            return Err(ConfigurationError::Field(FieldError::new(
+                FieldIdentity::Bias(field),
+                FieldProblem::Invalid,
+            )));
         }
     }
     validate_device_capabilities(&descriptor)?;
@@ -1014,49 +894,22 @@ pub fn validate_device_capabilities(
             "unsupported device capability profile",
         ));
     }
-    let mut reported_bias_bounds = BTreeMap::new();
+    let mut reported_bias_bounds = BiasBoundsTable::new();
     for field in BiasField::ALL {
         let attribute = descriptor
             .attributes
             .iter()
-            .find(|attribute| attribute.id.raw_value() == field.attribute_number())
-            .ok_or(ConfigurationError::InvalidField("missing bias capability"))?;
-        let bounds = &attribute.bounds;
-        if descriptor.model == wire::DeviceModel::PropheseeEvk4
-            && descriptor.driver_version == NATIVE_DRIVER_VERSION
-            && matches!(field, BiasField::DiffOn | BiasField::DiffOff)
+            .find(|attribute| attribute.id == field.id())
+            .ok_or_else(|| field.field_error(FieldProblem::Missing))?;
+        let policy = field.bounds_policy_for(
+            descriptor.model,
+            &descriptor.driver_name,
+            &descriptor.driver_version,
+        );
+        if let BiasDescriptorBounds::Reported(bounds) =
+            policy.validate_capability_bounds(field, &attribute.bounds)?
         {
-            if bounds.knowledge != wire::ConstraintKnowledge::Known
-                || bounds.provenance != wire::ConstraintProvenance::WireType
-                || bounds.minimum != Some(CapabilityValue::Int16(0))
-                || bounds.maximum != Some(CapabilityValue::Int16(i16::from(u8::MAX)))
-                || bounds.tuple_length != 0
-                || bounds.minimum_provenance != wire::ConstraintProvenance::WireType
-                || bounds.maximum_provenance != wire::ConstraintProvenance::WireType
-            {
-                return Err(ConfigurationError::InvalidField(
-                    "native threshold wire representation bounds",
-                ));
-            }
-            continue;
-        }
-        if bounds.knowledge == wire::ConstraintKnowledge::Known {
-            if bounds.provenance != wire::ConstraintProvenance::DeviceReadback
-                || bounds.minimum_provenance != wire::ConstraintProvenance::DeviceReadback
-                || bounds.maximum_provenance != wire::ConstraintProvenance::DeviceReadback
-                || bounds.tuple_length != 0
-            {
-                return Err(ConfigurationError::InvalidField("bias bounds provenance"));
-            }
-            let (Some(CapabilityValue::Int16(minimum)), Some(CapabilityValue::Int16(maximum))) =
-                (&bounds.minimum, &bounds.maximum)
-            else {
-                return Err(ConfigurationError::InvalidField("bias bounds endpoints"));
-            };
-            if minimum > maximum {
-                return Err(ConfigurationError::InvalidField("bias bounds order"));
-            }
-            reported_bias_bounds.insert(field.name(), (*minimum, *maximum));
+            reported_bias_bounds.insert(field, bounds);
         }
     }
     let expected = match descriptor.model {

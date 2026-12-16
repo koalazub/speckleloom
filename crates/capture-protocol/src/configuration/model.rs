@@ -3,6 +3,7 @@ use std::{
     fmt::{Display, Formatter},
 };
 
+use super::bias::BiasField;
 use crate::pixel_profile::HotPixelProfileState;
 use crate::wire;
 
@@ -182,6 +183,7 @@ pub enum FieldIdentity {
     RequestId,
     Requested,
     Current,
+    Bias(BiasField),
     CurrentOrigin,
     Applied,
     AppliedOrigin,
@@ -230,7 +232,7 @@ pub enum FieldIdentity {
 }
 
 impl FieldIdentity {
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Model => "device model",
             Self::SchemaVersion => "configuration schema version",
@@ -238,6 +240,7 @@ impl FieldIdentity {
             Self::RequestId => "request identifier",
             Self::Requested => "requested configuration",
             Self::Current => "current configuration",
+            Self::Bias(field) => field.label(),
             Self::CurrentOrigin => "current configuration origin",
             Self::Applied => "applied configuration",
             Self::AppliedOrigin => "applied configuration origin",
@@ -286,7 +289,7 @@ impl FieldIdentity {
         }
     }
 
-    pub const fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Model => "model",
             Self::SchemaVersion => "configuration_schema_version",
@@ -294,6 +297,7 @@ impl FieldIdentity {
             Self::RequestId => "request_id",
             Self::Requested => "requested",
             Self::Current => "current",
+            Self::Bias(field) => field.path(),
             Self::CurrentOrigin => "current_origin",
             Self::Applied => "applied",
             Self::AppliedOrigin => "applied_origin",
@@ -347,6 +351,12 @@ impl FieldIdentity {
 pub enum FieldProblem {
     Missing,
     Invalid,
+    Duplicate,
+    OutOfBounds {
+        minimum: i16,
+        maximum: i16,
+        actual: i16,
+    },
     ValueTypeMismatch {
         expected: wire::AttributeValueType,
         actual: wire::AttributeValueType,
@@ -386,6 +396,17 @@ impl Display for FieldError {
         match self.problem {
             FieldProblem::Missing => formatter.write_str(" is missing"),
             FieldProblem::Invalid => formatter.write_str(" is invalid"),
+            FieldProblem::Duplicate => formatter.write_str(" occurs more than once"),
+            FieldProblem::OutOfBounds {
+                minimum,
+                maximum,
+                actual,
+            } => {
+                write!(
+                    formatter,
+                    " must be between {minimum} and {maximum} (received {actual})"
+                )
+            }
             FieldProblem::ValueTypeMismatch { expected, actual } => {
                 write!(
                     formatter,

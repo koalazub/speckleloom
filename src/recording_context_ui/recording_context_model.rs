@@ -1,4 +1,6 @@
-use crate::capture_protocol::configuration::{Biases, ConfigurationState, DeviceCapabilities};
+use crate::capture_protocol::configuration::{
+    BiasField, Biases, ConfigurationState, DeviceCapabilities,
+};
 use crate::capture_protocol::wire;
 use crate::ui_design::{CountUnit, format_count};
 use native_stream_types::recording_context::{
@@ -1070,22 +1072,8 @@ fn declaration_section(context: Option<&RecordingContext>) -> EvidenceSection {
     ))
 }
 
-fn bias_rows(biases: &Biases) -> [(&'static str, &'static str, i16); 13] {
-    [
-        ("Photoreceptor", "pr", biases.pr),
-        ("Feedback", "fo", biases.fo),
-        ("High-pass filter", "hpf", biases.hpf),
-        ("ON threshold", "diff_on", biases.diff_on),
-        ("Difference amplifier", "diff", biases.diff),
-        ("OFF threshold", "diff_off", biases.diff_off),
-        ("Inverter", "inv", biases.inv),
-        ("Refractory period", "refr", biases.refr),
-        ("Request pull-up Y", "reqpuy", biases.reqpuy),
-        ("Request pull-up X", "reqpux", biases.reqpux),
-        ("Send request pull-down Y", "sendreqpdy", biases.sendreqpdy),
-        ("Undocumented register 1", "unknown_1", biases.unknown_1),
-        ("Undocumented register 2", "unknown_2", biases.unknown_2),
-    ]
+fn bias_rows(biases: &Biases) -> [(&'static str, &'static str, i16); BiasField::COUNT] {
+    BiasField::ALL.map(|field| (field.context_label(), field.key(), field.value(biases)))
 }
 
 fn bias_evidence(configuration: &ConfigurationState) -> BiasEvidence {

@@ -1,138 +1,12 @@
-use std::collections::BTreeMap;
-
 use native_stream_types::EVK4_PIXEL_MASK_PROFILE;
 
+use crate::configuration::bias::{BiasBoundsTable, BiasField};
 use crate::configuration::capabilities::capability_profile_supported;
 use crate::configuration::model::{
     CONFIGURATION_SCHEMA_VERSION, ConfigurationError, ConfigurationState,
-    DeviceSensorConfiguration, Evk4DeviceCapabilities, TransportOptions,
+    DeviceSensorConfiguration, Evk4DeviceCapabilities, FieldError, FieldProblem, TransportOptions,
 };
 use crate::pixel_profile;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BiasField {
-    Pr,
-    Fo,
-    Hpf,
-    DiffOn,
-    Diff,
-    DiffOff,
-    Inv,
-    Refr,
-    Reqpuy,
-    Reqpux,
-    Sendreqpdy,
-    Unknown1,
-    Unknown2,
-}
-
-impl BiasField {
-    pub const ALL: [Self; 13] = [
-        Self::Pr,
-        Self::Fo,
-        Self::Hpf,
-        Self::DiffOn,
-        Self::Diff,
-        Self::DiffOff,
-        Self::Inv,
-        Self::Refr,
-        Self::Reqpuy,
-        Self::Reqpux,
-        Self::Sendreqpdy,
-        Self::Unknown1,
-        Self::Unknown2,
-    ];
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Pr => "pr",
-            Self::Fo => "fo",
-            Self::Hpf => "hpf",
-            Self::DiffOn => "diff_on",
-            Self::Diff => "diff",
-            Self::DiffOff => "diff_off",
-            Self::Inv => "inv",
-            Self::Refr => "refr",
-            Self::Reqpuy => "reqpuy",
-            Self::Reqpux => "reqpux",
-            Self::Sendreqpdy => "sendreqpdy",
-            Self::Unknown1 => "unknown_1",
-            Self::Unknown2 => "unknown_2",
-        }
-    }
-
-    pub const fn attribute_number(self) -> u16 {
-        match self {
-            Self::Pr => 1,
-            Self::Fo => 2,
-            Self::Hpf => 3,
-            Self::DiffOn => 4,
-            Self::Diff => 5,
-            Self::DiffOff => 6,
-            Self::Inv => 7,
-            Self::Refr => 8,
-            Self::Reqpuy => 9,
-            Self::Reqpux => 10,
-            Self::Sendreqpdy => 11,
-            Self::Unknown1 => 12,
-            Self::Unknown2 => 13,
-        }
-    }
-
-    pub fn from_attribute_number(number: u16) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|field| field.attribute_number() == number)
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|field| field.name() == name)
-    }
-
-    pub const fn value(self, biases: &crate::configuration::Biases) -> i16 {
-        match self {
-            Self::Pr => biases.pr,
-            Self::Fo => biases.fo,
-            Self::Hpf => biases.hpf,
-            Self::DiffOn => biases.diff_on,
-            Self::Diff => biases.diff,
-            Self::DiffOff => biases.diff_off,
-            Self::Inv => biases.inv,
-            Self::Refr => biases.refr,
-            Self::Reqpuy => biases.reqpuy,
-            Self::Reqpux => biases.reqpux,
-            Self::Sendreqpdy => biases.sendreqpdy,
-            Self::Unknown1 => biases.unknown_1,
-            Self::Unknown2 => biases.unknown_2,
-        }
-    }
-
-    pub const fn set(self, biases: &mut crate::configuration::Biases, value: i16) {
-        match self {
-            Self::Pr => biases.pr = value,
-            Self::Fo => biases.fo = value,
-            Self::Hpf => biases.hpf = value,
-            Self::DiffOn => biases.diff_on = value,
-            Self::Diff => biases.diff = value,
-            Self::DiffOff => biases.diff_off = value,
-            Self::Inv => biases.inv = value,
-            Self::Refr => biases.refr = value,
-            Self::Reqpuy => biases.reqpuy = value,
-            Self::Reqpux => biases.reqpux = value,
-            Self::Sendreqpdy => biases.sendreqpdy = value,
-            Self::Unknown1 => biases.unknown_1 = value,
-            Self::Unknown2 => biases.unknown_2 = value,
-        }
-    }
-}
-
-pub(crate) fn bias_attribute_name(id: u16) -> Result<&'static str, ConfigurationError> {
-    BiasField::from_attribute_number(id)
-        .map(BiasField::name)
-        .ok_or(ConfigurationError::InvalidField(
-            "unknown bias attribute identifier",
-        ))
-}
 
 fn validate_pixel_mask(mask: &[u64]) -> Result<(), ConfigurationError> {
     if mask.len() != EVK4_PIXEL_MASK_PROFILE.word_count {
@@ -144,17 +18,22 @@ fn validate_pixel_mask(mask: &[u64]) -> Result<(), ConfigurationError> {
 
 pub fn validate_sensor_configuration(
     config: &DeviceSensorConfiguration,
-    bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    bias_bounds: Option<&BiasBoundsTable>,
 ) -> Result<(), ConfigurationError> {
     for field in BiasField::ALL {
-        let value = field.value(&config.biases);
-        if let Some((minimum, maximum)) = bias_bounds.and_then(|bounds| bounds.get(field.name())) {
-            if minimum > maximum {
-                return Err(ConfigurationError::InvalidField("bias bounds"));
-            }
-            if value < *minimum || value > *maximum {
-                return Err(ConfigurationError::BoundsViolation("bias"));
-            }
+        let Some(bounds) = bias_bounds.and_then(|table| table.get(field)) else {
+            continue;
+        };
+        let actual = field.value(&config.biases);
+        if !bounds.contains(actual) {
+            return Err(ConfigurationError::Field(FieldError::new(
+                crate::configuration::model::FieldIdentity::Bias(field),
+                FieldProblem::OutOfBounds {
+                    minimum: bounds.minimum(),
+                    maximum: bounds.maximum(),
+                    actual,
+                },
+            )));
         }
     }
     for (name, mask, expected) in [
@@ -312,7 +191,7 @@ fn validate_configuration_identity(
 
 fn validate_configuration_sensor_state(
     state: &ConfigurationState,
-    bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    bias_bounds: Option<&BiasBoundsTable>,
 ) -> Result<(), ConfigurationError> {
     validate_sensor_configuration(&state.requested, bias_bounds)?;
     if let Some(current) = &state.current {
@@ -377,7 +256,7 @@ pub(crate) fn validate_configuration_response(
     state: &ConfigurationState,
     expected_generation: Option<u64>,
     last_request_id: Option<u64>,
-    bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    bias_bounds: Option<&BiasBoundsTable>,
 ) -> Result<(), ConfigurationError> {
     validate_configuration_identity(state, expected_generation, last_request_id)?;
     validate_configuration_sensor_state(state, bias_bounds)?;
@@ -388,7 +267,7 @@ pub fn validate_configuration_state(
     state: &ConfigurationState,
     expected_generation: Option<u64>,
     last_request_id: Option<u64>,
-    bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    bias_bounds: Option<&BiasBoundsTable>,
 ) -> Result<(), ConfigurationError> {
     validate_configuration_identity(state, expected_generation, last_request_id)?;
     validate_configuration_sensor_state(state, bias_bounds)?;

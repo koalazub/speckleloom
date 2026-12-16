@@ -3,7 +3,6 @@ use crate::configuration::capabilities::{
     build_attribute, decode_capability_value, decode_capability_value_expected,
     validate_absent_bounds_tags,
 };
-use crate::configuration::validation::bias_attribute_name;
 use crate::pixel_profile::HotPixelProfileState;
 use crate::wire;
 use flatbuffers::FlatBufferBuilder;
@@ -944,20 +943,109 @@ fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
 }
 
 #[test]
-fn unknown_bias_attribute_identifiers_are_rejected() {
-    assert_eq!(bias_attribute_name(1), Ok("pr"));
-    assert_eq!(bias_attribute_name(13), Ok("unknown_2"));
+fn bias_field_descriptors_and_unknown_identifiers_are_typed() {
+    for field in BiasField::ALL {
+        let descriptor = field.descriptor();
+        assert_eq!(descriptor.field, field);
+        assert_eq!(descriptor.id, field.id());
+        assert_eq!(BiasField::from_attribute_id(field.id()), Some(field));
+        assert_eq!(
+            BiasField::from_attribute_number(field.attribute_number()),
+            Some(field)
+        );
+        assert_eq!(BiasField::from_name(field.key()), Some(field));
+        assert_eq!(field.key(), field.name());
+        assert_eq!(descriptor.path, field.path());
+        assert_eq!(descriptor.key, field.key());
+        assert_eq!(descriptor.label, field.label());
+        assert!(!field.label().is_empty());
+        assert!(!field.context_label().is_empty());
+        assert!(!field.semantics().is_empty());
+    }
+    assert_eq!(BiasField::from_attribute_number(0), None);
+    assert_eq!(BiasField::from_attribute_number(14), None);
+    assert_eq!(BiasField::from_attribute_id(wire::AttributeId::XMask), None);
+    assert_eq!(BiasField::from_name("not_a_bias"), None);
+}
+
+#[test]
+fn bias_bounds_validate_with_field_identity_and_skip_missing_fields() {
+    assert_eq!(BiasBounds::new(2, 1), Err(BiasBoundsError));
+    let bounds = BiasBounds::new(-2, 2).unwrap();
+    assert!(bounds.contains(-2));
+    assert!(bounds.contains(2));
+    assert!(!bounds.contains(3));
+    assert_eq!(bounds.minimum(), -2);
+    assert_eq!(bounds.maximum(), 2);
+
+    let mut config = DeviceSensorConfiguration::default();
+    config.biases.pr = 7;
+    let empty = BiasBoundsTable::new();
+    assert_eq!(validate_sensor_configuration(&config, Some(&empty)), Ok(()));
+
+    let mut tight = BiasBoundsTable::new();
+    tight.insert(BiasField::Pr, bounds);
+    assert_eq!(
+        validate_sensor_configuration(&config, Some(&tight)),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::Bias(BiasField::Pr),
+            FieldProblem::OutOfBounds {
+                minimum: -2,
+                maximum: 2,
+                actual: 7,
+            },
+        )))
+    );
+}
+
+#[test]
+fn bias_descriptor_validation_reports_typed_field_errors() {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+    let mut invalid = descriptor.clone();
+    invalid
+        .attributes
+        .iter_mut()
+        .find(|attribute| attribute.id == wire::AttributeId::BiasDiffOn)
+        .unwrap()
+        .bounds
+        .maximum = Some(CapabilityValue::Int16(254));
+    assert_eq!(
+        validate_device_capabilities(&invalid),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::Bias(BiasField::DiffOn),
+            FieldProblem::InvalidBounds,
+        )))
+    );
+    let mut invalid = descriptor;
+    invalid
+        .attributes
+        .iter_mut()
+        .find(|attribute| attribute.id == wire::AttributeId::BiasFo)
+        .unwrap()
+        .bounds = CapabilityBounds {
+        knowledge: wire::ConstraintKnowledge::Known,
+        provenance: wire::ConstraintProvenance::DeviceReadback,
+        minimum: Some(CapabilityValue::Int16(5)),
+        maximum: Some(CapabilityValue::Int16(1)),
+        tuple_length: 0,
+        minimum_provenance: wire::ConstraintProvenance::DeviceReadback,
+        maximum_provenance: wire::ConstraintProvenance::DeviceReadback,
+    };
+    assert_eq!(
+        validate_device_capabilities(&invalid),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::Bias(BiasField::Fo),
+            FieldProblem::InvalidBounds,
+        )))
+    );
+    let mut conflicting = BiasBoundsTable::new();
+    conflicting.insert(BiasField::DiffOn, BiasBounds::new(0, 1).unwrap());
     assert!(matches!(
-        bias_attribute_name(0),
-        Err(ConfigurationError::InvalidField(
-            "unknown bias attribute identifier"
-        ))
-    ));
-    assert!(matches!(
-        bias_attribute_name(14),
-        Err(ConfigurationError::InvalidField(
-            "unknown bias attribute identifier"
-        ))
+        evk4_device_capabilities(NATIVE_DRIVER_VERSION, Some(&conflicting)),
+        Err(ConfigurationError::Field(FieldError {
+            field: FieldIdentity::Bias(BiasField::DiffOn),
+            problem: FieldProblem::InvalidBounds,
+        }))
     ));
 }
 

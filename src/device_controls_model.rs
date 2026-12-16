@@ -1,11 +1,11 @@
 use super::device_profile::{
-    DRIVER_NAME, DRIVER_VERSION, MAX_BIAS_REGISTER, MIN_BIAS_REGISTER, PIXEL_MASK_WORDS,
-    X_MASK_WORDS, Y_MASK_WORDS,
+    DRIVER_NAME, DRIVER_VERSION, PIXEL_MASK_WORDS, X_MASK_WORDS, Y_MASK_WORDS,
 };
 use super::sensor_presets::{PresetDriver, SensorPreset};
 use crate::capture_protocol::{
     configuration::{
-        self, AttributeCapabilityDescriptor, CapabilityValue, DeviceSensorConfiguration,
+        self, AttributeCapabilityDescriptor, BiasBounds, BiasBoundsPolicy, BiasDescriptorBounds,
+        BiasField, BiasWritability, CapabilityValue, DeviceSensorConfiguration,
         Evk4DeviceCapabilities,
     },
     wire,
@@ -18,24 +18,6 @@ pub(super) struct PresetDraftCheckpoint {
     pub(super) request_id: u64,
     pub(super) draft: DeviceSensorConfiguration,
 }
-
-pub(super) const BIAS_FIELDS: [(wire::AttributeId, &str); 12] = [
-    (wire::AttributeId::BiasFo, "fo"),
-    (wire::AttributeId::BiasHpf, "hpf"),
-    (wire::AttributeId::BiasDiffOn, "ON threshold bias (diff_on)"),
-    (wire::AttributeId::BiasDiff, "diff"),
-    (
-        wire::AttributeId::BiasDiffOff,
-        "OFF threshold bias (diff_off)",
-    ),
-    (wire::AttributeId::BiasInv, "inv"),
-    (wire::AttributeId::BiasRefr, "refr"),
-    (wire::AttributeId::BiasReqpuy, "reqpuy"),
-    (wire::AttributeId::BiasReqpux, "reqpux"),
-    (wire::AttributeId::BiasSendreqpdy, "sendreqpdy"),
-    (wire::AttributeId::BiasUnknown1, "unknown_1"),
-    (wire::AttributeId::BiasUnknown2, "unknown_2"),
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MaskKind {
@@ -115,22 +97,12 @@ pub(super) enum AttributeKind {
 }
 
 impl AttributeKind {
-    pub(super) const fn from_id(id: wire::AttributeId) -> Option<Self> {
+    pub(super) fn from_id(id: wire::AttributeId) -> Option<Self> {
+        if let Some(field) = BiasField::from_attribute_id(id) {
+            return Some(Self::Bias(field));
+        }
         Some(match id {
             wire::AttributeId::Unknown => return None,
-            wire::AttributeId::BiasPr => Self::Bias(configuration::BiasField::Pr),
-            wire::AttributeId::BiasFo => Self::Bias(configuration::BiasField::Fo),
-            wire::AttributeId::BiasHpf => Self::Bias(configuration::BiasField::Hpf),
-            wire::AttributeId::BiasDiffOn => Self::Bias(configuration::BiasField::DiffOn),
-            wire::AttributeId::BiasDiff => Self::Bias(configuration::BiasField::Diff),
-            wire::AttributeId::BiasDiffOff => Self::Bias(configuration::BiasField::DiffOff),
-            wire::AttributeId::BiasInv => Self::Bias(configuration::BiasField::Inv),
-            wire::AttributeId::BiasRefr => Self::Bias(configuration::BiasField::Refr),
-            wire::AttributeId::BiasReqpuy => Self::Bias(configuration::BiasField::Reqpuy),
-            wire::AttributeId::BiasReqpux => Self::Bias(configuration::BiasField::Reqpux),
-            wire::AttributeId::BiasSendreqpdy => Self::Bias(configuration::BiasField::Sendreqpdy),
-            wire::AttributeId::BiasUnknown1 => Self::Bias(configuration::BiasField::Unknown1),
-            wire::AttributeId::BiasUnknown2 => Self::Bias(configuration::BiasField::Unknown2),
             wire::AttributeId::XMask => Self::Mask(MaskKind::X),
             wire::AttributeId::YMask => Self::Mask(MaskKind::Y),
             wire::AttributeId::PixelMask => Self::Mask(MaskKind::Pixel),
@@ -161,26 +133,13 @@ impl AttributeKind {
             wire::AttributeId::DroppedPackets => Self::DroppedPackets,
             wire::AttributeId::CurrentSensorTime => Self::CurrentSensorTime,
             wire::AttributeId::ClearBacklog => Self::ClearBacklog,
+            _ => return None,
         })
     }
 
-    pub(super) const fn attribute_id(self) -> wire::AttributeId {
+    pub(super) fn attribute_id(self) -> wire::AttributeId {
         match self {
-            Self::Bias(field) => match field {
-                configuration::BiasField::Pr => wire::AttributeId::BiasPr,
-                configuration::BiasField::Fo => wire::AttributeId::BiasFo,
-                configuration::BiasField::Hpf => wire::AttributeId::BiasHpf,
-                configuration::BiasField::DiffOn => wire::AttributeId::BiasDiffOn,
-                configuration::BiasField::Diff => wire::AttributeId::BiasDiff,
-                configuration::BiasField::DiffOff => wire::AttributeId::BiasDiffOff,
-                configuration::BiasField::Inv => wire::AttributeId::BiasInv,
-                configuration::BiasField::Refr => wire::AttributeId::BiasRefr,
-                configuration::BiasField::Reqpuy => wire::AttributeId::BiasReqpuy,
-                configuration::BiasField::Reqpux => wire::AttributeId::BiasReqpux,
-                configuration::BiasField::Sendreqpdy => wire::AttributeId::BiasSendreqpdy,
-                configuration::BiasField::Unknown1 => wire::AttributeId::BiasUnknown1,
-                configuration::BiasField::Unknown2 => wire::AttributeId::BiasUnknown2,
-            },
+            Self::Bias(field) => field.id(),
             Self::Mask(mask) => mask.attribute_id(),
             Self::MaskIntersectionOnly => wire::AttributeId::MaskIntersectionOnly,
             Self::EnableExternalTrigger => wire::AttributeId::EnableExternalTrigger,
@@ -212,9 +171,9 @@ impl AttributeKind {
         }
     }
 
-    pub(super) const fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Bias(field) => bias_field_label(field),
+            Self::Bias(field) => field.label(),
             Self::Mask(mask) => mask.label(),
             Self::MaskIntersectionOnly => "mask intersection only",
             Self::EnableExternalTrigger => "external trigger",
@@ -244,24 +203,6 @@ impl AttributeKind {
             Self::CurrentSensorTime => "current sensor time",
             Self::ClearBacklog => "clear backlog",
         }
-    }
-}
-
-pub(super) const fn bias_field_label(field: configuration::BiasField) -> &'static str {
-    match field {
-        configuration::BiasField::Pr => "pr",
-        configuration::BiasField::Fo => "fo",
-        configuration::BiasField::Hpf => "hpf",
-        configuration::BiasField::DiffOn => "ON threshold bias (diff_on)",
-        configuration::BiasField::Diff => "diff",
-        configuration::BiasField::DiffOff => "OFF threshold bias (diff_off)",
-        configuration::BiasField::Inv => "inv",
-        configuration::BiasField::Refr => "refr",
-        configuration::BiasField::Reqpuy => "reqpuy",
-        configuration::BiasField::Reqpux => "reqpux",
-        configuration::BiasField::Sendreqpdy => "sendreqpdy",
-        configuration::BiasField::Unknown1 => "unknown_1",
-        configuration::BiasField::Unknown2 => "unknown_2",
     }
 }
 
@@ -309,7 +250,7 @@ pub(super) const TRANSPORT_FIELDS: [wire::AttributeId; 8] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EditTarget {
-    Bias(wire::AttributeId),
+    Bias(BiasField),
     XMask,
     YMask,
     PixelMask,
@@ -1163,39 +1104,29 @@ impl DeviceControlsController {
             .as_ref()
             .ok_or_else(|| "Camera configuration is unavailable.".to_string())?
             .requested;
-        for id in
-            std::iter::once(wire::AttributeId::BiasPr).chain(BIAS_FIELDS.iter().map(|(id, _)| *id))
-        {
-            if bias_value(candidate, id) == bias_value(baseline, id) {
+        for field in BiasField::ALL {
+            if field.value(&candidate.biases) == field.value(&baseline.biases) {
                 continue;
             }
-            let field = configuration::BiasField::from_attribute_number(id.raw_value())
-                .ok_or_else(|| format!("Attribute {} is not a bias field.", id.raw_value()))?;
-            if matches!(id, wire::AttributeId::BiasPr | wire::AttributeId::BiasDiff) {
-                return Err(format!(
-                    "Preset changes read-only bias {}.",
-                    bias_field_label(field)
-                ));
+            if !field.writability().is_writable() {
+                return Err(format!("Preset changes read-only bias {}.", field.label()));
             }
-            let Some(value) = bias_value(candidate, id) else {
-                return Err(format!(
-                    "Preset bias {} is not a camera bias field.",
-                    bias_field_label(field)
-                ));
-            };
-            if let Some((minimum, maximum)) = bias_bounds(capabilities, id) {
-                if !(minimum..=maximum).contains(&value) {
+            let value = field.value(&candidate.biases);
+            if let Some(bounds) = bias_bounds(capabilities, field) {
+                if !bounds.contains(value) {
                     return Err(format!(
-                        "Preset {} is outside the documented range {minimum}–{maximum}.",
-                        bias_field_label(field)
+                        "Preset {} is outside the documented range {}–{}.",
+                        field.label(),
+                        bounds.minimum(),
+                        bounds.maximum()
                     ));
                 }
             } else if !(expert_raw_thresholds
-                && raw_threshold_descriptor(capabilities, id).is_some())
+                && raw_threshold_descriptor(capabilities, field).is_some())
             {
                 return Err(format!(
                     "Preset changes {} without documented safe bounds. ON/OFF raw codes require explicit expert entry opt-in before loading.",
-                    bias_field_label(field)
+                    field.label()
                 ));
             }
         }
@@ -1256,28 +1187,36 @@ impl DeviceControlsController {
 
     pub(super) fn set_bias(
         &mut self,
-        id: wire::AttributeId,
+        field: BiasField,
         value: i16,
         capabilities: &Evk4DeviceCapabilities,
     ) -> Result<(), String> {
-        if id == wire::AttributeId::BiasPr {
-            return Err(
-                "BiasPr is omitted until its applicability to the detected sensor is verified."
-                    .into(),
-            );
+        match field.writability() {
+            BiasWritability::Writable => {}
+            BiasWritability::Unqualified => {
+                return Err(format!(
+                    "{} is omitted until its applicability to the detected sensor is verified.",
+                    field.label()
+                ));
+            }
+            BiasWritability::SharedReference => {
+                return Err(format!(
+                    "{} is a shared threshold reference and stays read-only in this control surface.",
+                    field.label()
+                ));
+            }
         }
-        if id == wire::AttributeId::BiasDiff {
-            return Err("BiasDiff is a shared threshold reference and stays read-only in this control surface.".into());
-        }
-        if !(MIN_BIAS_REGISTER..=MAX_BIAS_REGISTER).contains(&value) {
+        if !BiasBounds::unsigned_byte().contains(value) {
             return Err("Raw driver bias registers are unsigned 8-bit values. Enter 0–255.".into());
         }
-        let (minimum, maximum) = bias_bounds(capabilities, id).ok_or_else(|| {
+        let bounds = bias_bounds(capabilities, field).ok_or_else(|| {
             "This bias is read-only until matching native-driver documentation supplies safe bounds.".to_string()
         })?;
-        if value < minimum || value > maximum {
+        if !bounds.contains(value) {
             return Err(format!(
-                "Value must be within the reported range {minimum}–{maximum}."
+                "Value must be within the reported range {}–{}.",
+                bounds.minimum(),
+                bounds.maximum()
             ));
         }
         let mut candidate = self
@@ -1285,7 +1224,7 @@ impl DeviceControlsController {
             .draft()
             .cloned()
             .ok_or_else(|| "Camera configuration is not available.".to_string())?;
-        set_bias_value(&mut candidate, id, value)?;
+        field.set(&mut candidate.biases, value);
         configuration::validate_sensor_configuration(&candidate, None)
             .map_err(|error| error.to_string())?;
         self.session.set_draft(candidate);
@@ -1296,18 +1235,15 @@ impl DeviceControlsController {
     pub(super) fn set_expert_raw_threshold(
         &mut self,
         snapshot: &Snapshot,
-        id: wire::AttributeId,
+        field: BiasField,
         value: i16,
     ) -> Result<(), String> {
-        if !matches!(
-            id,
-            wire::AttributeId::BiasDiffOn | wire::AttributeId::BiasDiffOff
-        ) {
+        if field.bounds_policy() != BiasBoundsPolicy::NativeThresholdRepresentation {
             return Err(
                 "Expert raw entry is limited to the ON and OFF threshold registers.".into(),
             );
         }
-        if !(MIN_BIAS_REGISTER..=MAX_BIAS_REGISTER).contains(&value) {
+        if !BiasBounds::unsigned_byte().contains(value) {
             return Err("Enter an unsigned 8-bit raw register code from 0 to 255.".into());
         }
         if !snapshot
@@ -1334,14 +1270,12 @@ impl DeviceControlsController {
         let descriptor_available = snapshot
             .device_capabilities
             .as_ref()
-            .is_some_and(|capabilities| raw_threshold_descriptor(capabilities, id).is_some());
+            .is_some_and(|capabilities| raw_threshold_descriptor(capabilities, field).is_some());
         if !descriptor_available {
             return Err("The native driver has not published a separate raw-register representation bound for this threshold.".into());
         }
-        self.update_when_writable(snapshot, |configuration| match id {
-            wire::AttributeId::BiasDiffOn => configuration.biases.diff_on = value,
-            wire::AttributeId::BiasDiffOff => configuration.biases.diff_off = value,
-            _ => {}
+        self.update_when_writable(snapshot, |configuration| {
+            field.set(&mut configuration.biases, value)
         })
     }
 
@@ -1425,17 +1359,16 @@ impl DeviceControlsController {
             .ok_or_else(|| "Camera configuration is not available.".to_string())?;
         let previous = candidate.clone();
         let defaults = default_configuration_from_descriptors(capabilities);
-        for (id, _) in BIAS_FIELDS {
-            if !has_driver_default(capabilities, id) {
+        for field in BiasField::ALL {
+            if !has_driver_default(capabilities, field.id()) {
                 continue;
             }
-            let Some((minimum, maximum)) = bias_bounds(capabilities, id) else {
+            let Some(bounds) = bias_bounds(capabilities, field) else {
                 continue;
             };
-            if let Some(value) = bias_value(&defaults, id)
-                && (minimum..=maximum).contains(&value)
-            {
-                set_bias_value(&mut candidate, id, value)?;
+            let value = field.value(&defaults.biases);
+            if bounds.contains(value) {
+                field.set(&mut candidate.biases, value);
             }
         }
         for id in [
@@ -1830,12 +1763,15 @@ pub(super) fn source_write_policy(
 
 pub(super) fn bias_bounds(
     capabilities: &Evk4DeviceCapabilities,
-    id: wire::AttributeId,
-) -> Option<(i16, i16)> {
+    field: BiasField,
+) -> Option<BiasBounds> {
+    if !field.writability().is_writable() {
+        return None;
+    }
     let descriptor = capabilities
         .attributes
         .iter()
-        .find(|attribute| attribute.id == id)?;
+        .find(|attribute| attribute.id == field.id())?;
     if !descriptor_live_writable(descriptor)
         || descriptor.bounds.knowledge != wire::ConstraintKnowledge::Known
         || descriptor.bounds.provenance != wire::ConstraintProvenance::DriverDocumentation
@@ -1844,27 +1780,22 @@ pub(super) fn bias_bounds(
     {
         return None;
     }
-    match (&descriptor.bounds.minimum, &descriptor.bounds.maximum) {
-        (Some(CapabilityValue::Int16(minimum)), Some(CapabilityValue::Int16(maximum)))
-            if *minimum >= MIN_BIAS_REGISTER
-                && *maximum <= MAX_BIAS_REGISTER
-                && minimum <= maximum =>
-        {
-            Some((*minimum, *maximum))
-        }
-        _ => None,
-    }
+    let (Some(CapabilityValue::Int16(minimum)), Some(CapabilityValue::Int16(maximum))) =
+        (&descriptor.bounds.minimum, &descriptor.bounds.maximum)
+    else {
+        return None;
+    };
+    let bounds = BiasBounds::new(*minimum, *maximum).ok()?;
+    bounds.is_within_unsigned_byte().then_some(bounds)
 }
 
 pub(super) fn raw_threshold_descriptor(
     capabilities: &Evk4DeviceCapabilities,
-    id: wire::AttributeId,
+    field: BiasField,
 ) -> Option<&AttributeCapabilityDescriptor> {
-    let expected_path = match id {
-        wire::AttributeId::BiasDiffOn => "biases.diff_on",
-        wire::AttributeId::BiasDiffOff => "biases.diff_off",
-        _ => return None,
-    };
+    if field.bounds_policy() != BiasBoundsPolicy::NativeThresholdRepresentation {
+        return None;
+    }
     if capabilities.model != wire::DeviceModel::PropheseeEvk4
         || capabilities.driver_name != DRIVER_NAME
         || capabilities.driver_version != DRIVER_VERSION
@@ -1874,28 +1805,23 @@ pub(super) fn raw_threshold_descriptor(
     let descriptor = capabilities
         .attributes
         .iter()
-        .find(|attribute| attribute.id == id)?;
-    let bounds = &descriptor.bounds;
-    if descriptor.field_path != expected_path
+        .find(|attribute| attribute.id == field.id())?;
+    if descriptor.field_path != field.path()
         || descriptor.value_type() != wire::AttributeValueType::Int16
         || descriptor.unit != wire::AttributeUnit::Unspecified
         || descriptor.readback_mode != wire::ReadbackMode::ApplicationShadow
         || !descriptor_live_writable(descriptor)
-        || bounds.knowledge != wire::ConstraintKnowledge::Known
-        || bounds.provenance != wire::ConstraintProvenance::WireType
-        || bounds.minimum_provenance != wire::ConstraintProvenance::WireType
-        || bounds.maximum_provenance != wire::ConstraintProvenance::WireType
-        || bounds.tuple_length != 0
     {
         return None;
     }
-    match (&bounds.minimum, &bounds.maximum) {
-        (Some(CapabilityValue::Int16(minimum)), Some(CapabilityValue::Int16(maximum)))
-            if *minimum == MIN_BIAS_REGISTER && *maximum == MAX_BIAS_REGISTER =>
-        {
-            Some(descriptor)
-        }
-        _ => None,
+    let policy = field.bounds_policy_for(
+        capabilities.model,
+        &capabilities.driver_name,
+        &capabilities.driver_version,
+    );
+    match policy.validate_capability_bounds(field, &descriptor.bounds) {
+        Ok(BiasDescriptorBounds::NativeThresholdWireRepresentation(_)) => Some(descriptor),
+        Ok(BiasDescriptorBounds::Reported(_) | BiasDescriptorBounds::Unknown) | Err(_) => None,
     }
 }
 
@@ -1904,7 +1830,7 @@ pub(super) fn parse_raw_threshold_code(text: &str) -> Result<i16, String> {
         .trim()
         .parse::<i16>()
         .map_err(|_| "Enter an unsigned 8-bit raw register code from 0 to 255.".to_string())?;
-    if !(MIN_BIAS_REGISTER..=MAX_BIAS_REGISTER).contains(&value) {
+    if !BiasBounds::unsigned_byte().contains(value) {
         return Err("Enter an unsigned 8-bit raw register code from 0 to 255.".into());
     }
     Ok(value)
@@ -1937,12 +1863,12 @@ pub(super) fn descriptor_control_status(
 }
 
 pub(super) fn bias_control_status(
-    id: wire::AttributeId,
+    field: BiasField,
     descriptor: Option<&AttributeCapabilityDescriptor>,
-    bounds: Option<(i16, i16)>,
+    bounds: Option<BiasBounds>,
     sensor_writes_allowed: bool,
 ) -> String {
-    if id == wire::AttributeId::BiasDiff {
+    if field.writability() == BiasWritability::SharedReference {
         return "Shared threshold reference. Not editable in this control surface.".into();
     }
     let Some(descriptor) = descriptor else {
@@ -1961,30 +1887,13 @@ pub(super) fn bias_control_status(
     {
         return "No verified native-driver safe bounds. Read-only.".into();
     }
-    let Some((minimum, maximum)) = bounds else {
+    let Some(bounds) = bounds else {
         return "Reported bounds do not fit the raw unsigned 8-bit register. Read-only.".into();
     };
     format!(
-        "Verified native-driver range {minimum}–{maximum} raw register codes. Not calibrated contrast."
-    )
-}
-
-pub(super) fn is_bias_attribute(id: wire::AttributeId) -> bool {
-    matches!(
-        id,
-        wire::AttributeId::BiasPr
-            | wire::AttributeId::BiasFo
-            | wire::AttributeId::BiasHpf
-            | wire::AttributeId::BiasDiffOn
-            | wire::AttributeId::BiasDiff
-            | wire::AttributeId::BiasDiffOff
-            | wire::AttributeId::BiasInv
-            | wire::AttributeId::BiasRefr
-            | wire::AttributeId::BiasReqpuy
-            | wire::AttributeId::BiasReqpux
-            | wire::AttributeId::BiasSendreqpdy
-            | wire::AttributeId::BiasUnknown1
-            | wire::AttributeId::BiasUnknown2
+        "Verified native-driver range {}–{} raw register codes. Not calibrated contrast.",
+        bounds.minimum(),
+        bounds.maximum()
     )
 }
 
@@ -2052,7 +1961,7 @@ pub(super) fn has_driver_default(
     capabilities: &Evk4DeviceCapabilities,
     id: wire::AttributeId,
 ) -> bool {
-    if is_bias_attribute(id) || requires_reopen(id) {
+    if BiasField::from_attribute_id(id).is_some() || requires_reopen(id) {
         return false;
     }
     capabilities.attributes.iter().any(|attribute| {
@@ -2071,84 +1980,13 @@ pub(super) fn has_driver_default(
     })
 }
 
-pub(super) fn set_bias_value(
-    configuration: &mut DeviceSensorConfiguration,
-    id: wire::AttributeId,
-    value: i16,
-) -> Result<(), String> {
-    match id {
-        wire::AttributeId::BiasPr => configuration.biases.pr = value,
-        wire::AttributeId::BiasFo => configuration.biases.fo = value,
-        wire::AttributeId::BiasHpf => configuration.biases.hpf = value,
-        wire::AttributeId::BiasDiffOn => configuration.biases.diff_on = value,
-        wire::AttributeId::BiasDiff => configuration.biases.diff = value,
-        wire::AttributeId::BiasDiffOff => configuration.biases.diff_off = value,
-        wire::AttributeId::BiasInv => configuration.biases.inv = value,
-        wire::AttributeId::BiasRefr => configuration.biases.refr = value,
-        wire::AttributeId::BiasReqpuy => configuration.biases.reqpuy = value,
-        wire::AttributeId::BiasReqpux => configuration.biases.reqpux = value,
-        wire::AttributeId::BiasSendreqpdy => configuration.biases.sendreqpdy = value,
-        wire::AttributeId::BiasUnknown1 => configuration.biases.unknown_1 = value,
-        wire::AttributeId::BiasUnknown2 => configuration.biases.unknown_2 = value,
-        _ => return Err("Unsupported bias attribute.".into()),
-    }
-    Ok(())
-}
-
-pub(super) fn bias_value(
-    configuration: &DeviceSensorConfiguration,
-    id: wire::AttributeId,
-) -> Option<i16> {
-    Some(match id {
-        wire::AttributeId::BiasPr => configuration.biases.pr,
-        wire::AttributeId::BiasFo => configuration.biases.fo,
-        wire::AttributeId::BiasHpf => configuration.biases.hpf,
-        wire::AttributeId::BiasDiffOn => configuration.biases.diff_on,
-        wire::AttributeId::BiasDiff => configuration.biases.diff,
-        wire::AttributeId::BiasDiffOff => configuration.biases.diff_off,
-        wire::AttributeId::BiasInv => configuration.biases.inv,
-        wire::AttributeId::BiasRefr => configuration.biases.refr,
-        wire::AttributeId::BiasReqpuy => configuration.biases.reqpuy,
-        wire::AttributeId::BiasReqpux => configuration.biases.reqpux,
-        wire::AttributeId::BiasSendreqpdy => configuration.biases.sendreqpdy,
-        wire::AttributeId::BiasUnknown1 => configuration.biases.unknown_1,
-        wire::AttributeId::BiasUnknown2 => configuration.biases.unknown_2,
-        _ => return None,
-    })
-}
-
 pub(super) fn format_bias_draft(value: Option<i16>) -> String {
     match value {
-        Some(value) if (MIN_BIAS_REGISTER..=MAX_BIAS_REGISTER).contains(&value) => {
+        Some(value) if BiasBounds::unsigned_byte().contains(value) => {
             format!("{value} (raw 0x{value:02X})")
         }
         Some(value) => format!("{value} (not representable by the unsigned 8-bit driver field)"),
         None => "Unavailable".into(),
-    }
-}
-
-pub(super) fn bias_semantics(id: wire::AttributeId) -> &'static str {
-    match id {
-        wire::AttributeId::BiasDiffOn => {
-            "ON contrast-threshold bias. Raw code is not a contrast percentage."
-        }
-        wire::AttributeId::BiasDiffOff => {
-            "OFF contrast-threshold bias. Raw code is not a contrast percentage."
-        }
-        wire::AttributeId::BiasFo => "Low-pass bandwidth bias. Direction depends on sensor model.",
-        wire::AttributeId::BiasHpf => {
-            "High-pass response bias. Units and tuning direction are model-specific."
-        }
-        wire::AttributeId::BiasRefr => {
-            "Refractory/dead-time register. The raw code is not microseconds."
-        }
-        wire::AttributeId::BiasDiff => {
-            "Shared threshold reference. SDK guidance recommends leaving it unchanged."
-        }
-        _ if is_bias_attribute(id) => {
-            "Raw driver register name. A user-facing meaning is not verified."
-        }
-        _ => "Unsupported bias attribute.",
     }
 }
 
@@ -2188,46 +2026,13 @@ pub(super) fn default_configuration_from_descriptors(
         let Some(value) = descriptor.default_value.as_ref() else {
             continue;
         };
+        if let Some(field) = BiasField::from_attribute_id(descriptor.id) {
+            if let CapabilityValue::Int16(value) = value {
+                field.set(&mut configuration.biases, *value);
+            }
+            continue;
+        }
         match (descriptor.id, value) {
-            (wire::AttributeId::BiasPr, CapabilityValue::Int16(value)) => {
-                configuration.biases.pr = *value
-            }
-            (wire::AttributeId::BiasFo, CapabilityValue::Int16(value)) => {
-                configuration.biases.fo = *value
-            }
-            (wire::AttributeId::BiasHpf, CapabilityValue::Int16(value)) => {
-                configuration.biases.hpf = *value
-            }
-            (wire::AttributeId::BiasDiffOn, CapabilityValue::Int16(value)) => {
-                configuration.biases.diff_on = *value
-            }
-            (wire::AttributeId::BiasDiff, CapabilityValue::Int16(value)) => {
-                configuration.biases.diff = *value
-            }
-            (wire::AttributeId::BiasDiffOff, CapabilityValue::Int16(value)) => {
-                configuration.biases.diff_off = *value
-            }
-            (wire::AttributeId::BiasInv, CapabilityValue::Int16(value)) => {
-                configuration.biases.inv = *value
-            }
-            (wire::AttributeId::BiasRefr, CapabilityValue::Int16(value)) => {
-                configuration.biases.refr = *value
-            }
-            (wire::AttributeId::BiasReqpuy, CapabilityValue::Int16(value)) => {
-                configuration.biases.reqpuy = *value
-            }
-            (wire::AttributeId::BiasReqpux, CapabilityValue::Int16(value)) => {
-                configuration.biases.reqpux = *value
-            }
-            (wire::AttributeId::BiasSendreqpdy, CapabilityValue::Int16(value)) => {
-                configuration.biases.sendreqpdy = *value
-            }
-            (wire::AttributeId::BiasUnknown1, CapabilityValue::Int16(value)) => {
-                configuration.biases.unknown_1 = *value
-            }
-            (wire::AttributeId::BiasUnknown2, CapabilityValue::Int16(value)) => {
-                configuration.biases.unknown_2 = *value
-            }
             (wire::AttributeId::XMask, CapabilityValue::UInt64Vector(value)) => {
                 configuration.x_mask = value.clone()
             }
@@ -2610,8 +2415,9 @@ mod tests {
             attribute_label(wire::AttributeId::Unknown),
             Err("Attribute 0 is not a recognized camera field.".into())
         );
-        for field in configuration::BiasField::ALL {
-            assert!(!bias_field_label(field).is_empty());
+        for field in BiasField::ALL {
+            assert!(!field.label().is_empty());
+            assert_eq!(BiasField::from_attribute_id(field.id()), Some(field));
             assert_eq!(
                 AttributeKind::from_id(AttributeKind::Bias(field).attribute_id()),
                 Some(AttributeKind::Bias(field))

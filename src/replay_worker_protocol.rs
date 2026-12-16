@@ -5,7 +5,7 @@ mod replay_wire;
 
 use capture_protocol_core::{
     CommonMessage, DeviceDescriptor, FramePacket, ProtocolError,
-    configuration::{DeviceSensorConfiguration, TransportOptions},
+    configuration::{self, BiasField, DeviceSensorConfiguration, TransportOptions},
 };
 use event_filters::{FilterCounts, FilterSpec, FilterStageCounts};
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
@@ -1057,19 +1057,9 @@ fn configuration_runtime_state_unchanged(state: &wire::ConfigurationState<'_>) -
     let Some(biases) = requested.biases() else {
         return false;
     };
-    if biases.pr() != defaults.biases.pr
-        || biases.fo() != defaults.biases.fo
-        || biases.hpf() != defaults.biases.hpf
-        || biases.diff_on() != defaults.biases.diff_on
-        || biases.diff() != defaults.biases.diff
-        || biases.diff_off() != defaults.biases.diff_off
-        || biases.inv() != defaults.biases.inv
-        || biases.refr() != defaults.biases.refr
-        || biases.reqpuy() != defaults.biases.reqpuy
-        || biases.reqpux() != defaults.biases.reqpux
-        || biases.sendreqpdy() != defaults.biases.sendreqpdy
-        || biases.unknown_1() != defaults.biases.unknown_1
-        || biases.unknown_2() != defaults.biases.unknown_2
+    if !BiasField::ALL
+        .into_iter()
+        .all(|field| field.wire_value(&biases) == field.value(&defaults.biases))
         || requested.mask_intersection_only() != defaults.mask_intersection_only
         || requested.enable_external_trigger() != defaults.enable_external_trigger
         || requested.clock() != defaults.clock
@@ -1556,7 +1546,7 @@ fn default_sensor_configuration<'a>(
     builder: &mut FlatBufferBuilder<'a>,
 ) -> WIPOffset<wire::DeviceSensorConfiguration<'a>> {
     let defaults = DeviceSensorConfiguration::default();
-    let biases = wire::Biases::create(builder, &wire::BiasesArgs::default());
+    let biases = configuration::encode_biases(builder, &defaults.biases);
     let x_mask = builder.create_vector(&defaults.x_mask);
     let y_mask = builder.create_vector(&defaults.y_mask);
     let pixel_mask = builder.create_vector(&defaults.pixel_mask);

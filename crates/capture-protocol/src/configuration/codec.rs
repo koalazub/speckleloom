@@ -1,21 +1,22 @@
-use std::collections::BTreeMap;
-
 use flatbuffers::FlatBufferBuilder;
 
+use crate::configuration::bias::{
+    BiasBoundsTable, BiasDescriptorBounds, BiasField, decode_biases, encode_biases,
+};
 use crate::configuration::capabilities::{
-    NATIVE_DRIVER_VERSION, build_attribute, capability_default_matches,
-    capability_profile_supported, decode_capability_value_expected, evk3_hd_device_capabilities,
-    evk4_device_capabilities, validate_absent_bounds_tags, validate_device_capabilities,
+    build_attribute, capability_default_matches, capability_profile_supported,
+    decode_capability_value_expected, evk3_hd_device_capabilities, evk4_device_capabilities,
+    validate_absent_bounds_tags, validate_device_capabilities,
 };
 use crate::configuration::model::{
-    Biases, CONFIGURATION_SCHEMA_VERSION, CapabilityValue, CapabilityValueKind, ConfigurationError,
-    ConfigurationState, DeviceSensorConfiguration, Evk4DeviceCapabilities, FieldError,
-    FieldIdentity, FieldProblem, RateLimiter, RecordingState, RingConfiguration, TransportOptions,
-    VisualizationSettings,
+    CONFIGURATION_SCHEMA_VERSION, CapabilityBounds, CapabilityValue, CapabilityValueKind,
+    ConfigurationError, ConfigurationState, DeviceSensorConfiguration, Evk4DeviceCapabilities,
+    FieldError, FieldIdentity, FieldProblem, RateLimiter, RecordingState, RingConfiguration,
+    TransportOptions, VisualizationSettings,
 };
 use crate::configuration::validation::{
-    bias_attribute_name, validate_configuration_header, validate_configuration_request,
-    validate_configuration_response, validate_configuration_state,
+    validate_configuration_header, validate_configuration_request, validate_configuration_response,
+    validate_configuration_state,
 };
 use crate::envelope;
 use crate::pixel_profile::{self, HotPixelProfileState};
@@ -67,24 +68,7 @@ fn build_sensor<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     config: &DeviceSensorConfiguration,
 ) -> flatbuffers::WIPOffset<wire::DeviceSensorConfiguration<'a>> {
-    let biases = wire::Biases::create(
-        builder,
-        &wire::BiasesArgs {
-            pr: config.biases.pr,
-            fo: config.biases.fo,
-            hpf: config.biases.hpf,
-            diff_on: config.biases.diff_on,
-            diff: config.biases.diff,
-            diff_off: config.biases.diff_off,
-            inv: config.biases.inv,
-            refr: config.biases.refr,
-            reqpuy: config.biases.reqpuy,
-            reqpux: config.biases.reqpux,
-            sendreqpdy: config.biases.sendreqpdy,
-            unknown_1: config.biases.unknown_1,
-            unknown_2: config.biases.unknown_2,
-        },
-    );
+    let biases = encode_biases(builder, &config.biases);
     let x_mask = builder.create_vector(&config.x_mask);
     let y_mask = builder.create_vector(&config.y_mask);
     let pixel_mask = builder.create_vector(&config.pixel_mask);
@@ -260,24 +244,6 @@ fn required<T>(value: Option<T>, field: &'static str) -> Result<T, Configuration
     value.ok_or(ConfigurationError::InvalidField(field))
 }
 
-fn decode_biases(table: wire::Biases<'_>) -> Biases {
-    Biases {
-        pr: table.pr(),
-        fo: table.fo(),
-        hpf: table.hpf(),
-        diff_on: table.diff_on(),
-        diff: table.diff(),
-        diff_off: table.diff_off(),
-        inv: table.inv(),
-        refr: table.refr(),
-        reqpuy: table.reqpuy(),
-        reqpux: table.reqpux(),
-        sendreqpdy: table.sendreqpdy(),
-        unknown_1: table.unknown_1(),
-        unknown_2: table.unknown_2(),
-    }
-}
-
 fn decode_sensor(
     table: wire::DeviceSensorConfiguration<'_>,
 ) -> Result<DeviceSensorConfiguration, ConfigurationError> {
@@ -419,7 +385,7 @@ enum ConfigurationDecodeContext<'a> {
     Response {
         expected_generation: Option<u64>,
         last_request_id: Option<u64>,
-        bias_bounds: Option<&'a BTreeMap<&'static str, (i16, i16)>>,
+        bias_bounds: Option<&'a BiasBoundsTable>,
     },
 }
 
@@ -464,7 +430,7 @@ pub fn decode_configuration_state(
     packet: &[u8],
     expected_generation: Option<u64>,
     last_request_id: Option<u64>,
-    bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+    bias_bounds: Option<&BiasBoundsTable>,
 ) -> Result<ConfigurationState, ConfigurationError> {
     decode_configuration_state_with_context(
         packet,
@@ -582,93 +548,6 @@ pub fn decode_device_capabilities(
     }
     let readback_mode: wire::ReadbackMode =
         enum_field(FieldIdentity::ReadbackMode, table.readback_mode())?;
-    let mut reported = BTreeMap::new();
-    let raw_attributes = table
-        .attributes()
-        .ok_or(ConfigurationError::InvalidField("missing attributes"))?;
-    if raw_attributes.len() != 43 {
-        return Err(ConfigurationError::InvalidField("attribute count"));
-    }
-    for item in raw_attributes.iter() {
-        let item_id: wire::AttributeId = enum_field(FieldIdentity::AttributeId, item.id())?;
-        if (1..=13).contains(&item_id.raw_value()) {
-            let bounds = item
-                .bounds()
-                .ok_or(ConfigurationError::InvalidField("missing bias bounds"))?;
-            let native_threshold_representation = model == wire::DeviceModel::PropheseeEvk4
-                && table.driver_version() == Some(NATIVE_DRIVER_VERSION)
-                && matches!(
-                    item_id,
-                    wire::AttributeId::BiasDiffOn | wire::AttributeId::BiasDiffOff
-                );
-            if native_threshold_representation {
-                continue;
-            }
-            let knowledge: wire::ConstraintKnowledge =
-                enum_field(FieldIdentity::ConstraintKnowledge, bounds.knowledge())?;
-            if knowledge == wire::ConstraintKnowledge::Known {
-                let provenance: wire::ConstraintProvenance =
-                    enum_field(FieldIdentity::ConstraintProvenance, bounds.provenance())?;
-                let minimum_provenance: wire::ConstraintProvenance = enum_field(
-                    FieldIdentity::ConstraintProvenance,
-                    bounds.minimum_provenance(),
-                )?;
-                let maximum_provenance: wire::ConstraintProvenance = enum_field(
-                    FieldIdentity::ConstraintProvenance,
-                    bounds.maximum_provenance(),
-                )?;
-                if provenance != wire::ConstraintProvenance::DeviceReadback
-                    || minimum_provenance != wire::ConstraintProvenance::DeviceReadback
-                    || maximum_provenance != wire::ConstraintProvenance::DeviceReadback
-                    || bounds.tuple_length() != 0
-                {
-                    return Err(ConfigurationError::InvalidField("bias bounds provenance"));
-                }
-                let minimum = match decode_capability_value_expected(
-                    FieldIdentity::BoundsMinimum,
-                    CapabilityValueKind::Int16,
-                    bounds.minimum_type(),
-                    bounds.minimum(),
-                )? {
-                    CapabilityValue::Int16(value) => value,
-                    _ => {
-                        return Err(ConfigurationError::Field(FieldError::new(
-                            FieldIdentity::BoundsMinimum,
-                            FieldProblem::Invalid,
-                        )));
-                    }
-                };
-                let maximum = match decode_capability_value_expected(
-                    FieldIdentity::BoundsMaximum,
-                    CapabilityValueKind::Int16,
-                    bounds.maximum_type(),
-                    bounds.maximum(),
-                )? {
-                    CapabilityValue::Int16(value) => value,
-                    _ => {
-                        return Err(ConfigurationError::Field(FieldError::new(
-                            FieldIdentity::BoundsMaximum,
-                            FieldProblem::Invalid,
-                        )));
-                    }
-                };
-                if minimum > maximum {
-                    return Err(ConfigurationError::InvalidField("bias bounds order"));
-                }
-                let name = bias_attribute_name(item_id.raw_value())?;
-                if reported.insert(name, (minimum, maximum)).is_some() {
-                    return Err(ConfigurationError::InvalidField("duplicate bias bounds"));
-                }
-            } else {
-                validate_absent_bounds_tags(
-                    bounds.minimum_type(),
-                    bounds.minimum().is_some(),
-                    bounds.maximum_type(),
-                    bounds.maximum().is_some(),
-                )?;
-            }
-        }
-    }
     let driver_name = table
         .driver_name()
         .ok_or(ConfigurationError::InvalidField("missing driver name"))?;
@@ -679,6 +558,99 @@ pub fn decode_device_capabilities(
         return Err(ConfigurationError::InvalidField(
             "unsupported device capability profile",
         ));
+    }
+    let mut reported = BiasBoundsTable::new();
+    let raw_attributes = table
+        .attributes()
+        .ok_or(ConfigurationError::InvalidField("missing attributes"))?;
+    if raw_attributes.len() != 43 {
+        return Err(ConfigurationError::InvalidField("attribute count"));
+    }
+    for item in raw_attributes.iter() {
+        let item_id: wire::AttributeId = enum_field(FieldIdentity::AttributeId, item.id())?;
+        let Some(field) = BiasField::from_attribute_id(item_id) else {
+            continue;
+        };
+        let bounds = item
+            .bounds()
+            .ok_or_else(|| field.field_error(FieldProblem::Missing))?;
+        let policy = field.bounds_policy_for(model, driver_name, driver_version);
+        let knowledge: wire::ConstraintKnowledge =
+            enum_field(FieldIdentity::ConstraintKnowledge, bounds.knowledge())?;
+        let provenance: wire::ConstraintProvenance =
+            enum_field(FieldIdentity::ConstraintProvenance, bounds.provenance())?;
+        let minimum_provenance: wire::ConstraintProvenance = enum_field(
+            FieldIdentity::ConstraintProvenance,
+            bounds.minimum_provenance(),
+        )?;
+        let maximum_provenance: wire::ConstraintProvenance = enum_field(
+            FieldIdentity::ConstraintProvenance,
+            bounds.maximum_provenance(),
+        )?;
+        let capability_bounds = if knowledge == wire::ConstraintKnowledge::Known {
+            let minimum = match decode_capability_value_expected(
+                FieldIdentity::BoundsMinimum,
+                CapabilityValueKind::Int16,
+                bounds.minimum_type(),
+                bounds.minimum(),
+            )? {
+                CapabilityValue::Int16(value) => value,
+                _ => {
+                    return Err(ConfigurationError::Field(FieldError::new(
+                        FieldIdentity::BoundsMinimum,
+                        FieldProblem::Invalid,
+                    )));
+                }
+            };
+            let maximum = match decode_capability_value_expected(
+                FieldIdentity::BoundsMaximum,
+                CapabilityValueKind::Int16,
+                bounds.maximum_type(),
+                bounds.maximum(),
+            )? {
+                CapabilityValue::Int16(value) => value,
+                _ => {
+                    return Err(ConfigurationError::Field(FieldError::new(
+                        FieldIdentity::BoundsMaximum,
+                        FieldProblem::Invalid,
+                    )));
+                }
+            };
+            CapabilityBounds {
+                knowledge,
+                provenance,
+                minimum: Some(CapabilityValue::Int16(minimum)),
+                maximum: Some(CapabilityValue::Int16(maximum)),
+                tuple_length: bounds.tuple_length(),
+                minimum_provenance,
+                maximum_provenance,
+            }
+        } else {
+            validate_absent_bounds_tags(
+                bounds.minimum_type(),
+                bounds.minimum().is_some(),
+                bounds.maximum_type(),
+                bounds.maximum().is_some(),
+            )?;
+            CapabilityBounds {
+                knowledge,
+                provenance,
+                minimum: None,
+                maximum: None,
+                tuple_length: bounds.tuple_length(),
+                minimum_provenance,
+                maximum_provenance,
+            }
+        };
+        match policy.validate_capability_bounds(field, &capability_bounds)? {
+            BiasDescriptorBounds::Reported(bounds) => {
+                if reported.insert(field, bounds).is_some() {
+                    return Err(field.field_error(FieldProblem::Duplicate));
+                }
+            }
+            BiasDescriptorBounds::NativeThresholdWireRepresentation(_)
+            | BiasDescriptorBounds::Unknown => {}
+        }
     }
     let profile_state =
         pixel_profile::decode_profile_state(table.mask_profile(), table.detection_profile())

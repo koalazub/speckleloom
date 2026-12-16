@@ -69,15 +69,7 @@ impl ValidatedSensorConfiguration {
         &self,
         configuration: &NativeSensorConfiguration,
     ) -> Result<Self, NativeConfigurationValidationError> {
-        if configuration.enable_external_trigger != self.0.enable_external_trigger
-            || configuration.clock != self.0.clock
-            || configuration.rate_limiter != self.0.rate_limiter
-        {
-            return Err(NativeConfigurationValidationError::RequiresReopen);
-        }
-        if configuration.biases.pr != self.0.biases.pr {
-            return Err(NativeConfigurationValidationError::BiasPrNotWritable);
-        }
+        configuration.validate_live_update_from(&self.0)?;
         Self::try_new(configuration.clone())
     }
 }

@@ -384,37 +384,53 @@ pub fn validate_live_sensor_changes(
     after: &configuration::DeviceSensorConfiguration,
     capabilities: Option<&Evk4DeviceCapabilities>,
 ) -> Result<(), String> {
-    use capture_protocol::wire::{AttributeId as Id, ChangeMode, ConstraintKnowledge};
+    use capture_protocol::wire::{AttributeId as Id, ChangeMode};
 
+    let capabilities =
+        capabilities.ok_or_else(|| "camera capabilities are not available".to_owned())?;
+    for field in configuration::BiasField::ALL {
+        if field.value(&before.biases) == field.value(&after.biases) {
+            continue;
+        }
+        let id = field.id();
+        let descriptor = capabilities
+            .attributes
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| format!("camera does not describe writable attribute {id:?}"))?;
+        if !descriptor.writable || descriptor.change_mode != ChangeMode::LiveUpdate {
+            return Err(format!(
+                "camera attribute {id:?} is not writable as a live update"
+            ));
+        }
+        let policy = field.bounds_policy_for(
+            capabilities.model,
+            &capabilities.driver_name,
+            &capabilities.driver_version,
+        );
+        match policy.validate_capability_bounds(field, &descriptor.bounds) {
+            Ok(
+                configuration::BiasDescriptorBounds::Reported(_)
+                | configuration::BiasDescriptorBounds::NativeThresholdWireRepresentation(_),
+            ) => {}
+            Ok(configuration::BiasDescriptorBounds::Unknown) => {
+                return Err(format!(
+                    "device-reported safe bounds are unavailable for {id:?}"
+                ));
+            }
+            Err(_) => {
+                return Err(match policy {
+                    configuration::BiasBoundsPolicy::NativeThresholdRepresentation => {
+                        format!("native threshold representation bounds are invalid for {id:?}")
+                    }
+                    configuration::BiasBoundsPolicy::ReportedSafeBounds => {
+                        format!("device-reported safe bounds are unavailable for {id:?}")
+                    }
+                });
+            }
+        }
+    }
     let changes = [
-        (Id::BiasPr, before.biases.pr != after.biases.pr),
-        (Id::BiasFo, before.biases.fo != after.biases.fo),
-        (Id::BiasHpf, before.biases.hpf != after.biases.hpf),
-        (
-            Id::BiasDiffOn,
-            before.biases.diff_on != after.biases.diff_on,
-        ),
-        (Id::BiasDiff, before.biases.diff != after.biases.diff),
-        (
-            Id::BiasDiffOff,
-            before.biases.diff_off != after.biases.diff_off,
-        ),
-        (Id::BiasInv, before.biases.inv != after.biases.inv),
-        (Id::BiasRefr, before.biases.refr != after.biases.refr),
-        (Id::BiasReqpuy, before.biases.reqpuy != after.biases.reqpuy),
-        (Id::BiasReqpux, before.biases.reqpux != after.biases.reqpux),
-        (
-            Id::BiasSendreqpdy,
-            before.biases.sendreqpdy != after.biases.sendreqpdy,
-        ),
-        (
-            Id::BiasUnknown1,
-            before.biases.unknown_1 != after.biases.unknown_1,
-        ),
-        (
-            Id::BiasUnknown2,
-            before.biases.unknown_2 != after.biases.unknown_2,
-        ),
         (Id::XMask, before.x_mask != after.x_mask),
         (Id::YMask, before.y_mask != after.y_mask),
         (Id::PixelMask, before.pixel_mask != after.pixel_mask),
@@ -433,8 +449,6 @@ pub fn validate_live_sensor_changes(
         (Id::Clock, before.clock != after.clock),
         (Id::RateLimiter, before.rate_limiter != after.rate_limiter),
     ];
-    let capabilities =
-        capabilities.ok_or_else(|| "camera capabilities are not available".to_owned())?;
     for (id, changed) in changes {
         if !changed {
             continue;
@@ -449,81 +463,29 @@ pub fn validate_live_sensor_changes(
                 "camera attribute {id:?} is not writable as a live update"
             ));
         }
-        let is_bias = matches!(
-            id,
-            Id::BiasPr
-                | Id::BiasFo
-                | Id::BiasHpf
-                | Id::BiasDiffOn
-                | Id::BiasDiff
-                | Id::BiasDiffOff
-                | Id::BiasInv
-                | Id::BiasRefr
-                | Id::BiasReqpuy
-                | Id::BiasReqpux
-                | Id::BiasSendreqpdy
-                | Id::BiasUnknown1
-                | Id::BiasUnknown2
-        );
-        if is_bias {
-            let bounds = &descriptor.bounds;
-            let native_threshold_representation = capabilities.model
-                == capture_protocol::wire::DeviceModel::PropheseeEvk4
-                && capabilities.driver_name == configuration::NATIVE_DRIVER_NAME
-                && capabilities.driver_version == configuration::NATIVE_DRIVER_VERSION
-                && matches!(id, Id::BiasDiffOn | Id::BiasDiffOff);
-            if native_threshold_representation {
-                if bounds.knowledge != ConstraintKnowledge::Known
-                    || bounds.provenance != capture_protocol::wire::ConstraintProvenance::WireType
-                    || bounds.minimum != Some(configuration::CapabilityValue::Int16(0))
-                    || bounds.maximum
-                        != Some(configuration::CapabilityValue::Int16(i16::from(u8::MAX)))
-                    || bounds.tuple_length != 0
-                    || bounds.minimum_provenance
-                        != capture_protocol::wire::ConstraintProvenance::WireType
-                    || bounds.maximum_provenance
-                        != capture_protocol::wire::ConstraintProvenance::WireType
-                {
-                    return Err(format!(
-                        "native threshold representation bounds are invalid for {id:?}"
-                    ));
-                }
-            } else if bounds.knowledge != ConstraintKnowledge::Known
-                || bounds.provenance != capture_protocol::wire::ConstraintProvenance::DeviceReadback
-                || bounds.minimum_provenance
-                    != capture_protocol::wire::ConstraintProvenance::DeviceReadback
-                || bounds.maximum_provenance
-                    != capture_protocol::wire::ConstraintProvenance::DeviceReadback
-            {
-                return Err(format!(
-                    "device-reported safe bounds are unavailable for {id:?}"
-                ));
-            }
-        }
     }
-    let mut bias_bounds = std::collections::BTreeMap::new();
-    for (name, id) in [
-        ("pr", Id::BiasPr),
-        ("fo", Id::BiasFo),
-        ("hpf", Id::BiasHpf),
-        ("diff_on", Id::BiasDiffOn),
-        ("diff", Id::BiasDiff),
-        ("diff_off", Id::BiasDiffOff),
-        ("inv", Id::BiasInv),
-        ("refr", Id::BiasRefr),
-        ("reqpuy", Id::BiasReqpuy),
-        ("reqpux", Id::BiasReqpux),
-        ("sendreqpdy", Id::BiasSendreqpdy),
-        ("unknown_1", Id::BiasUnknown1),
-        ("unknown_2", Id::BiasUnknown2),
-    ] {
-        if let Some(descriptor) = capabilities.attributes.iter().find(|item| item.id == id)
-            && let (
-                Some(configuration::CapabilityValue::Int16(minimum)),
-                Some(configuration::CapabilityValue::Int16(maximum)),
-            ) = (&descriptor.bounds.minimum, &descriptor.bounds.maximum)
-        {
-            bias_bounds.insert(name, (*minimum, *maximum));
+    let mut bias_bounds = configuration::BiasBoundsTable::new();
+    for field in configuration::BiasField::ALL {
+        let Some(descriptor) = capabilities
+            .attributes
+            .iter()
+            .find(|item| item.id == field.id())
+        else {
+            continue;
+        };
+        let policy = field.bounds_policy_for(
+            capabilities.model,
+            &capabilities.driver_name,
+            &capabilities.driver_version,
+        );
+        match policy.validate_capability_bounds(field, &descriptor.bounds) {
+            Ok(
+                configuration::BiasDescriptorBounds::Reported(bounds)
+                | configuration::BiasDescriptorBounds::NativeThresholdWireRepresentation(bounds),
+            ) => {
+                bias_bounds.insert(field, bounds);
+            }
+            Ok(configuration::BiasDescriptorBounds::Unknown) | Err(_) => {}
         }
     }
     configuration::validate_sensor_configuration(after, Some(&bias_bounds))

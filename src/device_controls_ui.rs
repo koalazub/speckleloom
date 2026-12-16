@@ -1,7 +1,9 @@
 #[cfg(test)]
 use crate::capture_protocol::configuration;
 use crate::capture_protocol::{
-    configuration::{AttributeCapabilityDescriptor, DeviceSensorConfiguration, RateLimiter},
+    configuration::{
+        AttributeCapabilityDescriptor, BiasField, DeviceSensorConfiguration, RateLimiter,
+    },
     wire,
 };
 use crate::design_controls::{
@@ -614,12 +616,12 @@ impl DeviceControlsWindow {
         };
         let mode =
             match target {
-                EditTarget::Bias(id)
+                EditTarget::Bias(field)
                     if self.show_expert_raw_thresholds
                         && self.snapshot.device_capabilities.as_ref().is_some_and(
                             |capabilities| {
-                                raw_threshold_descriptor(capabilities, id).is_some()
-                                    && bias_bounds(capabilities, id).is_none()
+                                raw_threshold_descriptor(capabilities, field).is_some()
+                                    && bias_bounds(capabilities, field).is_none()
                             },
                         ) =>
                 {
@@ -628,9 +630,7 @@ impl DeviceControlsWindow {
                 _ => EditMode::Standard,
             };
         let buffer = match target {
-            EditTarget::Bias(id) => bias_value(configuration, id)
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
+            EditTarget::Bias(field) => field.value(&configuration.biases).to_string(),
             EditTarget::XMask => configuration
                 .x_mask
                 .iter()
@@ -901,12 +901,12 @@ impl DeviceControlsWindow {
             return;
         }
         let result = match target {
-            EditTarget::Bias(id) if expert_raw_threshold => parse_raw_threshold_code(&buffer)
+            EditTarget::Bias(field) if expert_raw_threshold => parse_raw_threshold_code(&buffer)
                 .and_then(|value| {
                     self.controller
-                        .set_expert_raw_threshold(&snapshot, id, value)
+                        .set_expert_raw_threshold(&snapshot, field, value)
                 }),
-            EditTarget::Bias(id) => buffer
+            EditTarget::Bias(field) => buffer
                 .trim()
                 .parse::<i16>()
                 .map_err(|_| "Enter an integer bias value.".to_string())
@@ -915,7 +915,7 @@ impl DeviceControlsWindow {
                         .device_capabilities
                         .as_ref()
                         .ok_or_else(|| "Device descriptors are unavailable.".to_string())
-                        .and_then(|caps| self.controller.set_bias(id, value, caps))
+                        .and_then(|caps| self.controller.set_bias(field, value, caps))
                 }),
             EditTarget::XMask | EditTarget::YMask | EditTarget::PixelMask => {
                 self.controller.set_mask(target, &buffer)
@@ -1992,19 +1992,24 @@ impl DeviceControlsWindow {
 
         let mut threshold_bias_rows = Vec::new();
         let mut advanced_bias_rows = Vec::new();
-        for (id, label) in BIAS_FIELDS {
-            let current = configuration.and_then(|value| bias_value(value, id));
+        for field in BiasField::ALL {
+            if !field.writability().is_control_visible() {
+                continue;
+            }
+            let id = field.id();
+            let label = field.label();
+            let current = configuration.map(|value| field.value(&value.biases));
             let current = format_bias_draft(current);
-            let bounds = capabilities.and_then(|caps| bias_bounds(caps, id));
+            let bounds = capabilities.and_then(|caps| bias_bounds(caps, field));
             let raw_threshold_available =
-                capabilities.is_some_and(|caps| raw_threshold_descriptor(caps, id).is_some());
+                capabilities.is_some_and(|caps| raw_threshold_descriptor(caps, field).is_some());
             let raw_threshold_edit =
                 self.show_expert_raw_thresholds && raw_threshold_available && bounds.is_none();
-            let can_edit = id != wire::AttributeId::BiasDiff
+            let can_edit = field.writability().is_writable()
                 && writable
                 && (bounds.is_some() || raw_threshold_edit)
                 && configuration.is_some();
-            let target = EditTarget::Bias(id);
+            let target = EditTarget::Bias(field);
             let editing = self.edit_session.is_editing(target);
             let shown = if editing {
                 self.edit_session
@@ -2017,7 +2022,7 @@ impl DeviceControlsWindow {
             let status = if raw_threshold_edit {
                 "Expert raw code 0–255. Not a sensor-safe range.".to_string()
             } else {
-                bias_control_status(id, descriptor(id), bounds, writable)
+                bias_control_status(field, descriptor(id), bounds, writable)
             };
             let row = div()
                 .id(ElementId::Name(
@@ -2066,7 +2071,7 @@ impl DeviceControlsWindow {
                         .flex_col()
                         .gap_1()
                         .child(label)
-                        .child(caption_text(bias_semantics(id), palette)),
+                        .child(caption_text(field.semantics(), palette)),
                 )
                 .child(
                     div()
@@ -2125,10 +2130,7 @@ impl DeviceControlsWindow {
             } else {
                 shell
             };
-            if matches!(
-                id,
-                wire::AttributeId::BiasDiffOn | wire::AttributeId::BiasDiffOff
-            ) {
+            if matches!(field, BiasField::DiffOn | BiasField::DiffOff) {
                 threshold_bias_rows.push(shell);
             } else {
                 advanced_bias_rows.push(shell);
@@ -2270,8 +2272,8 @@ impl DeviceControlsWindow {
         };
 
         let raw_thresholds_available = capabilities.is_some_and(|capabilities| {
-            raw_threshold_descriptor(capabilities, wire::AttributeId::BiasDiffOn).is_some()
-                || raw_threshold_descriptor(capabilities, wire::AttributeId::BiasDiffOff).is_some()
+            raw_threshold_descriptor(capabilities, BiasField::DiffOn).is_some()
+                || raw_threshold_descriptor(capabilities, BiasField::DiffOff).is_some()
         });
         let mut switches = div().w_full().min_w_0().flex().flex_col().gap_2();
         if let Some(value) = configuration {
@@ -3767,7 +3769,7 @@ mod tests {
                 view.controller
                     .rebase(57, original.clone(), Some(original.clone()));
                 view.show_expert_raw_thresholds = true;
-                view.begin_edit(EditTarget::Bias(wire::AttributeId::BiasDiffOn), window, cx);
+                view.begin_edit(EditTarget::Bias(BiasField::DiffOn), window, cx);
             });
         });
         window_cx.update(|window, app| window.draw(app).clear(app));
@@ -3864,11 +3866,7 @@ mod tests {
         window_cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.controller
-                    .set_expert_raw_threshold(
-                        &returned_snapshot,
-                        wire::AttributeId::BiasDiffOff,
-                        88,
-                    )
+                    .set_expert_raw_threshold(&returned_snapshot, BiasField::DiffOff, 88)
                     .unwrap();
                 view.apply(cx);
             });
@@ -3910,10 +3908,11 @@ mod tests {
     #[test]
     fn expert_raw_threshold_descriptor_requires_native_evk4_wire_representation_bounds() {
         let capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
-        for (id, expected_path) in [
-            (wire::AttributeId::BiasDiffOn, "biases.diff_on"),
-            (wire::AttributeId::BiasDiffOff, "biases.diff_off"),
+        for (field, expected_path) in [
+            (BiasField::DiffOn, "biases.diff_on"),
+            (BiasField::DiffOff, "biases.diff_off"),
         ] {
+            let id = field.id();
             let descriptor = capabilities
                 .attributes
                 .iter()
@@ -3949,7 +3948,7 @@ mod tests {
                 descriptor.bounds.maximum_provenance,
                 wire::ConstraintProvenance::WireType
             );
-            assert!(raw_threshold_descriptor(&capabilities, id).is_some());
+            assert!(raw_threshold_descriptor(&capabilities, field).is_some());
 
             let mut wrong_bounds = capabilities.clone();
             wrong_bounds
@@ -3959,14 +3958,14 @@ mod tests {
                 .unwrap()
                 .bounds
                 .maximum = Some(CapabilityValue::Int16(254));
-            assert!(raw_threshold_descriptor(&wrong_bounds, id).is_none());
+            assert!(raw_threshold_descriptor(&wrong_bounds, field).is_none());
         }
         let mut wrong_version = capabilities.clone();
         wrong_version.driver_version = "0.18.2".into();
-        assert!(raw_threshold_descriptor(&wrong_version, wire::AttributeId::BiasDiffOn).is_none());
+        assert!(raw_threshold_descriptor(&wrong_version, BiasField::DiffOn).is_none());
         let mut wrong_model = capabilities;
         wrong_model.model = wire::DeviceModel::PropheseeEvk3Hd;
-        assert!(raw_threshold_descriptor(&wrong_model, wire::AttributeId::BiasDiffOff).is_none());
+        assert!(raw_threshold_descriptor(&wrong_model, BiasField::DiffOff).is_none());
     }
 
     #[test]
@@ -3987,10 +3986,10 @@ mod tests {
         )));
 
         controller
-            .set_expert_raw_threshold(&snapshot, wire::AttributeId::BiasDiffOn, 0)
+            .set_expert_raw_threshold(&snapshot, BiasField::DiffOn, 0)
             .unwrap();
         controller
-            .set_expert_raw_threshold(&snapshot, wire::AttributeId::BiasDiffOff, 255)
+            .set_expert_raw_threshold(&snapshot, BiasField::DiffOff, 255)
             .unwrap();
 
         let draft = controller.configuration().unwrap();
@@ -4004,7 +4003,7 @@ mod tests {
         let committed = controller.configuration().unwrap().clone();
         assert!(
             controller
-                .set_expert_raw_threshold(&snapshot, wire::AttributeId::BiasDiffOn, 256)
+                .set_expert_raw_threshold(&snapshot, BiasField::DiffOn, 256)
                 .unwrap_err()
                 .contains("0 to 255")
         );
@@ -4013,7 +4012,7 @@ mod tests {
             Some(configuration::evk4_device_capabilities("0.18.2", None).unwrap());
         assert!(
             controller
-                .set_expert_raw_threshold(&wrong_profile, wire::AttributeId::BiasDiffOn, 42)
+                .set_expert_raw_threshold(&wrong_profile, BiasField::DiffOn, 42)
                 .unwrap_err()
                 .contains("native driver has not published")
         );
@@ -4023,7 +4022,7 @@ mod tests {
         )));
         assert!(
             controller
-                .set_expert_raw_threshold(&recording, wire::AttributeId::BiasDiffOff, 42)
+                .set_expert_raw_threshold(&recording, BiasField::DiffOff, 42)
                 .unwrap_err()
                 .contains("locked")
         );
@@ -4031,7 +4030,7 @@ mod tests {
         pending.pending_configuration_request = Some((57, 1));
         assert!(
             controller
-                .set_expert_raw_threshold(&pending, wire::AttributeId::BiasDiffOff, 42)
+                .set_expert_raw_threshold(&pending, BiasField::DiffOff, 42)
                 .unwrap_err()
                 .contains("outstanding")
         );
@@ -4053,40 +4052,43 @@ mod tests {
         let mut controller = DeviceControlsController::default();
         let original = DeviceSensorConfiguration::default();
         controller.rebase(3, original.clone(), None);
-        for (id, _) in BIAS_FIELDS {
-            assert!(bias_bounds(&caps, id).is_none());
-            let error = controller.set_bias(id, 7, &caps).unwrap_err();
-            if id == wire::AttributeId::BiasDiff {
+        for field in BiasField::ALL {
+            if !field.writability().is_control_visible() {
+                continue;
+            }
+            assert!(bias_bounds(&caps, field).is_none());
+            let error = controller.set_bias(field, 7, &caps).unwrap_err();
+            if field == BiasField::Diff {
                 assert!(error.contains("shared threshold"));
             } else {
                 assert!(error.contains("safe bounds"));
             }
             assert_eq!(
-                bias_value(controller.configuration().unwrap(), id),
-                bias_value(&original, id)
+                field.value(&controller.configuration().unwrap().biases),
+                field.value(&original.biases)
             );
         }
         assert!(
             controller
-                .set_bias(wire::AttributeId::BiasPr, 100, &caps)
+                .set_bias(BiasField::Pr, 100, &caps)
                 .unwrap_err()
                 .contains("applicability")
         );
         assert!(
             controller
-                .set_bias(wire::AttributeId::BiasDiff, 100, &caps)
+                .set_bias(BiasField::Diff, 100, &caps)
                 .unwrap_err()
                 .contains("shared threshold")
         );
         assert!(
             controller
-                .set_bias(wire::AttributeId::BiasFo, -1, &caps)
+                .set_bias(BiasField::Fo, -1, &caps)
                 .unwrap_err()
                 .contains("0–255")
         );
         assert!(
             controller
-                .set_bias(wire::AttributeId::BiasFo, 256, &caps)
+                .set_bias(BiasField::Fo, 256, &caps)
                 .unwrap_err()
                 .contains("0–255")
         );
@@ -4357,11 +4359,11 @@ mod tests {
             .find(|attribute| attribute.id == wire::AttributeId::BiasDiffOn)
             .unwrap();
         assert!(
-            bias_control_status(wire::AttributeId::BiasDiffOn, Some(diff), None, true)
+            bias_control_status(BiasField::DiffOn, Some(diff), None, true)
                 .contains("safe bounds unknown")
         );
         assert!(
-            bias_control_status(wire::AttributeId::BiasDiff, None, None, true)
+            bias_control_status(BiasField::Diff, None, None, true)
                 .contains("Shared threshold reference")
         );
 

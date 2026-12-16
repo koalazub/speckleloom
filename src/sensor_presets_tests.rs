@@ -247,12 +247,18 @@ fn preset_schema_table_derives_field_count_and_parses_keys_once() {
         PresetField::parse_key("schema_version"),
         Some(PresetField::SchemaVersion)
     );
+    let bias_fields = PRESET_SCHEMA
+        .fields
+        .iter()
+        .filter_map(|field| match field {
+            PresetField::Bias(bias) => Some(*bias),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(bias_fields, configuration::BiasField::ALL.to_vec());
     for bias in configuration::BiasField::ALL {
         let field = PresetField::Bias(bias);
-        assert_eq!(
-            PresetField::parse_key(&format!("biases.{}", bias.name())),
-            Some(field)
-        );
+        assert_eq!(PresetField::parse_key(bias.path()), Some(field));
     }
 }
 
