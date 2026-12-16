@@ -1,10 +1,10 @@
 use std::{
     ffi::OsString,
     fs,
-    io::Read,
+    io::{self, Read},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode, ExitStatus, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,8 +13,17 @@ use rerun::{RecordingStreamBuilder, log::ChunkBatcherConfig};
 use crate::analysis::MAX_RRD_BYTES;
 use crate::cancellation::Cancellation;
 use crate::process::{OwnedChild, parent_pid};
+use crate::retry::{RetryPolicy, RetrySchedule};
 use crate::rrd_output::RrdOutput;
-use crate::viewer_control::{ViewerConnection, sensor_timeline_range, source_recording};
+use crate::viewer_control::{
+    ControlError, ViewerConnection, sensor_timeline_range, source_recording,
+};
+
+const VIEWER_STARTUP_RETRY: RetryPolicy = RetryPolicy::new(
+    Duration::from_secs(10),
+    Duration::from_millis(25),
+    Duration::from_millis(100),
+);
 
 use super::PIPELINE_BYTES;
 use super::coverage::{
@@ -177,6 +186,150 @@ pub fn run_importer(arguments: impl IntoIterator<Item = OsString>) -> ExitCode {
     }
 }
 
+enum StartupAttempt {
+    Ready,
+    Pending,
+    SourceLoading,
+    ConnectionFailed(ControlError),
+    StateFailed(ControlError),
+}
+
+#[derive(Default)]
+struct StartupDiagnostics {
+    source_seen: bool,
+    last_connection_error: Option<ControlError>,
+    last_state_error: Option<ControlError>,
+}
+
+impl StartupDiagnostics {
+    fn record(&mut self, attempt: StartupAttempt) -> bool {
+        match attempt {
+            StartupAttempt::Ready => return true,
+            StartupAttempt::Pending => {}
+            StartupAttempt::SourceLoading => self.source_seen = true,
+            StartupAttempt::ConnectionFailed(error) => self.last_connection_error = Some(error),
+            StartupAttempt::StateFailed(error) => self.last_state_error = Some(error),
+        }
+        false
+    }
+
+    fn timeout_message(&self) -> String {
+        let message = if self.source_seen {
+            "Rerun opened the source but did not acknowledge any sensor-time event or trigger rows within its startup deadline. The recording is not reported as loaded."
+        } else {
+            "Rerun did not acknowledge the original source within its startup deadline. No event-view or playback-link success is claimed."
+        };
+        let connection = self
+            .last_connection_error
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string);
+        let state = self
+            .last_state_error
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), ToString::to_string);
+        format!("{message} Last connection error: {connection}. Last state error: {state}.")
+    }
+}
+
+trait StartupRuntime {
+    fn now(&self) -> Instant;
+    fn poll_child_exit(&mut self) -> io::Result<Option<ExitStatus>>;
+    fn wait_child_exit(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>>;
+}
+
+struct ViewerChildRuntime<'a> {
+    child: &'a mut OwnedChild,
+}
+
+impl StartupRuntime for ViewerChildRuntime<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn poll_child_exit(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn wait_child_exit(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        self.child.wait_timeout(timeout)
+    }
+}
+
+fn viewer_exited_error(status: ExitStatus) -> String {
+    format!("Rerun exited before opening the original source: {status}")
+}
+
+fn await_viewer_startup(
+    policy: RetryPolicy,
+    cancellation: Cancellation<'_>,
+    runtime: &mut impl StartupRuntime,
+    mut attempt: impl FnMut() -> StartupAttempt,
+) -> Result<(), String> {
+    let mut schedule = RetrySchedule::new(policy, runtime.now());
+    let mut diagnostics = StartupDiagnostics::default();
+    loop {
+        cancellation.check()?;
+        if let Some(status) = runtime
+            .poll_child_exit()
+            .map_err(|error| format!("Cannot inspect Rerun startup: {error}"))?
+        {
+            return Err(viewer_exited_error(status));
+        }
+        if diagnostics.record(attempt()) {
+            return Ok(());
+        }
+        cancellation.check()?;
+        let Some(delay) = schedule.next_delay(runtime.now()) else {
+            return Err(diagnostics.timeout_message());
+        };
+        if let Some(status) = runtime
+            .wait_child_exit(delay)
+            .map_err(|error| format!("Cannot inspect Rerun startup: {error}"))?
+        {
+            return Err(viewer_exited_error(status));
+        }
+    }
+}
+
+struct ViewerStartup {
+    endpoint: String,
+    source_id: String,
+    expects_timeline: bool,
+    connection: Option<ViewerConnection>,
+}
+
+impl ViewerStartup {
+    fn attempt(&mut self) -> StartupAttempt {
+        if self.connection.is_none() {
+            match ViewerConnection::connect(&self.endpoint) {
+                Ok(connection) => self.connection = Some(connection),
+                Err(error) => return StartupAttempt::ConnectionFailed(error),
+            }
+        }
+        let Some(viewer) = self.connection.as_mut() else {
+            return StartupAttempt::StateFailed(ControlError::Source(
+                "viewer connection is unavailable".to_owned(),
+            ));
+        };
+        match viewer.state() {
+            Ok(state) => {
+                let Some(recording) = source_recording(&state, &self.source_id) else {
+                    return StartupAttempt::Pending;
+                };
+                if !self.expects_timeline || sensor_timeline_range(recording).is_some() {
+                    StartupAttempt::Ready
+                } else {
+                    StartupAttempt::SourceLoading
+                }
+            }
+            Err(error) => {
+                self.connection = None;
+                StartupAttempt::StateFailed(error)
+            }
+        }
+    }
+}
+
 pub(crate) fn open_viewer(
     input: &Path,
     application: &Path,
@@ -261,53 +414,23 @@ pub(crate) fn open_viewer(
     }
     let mut child = OwnedChild::spawn(&mut command)
         .map_err(|error| format!("Cannot open independent Rerun viewer: {error}"))?;
-    let endpoint = format!("http://127.0.0.1:{port}");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut connection = None;
-    let mut source_seen = false;
-    let ready = loop {
-        if let Err(error) = cancellation.check() {
-            break Err(error);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                break Err(format!(
-                    "Rerun exited before opening the original source: {status}"
-                ));
-            }
-            Ok(None) => {}
-            Err(error) => break Err(format!("Cannot inspect Rerun startup: {error}")),
-        }
-        if connection.is_none() {
-            connection = ViewerConnection::connect(&endpoint).ok();
-        }
-        if let Some(viewer) = connection.as_mut() {
-            match viewer.state() {
-                Ok(state) => {
-                    if let Some(recording) = source_recording(&state, &source_id) {
-                        source_seen = true;
-                        if !expects_timeline || sensor_timeline_range(recording).is_some() {
-                            break Ok(());
-                        }
-                    }
-                }
-                Err(_) => connection = None,
-            }
-        }
-        if Instant::now() >= deadline {
-            break Err(if source_seen {
-                "Rerun opened the source but did not acknowledge any sensor-time event or trigger rows within its startup deadline. The recording is not reported as loaded.".to_owned()
-            } else {
-                "Rerun did not acknowledge the original source within its startup deadline. No event-view or playback-link success is claimed.".to_owned()
-            });
-        }
-        std::thread::sleep(Duration::from_millis(25));
+    let mut startup = ViewerStartup {
+        endpoint: format!("http://127.0.0.1:{port}"),
+        source_id,
+        expects_timeline,
+        connection: None,
+    };
+    let ready = {
+        let mut runtime = ViewerChildRuntime { child: &mut child };
+        await_viewer_startup(VIEWER_STARTUP_RETRY, cancellation, &mut runtime, || {
+            startup.attempt()
+        })
     };
     if let Err(error) = ready {
         child.terminate();
         return Err(error);
     }
-    if let Some(mut viewer) = connection
+    if let Some(mut viewer) = startup.connection
         && let Err(error) = viewer.seek_source_start_when_ready(input, coverage.start_us)
     {
         child.terminate();
@@ -349,4 +472,260 @@ pub(crate) fn run_to_rrd_with_cancellation(
         stream_source_while_with_cancellation(input, rec, coverage, cancellation, || true)?;
     reservation.commit().map_err(|error| error.to_string())?;
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        collections::VecDeque,
+        os::unix::process::ExitStatusExt,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    struct FakeStartupRuntime {
+        now: Instant,
+        waits: Vec<Duration>,
+        poll_results: VecDeque<io::Result<Option<ExitStatus>>>,
+        wait_results: VecDeque<io::Result<Option<ExitStatus>>>,
+    }
+
+    impl FakeStartupRuntime {
+        fn new() -> Self {
+            Self {
+                now: Instant::now(),
+                waits: Vec::new(),
+                poll_results: VecDeque::new(),
+                wait_results: VecDeque::new(),
+            }
+        }
+    }
+
+    impl StartupRuntime for FakeStartupRuntime {
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        fn poll_child_exit(&mut self) -> io::Result<Option<ExitStatus>> {
+            self.poll_results.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn wait_child_exit(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+            self.waits.push(timeout);
+            let result = self.wait_results.pop_front().unwrap_or(Ok(None));
+            if matches!(&result, Ok(None)) {
+                self.now += timeout;
+            }
+            result
+        }
+    }
+
+    fn startup_policy(budget_ms: u64) -> RetryPolicy {
+        RetryPolicy::new(
+            Duration::from_millis(budget_ms),
+            Duration::from_millis(25),
+            Duration::from_millis(100),
+        )
+    }
+
+    fn exit_status(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
+    #[test]
+    fn viewer_startup_timeout_records_typed_connection_and_state_errors() {
+        let mut runtime = FakeStartupRuntime::new();
+        let mut attempts = 0;
+        let result = await_viewer_startup(
+            startup_policy(120),
+            Cancellation::none(),
+            &mut runtime,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    StartupAttempt::ConnectionFailed(ControlError::InvalidEndpoint)
+                } else {
+                    StartupAttempt::StateFailed(ControlError::Rpc(tonic::Status::unavailable(
+                        "starting",
+                    )))
+                }
+            },
+        );
+        let error = result.expect_err("viewer startup must time out");
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            runtime.waits,
+            vec![
+                Duration::from_millis(25),
+                Duration::from_millis(50),
+                Duration::from_millis(45),
+            ]
+        );
+        assert!(error.contains(
+            "Rerun did not acknowledge the original source within its startup deadline."
+        ));
+        assert!(error.contains(
+            "Last connection error: Playback requires an explicit HTTP loopback endpoint and port."
+        ));
+        assert!(error.contains("Last state error: Rerun playback request failed:"));
+        assert!(error.contains("starting"));
+    }
+
+    #[test]
+    fn viewer_startup_timeout_distinguishes_loading_source_from_missing_source() {
+        let mut runtime = FakeStartupRuntime::new();
+        let mut attempts = 0;
+        let result = await_viewer_startup(
+            startup_policy(50),
+            Cancellation::none(),
+            &mut runtime,
+            || {
+                attempts += 1;
+                StartupAttempt::SourceLoading
+            },
+        );
+        let error = result.expect_err("loading source must time out");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            runtime.waits,
+            vec![Duration::from_millis(25), Duration::from_millis(25)]
+        );
+        assert!(error.contains(
+            "Rerun opened the source but did not acknowledge any sensor-time event or trigger rows within its startup deadline."
+        ));
+        assert!(error.contains("Last connection error: none. Last state error: none."));
+    }
+
+    #[test]
+    fn viewer_startup_waits_on_backoff_schedule_until_ready() {
+        let mut runtime = FakeStartupRuntime::new();
+        let mut attempts = 0;
+        let result = await_viewer_startup(
+            startup_policy(1_000),
+            Cancellation::none(),
+            &mut runtime,
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => StartupAttempt::ConnectionFailed(ControlError::InvalidEndpoint),
+                    2 => StartupAttempt::Pending,
+                    _ => StartupAttempt::Ready,
+                }
+            },
+        );
+        result.expect("viewer startup becomes ready");
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            runtime.waits,
+            vec![Duration::from_millis(25), Duration::from_millis(50)]
+        );
+    }
+
+    #[test]
+    fn viewer_startup_cancellation_stops_before_retry_and_wait() {
+        let flag = AtomicBool::new(false);
+        let mut runtime = FakeStartupRuntime::new();
+        let mut attempts = 0;
+        let result = await_viewer_startup(
+            startup_policy(1_000),
+            Cancellation::from_flag(&flag),
+            &mut runtime,
+            || {
+                attempts += 1;
+                flag.store(true, Ordering::SeqCst);
+                StartupAttempt::ConnectionFailed(ControlError::InvalidEndpoint)
+            },
+        );
+        assert_eq!(
+            result.expect_err("cancellation stops startup"),
+            "export cancelled by Ctrl-C; incomplete output will be removed"
+        );
+        assert_eq!(attempts, 1);
+        assert!(runtime.waits.is_empty());
+
+        let pre_cancelled = AtomicBool::new(true);
+        let mut runtime = FakeStartupRuntime::new();
+        let mut attempts = 0;
+        let result = await_viewer_startup(
+            startup_policy(1_000),
+            Cancellation::from_flag(&pre_cancelled),
+            &mut runtime,
+            || {
+                attempts += 1;
+                StartupAttempt::Ready
+            },
+        );
+        assert_eq!(
+            result.expect_err("pre-cancelled startup returns cancellation"),
+            "export cancelled by Ctrl-C; incomplete output will be removed"
+        );
+        assert_eq!(attempts, 0);
+        assert!(runtime.waits.is_empty());
+    }
+
+    #[test]
+    fn viewer_startup_reports_child_exit_before_attempt_and_during_wait() {
+        let mut runtime = FakeStartupRuntime::new();
+        runtime.poll_results.push_back(Ok(Some(exit_status(7))));
+        let mut attempts = 0;
+        let result = await_viewer_startup(
+            startup_policy(1_000),
+            Cancellation::none(),
+            &mut runtime,
+            || {
+                attempts += 1;
+                StartupAttempt::Ready
+            },
+        );
+        assert_eq!(
+            result.expect_err("exited child fails startup"),
+            "Rerun exited before opening the original source: exit status: 7"
+        );
+        assert_eq!(attempts, 0);
+
+        let mut runtime = FakeStartupRuntime::new();
+        runtime.wait_results.push_back(Ok(Some(exit_status(9))));
+        let mut attempts = 0;
+        let result = await_viewer_startup(
+            startup_policy(1_000),
+            Cancellation::none(),
+            &mut runtime,
+            || {
+                attempts += 1;
+                StartupAttempt::ConnectionFailed(ControlError::InvalidEndpoint)
+            },
+        );
+        assert_eq!(
+            result.expect_err("child exit during wait fails startup"),
+            "Rerun exited before opening the original source: exit status: 9"
+        );
+        assert_eq!(attempts, 1);
+        assert_eq!(runtime.waits, vec![Duration::from_millis(25)]);
+    }
+
+    #[test]
+    fn owned_child_wait_timeout_notifies_on_process_exit() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 7"]);
+        let mut child = OwnedChild::spawn(&mut command).expect("spawn child fixture");
+        let status = child
+            .wait_timeout(Duration::from_secs(5))
+            .expect("watch child exit")
+            .expect("child exits");
+        assert_eq!(status.code(), Some(7));
+    }
+
+    #[test]
+    fn owned_child_wait_timeout_returns_without_blocking_for_running_child() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sleep 30"]);
+        let mut child = OwnedChild::spawn(&mut command).expect("spawn child fixture");
+        assert_eq!(
+            child
+                .wait_timeout(Duration::ZERO)
+                .expect("zero-timeout poll succeeds"),
+            None
+        );
+        child.terminate();
+    }
 }

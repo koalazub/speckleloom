@@ -6,6 +6,7 @@ use super::{
 };
 use crate::process_supervisor::Supervisor;
 use std::{
+    fmt,
     io::{self, Read, Write},
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -13,7 +14,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -23,17 +24,186 @@ use std::{
 };
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+const ACCEPT_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(10);
+const ACCEPT_RETRY_MAXIMUM_DELAY: Duration = Duration::from_millis(500);
 pub(super) const BRIDGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct BridgeWaker(thread::Thread);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BridgeWakeOutcome {
+    Changed(u64),
+    TimedOut,
+    Closed,
+}
+
+#[derive(Default)]
+struct BridgeWakeState {
+    generation: u64,
+    closed: bool,
+}
+
+struct BridgeWake {
+    state: Mutex<BridgeWakeState>,
+    changed: Condvar,
+}
+
+impl BridgeWake {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BridgeWakeState::default()),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        lock_unpoisoned(&self.state).generation
+    }
+
+    fn notify(&self) {
+        let mut state = lock_unpoisoned(&self.state);
+        if state.closed {
+            return;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn close(&self) {
+        let mut state = lock_unpoisoned(&self.state);
+        state.closed = true;
+        state.generation = state.generation.wrapping_add(1);
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    fn wait_since(&self, observed: u64, deadline: Option<Instant>) -> BridgeWakeOutcome {
+        let mut state = lock_unpoisoned(&self.state);
+        loop {
+            if state.closed {
+                return BridgeWakeOutcome::Closed;
+            }
+            if state.generation != observed {
+                return BridgeWakeOutcome::Changed(state.generation);
+            }
+            let Some(deadline) = deadline else {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return BridgeWakeOutcome::TimedOut;
+            }
+            let (next, result) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if result.timed_out() {
+                if state.closed {
+                    return BridgeWakeOutcome::Closed;
+                }
+                if state.generation != observed {
+                    return BridgeWakeOutcome::Changed(state.generation);
+                }
+                return BridgeWakeOutcome::TimedOut;
+            }
+        }
+    }
+
+    fn wait_closed(&self, timeout: Duration) -> bool {
+        let mut state = lock_unpoisoned(&self.state);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if state.closed {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+        }
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct BridgeWaker(Arc<BridgeWake>);
 
 impl std::task::Wake for BridgeWaker {
     fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        self.0.notify();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
+        self.0.notify();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BridgeWorkerFault {
+    ConnectionSpawn {
+        kind: io::ErrorKind,
+        message: String,
+    },
+    ListenerAccept {
+        kind: io::ErrorKind,
+        message: String,
+    },
+}
+
+impl BridgeWorkerFault {
+    fn connection_spawn(error: &io::Error) -> Self {
+        Self::ConnectionSpawn {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+
+    fn listener_accept(error: &io::Error) -> Self {
+        Self::ListenerAccept {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for BridgeWorkerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConnectionSpawn { kind, message } => {
+                write!(f, "connection worker failed to start ({kind:?}): {message}")
+            }
+            Self::ListenerAccept { kind, message } => {
+                write!(f, "listener accept failed ({kind:?}): {message}")
+            }
+        }
+    }
+}
+
+fn latch_worker_fault(faults: &Mutex<Option<BridgeWorkerFault>>, fault: BridgeWorkerFault) {
+    let changed = {
+        let mut current = lock_unpoisoned(faults);
+        if current.as_ref() == Some(&fault) {
+            false
+        } else {
+            *current = Some(fault.clone());
+            true
+        }
+    };
+    if changed {
+        eprintln!("agent bridge worker failure: {fault}");
     }
 }
 
@@ -82,7 +252,9 @@ pub(crate) struct AgentBridge {
     socket_path: PathBuf,
     socket_identity: SocketIdentity,
     stop: Arc<AtomicBool>,
-    harvest_thread: thread::Thread,
+    wake: Arc<BridgeWake>,
+    shutdown: Arc<BridgeWake>,
+    faults: Arc<Mutex<Option<BridgeWorkerFault>>>,
     workers: BridgeWorkers,
 }
 
@@ -98,12 +270,23 @@ impl AgentBridge {
         let socket_identity = SocketIdentity::from_path(&socket_path);
         let state = Arc::new(Mutex::new(BridgeState::with_first_sequence_one()));
         let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(BridgeWake::new());
+        let shutdown = Arc::new(BridgeWake::new());
+        let faults = Arc::new(Mutex::new(None));
         let harvest_state = Arc::clone(&state);
         let harvest_stop = Arc::clone(&stop);
+        let harvest_wake = Arc::clone(&wake);
         let harvest_supervisor = supervisor.clone();
         let harvest_thread = thread::Builder::new()
             .name("agent-bridge-harvest".to_owned())
-            .spawn(move || harvest_loop(harvest_supervisor, harvest_state, harvest_stop));
+            .spawn(move || {
+                harvest_loop(
+                    harvest_supervisor,
+                    harvest_state,
+                    harvest_stop,
+                    harvest_wake,
+                )
+            });
         let harvest_thread = match harvest_thread {
             Ok(handle) => handle,
             Err(error) => {
@@ -111,17 +294,27 @@ impl AgentBridge {
                 return Err(error);
             }
         };
-        let harvest_wake = harvest_thread.thread().clone();
         let listener_state = Arc::clone(&state);
         let listener_stop = Arc::clone(&stop);
+        let listener_shutdown = Arc::clone(&shutdown);
+        let listener_faults = Arc::clone(&faults);
         let listener_thread = thread::Builder::new()
             .name("agent-bridge-listener".to_owned())
-            .spawn(move || listener_loop(listener, listener_state, commands, listener_stop));
+            .spawn(move || {
+                listener_loop(
+                    listener,
+                    listener_state,
+                    commands,
+                    listener_stop,
+                    listener_shutdown,
+                    listener_faults,
+                )
+            });
         let listener_thread = match listener_thread {
             Ok(handle) => handle,
             Err(error) => {
                 stop.store(true, Ordering::SeqCst);
-                harvest_wake.unpark();
+                wake.close();
                 let _ = harvest_thread.join();
                 remove_created_socket(&socket_path, socket_identity);
                 return Err(error);
@@ -132,7 +325,9 @@ impl AgentBridge {
             socket_path,
             socket_identity,
             stop,
-            harvest_thread: harvest_wake,
+            wake,
+            shutdown,
+            faults,
             workers: BridgeWorkers::Running {
                 harvest: harvest_thread,
                 listener: listener_thread,
@@ -154,19 +349,24 @@ impl AgentBridge {
             state.set_harvest(discovery, paint)
         };
         if changed {
-            self.harvest_thread.unpark();
+            self.wake.notify();
         }
     }
 
     fn request_shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.harvest_thread.unpark();
+        self.wake.close();
+        self.shutdown.close();
         let _ = UnixStream::connect(&self.socket_path);
         if let BridgeWorkers::Running { harvest, listener } =
             std::mem::replace(&mut self.workers, BridgeWorkers::Stopped)
         {
             let _ = listener.join();
             let _ = harvest.join();
+        }
+        let fault = lock_unpoisoned(&self.faults).clone();
+        if let Some(fault) = fault {
+            eprintln!("agent bridge stopped with latched worker failure: {fault}");
         }
         remove_created_socket(&self.socket_path, self.socket_identity);
     }
@@ -260,55 +460,163 @@ fn latest_envelope(state: &Mutex<BridgeState>) -> Option<BridgeSnapshotEnvelope>
     lock_state(state).latest_envelope(now)
 }
 
-fn harvest_loop(supervisor: Supervisor, state: Arc<Mutex<BridgeState>>, stop: Arc<AtomicBool>) {
+struct HarvestSchedule {
+    interval: Duration,
+    next_publish_at: Instant,
+    dirty: bool,
+}
+
+impl HarvestSchedule {
+    fn new(now: Instant, interval: Duration) -> Self {
+        Self {
+            interval,
+            next_publish_at: now + interval,
+            dirty: false,
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    fn observe_harvest_dirty(&mut self, dirty: bool) {
+        if dirty {
+            self.mark_dirty();
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.dirty.then_some(self.next_publish_at)
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.dirty && now >= self.next_publish_at
+    }
+
+    fn published(&mut self, now: Instant) {
+        self.dirty = false;
+        self.next_publish_at = now + self.interval;
+    }
+}
+
+fn harvest_loop(
+    supervisor: Supervisor,
+    state: Arc<Mutex<BridgeState>>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<BridgeWake>,
+) {
     let subscription = supervisor.subscribe();
-    let waker = Waker::from(Arc::new(BridgeWaker(thread::current())));
+    let waker = Waker::from(Arc::new(BridgeWaker(Arc::clone(&wake))));
+    let mut context = Context::from_waker(&waker);
+    let mut changed = Box::pin(subscription.changed());
+    let mut subscription_closed = false;
+    loop {
+        match changed.as_mut().poll(&mut context) {
+            Poll::Ready(true) => changed = Box::pin(subscription.changed()),
+            Poll::Ready(false) => {
+                subscription_closed = true;
+                break;
+            }
+            Poll::Pending => break,
+        }
+    }
     publish_snapshot(&supervisor, &state);
-    let mut next_publish_at = Instant::now() + PUBLISH_INTERVAL;
-    let mut dirty = false;
-    'outer: while !stop.load(Ordering::SeqCst) {
-        let mut changed = std::pin::pin!(subscription.changed());
-        let mut changed_ready = false;
-        let mut subscription_closed = false;
+    let mut schedule = HarvestSchedule::new(Instant::now(), PUBLISH_INTERVAL);
+    while !stop.load(Ordering::SeqCst) && !subscription_closed {
+        let observed = wake.generation();
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        schedule.observe_harvest_dirty(lock_state(&state).harvest_dirty());
         loop {
-            if stop.load(Ordering::SeqCst) {
-                break 'outer;
-            }
-            if lock_state(&state).harvest_dirty() {
-                dirty = true;
-            }
-            if !changed_ready {
-                let mut context = Context::from_waker(&waker);
-                match changed.as_mut().poll(&mut context) {
-                    Poll::Ready(true) => {
-                        changed_ready = true;
-                        dirty = true;
-                    }
-                    Poll::Ready(false) => {
-                        changed_ready = true;
-                        subscription_closed = true;
-                    }
-                    Poll::Pending => {}
+            match changed.as_mut().poll(&mut context) {
+                Poll::Ready(true) => {
+                    schedule.mark_dirty();
+                    changed = Box::pin(subscription.changed());
                 }
-            }
-            let now = Instant::now();
-            if dirty && now >= next_publish_at {
-                publish_snapshot(&supervisor, &state);
-                dirty = false;
-                next_publish_at = Instant::now() + PUBLISH_INTERVAL;
-                break;
-            }
-            if subscription_closed {
-                break 'outer;
-            }
-            if dirty {
-                thread::park_timeout(next_publish_at.saturating_duration_since(now));
-            } else if changed_ready {
-                break;
-            } else {
-                thread::park();
+                Poll::Ready(false) => {
+                    subscription_closed = true;
+                    break;
+                }
+                Poll::Pending => break,
             }
         }
+        if subscription_closed {
+            break;
+        }
+        if schedule.due(Instant::now()) {
+            publish_snapshot(&supervisor, &state);
+            schedule.published(Instant::now());
+            continue;
+        }
+        match wake.wait_since(observed, schedule.deadline()) {
+            BridgeWakeOutcome::Closed => break,
+            BridgeWakeOutcome::TimedOut | BridgeWakeOutcome::Changed(_) => {}
+        }
+    }
+}
+
+trait ConnectionAccept {
+    fn accept_connection(&self) -> io::Result<UnixStream>;
+}
+
+impl ConnectionAccept for UnixListener {
+    fn accept_connection(&self) -> io::Result<UnixStream> {
+        self.accept().map(|(stream, _)| stream)
+    }
+}
+
+trait ConnectionSpawner {
+    fn spawn_connection(
+        &mut self,
+        stream: UnixStream,
+        state: Arc<Mutex<BridgeState>>,
+        commands: BridgeCommandQueue,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<()>;
+}
+
+struct ThreadConnectionSpawner;
+
+impl ConnectionSpawner for ThreadConnectionSpawner {
+    fn spawn_connection(
+        &mut self,
+        stream: UnixStream,
+        state: Arc<Mutex<BridgeState>>,
+        commands: BridgeCommandQueue,
+        stop: Arc<AtomicBool>,
+    ) -> io::Result<()> {
+        thread::Builder::new()
+            .name("agent-bridge-connection".to_owned())
+            .spawn(move || handle_connection(stream, state, commands, stop))
+            .map(|_handle| ())
+    }
+}
+
+struct AcceptBackoff {
+    initial_delay: Duration,
+    next_delay: Duration,
+    maximum_delay: Duration,
+}
+
+impl AcceptBackoff {
+    fn new(initial_delay: Duration, maximum_delay: Duration) -> Self {
+        let initial_delay = initial_delay.min(maximum_delay);
+        Self {
+            initial_delay,
+            next_delay: initial_delay,
+            maximum_delay,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next_delay = self.initial_delay;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next_delay;
+        self.next_delay = self.next_delay.saturating_mul(2).min(self.maximum_delay);
+        delay
     }
 }
 
@@ -317,33 +625,60 @@ fn listener_loop(
     state: Arc<Mutex<BridgeState>>,
     commands: BridgeCommandQueue,
     stop: Arc<AtomicBool>,
+    shutdown: Arc<BridgeWake>,
+    faults: Arc<Mutex<Option<BridgeWorkerFault>>>,
 ) {
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _address)) => {
+    let mut spawner = ThreadConnectionSpawner;
+    run_listener_loop(
+        &listener,
+        state,
+        commands,
+        stop,
+        shutdown,
+        faults,
+        &mut spawner,
+    );
+}
+
+fn run_listener_loop(
+    listener: &impl ConnectionAccept,
+    state: Arc<Mutex<BridgeState>>,
+    commands: BridgeCommandQueue,
+    stop: Arc<AtomicBool>,
+    shutdown: Arc<BridgeWake>,
+    faults: Arc<Mutex<Option<BridgeWorkerFault>>>,
+    spawner: &mut impl ConnectionSpawner,
+) {
+    let mut backoff = AcceptBackoff::new(ACCEPT_RETRY_INITIAL_DELAY, ACCEPT_RETRY_MAXIMUM_DELAY);
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match listener.accept_connection() {
+            Ok(stream) => {
+                backoff.reset();
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let connection_state = Arc::clone(&state);
-                let connection_commands = commands.clone();
-                let connection_stop = Arc::clone(&stop);
-                let _ = thread::Builder::new()
-                    .name("agent-bridge-connection".to_owned())
-                    .spawn(move || {
-                        handle_connection(
-                            stream,
-                            connection_state,
-                            connection_commands,
-                            connection_stop,
-                        )
-                    });
+                if let Err(error) = spawner.spawn_connection(
+                    stream,
+                    Arc::clone(&state),
+                    commands.clone(),
+                    Arc::clone(&stop),
+                ) {
+                    latch_worker_fault(&faults, BridgeWorkerFault::connection_spawn(&error));
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => {
+            Err(error) => {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                thread::park_timeout(Duration::from_millis(10));
+                latch_worker_fault(&faults, BridgeWorkerFault::listener_accept(&error));
+                let delay = backoff.next_delay();
+                if shutdown.wait_closed(delay) || stop.load(Ordering::SeqCst) {
+                    break;
+                }
             }
         }
     }
@@ -508,7 +843,67 @@ fn remove_created_socket(path: &Path, identity: SocketIdentity) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Cursor, path::PathBuf};
+    use std::{
+        io::Cursor,
+        path::PathBuf,
+        sync::{Barrier, atomic::AtomicUsize},
+    };
+
+    struct FailingListener {
+        calls: AtomicUsize,
+    }
+
+    impl ConnectionAccept for FailingListener {
+        fn accept_connection(&self) -> io::Result<UnixStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(io::Error::other("listener failure"))
+        }
+    }
+
+    struct OnceListener {
+        calls: AtomicUsize,
+    }
+
+    impl ConnectionAccept for OnceListener {
+        fn accept_connection(&self) -> io::Result<UnixStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(UnixStream::pair().expect("socket pair").0)
+        }
+    }
+
+    struct UnusedSpawner;
+
+    impl ConnectionSpawner for UnusedSpawner {
+        fn spawn_connection(
+            &mut self,
+            _stream: UnixStream,
+            _state: Arc<Mutex<BridgeState>>,
+            _commands: BridgeCommandQueue,
+            _stop: Arc<AtomicBool>,
+        ) -> io::Result<()> {
+            panic!("connection spawn must not be called");
+        }
+    }
+
+    struct FailingSpawner {
+        stop: Arc<AtomicBool>,
+        calls: AtomicUsize,
+    }
+
+    impl ConnectionSpawner for FailingSpawner {
+        fn spawn_connection(
+            &mut self,
+            stream: UnixStream,
+            _state: Arc<Mutex<BridgeState>>,
+            _commands: BridgeCommandQueue,
+            _stop: Arc<AtomicBool>,
+        ) -> io::Result<()> {
+            drop(stream);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.stop.store(true, Ordering::SeqCst);
+            Err(io::Error::other("thread spawn failed"))
+        }
+    }
 
     #[test]
     fn read_frame_rejects_payloads_over_the_bridge_bound() {
@@ -535,5 +930,159 @@ mod tests {
             Some(PathBuf::from("bridge-dir").join("bridge.sock"))
         );
         assert_eq!(resolve_socket_path(None, None), None);
+    }
+
+    #[test]
+    fn bridge_wake_waits_are_latch_and_timeout_driven() {
+        let wake = BridgeWake::new();
+        let observed = wake.generation();
+        assert_eq!(
+            wake.wait_since(observed, Some(Instant::now())),
+            BridgeWakeOutcome::TimedOut
+        );
+        wake.notify();
+        assert_eq!(
+            wake.wait_since(observed, None),
+            BridgeWakeOutcome::Changed(observed + 1)
+        );
+        let current = wake.generation();
+        wake.close();
+        assert_eq!(wake.wait_since(current, None), BridgeWakeOutcome::Closed);
+        assert!(wake.wait_closed(Duration::ZERO));
+    }
+
+    #[test]
+    fn bridge_wake_thread_wait_returns_on_notify_and_close() {
+        let wake = Arc::new(BridgeWake::new());
+        let observed = wake.generation();
+        let barrier = Arc::new(Barrier::new(2));
+        let waiter_wake = Arc::clone(&wake);
+        let waiter_barrier = Arc::clone(&barrier);
+        let waiter = thread::spawn(move || {
+            waiter_barrier.wait();
+            waiter_wake.wait_since(observed, None)
+        });
+        barrier.wait();
+        wake.notify();
+        assert_eq!(
+            waiter.join().expect("notify waiter thread"),
+            BridgeWakeOutcome::Changed(observed + 1)
+        );
+        let current = wake.generation();
+        let barrier = Arc::new(Barrier::new(2));
+        let waiter_wake = Arc::clone(&wake);
+        let waiter_barrier = Arc::clone(&barrier);
+        let waiter = thread::spawn(move || {
+            waiter_barrier.wait();
+            waiter_wake.wait_since(current, None)
+        });
+        barrier.wait();
+        wake.close();
+        assert_eq!(
+            waiter.join().expect("close waiter thread"),
+            BridgeWakeOutcome::Closed
+        );
+    }
+
+    #[test]
+    fn harvest_schedule_coalesces_bursts_and_enforces_bounded_interval() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(100);
+        let mut schedule = HarvestSchedule::new(start, interval);
+        assert_eq!(schedule.deadline(), None);
+        schedule.mark_dirty();
+        assert_eq!(schedule.deadline(), Some(start + interval));
+        assert!(!schedule.due(start + Duration::from_millis(99)));
+        schedule.mark_dirty();
+        assert!(!schedule.due(start + Duration::from_millis(99)));
+        assert!(schedule.due(start + interval));
+        schedule.published(start + interval);
+        assert_eq!(schedule.deadline(), None);
+        assert!(!schedule.due(start + interval));
+        schedule.observe_harvest_dirty(true);
+        assert!(!schedule.due(start + Duration::from_millis(150)));
+        assert_eq!(
+            schedule.deadline(),
+            Some(start + Duration::from_millis(200))
+        );
+        assert!(schedule.due(start + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn accept_backoff_grows_to_cap_and_resets() {
+        let mut backoff = AcceptBackoff::new(Duration::from_millis(10), Duration::from_millis(50));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(10));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(20));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(40));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(50));
+        assert_eq!(backoff.next_delay(), Duration::from_millis(50));
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn listener_accept_failure_uses_shutdown_wake_without_polling() {
+        let listener = FailingListener {
+            calls: AtomicUsize::new(0),
+        };
+        let wake = Arc::new(BridgeWake::new());
+        wake.close();
+        let faults = Arc::new(Mutex::new(None));
+        run_listener_loop(
+            &listener,
+            Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
+            BridgeCommandQueue::new(),
+            Arc::new(AtomicBool::new(false)),
+            wake,
+            Arc::clone(&faults),
+            &mut UnusedSpawner,
+        );
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
+        let fault = faults
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("listener failure is latched");
+        assert!(matches!(
+            fault,
+            BridgeWorkerFault::ListenerAccept { ref message, .. }
+                if message == "listener failure"
+        ));
+    }
+
+    #[test]
+    fn listener_connection_spawn_failure_is_latched() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = OnceListener {
+            calls: AtomicUsize::new(0),
+        };
+        let mut spawner = FailingSpawner {
+            stop: Arc::clone(&stop),
+            calls: AtomicUsize::new(0),
+        };
+        let faults = Arc::new(Mutex::new(None));
+        run_listener_loop(
+            &listener,
+            Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
+            BridgeCommandQueue::new(),
+            Arc::clone(&stop),
+            Arc::new(BridgeWake::new()),
+            Arc::clone(&faults),
+            &mut spawner,
+        );
+        assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(spawner.calls.load(Ordering::SeqCst), 1);
+        let fault = faults
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("connection spawn failure is latched");
+        assert_eq!(
+            fault,
+            BridgeWorkerFault::ConnectionSpawn {
+                kind: io::ErrorKind::Other,
+                message: "thread spawn failed".to_owned(),
+            }
+        );
     }
 }

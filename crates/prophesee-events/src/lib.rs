@@ -16,6 +16,7 @@ mod process;
 pub mod provenance;
 pub mod raw_evt3;
 pub mod replay_index;
+mod retry;
 mod rrd_output;
 pub mod signals;
 pub mod signals_view;

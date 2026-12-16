@@ -1916,9 +1916,51 @@ mod tests {
         io::{Read, Write},
         os::unix::net::UnixStream,
         sync::Arc,
+        task::{Context, Poll, Waker},
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
+
+    struct ThreadWaker(thread::Thread);
+
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    fn take_next_when_available(
+        queue: &BridgeCommandQueue,
+    ) -> Option<super::command_queue::BridgeQueuedCommand> {
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if queue.is_closed() {
+                return None;
+            }
+            let generation = queue.generation();
+            if let Some(queued) = queue.take_next() {
+                return Some(queued);
+            }
+            let mut wait = std::pin::pin!(queue.wait_since(generation));
+            match wait.as_mut().poll(&mut context) {
+                Poll::Ready(()) => {}
+                Poll::Pending => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "timed out waiting for a bridge command"
+                    );
+                    thread::park_timeout(remaining);
+                }
+            }
+        }
+    }
 
     fn sample_diagnostics() -> Diagnostics {
         Diagnostics {
@@ -2166,15 +2208,11 @@ mod tests {
         let receiver = queue.enqueue(BridgeCommand::PausePreview);
         let executor_queue = queue.clone();
         let executor = thread::spawn(move || {
-            for _ in 0..1_000 {
-                if let Some(queued) = executor_queue.take_next() {
-                    assert_eq!(queued.command, BridgeCommand::PausePreview);
-                    queued.complete(true, "executed".to_owned());
-                    return;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            panic!("executor did not receive a command");
+            let queued = executor_queue
+                .take_next()
+                .expect("queued command is available");
+            assert_eq!(queued.command, BridgeCommand::PausePreview);
+            queued.complete(true, "executed".to_owned());
         });
         let outcome = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         executor.join().unwrap();
@@ -2191,14 +2229,9 @@ mod tests {
         let commands = BridgeCommandQueue::new();
         let executor_queue = commands.clone();
         let executor = thread::spawn(move || {
-            for _ in 0..2_000 {
-                if let Some(queued) = executor_queue.take_next() {
-                    queued.complete(true, "executed".to_owned());
-                    return;
-                }
-                thread::sleep(Duration::from_millis(1));
-            }
-            panic!("executor did not receive a command");
+            let queued = take_next_when_available(&executor_queue)
+                .expect("executor received a bridge command");
+            queued.complete(true, "executed".to_owned());
         });
         let bridge = AgentBridge::start(supervisor, socket_path.clone(), commands).unwrap();
         assert_eq!(

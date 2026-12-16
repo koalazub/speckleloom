@@ -1,9 +1,4 @@
-use std::{
-    fmt,
-    net::IpAddr,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{fmt, net::IpAddr, path::Path, time::Duration};
 
 use re_protos::{
     common::v1alpha1::TimeType,
@@ -11,7 +6,15 @@ use re_protos::{
 };
 use tonic::transport::Uri;
 
+use crate::retry::{RetryClock, RetryPolicy, RetrySchedule, SystemRetryClock};
+
 mod client;
+
+const LOADING_RETRY: RetryPolicy = RetryPolicy::new(
+    Duration::from_secs(10),
+    Duration::from_millis(25),
+    Duration::from_millis(100),
+);
 
 pub const SENSOR_TIMELINE: &str = "sensor_time";
 pub const SENSOR_MICROSECONDS: &str = "sensor_time_us";
@@ -117,19 +120,29 @@ impl ControlError {
     }
 }
 
-fn retry_loading<T>(
-    budget: Duration,
+fn retry_loading_with_clock<T>(
+    policy: RetryPolicy,
+    clock: &mut impl RetryClock,
     mut request: impl FnMut() -> Result<T, ControlError>,
 ) -> Result<T, ControlError> {
-    let deadline = Instant::now() + budget;
+    let mut schedule = RetrySchedule::new(policy, clock.now());
     loop {
         match request() {
-            Err(error) if error.is_retryable() && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(100));
+            Err(error) if error.is_retryable() => {
+                let Some(delay) = schedule.next_delay(clock.now()) else {
+                    return Err(error);
+                };
+                clock.sleep(delay);
             }
             result => return result,
         }
     }
+}
+
+fn retry_loading<T>(
+    mut request: impl FnMut() -> Result<T, ControlError>,
+) -> Result<T, ControlError> {
+    retry_loading_with_clock(LOADING_RETRY, &mut SystemRetryClock, &mut request)
 }
 
 fn local_endpoint(raw: &str) -> Result<Uri, ControlError> {
@@ -172,7 +185,7 @@ impl ViewerConnection {
         source: &Path,
         cursor: PlaybackCursor,
     ) -> Result<(), ControlError> {
-        retry_loading(Duration::from_secs(10), || self.seek_source(source, cursor))
+        retry_loading(|| self.seek_source(source, cursor))
     }
 
     pub fn seek_source_start_when_ready(
@@ -180,7 +193,7 @@ impl ViewerConnection {
         source: &Path,
         requested_start_us: u64,
     ) -> Result<(), ControlError> {
-        retry_loading(Duration::from_secs(10), || {
+        retry_loading(|| {
             let application_id =
                 super::importer::source_application_id(source).map_err(ControlError::Source)?;
             let state = self.state()?;
@@ -273,6 +286,7 @@ impl ViewerConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn viewer_acknowledges_source_only_with_sensor_time_data() {
@@ -363,6 +377,31 @@ mod tests {
         assert!(!ControlError::Rpc(tonic::Status::unimplemented("not supported")).is_retryable());
     }
 
+    struct TestRetryClock {
+        now: Instant,
+        sleeps: Vec<Duration>,
+    }
+
+    impl TestRetryClock {
+        fn new() -> Self {
+            Self {
+                now: Instant::now(),
+                sleeps: Vec::new(),
+            }
+        }
+    }
+
+    impl RetryClock for TestRetryClock {
+        fn now(&self) -> Instant {
+            self.now
+        }
+
+        fn sleep(&mut self, duration: Duration) {
+            self.sleeps.push(duration);
+            self.now += duration;
+        }
+    }
+
     #[test]
     fn viewer_control_retries_typed_timeouts_without_retrying_wrong_source() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -374,8 +413,14 @@ mod tests {
                 .await
                 .unwrap_err()
         }));
+        let policy = RetryPolicy::new(
+            Duration::from_secs(1),
+            Duration::from_millis(25),
+            Duration::from_millis(100),
+        );
+        let mut clock = TestRetryClock::new();
         let mut attempts = 0;
-        let result = retry_loading(Duration::from_secs(1), || {
+        let result = retry_loading_with_clock(policy, &mut clock, || {
             attempts += 1;
             match timeout.take() {
                 Some(error) => Err(ControlError::Timeout(error)),
@@ -384,16 +429,58 @@ mod tests {
         });
         assert_eq!(result.unwrap(), 42);
         assert_eq!(attempts, 2);
+        assert_eq!(clock.sleeps, vec![Duration::from_millis(25)]);
         attempts = 0;
-        let result = retry_loading(Duration::from_secs(1), || {
+        let mut clock = TestRetryClock::new();
+        let result = retry_loading_with_clock(policy, &mut clock, || {
             attempts += 1;
             Err::<(), _>(ControlError::WrongSource)
         });
         assert!(matches!(result, Err(ControlError::WrongSource)));
         assert_eq!(attempts, 1);
+        assert!(clock.sleeps.is_empty());
+        let mut clock = TestRetryClock::new();
         assert!(matches!(
-            retry_loading(Duration::ZERO, || Err::<(), _>(ControlError::NotLoaded)),
+            retry_loading_with_clock(
+                RetryPolicy::new(
+                    Duration::ZERO,
+                    Duration::from_millis(25),
+                    Duration::from_millis(100),
+                ),
+                &mut clock,
+                || Err::<(), _>(ControlError::NotLoaded),
+            ),
             Err(ControlError::NotLoaded)
         ));
+        assert!(clock.sleeps.is_empty());
+    }
+
+    #[test]
+    fn viewer_control_backoff_is_bounded_by_the_retry_deadline() {
+        let policy = RetryPolicy::new(
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            Duration::from_millis(100),
+        );
+        let mut clock = TestRetryClock::new();
+        let mut attempts = 0;
+        let result = retry_loading_with_clock(policy, &mut clock, || {
+            attempts += 1;
+            Err::<(), _>(ControlError::NotLoaded)
+        });
+        assert!(matches!(result, Err(ControlError::NotLoaded)));
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            clock.sleeps,
+            vec![
+                Duration::from_millis(25),
+                Duration::from_millis(50),
+                Duration::from_millis(45),
+            ]
+        );
+        assert_eq!(
+            clock.sleeps.iter().copied().sum::<Duration>(),
+            Duration::from_millis(120)
+        );
     }
 }

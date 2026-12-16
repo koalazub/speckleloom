@@ -1,6 +1,7 @@
 use std::{
     io,
     process::{Child, Command, ExitStatus},
+    time::{Duration, Instant},
 };
 
 #[cfg(test)]
@@ -68,8 +69,87 @@ fn terminate_process_group(pid: ProcessId) {
 #[cfg(all(test, not(unix)))]
 fn terminate_process_group(_pid: ProcessId) {}
 
+struct ChildExitWatch {
+    kqueue: libc::c_int,
+}
+
+impl ChildExitWatch {
+    fn new(pid: u32) -> io::Result<Self> {
+        let kqueue = unsafe { libc::kqueue() };
+        if kqueue < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let watch = Self { kqueue };
+        let change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let result = unsafe {
+            libc::kevent(
+                watch.kqueue,
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(watch)
+    }
+
+    fn wait(&self, timeout: Duration) -> io::Result<bool> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let timeout = libc::timespec {
+                tv_sec: remaining.as_secs() as libc::time_t,
+                tv_nsec: remaining.subsec_nanos() as libc::c_long,
+            };
+            let mut event = std::mem::MaybeUninit::<libc::kevent>::zeroed();
+            let result = unsafe {
+                libc::kevent(
+                    self.kqueue,
+                    std::ptr::null(),
+                    0,
+                    event.as_mut_ptr(),
+                    1,
+                    &timeout,
+                )
+            };
+            if result >= 0 {
+                return Ok(result > 0);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+impl Drop for ChildExitWatch {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.kqueue);
+        }
+    }
+}
+
 enum ChildState {
-    Running(Child),
+    Running {
+        child: Child,
+        watch: Option<ChildExitWatch>,
+    },
     Released,
 }
 
@@ -79,16 +159,48 @@ pub(crate) struct OwnedChild {
 
 impl OwnedChild {
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
-        command.spawn().map(|child| Self {
-            state: ChildState::Running(child),
+        let mut child = command.spawn()?;
+        let watch = match ChildExitWatch::new(child.id()) {
+            Ok(watch) => Some(watch),
+            Err(error) => {
+                if child.try_wait()?.is_some() {
+                    None
+                } else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error);
+                }
+            }
+        };
+        Ok(Self {
+            state: ChildState::Running { child, watch },
         })
     }
 
     pub(crate) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         match &mut self.state {
-            ChildState::Running(child) => child.try_wait(),
+            ChildState::Running { child, .. } => child.try_wait(),
             ChildState::Released => Ok(None),
         }
+    }
+
+    pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        let ChildState::Running { child, watch } = &mut self.state else {
+            return Ok(None);
+        };
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if timeout.is_zero() {
+            return Ok(None);
+        }
+        let Some(watch) = watch.as_ref() else {
+            return Err(io::Error::other("child exit notification is unavailable"));
+        };
+        if !watch.wait(timeout)? {
+            return Ok(None);
+        }
+        child.wait().map(Some)
     }
 
     pub(crate) fn release(&mut self) {
@@ -98,7 +210,7 @@ impl OwnedChild {
 
     pub(crate) fn terminate(&mut self) {
         let previous = std::mem::replace(&mut self.state, ChildState::Released);
-        if let ChildState::Running(mut child) = previous {
+        if let ChildState::Running { mut child, .. } = previous {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -107,7 +219,7 @@ impl OwnedChild {
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        if let ChildState::Running(child) = &mut self.state {
+        if let ChildState::Running { child, .. } = &mut self.state {
             let _ = child.kill();
             let _ = child.wait();
         }
