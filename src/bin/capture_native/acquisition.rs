@@ -165,16 +165,6 @@ impl CameraReadRouter<'_> {
     }
 }
 
-pub(super) fn route_native_batch(
-    batch: &Arc<NativeBatch>,
-    session: Option<&native_rerun::NativeRerun>,
-    recorder_queue: &RecorderQueue,
-    recording: &mut RecordingRuntime,
-    bus: &OutputBus,
-) {
-    route_recorded_native_batch(batch, None, session, recorder_queue, recording, bus);
-}
-
 fn route_recorded_native_batch(
     batch: &Arc<NativeBatch>,
     membership: Option<NativeRawMembership>,
