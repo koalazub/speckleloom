@@ -1,6 +1,14 @@
+use crate::capture_protocol::Source;
+
 pub const MAX_SESSION_DIAGNOSTICS: usize = 32;
 pub const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 4096;
 pub const MAX_DIAGNOSTIC_CATEGORY_BYTES: usize = 96;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Recoverable,
+    DataIntegrity,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagnosticKind {
@@ -19,10 +27,183 @@ pub enum DiagnosticKind {
     WorkerFailure,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DiagnosticSeverity {
-    Recoverable,
-    DataIntegrity,
+impl DiagnosticKind {
+    fn from_worker_category(category: &str) -> Self {
+        match category.to_ascii_lowercase().as_str() {
+            "camera_unavailable" => Self::CameraUnavailable,
+            "camera_busy" => Self::CameraBusy,
+            "camera_permission" => Self::CameraPermissionDenied,
+            "camera_read" => Self::CameraCommunicationFailure,
+            "camera_decode" => Self::CameraDecodeFailure,
+            "camera_configuration" => Self::CameraConfigurationFailure,
+            "camera_unsupported" => Self::CameraUnsupported,
+            "camera_open" | "camera_reopen" | "camera_worker" => Self::CameraOpenFailure,
+            value
+                if value.starts_with("recording_")
+                    || matches!(value, "recording" | "recording_failure") =>
+            {
+                Self::RecordingFailure
+            }
+            value if value.starts_with("preview_") => Self::PreviewFailure,
+            value if value.starts_with("rerun_") || value.starts_with("visualization_") => {
+                Self::VisualizationFailure
+            }
+            value if value.starts_with("replay_") => Self::ReplayFailure,
+            _ => Self::WorkerFailure,
+        }
+    }
+
+    fn canonical_category(self) -> &'static str {
+        match self {
+            Self::CameraUnavailable => "camera_unavailable",
+            Self::CameraBusy => "camera_busy",
+            Self::CameraPermissionDenied => "camera_permission",
+            Self::CameraCommunicationFailure => "camera_read",
+            Self::CameraDecodeFailure => "camera_decode",
+            Self::CameraConfigurationFailure => "camera_configuration",
+            Self::CameraUnsupported => "camera_unsupported",
+            Self::CameraOpenFailure => "camera_open",
+            Self::RecordingFailure => "recording",
+            Self::PreviewFailure => "preview",
+            Self::VisualizationFailure => "visualization",
+            Self::ReplayFailure => "replay",
+            Self::WorkerFailure => "worker",
+        }
+    }
+
+    pub fn severity(self) -> DiagnosticSeverity {
+        if matches!(self, Self::RecordingFailure) {
+            DiagnosticSeverity::DataIntegrity
+        } else {
+            DiagnosticSeverity::Recoverable
+        }
+    }
+
+    pub fn can_retry_camera(self) -> bool {
+        matches!(
+            self,
+            Self::CameraUnavailable
+                | Self::CameraBusy
+                | Self::CameraPermissionDenied
+                | Self::CameraCommunicationFailure
+                | Self::CameraDecodeFailure
+                | Self::CameraConfigurationFailure
+                | Self::CameraUnsupported
+                | Self::CameraOpenFailure
+        )
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::CameraUnavailable => "No camera connected",
+            Self::CameraBusy => "Camera is in use",
+            Self::CameraPermissionDenied => "Camera access was denied",
+            Self::CameraCommunicationFailure => "Camera communication failed",
+            Self::CameraDecodeFailure => "Camera decode failed",
+            Self::CameraConfigurationFailure => "Camera configuration failed",
+            Self::CameraUnsupported => "Unsupported camera",
+            Self::CameraOpenFailure => "Unable to open the camera",
+            Self::RecordingFailure => "Recording failed",
+            Self::PreviewFailure => "Preview failed",
+            Self::VisualizationFailure => "Rerun connection failed",
+            Self::ReplayFailure => "Replay failed",
+            Self::WorkerFailure => "Capture session failed",
+        }
+    }
+
+    fn cause(self) -> &'static str {
+        match self {
+            Self::CameraUnavailable => "Neither an EVK4 nor an EVK3 HD camera was found.",
+            Self::CameraBusy => "Another application is using the camera.",
+            Self::CameraPermissionDenied => {
+                "The operating system denied access to the camera's USB device."
+            }
+            Self::CameraCommunicationFailure => {
+                "The camera returned a USB or register-communication error."
+            }
+            Self::CameraDecodeFailure => "The camera stream could not be decoded into event data.",
+            Self::CameraConfigurationFailure => {
+                "The camera rejected or failed a sensor-configuration request."
+            }
+            Self::CameraUnsupported => {
+                "The connected USB device is not a supported Prophesee camera."
+            }
+            Self::CameraOpenFailure => "The camera could not be opened.",
+            Self::RecordingFailure => {
+                "The recording could not be completed; the output may be incomplete."
+            }
+            Self::PreviewFailure => "The preview reported an error.",
+            Self::VisualizationFailure => "Rerun reported an error.",
+            Self::ReplayFailure => "Replay reported an error.",
+            Self::WorkerFailure => "The capture session stopped with an error.",
+        }
+    }
+
+    fn recovery(self) -> &'static str {
+        match self {
+            Self::CameraUnavailable => {
+                "Connect an EVK4 or EVK3 HD over USB, then retry. Synthetic preview remains available without a camera."
+            }
+            Self::CameraBusy => "Close other applications using the camera, then retry.",
+            Self::CameraPermissionDenied => {
+                "Check USB access permissions for Prophesee Capture, then retry."
+            }
+            Self::CameraCommunicationFailure => {
+                "Check the USB connection and power, then retry. Copy the details if it persists."
+            }
+            Self::CameraDecodeFailure => {
+                "Restart capture and retry the camera connection. Copy the details if it persists."
+            }
+            Self::CameraConfigurationFailure => {
+                "Reconnect the camera, then apply the settings again."
+            }
+            Self::CameraUnsupported => "Connect a supported EVK4 or EVK3 HD camera, then retry.",
+            Self::CameraOpenFailure => {
+                "Check the camera connection, then retry. Copy the details if it persists."
+            }
+            Self::RecordingFailure => {
+                "Stop capture and inspect the output before starting another recording."
+            }
+            Self::PreviewFailure => "Restart preview after checking the technical details.",
+            Self::VisualizationFailure => {
+                "Check the Rerun connection and retry it from the capture controls."
+            }
+            Self::ReplayFailure => "Check the recording and replay details before retrying.",
+            Self::WorkerFailure => "Review the technical details before retrying the session.",
+        }
+    }
+}
+
+enum TerminalOrigin {
+    Camera,
+    Replay,
+    SyntheticOrNone,
+}
+
+impl TerminalOrigin {
+    fn from_source(source: Option<Source>) -> Self {
+        match source {
+            Some(Source::Camera) => Self::Camera,
+            Some(Source::Replay) => Self::Replay,
+            Some(Source::Synthetic) | None => Self::SyntheticOrNone,
+        }
+    }
+
+    fn kind(&self) -> DiagnosticKind {
+        match self {
+            Self::Camera => DiagnosticKind::CameraOpenFailure,
+            Self::Replay => DiagnosticKind::ReplayFailure,
+            Self::SyntheticOrNone => DiagnosticKind::WorkerFailure,
+        }
+    }
+
+    fn category(self) -> &'static str {
+        match self {
+            Self::Camera => "camera_worker",
+            Self::Replay => "replay_worker",
+            Self::SyntheticOrNone => "worker_exit",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,33 +214,9 @@ pub struct SessionDiagnostic {
 }
 
 impl SessionDiagnostic {
-    pub fn from_worker(category: &str, detail: &str) -> Self {
-        let category = bounded_text(category.trim(), MAX_DIAGNOSTIC_CATEGORY_BYTES);
-        let category_key = category.to_ascii_lowercase();
-        let kind = match category_key.as_str() {
-            "camera_unavailable" => DiagnosticKind::CameraUnavailable,
-            "camera_busy" => DiagnosticKind::CameraBusy,
-            "camera_permission" => DiagnosticKind::CameraPermissionDenied,
-            "camera_read" => DiagnosticKind::CameraCommunicationFailure,
-            "camera_decode" => DiagnosticKind::CameraDecodeFailure,
-            "camera_configuration" => DiagnosticKind::CameraConfigurationFailure,
-            "camera_unsupported" => DiagnosticKind::CameraUnsupported,
-            "camera_open" | "camera_reopen" | "camera_worker" => DiagnosticKind::CameraOpenFailure,
-            value
-                if value.starts_with("recording_")
-                    || matches!(value, "recording" | "recording_failure") =>
-            {
-                DiagnosticKind::RecordingFailure
-            }
-            value if value.starts_with("preview_") => DiagnosticKind::PreviewFailure,
-            value if value.starts_with("rerun_") || value.starts_with("visualization_") => {
-                DiagnosticKind::VisualizationFailure
-            }
-            value if value.starts_with("replay_") => DiagnosticKind::ReplayFailure,
-            _ => DiagnosticKind::WorkerFailure,
-        };
+    pub fn from_kind(kind: DiagnosticKind, detail: &str) -> Self {
         Self {
-            category,
+            category: kind.canonical_category().into(),
             kind,
             detail: bounded_text(
                 plain_diagnostic_text(detail).trim(),
@@ -68,111 +225,37 @@ impl SessionDiagnostic {
         }
     }
 
-    pub fn from_terminal(source: Option<crate::capture_protocol::Source>, detail: &str) -> Self {
-        let category = match source {
-            Some(crate::capture_protocol::Source::Camera) => "camera_worker",
-            Some(crate::capture_protocol::Source::Replay) => "replay_worker",
-            Some(crate::capture_protocol::Source::Synthetic) | None => "worker_exit",
-        };
-        Self::from_worker(category, detail)
+    fn from_typed(kind: DiagnosticKind, category: String, detail: &str) -> Self {
+        let mut diagnostic = Self::from_kind(kind, detail);
+        diagnostic.category = category;
+        diagnostic
+    }
+
+    pub fn from_worker(category: &str, detail: &str) -> Self {
+        let category = bounded_text(category.trim(), MAX_DIAGNOSTIC_CATEGORY_BYTES);
+        let kind = DiagnosticKind::from_worker_category(&category);
+        Self::from_typed(kind, category, detail)
+    }
+
+    pub fn from_terminal(source: Option<Source>, detail: &str) -> Self {
+        let origin = TerminalOrigin::from_source(source);
+        Self::from_typed(origin.kind(), origin.category().into(), detail)
     }
 
     pub fn title(&self) -> &'static str {
-        match self.kind {
-            DiagnosticKind::CameraUnavailable => "No camera connected",
-            DiagnosticKind::CameraBusy => "Camera is in use",
-            DiagnosticKind::CameraPermissionDenied => "Camera access was denied",
-            DiagnosticKind::CameraCommunicationFailure => "Camera communication failed",
-            DiagnosticKind::CameraDecodeFailure => "Camera decode failed",
-            DiagnosticKind::CameraConfigurationFailure => "Camera configuration failed",
-            DiagnosticKind::CameraUnsupported => "Unsupported camera",
-            DiagnosticKind::CameraOpenFailure => "Unable to open the camera",
-            DiagnosticKind::RecordingFailure => "Recording failed",
-            DiagnosticKind::PreviewFailure => "Preview failed",
-            DiagnosticKind::VisualizationFailure => "Rerun connection failed",
-            DiagnosticKind::ReplayFailure => "Replay failed",
-            DiagnosticKind::WorkerFailure => "Capture session failed",
-        }
+        self.kind.title()
     }
 
     pub fn cause(&self) -> &'static str {
-        match self.kind {
-            DiagnosticKind::CameraUnavailable => "Neither an EVK4 nor an EVK3 HD camera was found.",
-            DiagnosticKind::CameraBusy => "Another application is using the camera.",
-            DiagnosticKind::CameraPermissionDenied => {
-                "The operating system denied access to the camera's USB device."
-            }
-            DiagnosticKind::CameraCommunicationFailure => {
-                "The camera returned a USB or register-communication error."
-            }
-            DiagnosticKind::CameraDecodeFailure => {
-                "The camera stream could not be decoded into event data."
-            }
-            DiagnosticKind::CameraConfigurationFailure => {
-                "The camera rejected or failed a sensor-configuration request."
-            }
-            DiagnosticKind::CameraUnsupported => {
-                "The connected USB device is not a supported Prophesee camera."
-            }
-            DiagnosticKind::CameraOpenFailure => "The camera could not be opened.",
-            DiagnosticKind::RecordingFailure => {
-                "The recording could not be completed; the output may be incomplete."
-            }
-            DiagnosticKind::PreviewFailure => "The preview reported an error.",
-            DiagnosticKind::VisualizationFailure => "Rerun reported an error.",
-            DiagnosticKind::ReplayFailure => "Replay reported an error.",
-            DiagnosticKind::WorkerFailure => "The capture session stopped with an error.",
-        }
+        self.kind.cause()
     }
 
     pub fn recovery(&self) -> &'static str {
-        match self.kind {
-            DiagnosticKind::CameraUnavailable => {
-                "Connect an EVK4 or EVK3 HD over USB, then retry. Synthetic preview remains available without a camera."
-            }
-            DiagnosticKind::CameraBusy => "Close other applications using the camera, then retry.",
-            DiagnosticKind::CameraPermissionDenied => {
-                "Check USB access permissions for Prophesee Capture, then retry."
-            }
-            DiagnosticKind::CameraCommunicationFailure => {
-                "Check the USB connection and power, then retry. Copy the details if it persists."
-            }
-            DiagnosticKind::CameraDecodeFailure => {
-                "Restart capture and retry the camera connection. Copy the details if it persists."
-            }
-            DiagnosticKind::CameraConfigurationFailure => {
-                "Reconnect the camera, then apply the settings again."
-            }
-            DiagnosticKind::CameraUnsupported => {
-                "Connect a supported EVK4 or EVK3 HD camera, then retry."
-            }
-            DiagnosticKind::CameraOpenFailure => {
-                "Check the camera connection, then retry. Copy the details if it persists."
-            }
-            DiagnosticKind::RecordingFailure => {
-                "Stop capture and inspect the output before starting another recording."
-            }
-            DiagnosticKind::PreviewFailure => {
-                "Restart preview after checking the technical details."
-            }
-            DiagnosticKind::VisualizationFailure => {
-                "Check the Rerun connection and retry it from the capture controls."
-            }
-            DiagnosticKind::ReplayFailure => {
-                "Check the recording and replay details before retrying."
-            }
-            DiagnosticKind::WorkerFailure => {
-                "Review the technical details before retrying the session."
-            }
-        }
+        self.kind.recovery()
     }
 
     pub fn severity(&self) -> DiagnosticSeverity {
-        if self.kind == DiagnosticKind::RecordingFailure {
-            DiagnosticSeverity::DataIntegrity
-        } else {
-            DiagnosticSeverity::Recoverable
-        }
+        self.kind.severity()
     }
 
     pub fn primary(diagnostics: &[Self]) -> Option<&Self> {
@@ -183,17 +266,7 @@ impl SessionDiagnostic {
     }
 
     pub fn can_retry_camera(&self) -> bool {
-        matches!(
-            self.kind,
-            DiagnosticKind::CameraUnavailable
-                | DiagnosticKind::CameraBusy
-                | DiagnosticKind::CameraPermissionDenied
-                | DiagnosticKind::CameraCommunicationFailure
-                | DiagnosticKind::CameraDecodeFailure
-                | DiagnosticKind::CameraConfigurationFailure
-                | DiagnosticKind::CameraUnsupported
-                | DiagnosticKind::CameraOpenFailure
-        )
+        self.kind.can_retry_camera()
     }
 
     pub fn copy_text(&self) -> String {
@@ -298,6 +371,7 @@ mod tests {
     use super::{
         DiagnosticKind, DiagnosticSeverity, MAX_DIAGNOSTIC_DETAIL_BYTES, SessionDiagnostic,
     };
+    use crate::capture_protocol::Source;
 
     #[test]
     fn disclosed_connection_detail_lists_each_cause_once_without_changing_the_copy() {
@@ -405,6 +479,10 @@ mod tests {
         let recording = SessionDiagnostic::from_worker("recording_finish", "disk write failed");
         assert_eq!(recording.title(), "Recording failed");
         assert_eq!(recording.severity(), DiagnosticSeverity::DataIntegrity);
+        assert_eq!(
+            DiagnosticKind::RecordingFailure.severity(),
+            DiagnosticSeverity::DataIntegrity
+        );
         assert!(!recording.can_retry_camera());
         assert!(recording.recovery().contains("output"));
 
@@ -413,6 +491,27 @@ mod tests {
         assert_eq!(
             SessionDiagnostic::primary(&diagnostics).map(|diagnostic| diagnostic.kind),
             Some(DiagnosticKind::RecordingFailure)
+        );
+    }
+
+    #[test]
+    fn terminal_and_kind_constructors_avoid_string_round_trips() {
+        let camera = SessionDiagnostic::from_terminal(Some(Source::Camera), "camera exited");
+        assert_eq!(camera.kind, DiagnosticKind::CameraOpenFailure);
+        assert_eq!(camera.category, "camera_worker");
+        assert_eq!(camera.title(), "Unable to open the camera");
+        let replay = SessionDiagnostic::from_terminal(Some(Source::Replay), "replay exited");
+        assert_eq!(replay.kind, DiagnosticKind::ReplayFailure);
+        assert_eq!(replay.category, "replay_worker");
+        let synthetic = SessionDiagnostic::from_terminal(Some(Source::Synthetic), "synthetic exit");
+        assert_eq!(synthetic.kind, DiagnosticKind::WorkerFailure);
+        assert_eq!(synthetic.category, "worker_exit");
+        let direct = SessionDiagnostic::from_kind(DiagnosticKind::RecordingFailure, "disk full");
+        assert_eq!(direct.category, "recording");
+        assert_eq!(direct.severity(), DiagnosticSeverity::DataIntegrity);
+        assert_eq!(
+            SessionDiagnostic::from_kind(DiagnosticKind::CameraUnavailable, "absent").category,
+            "camera_unavailable"
         );
     }
 

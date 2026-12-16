@@ -1,20 +1,22 @@
+mod bench;
+mod model;
+mod status;
+mod store;
+
+#[cfg(test)]
+use std::{fs, io, sync::atomic::Ordering};
 use std::{
-    fs,
-    io::{self, Write},
     path::PathBuf,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use gpui::{Entity, PathPromptOptions, WindowAppearance};
+#[cfg(test)]
+use native_instruments::BenchInstrumentTargets;
 use native_instruments::{
-    BenchInstrumentTargets, BenchPreset, DEFAULT_WAVEGEN_AMPLITUDE_VPP,
-    DEFAULT_WAVEGEN_FREQUENCY_HZ, MAX_SCOPE_CH4_SCALE_V_PER_DIV, MAX_SCOPE_TIMEBASE_S_PER_DIV,
-    MAX_WAVEGEN_DC_OFFSET_V, MAX_WAVEGEN_FREQUENCY_HZ, MAX_WAVEGEN_VPP_INTO_50OHM,
-    MIN_SCOPE_CH4_SCALE_V_PER_DIV, MIN_SCOPE_TIMEBASE_S_PER_DIV, MIN_WAVEGEN_FREQUENCY_HZ,
-    MIN_WAVEGEN_VPP_INTO_50OHM, ScopePreset, WaveformFunction, WavegenPreset, format_scpi_number,
+    BenchPreset, DEFAULT_WAVEGEN_AMPLITUDE_VPP, DEFAULT_WAVEGEN_FREQUENCY_HZ,
+    MAX_WAVEGEN_FREQUENCY_HZ, MIN_WAVEGEN_FREQUENCY_HZ, MIN_WAVEGEN_VPP_INTO_50OHM, ScopePreset,
+    WaveformFunction, WavegenPreset, format_scpi_number,
 };
 
 use crate::context_text_input::{ContextTextInput, ContextTextInputEvent};
@@ -23,160 +25,22 @@ use crate::playback_shortcuts::{
     keystroke_binding,
 };
 
-static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
-pub const MIN_ACCUMULATION_MS: u32 = 1;
-pub const MAX_ACCUMULATION_MS: u32 = 2_000;
-pub const DEFAULT_ACCUMULATION_MS: u32 = 50;
-const SETTINGS_GROUPS: [(&str, &str); 6] = [
-    ("settings-group-startup", "Startup"),
-    ("settings-group-recordings", "Recordings"),
-    ("settings-group-preview", "Preview"),
-    ("settings-group-playback", "Playback shortcuts"),
-    ("settings-group-bench", "Bench instruments"),
-    ("settings-group-developer", "Developer"),
-];
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WindowSize {
-    #[default]
-    MatchDisplay,
-    Large,
-    Medium,
-    Compact,
-}
-
-impl WindowSize {
-    fn config_value(self) -> &'static str {
-        match self {
-            Self::MatchDisplay => "match_display",
-            Self::Large => "large",
-            Self::Medium => "medium",
-            Self::Compact => "compact",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "match_display" => Some(Self::MatchDisplay),
-            "large" => Some(Self::Large),
-            "medium" => Some(Self::Medium),
-            "compact" => Some(Self::Compact),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::MatchDisplay => "Match display",
-            Self::Large => "Large",
-            Self::Medium => "Medium",
-            Self::Compact => "Compact",
-        }
-    }
-
-    fn preset_dimensions(self) -> Option<(f32, f32)> {
-        match self {
-            Self::MatchDisplay => None,
-            Self::Large => Some((1_440.0, 900.0)),
-            Self::Medium => Some((1_280.0, 800.0)),
-            Self::Compact => Some((1_100.0, 800.0)),
-        }
-    }
-
-    pub fn dimensions(
-        self,
-        display: crate::display_capabilities::DisplayCapabilities,
-    ) -> (f32, f32) {
-        let (width, height) = self
-            .preset_dimensions()
-            .unwrap_or((display.visible_width as f32, display.visible_height as f32));
-        let max_width = display.visible_width as f32;
-        let max_height = display.visible_height as f32;
-        let width = if max_width >= crate::ui_design::MIN_WIDTH {
-            width.min(max_width)
-        } else {
-            width
-        };
-        let height = if max_height >= crate::ui_design::MIN_HEIGHT {
-            height.min(max_height)
-        } else {
-            height
-        };
-        (
-            width.max(crate::ui_design::MIN_WIDTH),
-            height.max(crate::ui_design::MIN_HEIGHT),
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DefaultSource {
-    #[default]
-    Camera,
-    Replay,
-}
-
-impl DefaultSource {
-    fn config_value(self) -> &'static str {
-        match self {
-            Self::Camera => "camera",
-            Self::Replay => "replay",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "camera" => Some(Self::Camera),
-            "replay" => Some(Self::Replay),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Camera => "Camera",
-            Self::Replay => "Replay",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ThemeMode {
-    #[default]
-    Dark,
-    Light,
-    System,
-}
+pub(crate) use bench::{
+    BenchNumericField, BenchPresetNotice, BenchToggle, invalid_bench_fields, parse_bench_input_f64,
+};
+pub(crate) use model::{
+    CentreView, DEFAULT_ACCUMULATION_MS, DefaultSource, Settings, SettingsChanges, SettingsCommand,
+    SettingsGroup, ThemeMode, WindowSize, preferences_revision,
+};
+#[cfg(test)]
+pub(crate) use model::{MAX_ACCUMULATION_MS, SettingsLoadError};
+pub(crate) use status::SettingsStatus;
+#[cfg(test)]
+pub(crate) use status::SettingsTransitionError;
+use store::SettingsStore;
 
 impl ThemeMode {
-    fn config_value(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-            Self::System => "system",
-        }
-    }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "dark" => Some(Self::Dark),
-            "light" => Some(Self::Light),
-            "system" => Some(Self::System),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-            Self::System => "System",
-        }
-    }
-
-    pub fn appearance(self) -> Option<WindowAppearance> {
+    pub(crate) fn appearance(self) -> Option<WindowAppearance> {
         match self {
             Self::Dark => Some(WindowAppearance::Dark),
             Self::Light => Some(WindowAppearance::Light),
@@ -185,796 +49,15 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CentreView {
-    #[default]
-    Events,
-    Split,
-    Piezo,
-}
-
-impl CentreView {
-    fn config_value(self) -> &'static str {
+impl BenchNumericField {
+    fn tint(self, p: crate::ui_design::Palette) -> u32 {
         match self {
-            Self::Events => "events",
-            Self::Split => "split",
-            Self::Piezo => "piezo",
+            Self::FrequencyHz => p.accent,
+            Self::AmplitudeVpp | Self::OffsetV => p.warning,
+            Self::PhaseDeg => p.secondary,
+            Self::Ch4ScaleVPerDiv | Self::TimebaseScaleSPerDiv => p.success,
         }
     }
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "events" => Some(Self::Events),
-            "split" => Some(Self::Split),
-            "piezo" => Some(Self::Piezo),
-            _ => None,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Events => "Events",
-            Self::Split => "Split",
-            Self::Piezo => "Contact",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Events => "Show events only.",
-            Self::Split => "Show events above the piezo contact graph.",
-            Self::Piezo => "Show the piezo contact graph only.",
-        }
-    }
-
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Events => Self::Split,
-            Self::Split => Self::Piezo,
-            Self::Piezo => Self::Events,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Settings {
-    output_dir: PathBuf,
-    accumulation_ms: u32,
-    fit_to_window: bool,
-    default_source: DefaultSource,
-    window_size: WindowSize,
-    theme: ThemeMode,
-    playback_shortcuts: PlaybackShortcuts,
-    developer_mode: bool,
-    default_centre_view: CentreView,
-    darken_bench_displays: bool,
-    voice_commands: bool,
-    auto_setup_bench: bool,
-    auto_setup_camera_connect: bool,
-    auto_setup_hot_pixel_calibration: bool,
-    auto_setup_wavegen: bool,
-    auto_setup_scope: bool,
-    bench_preset: BenchPreset,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SettingsChanges {
-    pub accumulation_ms: Option<u32>,
-    pub fit_to_window: Option<bool>,
-    pub output_dir: Option<PathBuf>,
-    pub default_source: Option<DefaultSource>,
-    pub window_size: Option<WindowSize>,
-    pub theme: Option<ThemeMode>,
-    pub playback_shortcuts: Option<PlaybackShortcuts>,
-    pub developer_mode: Option<bool>,
-    pub default_centre_view: Option<CentreView>,
-    pub darken_bench_displays: Option<bool>,
-    pub voice_commands: Option<bool>,
-    pub auto_setup_bench: Option<bool>,
-    pub auto_setup_camera_connect: Option<bool>,
-    pub auto_setup_hot_pixel_calibration: Option<bool>,
-    pub auto_setup_wavegen: Option<bool>,
-    pub auto_setup_scope: Option<bool>,
-    pub bench_preset: Option<BenchPreset>,
-}
-
-#[derive(Debug)]
-pub enum SettingsLoadError {
-    Read {
-        path: PathBuf,
-        source: io::Error,
-    },
-    Malformed {
-        path: PathBuf,
-        line: usize,
-        reason: String,
-    },
-    Invalid {
-        path: PathBuf,
-        reason: String,
-    },
-}
-
-impl std::fmt::Display for SettingsLoadError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Read { path, source } => {
-                write!(formatter, "Could not read {}: {source}", path.display())
-            }
-            Self::Malformed { path, line, reason } => write!(
-                formatter,
-                "Invalid preferences in {} at line {line}: {reason}",
-                path.display()
-            ),
-            Self::Invalid { path, reason } => write!(
-                formatter,
-                "Invalid preferences in {}: {reason}",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for SettingsLoadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Read { source, .. } => Some(source),
-            Self::Malformed { .. } | Self::Invalid { .. } => None,
-        }
-    }
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        Self {
-            output_dir: home.join("Movies/Prophesee Capture"),
-            accumulation_ms: DEFAULT_ACCUMULATION_MS,
-            fit_to_window: true,
-            default_source: DefaultSource::Camera,
-            window_size: WindowSize::MatchDisplay,
-            theme: ThemeMode::Dark,
-            playback_shortcuts: PlaybackShortcuts::default(),
-            developer_mode: false,
-            default_centre_view: CentreView::Events,
-            darken_bench_displays: false,
-            voice_commands: true,
-            auto_setup_bench: false,
-            auto_setup_camera_connect: true,
-            auto_setup_hot_pixel_calibration: true,
-            auto_setup_wavegen: true,
-            auto_setup_scope: true,
-            bench_preset: BenchPreset::default(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsConfigKey<'a> {
-    OutputDir,
-    AccumulationMs,
-    FitToWindow,
-    DefaultSource,
-    WindowSize,
-    Theme,
-    DeveloperMode,
-    DarkenBenchDisplays,
-    VoiceCommands,
-    DefaultCentreView,
-    AutoSetupBench,
-    AutoSetupCameraConnect,
-    AutoSetupHotPixelCalibration,
-    AutoSetupWavegen,
-    AutoSetupScope,
-    BenchWavegenWaveform,
-    BenchWavegenFrequencyHz,
-    BenchWavegenAmplitudeVpp,
-    BenchWavegenOffsetV,
-    BenchWavegenPhaseDeg,
-    BenchWavegenSync,
-    BenchScopeCh4ScaleVPerDiv,
-    BenchScopeTimebaseScaleSPerDiv,
-    Shortcut(&'a str),
-    Unknown,
-}
-
-impl<'a> SettingsConfigKey<'a> {
-    fn parse(raw: &'a str) -> Self {
-        match raw {
-            "output_dir" => Self::OutputDir,
-            "accumulation_ms" => Self::AccumulationMs,
-            "fit_to_window" => Self::FitToWindow,
-            "default_source" => Self::DefaultSource,
-            "window_size" => Self::WindowSize,
-            "theme" => Self::Theme,
-            "developer_mode" => Self::DeveloperMode,
-            "darken_bench_displays" => Self::DarkenBenchDisplays,
-            "voice_commands" => Self::VoiceCommands,
-            "default_centre_view" => Self::DefaultCentreView,
-            "auto_setup_bench" => Self::AutoSetupBench,
-            "auto_setup_camera_connect" => Self::AutoSetupCameraConnect,
-            "auto_setup_hot_pixel_calibration" => Self::AutoSetupHotPixelCalibration,
-            "auto_setup_wavegen" => Self::AutoSetupWavegen,
-            "auto_setup_scope" => Self::AutoSetupScope,
-            "bench_wavegen_waveform" => Self::BenchWavegenWaveform,
-            "bench_wavegen_frequency_hz" => Self::BenchWavegenFrequencyHz,
-            "bench_wavegen_amplitude_vpp" => Self::BenchWavegenAmplitudeVpp,
-            "bench_wavegen_offset_v" => Self::BenchWavegenOffsetV,
-            "bench_wavegen_phase_deg" => Self::BenchWavegenPhaseDeg,
-            "bench_wavegen_sync" => Self::BenchWavegenSync,
-            "bench_scope_ch4_scale_v_per_div" => Self::BenchScopeCh4ScaleVPerDiv,
-            "bench_scope_timebase_scale_s_per_div" => Self::BenchScopeTimebaseScaleSPerDiv,
-            _ => match raw.strip_prefix("shortcut.") {
-                Some(action) => Self::Shortcut(action),
-                None => Self::Unknown,
-            },
-        }
-    }
-}
-
-fn parse_config_bool(
-    key: &str,
-    value: &str,
-    path: &std::path::Path,
-    line: usize,
-) -> Result<bool, SettingsLoadError> {
-    value.parse().map_err(|error| SettingsLoadError::Malformed {
-        path: path.to_path_buf(),
-        line,
-        reason: format!("invalid {key}: {error}"),
-    })
-}
-
-fn parse_config_f64(
-    key: &str,
-    value: &str,
-    path: &std::path::Path,
-    line: usize,
-) -> Result<f64, SettingsLoadError> {
-    let parsed: f64 = value
-        .parse()
-        .map_err(|error| SettingsLoadError::Malformed {
-            path: path.to_path_buf(),
-            line,
-            reason: format!("invalid {key}: {error}"),
-        })?;
-    if !parsed.is_finite() {
-        return Err(SettingsLoadError::Malformed {
-            path: path.to_path_buf(),
-            line,
-            reason: format!("invalid {key}: must be a finite number"),
-        });
-    }
-    Ok(parsed)
-}
-
-fn format_config_f64(value: f64) -> String {
-    if value == 0.0 {
-        "0".to_owned()
-    } else {
-        format!("{value}")
-    }
-}
-
-impl Settings {
-    pub fn validate(&self) -> Result<(), String> {
-        if !(MIN_ACCUMULATION_MS..=MAX_ACCUMULATION_MS).contains(&self.accumulation_ms) {
-            return Err(format!(
-                "Preview accumulation must be {MIN_ACCUMULATION_MS}–{MAX_ACCUMULATION_MS} ms."
-            ));
-        }
-        if self.output_dir.as_os_str().is_empty() {
-            return Err("Output destination cannot be empty.".into());
-        }
-        self.playback_shortcuts.validate()?;
-        self.bench_preset.validate()?;
-        Ok(())
-    }
-
-    pub fn output_dir(&self) -> &std::path::Path {
-        &self.output_dir
-    }
-
-    pub fn accumulation_ms(&self) -> u32 {
-        self.accumulation_ms
-    }
-
-    pub fn fit_to_window(&self) -> bool {
-        self.fit_to_window
-    }
-
-    pub fn default_source(&self) -> DefaultSource {
-        self.default_source
-    }
-
-    pub fn window_size(&self) -> WindowSize {
-        self.window_size
-    }
-
-    pub fn theme(&self) -> ThemeMode {
-        self.theme
-    }
-
-    pub fn playback_shortcuts(&self) -> &PlaybackShortcuts {
-        &self.playback_shortcuts
-    }
-
-    pub fn developer_mode(&self) -> bool {
-        self.developer_mode
-    }
-
-    pub fn default_centre_view(&self) -> CentreView {
-        self.default_centre_view
-    }
-
-    pub fn darken_bench_displays(&self) -> bool {
-        self.darken_bench_displays
-    }
-
-    pub fn voice_commands(&self) -> bool {
-        self.voice_commands
-    }
-
-    pub fn auto_setup_bench(&self) -> bool {
-        self.auto_setup_bench
-    }
-
-    pub fn auto_setup_camera_connect(&self) -> bool {
-        self.auto_setup_camera_connect
-    }
-
-    pub fn auto_setup_hot_pixel_calibration(&self) -> bool {
-        self.auto_setup_hot_pixel_calibration
-    }
-
-    pub fn auto_setup_wavegen(&self) -> bool {
-        self.auto_setup_wavegen
-    }
-
-    pub fn auto_setup_scope(&self) -> bool {
-        self.auto_setup_scope
-    }
-
-    pub fn bench_preset(&self) -> BenchPreset {
-        self.bench_preset
-    }
-
-    pub fn active_bench_targets(&self) -> BenchInstrumentTargets {
-        if !self.auto_setup_bench {
-            BenchInstrumentTargets::None
-        } else {
-            BenchInstrumentTargets::from_sections(self.auto_setup_wavegen, self.auto_setup_scope)
-        }
-    }
-
-    pub fn should_auto_connect_camera(&self) -> bool {
-        self.auto_setup_camera_connect
-    }
-
-    pub fn should_auto_calibrate_hot_pixels(&self) -> bool {
-        self.auto_setup_bench && self.auto_setup_hot_pixel_calibration
-    }
-
-    pub fn recording_preparation_enabled(&self) -> bool {
-        self.should_auto_calibrate_hot_pixels()
-            || self.darken_bench_displays
-            || !self.active_bench_targets().is_empty()
-    }
-
-    pub fn changed(&self, changes: SettingsChanges) -> Result<Self, String> {
-        let mut candidate = self.clone();
-        if let Some(ms) = changes.accumulation_ms {
-            candidate.accumulation_ms = ms;
-        }
-        if let Some(enabled) = changes.fit_to_window {
-            candidate.fit_to_window = enabled;
-        }
-        if let Some(path) = changes.output_dir {
-            candidate.output_dir = path;
-        }
-        if let Some(source) = changes.default_source {
-            candidate.default_source = source;
-        }
-        if let Some(size) = changes.window_size {
-            candidate.window_size = size;
-        }
-        if let Some(theme) = changes.theme {
-            candidate.theme = theme;
-        }
-        if let Some(shortcuts) = changes.playback_shortcuts {
-            candidate.playback_shortcuts = shortcuts;
-        }
-        if let Some(enabled) = changes.developer_mode {
-            candidate.developer_mode = enabled;
-        }
-        if let Some(view) = changes.default_centre_view {
-            candidate.default_centre_view = view;
-        }
-        if let Some(darken) = changes.darken_bench_displays {
-            candidate.darken_bench_displays = darken;
-        }
-        if let Some(voice) = changes.voice_commands {
-            candidate.voice_commands = voice;
-        }
-        if let Some(auto_setup) = changes.auto_setup_bench {
-            candidate.auto_setup_bench = auto_setup;
-        }
-        if let Some(camera_connect) = changes.auto_setup_camera_connect {
-            candidate.auto_setup_camera_connect = camera_connect;
-        }
-        if let Some(calibration) = changes.auto_setup_hot_pixel_calibration {
-            candidate.auto_setup_hot_pixel_calibration = calibration;
-        }
-        if let Some(wavegen) = changes.auto_setup_wavegen {
-            candidate.auto_setup_wavegen = wavegen;
-        }
-        if let Some(scope) = changes.auto_setup_scope {
-            candidate.auto_setup_scope = scope;
-        }
-        if let Some(preset) = changes.bench_preset {
-            candidate.bench_preset = preset;
-        }
-        candidate.validate()?;
-        Ok(candidate)
-    }
-
-    pub fn file_path() -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join("Library/Application Support/Prophesee Capture/settings.conf")
-    }
-
-    #[cfg(test)]
-    pub fn load_from(path: &std::path::Path) -> Option<Self> {
-        Self::load_outcome_from(path).ok().flatten()
-    }
-
-    pub fn load_outcome_from(path: &std::path::Path) -> Result<Option<Self>, SettingsLoadError> {
-        let contents = match fs::read_to_string(path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(SettingsLoadError::Read {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        };
-        let mut settings = Self::default();
-        for (index, line) in contents.lines().enumerate() {
-            let line_number = index + 1;
-            let (key, value) =
-                line.split_once('=')
-                    .ok_or_else(|| SettingsLoadError::Malformed {
-                        path: path.to_path_buf(),
-                        line: line_number,
-                        reason: "expected key=value".into(),
-                    })?;
-            match SettingsConfigKey::parse(key) {
-                SettingsConfigKey::OutputDir => {
-                    settings.output_dir = PathBuf::from(unescape(value).map_err(|reason| {
-                        SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason,
-                        }
-                    })?)
-                }
-                SettingsConfigKey::AccumulationMs => {
-                    settings.accumulation_ms =
-                        value
-                            .parse()
-                            .map_err(|error| SettingsLoadError::Malformed {
-                                path: path.to_path_buf(),
-                                line: line_number,
-                                reason: format!("invalid accumulation_ms: {error}"),
-                            })?
-                }
-                SettingsConfigKey::FitToWindow => {
-                    settings.fit_to_window = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::DefaultSource => {
-                    settings.default_source = DefaultSource::parse(value).ok_or_else(|| {
-                        SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "default_source must be camera or replay".into(),
-                        }
-                    })?;
-                }
-                SettingsConfigKey::WindowSize => {
-                    settings.window_size =
-                        WindowSize::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "window_size must be match_display, large, medium or compact"
-                                .into(),
-                        })?;
-                }
-                SettingsConfigKey::Theme => {
-                    settings.theme =
-                        ThemeMode::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "theme must be dark, light or system".into(),
-                        })?;
-                }
-                SettingsConfigKey::DeveloperMode => {
-                    settings.developer_mode = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::DarkenBenchDisplays => {
-                    settings.darken_bench_displays =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::VoiceCommands => {
-                    settings.voice_commands = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::DefaultCentreView => {
-                    settings.default_centre_view =
-                        CentreView::parse(value).ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: "default_centre_view must be events, split or piezo".into(),
-                        })?;
-                }
-                SettingsConfigKey::AutoSetupBench => {
-                    settings.auto_setup_bench = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupCameraConnect => {
-                    settings.auto_setup_camera_connect =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupHotPixelCalibration => {
-                    settings.auto_setup_hot_pixel_calibration =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupWavegen => {
-                    settings.auto_setup_wavegen = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::AutoSetupScope => {
-                    settings.auto_setup_scope = parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenWaveform => {
-                    settings.bench_preset.wavegen.waveform = WaveformFunction::parse(value)
-                        .ok_or_else(|| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason:
-                                "bench_wavegen_waveform must be sine, square, ramp, pulse, noise or dc"
-                                    .into(),
-                        })?;
-                }
-                SettingsConfigKey::BenchWavegenFrequencyHz => {
-                    settings.bench_preset.wavegen.frequency_hz =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenAmplitudeVpp => {
-                    settings.bench_preset.wavegen.amplitude_vpp =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenOffsetV => {
-                    settings.bench_preset.wavegen.offset_v =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenPhaseDeg => {
-                    settings.bench_preset.wavegen.phase_deg =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchWavegenSync => {
-                    settings.bench_preset.wavegen.sync =
-                        parse_config_bool(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchScopeCh4ScaleVPerDiv => {
-                    settings.bench_preset.scope.ch4_scale_v_per_div =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::BenchScopeTimebaseScaleSPerDiv => {
-                    settings.bench_preset.scope.timebase_scale_s_per_div =
-                        parse_config_f64(key, value, path, line_number)?;
-                }
-                SettingsConfigKey::Shortcut(action_key) => {
-                    let action = PlaybackAction::from_config_key(action_key).ok_or_else(|| {
-                        SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason: format!("unknown playback shortcut {key}"),
-                        }
-                    })?;
-                    let bindings = value
-                        .split(';')
-                        .filter(|binding| !binding.trim().is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                    settings
-                        .playback_shortcuts
-                        .set_bindings_for_load(action, bindings)
-                        .map_err(|reason| SettingsLoadError::Malformed {
-                            path: path.to_path_buf(),
-                            line: line_number,
-                            reason,
-                        })?;
-                }
-                SettingsConfigKey::Unknown => {}
-            }
-        }
-        settings
-            .validate()
-            .map_err(|reason| SettingsLoadError::Invalid {
-                path: path.to_path_buf(),
-                reason,
-            })?;
-        Ok(Some(settings))
-    }
-
-    pub(crate) fn save_shared_to(
-        shared: &Arc<Mutex<Self>>,
-        path: &std::path::Path,
-    ) -> Result<(), String> {
-        let _guard = SAVE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| "Settings save lock is poisoned.".to_string())?;
-        let latest = shared
-            .lock()
-            .map_err(|_| "Another settings change is still saving. Try again.".to_string())?
-            .clone();
-        latest.save_to_unlocked(path)
-    }
-
-    pub fn recover_shared(
-        shared: &Arc<Mutex<Self>>,
-        path: &std::path::Path,
-    ) -> Result<PathBuf, String> {
-        let _guard = SAVE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| "Settings save lock is poisoned.".to_string())?;
-        let latest = shared
-            .lock()
-            .map_err(|_| "Another settings change is still saving. Try again.".to_string())?
-            .clone();
-        latest.recover_to_unlocked(path)
-    }
-
-    #[cfg(test)]
-    pub fn recover_to(&self, path: &std::path::Path) -> Result<PathBuf, String> {
-        let _guard = SAVE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| "Settings save lock is poisoned.".to_string())?;
-        self.recover_to_unlocked(path)
-    }
-
-    #[cfg(test)]
-    pub fn save_to(&self, path: &std::path::Path) -> Result<(), String> {
-        let _guard = SAVE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .map_err(|_| "Settings save lock is poisoned.".to_string())?;
-        self.save_to_unlocked(path)
-    }
-
-    fn save_to_unlocked(&self, path: &std::path::Path) -> Result<(), String> {
-        self.validate()?;
-        if let Err(error) = Self::load_outcome_from(path) {
-            return Err(format!(
-                "Preferences were not saved because the existing file needs explicit recovery: {error}"
-            ));
-        }
-        self.write_to_unlocked(path)
-    }
-
-    fn recover_to_unlocked(&self, path: &std::path::Path) -> Result<PathBuf, String> {
-        self.validate()?;
-        match Self::load_outcome_from(path) {
-            Err(_) => {}
-            Ok(_) => {
-                return Err(
-                    "Explicit recovery is only available when the existing preferences are invalid."
-                        .into(),
-                );
-            }
-        }
-        let backup = path.with_extension(format!(
-            "{}.{}.corrupt",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut original = fs::File::open(path)
-            .map_err(|error| format!("Could not preserve damaged preferences: {error}"))?;
-        let mut preserved = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&backup)
-            .map_err(|error| format!("Could not create damaged-preferences backup: {error}"))?;
-        io::copy(&mut original, &mut preserved)
-            .map_err(|error| format!("Could not preserve damaged preferences: {error}"))?;
-        preserved
-            .flush()
-            .map_err(|error| format!("Could not flush damaged-preferences backup: {error}"))?;
-        self.write_to_unlocked(path)?;
-        Ok(backup)
-    }
-
-    fn write_to_unlocked(&self, path: &std::path::Path) -> Result<(), String> {
-        self.validate()?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| "The settings file has no parent folder.".to_string())?;
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create settings directory: {e}"))?;
-        let mut body = format!(
-            "output_dir={}\naccumulation_ms={}\nfit_to_window={}\ndefault_source={}\nwindow_size={}\ntheme={}\ndeveloper_mode={}\ndefault_centre_view={}\ndarken_bench_displays={}\nvoice_commands={}\nauto_setup_bench={}\nauto_setup_camera_connect={}\nauto_setup_hot_pixel_calibration={}\nauto_setup_wavegen={}\nauto_setup_scope={}\nbench_wavegen_waveform={}\nbench_wavegen_frequency_hz={}\nbench_wavegen_amplitude_vpp={}\nbench_wavegen_offset_v={}\nbench_wavegen_phase_deg={}\nbench_wavegen_sync={}\nbench_scope_ch4_scale_v_per_div={}\nbench_scope_timebase_scale_s_per_div={}\n",
-            escape(&self.output_dir.to_string_lossy()),
-            self.accumulation_ms,
-            self.fit_to_window,
-            self.default_source.config_value(),
-            self.window_size.config_value(),
-            self.theme.config_value(),
-            self.developer_mode,
-            self.default_centre_view.config_value(),
-            self.darken_bench_displays,
-            self.voice_commands,
-            self.auto_setup_bench,
-            self.auto_setup_camera_connect,
-            self.auto_setup_hot_pixel_calibration,
-            self.auto_setup_wavegen,
-            self.auto_setup_scope,
-            self.bench_preset.wavegen.waveform.config_value(),
-            format_config_f64(self.bench_preset.wavegen.frequency_hz),
-            format_config_f64(self.bench_preset.wavegen.amplitude_vpp),
-            format_config_f64(self.bench_preset.wavegen.offset_v),
-            format_config_f64(self.bench_preset.wavegen.phase_deg),
-            self.bench_preset.wavegen.sync,
-            format_config_f64(self.bench_preset.scope.ch4_scale_v_per_div),
-            format_config_f64(self.bench_preset.scope.timebase_scale_s_per_div),
-        );
-        for (action, bindings) in self.playback_shortcuts.config_pairs() {
-            body.push_str(&format!("shortcut.{action}={bindings}\n"));
-        }
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
-        fs::write(&temp, body).map_err(|e| format!("Could not write settings: {e}"))?;
-        fs::rename(&temp, path).map_err(|e| format!("Could not replace settings: {e}"))
-    }
-}
-
-fn escape(value: &str) -> String {
-    value
-        .replace('%', "%25")
-        .replace('\n', "%0A")
-        .replace('\r', "%0D")
-}
-
-fn unescape(value: &str) -> Result<String, String> {
-    let mut out = String::new();
-    let mut chars = value.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '%' {
-            let code = chars
-                .next()
-                .ok_or_else(|| "incomplete percent escape in output_dir".to_string())?
-                .to_ascii_uppercase();
-            match code {
-                '2' if chars.next() == Some('5') => out.push('%'),
-                '0' => match chars
-                    .next()
-                    .ok_or_else(|| "incomplete percent escape in output_dir".to_string())?
-                {
-                    'A' | 'a' => out.push('\n'),
-                    'D' | 'd' => out.push('\r'),
-                    _ => return Err("invalid percent escape in output_dir".into()),
-                },
-                _ => return Err("invalid percent escape in output_dir".into()),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Ok(out)
 }
 
 use gpui::{
@@ -990,29 +73,29 @@ use crate::design_controls::{
 
 enum ShortcutCapture {
     Idle,
-    Listening {
-        action: PlaybackAction,
-        message: String,
-    },
+    Listening(PlaybackAction),
     Notice(String),
 }
 
 impl ShortcutCapture {
     fn listening_action(&self) -> Option<PlaybackAction> {
         match self {
-            Self::Listening { action, .. } => Some(*action),
+            Self::Listening(action) => Some(*action),
             Self::Idle | Self::Notice(_) => None,
         }
     }
 
     fn is_listening_for(&self, action: PlaybackAction) -> bool {
-        matches!(self, Self::Listening { action: current, .. } if *current == action)
+        matches!(self, Self::Listening(current) if *current == action)
     }
 
-    fn message(&self) -> Option<&str> {
+    fn message(&self) -> Option<String> {
         match self {
             Self::Idle => None,
-            Self::Listening { message, .. } | Self::Notice(message) => Some(message),
+            Self::Listening(action) => {
+                Some(format!("Press keys for {}. Esc cancels.", action.label()))
+            }
+            Self::Notice(message) => Some(message.clone()),
         }
     }
 }
@@ -1043,262 +126,93 @@ impl SettingsKey {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BenchToggle {
-    AutoSetupBench,
-    AutoConnectCamera,
-    AutoCalibrateHotPixels,
-    AutoSetupWavegen,
-    AutoSetupScope,
-    DarkenBenchDisplays,
-}
-
-impl BenchToggle {
-    fn changes(self, enabled: bool) -> SettingsChanges {
-        match self {
-            Self::AutoSetupBench => SettingsChanges {
-                auto_setup_bench: Some(enabled),
-                ..Default::default()
-            },
-            Self::AutoConnectCamera => SettingsChanges {
-                auto_setup_camera_connect: Some(enabled),
-                ..Default::default()
-            },
-            Self::AutoCalibrateHotPixels => SettingsChanges {
-                auto_setup_hot_pixel_calibration: Some(enabled),
-                ..Default::default()
-            },
-            Self::AutoSetupWavegen => SettingsChanges {
-                auto_setup_wavegen: Some(enabled),
-                ..Default::default()
-            },
-            Self::AutoSetupScope => SettingsChanges {
-                auto_setup_scope: Some(enabled),
-                ..Default::default()
-            },
-            Self::DarkenBenchDisplays => SettingsChanges {
-                darken_bench_displays: Some(enabled),
-                ..Default::default()
-            },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BenchNumericField {
-    FrequencyHz,
-    AmplitudeVpp,
-    OffsetV,
-    PhaseDeg,
-    Ch4ScaleVPerDiv,
-    TimebaseScaleSPerDiv,
-}
-
-impl BenchNumericField {
-    const ALL: [Self; 6] = [
-        Self::FrequencyHz,
-        Self::AmplitudeVpp,
-        Self::OffsetV,
-        Self::PhaseDeg,
-        Self::Ch4ScaleVPerDiv,
-        Self::TimebaseScaleSPerDiv,
-    ];
-
-    fn index(self) -> usize {
-        match self {
-            Self::FrequencyHz => 0,
-            Self::AmplitudeVpp => 1,
-            Self::OffsetV => 2,
-            Self::PhaseDeg => 3,
-            Self::Ch4ScaleVPerDiv => 4,
-            Self::TimebaseScaleSPerDiv => 5,
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::FrequencyHz => "bench-wavegen-frequency-input",
-            Self::AmplitudeVpp => "bench-wavegen-amplitude-input",
-            Self::OffsetV => "bench-wavegen-offset-input",
-            Self::PhaseDeg => "bench-wavegen-phase-input",
-            Self::Ch4ScaleVPerDiv => "bench-scope-ch4-scale-input",
-            Self::TimebaseScaleSPerDiv => "bench-scope-timebase-input",
-        }
-    }
-
-    fn input_label(self) -> &'static str {
-        match self {
-            Self::FrequencyHz => "Wavegen frequency Hz",
-            Self::AmplitudeVpp => "Wavegen amplitude Vpp",
-            Self::OffsetV => "Wavegen offset V",
-            Self::PhaseDeg => "Wavegen phase deg",
-            Self::Ch4ScaleVPerDiv => "Oscilloscope CH4 scale V/div",
-            Self::TimebaseScaleSPerDiv => "Oscilloscope timebase s/div",
-        }
-    }
-
-    fn row_label(self) -> &'static str {
-        match self {
-            Self::FrequencyHz => "Wavegen frequency (Hz)",
-            Self::AmplitudeVpp => "Wavegen amplitude (Vpp)",
-            Self::OffsetV => "Wavegen offset (V)",
-            Self::PhaseDeg => "Wavegen phase (deg)",
-            Self::Ch4ScaleVPerDiv => "Oscilloscope CH4 scale (V/div)",
-            Self::TimebaseScaleSPerDiv => "Oscilloscope timebase (s/div)",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Self::FrequencyHz => "∿",
-            Self::AmplitudeVpp => "↕",
-            Self::OffsetV => "±",
-            Self::PhaseDeg => "∠",
-            Self::Ch4ScaleVPerDiv => "▥",
-            Self::TimebaseScaleSPerDiv => "◷",
-        }
-    }
-
-    fn tint(self, p: crate::ui_design::Palette) -> u32 {
-        match self {
-            Self::FrequencyHz => p.accent,
-            Self::AmplitudeVpp | Self::OffsetV => p.warning,
-            Self::PhaseDeg => p.secondary,
-            Self::Ch4ScaleVPerDiv | Self::TimebaseScaleSPerDiv => p.success,
-        }
-    }
-
-    fn detail(self, waveform: WaveformFunction) -> String {
-        match self {
-            Self::FrequencyHz => {
-                if self.is_read_only(waveform) {
-                    "Unused in DC mode".to_owned()
-                } else {
-                    "Hz (default 0.5)".to_owned()
-                }
-            }
-            Self::AmplitudeVpp => {
-                if self.is_read_only(waveform) {
-                    "Unused in DC mode".to_owned()
-                } else {
-                    "0.001–10 Vpp into 50 Ω (default 0.36)".to_owned()
-                }
-            }
-            Self::OffsetV => "±5 V into 50 Ω (default 0.18)".to_owned(),
-            Self::PhaseDeg => {
-                if self.is_read_only(waveform) {
-                    "Unused in this mode".to_owned()
-                } else {
-                    "-360° to 360° (default 0)".to_owned()
-                }
-            }
-            Self::Ch4ScaleVPerDiv => "V/div (default 0.2)".to_owned(),
-            Self::TimebaseScaleSPerDiv => "s/div (default 0.5)".to_owned(),
-        }
-    }
-
-    fn is_read_only(self, waveform: WaveformFunction) -> bool {
-        match self {
-            Self::FrequencyHz | Self::AmplitudeVpp => !waveform.uses_frequency_and_amplitude(),
-            Self::PhaseDeg => !waveform.supports_phase(),
-            Self::OffsetV | Self::Ch4ScaleVPerDiv | Self::TimebaseScaleSPerDiv => false,
-        }
-    }
-
-    fn value_from(self, preset: &BenchPreset) -> f64 {
-        match self {
-            Self::FrequencyHz => preset.wavegen.frequency_hz,
-            Self::AmplitudeVpp => preset.wavegen.amplitude_vpp,
-            Self::OffsetV => preset.wavegen.offset_v,
-            Self::PhaseDeg => preset.wavegen.phase_deg,
-            Self::Ch4ScaleVPerDiv => preset.scope.ch4_scale_v_per_div,
-            Self::TimebaseScaleSPerDiv => preset.scope.timebase_scale_s_per_div,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum BenchPresetNotice {
+enum RecoveryNotice {
     None,
-    Info(String),
-    Error(String),
+    Present {
+        backup_path: PathBuf,
+        warning: String,
+        details_expanded: bool,
+    },
 }
 
-impl BenchPresetNotice {
-    fn text(&self) -> Option<&str> {
+impl RecoveryNotice {
+    fn from_recovery(recovery: Option<(PathBuf, String)>) -> Self {
+        match recovery {
+            Some((backup_path, warning)) => Self::Present {
+                backup_path,
+                warning,
+                details_expanded: false,
+            },
+            None => Self::None,
+        }
+    }
+
+    fn has_warning(&self) -> bool {
+        matches!(self, Self::Present { .. })
+    }
+
+    fn backup_path(&self) -> Option<&PathBuf> {
         match self {
+            Self::Present { backup_path, .. } => Some(backup_path),
             Self::None => None,
-            Self::Info(message) | Self::Error(message) => Some(message),
         }
     }
 
-    fn is_error(&self) -> bool {
-        matches!(self, Self::Error(_))
+    fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Present { warning, .. } => Some(warning),
+            Self::None => None,
+        }
     }
-}
 
-fn parse_bench_input_f64(field: BenchNumericField, raw: &str) -> Result<f64, String> {
-    let trimmed = raw.trim();
-    let parsed = trimmed
-        .parse::<f64>()
-        .map_err(|_| format!("{} must be a finite number.", field.input_label()))?;
-    if !parsed.is_finite() {
-        return Err(format!("{} must be a finite number.", field.input_label()));
-    }
-    Ok(parsed)
-}
-
-fn invalid_bench_fields(preset: &BenchPreset) -> Vec<BenchNumericField> {
-    let mut fields = Vec::new();
-    let wavegen = preset.wavegen;
-    if !wavegen.phase_deg.is_finite() || !(-360.0..=360.0).contains(&wavegen.phase_deg) {
-        fields.push(BenchNumericField::PhaseDeg);
-    }
-    if wavegen.waveform == WaveformFunction::Dc {
-        if !wavegen.offset_v.is_finite() || wavegen.offset_v.abs() > MAX_WAVEGEN_DC_OFFSET_V + 1e-9
-        {
-            fields.push(BenchNumericField::OffsetV);
-        }
-    } else {
-        if !wavegen.frequency_hz.is_finite()
-            || wavegen.frequency_hz < MIN_WAVEGEN_FREQUENCY_HZ
-            || wavegen.frequency_hz > MAX_WAVEGEN_FREQUENCY_HZ
-        {
-            fields.push(BenchNumericField::FrequencyHz);
-        }
-        if !wavegen.amplitude_vpp.is_finite() || wavegen.amplitude_vpp < MIN_WAVEGEN_VPP_INTO_50OHM
-        {
-            fields.push(BenchNumericField::AmplitudeVpp);
-        }
-        let limit = MAX_WAVEGEN_VPP_INTO_50OHM - 2.0 * wavegen.offset_v.abs();
-        if !wavegen.offset_v.is_finite() || wavegen.amplitude_vpp > limit + 1e-9 {
-            if !fields.contains(&BenchNumericField::AmplitudeVpp) {
-                fields.push(BenchNumericField::AmplitudeVpp);
+    fn details_expanded(&self) -> bool {
+        matches!(
+            self,
+            Self::Present {
+                details_expanded: true,
+                ..
             }
-            fields.push(BenchNumericField::OffsetV);
+        )
+    }
+
+    fn toggle_details(&mut self) {
+        if let Self::Present {
+            details_expanded, ..
+        } = self
+        {
+            *details_expanded = !*details_expanded;
         }
     }
-    if !preset.scope.ch4_scale_v_per_div.is_finite()
-        || preset.scope.ch4_scale_v_per_div < MIN_SCOPE_CH4_SCALE_V_PER_DIV
-        || preset.scope.ch4_scale_v_per_div > MAX_SCOPE_CH4_SCALE_V_PER_DIV
-    {
-        fields.push(BenchNumericField::Ch4ScaleVPerDiv);
+
+    fn clear(&mut self) {
+        *self = Self::None;
     }
-    if !preset.scope.timebase_scale_s_per_div.is_finite()
-        || preset.scope.timebase_scale_s_per_div < MIN_SCOPE_TIMEBASE_S_PER_DIV
-        || preset.scope.timebase_scale_s_per_div > MAX_SCOPE_TIMEBASE_S_PER_DIV
-    {
-        fields.push(BenchNumericField::TimebaseScaleSPerDiv);
-    }
-    fields
 }
 
-pub struct SettingsWindow {
-    shared: Arc<Mutex<Settings>>,
-    file_path: PathBuf,
-    recovery_path: Option<PathBuf>,
-    recovery_warning: Option<String>,
-    show_recovery_details: bool,
+struct BenchInputs {
+    entries: [(Entity<ContextTextInput>, gpui::Subscription); BenchNumericField::COUNT],
+}
+
+impl BenchInputs {
+    fn input(&self, field: BenchNumericField) -> &Entity<ContextTextInput> {
+        &self.entries[field.index()].0
+    }
+
+    fn replace(
+        &mut self,
+        field: BenchNumericField,
+        input: Entity<ContextTextInput>,
+        subscription: gpui::Subscription,
+    ) {
+        self.entries[field.index()] = (input, subscription);
+    }
+}
+
+pub(crate) struct SettingsWindow {
+    store: SettingsStore,
+    snapshot: Settings,
+    snapshot_revision: u64,
+    recovery: RecoveryNotice,
     status: SettingsStatus,
     operation_generation: u64,
     focus_handle: gpui::FocusHandle,
@@ -1306,140 +220,19 @@ pub struct SettingsWindow {
     scroll_handle: ScrollHandle,
     shortcut_capture: ShortcutCapture,
     open_popup: SettingsPopup,
-    bench_frequency_input: Entity<ContextTextInput>,
-    bench_amplitude_input: Entity<ContextTextInput>,
-    bench_offset_input: Entity<ContextTextInput>,
-    bench_phase_input: Entity<ContextTextInput>,
-    bench_ch4_scale_input: Entity<ContextTextInput>,
-    bench_timebase_input: Entity<ContextTextInput>,
+    bench_inputs: BenchInputs,
     bench_preset_notice: BenchPresetNotice,
-    bench_input_subscriptions: [gpui::Subscription; 6],
     _subscriptions: Vec<gpui::Subscription>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsTransitionError {
-    Busy,
-    NotSaving,
-    NotRecovering,
-    Stale,
+pub(crate) struct SettingsChanged {
+    pub(crate) bench_changed: bool,
 }
-
-impl std::fmt::Display for SettingsTransitionError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy => formatter.write_str("Another settings operation is still running."),
-            Self::NotSaving => formatter.write_str("No settings save is pending."),
-            Self::NotRecovering => formatter.write_str("No settings recovery is pending."),
-            Self::Stale => formatter.write_str("A newer settings change replaced this one."),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum SettingsStatus {
-    Info(String),
-    Saving { generation: u64 },
-    Saved,
-    SaveFailed { message: String },
-    Recovering { generation: u64 },
-    Recovered { backup: PathBuf },
-    RecoveryFailed { message: String },
-}
-
-impl SettingsStatus {
-    fn text(&self) -> String {
-        match self {
-            Self::Info(message) => message.clone(),
-            Self::Saving { .. } => "Saving…".into(),
-            Self::Saved => "Saved.".into(),
-            Self::SaveFailed { message } => {
-                format!(
-                    "Couldn't save settings: {message}. Check the settings folder, then try again."
-                )
-            }
-            Self::Recovering { .. } => "Recovering settings…".into(),
-            Self::Recovered { backup } => format!(
-                "Settings recovered. The damaged file was saved as {}.",
-                backup.display()
-            ),
-            Self::RecoveryFailed { message } => {
-                format!(
-                    "Couldn't recover settings: {message}. Check the settings folder, then try again."
-                )
-            }
-        }
-    }
-
-    fn is_error(&self) -> bool {
-        matches!(self, Self::SaveFailed { .. } | Self::RecoveryFailed { .. })
-    }
-
-    fn is_busy(&self) -> bool {
-        matches!(self, Self::Saving { .. } | Self::Recovering { .. })
-    }
-
-    fn begin_save(&self, generation: u64) -> Result<Self, SettingsTransitionError> {
-        if matches!(self, Self::Recovering { .. }) {
-            return Err(SettingsTransitionError::Busy);
-        }
-        Ok(Self::Saving { generation })
-    }
-
-    fn finish_save(
-        &self,
-        generation: u64,
-        result: Result<(), String>,
-    ) -> Result<Self, SettingsTransitionError> {
-        let Self::Saving {
-            generation: current,
-        } = self
-        else {
-            return Err(SettingsTransitionError::NotSaving);
-        };
-        if *current != generation {
-            return Err(SettingsTransitionError::Stale);
-        }
-        Ok(match result {
-            Ok(()) => Self::Saved,
-            Err(message) => Self::SaveFailed { message },
-        })
-    }
-
-    fn begin_recovery(&self, generation: u64) -> Result<Self, SettingsTransitionError> {
-        if self.is_busy() {
-            return Err(SettingsTransitionError::Busy);
-        }
-        Ok(Self::Recovering { generation })
-    }
-
-    fn finish_recovery(
-        &self,
-        generation: u64,
-        result: Result<PathBuf, String>,
-    ) -> Result<Self, SettingsTransitionError> {
-        let Self::Recovering {
-            generation: current,
-        } = self
-        else {
-            return Err(SettingsTransitionError::NotRecovering);
-        };
-        if *current != generation {
-            return Err(SettingsTransitionError::Stale);
-        }
-        Ok(match result {
-            Ok(backup) => Self::Recovered { backup },
-            Err(message) => Self::RecoveryFailed { message },
-        })
-    }
-}
-
-pub struct SettingsChanged;
 
 impl gpui::EventEmitter<SettingsChanged> for SettingsWindow {}
 
 impl SettingsWindow {
-    pub fn new(
+    pub(crate) fn new(
         shared: Arc<Mutex<Settings>>,
         recovery: Option<(PathBuf, String)>,
         window: &mut Window,
@@ -1467,56 +260,20 @@ impl SettingsWindow {
         });
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let (recovery_path, recovery_warning) = recovery
-            .map(|(path, warning)| (Some(path), Some(warning)))
-            .unwrap_or((None, None));
-        let initial_preset = shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .bench_preset();
+        let store = SettingsStore::new(shared, file_path);
+        let (snapshot, snapshot_revision) = store
+            .snapshot()
+            .unwrap_or_else(|_| (Settings::default(), preferences_revision()));
+        let initial_preset = snapshot.bench_preset();
         let waveform = initial_preset.wavegen.waveform;
-        let (bench_frequency_input, frequency_sub) = Self::build_bench_input(
-            BenchNumericField::FrequencyHz,
-            initial_preset.wavegen.frequency_hz,
-            waveform,
-            cx,
-        );
-        let (bench_amplitude_input, amplitude_sub) = Self::build_bench_input(
-            BenchNumericField::AmplitudeVpp,
-            initial_preset.wavegen.amplitude_vpp,
-            waveform,
-            cx,
-        );
-        let (bench_offset_input, offset_sub) = Self::build_bench_input(
-            BenchNumericField::OffsetV,
-            initial_preset.wavegen.offset_v,
-            waveform,
-            cx,
-        );
-        let (bench_phase_input, phase_sub) = Self::build_bench_input(
-            BenchNumericField::PhaseDeg,
-            initial_preset.wavegen.phase_deg,
-            waveform,
-            cx,
-        );
-        let (bench_ch4_scale_input, ch4_scale_sub) = Self::build_bench_input(
-            BenchNumericField::Ch4ScaleVPerDiv,
-            initial_preset.scope.ch4_scale_v_per_div,
-            waveform,
-            cx,
-        );
-        let (bench_timebase_input, timebase_sub) = Self::build_bench_input(
-            BenchNumericField::TimebaseScaleSPerDiv,
-            initial_preset.scope.timebase_scale_s_per_div,
-            waveform,
-            cx,
-        );
+        let entries = BenchNumericField::ALL.map(|field| {
+            Self::build_bench_input(field, field.value_from(&initial_preset), waveform, cx)
+        });
         Self {
-            shared,
-            file_path,
-            recovery_path,
-            recovery_warning,
-            show_recovery_details: false,
+            store,
+            snapshot,
+            snapshot_revision,
+            recovery: RecoveryNotice::from_recovery(recovery),
             status: SettingsStatus::Info("Changes save automatically.".into()),
             operation_generation: 0,
             focus_handle,
@@ -1524,22 +281,19 @@ impl SettingsWindow {
             scroll_handle: ScrollHandle::new(),
             shortcut_capture: ShortcutCapture::Idle,
             open_popup: SettingsPopup::None,
-            bench_frequency_input,
-            bench_amplitude_input,
-            bench_offset_input,
-            bench_phase_input,
-            bench_ch4_scale_input,
-            bench_timebase_input,
+            bench_inputs: BenchInputs { entries },
             bench_preset_notice: BenchPresetNotice::None,
-            bench_input_subscriptions: [
-                frequency_sub,
-                amplitude_sub,
-                offset_sub,
-                phase_sub,
-                ch4_scale_sub,
-                timebase_sub,
-            ],
             _subscriptions: vec![appearance, bounds],
+        }
+    }
+
+    fn refresh_snapshot(&mut self) {
+        if preferences_revision() == self.snapshot_revision {
+            return;
+        }
+        if let Ok((snapshot, revision)) = self.store.snapshot() {
+            self.snapshot = snapshot;
+            self.snapshot_revision = revision;
         }
     }
 
@@ -1567,22 +321,13 @@ impl SettingsWindow {
         (input, subscription)
     }
 
-    fn current_bench_preset(&self) -> BenchPreset {
-        self.shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .bench_preset()
+    fn current_bench_preset(&mut self) -> BenchPreset {
+        self.refresh_snapshot();
+        self.snapshot.bench_preset()
     }
 
     fn bench_input(&self, field: BenchNumericField) -> &Entity<ContextTextInput> {
-        match field {
-            BenchNumericField::FrequencyHz => &self.bench_frequency_input,
-            BenchNumericField::AmplitudeVpp => &self.bench_amplitude_input,
-            BenchNumericField::OffsetV => &self.bench_offset_input,
-            BenchNumericField::PhaseDeg => &self.bench_phase_input,
-            BenchNumericField::Ch4ScaleVPerDiv => &self.bench_ch4_scale_input,
-            BenchNumericField::TimebaseScaleSPerDiv => &self.bench_timebase_input,
-        }
+        self.bench_inputs.input(field)
     }
 
     fn set_bench_input(
@@ -1591,15 +336,7 @@ impl SettingsWindow {
         input: Entity<ContextTextInput>,
         subscription: gpui::Subscription,
     ) {
-        match field {
-            BenchNumericField::FrequencyHz => self.bench_frequency_input = input,
-            BenchNumericField::AmplitudeVpp => self.bench_amplitude_input = input,
-            BenchNumericField::OffsetV => self.bench_offset_input = input,
-            BenchNumericField::PhaseDeg => self.bench_phase_input = input,
-            BenchNumericField::Ch4ScaleVPerDiv => self.bench_ch4_scale_input = input,
-            BenchNumericField::TimebaseScaleSPerDiv => self.bench_timebase_input = input,
-        }
-        self.bench_input_subscriptions[field.index()] = subscription;
+        self.bench_inputs.replace(field, input, subscription);
     }
 
     fn update_bench_input_read_only(&self, waveform: WaveformFunction, cx: &mut Context<'_, Self>) {
@@ -1650,8 +387,7 @@ impl SettingsWindow {
             return;
         };
         if matches!(status, SettingsStatus::Recovered { .. }) {
-            self.recovery_path = None;
-            self.recovery_warning = None;
+            self.recovery.clear();
         }
         self.status = status;
     }
@@ -1662,7 +398,7 @@ impl SettingsWindow {
         }
     }
 
-    pub fn highlight_group(
+    pub(crate) fn highlight_group(
         &mut self,
         id: &'static str,
         title: &'static str,
@@ -1670,12 +406,11 @@ impl SettingsWindow {
     ) {
         self.highlighted_group = Some(id);
         self.note(format!("Showing {title} settings."));
-        let group_index = SETTINGS_GROUPS
-            .iter()
-            .position(|(group_id, _)| *group_id == id)
-            .unwrap_or(0);
+        let group_index = SettingsGroup::from_id(id)
+            .unwrap_or(SettingsGroup::Startup)
+            .index();
         let mut index = group_index + 1;
-        if self.recovery_warning.is_some() {
+        if self.recovery.has_warning() {
             index += 1;
         }
         self.scroll_handle.scroll_to_item(index);
@@ -1683,7 +418,7 @@ impl SettingsWindow {
     }
 
     fn recover_preferences(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(path) = self.recovery_path.clone() else {
+        let Some(path) = self.recovery.backup_path().map(|path| path.to_path_buf()) else {
             return;
         };
         let generation = self.operation_generation.wrapping_add(1);
@@ -1698,12 +433,12 @@ impl SettingsWindow {
                 return;
             }
         }
-        let shared = self.shared.clone();
+        let store = self.store.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { Settings::recover_shared(&shared, &path) })
+                .spawn(async move { store.recover(&path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.complete_recovery(generation, result);
@@ -1713,41 +448,45 @@ impl SettingsWindow {
         .detach();
     }
 
-    pub fn apply(
+    fn commands_change_bench(commands: &[SettingsCommand]) -> bool {
+        commands.iter().any(|command| {
+            matches!(
+                command,
+                SettingsCommand::SetBenchPreset(_)
+                    | SettingsCommand::SetAutoSetupBench(_)
+                    | SettingsCommand::SetAutoSetupWavegen(_)
+                    | SettingsCommand::SetAutoSetupScope(_)
+                    | SettingsCommand::SetBenchToggle(
+                        BenchToggle::AutoSetupBench
+                            | BenchToggle::AutoSetupWavegen
+                            | BenchToggle::AutoSetupScope,
+                        _,
+                    )
+            )
+        })
+    }
+
+    fn finish_apply(
         &mut self,
-        changes: SettingsChanges,
+        generation: u64,
+        status: SettingsStatus,
+        applied: Result<(Settings, u64), String>,
+        bench_changed: bool,
         cx: &mut Context<'_, Self>,
     ) -> Result<(), String> {
-        let candidate = {
-            let locked = self
-                .shared
-                .lock()
-                .map_err(|_| "Another settings change is still saving. Try again.".to_owned())?;
-            locked.changed(changes)?
-        };
-        let generation = self.operation_generation.wrapping_add(1);
-        let status = self
-            .status
-            .begin_save(generation)
-            .map_err(|error| error.to_string())?;
-        {
-            let mut value = self
-                .shared
-                .lock()
-                .map_err(|_| "Another settings change is still saving. Try again.".to_owned())?;
-            *value = candidate.clone();
-        }
+        let (candidate, revision) = applied?;
         self.operation_generation = generation;
         self.status = status;
+        self.snapshot = candidate.clone();
+        self.snapshot_revision = revision;
         cx.set_window_appearance(candidate.theme.appearance());
-        cx.emit(SettingsChanged);
-        let shared = self.shared.clone();
-        let file_path = self.file_path.clone();
+        cx.emit(SettingsChanged { bench_changed });
+        let store = self.store.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { Settings::save_shared_to(&shared, &file_path) })
+                .spawn(async move { store.save() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.complete_save(generation, result);
@@ -1758,23 +497,60 @@ impl SettingsWindow {
         Ok(())
     }
 
-    fn update_setting(
+    #[cfg(any(test, feature = "test-support"))]
+    fn apply_commands(
         &mut self,
-        accumulation: Option<u32>,
-        fit: Option<bool>,
+        commands: &[SettingsCommand],
         cx: &mut Context<'_, Self>,
-    ) {
-        if let Err(error) = self.apply(
-            SettingsChanges {
-                accumulation_ms: accumulation,
-                fit_to_window: fit,
-                ..Default::default()
-            },
+    ) -> Result<(), String> {
+        let generation = self.operation_generation.wrapping_add(1);
+        let status = self
+            .status
+            .begin_save(generation)
+            .map_err(|error| error.to_string())?;
+        let applied = self.store.apply_commands(commands);
+        self.finish_apply(
+            generation,
+            status,
+            applied,
+            Self::commands_change_bench(commands),
             cx,
-        ) {
+        )
+    }
+
+    fn apply_command(
+        &mut self,
+        command: SettingsCommand,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), String> {
+        let generation = self.operation_generation.wrapping_add(1);
+        let status = self
+            .status
+            .begin_save(generation)
+            .map_err(|error| error.to_string())?;
+        let bench_changed = Self::commands_change_bench(std::slice::from_ref(&command));
+        let applied = self.store.apply(command);
+        self.finish_apply(generation, status, applied, bench_changed, cx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn apply(
+        &mut self,
+        changes: SettingsChanges,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), String> {
+        self.apply_commands(&changes.into_commands(), cx)
+    }
+
+    fn apply_or_note(&mut self, command: SettingsCommand, cx: &mut Context<'_, Self>) {
+        if let Err(error) = self.apply_command(command, cx) {
             self.note(error);
             cx.notify();
         }
+    }
+
+    fn validation_message(error: impl ToString) -> String {
+        error.to_string()
     }
 
     fn toggle_popup(&mut self, popup: SettingsPopup, cx: &mut Context<'_, Self>) {
@@ -1787,64 +563,27 @@ impl SettingsWindow {
     }
 
     fn update_default_centre_view(&mut self, view: CentreView, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(
-            SettingsChanges {
-                default_centre_view: Some(view),
-                ..Default::default()
-            },
-            cx,
-        ) {
-            self.note(error);
-            cx.notify();
-        }
+        self.apply_or_note(SettingsCommand::SetDefaultCentreView(view), cx);
     }
 
     fn toggle_fit(&mut self, cx: &mut Context<'_, Self>) {
-        let current = self
-            .shared
-            .lock()
-            .map(|settings| settings.fit_to_window)
-            .unwrap_or_else(|poisoned| poisoned.into_inner().fit_to_window);
-        self.update_setting(None, Some(!current), cx);
+        self.refresh_snapshot();
+        self.apply_or_note(
+            SettingsCommand::SetFitToWindow(!self.snapshot.fit_to_window),
+            cx,
+        );
     }
 
     fn update_default_source(&mut self, source: DefaultSource, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(
-            SettingsChanges {
-                default_source: Some(source),
-                ..Default::default()
-            },
-            cx,
-        ) {
-            self.note(error);
-            cx.notify();
-        }
+        self.apply_or_note(SettingsCommand::SetDefaultSource(source), cx);
     }
 
     fn update_window_size(&mut self, size: WindowSize, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(
-            SettingsChanges {
-                window_size: Some(size),
-                ..Default::default()
-            },
-            cx,
-        ) {
-            self.note(error);
-            cx.notify();
-        }
+        self.apply_or_note(SettingsCommand::SetWindowSize(size), cx);
     }
 
     fn update_theme(&mut self, theme: ThemeMode, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(
-            SettingsChanges {
-                theme: Some(theme),
-                ..Default::default()
-            },
-            cx,
-        ) {
-            self.note(error);
-            cx.notify();
-        }
+        self.apply_or_note(SettingsCommand::SetTheme(theme), cx);
     }
 
     fn update_bench_toggle(
@@ -1853,10 +592,7 @@ impl SettingsWindow {
         enabled: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Err(error) = self.apply(toggle.changes(enabled), cx) {
-            self.note(error);
-            cx.notify();
-        }
+        self.apply_or_note(toggle.command(enabled), cx);
     }
 
     fn update_bench_waveform(&mut self, waveform: WaveformFunction, cx: &mut Context<'_, Self>) {
@@ -1879,18 +615,13 @@ impl SettingsWindow {
             }
         }
         if let Err(error) = candidate.validate() {
+            let error = Self::validation_message(error);
             self.bench_preset_notice = BenchPresetNotice::Error(error.clone());
             self.note(error);
             cx.notify();
             return;
         }
-        match self.apply(
-            SettingsChanges {
-                bench_preset: Some(candidate),
-                ..Default::default()
-            },
-            cx,
-        ) {
+        match self.apply_command(SettingsCommand::SetBenchPreset(candidate), cx) {
             Ok(()) => {
                 if adjusted_values {
                     self.sync_bench_inputs_from_preset(candidate, cx);
@@ -1911,13 +642,7 @@ impl SettingsWindow {
     fn update_bench_wavegen_sync(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
         let mut candidate = self.current_bench_preset();
         candidate.wavegen.sync = enabled;
-        match self.apply(
-            SettingsChanges {
-                bench_preset: Some(candidate),
-                ..Default::default()
-            },
-            cx,
-        ) {
+        match self.apply_command(SettingsCommand::SetBenchPreset(candidate), cx) {
             Ok(()) => {
                 self.bench_preset_notice = BenchPresetNotice::None;
                 cx.notify();
@@ -1979,6 +704,7 @@ impl SettingsWindow {
             },
         };
         if let Err(error) = candidate.validate() {
+            let error = Self::validation_message(error);
             for field in invalid_bench_fields(&candidate) {
                 if !field.is_read_only(waveform) {
                     self.bench_input(field).update(cx, |input, cx| {
@@ -1991,13 +717,7 @@ impl SettingsWindow {
             cx.notify();
             return;
         }
-        match self.apply(
-            SettingsChanges {
-                bench_preset: Some(candidate),
-                ..Default::default()
-            },
-            cx,
-        ) {
+        match self.apply_command(SettingsCommand::SetBenchPreset(candidate), cx) {
             Ok(()) => {
                 self.sync_bench_inputs_from_preset(candidate, cx);
                 self.bench_preset_notice = BenchPresetNotice::Info(format!(
@@ -2024,13 +744,7 @@ impl SettingsWindow {
 
     fn reset_bench_preset(&mut self, cx: &mut Context<'_, Self>) {
         let default_preset = BenchPreset::default();
-        match self.apply(
-            SettingsChanges {
-                bench_preset: Some(default_preset),
-                ..Default::default()
-            },
-            cx,
-        ) {
+        match self.apply_command(SettingsCommand::SetBenchPreset(default_preset), cx) {
             Ok(()) => {
                 self.sync_bench_inputs_from_preset(default_preset, cx);
                 self.bench_preset_notice =
@@ -2046,16 +760,7 @@ impl SettingsWindow {
     }
 
     fn update_developer_mode(&mut self, enabled: bool, cx: &mut Context<'_, Self>) {
-        if let Err(error) = self.apply(
-            SettingsChanges {
-                developer_mode: Some(enabled),
-                ..Default::default()
-            },
-            cx,
-        ) {
-            self.note(error);
-            cx.notify();
-        }
+        self.apply_or_note(SettingsCommand::SetDeveloperMode(enabled), cx);
     }
 
     fn update_playback_shortcuts(
@@ -2063,13 +768,7 @@ impl SettingsWindow {
         shortcuts: PlaybackShortcuts,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        match self.apply(
-            SettingsChanges {
-                playback_shortcuts: Some(shortcuts),
-                ..Default::default()
-            },
-            cx,
-        ) {
+        match self.apply_command(SettingsCommand::SetPlaybackShortcuts(shortcuts), cx) {
             Ok(()) => true,
             Err(error) => {
                 self.shortcut_capture = ShortcutCapture::Notice(error);
@@ -2085,10 +784,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.shortcut_capture = ShortcutCapture::Listening {
-            action,
-            message: format!("Press keys for {}. Esc cancels.", action.label()),
-        };
+        self.shortcut_capture = ShortcutCapture::Listening(action);
         window.focus(&self.focus_handle, cx);
         cx.notify();
     }
@@ -2108,11 +804,8 @@ impl SettingsWindow {
         if is_modifier_key(&event.keystroke.key) {
             return true;
         }
-        let mut candidate = self
-            .shared
-            .lock()
-            .map(|settings| settings.playback_shortcuts.clone())
-            .unwrap_or_default();
+        self.refresh_snapshot();
+        let mut candidate = self.snapshot.playback_shortcuts.clone();
         let binding = keystroke_binding(&event.keystroke);
         match candidate.replace(action, &binding) {
             Ok(()) => {
@@ -2146,11 +839,8 @@ impl SettingsWindow {
             let selection = selected.await;
             let _ = this.update(cx, |this, cx| match selection {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                    if let Err(error) = this.apply(
-                        SettingsChanges {
-                            output_dir: Some(paths[0].clone()),
-                            ..Default::default()
-                        },
+                    if let Err(error) = this.apply_command(
+                        SettingsCommand::SetOutputDir(paths[0].clone()),
                         cx,
                     ) {
                         this.note(format!(
@@ -2263,10 +953,11 @@ const THEME_CHOICES: [(ThemeMode, &str); 3] = [
     (ThemeMode::Light, "theme-light"),
     (ThemeMode::System, "theme-system"),
 ];
-const CENTRE_VIEW_CHOICES: [(CentreView, &str); 3] = [
+const CENTRE_VIEW_CHOICES: [(CentreView, &str); 4] = [
     (CentreView::Events, "default-centre-view-events"),
     (CentreView::Split, "default-centre-view-split"),
     (CentreView::Piezo, "default-centre-view-piezo"),
+    (CentreView::Needle, "default-centre-view-needle"),
 ];
 
 fn accumulation_label(ms: u32) -> String {
@@ -2405,12 +1096,11 @@ fn shortcut_binding_chip(binding: &str, p: crate::ui_design::Palette) -> Div {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        self.refresh_snapshot();
         let p = crate::ui_design::Palette::for_appearance(window.appearance());
-        let value = self
-            .shared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let value = &self.snapshot;
+        let recovery_warning = self.recovery.warning().map(str::to_owned);
+        let recovery_details_expanded = self.recovery.details_expanded();
         let accumulation_validation = accumulation_notice(value.accumulation_ms);
         let [
             (startup_id, startup_title),
@@ -2419,7 +1109,7 @@ impl Render for SettingsWindow {
             (playback_id, playback_title),
             (bench_id, bench_title),
             (developer_id, developer_title),
-        ] = SETTINGS_GROUPS;
+        ] = SettingsGroup::ALL.map(|group| (group.id(), group.title()));
         let message_is_error = self.status.is_error();
         let fit_selected = value.fit_to_window;
         let developer_selected = value.developer_mode;
@@ -2491,7 +1181,7 @@ impl Render for SettingsWindow {
                         .child("Settings"),
                 ),
             )
-            .when_some(self.recovery_warning.clone(), |root, warning| {
+            .when_some(recovery_warning, |root, warning| {
                 root.child(
                     div()
                         .id("settings-recovery-banner")
@@ -2533,9 +1223,9 @@ impl Render for SettingsWindow {
                                     action_button(
                                         ActionButtonSpec {
                                             label: recovery_details_label(
-                                                self.show_recovery_details,
+                                                recovery_details_expanded,
                                             ),
-                                            description: if self.show_recovery_details {
+                                            description: if recovery_details_expanded {
                                                 "Hide the settings file error."
                                             } else {
                                                 "Show the settings file error."
@@ -2544,16 +1234,15 @@ impl Render for SettingsWindow {
                                         },
                                         p,
                                         |this, cx| {
-                                            this.show_recovery_details =
-                                                !this.show_recovery_details;
+                                            this.recovery.toggle_details();
                                             cx.notify();
                                         },
                                         cx,
                                     )
-                                    .aria_expanded(self.show_recovery_details),
+                                    .aria_expanded(recovery_details_expanded),
                                 ),
                         )
-                        .when(self.show_recovery_details, |banner| {
+                        .when(recovery_details_expanded, |banner| {
                             banner.child(
                                 div()
                                     .id("settings-recovery-details")
@@ -2779,7 +1468,10 @@ impl Render for SettingsWindow {
                                         p,
                                         move |this, cx| {
                                             this.open_popup = SettingsPopup::None;
-                                            this.update_setting(Some(ms), None, cx);
+                                            this.apply_or_note(
+                                                SettingsCommand::SetAccumulationMs(ms),
+                                                cx,
+                                            );
                                         },
                                         &*cx,
                                     )
@@ -2914,27 +1606,22 @@ impl Render for SettingsWindow {
                         },
                         &*cx,
                     )))
-                    .when_some(
-                        self.shortcut_capture.message().map(str::to_owned),
-                        |card, message| {
-                            card.child(
-                                div().px_4().pb_4().child(
-                                    div()
-                                        .id("settings-shortcut-status")
-                                        .debug_selector(|| "settings-shortcut-status".to_owned())
-                                        .role(Role::Status)
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
-                                        .line_height(rems(
-                                            crate::ui_design::CAPTION_LINE_HEIGHT_REM,
-                                        ))
-                                        .text_color(rgb(p.secondary))
-                                        .child(message),
-                                ),
-                            )
-                        },
-                    ),
+                    .when_some(self.shortcut_capture.message(), |card, message| {
+                        card.child(
+                            div().px_4().pb_4().child(
+                                div()
+                                    .id("settings-shortcut-status")
+                                    .debug_selector(|| "settings-shortcut-status".to_owned())
+                                    .role(Role::Status)
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(rems(crate::ui_design::CAPTION_TEXT_REM))
+                                    .line_height(rems(crate::ui_design::CAPTION_LINE_HEIGHT_REM))
+                                    .text_color(rgb(p.secondary))
+                                    .child(message),
+                            ),
+                        )
+                    }),
             )
             .child({
                 let mut bench_card = group_card(bench_id, bench_title, "◐", p.secondary, p)
@@ -2968,7 +1655,7 @@ impl Render for SettingsWindow {
                         "◎",
                         p.accent,
                         "Auto-connect EVK4 on launch",
-                        None,
+                        Some("Start preview when EVK4 is detected on USB".to_owned()),
                         p,
                         toggle_switch(
                             "auto-setup-camera-toggle",
@@ -2991,7 +1678,10 @@ impl Render for SettingsWindow {
                         "✦",
                         p.warning,
                         "Pre-calibrate hot pixels",
-                        Some("On connect and before recording".to_owned()),
+                        Some(
+                            "Off by default. Runs when enabled for connect and recording"
+                                .to_owned(),
+                        ),
                         p,
                         toggle_switch(
                             "auto-setup-calibration-toggle",
@@ -3683,7 +2373,7 @@ mod tests {
         let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
         assert!(!loaded.auto_setup_bench());
         assert!(loaded.auto_setup_camera_connect());
-        assert!(loaded.auto_setup_hot_pixel_calibration());
+        assert!(!loaded.auto_setup_hot_pixel_calibration());
         assert!(loaded.auto_setup_wavegen());
         assert!(loaded.auto_setup_scope());
         assert_eq!(loaded.bench_preset(), BenchPreset::default());
@@ -3780,9 +2470,37 @@ mod tests {
         assert!(!defaults.should_auto_calibrate_hot_pixels());
         assert!(!defaults.recording_preparation_enabled());
 
+        let master_off_camera_on = defaults
+            .changed(SettingsChanges {
+                auto_setup_bench: Some(false),
+                auto_setup_camera_connect: Some(true),
+                auto_setup_wavegen: Some(false),
+                auto_setup_scope: Some(false),
+                auto_setup_hot_pixel_calibration: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(master_off_camera_on.should_auto_connect_camera());
+        assert!(!master_off_camera_on.should_auto_calibrate_hot_pixels());
+        assert_eq!(
+            master_off_camera_on.active_bench_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(!master_off_camera_on.recording_preparation_enabled());
+
+        let master_on_calibration_off = defaults
+            .changed(SettingsChanges {
+                auto_setup_bench: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!master_on_calibration_off.should_auto_calibrate_hot_pixels());
+        assert!(master_on_calibration_off.recording_preparation_enabled());
+
         let master_on_all = defaults
             .changed(SettingsChanges {
                 auto_setup_bench: Some(true),
+                auto_setup_hot_pixel_calibration: Some(true),
                 ..Default::default()
             })
             .unwrap();
@@ -3790,6 +2508,7 @@ mod tests {
             master_on_all.active_bench_targets(),
             BenchInstrumentTargets::Both
         );
+        assert!(master_on_all.should_auto_connect_camera());
         assert!(master_on_all.should_auto_calibrate_hot_pixels());
         assert!(master_on_all.recording_preparation_enabled());
 
@@ -3993,5 +2712,147 @@ mod tests {
                 BenchNumericField::TimebaseScaleSPerDiv,
             ]
         );
+    }
+
+    #[test]
+    fn needle_calibration_and_soft_limits_round_trip_through_settings_file() {
+        let directory = TestDirectory::new();
+        let path = directory.path("needle-calibration.conf");
+        let calibration = crate::needle_model::NeedleCalibration {
+            zero_voltage_v: 0.125,
+            volts_per_mm: 0.85,
+            calibrated_unix_ms: 1_765_000_000_000,
+            provenance: "Two-point CH3 VAVerage calibration. Point A -0.300 V at -0.500 mm. Point B 0.550 V at +0.500 mm.".into(),
+        };
+        let limits = crate::needle_model::NeedleSoftLimits {
+            min_mm: -1.5,
+            max_mm: 1.5,
+        };
+        let custom = Settings::default()
+            .changed(SettingsChanges {
+                needle_scope_channel: Some(native_instruments::ScopeChannel::Two),
+                needle_calibration: Some(crate::needle_model::CalibrationChange::Set(
+                    calibration.clone(),
+                )),
+                needle_soft_limits: Some(limits),
+                ..Default::default()
+            })
+            .unwrap();
+        custom.save_to(&path).unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(
+            loaded.needle_scope_channel(),
+            native_instruments::ScopeChannel::Two
+        );
+        assert_eq!(loaded.needle_calibration(), Some(&calibration));
+        assert_eq!(loaded.needle_soft_limits(), limits);
+        assert_eq!(loaded, custom);
+
+        let cleared = custom
+            .changed(SettingsChanges {
+                needle_calibration: Some(crate::needle_model::CalibrationChange::Clear),
+                ..Default::default()
+            })
+            .unwrap();
+        cleared.save_to(&path).unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert!(loaded.needle_calibration().is_none());
+        assert_eq!(loaded.needle_soft_limits(), limits);
+    }
+
+    #[test]
+    fn needle_calibration_defaults_to_uncalibrated_with_two_mm_limits() {
+        let defaults = Settings::default();
+        assert_eq!(
+            defaults.needle_scope_channel(),
+            native_instruments::ScopeChannel::Four
+        );
+        assert!(defaults.needle_calibration().is_none());
+        assert_eq!(defaults.needle_soft_limits().min_mm, -2.0);
+        assert_eq!(defaults.needle_soft_limits().max_mm, 2.0);
+        let directory = TestDirectory::new();
+        let path = directory.path("older-no-needle.conf");
+        fs::write(
+            &path,
+            "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\n",
+        )
+        .unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert!(loaded.needle_calibration().is_none());
+        assert_eq!(
+            loaded.needle_soft_limits(),
+            crate::needle_model::NeedleSoftLimits::default()
+        );
+    }
+
+    #[test]
+    fn incomplete_or_invalid_needle_calibration_is_rejected() {
+        let directory = TestDirectory::new();
+        let incomplete = directory.path("incomplete-needle.conf");
+        fs::write(
+            &incomplete,
+            "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nneedle_lvdt_zero_voltage_v=0\nneedle_lvdt_volts_per_mm=1\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            Settings::load_outcome_from(&incomplete),
+            Err(SettingsLoadError::Invalid { .. })
+        ));
+        assert!(Settings::default().save_to(&incomplete).is_err());
+        let zero_slope = directory.path("zero-slope-needle.conf");
+        fs::write(
+            &zero_slope,
+            "output_dir=/tmp/events\naccumulation_ms=50\nfit_to_window=true\nneedle_lvdt_zero_voltage_v=0\nneedle_lvdt_volts_per_mm=0\nneedle_lvdt_calibrated_unix_ms=1000\nneedle_lvdt_provenance=fixture\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            Settings::load_outcome_from(&zero_slope),
+            Err(SettingsLoadError::Invalid { .. })
+        ));
+        assert!(
+            Settings::default()
+                .changed(SettingsChanges {
+                    needle_calibration: Some(crate::needle_model::CalibrationChange::Set(
+                        crate::needle_model::NeedleCalibration {
+                            zero_voltage_v: 0.0,
+                            volts_per_mm: f64::NAN,
+                            calibrated_unix_ms: 1_000,
+                            provenance: "fixture".into(),
+                        },
+                    )),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert!(
+            Settings::default()
+                .changed(SettingsChanges {
+                    needle_soft_limits: Some(crate::needle_model::NeedleSoftLimits {
+                        min_mm: 0.5,
+                        max_mm: 2.0,
+                    }),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn needle_centre_view_round_trips_and_cycles() {
+        assert_eq!(CentreView::parse("needle"), Some(CentreView::Needle));
+        assert_eq!(CentreView::Needle.label(), "Needle");
+        assert_eq!(CentreView::Piezo.toggled(), CentreView::Needle);
+        assert_eq!(CentreView::Needle.toggled(), CentreView::Events);
+        let directory = TestDirectory::new();
+        let path = directory.path("needle-centre.conf");
+        let settings = Settings::default()
+            .changed(SettingsChanges {
+                default_centre_view: Some(CentreView::Needle),
+                ..Default::default()
+            })
+            .unwrap();
+        settings.save_to(&path).unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.default_centre_view(), CentreView::Needle);
     }
 }

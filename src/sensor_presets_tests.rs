@@ -43,7 +43,7 @@ fn named_preset_round_trip_preserves_exact_integers_and_draft_provenance() {
     assert!(text.contains("rate_limiter.reference_period_us=200\n"));
     let loaded = load(&path, &driver()).unwrap();
     assert_eq!(saved, loaded);
-    assert_eq!(loaded.configuration, original);
+    assert_eq!(loaded.configuration(), &original);
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
 }
 
@@ -52,9 +52,13 @@ fn existing_preset_and_other_existing_files_are_never_overwritten() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("Existing.sensor-preset");
     fs::write(&path, b"user-authored contents").unwrap();
+    assert_eq!(
+        save_new(&path, driver(), sensor_configuration()).unwrap_err(),
+        PresetError::AlreadyExists
+    );
     assert!(
-        save_new(&path, driver(), sensor_configuration())
-            .unwrap_err()
+        PresetError::AlreadyExists
+            .to_string()
             .contains("already has that name")
     );
     assert_eq!(fs::read(&path).unwrap(), b"user-authored contents");
@@ -158,7 +162,8 @@ fn real_files_reject_malformed_schema_types_ranges_and_driver_identity() {
         assert!(load(&path, &driver()).is_err());
     }
     fs::write(&path, [255, 254]).unwrap();
-    assert!(load(&path, &driver()).unwrap_err().contains("UTF-8"));
+    assert_eq!(load(&path, &driver()).unwrap_err(), PresetError::NotUtf8);
+    assert!(PresetError::NotUtf8.to_string().contains("UTF-8"));
 }
 
 #[test]
@@ -166,7 +171,12 @@ fn bounded_loading_rejects_large_nonregular_and_symlink_files() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("Large.sensor-preset");
     fs::write(&path, vec![b'x'; MAX_PRESET_BYTES + 1]).unwrap();
-    assert!(load(&path, &driver()).unwrap_err().contains("16 KiB"));
+    assert!(
+        load(&path, &driver())
+            .unwrap_err()
+            .to_string()
+            .contains("16 KiB")
+    );
     assert!(load(directory.path(), &driver()).is_err());
     let link = directory.path().join("Link.sensor-preset");
     std::os::unix::fs::symlink(&path, &link).unwrap();
@@ -203,7 +213,7 @@ fn invalid_save_never_publishes_a_file_and_disabled_limiter_round_trips() {
     assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
     save_new(&path, driver(), DeviceSensorConfiguration::default()).unwrap();
     assert_eq!(
-        load(&path, &driver()).unwrap().configuration.rate_limiter,
+        load(&path, &driver()).unwrap().configuration().rate_limiter,
         None
     );
 }
@@ -212,9 +222,15 @@ fn invalid_save_never_publishes_a_file_and_disabled_limiter_round_trips() {
 fn preset_driver_requires_exact_native_camera_profile() {
     for version in ["0.18.2", "test-driver", "0.17.1"] {
         let capabilities = configuration::evk4_device_capabilities(version, None).unwrap();
-        assert!(PresetDriver::from_capabilities(&capabilities).is_err());
+        assert_eq!(
+            PresetDriver::from_capabilities(&capabilities),
+            Err(PresetError::DriverProfileMismatch)
+        );
     }
     let mut capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
     capabilities.model = wire::DeviceModel::PropheseeEvk3Hd;
-    assert!(PresetDriver::from_capabilities(&capabilities).is_err());
+    assert_eq!(
+        PresetDriver::from_capabilities(&capabilities),
+        Err(PresetError::DriverProfileMismatch)
+    );
 }

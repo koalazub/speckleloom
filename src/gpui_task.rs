@@ -35,64 +35,65 @@ impl<V: 'static> WindowSlot<V> {
     }
 
     pub fn begin_opening(&mut self) -> Option<WindowOpenTicket> {
-        match self {
-            Self::Closed => {
-                let ticket =
-                    WindowOpenTicket(NEXT_WINDOW_OPEN_TICKET.fetch_add(1, Ordering::Relaxed));
-                *self = Self::Opening(ticket);
-                Some(ticket)
-            }
-            Self::Opening(_) | Self::Open(_) => None,
+        if !matches!(self, Self::Closed) {
+            return None;
         }
+        let ticket = WindowOpenTicket(NEXT_WINDOW_OPEN_TICKET.fetch_add(1, Ordering::Relaxed));
+        *self = Self::Opening(ticket);
+        Some(ticket)
     }
 
-    pub fn finish_opening(&mut self, ticket: WindowOpenTicket, handle: WindowHandle<V>) -> bool {
-        match self {
-            Self::Opening(current) if *current == ticket => {
-                *self = Self::Open(handle);
-                true
-            }
-            Self::Closed | Self::Opening(_) | Self::Open(_) => false,
+    fn take_opening(&mut self, ticket: WindowOpenTicket) -> bool {
+        if !self.is_ticket_active(ticket) {
+            return false;
         }
+        *self = Self::Closed;
+        true
     }
 
-    pub fn fail_opening(&mut self, ticket: WindowOpenTicket) -> bool {
-        match self {
-            Self::Opening(current) if *current == ticket => {
-                *self = Self::Closed;
-                true
-            }
-            Self::Closed | Self::Opening(_) | Self::Open(_) => false,
-        }
-    }
-
-    pub fn replace_open(&mut self, handle: WindowHandle<V>) -> Option<WindowHandle<V>> {
-        match std::mem::replace(self, Self::Open(handle)) {
-            Self::Open(previous) => Some(previous),
-            Self::Closed | Self::Opening(_) => None,
-        }
-    }
-
-    pub fn close(&mut self) -> Option<WindowHandle<V>> {
+    fn take_open(&mut self) -> Option<WindowHandle<V>> {
         match std::mem::replace(self, Self::Closed) {
             Self::Open(handle) => Some(handle),
             Self::Closed | Self::Opening(_) => None,
         }
     }
+
+    pub fn finish_opening(&mut self, ticket: WindowOpenTicket, handle: WindowHandle<V>) -> bool {
+        if !self.take_opening(ticket) {
+            return false;
+        }
+        *self = Self::Open(handle);
+        true
+    }
+
+    pub fn fail_opening(&mut self, ticket: WindowOpenTicket) -> bool {
+        self.take_opening(ticket)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn replace_open(&mut self, handle: WindowHandle<V>) -> Option<WindowHandle<V>> {
+        let previous = self.take_open();
+        *self = Self::Open(handle);
+        previous
+    }
+
+    pub fn close(&mut self) -> Option<WindowHandle<V>> {
+        self.take_open()
+    }
 }
 
 impl<V: Render + 'static> WindowSlot<V> {
     pub fn live_handle(&mut self, cx: &App) -> Option<WindowHandle<V>> {
-        match self {
-            Self::Open(handle) if handle.read(cx).is_ok() => Some(*handle),
-            Self::Open(_) => {
-                *self = Self::Closed;
-                None
-            }
-            Self::Closed | Self::Opening(_) => None,
+        let handle = self.active_handle()?;
+        if handle.read(cx).is_ok() {
+            Some(handle)
+        } else {
+            self.close();
+            None
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn is_open(&self, cx: &App) -> bool {
         self.active_handle()
             .is_some_and(|handle| handle.read(cx).is_ok())

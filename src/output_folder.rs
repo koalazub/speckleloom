@@ -1,4 +1,5 @@
 use std::{
+    fmt::{Display, Formatter},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -6,14 +7,73 @@ use std::{
 
 const OPEN_EXECUTABLE: &str = "/usr/bin/open";
 
-pub(crate) fn open(folder: PathBuf) -> Result<(), String> {
+#[derive(Debug)]
+pub(crate) enum OutputFolderError {
+    NotAbsolute(PathBuf),
+    Inaccessible {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    NotDirectory(PathBuf),
+    LaunchFailed {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    OpenFailed {
+        path: PathBuf,
+        detail: String,
+    },
+}
+
+impl Display for OutputFolderError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAbsolute(path) => write!(
+                formatter,
+                "Output folder path is not absolute: {}. Choose a folder in Settings.",
+                path.display()
+            ),
+            Self::Inaccessible { path, error } => {
+                write!(
+                    formatter,
+                    "Could not access output folder {}: {error}",
+                    path.display()
+                )
+            }
+            Self::NotDirectory(path) => {
+                write!(
+                    formatter,
+                    "Output folder is not a directory: {}",
+                    path.display()
+                )
+            }
+            Self::LaunchFailed { path, error } => write!(
+                formatter,
+                "Could not launch {OPEN_EXECUTABLE} for {}: {error}",
+                path.display()
+            ),
+            Self::OpenFailed { path, detail } => {
+                write!(
+                    formatter,
+                    "Could not open output folder {}: {detail}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for OutputFolderError {}
+
+pub(crate) fn open(folder: PathBuf) -> Result<(), OutputFolderError> {
     validate_directory(&folder)?;
-    let output = open_command(&folder).output().map_err(|error| {
-        format!(
-            "Could not launch {OPEN_EXECUTABLE} for {}: {error}",
-            folder.display()
-        )
-    })?;
+    let output =
+        open_command(&folder)
+            .output()
+            .map_err(|error| OutputFolderError::LaunchFailed {
+                path: folder.clone(),
+                error,
+            })?;
     if output.status.success() {
         return Ok(());
     }
@@ -23,32 +83,31 @@ pub(crate) fn open(folder: PathBuf) -> Result<(), String> {
     } else {
         format!("{} ({})", stderr, output.status)
     };
-    Err(format!(
-        "Could not open output folder {}: {detail}",
-        folder.display()
-    ))
+    Err(OutputFolderError::OpenFailed {
+        path: folder,
+        detail,
+    })
 }
 
-fn validate_directory(folder: &Path) -> Result<(), String> {
-    if !folder.is_absolute() {
-        return Err(format!(
-            "Output folder path is not absolute: {}. Choose a folder in Settings.",
-            folder.display()
-        ));
+fn validate_path(folder: &Path) -> Result<(), OutputFolderError> {
+    if folder.is_absolute() {
+        Ok(())
+    } else {
+        Err(OutputFolderError::NotAbsolute(folder.to_path_buf()))
     }
-    let metadata = fs::metadata(folder).map_err(|error| {
-        format!(
-            "Could not access output folder {}: {error}",
-            folder.display()
-        )
+}
+
+fn validate_directory(folder: &Path) -> Result<(), OutputFolderError> {
+    validate_path(folder)?;
+    let metadata = fs::metadata(folder).map_err(|error| OutputFolderError::Inaccessible {
+        path: folder.to_path_buf(),
+        error,
     })?;
-    if !metadata.is_dir() {
-        return Err(format!(
-            "Output folder is not a directory: {}",
-            folder.display()
-        ));
+    if metadata.is_dir() {
+        Ok(())
+    } else {
+        Err(OutputFolderError::NotDirectory(folder.to_path_buf()))
     }
-    Ok(())
 }
 
 fn open_command(folder: &Path) -> Command {
@@ -59,11 +118,11 @@ fn open_command(folder: &Path) -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{open, open_command, validate_directory};
+    use super::{OutputFolderError, open, open_command, validate_directory, validate_path};
     use std::{
         ffi::OsStr,
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -111,7 +170,7 @@ mod tests {
         let fixture = FixtureDirectory::create();
         let missing = fixture.0.join("missing output");
         let error = open(missing.clone()).expect_err("missing path must fail visibly");
-        assert!(error.contains("Could not access output folder"));
+        assert!(error.to_string().contains("Could not access output folder"));
         assert!(!missing.exists());
     }
 
@@ -121,13 +180,21 @@ mod tests {
         let file = fixture.0.join("not a directory");
         fs::write(&file, b"fixture").expect("create regular file fixture");
         let error = validate_directory(&file).expect_err("file path must fail");
-        assert!(error.contains("Output folder is not a directory"));
+        assert!(matches!(&error, OutputFolderError::NotDirectory(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("Output folder is not a directory")
+        );
     }
 
     #[test]
     fn rejects_relative_paths_instead_of_guessing_a_working_directory() {
-        let error = validate_directory(PathBuf::from("~/Movies/Prophesee Capture").as_path())
-            .expect_err("relative and tilde-prefixed paths must fail");
-        assert!(error.contains("not absolute"));
+        let relative = PathBuf::from("~/Movies/Prophesee Capture");
+        let error = validate_path(Path::new(&relative)).expect_err("relative paths must fail");
+        assert!(matches!(&error, OutputFolderError::NotAbsolute(_)));
+        assert!(error.to_string().contains("not absolute"));
+        let error = validate_directory(&relative).expect_err("relative paths must fail");
+        assert!(matches!(&error, OutputFolderError::NotAbsolute(_)));
     }
 }

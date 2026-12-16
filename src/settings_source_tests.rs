@@ -358,6 +358,7 @@ fn default_centre_view_choices_persist(cx: &mut TestAppContext) {
     let mounted = mount_settings(cx, Settings::default(), 640.0, 1200.0, 16.0);
     let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
     for (selector, expected) in [
+        ("default-centre-view-needle", CentreView::Needle),
         ("default-centre-view-piezo", CentreView::Piezo),
         ("default-centre-view-split", CentreView::Split),
         ("default-centre-view-events", CentreView::Events),
@@ -477,7 +478,7 @@ fn bench_auto_setup_and_sync_toggles_persist(cx: &mut TestAppContext) {
     assert!(!mounted.shared.lock().unwrap().auto_setup_bench());
     assert!(mounted.shared.lock().unwrap().auto_setup_camera_connect());
     assert!(
-        mounted
+        !mounted
             .shared
             .lock()
             .unwrap()
@@ -506,7 +507,7 @@ fn bench_auto_setup_and_sync_toggles_persist(cx: &mut TestAppContext) {
     let in_memory = mounted.shared.lock().unwrap().clone();
     assert!(in_memory.auto_setup_bench());
     assert!(!in_memory.auto_setup_camera_connect());
-    assert!(!in_memory.auto_setup_hot_pixel_calibration());
+    assert!(in_memory.auto_setup_hot_pixel_calibration());
     assert!(!in_memory.auto_setup_wavegen());
     assert!(!in_memory.auto_setup_scope());
     assert!(!in_memory.bench_preset().wavegen.sync);
@@ -564,7 +565,10 @@ fn bench_waveform_switches_persist_and_toggle_input_read_only(cx: &mut TestAppCo
     window_cx.simulate_keystrokes("backspace");
     window_cx.update(|window, app| window.draw(app).clear(app));
     let phase_after_noise_edit = mounted.settings.read_with(&window_cx, |view, app| {
-        view.bench_phase_input.read(app).text().to_owned()
+        view.bench_input(BenchNumericField::PhaseDeg)
+            .read(app)
+            .text()
+            .to_owned()
     });
     assert_eq!(phase_after_noise_edit, "0");
 
@@ -592,7 +596,10 @@ fn bench_waveform_switches_persist_and_toggle_input_read_only(cx: &mut TestAppCo
     window_cx.simulate_keystrokes("backspace");
     window_cx.update(|window, app| window.draw(app).clear(app));
     let freq_after_dc_edit = mounted.settings.read_with(&window_cx, |view, app| {
-        view.bench_frequency_input.read(app).text().to_owned()
+        view.bench_input(BenchNumericField::FrequencyHz)
+            .read(app)
+            .text()
+            .to_owned()
     });
     assert_eq!(freq_after_dc_edit, "0.5");
 
@@ -625,17 +632,17 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     let mut window_cx = gpui::VisualTestContext::from_window(mounted.window, cx);
 
     mounted.settings.update(&mut window_cx, |view, cx| {
-        view.bench_frequency_input
+        view.bench_input(BenchNumericField::FrequencyHz)
             .update(cx, |input, cx| input.set_text("1.25", cx));
-        view.bench_amplitude_input
+        view.bench_input(BenchNumericField::AmplitudeVpp)
             .update(cx, |input, cx| input.set_text("1.5", cx));
-        view.bench_offset_input
+        view.bench_input(BenchNumericField::OffsetV)
             .update(cx, |input, cx| input.set_text("0.4", cx));
-        view.bench_phase_input
+        view.bench_input(BenchNumericField::PhaseDeg)
             .update(cx, |input, cx| input.set_text("30", cx));
-        view.bench_ch4_scale_input
+        view.bench_input(BenchNumericField::Ch4ScaleVPerDiv)
             .update(cx, |input, cx| input.set_text("0.5", cx));
-        view.bench_timebase_input
+        view.bench_input(BenchNumericField::TimebaseScaleSPerDiv)
             .update(cx, |input, cx| input.set_text("0.2", cx));
     });
     window_cx.update(|window, app| window.draw(app).clear(app));
@@ -666,7 +673,7 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     assert_eq!(loaded.bench_preset(), expected);
 
     mounted.settings.update(&mut window_cx, |view, cx| {
-        view.bench_frequency_input
+        view.bench_input(BenchNumericField::FrequencyHz)
             .update(cx, |input, cx| input.set_text("bad", cx));
     });
     window_cx.update(|window, app| window.draw(app).clear(app));
@@ -678,7 +685,9 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     window_cx.update(|window, app| window.draw(app).clear(app));
 
     assert!(mounted.settings.read_with(&window_cx, |view, app| {
-        view.bench_frequency_input.read(app).has_error()
+        view.bench_input(BenchNumericField::FrequencyHz)
+            .read(app)
+            .has_error()
     }));
     assert!(
         window_cx
@@ -690,11 +699,11 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     assert_eq!(loaded.bench_preset(), expected);
 
     mounted.settings.update(&mut window_cx, |view, cx| {
-        view.bench_frequency_input
+        view.bench_input(BenchNumericField::FrequencyHz)
             .update(cx, |input, cx| input.set_text("1.25", cx));
-        view.bench_amplitude_input
+        view.bench_input(BenchNumericField::AmplitudeVpp)
             .update(cx, |input, cx| input.set_text("7", cx));
-        view.bench_offset_input
+        view.bench_input(BenchNumericField::OffsetV)
             .update(cx, |input, cx| input.set_text("2", cx));
     });
     window_cx.update(|window, app| window.draw(app).clear(app));
@@ -707,8 +716,12 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
 
     let (amp_err, offset_err) = mounted.settings.read_with(&window_cx, |view, app| {
         (
-            view.bench_amplitude_input.read(app).has_error(),
-            view.bench_offset_input.read(app).has_error(),
+            view.bench_input(BenchNumericField::AmplitudeVpp)
+                .read(app)
+                .has_error(),
+            view.bench_input(BenchNumericField::OffsetV)
+                .read(app)
+                .has_error(),
         )
     });
     assert!(amp_err);
@@ -723,7 +736,10 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     window_cx.run_until_parked();
     window_cx.update(|window, app| window.draw(app).clear(app));
     let reverted_offset = mounted.settings.read_with(&window_cx, |view, app| {
-        view.bench_offset_input.read(app).text().to_owned()
+        view.bench_input(BenchNumericField::OffsetV)
+            .read(app)
+            .text()
+            .to_owned()
     });
     assert_eq!(reverted_offset, "0.4");
 
@@ -742,12 +758,30 @@ fn bench_numeric_preset_edits_apply_reject_invalid_and_reset_to_default(cx: &mut
     assert_eq!(loaded.bench_preset(), BenchPreset::default());
     let texts = mounted.settings.read_with(&window_cx, |view, app| {
         [
-            view.bench_frequency_input.read(app).text().to_owned(),
-            view.bench_amplitude_input.read(app).text().to_owned(),
-            view.bench_offset_input.read(app).text().to_owned(),
-            view.bench_phase_input.read(app).text().to_owned(),
-            view.bench_ch4_scale_input.read(app).text().to_owned(),
-            view.bench_timebase_input.read(app).text().to_owned(),
+            view.bench_input(BenchNumericField::FrequencyHz)
+                .read(app)
+                .text()
+                .to_owned(),
+            view.bench_input(BenchNumericField::AmplitudeVpp)
+                .read(app)
+                .text()
+                .to_owned(),
+            view.bench_input(BenchNumericField::OffsetV)
+                .read(app)
+                .text()
+                .to_owned(),
+            view.bench_input(BenchNumericField::PhaseDeg)
+                .read(app)
+                .text()
+                .to_owned(),
+            view.bench_input(BenchNumericField::Ch4ScaleVPerDiv)
+                .read(app)
+                .text()
+                .to_owned(),
+            view.bench_input(BenchNumericField::TimebaseScaleSPerDiv)
+                .read(app)
+                .text()
+                .to_owned(),
         ]
     });
     assert_eq!(texts, ["0.5", "0.36", "0.18", "0", "0.2", "0.5"]);
