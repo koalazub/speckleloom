@@ -20,6 +20,13 @@ Prophesee Capture is built on open-source software. This file records the primar
 | MCAP | 0.26.0 | MIT | https://github.com/foxglove/mcap |
 | FlatBuffers | 25.12.19 | Apache-2.0 | https://github.com/google/flatbuffers |
 
+## Error handling
+
+| Component | Version | License | Repository |
+| --- | --- | --- | --- |
+| thiserror | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
+| anyhow | 1.0.104 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
+
 ## macOS application
 
 | Component | Version | License | Repository |

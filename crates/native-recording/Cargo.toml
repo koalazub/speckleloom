@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 capture-protocol = { path = "../capture-protocol" }
-thiserror = "=2.0.21"
+thiserror = { workspace = true }
 flatbuffers = "=25.12.19"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 native-stream-types = { path = "../native-stream-types" }

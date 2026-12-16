@@ -10,4 +10,4 @@ bench-probe = []
 
 [dependencies]
 rusb = "=0.9.4"
-thiserror = "=2.0.21"
+thiserror = { workspace = true }

@@ -19,7 +19,7 @@ capture-protocol = { path = "../crates/capture-protocol" }
 native-recording = { path = "../crates/native-recording" }
 native-replay = { path = "../crates/native-replay" }
 native-stream-types = { path = "../crates/native-stream-types" }
-anyhow = "1.0.105"
+anyhow = "=1.0.104"
 clap = "4.6.10"
 rerun = { version = "=0.43.2", default-features = false, features = ["sdk"] }
 serde = { version = "1.0.229", features = ["derive"] }

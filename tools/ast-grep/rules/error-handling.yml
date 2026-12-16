@@ -1,0 +1,84 @@
+id: library-result-string
+language: Rust
+severity: error
+message: Public library APIs must return a typed error, not Result with String.
+files:
+  - crates/*/src/**/*.rs
+  - research/crates/*/src/**/*.rs
+rule:
+  kind: function_item
+  all:
+    - has:
+        kind: visibility_modifier
+        regex: '^pub$'
+    - has:
+        field: return_type
+        regex: '(?s)^(std::result::Result|core::result::Result|Result)<.*,\s*(std::string::String|alloc::string::String|String)\s*>$'
+---
+id: library-anyhow-error
+language: Rust
+severity: error
+message: Public library APIs must not expose anyhow errors; use a typed thiserror enum.
+files:
+  - crates/*/src/**/*.rs
+  - research/crates/*/src/**/*.rs
+rule:
+  kind: function_item
+  all:
+    - has:
+        kind: visibility_modifier
+        regex: '^pub$'
+    - has:
+        field: return_type
+        regex: '(?s)^((::)?anyhow::Error|(::)?anyhow::Result|(::)?anyhow::Result<.*>|(std::result::Result|core::result::Result|Result)<.*,\s*(::)?anyhow::Error\s*>)$'
+---
+id: library-unqualified-result-alias
+language: Rust
+severity: error
+message: One-argument Result return types hide the error type; name a typed error or use anyhow only at process edges.
+files:
+  - crates/*/src/**/*.rs
+  - research/crates/*/src/**/*.rs
+rule:
+  kind: function_item
+  all:
+    - has:
+        kind: visibility_modifier
+        regex: '^pub$'
+    - has:
+        field: return_type
+        regex: '^Result<([^<>,]|<[^<>]*>)+>$'
+---
+id: library-trait-error
+language: Rust
+severity: error
+message: Public trait methods must return typed errors, not Result with String or anyhow errors.
+files:
+  - crates/*/src/**/*.rs
+  - research/crates/*/src/**/*.rs
+rule:
+  all:
+    - any:
+        - kind: function_item
+        - kind: function_signature_item
+    - inside:
+        kind: trait_item
+        stopBy: end
+        has:
+          kind: visibility_modifier
+          regex: '^pub$'
+    - has:
+        field: return_type
+        regex: '(?s)^((std::result::Result|core::result::Result|Result)<.*,\s*(std::string::String|alloc::string::String|String)\s*>|(::)?anyhow::Error|(::)?anyhow::Result|(::)?anyhow::Result<.*>|(std::result::Result|core::result::Result|Result)<.*,\s*(::)?anyhow::Error\s*>|Result<([^<>,]|<[^<>]*>)+>)$'
+---
+id: lossy-map-err
+language: Rust
+severity: error
+message: map_err must preserve the source cause instead of discarding it with an ignored closure parameter.
+files:
+  - '**/*.rs'
+rule:
+  pattern: $EXPR.map_err($CLOSURE)
+constraints:
+  CLOSURE:
+    regex: '^\s*[|]\s*_[A-Za-z0-9_]*(\s*:\s*[^|]+)?\s*[|]'

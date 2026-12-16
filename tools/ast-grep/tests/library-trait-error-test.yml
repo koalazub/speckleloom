@@ -1,0 +1,33 @@
+id: library-trait-error
+valid:
+  - |
+    pub trait Service {
+        fn run(&self) -> Result<(), FilterError>;
+    }
+  - |
+    pub trait Service {
+        fn run(&self) -> Result<(), FilterError> { Ok(()) }
+    }
+  - |
+    pub(crate) trait Internal {
+        fn run(&self) -> Result<(), String>;
+    }
+  - |
+    fn helper() -> Result<(), String> { Ok(()) }
+invalid:
+  - |
+    pub trait Service {
+        fn run(&self) -> Result<(), String>;
+    }
+  - |
+    pub trait Service {
+        fn run(&self) -> Result<(), String> { Ok(()) }
+    }
+  - |
+    pub trait Service {
+        fn run(&self) -> anyhow::Result<()>;
+    }
+  - |
+    pub trait Service {
+        fn run(&self) -> Result<()>;
+    }

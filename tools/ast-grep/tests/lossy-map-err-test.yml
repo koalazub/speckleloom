@@ -1,0 +1,27 @@
+id: lossy-map-err
+valid:
+  - |
+    fn f(result: Result<(), Error>) {
+        let _ = result.map_err(|error| Error::Wrapped { source: error });
+    }
+  - |
+    fn f(result: Result<(), Error>) {
+        let _ = result.map_err(Error::from);
+    }
+  - |
+    fn f(result: Result<(), Error>) {
+        let _ = result.map_err(String::from);
+    }
+invalid:
+  - |
+    fn f(result: Result<(), Error>) {
+        let _ = result.map_err(|_| Error::Discarded);
+    }
+  - |
+    fn f(result: Result<(), Error>) {
+        let _ = result.map_err(|_error| Error::Discarded);
+    }
+  - |
+    fn f(result: Result<(), Error>) {
+        let _ = result.map_err(|_err: std::io::Error| Error::Discarded);
+    }

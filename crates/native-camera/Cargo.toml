@@ -5,6 +5,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-thiserror = "=2.0.21"
+thiserror = { workspace = true }
 native-stream-types = { path = "../native-stream-types" }
 neuromorphic-drivers = "=0.17.0"

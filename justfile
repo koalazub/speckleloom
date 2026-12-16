@@ -40,6 +40,8 @@ swift-test: swift-application-control-test swift-appkit-test
 
 rust-lock:
     cargo update --offline --package prophesee-gpui --package prophesee-events --package native-piezo --package native-instruments --package neuromorphic-drivers
+    cargo update --package anyhow --precise 1.0.104
+    cargo update --manifest-path research/Cargo.toml --package anyhow --precise 1.0.104
 
 rust-lock-refresh:
     cargo update --package prophesee-gpui --package prophesee-events --package gpui --package gpui_platform --package native-piezo
@@ -76,7 +78,11 @@ toolchain-versions:
 run:
     nix run 'path:{{justfile_directory()}}#default'
 
-check-fast: nix-parse nix-format-check rust-format-check research-fmt-check
+error-guardrails:
+    ast-grep test --config sgconfig.yml --skip-snapshot-tests
+    nu --no-config-file tools/error-guardrails.nu check
+
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails
 
 check: check-fast rust-clippy research-clippy test research-test package
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.bundle' 'path:{{justfile_directory()}}#checks.aarch64-darwin.installer'

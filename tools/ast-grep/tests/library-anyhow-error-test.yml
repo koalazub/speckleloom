@@ -1,0 +1,17 @@
+id: library-anyhow-error
+valid:
+  - |
+    pub fn typed() -> Result<(), FilterError> { Ok(()) }
+  - |
+    pub(crate) fn internal() -> anyhow::Result<()> { Ok(()) }
+  - |
+    fn private() -> anyhow::Result<()> { Ok(()) }
+invalid:
+  - |
+    pub fn error() -> anyhow::Error { anyhow::anyhow!("failed") }
+  - |
+    pub fn result() -> anyhow::Result<()> { Ok(()) }
+  - |
+    pub fn explicit() -> Result<(), anyhow::Error> { Ok(()) }
+  - |
+    pub fn qualified() -> std::result::Result<(), ::anyhow::Error> { Ok(()) }

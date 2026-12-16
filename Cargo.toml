@@ -22,7 +22,12 @@ members = [
 ]
 resolver = "3"
 
+[workspace.dependencies]
+anyhow = "=1.0.104"
+thiserror = "=2.0.21"
+
 [dependencies]
+anyhow = { workspace = true }
 capture-protocol = { path = "crates/capture-protocol" }
 event-filters = { path = "crates/event-filters" }
 flatbuffers = "=25.12.19"
