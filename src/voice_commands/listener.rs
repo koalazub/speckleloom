@@ -8,11 +8,25 @@ use std::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 const MAX_TRANSCRIPT_BYTES: usize = 1_048_576;
 const HEX_NOT_RUNNING_EXIT_CODE: i32 = 3;
 const HEX_NO_SPEECH_EXIT_CODE: i32 = 4;
+const NO_SPEECH_RETRY_BASE_MS: u64 = 250;
+const NO_SPEECH_RETRY_MAX_MS: u64 = 2_000;
+
+pub(crate) type VoiceWake = Arc<dyn Fn() + Send + Sync>;
+
+pub(crate) struct VoiceListenerContext<'a> {
+    pub(crate) hex_bin: &'a Path,
+    pub(crate) stop: &'a AtomicBool,
+    pub(crate) status: &'a Mutex<VoiceListenerStatus>,
+    pub(crate) window_gate: &'a VoiceWindowGate,
+    pub(crate) child_pid: &'a Mutex<Option<u32>>,
+    pub(crate) wake: Option<VoiceWake>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum VoiceListenerStatus {
@@ -99,6 +113,7 @@ fn wait_for_voice_window(
     gate: &VoiceWindowGate,
     stop: &AtomicBool,
     status: &Mutex<VoiceListenerStatus>,
+    wake: Option<&VoiceWake>,
 ) -> bool {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -107,7 +122,7 @@ fn wait_for_voice_window(
         if gate.is_active() {
             return true;
         }
-        set_status(status, VoiceListenerStatus::Paused);
+        set_status(status, wake, VoiceListenerStatus::Paused);
         let mut guard = gate.lock_state();
         if *guard == VoiceWindowState::Active {
             return true;
@@ -126,6 +141,49 @@ fn wait_for_voice_window(
         if *guard == VoiceWindowState::Active {
             return true;
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryWaitOutcome {
+    Ready,
+    Inactive,
+    Stopped,
+}
+
+fn no_speech_retry_delay(consecutive_no_speech: u32) -> Duration {
+    let exponent = consecutive_no_speech.min(4);
+    let millis = NO_SPEECH_RETRY_BASE_MS
+        .saturating_mul(1_u64 << exponent)
+        .min(NO_SPEECH_RETRY_MAX_MS);
+    Duration::from_millis(millis)
+}
+
+fn wait_for_retry_deadline(
+    gate: &VoiceWindowGate,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> RetryWaitOutcome {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return RetryWaitOutcome::Stopped;
+        }
+        let mut guard = gate.lock_state();
+        if *guard != VoiceWindowState::Active {
+            return RetryWaitOutcome::Inactive;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return RetryWaitOutcome::Ready;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (next, _) = gate
+            .inner
+            .changed
+            .wait_timeout_while(guard, remaining, |state| *state == VoiceWindowState::Active)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = next;
+        drop(guard);
     }
 }
 
@@ -149,11 +207,7 @@ fn classify_hex_exit(code: Option<i32>) -> HexExitOutcome {
 }
 
 pub(crate) fn listen_loop<F, U>(
-    hex_bin: &Path,
-    stop: &AtomicBool,
-    status: &Mutex<VoiceListenerStatus>,
-    window_gate: &VoiceWindowGate,
-    child_pid: &Mutex<Option<u32>>,
+    context: VoiceListenerContext<'_>,
     mut execute: F,
     mut report_unmatched: U,
 ) -> i32
@@ -161,21 +215,35 @@ where
     F: FnMut(VoiceIntent) -> Result<String, String>,
     U: FnMut(&str),
 {
+    let VoiceListenerContext {
+        hex_bin,
+        stop,
+        status,
+        window_gate,
+        child_pid,
+        wake,
+    } = context;
+    let mut consecutive_no_speech = 0_u32;
     loop {
         if stop.load(Ordering::SeqCst) {
-            set_status(status, VoiceListenerStatus::Stopped);
+            set_status(status, wake.as_ref(), VoiceListenerStatus::Stopped);
             return 0;
         }
-        if !wait_for_voice_window(window_gate, stop, status) {
-            set_status(status, VoiceListenerStatus::Stopped);
+        let was_inactive = !window_gate.is_active();
+        if !wait_for_voice_window(window_gate, stop, status, wake.as_ref()) {
+            set_status(status, wake.as_ref(), VoiceListenerStatus::Stopped);
             return 0;
         }
-        set_status(status, VoiceListenerStatus::Listening);
+        if was_inactive {
+            consecutive_no_speech = 0;
+        }
+        set_status(status, wake.as_ref(), VoiceListenerStatus::Listening);
         let mut hex_child = match spawn_hex_child(hex_bin) {
             Ok(child) => child,
             Err(error) => {
                 set_status(
                     status,
+                    wake.as_ref(),
                     VoiceListenerStatus::Failed(format!("failed to start hex dictation: {error}")),
                 );
                 return 1;
@@ -186,7 +254,7 @@ where
             let _ = hex_child.kill();
             let _ = hex_child.wait();
             clear_child_pid(child_pid, hex_child.id());
-            set_status(status, VoiceListenerStatus::Stopped);
+            set_status(status, wake.as_ref(), VoiceListenerStatus::Stopped);
             return 0;
         }
         let Some(mut hex_stdout) = hex_child.stdout.take() else {
@@ -195,6 +263,7 @@ where
             clear_child_pid(child_pid, hex_child.id());
             set_status(
                 status,
+                wake.as_ref(),
                 VoiceListenerStatus::Failed("hex dictation stdout was not piped".into()),
             );
             return 1;
@@ -205,7 +274,7 @@ where
                 let _ = hex_child.kill();
                 let _ = hex_child.wait();
                 clear_child_pid(child_pid, hex_child.id());
-                set_status(status, VoiceListenerStatus::Failed(message));
+                set_status(status, wake.as_ref(), VoiceListenerStatus::Failed(message));
                 return 1;
             }
         };
@@ -215,6 +284,7 @@ where
                 clear_child_pid(child_pid, hex_child.id());
                 set_status(
                     status,
+                    wake.as_ref(),
                     VoiceListenerStatus::Failed(format!(
                         "failed to wait for hex dictation: {error}"
                     )),
@@ -224,19 +294,36 @@ where
         };
         clear_child_pid(child_pid, hex_child.id());
         if stop.load(Ordering::SeqCst) {
-            set_status(status, VoiceListenerStatus::Stopped);
+            set_status(status, wake.as_ref(), VoiceListenerStatus::Stopped);
             return 0;
         }
         match classify_hex_exit(exit_status.code()) {
-            HexExitOutcome::Success => {}
-            HexExitOutcome::NoSpeech => continue,
+            HexExitOutcome::Success => {
+                consecutive_no_speech = 0;
+            }
+            HexExitOutcome::NoSpeech => {
+                if !window_gate.is_active() {
+                    continue;
+                }
+                let delay = no_speech_retry_delay(consecutive_no_speech);
+                consecutive_no_speech = consecutive_no_speech.saturating_add(1);
+                let deadline = Instant::now() + delay;
+                match wait_for_retry_deadline(window_gate, stop, deadline) {
+                    RetryWaitOutcome::Ready | RetryWaitOutcome::Inactive => continue,
+                    RetryWaitOutcome::Stopped => {
+                        set_status(status, wake.as_ref(), VoiceListenerStatus::Stopped);
+                        return 0;
+                    }
+                }
+            }
             HexExitOutcome::NotRunning => {
-                set_status(status, VoiceListenerStatus::HexUnavailable);
+                set_status(status, wake.as_ref(), VoiceListenerStatus::HexUnavailable);
                 return 1;
             }
             HexExitOutcome::Failed(code) => {
                 set_status(
                     status,
+                    wake.as_ref(),
                     VoiceListenerStatus::Failed(format!("hex dictation exited with code {code}")),
                 );
                 return 1;
@@ -244,6 +331,7 @@ where
             HexExitOutcome::TerminatedBySignal => {
                 set_status(
                     status,
+                    wake.as_ref(),
                     VoiceListenerStatus::Failed("hex dictation terminated by signal".into()),
                 );
                 return 1;
@@ -261,11 +349,22 @@ where
     }
 }
 
-fn set_status(status: &Mutex<VoiceListenerStatus>, value: VoiceListenerStatus) {
-    let mut guard = status
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *guard = value;
+fn set_status(
+    status: &Mutex<VoiceListenerStatus>,
+    wake: Option<&VoiceWake>,
+    value: VoiceListenerStatus,
+) {
+    let changed = {
+        let mut guard = status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let changed = *guard != value;
+        *guard = value;
+        changed
+    };
+    if changed && let Some(wake) = wake {
+        wake();
+    }
 }
 
 fn spawn_hex_child(hex_bin: &Path) -> std::io::Result<Child> {
@@ -367,12 +466,17 @@ mod tests {
     fn listen_loop_stopped_before_first_cycle_never_spawns_hex() {
         let stop = AtomicBool::new(true);
         let status = Mutex::new(VoiceListenerStatus::Stopped);
+        let gate = new_voice_window_gate(true);
+        let child_pid = Mutex::new(None);
         let result = listen_loop(
-            Path::new("/nonexistent/prophesee-voice-test-hex"),
-            &stop,
-            &status,
-            &new_voice_window_gate(true),
-            &Mutex::new(None),
+            VoiceListenerContext {
+                hex_bin: Path::new("/nonexistent/prophesee-voice-test-hex"),
+                stop: &stop,
+                status: &status,
+                window_gate: &gate,
+                child_pid: &child_pid,
+                wake: None,
+            },
             |_| Ok("queued".to_owned()),
             |_| {},
         );
@@ -393,7 +497,7 @@ mod tests {
         let thread_stop = stop.clone();
         let thread_status = status.clone();
         let handle = std::thread::spawn(move || {
-            wait_for_voice_window(&thread_gate, &thread_stop, &thread_status)
+            wait_for_voice_window(&thread_gate, &thread_stop, &thread_status, None)
         });
         stop.store(true, Ordering::SeqCst);
         wake_voice_listener(&gate);
@@ -408,6 +512,61 @@ mod tests {
         assert!(gate.is_active());
         set_voice_window_active(&gate, false);
         assert!(!gate.is_active());
+    }
+
+    #[test]
+    fn no_speech_retry_backoff_is_bounded() {
+        assert_eq!(
+            no_speech_retry_delay(0),
+            Duration::from_millis(NO_SPEECH_RETRY_BASE_MS)
+        );
+        assert_eq!(
+            no_speech_retry_delay(1),
+            Duration::from_millis(NO_SPEECH_RETRY_BASE_MS * 2)
+        );
+        assert_eq!(
+            no_speech_retry_delay(100),
+            Duration::from_millis(NO_SPEECH_RETRY_MAX_MS)
+        );
+    }
+
+    #[test]
+    fn retry_deadline_wait_reports_ready_inactive_and_stopped() {
+        let gate = new_voice_window_gate(true);
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            wait_for_retry_deadline(&gate, &stop, Instant::now()),
+            RetryWaitOutcome::Ready
+        );
+        set_voice_window_active(&gate, false);
+        assert_eq!(
+            wait_for_retry_deadline(&gate, &stop, Instant::now() + Duration::from_secs(5)),
+            RetryWaitOutcome::Inactive
+        );
+        set_voice_window_active(&gate, true);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(
+            wait_for_retry_deadline(&gate, &stop, Instant::now() + Duration::from_secs(5)),
+            RetryWaitOutcome::Stopped
+        );
+    }
+
+    #[test]
+    fn status_changes_wake_the_listener_observer() {
+        use std::sync::atomic::AtomicUsize;
+
+        let status = Mutex::new(VoiceListenerStatus::Stopped);
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wake_count);
+        let wake: VoiceWake = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        set_status(&status, Some(&wake), VoiceListenerStatus::Listening);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+        set_status(&status, Some(&wake), VoiceListenerStatus::Listening);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 1);
+        set_status(&status, Some(&wake), VoiceListenerStatus::Paused);
+        assert_eq!(wake_count.load(Ordering::SeqCst), 2);
     }
 
     #[test]

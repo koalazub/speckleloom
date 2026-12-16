@@ -4,8 +4,9 @@ mod mcp_client;
 
 pub(crate) use intent::VoiceIntent;
 pub(crate) use listener::{
-    VoiceListenerStatus, VoiceWindowGate, hex_binary, kill_child_in_slot, listen_loop,
-    new_voice_window_gate, set_voice_window_active, wake_voice_listener,
+    VoiceListenerContext, VoiceListenerStatus, VoiceWake, VoiceWindowGate, hex_binary,
+    kill_child_in_slot, listen_loop, new_voice_window_gate, set_voice_window_active,
+    wake_voice_listener,
 };
 
 use intent::bounded_display_transcript;
@@ -54,11 +55,14 @@ pub(crate) fn run() -> i32 {
     let mut mcp_client: Option<McpStdioClient> = None;
     let window_gate = new_voice_window_gate(true);
     let result = listen_loop(
-        &hex_binary,
-        &stop,
-        &status,
-        &window_gate,
-        &child_pid,
+        VoiceListenerContext {
+            hex_bin: &hex_binary,
+            stop: &stop,
+            status: &status,
+            window_gate: &window_gate,
+            child_pid: &child_pid,
+            wake: None,
+        },
         |intent| {
             if mcp_client.is_none() {
                 match McpStdioClient::connect(&server_binary) {

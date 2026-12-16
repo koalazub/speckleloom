@@ -82,6 +82,7 @@ pub(crate) struct AgentBridge {
     socket_path: PathBuf,
     socket_identity: SocketIdentity,
     stop: Arc<AtomicBool>,
+    harvest_thread: thread::Thread,
     workers: BridgeWorkers,
 }
 
@@ -110,6 +111,7 @@ impl AgentBridge {
                 return Err(error);
             }
         };
+        let harvest_wake = harvest_thread.thread().clone();
         let listener_state = Arc::clone(&state);
         let listener_stop = Arc::clone(&stop);
         let listener_thread = thread::Builder::new()
@@ -119,6 +121,7 @@ impl AgentBridge {
             Ok(handle) => handle,
             Err(error) => {
                 stop.store(true, Ordering::SeqCst);
+                harvest_wake.unpark();
                 let _ = harvest_thread.join();
                 remove_created_socket(&socket_path, socket_identity);
                 return Err(error);
@@ -129,6 +132,7 @@ impl AgentBridge {
             socket_path,
             socket_identity,
             stop,
+            harvest_thread: harvest_wake,
             workers: BridgeWorkers::Running {
                 harvest: harvest_thread,
                 listener: listener_thread,
@@ -145,12 +149,18 @@ impl AgentBridge {
         discovery: Option<CachedDiscovery>,
         paint: Option<PaintEvidence>,
     ) {
-        let mut state = lock_state(&self.state);
-        state.set_harvest(discovery, paint);
+        let changed = {
+            let mut state = lock_state(&self.state);
+            state.set_harvest(discovery, paint)
+        };
+        if changed {
+            self.harvest_thread.unpark();
+        }
     }
 
     fn request_shutdown(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.harvest_thread.unpark();
         let _ = UnixStream::connect(&self.socket_path);
         if let BridgeWorkers::Running { harvest, listener } =
             std::mem::replace(&mut self.workers, BridgeWorkers::Stopped)
@@ -251,22 +261,49 @@ fn harvest_loop(supervisor: Supervisor, state: Arc<Mutex<BridgeState>>, stop: Ar
     publish_snapshot(&supervisor, &state);
     let mut next_publish_at = Instant::now() + PUBLISH_INTERVAL;
     let mut dirty = false;
-    while !stop.load(Ordering::SeqCst) {
-        let mut context = Context::from_waker(&waker);
-        let mut changed = Box::pin(subscription.changed());
-        if matches!(changed.as_mut().poll(&mut context), Poll::Ready(_)) {
-            dirty = true;
+    'outer: while !stop.load(Ordering::SeqCst) {
+        let mut changed = std::pin::pin!(subscription.changed());
+        let mut changed_ready = false;
+        let mut subscription_closed = false;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                break 'outer;
+            }
+            if lock_state(&state).harvest_dirty() {
+                dirty = true;
+            }
+            if !changed_ready {
+                let mut context = Context::from_waker(&waker);
+                match changed.as_mut().poll(&mut context) {
+                    Poll::Ready(true) => {
+                        changed_ready = true;
+                        dirty = true;
+                    }
+                    Poll::Ready(false) => {
+                        changed_ready = true;
+                        subscription_closed = true;
+                    }
+                    Poll::Pending => {}
+                }
+            }
+            let now = Instant::now();
+            if dirty && now >= next_publish_at {
+                publish_snapshot(&supervisor, &state);
+                dirty = false;
+                next_publish_at = Instant::now() + PUBLISH_INTERVAL;
+                break;
+            }
+            if subscription_closed {
+                break 'outer;
+            }
+            if dirty {
+                thread::park_timeout(next_publish_at.saturating_duration_since(now));
+            } else if changed_ready {
+                break;
+            } else {
+                thread::park();
+            }
         }
-        drop(changed);
-        if lock_state(&state).harvest_dirty() {
-            dirty = true;
-        }
-        if dirty && Instant::now() >= next_publish_at {
-            publish_snapshot(&supervisor, &state);
-            dirty = false;
-            next_publish_at = Instant::now() + PUBLISH_INTERVAL;
-        }
-        thread::park_timeout(Duration::from_millis(50));
     }
 }
 

@@ -1,5 +1,232 @@
 use crate::*;
+use std::cell::RefCell;
+use std::future::Future;
 use std::path::Path;
+use std::task::Poll;
+
+const MAX_CACHED_BENCH_STATES: usize = 4;
+const PENDING_BENCH_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct CachedBenchState {
+    source: process_supervisor::SnapshotSource,
+    bench: native_instruments::BenchInstrumentsUpdate,
+}
+
+thread_local! {
+    static BENCH_STATE_CACHE: RefCell<Vec<CachedBenchState>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn cached_bench_state(
+    supervisor: &Supervisor,
+) -> native_instruments::BenchInstrumentsUpdate {
+    BENCH_STATE_CACHE
+        .with(|cache| {
+            cache
+                .borrow()
+                .iter()
+                .find(|entry| entry.source.is_live() && entry.source.matches(supervisor))
+                .map(|entry| entry.bench.clone())
+        })
+        .unwrap_or_else(|| supervisor.bench_state_snapshot())
+}
+
+fn store_cached_bench_state(
+    supervisor: &Supervisor,
+    bench: native_instruments::BenchInstrumentsUpdate,
+) -> bool {
+    let source = supervisor.snapshot_source();
+    BENCH_STATE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|entry| entry.source.is_live());
+        if let Some(entry) = cache
+            .iter_mut()
+            .find(|entry| entry.source.matches(supervisor))
+        {
+            if entry.bench == bench {
+                return false;
+            }
+            entry.bench = bench;
+            return true;
+        }
+        if cache.len() >= MAX_CACHED_BENCH_STATES {
+            cache.remove(0);
+        }
+        cache.push(CachedBenchState { source, bench });
+        true
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct NeedleRequestTrigger {
+    active: bool,
+    selected_channel: native_instruments::ScopeChannel,
+    wavegen_setup: native_instruments::InstrumentSetupState,
+    scope_setup: native_instruments::InstrumentSetupState,
+    wavegen_display: native_instruments::InstrumentDisplayState,
+    scope_display: native_instruments::InstrumentDisplayState,
+    setup_generation: u64,
+    display_generation: u64,
+    applied_targets: native_instruments::BenchInstrumentTargets,
+    applied_preset_present: bool,
+    wavegen_snapshot_present: bool,
+    scope_snapshot_present: bool,
+}
+
+impl NeedleRequestTrigger {
+    fn from_update(
+        bench: &native_instruments::BenchInstrumentsUpdate,
+        active: bool,
+        selected_channel: native_instruments::ScopeChannel,
+    ) -> Self {
+        Self {
+            active,
+            selected_channel,
+            wavegen_setup: bench.wavegen_setup.clone(),
+            scope_setup: bench.scope_setup.clone(),
+            wavegen_display: bench.wavegen_display.clone(),
+            scope_display: bench.scope_display.clone(),
+            setup_generation: bench.setup_generation,
+            display_generation: bench.display_generation,
+            applied_targets: bench.applied_targets,
+            applied_preset_present: bench.applied_preset.is_some(),
+            wavegen_snapshot_present: bench.wavegen_snapshot.is_some(),
+            scope_snapshot_present: bench.scope_snapshot.is_some(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct NeedleMeasurementPump {
+    last_trigger: Option<NeedleRequestTrigger>,
+    pending_trigger: bool,
+}
+
+struct BridgePumpState {
+    needle: NeedleMeasurementPump,
+    last_voice_status: Option<voice_commands::VoiceListenerStatus>,
+    last_harvest_paint: Option<(u64, u64, u64)>,
+    last_harvest_discovery: Option<camera_discovery::CameraDiscoveryState>,
+}
+
+fn pump_needle_measurement<R>(
+    needle: &mut needle_view::NeedleViewState,
+    bench: &native_instruments::BenchInstrumentsUpdate,
+    calibration: Option<&needle_model::NeedleCalibration>,
+    active: bool,
+    channel: native_instruments::ScopeChannel,
+    state: &mut NeedleMeasurementPump,
+    mut request: R,
+) -> bool
+where
+    R: FnMut(native_instruments::ScopeChannel) -> Result<(), String>,
+{
+    needle.adopt_selected_channel(channel);
+    needle.observe_bench(bench, calibration, active);
+    let trigger = NeedleRequestTrigger::from_update(bench, active, channel);
+    if state.last_trigger.as_ref() != Some(&trigger) {
+        state.last_trigger = Some(trigger);
+        state.pending_trigger = true;
+    }
+    if !state.pending_trigger {
+        return false;
+    }
+    if !active {
+        state.pending_trigger = false;
+        return false;
+    }
+    let signature = needle_model::BenchRequestSignature::from_update(bench);
+    if !needle.should_request_lvdt(bench.updated_unix_ms, &signature) {
+        return false;
+    }
+    let result = request(channel);
+    needle.record_lvdt_request(bench.updated_unix_ms, signature, result);
+    state.pending_trigger = false;
+    true
+}
+
+fn pump_bridge_tick(
+    this: &mut CaptureWindow,
+    state: &mut BridgePumpState,
+    cx: &mut Context<'_, CaptureWindow>,
+) -> Option<Instant> {
+    let mut changed = false;
+    while let Some(queued) = this.bridge_command_queue.take_next() {
+        let (accepted, message) = this.execute_bridge_command(queued.command, cx);
+        if !accepted {
+            this.status = message.clone();
+            changed = true;
+        }
+        queued.complete(accepted, message);
+    }
+    if this.sync_voice_listener(VoiceListenerTrigger::Reconcile) {
+        changed = true;
+    }
+    let voice_status = this
+        .voice_listener_status
+        .lock()
+        .map(|status| status.clone())
+        .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
+    if state.last_voice_status.as_ref() != Some(&voice_status) {
+        state.last_voice_status = Some(voice_status);
+        changed = true;
+    }
+    let bench_state = this.supervisor.bench_state();
+    if store_cached_bench_state(&this.supervisor, bench_state.clone()) {
+        changed = true;
+    }
+    if this.expire_pending_bench_apply(bench_state.updated_unix_ms) {
+        changed = true;
+    }
+    let (calibration, channel) = {
+        let preferences = this
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            preferences.needle_calibration().cloned(),
+            preferences.needle_scope_channel(),
+        )
+    };
+    let needle_active =
+        this.show_event_view && this.active_centre_panes().contains(CentrePaneKind::Needle);
+    let needle_state = this.piezo_view.borrow().needle.clone();
+    let request_changed = {
+        let supervisor = &this.supervisor;
+        let mut needle = needle_state.borrow_mut();
+        pump_needle_measurement(
+            &mut needle,
+            &bench_state,
+            calibration.as_ref(),
+            needle_active,
+            channel,
+            &mut state.needle,
+            |channel| supervisor.request_lvdt_measurement(channel),
+        )
+    };
+    if request_changed {
+        changed = true;
+    }
+    if this.agent_bridge.is_some() {
+        let paint = this.paint_evidence.get();
+        let discovery = this.camera_discovery.state().clone();
+        if state.last_harvest_paint != Some(paint)
+            || state.last_harvest_discovery.as_ref() != Some(&discovery)
+        {
+            state.last_harvest_paint = Some(paint);
+            state.last_harvest_discovery = Some(discovery);
+            this.harvest_agent_bridge();
+        }
+    } else {
+        state.last_harvest_paint = None;
+        state.last_harvest_discovery = None;
+    }
+    if changed {
+        cx.notify();
+    }
+    this.pending_bench_apply
+        .map(|(_, _, started)| started + PENDING_BENCH_APPLY_TIMEOUT)
+}
 
 impl CaptureWindow {
     pub(crate) fn choose_recording_provenance(&mut self, cx: &mut Context<'_, Self>) {
@@ -224,8 +451,13 @@ impl CaptureWindow {
         }
     }
 
+    pub(crate) fn wake_event_loop(&self) {
+        self.bridge_command_queue.notify();
+    }
+
     pub(crate) fn start_camera_discovery(&mut self, cx: &mut Context<'_, Self>) {
         let _ = self.reconcile_hardware_connections(HardwareReconcileTrigger::Startup, cx);
+        self.wake_event_loop();
     }
 
     pub(crate) fn request_camera_discovery(
@@ -237,6 +469,7 @@ impl CaptureWindow {
             return;
         }
         let generation = self.camera_discovery.begin_search();
+        self.wake_event_loop();
         let source = self.camera_discovery.source();
         self.camera_discovery_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -268,6 +501,7 @@ impl CaptureWindow {
                 self.reconcile_camera_auto_connect(cx)
             }
         }
+        self.wake_event_loop();
         cx.notify();
     }
 
@@ -360,6 +594,7 @@ impl CaptureWindow {
                     HardwareReconcileTrigger::UsbTopologyChanged,
                     cx,
                 );
+                self.wake_event_loop();
             }
         }
     }
@@ -384,6 +619,7 @@ impl CaptureWindow {
 
     pub(crate) fn recheck_bench_usb(&mut self, cx: &mut Context<'_, Self>) {
         let _ = self.reconcile_hardware_connections(HardwareReconcileTrigger::BenchRecheck, cx);
+        self.wake_event_loop();
     }
 
     pub(crate) fn apply_bench_instrument(
@@ -411,6 +647,7 @@ impl CaptureWindow {
         let stamp = self.supervisor.bench_state().updated_unix_ms;
         self.supervisor.set_bench_auto_setup(targets, preset);
         self.pending_bench_apply = Some((targets, stamp, Instant::now()));
+        self.wake_event_loop();
         self.status = match target {
             native_instruments::BenchInstrumentTargets::WavegenOnly => {
                 "Applying waveform generator settings with output off…".into()
@@ -616,21 +853,22 @@ impl CaptureWindow {
         self.supervisor
             .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
         let _ = self.reconcile_hardware_connections(HardwareReconcileTrigger::ReconnectAll, cx);
+        self.wake_event_loop();
         self.status = "Reconnecting camera, piezo, wavegen and scope…".into();
         cx.notify();
     }
 
     pub(crate) fn reconnect_piezo(&mut self, cx: &mut Context<'_, Self>) {
-        match self.reconcile_hardware_connections(HardwareReconcileTrigger::PiezoReconnect, cx) {
-            Some(result) => {
-                self.status = match result {
-                    Ok(()) => "Looking for the piezo device on USB…".into(),
-                    Err(error) => error,
-                };
-                cx.notify();
-            }
-            None => {}
+        if let Some(result) =
+            self.reconcile_hardware_connections(HardwareReconcileTrigger::PiezoReconnect, cx)
+        {
+            self.status = match result {
+                Ok(()) => "Looking for the piezo device on USB…".into(),
+                Err(error) => error,
+            };
+            cx.notify();
         }
+        self.wake_event_loop();
     }
 
     pub(crate) fn resume_camera_discovery(&mut self, cx: &mut Context<'_, Self>) {
@@ -642,6 +880,7 @@ impl CaptureWindow {
                 HardwareReconcileTrigger::PendingCameraDiscovery,
                 cx,
             );
+            self.wake_event_loop();
         }
     }
 
@@ -722,6 +961,7 @@ impl CaptureWindow {
                 this.sync_replay_panel(&snapshot, cx);
                 this.reconcile_camera_auto_connect(cx);
                 this.reconcile_auto_calibration(&snapshot, cx);
+                this.wake_event_loop();
                 cx.notify();
             },
         ));
@@ -1209,6 +1449,7 @@ impl CaptureWindow {
         self.camera_discovery_task = None;
         self.idle_sleep_guard = None;
         self.idle_sleep_task = None;
+        self.bridge_command_queue.close();
     }
 
     pub(crate) fn close_when_stopped(
@@ -1290,6 +1531,7 @@ impl CaptureWindow {
         if self.supervisor.bench_displays_required() != darken {
             self.supervisor.set_bench_displays_required(darken);
         }
+        self.wake_event_loop();
     }
 
     pub(crate) fn active_centre_panes(&self) -> CentrePaneList {
@@ -1303,21 +1545,25 @@ impl CaptureWindow {
             self.centre_panes.ensure_split_has_two(fallback);
         }
         self.centre_view = view;
+        self.wake_event_loop();
     }
 
     pub(crate) fn add_centre_pane(&mut self, kind: CentrePaneKind) {
         if self.centre_view == CentreView::Split {
             self.centre_panes.add(kind);
+            self.wake_event_loop();
             return;
         }
         let Some(current) = CentrePaneKind::from_centre_view(self.centre_view) else {
             self.centre_panes = CentrePaneLayout::default();
             self.centre_view = CentreView::Split;
+            self.wake_event_loop();
             return;
         };
         if current != kind {
             self.centre_panes.set_split_pair(current, kind);
             self.centre_view = CentreView::Split;
+            self.wake_event_loop();
         }
     }
 
@@ -1338,11 +1584,13 @@ impl CaptureWindow {
             self.centre_panes = CentrePaneLayout::default();
             self.centre_view = CentreView::Events;
         }
+        self.wake_event_loop();
     }
 
     pub(crate) fn place_centre_pane_on_slot(&mut self, kind: CentrePaneKind, slot_index: usize) {
         if self.centre_view == CentreView::Split {
             self.centre_panes.place_at(kind, slot_index);
+            self.wake_event_loop();
         } else {
             self.add_centre_pane(kind);
         }
@@ -1370,6 +1618,7 @@ impl CaptureWindow {
             }
         };
         let channel_label = channel.label();
+        self.wake_event_loop();
         match updated {
             Ok(()) => {
                 if let Ok(mut state) = self.piezo_view.borrow().needle.try_borrow_mut() {
@@ -1457,6 +1706,7 @@ impl CaptureWindow {
                 Err(error) => Err(error),
             }
         };
+        self.wake_event_loop();
         match updated {
             Ok(()) => {
                 if let Ok(mut state) = self.piezo_view.borrow().needle.try_borrow_mut() {
@@ -1847,16 +2097,29 @@ impl CaptureWindow {
         let thread_gate = self.voice_window_gate.clone();
         let status = self.voice_listener_status.clone();
         let queue = self.bridge_command_queue.clone();
+        let queue_wake = self.bridge_command_queue.clone();
+        let wake: voice_commands::VoiceWake = std::sync::Arc::new(move || queue_wake.notify());
+        let thread_wake = wake.clone();
         let hex_binary = voice_commands::hex_binary();
         let spawned = std::thread::Builder::new()
             .name("voice-listener".into())
             .spawn(move || {
+                struct VoiceThreadWakeGuard(voice_commands::VoiceWake);
+                impl Drop for VoiceThreadWakeGuard {
+                    fn drop(&mut self) {
+                        (self.0)();
+                    }
+                }
+                let _wake_guard = VoiceThreadWakeGuard(thread_wake.clone());
                 let _ = voice_commands::listen_loop(
-                    &hex_binary,
-                    &thread_stop,
-                    &status,
-                    &thread_gate,
-                    &thread_child_pid,
+                    voice_commands::VoiceListenerContext {
+                        hex_bin: &hex_binary,
+                        stop: &thread_stop,
+                        status: &status,
+                        window_gate: &thread_gate,
+                        child_pid: &thread_child_pid,
+                        wake: Some(thread_wake),
+                    },
                     move |intent| {
                         drop(queue.enqueue(intent.bridge_command()));
                         Ok("queued".to_owned())
@@ -1922,6 +2185,7 @@ impl CaptureWindow {
             }
             _ => {}
         }
+        self.wake_event_loop();
     }
 
     pub(crate) fn execute_bridge_command(
@@ -2000,10 +2264,10 @@ impl CaptureWindow {
         }
     }
 
-    pub(crate) fn expire_pending_bench_apply(&mut self) -> bool {
-        let stamp = self.supervisor.bench_state().updated_unix_ms;
+    pub(crate) fn expire_pending_bench_apply(&mut self, bench_updated_unix_ms: u64) -> bool {
         if let Some((_, applied_stamp, started)) = self.pending_bench_apply
-            && (stamp != applied_stamp || started.elapsed() > Duration::from_secs(5))
+            && (bench_updated_unix_ms != applied_stamp
+                || started.elapsed() > PENDING_BENCH_APPLY_TIMEOUT)
         {
             self.pending_bench_apply = None;
             true
@@ -2014,40 +2278,88 @@ impl CaptureWindow {
 
     pub(crate) fn spawn_bridge_pump(&mut self, cx: &mut Context<'_, Self>) {
         let queue = self.bridge_command_queue.clone();
+        let subscription = self.supervisor.subscribe();
+        let last_voice_status = Some(
+            self.voice_listener_status
+                .lock()
+                .map(|status| status.clone())
+                .unwrap_or_else(|poisoned| poisoned.into_inner().clone()),
+        );
+        let initial_needle_visibility =
+            self.show_event_view && self.active_centre_panes().contains(CentrePaneKind::Needle);
+        let needle_visibility =
+            std::rc::Rc::new(std::cell::Cell::new(Some(initial_needle_visibility)));
+        let observed_needle_visibility = std::rc::Rc::clone(&needle_visibility);
+        let visibility_subscription = cx.observe_self(move |this, _cx| {
+            let active =
+                this.show_event_view && this.active_centre_panes().contains(CentrePaneKind::Needle);
+            if observed_needle_visibility.get() != Some(active) {
+                observed_needle_visibility.set(Some(active));
+                this.wake_event_loop();
+            }
+        });
+        self._subscriptions.push(visibility_subscription);
         cx.spawn(async move |this, cx| {
-            let mut tick = 0u32;
+            let mut state = BridgePumpState {
+                needle: NeedleMeasurementPump::default(),
+                last_voice_status,
+                last_harvest_paint: None,
+                last_harvest_discovery: None,
+            };
+            let mut supervisor_open = true;
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
-                    .await;
-                tick = tick.wrapping_add(1);
-                let harvest_due = tick % 3 == 0;
-                let pending: Vec<_> = std::iter::from_fn(|| queue.take_next()).collect();
-                if pending.is_empty() && !harvest_due {
-                    let _ = this.update(cx, |this, cx| {
-                        let mut changed = this.expire_pending_bench_apply();
-                        changed |= this.sync_voice_listener(VoiceListenerTrigger::Reconcile);
-                        if changed {
-                            cx.notify();
-                        }
-                    });
-                    continue;
+                if queue.is_closed() {
+                    break;
                 }
-                let updated = this.update(cx, |this, cx| {
-                    for queued in pending {
-                        let (accepted, message) = this.execute_bridge_command(queued.command, cx);
-                        if !accepted {
-                            this.status = message.clone();
+                let generation = queue.generation();
+                let deadline =
+                    match this.update(cx, |this, cx| pump_bridge_tick(this, &mut state, cx)) {
+                        Ok(deadline) => deadline,
+                        Err(_) => break,
+                    };
+                if queue.is_closed() {
+                    break;
+                }
+                enum PumpWake {
+                    Queue,
+                    Supervisor,
+                    SupervisorClosed,
+                    Deadline,
+                }
+                let wake = {
+                    let mut queue_wait = Box::pin(queue.wait_since(generation));
+                    let mut supervisor_wait =
+                        supervisor_open.then(|| Box::pin(subscription.changed()));
+                    let mut timer = deadline.map(|deadline| {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        Box::pin(cx.background_executor().timer(remaining))
+                    });
+                    poll_fn(|poll_cx| {
+                        if queue_wait.as_mut().poll(poll_cx).is_ready() {
+                            return Poll::Ready(PumpWake::Queue);
                         }
-                        queued.complete(accepted, message);
-                    }
-                    if harvest_due {
-                        this.harvest_agent_bridge();
-                    }
-                    this.expire_pending_bench_apply();
-                    this.sync_voice_listener(VoiceListenerTrigger::Reconcile);
-                });
-                if updated.is_err() {
+                        if let Some(future) = supervisor_wait.as_mut()
+                            && let Poll::Ready(changed) = future.as_mut().poll(poll_cx)
+                        {
+                            return Poll::Ready(if changed {
+                                PumpWake::Supervisor
+                            } else {
+                                PumpWake::SupervisorClosed
+                            });
+                        }
+                        if let Some(timer) = timer.as_mut()
+                            && timer.as_mut().poll(poll_cx).is_ready()
+                        {
+                            return Poll::Ready(PumpWake::Deadline);
+                        }
+                        Poll::Pending
+                    })
+                    .await
+                };
+                if matches!(wake, PumpWake::SupervisorClosed) {
+                    supervisor_open = false;
+                }
+                if !supervisor_open && queue.is_closed() {
                     break;
                 }
             }
@@ -2898,7 +3210,7 @@ impl CaptureWindow {
         if targets.is_empty() {
             return Some("Bench instruments: wavegen off, scope off.".into());
         }
-        let bench = self.supervisor.bench_state();
+        let bench = cached_bench_state(&self.supervisor);
         let wavegen_text = if targets.includes_wavegen() {
             instrument_setup_token(&bench.wavegen_setup)
         } else {
@@ -3644,5 +3956,227 @@ impl CaptureWindow {
             };
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        NeedleMeasurementPump, PiezoViewState, Supervisor, cached_bench_state,
+        pump_needle_measurement, store_cached_bench_state,
+    };
+    use native_instruments::{
+        BenchInstrumentTargets, BenchInstrumentsUpdate, InstrumentSetupState, LvdtReading,
+        ScopeChannel,
+    };
+    use std::time::Duration;
+
+    fn measured(measured_unix_ms: u64) -> LvdtReading {
+        LvdtReading::Measured {
+            mean_voltage_v: 0.1,
+            peak_to_peak_voltage_v: Some(0.2),
+            measured_unix_ms,
+        }
+    }
+
+    #[test]
+    fn needle_measurement_pump_requests_only_for_explicit_trigger_changes() {
+        let piezo = PiezoViewState::default();
+        let needle = piezo.needle.clone();
+        let mut needle = needle.borrow_mut();
+        let mut pump = NeedleMeasurementPump::default();
+        let mut requests = Vec::new();
+        let mut bench = BenchInstrumentsUpdate {
+            scope_setup: InstrumentSetupState::Staged {
+                applied_unix_ms: 10,
+            },
+            updated_unix_ms: 10,
+            ..Default::default()
+        };
+        assert!(pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |channel| {
+                requests.push(channel);
+                Ok(())
+            },
+        ));
+        assert_eq!(requests.len(), 1);
+
+        bench.updated_unix_ms = 20;
+        bench.lvdt = measured(20);
+        bench.lvdt_channel = ScopeChannel::One;
+        assert!(!pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |channel| {
+                requests.push(channel);
+                Ok(())
+            },
+        ));
+        assert_eq!(requests.len(), 1);
+
+        bench.scope_setup = InstrumentSetupState::Armed {
+            applied_unix_ms: 30,
+        };
+        bench.updated_unix_ms = 30;
+        assert!(pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |channel| {
+                requests.push(channel);
+                Ok(())
+            },
+        ));
+        assert_eq!(requests.len(), 2);
+
+        bench.applied_targets = BenchInstrumentTargets::ScopeOnly;
+        bench.updated_unix_ms = 40;
+        assert!(!pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |channel| {
+                requests.push(channel);
+                Ok(())
+            },
+        ));
+        assert_eq!(requests.len(), 2);
+
+        bench.updated_unix_ms = 50;
+        bench.lvdt = measured(50);
+        assert!(pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |channel| {
+                requests.push(channel);
+                Ok(())
+            },
+        ));
+        assert_eq!(requests.len(), 3);
+
+        assert!(!pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            false,
+            ScopeChannel::One,
+            &mut pump,
+            |channel| {
+                requests.push(channel);
+                Ok(())
+            },
+        ));
+        assert_eq!(requests.len(), 3);
+        assert!(pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |channel| {
+                requests.push(channel);
+                Ok(())
+            },
+        ));
+        assert_eq!(requests.len(), 4);
+    }
+
+    #[test]
+    fn needle_measurement_pump_does_not_retry_failed_request_without_trigger_change() {
+        let piezo = PiezoViewState::default();
+        let needle = piezo.needle.clone();
+        let mut needle = needle.borrow_mut();
+        let mut pump = NeedleMeasurementPump::default();
+        let mut requests = 0;
+        let mut bench = BenchInstrumentsUpdate {
+            scope_setup: InstrumentSetupState::Staged {
+                applied_unix_ms: 10,
+            },
+            updated_unix_ms: 10,
+            ..Default::default()
+        };
+        assert!(pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |_| {
+                requests += 1;
+                Err("Apply Scope Settings first.".to_owned())
+            },
+        ));
+        assert_eq!(requests, 1);
+        bench.updated_unix_ms = 20;
+        assert!(!pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |_| {
+                requests += 1;
+                Ok(())
+            },
+        ));
+        assert_eq!(requests, 1);
+        bench.scope_setup = InstrumentSetupState::Armed {
+            applied_unix_ms: 30,
+        };
+        bench.updated_unix_ms = 30;
+        assert!(pump_needle_measurement(
+            &mut needle,
+            &bench,
+            None,
+            true,
+            ScopeChannel::One,
+            &mut pump,
+            |_| {
+                requests += 1;
+                Ok(())
+            },
+        ));
+        assert_eq!(requests, 2);
+    }
+
+    #[test]
+    fn cached_bench_state_read_does_not_flush_or_notify_supervisor() {
+        let supervisor = Supervisor::new();
+        supervisor.suppress_bench_spawn_for_test();
+        let subscription = supervisor.subscribe();
+        assert!(subscription.wait_timeout(Duration::ZERO));
+        let _ = cached_bench_state(&supervisor);
+        assert!(!subscription.wait_timeout(Duration::ZERO));
+        let bench = BenchInstrumentsUpdate {
+            updated_unix_ms: 77,
+            ..Default::default()
+        };
+        assert!(store_cached_bench_state(&supervisor, bench.clone()));
+        assert_eq!(cached_bench_state(&supervisor), bench);
+        assert!(!store_cached_bench_state(&supervisor, bench.clone()));
+        assert!(!subscription.wait_timeout(Duration::ZERO));
     }
 }

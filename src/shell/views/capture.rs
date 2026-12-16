@@ -2,6 +2,46 @@ use crate::*;
 use gpui::prelude::FluentBuilder;
 use std::path::Path;
 
+const MAX_CACHED_MENUS: usize = 4;
+
+struct MenuCacheEntry {
+    view_id: EntityId,
+    state: app_menu::MenuState,
+}
+
+thread_local! {
+    static MENU_CACHE: std::cell::RefCell<Vec<MenuCacheEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn install_menus_if_changed(
+    cx: &mut Context<'_, CaptureWindow>,
+    view_id: EntityId,
+    state: &app_menu::MenuState,
+) {
+    let should_update = MENU_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.iter_mut().find(|entry| entry.view_id == view_id) {
+            if entry.state == *state {
+                return false;
+            }
+            entry.state = state.clone();
+            return true;
+        }
+        if cache.len() >= MAX_CACHED_MENUS {
+            cache.remove(0);
+        }
+        cache.push(MenuCacheEntry {
+            view_id,
+            state: state.clone(),
+        });
+        true
+    });
+    if should_update {
+        cx.set_menus(app_menu::menus(state));
+    }
+}
+
 fn notification_entry(
     kind: NotificationKind,
     alert_id: &'static str,
@@ -103,13 +143,13 @@ impl Render for CaptureWindow {
                 },
             },
         );
-        cx.set_menus(app_menu::menus(&menu_state));
+        install_menus_if_changed(cx, view_id, &menu_state);
         let phase = ui_design::phase_label(self.source, &s.phase);
         let discovery = self.camera_discovery.state();
         let hardware_state = discovery.hardware_state();
         let hardware_label = discovery.hardware_label();
         let hardware_detail = discovery.hardware_detail();
-        let bench_state = self.supervisor.bench_state();
+        let bench_state = super::super::actions::cached_bench_state(&self.supervisor);
         let effective_bench_targets = union_bench_targets(
             preferences.active_bench_targets(),
             self.supervisor.bench_setup_targets(),
@@ -117,23 +157,6 @@ impl Render for CaptureWindow {
         let bench_preset = preferences.bench_preset();
         let active_centre_panes = self.active_centre_panes();
         let needle_state = self.piezo_view.borrow().needle.clone();
-        let needle_active =
-            active_centre_panes.contains(CentrePaneKind::Needle) && self.show_event_view;
-        {
-            let mut needle = needle_state.borrow_mut();
-            needle.observe_bench(
-                &bench_state,
-                preferences.needle_calibration(),
-                needle_active,
-            );
-            let signature = needle_model::BenchRequestSignature::from_update(&bench_state);
-            if needle.should_request_lvdt(bench_state.updated_unix_ms, &signature) {
-                let result = self
-                    .supervisor
-                    .request_lvdt_measurement(preferences.needle_scope_channel());
-                needle.record_lvdt_request(bench_state.updated_unix_ms, signature, result);
-            }
-        }
         let discovery_searching = discovery.is_searching();
         let connect_camera_label = if discovery_searching {
             "Checking for Camera…"
@@ -918,6 +941,8 @@ impl Render for CaptureWindow {
         let setup = setup_card(self, &s, p, output_folder_name.clone(), cx);
         let bench_piezo = bench_piezo_card(self, &s, p, cx);
         let paint_evidence = self.paint_evidence.clone();
+        let agent_bridge_enabled = self.agent_bridge.is_some();
+        let bridge_wake = self.bridge_command_queue.clone();
         let telemetry = self.telemetry.clone();
         let replay_analysis = self.replay_analysis.clone();
         let preview_source = self.source;
@@ -1725,6 +1750,7 @@ impl Render for CaptureWindow {
                                         let replay_analysis = replay_analysis.clone();
                                         let telemetry = telemetry.clone();
                                         let paint_evidence = paint_evidence.clone();
+                                        let bridge_wake = bridge_wake.clone();
                                         design_controls::focusable_pane(
                                     "event-image",
                                     "Event preview",
@@ -2089,6 +2115,9 @@ impl Render for CaptureWindow {
                                                                 positive,
                                                                 negative,
                                                             ));
+                                                            if agent_bridge_enabled {
+                                                                bridge_wake.notify();
+                                                            }
                                                             if preview_source == Source::Replay {
                                                                 let _ = replay_analysis.update(
                                                                     cx,
@@ -4090,6 +4119,7 @@ impl Render for CaptureWindow {
             )
             .on_action(cx.listener(|this, _: &app_menu::ToggleEventView, _, cx| {
                 this.show_event_view = !this.show_event_view;
+                this.wake_event_loop();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &app_menu::FitPreview, _, cx| this.fit_preview(cx)))

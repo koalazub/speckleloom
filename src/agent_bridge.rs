@@ -1549,7 +1549,7 @@ fn bridge_bench_instrument(
 }
 
 fn bridge_bench(supervisor: &Supervisor) -> BridgeBenchSnapshot {
-    let update = supervisor.bench_state();
+    let update = supervisor.bench_state_snapshot();
     let preparation = supervisor.recording_preparation();
     let wavegen_setup = bridge_instrument_setup(&update.wavegen_setup);
     let scope_setup = bridge_instrument_setup(&update.scope_setup);

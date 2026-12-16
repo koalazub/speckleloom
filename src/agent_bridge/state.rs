@@ -94,7 +94,7 @@ impl HarvestedSnapshot {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(super) enum HarvestSlot<T> {
     #[default]
     Missing,
@@ -114,7 +114,7 @@ impl<T: Clone> HarvestSlot<T> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct HarvestState {
     discovery: HarvestSlot<CachedDiscovery>,
     paint: HarvestSlot<PaintEvidence>,
@@ -154,12 +154,17 @@ impl BridgeState {
         &mut self,
         discovery: Option<CachedDiscovery>,
         paint: Option<PaintEvidence>,
-    ) {
-        self.harvest = HarvestState {
+    ) -> bool {
+        let next = HarvestState {
             discovery: HarvestSlot::from_option(discovery),
             paint: HarvestSlot::from_option(paint),
         };
+        if self.harvest == next {
+            return false;
+        }
+        self.harvest = next;
         self.harvest_dirty = true;
+        true
     }
 
     pub(super) fn harvest_dirty(&self) -> bool {
@@ -231,5 +236,26 @@ mod tests {
         assert!(input.paint.is_none());
         let selection = state.begin_publish();
         assert_eq!(selection.bridge_sequence, 2);
+    }
+
+    #[test]
+    fn set_harvest_marks_dirty_only_when_inputs_change() {
+        let mut state = BridgeState::with_first_sequence_one();
+        assert!(!state.set_harvest(None, None));
+        assert!(!state.harvest_dirty());
+        let discovery = CachedDiscovery::new(
+            super::super::BridgeDiscoveryState::NotFound,
+            None,
+            Vec::new(),
+        );
+        assert!(state.set_harvest(Some(discovery.clone()), None));
+        assert!(state.harvest_dirty());
+        let input = state.begin_publish();
+        assert_eq!(input.discovery, Some(discovery.clone()));
+        assert!(!state.set_harvest(Some(discovery), None));
+        assert!(!state.harvest_dirty());
+        let paint = PaintEvidence::new(4, 100, 2, 3);
+        assert!(state.set_harvest(None, Some(paint)));
+        assert!(state.harvest_dirty());
     }
 }
