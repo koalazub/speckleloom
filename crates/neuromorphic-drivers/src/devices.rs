@@ -165,17 +165,17 @@ macro_rules! register {
                 let devices = context.devices()?;
                 let mut result = Vec::new();
                 $(
-                    result.extend(
-                        $module::Device::list_devices(&devices)?
-                            .into_iter()
-                            .map(|listed_device| ListedDevice {
+                    if let Ok(listed_devices) = $module::Device::list_devices(&devices) {
+                        result.extend(
+                            listed_devices.into_iter().map(|listed_device| ListedDevice {
                                 device_type: Type::[<$module:camel>],
                                 bus_number: listed_device.bus_number,
                                 address: listed_device.address,
                                 speed: listed_device.speed,
                                 serial: listed_device.serial,
                             }),
-                    );
+                        );
+                    }
                 )+
                 Ok(result)
             }

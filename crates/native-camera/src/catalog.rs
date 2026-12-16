@@ -257,25 +257,24 @@ pub trait CameraDeviceEnumerator: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UpstreamDeviceEnumerator;
 
+fn enumerated_device(device: devices::ListedDevice) -> EnumeratedDevice {
+    EnumeratedDevice {
+        model: CameraModelId::new(device.device_type.to_string()),
+        display_name: device.device_type.name().to_owned(),
+        serial: match device.serial {
+            Ok(serial) => CameraSerial::Known(serial),
+            Err(_) => CameraSerial::Unavailable,
+        },
+        bus_number: device.bus_number,
+        address: device.address,
+        speed: device.speed.into(),
+    }
+}
+
 impl CameraDeviceEnumerator for UpstreamDeviceEnumerator {
     fn enumerate(&self) -> Result<Vec<EnumeratedDevice>, CameraDiscoveryError> {
         devices::list_devices()
-            .map(|devices| {
-                devices
-                    .into_iter()
-                    .map(|device| EnumeratedDevice {
-                        model: CameraModelId::new(device.device_type.to_string()),
-                        display_name: device.device_type.name().to_owned(),
-                        serial: match device.serial {
-                            Ok(serial) => CameraSerial::Known(serial),
-                            Err(_) => CameraSerial::Unavailable,
-                        },
-                        bus_number: device.bus_number,
-                        address: device.address,
-                        speed: device.speed.into(),
-                    })
-                    .collect()
-            })
+            .map(|devices| devices.into_iter().map(enumerated_device).collect())
             .map_err(|error| CameraDiscoveryError::Usb(error.to_string()))
     }
 }
@@ -1230,6 +1229,125 @@ mod tests {
                 devices: vec![
                     synthetic_device("synthetic_alt", "ALT-1", 1, 2),
                     synthetic_device("synthetic_alt", "ALT-1", 1, 3),
+                ],
+            }),
+        );
+        assert!(matches!(
+            catalog.discover(),
+            Err(CameraDiscoveryError::DuplicateIdentity(_))
+        ));
+    }
+
+    #[test]
+    fn upstream_listed_devices_keep_entries_with_unreadable_serials() {
+        let listed = vec![
+            devices::ListedDevice {
+                device_type: devices::Type::PropheseeEvk4,
+                bus_number: 1,
+                address: 2,
+                speed: neuromorphic_drivers::usb::Speed::Super,
+                serial: Ok("EVK-OK".into()),
+            },
+            devices::ListedDevice {
+                device_type: devices::Type::PropheseeEvk4,
+                bus_number: 1,
+                address: 3,
+                speed: neuromorphic_drivers::usb::Speed::Unknown,
+                serial: Err(neuromorphic_drivers::usb::Error::Device),
+            },
+            devices::ListedDevice {
+                device_type: devices::Type::PropheseeEvk3Hd,
+                bus_number: 2,
+                address: 4,
+                speed: neuromorphic_drivers::usb::Speed::High,
+                serial: Err(neuromorphic_drivers::usb::Error::Rusb(
+                    neuromorphic_drivers::rusb::Error::Access,
+                )),
+            },
+        ];
+        let enumerated = listed
+            .into_iter()
+            .map(enumerated_device)
+            .collect::<Vec<_>>();
+        assert_eq!(enumerated.len(), 3);
+        assert_eq!(enumerated[0].serial, CameraSerial::Known("EVK-OK".into()));
+        assert_eq!(enumerated[1].serial, CameraSerial::Unavailable);
+        assert_eq!(enumerated[2].serial, CameraSerial::Unavailable);
+        assert_eq!((enumerated[1].bus_number, enumerated[1].address), (1, 3));
+        assert_eq!(enumerated[1].speed, CameraUsbSpeed::Unknown);
+        assert_eq!(enumerated[2].model.as_str(), "prophesee_evk3_hd");
+        assert_eq!(enumerated[2].speed, CameraUsbSpeed::High);
+    }
+
+    fn unreadable_device(model: &str, bus_number: u8, address: u8) -> EnumeratedDevice {
+        EnumeratedDevice {
+            model: CameraModelId::new(model),
+            display_name: format!("Unreadable {model}"),
+            serial: CameraSerial::Unavailable,
+            bus_number,
+            address,
+            speed: CameraUsbSpeed::Super,
+        }
+    }
+
+    #[test]
+    fn unreadable_serial_entries_remain_discoverable_with_distinct_locations() {
+        let log = Arc::new(OpenLog::default());
+        let catalog = CameraCatalog::new(
+            vec![Box::new(SyntheticProvider::new(
+                "synthetic_alt",
+                320,
+                240,
+                Arc::clone(&log),
+            ))],
+            Box::new(SyntheticEnumerator {
+                devices: vec![
+                    unreadable_device("synthetic_alt", 1, 2),
+                    unreadable_device("synthetic_alt", 1, 3),
+                    synthetic_device("synthetic_alt", "ALT-9", 1, 4),
+                ],
+            }),
+        );
+        let discovered = catalog.discover().unwrap();
+        assert_eq!(discovered.len(), 3);
+        let selectors = discovered
+            .iter()
+            .map(|camera| camera.identity().selector)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            selectors,
+            vec![
+                CameraSelector::UsbLocation {
+                    bus_number: 1,
+                    address: 2,
+                },
+                CameraSelector::UsbLocation {
+                    bus_number: 1,
+                    address: 3,
+                },
+                CameraSelector::Serial("ALT-9".into()),
+            ]
+        );
+        let (opened_camera, opened) = catalog.open(&discovered[0].identity(), None).unwrap();
+        assert_eq!(opened_camera.serial, CameraSerial::Unavailable);
+        assert_eq!(opened.info.serial, "synthetic");
+        assert_eq!(log.opened(), vec![discovered[0].identity()]);
+    }
+
+    #[test]
+    fn unreadable_entries_with_same_model_and_location_are_duplicate_identities() {
+        let log = Arc::new(OpenLog::default());
+        let catalog = CameraCatalog::new(
+            vec![Box::new(SyntheticProvider::new(
+                "synthetic_alt",
+                320,
+                240,
+                Arc::clone(&log),
+            ))],
+            Box::new(SyntheticEnumerator {
+                devices: vec![
+                    unreadable_device("synthetic_alt", 1, 2),
+                    unreadable_device("synthetic_alt", 1, 2),
                 ],
             }),
         );
