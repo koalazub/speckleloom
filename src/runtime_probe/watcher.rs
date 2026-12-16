@@ -25,7 +25,7 @@ use std::os::fd::AsRawFd;
 use std::thread::{self, JoinHandle};
 
 #[cfg(target_os = "macos")]
-use crate::unix_lifecycle::{Kqueue, event};
+use crate::unix_lifecycle::{Event, EventFflags, EventFilter, EventFlags, Kqueue};
 
 #[derive(Clone)]
 struct EventNotifier {
@@ -170,22 +170,22 @@ fn write_evidence(directory: &Path, evidence: &str) -> std::io::Result<()> {
 const STOP_EVENT_ID: usize = 1;
 
 #[cfg(target_os = "macos")]
-fn vnode_event(ident: usize) -> libc::kevent {
-    event(
+fn vnode_event(ident: usize) -> std::io::Result<Event> {
+    Event::new(
         ident,
-        libc::EVFILT_VNODE,
-        libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
-        libc::NOTE_WRITE
-            | libc::NOTE_EXTEND
-            | libc::NOTE_ATTRIB
-            | libc::NOTE_RENAME
-            | libc::NOTE_DELETE,
+        EventFilter::Vnode,
+        EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
+        EventFflags::WRITE
+            | EventFflags::EXTEND
+            | EventFflags::ATTRIB
+            | EventFflags::RENAME
+            | EventFflags::DELETE,
     )
 }
 
 #[cfg(target_os = "macos")]
-fn user_event(flags: u16, fflags: u32) -> libc::kevent {
-    event(STOP_EVENT_ID, libc::EVFILT_USER, flags, fflags)
+fn user_event(flags: EventFlags, fflags: EventFflags) -> std::io::Result<Event> {
+    Event::new(STOP_EVENT_ID, EventFilter::User, flags, fflags)
 }
 
 #[cfg(target_os = "macos")]
@@ -200,8 +200,13 @@ impl RequestWatcher {
         let directory_file = File::open(directory)?;
         let queue = Arc::new(Kqueue::new()?);
         queue.register_changes(&[
-            vnode_event(directory_file.as_raw_fd() as usize),
-            user_event(libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR, 0),
+            vnode_event(
+                usize::try_from(directory_file.as_raw_fd()).map_err(std::io::Error::other)?,
+            )?,
+            user_event(
+                EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
+                EventFflags::NONE,
+            )?,
         ])?;
         let worker_queue = Arc::clone(&queue);
         let directory = directory.to_path_buf();
@@ -218,10 +223,12 @@ impl RequestWatcher {
         let Some(worker) = self.worker.take() else {
             return;
         };
-        let _ = self.queue.register_changes(&[user_event(
-            libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
-            libc::NOTE_TRIGGER,
-        )]);
+        if let Ok(event) = user_event(
+            EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
+            EventFflags::TRIGGER,
+        ) {
+            let _ = self.queue.register_changes(&[event]);
+        }
         let _ = worker.join();
     }
 }
@@ -245,7 +252,7 @@ fn watch_directory(
         notifier.notify();
     }
     loop {
-        let mut events = [event(0, 0, 0, 0)];
+        let mut events = [Event::empty()];
         let count = match queue.wait(&mut events, None) {
             Ok(count) => count,
             Err(_) => break,
@@ -254,12 +261,10 @@ fn watch_directory(
             continue;
         }
         let observed = events[0];
-        if observed.filter == libc::EVFILT_USER
-            && observed.ident == STOP_EVENT_ID as libc::uintptr_t
-        {
+        if observed.filter() == EventFilter::User && observed.ident() == STOP_EVENT_ID {
             break;
         }
-        if observed.filter == libc::EVFILT_VNODE {
+        if observed.filter() == EventFilter::Vnode {
             let current_request = request_contents(directory);
             if current_request != last_request {
                 last_request = current_request;

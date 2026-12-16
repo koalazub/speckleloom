@@ -2,15 +2,21 @@ use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener},
     os::{
-        fd::{AsRawFd, FromRawFd, RawFd},
-        unix::{net::UnixStream, process::CommandExt},
+        fd::{AsRawFd, RawFd},
+        unix::net::UnixStream,
     },
     process::{Child, ChildStdin, Command, ExitCode, ExitStatus, Stdio},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
-use crate::unix_lifecycle::{CloseOnExec, Kqueue as Queue, event, set_cloexec, set_nonblocking};
+use crate::unix_lifecycle::{
+    Event, EventFflags, EventFilter, EventFlags, Kqueue as Queue, NonBlocking, ProcessGroupId,
+    descriptor_ident, prepare_child_command, read_descriptor, set_nonblocking,
+    signal_process_group,
+    signals::{self, InstalledSignal, Signal},
+    spawn_in_new_process_group, take_inherited_unix_stream,
+};
 
 pub const CLEANUP_BUDGET: Duration = Duration::from_secs(4);
 const VIEWER_INTERRUPT_AT: Duration = Duration::from_millis(2500);
@@ -20,43 +26,52 @@ const CONTROL_DELIVERY_BUDGET: Duration = Duration::from_millis(250);
 const BROKER_FD: &str = "PROPHESEE_CLEANUP_BROKER_FD";
 const MAX_PACKET: usize = 4 * 1024 * 1024 + 4;
 const REQUEST_BYTES: usize = 16;
-const RPC_FAILED: u64 = u64::MAX;
+static RESET_SIGNALS: [Signal; 3] = [Signal::Interrupt, Signal::Terminate, Signal::User1];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BrokerRequest {
-    BeginCleanup,
-    StartViewer,
-    ViewerStatus { token: u64 },
-    StopViewer { token: u64 },
+struct ViewerToken(u64);
+
+impl ViewerToken {
+    fn new(raw: u64) -> Option<Self> {
+        (raw != 0).then_some(Self(raw))
+    }
+
+    fn from_wire(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    fn raw(self) -> u64 {
+        self.0
+    }
+
+    fn is_zero(self) -> bool {
+        self.0 == 0
+    }
 }
 
-impl BrokerRequest {
-    fn operation(self) -> u64 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrokerOperation {
+    StartViewer,
+    ViewerStatus,
+    StopViewer,
+    BeginCleanup,
+}
+
+impl BrokerOperation {
+    fn wire_code(self) -> u64 {
         match self {
             Self::StartViewer => 1,
-            Self::ViewerStatus { .. } => 2,
-            Self::StopViewer { .. } => 3,
+            Self::ViewerStatus => 2,
+            Self::StopViewer => 3,
             Self::BeginCleanup => 4,
         }
     }
 
-    fn token(self) -> u64 {
-        match self {
-            Self::ViewerStatus { token } | Self::StopViewer { token } => token,
-            Self::BeginCleanup | Self::StartViewer => 0,
-        }
-    }
-
-    fn encode(self) -> [u8; REQUEST_BYTES] {
-        encode_frame(self.operation(), self.token())
-    }
-
-    fn decode(bytes: &[u8; REQUEST_BYTES]) -> Result<Self, BrokerCodecError> {
-        let (operation, token) = decode_frame(bytes);
-        match operation {
+    fn decode(raw: u64) -> Result<Self, BrokerCodecError> {
+        match raw {
             1 => Ok(Self::StartViewer),
-            2 => Ok(Self::ViewerStatus { token }),
-            3 => Ok(Self::StopViewer { token }),
+            2 => Ok(Self::ViewerStatus),
+            3 => Ok(Self::StopViewer),
             4 => Ok(Self::BeginCleanup),
             other => Err(BrokerCodecError::UnknownOperation(other)),
         }
@@ -64,25 +79,212 @@ impl BrokerRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BrokerReply {
-    Accepted { first: u64, second: u64 },
+enum BrokerRequest {
+    BeginCleanup,
+    StartViewer,
+    ViewerStatus { token: ViewerToken },
+    StopViewer { token: ViewerToken },
+}
+
+impl BrokerRequest {
+    fn operation(self) -> BrokerOperation {
+        match self {
+            Self::StartViewer => BrokerOperation::StartViewer,
+            Self::ViewerStatus { .. } => BrokerOperation::ViewerStatus,
+            Self::StopViewer { .. } => BrokerOperation::StopViewer,
+            Self::BeginCleanup => BrokerOperation::BeginCleanup,
+        }
+    }
+
+    fn token(self) -> Option<ViewerToken> {
+        match self {
+            Self::ViewerStatus { token } | Self::StopViewer { token } => Some(token),
+            Self::BeginCleanup | Self::StartViewer => None,
+        }
+    }
+
+    fn encode(self) -> [u8; REQUEST_BYTES] {
+        BrokerWire::request(self.operation(), self.token()).encode()
+    }
+
+    fn decode(bytes: &[u8; REQUEST_BYTES]) -> Result<Self, BrokerCodecError> {
+        let wire = BrokerWire::decode(bytes);
+        let operation = BrokerOperation::decode(wire.command)?;
+        let token = ViewerToken::from_wire(wire.argument);
+        Ok(match operation {
+            BrokerOperation::StartViewer => Self::StartViewer,
+            BrokerOperation::ViewerStatus => Self::ViewerStatus { token },
+            BrokerOperation::StopViewer => Self::StopViewer { token },
+            BrokerOperation::BeginCleanup => Self::BeginCleanup,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BrokerWire {
+    command: u64,
+    argument: u64,
+}
+
+impl BrokerWire {
+    const REJECTED_COMMAND: u64 = u64::MAX;
+
+    fn request(operation: BrokerOperation, token: Option<ViewerToken>) -> Self {
+        Self {
+            command: operation.wire_code(),
+            argument: token.map_or(0, ViewerToken::raw),
+        }
+    }
+
+    fn accepted(command: u64, argument: u64) -> Self {
+        Self { command, argument }
+    }
+
+    fn rejected() -> Self {
+        Self {
+            command: Self::REJECTED_COMMAND,
+            argument: 0,
+        }
+    }
+
+    fn is_rejected(self) -> bool {
+        self.command == Self::REJECTED_COMMAND
+    }
+
+    fn encode(self) -> [u8; REQUEST_BYTES] {
+        let mut bytes = [0; REQUEST_BYTES];
+        bytes[..8].copy_from_slice(&self.command.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.argument.to_le_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8; REQUEST_BYTES]) -> Self {
+        let mut command = [0; 8];
+        let mut argument = [0; 8];
+        command.copy_from_slice(&bytes[..8]);
+        argument.copy_from_slice(&bytes[8..]);
+        Self {
+            command: u64::from_le_bytes(command),
+            argument: u64::from_le_bytes(argument),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BeginCleanupReply {
+    Accepted,
     Rejected,
 }
 
-impl BrokerReply {
+impl BeginCleanupReply {
     fn encode(self) -> [u8; REQUEST_BYTES] {
         match self {
-            Self::Accepted { first, second } => encode_frame(first, second),
-            Self::Rejected => encode_frame(RPC_FAILED, 0),
+            Self::Accepted => BrokerWire::accepted(0, 0).encode(),
+            Self::Rejected => BrokerWire::rejected().encode(),
         }
     }
 
     fn decode(bytes: &[u8; REQUEST_BYTES]) -> Self {
-        let (first, second) = decode_frame(bytes);
-        if first == RPC_FAILED {
+        if BrokerWire::decode(bytes).is_rejected() {
             Self::Rejected
         } else {
-            Self::Accepted { first, second }
+            Self::Accepted
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartViewerReply {
+    Started { token: ViewerToken, port: u16 },
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrokerReplyError {
+    InvalidPort,
+}
+
+impl std::fmt::Display for BrokerReplyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPort => formatter.write_str("invalid owned viewer port"),
+        }
+    }
+}
+
+impl StartViewerReply {
+    fn encode(self) -> [u8; REQUEST_BYTES] {
+        match self {
+            Self::Started { token, port } => {
+                BrokerWire::accepted(token.raw(), u64::from(port)).encode()
+            }
+            Self::Rejected => BrokerWire::rejected().encode(),
+        }
+    }
+
+    fn decode(bytes: &[u8; REQUEST_BYTES]) -> Result<Self, BrokerReplyError> {
+        let wire = BrokerWire::decode(bytes);
+        if wire.is_rejected() {
+            return Ok(Self::Rejected);
+        }
+        let port = match u16::try_from(wire.argument) {
+            Ok(port) => port,
+            Err(_) => return Err(BrokerReplyError::InvalidPort),
+        };
+        Ok(Self::Started {
+            token: ViewerToken::from_wire(wire.command),
+            port,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewerStatusReply {
+    Running,
+    Exited,
+    Rejected,
+}
+
+impl ViewerStatusReply {
+    fn encode(self) -> [u8; REQUEST_BYTES] {
+        match self {
+            Self::Running => BrokerWire::accepted(0, 0).encode(),
+            Self::Exited => BrokerWire::accepted(1, 0).encode(),
+            Self::Rejected => BrokerWire::rejected().encode(),
+        }
+    }
+
+    fn decode(bytes: &[u8; REQUEST_BYTES]) -> Self {
+        let wire = BrokerWire::decode(bytes);
+        if wire.is_rejected() {
+            Self::Rejected
+        } else if wire.command == 0 {
+            Self::Running
+        } else {
+            Self::Exited
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopViewerReply {
+    Stopped,
+    Rejected,
+}
+
+impl StopViewerReply {
+    fn encode(self) -> [u8; REQUEST_BYTES] {
+        match self {
+            Self::Stopped => BrokerWire::accepted(0, 0).encode(),
+            Self::Rejected => BrokerWire::rejected().encode(),
+        }
+    }
+
+    fn decode(bytes: &[u8; REQUEST_BYTES]) -> Self {
+        if BrokerWire::decode(bytes).is_rejected() {
+            Self::Rejected
+        } else {
+            Self::Stopped
         }
     }
 }
@@ -90,21 +292,6 @@ impl BrokerReply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BrokerCodecError {
     UnknownOperation(u64),
-}
-
-fn encode_frame(first: u64, second: u64) -> [u8; REQUEST_BYTES] {
-    let mut bytes = [0; REQUEST_BYTES];
-    bytes[..8].copy_from_slice(&first.to_le_bytes());
-    bytes[8..].copy_from_slice(&second.to_le_bytes());
-    bytes
-}
-
-fn decode_frame(bytes: &[u8; REQUEST_BYTES]) -> (u64, u64) {
-    let mut first = [0; 8];
-    let mut second = [0; 8];
-    first.copy_from_slice(&bytes[..8]);
-    second.copy_from_slice(&bytes[8..]);
-    (u64::from_le_bytes(first), u64::from_le_bytes(second))
 }
 
 fn fixed_u32(bytes: &[u8]) -> Result<u32, io::Error> {
@@ -116,50 +303,44 @@ fn fixed_u32(bytes: &[u8]) -> Result<u32, io::Error> {
     Ok(u32::from_le_bytes(array))
 }
 
-struct Signals(Vec<(i32, libc::sigaction)>);
+struct Signals(Vec<InstalledSignal>);
 
 impl Signals {
     fn new(queue: &Queue) -> io::Result<Self> {
-        let mut signals = Self(Vec::new());
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1] {
-            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-            let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
-            action.sa_sigaction = libc::SIG_IGN;
-            if unsafe { libc::sigaction(signal, &action, &mut previous) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            signals.0.push((signal, previous));
-            queue.register(signal as usize, libc::EVFILT_SIGNAL, libc::EV_ADD, 0)?;
+        let mut installed = Self(Vec::new());
+        for signal in RESET_SIGNALS {
+            let restore = signals::ignore(signal)?;
+            installed.0.push(restore);
+            let ident = match usize::try_from(signal.number()) {
+                Ok(ident) => ident,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cleanup signal is out of range: {error}"),
+                    ));
+                }
+            };
+            queue.register(Event::new(
+                ident,
+                EventFilter::Signal,
+                EventFlags::ADD,
+                EventFflags::NONE,
+            )?)?;
         }
-        Ok(signals)
+        Ok(installed)
     }
 }
 
 impl Drop for Signals {
     fn drop(&mut self) {
-        for (signal, previous) in &self.0 {
-            unsafe { libc::sigaction(*signal, previous, std::ptr::null_mut()) };
+        while let Some(restore) = self.0.pop() {
+            let _ = restore.restore();
         }
     }
 }
 
 fn prepare_child(command: &mut Command, inherited: Option<RawFd>) {
-    command.process_group(0);
-    unsafe {
-        command.pre_exec(move || {
-            for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1] {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = libc::SIG_DFL;
-                if libc::sigaction(signal, &action, std::ptr::null_mut()) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-            if let Some(fd) = inherited {
-                set_cloexec(fd, CloseOnExec::Disabled)?;
-            }
-            Ok(())
-        });
-    }
+    prepare_child_command(command, &RESET_SIGNALS, inherited);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,15 +387,16 @@ struct OwnedProcess {
 impl OwnedProcess {
     fn spawn(command: &mut Command, queue: &Queue) -> io::Result<Self> {
         let mut process = Self {
-            child: command.spawn()?,
+            child: spawn_in_new_process_group(command)?,
             state: ProcessState::Running,
         };
-        if let Err(error) = queue.register(
-            process.child.id() as usize,
-            libc::EVFILT_PROC,
-            libc::EV_ADD | libc::EV_ONESHOT,
-            libc::NOTE_EXIT,
-        ) {
+        let registration = Event::process(
+            process.child.id(),
+            EventFlags::ADD | EventFlags::ONESHOT,
+            EventFflags::EXIT,
+        )
+        .and_then(|event| queue.register(event));
+        if let Err(error) = registration {
             process.reap()?;
             if !process.state.exited() {
                 return Err(error);
@@ -223,13 +405,22 @@ impl OwnedProcess {
         Ok(process)
     }
 
-    fn signal(&mut self, signal: i32) -> io::Result<()> {
+    fn signal(&mut self, signal: Signal) -> io::Result<()> {
         self.reap()?;
         if self.state.exited() {
             return Ok(());
         }
-        if unsafe { libc::kill(-(self.child.id() as i32), signal) } < 0 {
-            let error = io::Error::last_os_error();
+        let group = ProcessGroupId::from_child_id(self.child.id()).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "kill({}) process group {} failed: {error}",
+                    signal.number(),
+                    self.child.id()
+                ),
+            )
+        })?;
+        if let Err(error) = signal_process_group(group, signal) {
             if error.raw_os_error() == Some(libc::EPERM) {
                 self.reap()?;
                 if self.state.exited() {
@@ -240,13 +431,14 @@ impl OwnedProcess {
                 return Err(io::Error::new(
                     error.kind(),
                     format!(
-                        "kill({signal}) process group {} failed: {error}",
+                        "kill({}) process group {} failed: {error}",
+                        signal.number(),
                         self.child.id()
                     ),
                 ));
             }
         }
-        if signal == libc::SIGKILL {
+        if signal == Signal::Kill {
             if !self.state.exited() {
                 self.state = ProcessState::Killed;
             }
@@ -257,7 +449,7 @@ impl OwnedProcess {
     }
 
     fn interrupt(&mut self, deadline: Instant) -> io::Result<()> {
-        self.signal(libc::SIGINT)?;
+        self.signal(Signal::Interrupt)?;
         if self.state.alive() {
             self.state = ProcessState::Signalled {
                 deadline: Some(deadline),
@@ -268,7 +460,7 @@ impl OwnedProcess {
 
     fn kill(&mut self, label: &str) -> io::Result<()> {
         let pid = self.child.id();
-        self.signal(libc::SIGKILL).map_err(|error| {
+        self.signal(Signal::Kill).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("{label} {pid} SIGKILL failed: {error}"),
@@ -293,7 +485,7 @@ impl Drop for OwnedProcess {
         if self.state.exited() {
             return;
         }
-        let _ = self.signal(libc::SIGKILL);
+        let _ = self.signal(Signal::Kill);
         if self.state.exited() {
             return;
         }
@@ -404,7 +596,7 @@ impl PendingControl {
 
 struct Viewer {
     process: OwnedProcess,
-    token: u64,
+    token: ViewerToken,
     stop_reply: StopReply,
     reap: ReapReport,
 }
@@ -489,7 +681,7 @@ impl Owner {
             self.stdin = StdinState::Closed;
             self.phase.fail();
             self.phase.stop(now);
-            self.worker.signal(libc::SIGINT)?;
+            self.worker.signal(Signal::Interrupt)?;
             diagnostic("capture control delivery stalled; cleanup requested");
         }
         if let Some(start) = self.phase.started_at() {
@@ -542,8 +734,7 @@ impl Owner {
         Ok(next.map(|deadline| deadline.saturating_duration_since(now)))
     }
 
-    fn reply(&mut self, reply: BrokerReply) -> io::Result<()> {
-        let bytes = reply.encode();
+    fn reply(&mut self, bytes: [u8; REQUEST_BYTES]) -> io::Result<()> {
         match self.broker.write(&bytes) {
             Ok(REQUEST_BYTES) => Ok(()),
             Ok(_) => Err(io::Error::other("cleanup broker reply was partial")),
@@ -558,12 +749,12 @@ impl Owner {
             .read(&mut self.broker_frame[self.broker_filled..])
         {
             Ok(0) => {
-                self.queue.register(
-                    self.broker.as_raw_fd() as usize,
-                    libc::EVFILT_READ,
-                    libc::EV_DELETE,
-                    0,
-                )?;
+                self.queue.register(Event::descriptor(
+                    self.broker.as_raw_fd(),
+                    EventFilter::Read,
+                    EventFlags::DELETE,
+                    EventFflags::NONE,
+                )?)?;
                 self.phase.stop(Instant::now());
                 return Ok(());
             }
@@ -580,16 +771,13 @@ impl Owner {
             Ok(request) => request,
             Err(BrokerCodecError::UnknownOperation(operation)) => {
                 diagnostic(&format!("unknown cleanup broker operation: {operation}"));
-                return self.reply(BrokerReply::Rejected);
+                return self.reply(BeginCleanupReply::Rejected.encode());
             }
         };
         match request {
             BrokerRequest::BeginCleanup => {
                 self.phase.stop(Instant::now());
-                self.reply(BrokerReply::Accepted {
-                    first: 0,
-                    second: 0,
-                })
+                self.reply(BeginCleanupReply::Accepted.encode())
             }
             BrokerRequest::StartViewer => {
                 if self.phase.started_at().is_some()
@@ -597,7 +785,7 @@ impl Owner {
                         !viewer.process.state.exited() || viewer.stop_reply == StopReply::Pending
                     })
                 {
-                    return self.reply(BrokerReply::Rejected);
+                    return self.reply(StartViewerReply::Rejected.encode());
                 }
                 let reservation = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
                 let port = reservation.local_addr()?.port();
@@ -612,47 +800,49 @@ impl Owner {
                     Ok(process) => process,
                     Err(error) => {
                         diagnostic(&format!("cannot spawn owned viewer: {error}"));
-                        return self.reply(BrokerReply::Rejected);
+                        return self.reply(StartViewerReply::Rejected.encode());
                     }
                 };
                 self.next_token = self
                     .next_token
                     .checked_add(1)
                     .ok_or_else(|| io::Error::other("viewer ownership generation exhausted"))?;
+                let token = ViewerToken::new(self.next_token)
+                    .ok_or_else(|| io::Error::other("viewer ownership token is invalid"))?;
                 self.viewer = Some(Viewer {
                     process,
-                    token: self.next_token,
+                    token,
                     stop_reply: StopReply::NotExpected,
                     reap: ReapReport::Pending,
                 });
-                self.reply(BrokerReply::Accepted {
-                    first: self.next_token,
-                    second: u64::from(port),
-                })
+                self.reply((StartViewerReply::Started { token, port }).encode())
             }
-            BrokerRequest::ViewerStatus { token } | BrokerRequest::StopViewer { token } => {
+            BrokerRequest::ViewerStatus { token } => {
                 let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.token == token)
                 else {
-                    return self.reply(BrokerReply::Rejected);
+                    return self.reply(ViewerStatusReply::Rejected.encode());
                 };
                 viewer.process.reap()?;
-                if matches!(request, BrokerRequest::ViewerStatus { .. }) {
-                    let exited = u64::from(viewer.process.state.exited());
-                    return self.reply(BrokerReply::Accepted {
-                        first: exited,
-                        second: 0,
-                    });
-                }
+                let reply = if viewer.process.state.exited() {
+                    ViewerStatusReply::Exited
+                } else {
+                    ViewerStatusReply::Running
+                };
+                self.reply(reply.encode())
+            }
+            BrokerRequest::StopViewer { token } => {
+                let Some(viewer) = self.viewer.as_mut().filter(|viewer| viewer.token == token)
+                else {
+                    return self.reply(StopViewerReply::Rejected.encode());
+                };
+                viewer.process.reap()?;
                 if viewer.process.state.exited() {
-                    let forced = viewer.process.state.killed();
-                    return self.reply(if forced {
-                        BrokerReply::Rejected
+                    let reply = if viewer.process.state.killed() {
+                        StopViewerReply::Rejected
                     } else {
-                        BrokerReply::Accepted {
-                            first: 0,
-                            second: 0,
-                        }
-                    });
+                        StopViewerReply::Stopped
+                    };
+                    return self.reply(reply.encode());
                 }
                 viewer.stop_reply = StopReply::Pending;
                 self.interrupt_viewer(Instant::now())
@@ -679,14 +869,12 @@ impl Owner {
             }
         }
         if let Some(forced) = viewer_reply {
-            self.reply(if forced {
-                BrokerReply::Rejected
+            let reply = if forced {
+                StopViewerReply::Rejected
             } else {
-                BrokerReply::Accepted {
-                    first: 0,
-                    second: 0,
-                }
-            })?;
+                StopViewerReply::Stopped
+            };
+            self.reply(reply.encode())?;
         }
         if self.worker.state.exited() {
             self.phase.stop(Instant::now());
@@ -713,27 +901,26 @@ impl Owner {
         }
         let mut buffer = [0; 8192];
         let amount = (required - self.control_input.len()).min(buffer.len());
-        let count = unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), amount) };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            return if matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) {
-                Ok(())
-            } else {
-                Err(error)
-            };
-        }
+        let count = match read_descriptor(libc::STDIN_FILENO, &mut buffer[..amount]) {
+            Ok(count) => count,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         if count == 0 {
             self.stdin = StdinState::Closed;
             self.worker_input.take();
             self.phase.stop(Instant::now());
-            self.worker.signal(libc::SIGINT)?;
+            self.worker.signal(Signal::Interrupt)?;
             return Ok(());
         }
-        self.control_input
-            .extend_from_slice(&buffer[..count as usize]);
+        self.control_input.extend_from_slice(&buffer[..count]);
         if self.control_input.len() == required && required > 4 {
             if is_shutdown(&self.control_input) {
                 self.phase.stop(Instant::now());
@@ -800,52 +987,61 @@ impl Owner {
                 });
             }
             let timeout = self.deadlines(Instant::now())?;
-            self.queue.register(
-                libc::STDIN_FILENO as usize,
-                libc::EVFILT_READ,
-                libc::EV_ADD
+            let stdin_event = Event::descriptor(
+                libc::STDIN_FILENO,
+                EventFilter::Read,
+                EventFlags::ADD
                     | if self.stdin == StdinState::Closed || self.pending.is_some() {
-                        libc::EV_DISABLE
+                        EventFlags::DISABLE
                     } else {
-                        libc::EV_ENABLE
+                        EventFlags::ENABLE
                     },
-                0,
+                EventFflags::NONE,
             )?;
+            self.queue.register(stdin_event)?;
             if let Some(input) = self.worker_input.as_ref() {
-                self.queue.register(
-                    input.as_raw_fd() as usize,
-                    libc::EVFILT_WRITE,
-                    libc::EV_ADD
+                let write_event = Event::descriptor(
+                    input.as_raw_fd(),
+                    EventFilter::Write,
+                    EventFlags::ADD
                         | if self.pending.is_some() {
-                            libc::EV_ENABLE
+                            EventFlags::ENABLE
                         } else {
-                            libc::EV_DISABLE
+                            EventFlags::DISABLE
                         },
-                    0,
+                    EventFflags::NONE,
                 )?;
+                self.queue.register(write_event)?;
             }
-            let mut events = [event(0, 0, 0, 0); 8];
+            let mut events = [Event::empty(); 8];
             let count = match self.queue.wait(&mut events, timeout) {
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
+            let broker_ident = descriptor_ident(self.broker.as_raw_fd())?;
+            let stdin_ident = descriptor_ident(libc::STDIN_FILENO)?;
             for event in &events[..count] {
-                if event.filter == libc::EVFILT_SIGNAL {
-                    self.phase.stop(Instant::now());
-                    if event.ident == libc::SIGUSR1 as usize {
-                        self.force(ForceReason::Watchdog)?;
-                    } else {
-                        self.worker.signal(libc::SIGINT)?;
+                match event.filter() {
+                    EventFilter::Signal => {
+                        self.phase.stop(Instant::now());
+                        if event.matched_signal() == Some(Signal::User1) {
+                            self.force(ForceReason::Watchdog)?;
+                        } else {
+                            self.worker.signal(Signal::Interrupt)?;
+                        }
                     }
-                } else if event.filter == libc::EVFILT_READ {
-                    if event.ident == self.broker.as_raw_fd() as usize {
-                        self.rpc(&make_viewer)?;
-                    } else if event.ident == libc::STDIN_FILENO as usize {
-                        self.forward_input(is_shutdown)?;
+                    EventFilter::Read => {
+                        if event.ident() == broker_ident {
+                            self.rpc(&make_viewer)?;
+                        } else if event.ident() == stdin_ident {
+                            self.forward_input(is_shutdown)?;
+                        }
                     }
-                } else if event.filter == libc::EVFILT_WRITE {
-                    self.write_control()?;
+                    EventFilter::Write => {
+                        self.write_control()?;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -860,16 +1056,16 @@ pub fn run(
     let result = (|| {
         let queue = Queue::new()?;
         let _signals = Signals::new(&queue)?;
-        set_nonblocking(libc::STDIN_FILENO)?;
-        set_nonblocking(libc::STDERR_FILENO)?;
+        set_nonblocking(libc::STDIN_FILENO, NonBlocking::Enabled)?;
+        set_nonblocking(libc::STDERR_FILENO, NonBlocking::Enabled)?;
         let (broker, endpoint) = UnixStream::pair()?;
         broker.set_nonblocking(true)?;
-        queue.register(
-            broker.as_raw_fd() as usize,
-            libc::EVFILT_READ,
-            libc::EV_ADD,
-            0,
-        )?;
+        queue.register(Event::descriptor(
+            broker.as_raw_fd(),
+            EventFilter::Read,
+            EventFlags::ADD,
+            EventFflags::NONE,
+        )?)?;
         worker.env(BROKER_FD, endpoint.as_raw_fd().to_string());
         worker
             .stdin(Stdio::piped())
@@ -883,7 +1079,7 @@ pub fn run(
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("missing worker control"))?;
-        set_nonblocking(worker_input.as_raw_fd())?;
+        set_nonblocking(worker_input.as_raw_fd(), NonBlocking::Enabled)?;
         let mut owner = Owner {
             queue,
             broker,
@@ -927,8 +1123,7 @@ fn client() -> Result<&'static Mutex<UnixStream>, String> {
             if fd <= libc::STDERR_FILENO {
                 return Err("native cleanup owner descriptor overlaps standard I/O".into());
             }
-            set_cloexec(fd, CloseOnExec::Enabled).map_err(|error| error.to_string())?;
-            let stream = unsafe { UnixStream::from_raw_fd(fd) };
+            let stream = take_inherited_unix_stream(fd).map_err(|error| error.to_string())?;
             stream
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .map_err(|error| error.to_string())?;
@@ -941,11 +1136,15 @@ fn client() -> Result<&'static Mutex<UnixStream>, String> {
         .map_err(Clone::clone)
 }
 
-fn request(request: BrokerRequest) -> Result<(u64, u64), String> {
+fn rejected_error() -> String {
+    "native cleanup owner rejected the operation or forced viewer termination".into()
+}
+
+fn exchange(frame: [u8; REQUEST_BYTES]) -> Result<[u8; REQUEST_BYTES], String> {
     let mut stream = client()?
         .lock()
         .map_err(|_| "native cleanup broker poisoned")?;
-    let mut bytes = request.encode();
+    let mut bytes = frame;
     let result = stream
         .write_all(&bytes)
         .and_then(|()| stream.read_exact(&mut bytes));
@@ -953,12 +1152,7 @@ fn request(request: BrokerRequest) -> Result<(u64, u64), String> {
         let _ = stream.shutdown(std::net::Shutdown::Both);
         return Err(format!("native cleanup broker failed: {error}"));
     }
-    match BrokerReply::decode(&bytes) {
-        BrokerReply::Rejected => {
-            Err("native cleanup owner rejected the operation or forced viewer termination".into())
-        }
-        BrokerReply::Accepted { first, second } => Ok((first, second)),
-    }
+    Ok(bytes)
 }
 
 pub fn require_owner() -> Result<(), String> {
@@ -966,11 +1160,15 @@ pub fn require_owner() -> Result<(), String> {
 }
 
 pub fn begin_cleanup() -> Result<(), String> {
-    request(BrokerRequest::BeginCleanup).map(|_| ())
+    let bytes = exchange(BrokerRequest::BeginCleanup.encode())?;
+    match BeginCleanupReply::decode(&bytes) {
+        BeginCleanupReply::Accepted => Ok(()),
+        BeginCleanupReply::Rejected => Err(rejected_error()),
+    }
 }
 
 pub struct ViewerLease {
-    token: u64,
+    token: ViewerToken,
     pub port: u16,
     state: LeaseState,
 }
@@ -991,26 +1189,34 @@ pub enum ViewerPresence {
 
 impl ViewerLease {
     pub fn start() -> Result<Self, String> {
-        let (token, port) = request(BrokerRequest::StartViewer)?;
-        let port = u16::try_from(port).map_err(|_| "invalid owned viewer port")?;
-        if token == 0 || port == 0 {
-            return Err("invalid owned viewer lease".into());
+        let bytes = exchange(BrokerRequest::StartViewer.encode())?;
+        match StartViewerReply::decode(&bytes).map_err(|error| error.to_string())? {
+            StartViewerReply::Rejected => Err(rejected_error()),
+            StartViewerReply::Started { token, port } => {
+                if token.is_zero() || port == 0 {
+                    return Err("invalid owned viewer lease".into());
+                }
+                Ok(Self {
+                    token,
+                    port,
+                    state: LeaseState::Active,
+                })
+            }
         }
-        Ok(Self {
-            token,
-            port,
-            state: LeaseState::Active,
-        })
     }
 
     pub fn presence(&self) -> ViewerPresence {
         if self.state == LeaseState::Stopped {
             return ViewerPresence::Unknown("the owned viewer lease was already stopped".into());
         }
-        match request(BrokerRequest::ViewerStatus { token: self.token }) {
-            Ok((0, _)) => ViewerPresence::Running,
-            Ok(_) => ViewerPresence::Exited,
-            Err(error) => ViewerPresence::Unknown(error),
+        let bytes = match exchange((BrokerRequest::ViewerStatus { token: self.token }).encode()) {
+            Ok(bytes) => bytes,
+            Err(error) => return ViewerPresence::Unknown(error),
+        };
+        match ViewerStatusReply::decode(&bytes) {
+            ViewerStatusReply::Running => ViewerPresence::Running,
+            ViewerStatusReply::Exited => ViewerPresence::Exited,
+            ViewerStatusReply::Rejected => ViewerPresence::Unknown(rejected_error()),
         }
     }
 
@@ -1019,9 +1225,14 @@ impl ViewerLease {
             LeaseState::Stopped => return Ok(()),
             LeaseState::Active => {}
         }
-        request(BrokerRequest::StopViewer { token: self.token })?;
-        self.state = LeaseState::Stopped;
-        Ok(())
+        let bytes = exchange((BrokerRequest::StopViewer { token: self.token }).encode())?;
+        match StopViewerReply::decode(&bytes) {
+            StopViewerReply::Stopped => {
+                self.state = LeaseState::Stopped;
+                Ok(())
+            }
+            StopViewerReply::Rejected => Err(rejected_error()),
+        }
     }
 }
 

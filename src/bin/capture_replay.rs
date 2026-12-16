@@ -5,6 +5,8 @@ mod protocol;
 mod rate_window;
 #[path = "../replay_clip.rs"]
 mod replay_clip;
+#[path = "../unix_lifecycle.rs"]
+mod unix_lifecycle;
 
 #[path = "capture_replay/arguments.rs"]
 mod arguments;

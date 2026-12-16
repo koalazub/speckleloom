@@ -1,6 +1,4 @@
 use std::{
-    io,
-    os::unix::thread::JoinHandleExt,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -8,30 +6,24 @@ use std::{
     thread,
 };
 
+use crate::unix_lifecycle::signals::{self, BlockedSignalMask, Signal, SignalSet};
+
 pub(super) struct InterruptNotifications {
     stopping: Arc<AtomicBool>,
     interrupted: Arc<AtomicBool>,
     wake: Arc<Mutex<Option<super::SessionWake>>>,
     worker: Option<thread::JoinHandle<()>>,
-    previous_mask: libc::sigset_t,
+    previous_mask: Option<BlockedSignalMask>,
 }
 
 impl InterruptNotifications {
     pub(super) fn new() -> Result<Self, String> {
-        let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-        let mut previous_mask = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-        unsafe {
-            libc::sigemptyset(&mut signals);
-            libc::sigaddset(&mut signals, libc::SIGINT);
-        }
-        let result =
-            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous_mask) };
-        if result != 0 {
-            return Err(format!(
-                "cannot block SIGINT for the notification worker: {}",
-                io::Error::from_raw_os_error(result)
-            ));
-        }
+        let mut blocked_set = SignalSet::empty();
+        blocked_set.add(Signal::Interrupt).map_err(|error| {
+            format!("cannot configure SIGINT for the notification worker: {error}")
+        })?;
+        let previous_mask = signals::block(&blocked_set)
+            .map_err(|error| format!("cannot block SIGINT for the notification worker: {error}"))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let interrupted = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Mutex::new(None::<super::SessionWake>));
@@ -42,12 +34,16 @@ impl InterruptNotifications {
             .name("native-interrupt-notifications".into())
             .spawn(move || {
                 loop {
-                    let mut signal = 0;
-                    let result = unsafe { libc::sigwait(&signals, &mut signal) };
+                    let result = signals::wait_for_signal(&blocked_set);
                     if worker_stopping.load(Ordering::Acquire) {
                         break;
                     }
-                    if result != 0 || signal == libc::SIGINT {
+                    let (interrupted, failed) = match result {
+                        Ok(Signal::Interrupt) => (true, false),
+                        Ok(_) => (false, false),
+                        Err(_) => (true, true),
+                    };
+                    if interrupted {
                         worker_interrupted.store(true, Ordering::Release);
                     }
                     let notify = worker_wake
@@ -57,16 +53,14 @@ impl InterruptNotifications {
                     if let Some(notify) = notify {
                         notify();
                     }
-                    if result != 0 {
+                    if failed {
                         break;
                     }
                 }
             }) {
             Ok(worker) => worker,
             Err(error) => {
-                unsafe {
-                    libc::pthread_sigmask(libc::SIG_SETMASK, &previous_mask, std::ptr::null_mut());
-                }
+                let _ = previous_mask.restore();
                 return Err(format!("cannot start interrupt notifications: {error}"));
             }
         };
@@ -75,7 +69,7 @@ impl InterruptNotifications {
             interrupted,
             wake,
             worker: Some(worker),
-            previous_mask,
+            previous_mask: Some(previous_mask),
         })
     }
 
@@ -110,13 +104,11 @@ impl Drop for InterruptNotifications {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
-            unsafe {
-                libc::pthread_kill(worker.as_pthread_t(), libc::SIGINT);
-            }
+            let _ = signals::signal_thread(&worker, Signal::Interrupt);
             let _ = worker.join();
         }
-        unsafe {
-            libc::pthread_sigmask(libc::SIG_SETMASK, &self.previous_mask, std::ptr::null_mut());
+        if let Some(previous) = self.previous_mask.take() {
+            let _ = previous.restore();
         }
     }
 }

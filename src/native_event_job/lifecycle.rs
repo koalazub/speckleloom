@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::unix_lifecycle::{Kqueue, event, set_nonblocking};
+use crate::unix_lifecycle::{
+    Event, EventFflags, EventFilter, EventFlags, Kqueue, NonBlocking, set_nonblocking,
+};
 
 const CANCEL_EVENT: usize = 1;
 const READ_BYTES: usize = 4096;
@@ -38,12 +40,12 @@ pub(super) struct Cancellation {
 impl Cancellation {
     pub(super) fn new() -> io::Result<Self> {
         let queue = Kqueue::new()?;
-        queue.register(
+        queue.register(Event::new(
             CANCEL_EVENT,
-            libc::EVFILT_USER,
-            libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
-            0,
-        )?;
+            EventFilter::User,
+            EventFlags::ADD | EventFlags::ENABLE | EventFlags::CLEAR,
+            EventFflags::NONE,
+        )?)?;
         Ok(Self {
             requested: AtomicBool::new(false),
             queue,
@@ -56,16 +58,20 @@ impl Cancellation {
 
     pub(super) fn request(&self) -> io::Result<()> {
         self.requested.store(true, Ordering::Release);
-        self.queue
-            .register(CANCEL_EVENT, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER)
+        self.queue.register(Event::new(
+            CANCEL_EVENT,
+            EventFilter::User,
+            EventFlags::NONE,
+            EventFflags::TRIGGER,
+        )?)
     }
 
-    fn register(&self, changes: &[libc::kevent]) -> io::Result<()> {
+    fn register(&self, changes: &[Event]) -> io::Result<()> {
         self.queue.register_changes(changes)
     }
 
     fn wait(&self, deadline: Option<Instant>) -> io::Result<()> {
-        let mut events = [event(0, 0, 0, 0); 4];
+        let mut events = [Event::empty(); 4];
         let timeout = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         self.queue.wait(&mut events, timeout)?;
         Ok(())
@@ -142,13 +148,13 @@ impl PipeDrain {
     ) -> io::Result<Self> {
         let pipe = File::from(pipe.into());
         let descriptor = pipe.as_raw_fd();
-        set_nonblocking(descriptor)?;
-        cancellation.register(&[event(
-            descriptor as usize,
-            libc::EVFILT_READ,
-            libc::EV_ADD | libc::EV_ENABLE,
-            0,
-        )])?;
+        set_nonblocking(descriptor, NonBlocking::Enabled)?;
+        cancellation.register(&[Event::descriptor(
+            descriptor,
+            EventFilter::Read,
+            EventFlags::ADD | EventFlags::ENABLE,
+            EventFflags::NONE,
+        )?])?;
         Ok(Self {
             pipe: Some(pipe),
             stream,
@@ -311,12 +317,12 @@ fn monitor(
     )?;
     let mut initial_status = child.try_wait()?;
     if initial_status.is_none()
-        && let Err(error) = cancellation.register(&[event(
-            child.id() as usize,
-            libc::EVFILT_PROC,
-            libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
-            libc::NOTE_EXIT,
-        )])
+        && let Err(error) = Event::process(
+            child.id(),
+            EventFlags::ADD | EventFlags::ENABLE | EventFlags::ONESHOT,
+            EventFflags::EXIT,
+        )
+        .and_then(|change| cancellation.register(&[change]))
     {
         initial_status = child.try_wait()?;
         if initial_status.is_none() || error.raw_os_error() != Some(libc::ESRCH) {
@@ -345,13 +351,12 @@ fn monitor(
                 None => {
                     let progress = match progress {
                         CancellationProgress::NotRequested if cancellation.requested() => {
-                            let result =
-                                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
-                            if result < 0 {
-                                let error = io::Error::last_os_error();
-                                if error.raw_os_error() != Some(libc::ESRCH) {
-                                    return Err(error);
-                                }
+                            if let Err(error) = crate::unix_lifecycle::signal_process(
+                                child.id(),
+                                crate::unix_lifecycle::signals::Signal::Interrupt,
+                            ) && error.raw_os_error() != Some(libc::ESRCH)
+                            {
+                                return Err(error);
                             }
                             CancellationProgress::Interrupted {
                                 kill_deadline: now + timeouts.interrupt_grace,

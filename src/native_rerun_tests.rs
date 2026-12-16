@@ -626,27 +626,19 @@ fn asynchronous_failure_and_completion_wake_an_idle_owner_without_sensor_batches
 
 #[test]
 fn owned_viewer_exec_restores_sigint_instead_of_inheriting_the_capture_wait_mask() {
-    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    let mut previous = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    unsafe {
-        libc::sigemptyset(&mut signals);
-        libc::sigaddset(&mut signals, libc::SIGINT);
-    }
-    assert_eq!(
-        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &signals, &mut previous) },
-        0
-    );
+    let mut blocked = crate::unix_lifecycle::signals::SignalSet::empty();
+    blocked
+        .add(crate::unix_lifecycle::signals::Signal::Interrupt)
+        .unwrap();
+    let previous = crate::unix_lifecycle::signals::block(&blocked).unwrap();
     let result = unblock_viewer_interrupt();
-    let mut actual = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    let queried =
-        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut actual) };
-    let interrupted = unsafe { libc::sigismember(&actual, libc::SIGINT) };
-    let restored =
-        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut()) };
+    let actual = crate::unix_lifecycle::signals::current_mask().unwrap();
+    let interrupted = actual
+        .contains(crate::unix_lifecycle::signals::Signal::Interrupt)
+        .unwrap();
+    previous.restore().unwrap();
     result.unwrap();
-    assert_eq!(queried, 0);
-    assert_eq!(interrupted, 0);
-    assert_eq!(restored, 0);
+    assert!(!interrupted);
 }
 
 fn native_rrd_fixture(directory: &Path) -> (PathBuf, PathBuf, NativeRrdSink) {

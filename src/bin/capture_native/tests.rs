@@ -51,7 +51,6 @@ use native_stream_types::{
 use std::{
     collections::BTreeMap,
     env, io,
-    os::unix::thread::JoinHandleExt,
     path::Path,
     sync::{
         Arc, Mutex,

@@ -11,6 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::unix_lifecycle::{
+    ProcessGroupId, signal_process_group, signals::Signal, spawn_in_new_process_group,
+};
+
 const MAX_TRANSCRIPT_BYTES: usize = 1_048_576;
 const HEX_NOT_RUNNING_EXIT_CODE: i32 = 3;
 const HEX_NO_SPEECH_EXIT_CODE: i32 = 4;
@@ -378,16 +382,7 @@ fn spawn_hex_child(hex_bin: &Path) -> std::io::Result<Child> {
 }
 
 fn spawn_in_child_process_group(command: &mut Command) -> std::io::Result<Child> {
-    use std::os::unix::process::CommandExt;
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    command.spawn()
+    spawn_in_new_process_group(command)
 }
 
 pub(crate) fn kill_child_in_slot(child_pid: &Mutex<Option<u32>>) {
@@ -395,8 +390,10 @@ pub(crate) fn kill_child_in_slot(child_pid: &Mutex<Option<u32>>) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .filter(|pid| *pid > 1);
-    if let Some(pid) = pid {
-        let _ = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+    if let Some(pid) = pid
+        && let Ok(group) = ProcessGroupId::from_child_id(pid)
+    {
+        let _ = signal_process_group(group, Signal::Kill);
     }
 }
 

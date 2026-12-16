@@ -707,37 +707,36 @@ pub(super) fn write_output_packet(
                 "native protocol output stalled",
             ));
         }
-        let written =
-            unsafe { libc::write(fd, packet[offset..].as_ptr().cast(), packet.len() - offset) };
-        if written > 0 {
-            offset += written as usize;
-            continue;
-        }
+        let written = match unix_lifecycle::write_descriptor(fd, &packet[offset..]) {
+            Ok(written) => written,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = bus
+                    .write_deadline(initial_deadline)
+                    .saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "native protocol output stalled",
+                    ));
+                }
+                unix_lifecycle::wait_writable(fd, remaining)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if written == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "native protocol output wrote no bytes",
             ));
         }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if error.kind() != io::ErrorKind::WouldBlock {
-            return Err(error);
-        }
-        let mut descriptor = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let timeout_ms = remaining.as_millis().clamp(1, 100) as i32;
-        if unsafe { libc::poll(&mut descriptor, 1, timeout_ms) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
+        offset = offset.checked_add(written).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "native protocol output offset overflow",
+            )
+        })?;
     }
     Ok(())
 }
@@ -749,7 +748,10 @@ pub(super) fn output_writer(
 ) -> thread::JoinHandle<io::Result<()>> {
     thread::spawn(move || {
         let result: io::Result<()> = (|| {
-            unix_lifecycle::set_nonblocking(libc::STDOUT_FILENO)?;
+            unix_lifecycle::set_nonblocking(
+                libc::STDOUT_FILENO,
+                unix_lifecycle::NonBlocking::Enabled,
+            )?;
             while let Some(item) = bus.wait_next() {
                 let packet = match item {
                     OutputItem::Packet(packet) => packet,
@@ -839,7 +841,7 @@ pub(super) fn diagnostics_packet(
             phase: stats.visualization.phase,
             sampled_events: stats.visualization.sampled_events,
             skipped_batches: stats.visualization.skipped_batches,
-            queue_bytes: stats.visualization.queue_bytes.min(u64::MAX as usize) as u64,
+            queue_bytes: u64::try_from(stats.visualization.queue_bytes).unwrap_or(u64::MAX),
             error: stats.visualization.error.clone(),
         },
         piezo: capture_protocol_core::PiezoReport {

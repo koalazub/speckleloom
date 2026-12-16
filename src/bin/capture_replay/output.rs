@@ -305,14 +305,6 @@ impl Drop for OutputBus {
     }
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 fn stalled_output() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "protocol output stalled")
 }
@@ -329,48 +321,41 @@ fn write_fd_packet(
         if Instant::now() >= deadline {
             return Err(stalled_output());
         }
-        let written =
-            unsafe { libc::write(fd, packet[offset..].as_ptr().cast(), packet.len() - offset) };
-        if written > 0 {
-            offset += written as usize;
-            continue;
-        }
+        let written = match crate::unix_lifecycle::write_descriptor(fd, &packet[offset..]) {
+            Ok(written) => written,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(stalled_output());
+                }
+                crate::unix_lifecycle::wait_writable(fd, remaining)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if written == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "protocol output wrote no bytes",
             ));
         }
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if error.kind() != io::ErrorKind::WouldBlock {
-            return Err(error);
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(stalled_output());
-        }
-        let mut descriptor = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        let timeout_ms = remaining.as_millis().clamp(1, 100) as i32;
-        if unsafe { libc::poll(&mut descriptor, 1, timeout_ms) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
+        offset = offset.checked_add(written).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "protocol output offset overflow",
+            )
+        })?;
     }
     Ok(())
 }
 
 fn run_output_writer(shared: &OutputShared, target: &mut OutputTarget) -> io::Result<()> {
     match target {
-        OutputTarget::Descriptor(fd) => set_nonblocking(*fd)?,
+        OutputTarget::Descriptor(fd) => crate::unix_lifecycle::set_nonblocking(
+            *fd,
+            crate::unix_lifecycle::NonBlocking::Enabled,
+        )?,
         #[cfg(test)]
         OutputTarget::Stream(_) => {}
     }
@@ -421,7 +406,7 @@ fn output_writer(
 mod tests {
     use std::{
         io::Write,
-        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        os::fd::{AsRawFd, OwnedFd},
         sync::mpsc,
         thread,
     };
@@ -454,20 +439,21 @@ mod tests {
     }
 
     fn full_pipe() -> (OwnedFd, OwnedFd) {
-        let mut descriptors = [-1; 2];
-        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
-        let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
-        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
-        set_nonblocking(writer.as_raw_fd()).expect("nonblocking pipe writer");
+        let (reader, writer) = crate::unix_lifecycle::pipe_pair().unwrap();
+        crate::unix_lifecycle::set_nonblocking(
+            writer.as_raw_fd(),
+            crate::unix_lifecycle::NonBlocking::Enabled,
+        )
+        .expect("nonblocking pipe writer");
         let payload = [0_u8; 64 * 1024];
         loop {
-            let written =
-                unsafe { libc::write(writer.as_raw_fd(), payload.as_ptr().cast(), payload.len()) };
-            if written < 0 {
-                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
-                break;
+            match crate::unix_lifecycle::write_descriptor(writer.as_raw_fd(), &payload) {
+                Ok(written) => assert!(written > 0),
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
             }
-            assert!(written > 0);
         }
         (reader, writer)
     }
@@ -604,34 +590,26 @@ mod tests {
 
     #[test]
     fn descriptor_writer_preserves_large_packet_across_partial_writes() {
-        let mut descriptors = [-1; 2];
-        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
-        let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
-        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+        let (reader, writer) = crate::unix_lifecycle::pipe_pair().unwrap();
         let expected = (0..256 * 1024)
-            .map(|index| (index % 251) as u8)
+            .map(|index| u8::try_from(index % 251).expect("pattern byte"))
             .collect::<Vec<_>>();
         let expected_read = expected.clone();
         let reader_thread = thread::spawn(move || {
             let mut received = vec![0_u8; expected_read.len()];
             let mut offset = 0;
             while offset < received.len() {
-                let read = unsafe {
-                    libc::read(
-                        reader.as_raw_fd(),
-                        received[offset..].as_mut_ptr().cast(),
-                        received.len() - offset,
-                    )
-                };
-                if read > 0 {
-                    offset += read as usize;
-                    continue;
+                match crate::unix_lifecycle::read_descriptor(
+                    reader.as_raw_fd(),
+                    &mut received[offset..],
+                ) {
+                    Ok(0) => panic!("pipe read ended before the full packet"),
+                    Ok(read) => {
+                        offset = offset.checked_add(read).expect("read offset");
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => panic!("pipe read ended before the full packet: {error}"),
                 }
-                let error = io::Error::last_os_error();
-                if read < 0 && error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                panic!("pipe read ended before the full packet: {error}");
             }
             received
         });

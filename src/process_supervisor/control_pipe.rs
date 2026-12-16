@@ -16,7 +16,10 @@ pub(super) struct ControlPipe<W> {
 
 impl<W: Write + AsRawFd> ControlPipe<W> {
     pub(super) fn new(input: W) -> io::Result<Self> {
-        crate::unix_lifecycle::set_nonblocking(input.as_raw_fd())?;
+        crate::unix_lifecycle::set_nonblocking(
+            input.as_raw_fd(),
+            crate::unix_lifecycle::NonBlocking::Enabled,
+        )?;
         Ok(Self {
             state: ControlPipeState::Open(input),
             timeout: Duration::from_millis(250),

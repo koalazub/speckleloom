@@ -27,12 +27,10 @@ pub(super) fn start_control_reader()
 }
 
 fn control_reader(sender: SyncSender<ControlEvent>) {
-    unsafe {
-        let flags = libc::fcntl(libc::STDIN_FILENO, libc::F_GETFL);
-        if flags >= 0 {
-            let _ = libc::fcntl(libc::STDIN_FILENO, libc::F_SETFL, flags & !libc::O_NONBLOCK);
-        }
-    }
+    let _ = crate::unix_lifecycle::set_nonblocking(
+        libc::STDIN_FILENO,
+        crate::unix_lifecycle::NonBlocking::Disabled,
+    );
     let stdin = io::stdin();
     let mut input = stdin.lock();
     loop {

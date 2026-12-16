@@ -1,13 +1,12 @@
 use super::*;
-use crate::unix_lifecycle::CloseOnExec;
 #[path = "native_cleanup_owner_mcap_tests.rs"]
 mod mcap;
 #[path = "../crates/native-recording/src/completion_marker.rs"]
 mod recording_completion;
+use crate::unix_lifecycle::signals::{self, Signal};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader},
-    os::fd::FromRawFd,
     path::PathBuf,
     sync::mpsc,
     thread,
@@ -15,6 +14,7 @@ use std::{
 
 const SHUTDOWN: [u8; 12] = [8, 0, 0, 0, 80, 67, 65, 80, 1, 0, 0, 0];
 const EVENT_DEADLINE: Duration = Duration::from_secs(15);
+const NO_SIGNALS: &[Signal] = &[];
 
 fn fixture_command(role: &str) -> Command {
     let test_name = module_path!().split_once("::").unwrap().1;
@@ -31,15 +31,12 @@ fn fixture_command(role: &str) -> Command {
 
 fn inherit_descriptor(command: &mut Command, fd: RawFd, name: &str) {
     command.env(name, fd.to_string());
-    unsafe {
-        command.pre_exec(move || set_cloexec(fd, CloseOnExec::Disabled));
-    }
+    crate::unix_lifecycle::prepare_child_command(command, NO_SIGNALS, Some(fd));
 }
 
 fn fixture_descriptor(name: &str) -> UnixStream {
     let fd = std::env::var(name).unwrap().parse::<RawFd>().unwrap();
-    set_cloexec(fd, CloseOnExec::Enabled).unwrap();
-    unsafe { UnixStream::from_raw_fd(fd) }
+    crate::unix_lifecycle::take_inherited_unix_stream(fd).unwrap()
 }
 
 fn stall() {
@@ -98,9 +95,11 @@ fn fixture_process() {
         }
         "viewer" => {
             let scenario = std::env::var("NATIVE_CLEANUP_FIXTURE_STAGE").unwrap();
-            if !matches!(scenario.as_str(), "graceful" | "mcap-graceful") {
-                unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-            }
+            let _ignored = if !matches!(scenario.as_str(), "graceful" | "mcap-graceful") {
+                Some(signals::ignore(Signal::Interrupt).unwrap())
+            } else {
+                None
+            };
             let mut ready = fixture_descriptor("FIXTURE_VIEWER_READY");
             ready.write_all(&[1]).unwrap();
             stall();
@@ -127,9 +126,11 @@ fn fixture_process() {
             file.write_all(b"admitted-primary-data\n").unwrap();
             file.sync_all().unwrap();
             let scenario = std::env::var("NATIVE_CLEANUP_FIXTURE_STAGE").unwrap();
-            if scenario == "control" {
-                unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-            }
+            let _ignored = if scenario == "control" {
+                Some(signals::ignore(Signal::Interrupt).unwrap())
+            } else {
+                None
+            };
             diagnostic("fixture-ready; viewer acknowledged its signal disposition");
             if scenario == "control" {
                 stall();
@@ -254,7 +255,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if !self.reaped {
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGUSR1) };
+            let _ = crate::unix_lifecycle::signal_process(self.child.id(), Signal::User1);
             let _ = self.child.wait();
         }
         if let Some(reader) = self.reader.take() {
@@ -292,10 +293,7 @@ fn exercise(scenario: &str) {
         );
     }
     if scenario == "escalate" {
-        assert_eq!(
-            unsafe { libc::kill(fixture.child.id() as i32, libc::SIGUSR1) },
-            0
-        );
+        assert!(crate::unix_lifecycle::signal_process(fixture.child.id(), Signal::User1).is_ok());
     }
     fixture.await_line("owned children reaped;", started + EVENT_DEADLINE, &mut log);
     let status = fixture.finish();
@@ -473,29 +471,51 @@ fn forced_cleanup_without_shutdown_keeps_its_failure_when_a_stop_arrives() {
 
 #[test]
 fn broker_request_and_reply_codecs_round_trip_exhaustively() {
+    let status_token = ViewerToken::new(42).unwrap();
+    let stop_token = ViewerToken::new(99).unwrap();
     for request in [
         BrokerRequest::BeginCleanup,
         BrokerRequest::StartViewer,
-        BrokerRequest::ViewerStatus { token: 42 },
-        BrokerRequest::StopViewer { token: 99 },
+        BrokerRequest::ViewerStatus {
+            token: status_token,
+        },
+        BrokerRequest::StopViewer { token: stop_token },
     ] {
         let frame = request.encode();
         assert_eq!(BrokerRequest::decode(&frame), Ok(request));
     }
-    let unknown = encode_frame(17, 3);
+    let mut unknown = BrokerRequest::BeginCleanup.encode();
+    unknown[..8].copy_from_slice(&17_u64.to_le_bytes());
     assert_eq!(
         BrokerRequest::decode(&unknown),
         Err(BrokerCodecError::UnknownOperation(17))
     );
+    for reply in [BeginCleanupReply::Accepted, BeginCleanupReply::Rejected] {
+        assert_eq!(BeginCleanupReply::decode(&reply.encode()), reply);
+    }
+    let started = StartViewerReply::Started {
+        token: ViewerToken::new(7).unwrap(),
+        port: 4242,
+    };
+    assert_eq!(StartViewerReply::decode(&started.encode()), Ok(started));
+    assert_eq!(
+        StartViewerReply::decode(&StartViewerReply::Rejected.encode()),
+        Ok(StartViewerReply::Rejected)
+    );
+    let invalid_port = BrokerWire::accepted(5, u64::from(u16::MAX) + 1).encode();
+    assert_eq!(
+        StartViewerReply::decode(&invalid_port),
+        Err(BrokerReplyError::InvalidPort)
+    );
     for reply in [
-        BrokerReply::Accepted {
-            first: 7,
-            second: 8,
-        },
-        BrokerReply::Rejected,
+        ViewerStatusReply::Running,
+        ViewerStatusReply::Exited,
+        ViewerStatusReply::Rejected,
     ] {
-        let frame = reply.encode();
-        assert_eq!(BrokerReply::decode(&frame), reply);
+        assert_eq!(ViewerStatusReply::decode(&reply.encode()), reply);
+    }
+    for reply in [StopViewerReply::Stopped, StopViewerReply::Rejected] {
+        assert_eq!(StopViewerReply::decode(&reply.encode()), reply);
     }
 }
 

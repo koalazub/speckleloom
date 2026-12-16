@@ -269,10 +269,11 @@ fn sigint_notifications_wake_an_idle_owner() {
         let _ = sender.try_send(());
     }));
     let worker = interrupts.worker_handle().unwrap();
-    assert_eq!(
-        unsafe { libc::pthread_kill(worker.as_pthread_t(), libc::SIGINT) },
-        0
-    );
+    crate::unix_lifecycle::signals::signal_thread(
+        worker,
+        crate::unix_lifecycle::signals::Signal::Interrupt,
+    )
+    .unwrap();
     receiver
         .recv_timeout(Duration::from_secs(5))
         .expect("SIGINT wakes the idle owner");
@@ -282,19 +283,22 @@ fn sigint_notifications_wake_an_idle_owner() {
 
 #[test]
 fn a_non_draining_protocol_pipe_fails_within_its_write_deadline() {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    let mut descriptors = [-1; 2];
-    assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
-    let _reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
-    let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
-    unix_lifecycle::set_nonblocking(writer.as_raw_fd()).unwrap();
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = unix_lifecycle::pipe_pair().unwrap();
+    let _reader = reader;
+    unix_lifecycle::set_nonblocking(
+        writer.as_raw_fd(),
+        unix_lifecycle::NonBlocking::Enabled,
+    )
+    .unwrap();
     let payload = vec![0u8; 64 * 1024];
     loop {
-        let written =
-            unsafe { libc::write(writer.as_raw_fd(), payload.as_ptr().cast(), payload.len()) };
-        if written < 0 {
-            assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
-            break;
+        match unix_lifecycle::write_descriptor(writer.as_raw_fd(), &payload) {
+            Ok(written) => assert!(written > 0),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                break;
+            }
         }
     }
     let error = write_output_packet(

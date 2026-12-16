@@ -552,18 +552,7 @@ fn fail(status: &Status, error: String) {
 }
 
 fn unblock_viewer_interrupt() -> std::io::Result<()> {
-    let mut signals = unsafe { std::mem::zeroed::<libc::sigset_t>() };
-    unsafe {
-        libc::sigemptyset(&mut signals);
-        libc::sigaddset(&mut signals, libc::SIGINT);
-    }
-    let result =
-        unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut()) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::from_raw_os_error(result))
-    }
+    crate::unix_lifecycle::signals::unblock(crate::unix_lifecycle::signals::Signal::Interrupt)
 }
 
 pub fn exec_viewer() -> ExitCode {
