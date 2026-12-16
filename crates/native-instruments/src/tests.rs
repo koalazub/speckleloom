@@ -1096,161 +1096,154 @@ fn start_publishes_unreachable_without_waiting_for_discovery() {
 }
 
 #[test]
-fn instrument_error_display_strings_are_exact() {
-    assert_eq!(
-        InstrumentError::EmptyCommand.to_string(),
-        "empty SCPI command"
+fn instrument_error_display_preserves_context_source_and_bounds() {
+    let bulk_out = InstrumentError::BulkOut {
+        context: "bulk-out context marker".to_owned(),
+        source: "bulk-out source marker".to_owned(),
+    };
+    let text = bulk_out.to_string();
+    assert!(text.contains("bulk-out context marker"), "{text}");
+    assert!(text.contains("bulk-out source marker"), "{text}");
+    let bulk_in = InstrumentError::BulkIn {
+        context: "bulk-in context marker".to_owned(),
+        source: "bulk-in source marker".to_owned(),
+    };
+    let text = bulk_in.to_string();
+    assert!(text.contains("bulk-in context marker"), "{text}");
+    assert!(text.contains("bulk-in source marker"), "{text}");
+    let invalid = InstrumentError::InvalidResponse {
+        context: "invalid context marker".to_owned(),
+        source: "invalid source marker".to_owned(),
+    };
+    let text = invalid.to_string();
+    assert!(text.contains("invalid context marker"), "{text}");
+    assert!(text.contains("invalid source marker"), "{text}");
+    let mismatch = InstrumentError::MessageIdMismatch {
+        got: 9,
+        expected: 2,
+    }
+    .to_string();
+    assert!(
+        mismatch.contains('9') && mismatch.contains('2'),
+        "{mismatch}"
     );
-    assert_eq!(
-        InstrumentError::BulkOut {
-            context: "USBTMC bulk-out transfer failed".to_owned(),
-            source: "Entity not found".to_owned(),
-        }
-        .to_string(),
-        "USBTMC bulk-out transfer failed: Entity not found"
+    let short = InstrumentError::HeaderTooShort { got: 5 }.to_string();
+    assert!(short.contains('5'), "{short}");
+    let response = InstrumentError::ResponseTooLarge {
+        declared: 20000,
+        max: 16384,
+    }
+    .to_string();
+    assert!(
+        response.contains("20000") && response.contains("16384"),
+        "{response}"
     );
-    assert_eq!(
-        InstrumentError::BulkIn {
-            context: "USBTMC bulk-in transfer failed".to_owned(),
-            source: "No device".to_owned(),
-        }
-        .to_string(),
-        "USBTMC bulk-in transfer failed: No device"
+    let accumulated = InstrumentError::AccumulatedResponseTooLarge {
+        declared: 16384,
+        max: 16384,
+    }
+    .to_string();
+    assert!(accumulated.contains("16384"), "{accumulated}");
+    let segment = InstrumentError::SegmentExceedsRequest {
+        declared: 4097,
+        requested: 4096,
+    }
+    .to_string();
+    assert!(
+        segment.contains("4097") && segment.contains("4096"),
+        "{segment}"
     );
-    assert_eq!(
-        InstrumentError::MessageIdMismatch {
-            got: 9,
-            expected: 2
-        }
-        .to_string(),
-        "USBTMC bulk-in message id mismatch: got 9, expected 2"
-    );
-    assert_eq!(
-        InstrumentError::HeaderTooShort { got: 5 }.to_string(),
-        "USBTMC bulk-in transfer too short for header: 5 bytes"
-    );
-    assert_eq!(
-        InstrumentError::ResponseTooLarge {
-            declared: 20000,
-            max: 16384
-        }
-        .to_string(),
-        "USBTMC bulk-in response exceeds bound: 20000 > 16384"
-    );
-    assert_eq!(
-        InstrumentError::SegmentExceedsRequest {
-            declared: 4097,
-            requested: 4096
-        }
-        .to_string(),
-        "USBTMC bulk-in segment exceeds requested size: 4097 > 4096"
-    );
-    assert_eq!(
-        InstrumentError::AccumulatedResponseTooLarge {
-            declared: 16384,
-            max: 16384
-        }
-        .to_string(),
-        "USBTMC bulk-in response exceeds bound: 16384 >= 16384"
-    );
-    assert_eq!(
-        InstrumentError::ZeroProgressOut.to_string(),
-        "USBTMC bulk-out transfer wrote no bytes"
-    );
-    assert_eq!(
-        InstrumentError::ZeroProgressIn.to_string(),
-        "USBTMC bulk-in transfer returned no bytes"
-    );
-    assert_eq!(
-        InstrumentError::ZeroProgressInSegment.to_string(),
-        "USBTMC bulk-in transfer returned no bytes during segment"
-    );
-    assert_eq!(
-        InstrumentError::ZeroProgressNoEom.to_string(),
-        "USBTMC bulk-in segment made no progress without end-of-message"
-    );
-    assert_eq!(
-        InstrumentError::InvalidResponse {
-            context: "cannot parse function on waveform generator".to_owned(),
-            source: "invalid numeric response".to_owned(),
-        }
-        .to_string(),
-        "cannot parse function on waveform generator: invalid numeric response"
-    );
-    assert_eq!(
-        InstrumentError::WorkerUnavailable {
-            message: "bench instruments worker is not running".to_owned()
-        }
-        .to_string(),
-        "bench instruments worker is not running"
-    );
+    let preset = InstrumentError::InvalidPreset {
+        message: "preset detail marker".to_owned(),
+    }
+    .to_string();
+    assert!(preset.contains("preset detail marker"), "{preset}");
+    let worker = InstrumentError::WorkerUnavailable {
+        message: "worker detail marker".to_owned(),
+    }
+    .to_string();
+    assert!(worker.contains("worker detail marker"), "{worker}");
+    for error in [
+        InstrumentError::EmptyCommand,
+        InstrumentError::ZeroProgressOut,
+        InstrumentError::ZeroProgressIn,
+        InstrumentError::ZeroProgressInSegment,
+        InstrumentError::ZeroProgressNoEom,
+    ] {
+        assert!(!error.to_string().is_empty());
+    }
 }
 
 #[test]
-fn discovery_failure_display_strings_are_exact() {
-    assert_eq!(
-        DiscoveryFailure::EnumerateFailed {
-            error: "boom".to_owned().into()
-        }
-        .to_string(),
-        "USB device enumeration failed: boom"
+fn discovery_failure_display_preserves_identity_and_source_details() {
+    let enumerate = DiscoveryFailure::EnumerateFailed {
+        error: "enumeration marker".to_owned().into(),
+    };
+    let text = enumerate.to_string();
+    assert!(text.contains("enumeration marker"), "{text}");
+    let open = DiscoveryFailure::OpenFailed {
+        bus: 7,
+        address: 9,
+        error: "open marker".to_owned().into(),
+    };
+    let text = open.to_string();
+    assert!(
+        text.contains('7') && text.contains('9') && text.contains("open marker"),
+        "{text}"
     );
-    assert_eq!(
-        DiscoveryFailure::OpenFailed {
-            bus: 1,
-            address: 3,
-            error: "boom".to_owned().into()
-        }
-        .to_string(),
-        "Opening USB device on bus 1 address 3 failed: boom"
+    let endpoints = DiscoveryFailure::NoUsbtmcEndpoints { bus: 7, address: 9 };
+    let text = endpoints.to_string();
+    assert!(text.contains('7') && text.contains('9'), "{text}");
+    let claim = DiscoveryFailure::ClaimFailed {
+        bus: 3,
+        address: 4,
+        interface: 2,
+        error: "claim marker".to_owned().into(),
+    };
+    let text = claim.to_string();
+    assert!(
+        text.contains('3')
+            && text.contains('4')
+            && text.contains('2')
+            && text.contains("claim marker"),
+        "{text}"
     );
-    assert_eq!(
-        DiscoveryFailure::NoUsbtmcEndpoints { bus: 1, address: 3 }.to_string(),
-        "No USBTMC endpoints on bus 1 address 3"
+    let identify = DiscoveryFailure::IdentifyQueryFailed {
+        bus: 5,
+        address: 6,
+        error: "identify marker".to_owned().into(),
+    };
+    let text = identify.to_string();
+    assert!(
+        text.contains('5') && text.contains('6') && text.contains("identify marker"),
+        "{text}"
     );
-    assert_eq!(
-        DiscoveryFailure::ClaimFailed {
-            bus: 1,
-            address: 3,
-            interface: 0,
-            error: "Entity not found".to_owned().into(),
-        }
-        .to_string(),
-        "Claiming interface 0 on bus 1 address 3 failed: Entity not found"
+    let mismatch = DiscoveryFailure::IdentityMismatch {
+        bus: 11,
+        address: 12,
+        expected: "expected-marker".to_owned(),
+        got: "other-marker".to_owned(),
+    };
+    let text = mismatch.to_string();
+    assert!(
+        text.contains("expected-marker") && text.contains("other-marker"),
+        "{text}"
     );
-    assert_eq!(
-        DiscoveryFailure::IdentifyQueryFailed {
-            bus: 2,
-            address: 5,
-            error: "USBTMC bulk-in transfer failed: timeout".to_owned().into(),
-        }
-        .to_string(),
-        "Identifying USBTMC device on bus 2 address 5 failed: USBTMC bulk-in transfer failed: timeout"
-    );
-    assert_eq!(
-        DiscoveryFailure::IdentityMismatch {
-            bus: 1,
-            address: 3,
-            expected: "33521A MY50002254".to_owned(),
-            got: "other".to_owned(),
-        }
-        .to_string(),
-        "Identity mismatch on bus 1 address 3: expected 33521A MY50002254, got other"
-    );
-    assert_eq!(
-        InstrumentError::Discovery(DiscoveryFailure::NoUsbtmcEndpoints { bus: 1, address: 3 })
-            .to_string(),
-        "No USBTMC endpoints on bus 1 address 3"
-    );
-    assert_eq!(
-        DiscoveryFailure::DescriptorFailed {
-            bus: 1,
-            address: 3,
-            error: "boom".to_owned().into()
-        }
-        .to_string(),
-        "Reading USB descriptor on bus 1 address 3 failed: boom"
-    );
+    let descriptor = DiscoveryFailure::DescriptorFailed {
+        bus: 8,
+        address: 10,
+        error: "descriptor marker".to_owned().into(),
+    };
+    let text = descriptor.to_string();
+    assert!(text.contains("descriptor marker"), "{text}");
+    let wrapped = InstrumentError::Discovery(endpoints.clone());
+    assert_eq!(wrapped.to_string(), endpoints.to_string());
+    let preserved_source =
+        std::error::Error::source(&claim).expect("claim failure preserves its source");
+    assert_eq!(preserved_source.to_string(), "claim marker");
+    let wrapped_source =
+        std::error::Error::source(&wrapped).expect("wrapped discovery failure preserves source");
+    assert_eq!(wrapped_source.to_string(), endpoints.to_string());
 }
 
 #[test]

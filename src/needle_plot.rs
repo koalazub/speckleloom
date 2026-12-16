@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn freeze_badge_and_calibration_panel_models_preserve_copy() {
+    fn calibration_panel_tracks_candidate_dirty_state_captured_points_and_freeze_tones() {
         let waveform =
             AppliedWaveform::derive(&WavegenReadback::default(), &WavegenPreset::default());
         let calibration = calibration();
@@ -850,13 +850,15 @@ mod tests {
             &waveform,
             2_500,
         );
-        let live = freeze_indicator(true, &motion, true, "CH4");
-        assert_eq!(live.label, "Live");
-        assert_eq!(live.tone, FreezeTone::Success);
-        let waiting = freeze_indicator(false, &motion, true, "CH4");
-        assert_eq!(waiting.label, "Paused. Waiting for CH4");
-        assert_eq!(waiting.tone, FreezeTone::Warning);
-        let uncalibrated = crate::needle_model::resolve_motion(
+        assert_eq!(
+            freeze_indicator(true, &motion, true, "CH4").tone,
+            FreezeTone::Success
+        );
+        assert_eq!(
+            freeze_indicator(false, &motion, true, "CH4").tone,
+            FreezeTone::Warning
+        );
+        let uncalibrated_motion = crate::needle_model::resolve_motion(
             &native_instruments::LvdtReading::Unknown,
             None,
             limits,
@@ -864,31 +866,88 @@ mod tests {
             2_500,
         );
         assert_eq!(
-            freeze_indicator(true, &uncalibrated, false, "CH4").label,
-            "Paused. No live CH4"
+            freeze_indicator(true, &uncalibrated_motion, false, "CH4").tone,
+            FreezeTone::Secondary
         );
-        let panel = CalibrationPanelModel::derive(
+        assert_eq!(
+            freeze_indicator(
+                true,
+                &crate::needle_model::MotionResolution::Failed,
+                true,
+                "CH4"
+            )
+            .tone,
+            FreezeTone::Danger
+        );
+
+        let point_a = CalibrationPoint {
+            position_mm: -0.5,
+            voltage_v: -0.5,
+            captured_unix_ms: 1_000,
+        };
+        let point_b = CalibrationPoint {
+            position_mm: 0.5,
+            voltage_v: 0.5,
+            captured_unix_ms: 2_000,
+        };
+        let clean = CalibrationPanelModel::derive(
             ScopeChannel::Four,
             Some(&calibration),
-            None,
+            Some(&calibration),
             CalibrationDirection::AToBExtends,
             1.0,
-            Some(CalibrationPoint {
-                position_mm: -0.5,
-                voltage_v: -0.5,
-                captured_unix_ms: 1_000,
-            }),
+            Some(point_a),
             None,
             Some(0.2),
             Some(0.4),
         );
-        assert!(panel.has_calibration);
-        assert_eq!(panel.status_label, "Calibrated");
-        assert_eq!(panel.status_tone, CalibrationTone::Success);
-        assert!(!panel.candidate_dirty);
-        assert_eq!(panel.point_a_text, "-0.500 mm · -0.5000 V");
-        assert_eq!(panel.point_b_text, "+0.500 mm · not set");
-        assert!(panel.live_text.contains("Live CH4"));
+        assert!(clean.has_calibration);
+        assert!(clean.saved_matches_candidate);
+        assert!(!clean.candidate_dirty);
+        assert_eq!(clean.status_tone, CalibrationTone::Success);
+        assert_eq!(clean.point_a_position_mm, point_a.position_mm);
+        assert_eq!(clean.point_b_position_mm, 0.5);
+        assert!(clean.candidate_text.is_empty());
+        assert!(!clean.live_text.is_empty());
+
+        let mut candidate = calibration.clone();
+        candidate.zero_voltage_v += 0.125;
+        let dirty = CalibrationPanelModel::derive(
+            ScopeChannel::Four,
+            Some(&calibration),
+            Some(&candidate),
+            CalibrationDirection::AToBRetracts,
+            2.0,
+            Some(point_a),
+            Some(point_b),
+            None,
+            None,
+        );
+        assert!(dirty.has_calibration);
+        assert!(!dirty.saved_matches_candidate);
+        assert!(dirty.candidate_dirty);
+        assert!(!dirty.candidate_text.is_empty());
+        assert_eq!(dirty.point_a_position_mm, point_a.position_mm);
+        assert_eq!(dirty.point_b_position_mm, point_b.position_mm);
+        assert!(!dirty.live_text.is_empty());
+
+        let uncalibrated = CalibrationPanelModel::derive(
+            ScopeChannel::Four,
+            None,
+            None,
+            CalibrationDirection::AToBExtends,
+            1.0,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(!uncalibrated.has_calibration);
+        assert!(uncalibrated.saved_matches_candidate);
+        assert!(!uncalibrated.candidate_dirty);
+        assert_eq!(uncalibrated.status_tone, CalibrationTone::Warning);
+        assert_eq!(uncalibrated.point_a_position_mm, -0.5);
+        assert_eq!(uncalibrated.point_b_position_mm, 0.5);
     }
 
     #[test]

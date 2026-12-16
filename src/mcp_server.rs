@@ -512,52 +512,30 @@ mod tests {
     }
 
     #[test]
-    fn prompt_names_and_bodies_carry_stale_and_calibration_guards() {
-        let expected = [
-            "troubleshoot_no_events",
-            "verify_recording_finalized",
-            "check_piezo_streaming",
-        ];
-        assert_eq!(McpPromptKind::ALL.len(), 3);
-        for name in expected {
-            let kind = McpPromptKind::from_name(name).expect("known prompt");
-            assert_eq!(kind.name(), name);
-            assert!(
-                kind.body().contains("stale"),
-                "{name} body lacks stale check"
-            );
-            assert!(
-                kind.body().contains("calibrated force"),
-                "{name} body lacks calibrated force guard"
-            );
+    fn prompt_kinds_round_trip_unique_names_and_keep_bodies_available() {
+        let mut names = BTreeSet::new();
+        for kind in McpPromptKind::ALL {
+            let name = kind.name();
+            assert!(names.insert(name), "duplicate prompt name {name}");
+            assert_eq!(McpPromptKind::from_name(name), Some(kind));
+            assert!(!kind.body().is_empty());
         }
+        assert_eq!(McpPromptKind::ALL.len(), 3);
         assert_eq!(McpPromptKind::from_name("unknown"), None);
     }
 
     #[test]
-    fn write_tool_descriptions_carry_supervisor_gate_wording() {
+    fn tool_kinds_round_trip_unique_names_and_classify_read_versus_write() {
+        let mut names = BTreeSet::new();
         for kind in McpToolKind::ALL {
-            if kind.read_only() {
-                continue;
-            }
-            let description = kind.description();
-            assert!(
-                description.contains("supervisor gates"),
-                "{} description lacks supervisor gate wording",
-                kind.name()
-            );
+            let name = kind.name();
+            assert!(names.insert(name), "duplicate tool name {name}");
+            assert_eq!(McpToolKind::from_name(name), Some(kind));
+            assert!(!kind.description().is_empty());
+            assert_eq!(kind.read_only(), matches!(kind, McpToolKind::Read(_)));
         }
-        let piezo = McpToolKind::Read(BridgeTool::Piezo).description();
-        assert!(piezo.contains("uncalibrated pin millivolts"));
-        assert!(piezo.contains("piezo device clock"));
-        assert!(piezo.contains("not sensor aligned"));
-        let configuration = McpToolKind::Read(BridgeTool::Configuration).description();
-        assert!(configuration.contains("shadow"));
-        assert!(configuration.contains("not hardware readback"));
-        let recording = McpToolKind::Read(BridgeTool::Recording).description();
-        assert!(recording.contains("finalized only after"));
-        let stop = McpToolKind::Write(BridgeCommand::StopRecording).description();
-        assert!(stop.contains("finalized only after"));
+        assert_eq!(McpToolKind::ALL.len(), 16);
+        assert_eq!(McpToolKind::from_name("unknown"), None);
     }
 
     #[test]

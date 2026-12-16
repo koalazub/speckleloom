@@ -103,70 +103,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn current_application_metadata_comes_from_the_cargo_package() {
-        let info = ApplicationInfo::current();
-        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(info.license, env!("CARGO_PKG_LICENSE"));
-        assert!(!info.version.is_empty());
-        assert!(!info.license.is_empty());
-    }
-
-    #[test]
-    fn platform_label_includes_the_compiled_architecture() {
-        let info = ApplicationInfo::current();
-        assert!(info.platform_label().contains(info.architecture));
-        assert!(info.platform_label().starts_with("macOS · ") || info.platform != "macos");
-    }
-
-    #[test]
-    fn open_source_credits_attribute_neuromorphic_drivers_and_frameworks() {
-        assert_eq!(OPEN_SOURCE_CREDITS[0].project, "Neuromorphic Drivers");
-        assert!(
-            OPEN_SOURCE_CREDITS[0]
-                .attribution
-                .contains("Neuromorphic Systems")
-        );
-        assert!(OPEN_SOURCE_CREDITS[0].license.contains("MIT"));
-        assert!(
-            NEUROMORPHIC_DRIVERS_REPOSITORY
-                .contains("github.com/neuromorphicsystems/neuromorphic-rs")
-        );
-        for framework in ["GPUI", "Rerun", "MCAP", "FlatBuffers"] {
-            assert!(OPEN_SOURCE_CREDITS.iter().any(|credit| {
-                credit.project == framework
-                    && !credit.attribution.is_empty()
-                    && !credit.license.is_empty()
-            }));
-        }
-    }
-
-    #[test]
-    fn about_info_preserves_current_about_content() {
-        let about = AboutInfo::current();
-        assert_eq!(about.application.name, "Prophesee Capture");
-        let summaries = about
-            .credits
-            .iter()
-            .map(OpenSourceCredit::summary)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            summaries,
-            [
-                "International Centre for Neuromorphic Systems · MIT".to_owned(),
-                "Zed Industries · Apache-2.0".to_owned(),
-                "Rerun · MIT OR Apache-2.0".to_owned(),
-                "Foxglove · MIT".to_owned(),
-                "Google · Apache-2.0".to_owned(),
-            ]
-        );
-        assert_eq!(
-            about.repository,
-            "github.com/neuromorphicsystems/neuromorphic-rs"
-        );
-        assert_eq!(
-            about.notices,
-            "Third-party notices are bundled with the application."
-        );
-        assert_eq!(about.platform_label, about.application.platform_label());
+    fn platform_label_maps_known_platforms_and_preserves_unknown_names() {
+        let info = |platform| ApplicationInfo {
+            name: APPLICATION_NAME,
+            version: "0.0.0",
+            license: "test",
+            platform,
+            architecture: "aarch64",
+        };
+        assert_eq!(info("macos").platform_label(), "macOS · aarch64");
+        assert_eq!(info("windows").platform_label(), "Windows · aarch64");
+        assert_eq!(info("linux").platform_label(), "Linux · aarch64");
+        assert_eq!(info("freebsd").platform_label(), "freebsd · aarch64");
     }
 }

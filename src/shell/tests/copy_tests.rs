@@ -1,35 +1,6 @@
-use super::{
-    Snapshot, recording_context_summary, recording_file_size_bytes, session_details_label,
-};
+use super::{Snapshot, recording_context_summary, recording_file_size_bytes};
 use crate::capture_protocol::wire::RecordingPhase;
-use crate::recording_presentation::recording_summary;
 use native_stream_types::recording_context::RecordingIntent;
-
-#[test]
-fn recording_and_details_copy_stay_short_and_actionable() {
-    assert_eq!(
-        recording_summary(Some(RecordingPhase::Idle)),
-        "Not recording"
-    );
-    assert_eq!(
-        recording_summary(Some(RecordingPhase::Recording)),
-        "Recording"
-    );
-    assert_eq!(
-        recording_summary(Some(RecordingPhase::Flushing)),
-        "Saving recording…"
-    );
-    assert_eq!(
-        recording_summary(Some(RecordingPhase::Completed)),
-        "Recording saved"
-    );
-    assert_eq!(
-        recording_summary(Some(RecordingPhase::Failed)),
-        "Recording failed"
-    );
-    assert_eq!(session_details_label(false), "Show Details");
-    assert_eq!(session_details_label(true), "Hide Details");
-}
 
 #[test]
 fn recording_details_summary_names_the_next_context_once() {

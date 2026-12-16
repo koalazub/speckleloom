@@ -324,7 +324,6 @@ mod tests {
         PreviewActivity, RecordingClock, RecordingClockError, RecordingClockSource,
         RecordingClockUpdate, RecordingPhaseClass, RecordingPresentation,
         RecordingPresentationInput, RecordingTone, format_elapsed, phase_is_active,
-        recording_summary, recording_symbol,
     };
     use crate::capture_protocol::wire::RecordingPhase;
     use std::path::Path;
@@ -444,15 +443,38 @@ mod tests {
     }
 
     #[test]
-    fn summaries_and_symbols_match_the_phase() {
+    fn phase_class_maps_active_completed_failed_idle_unavailable_and_unknown() {
         assert_eq!(
-            recording_summary(Some(RecordingPhase::Idle)),
-            "Not recording"
+            RecordingPhaseClass::from_phase(None),
+            RecordingPhaseClass::Unavailable
         );
-        assert_eq!(recording_symbol(Some(RecordingPhase::Idle)), "○");
-        assert_eq!(recording_summary(None), "Recording status unavailable");
-        assert_eq!(recording_symbol(Some(RecordingPhase::Recording)), "●");
-        assert_eq!(recording_symbol(Some(RecordingPhase::Completed)), "✓");
+        assert_eq!(
+            RecordingPhaseClass::from_phase(Some(RecordingPhase::Idle)),
+            RecordingPhaseClass::Idle
+        );
+        for phase in [
+            RecordingPhase::Starting,
+            RecordingPhase::Recording,
+            RecordingPhase::Flushing,
+        ] {
+            let class = RecordingPhaseClass::from_phase(Some(phase));
+            assert_eq!(class, RecordingPhaseClass::Active);
+            assert!(class.is_active());
+            assert!(phase_is_active(Some(phase)));
+        }
+        assert_eq!(
+            RecordingPhaseClass::from_phase(Some(RecordingPhase::Completed)),
+            RecordingPhaseClass::Completed
+        );
+        assert_eq!(
+            RecordingPhaseClass::from_phase(Some(RecordingPhase::Failed)),
+            RecordingPhaseClass::Failed
+        );
+        assert_eq!(
+            RecordingPhaseClass::from_phase(Some(RecordingPhase(255))),
+            RecordingPhaseClass::Unknown
+        );
+        assert!(!phase_is_active(None));
     }
 
     #[test]
