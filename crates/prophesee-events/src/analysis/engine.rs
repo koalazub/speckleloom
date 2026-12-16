@@ -5,6 +5,7 @@ use std::{
     time::Instant,
 };
 
+use native_stream_types::recording_provenance::{ProvenanceStatus, SnapshotMissingReason};
 use rerun::{
     Color, Points2D, RecordingStream, RecordingStreamBuilder, ViewCoordinates,
     log::ChunkBatcherConfig,
@@ -354,20 +355,21 @@ impl AnalysisEngine {
             ("configuration_state", &provenance.configuration_state),
             ("device_capabilities", &provenance.device_capabilities),
         ] {
-            let sha256 =
-                evidence
-                    .sha256
-                    .as_deref()
-                    .unwrap_or(if evidence.status == "unavailable" {
-                        "unavailable"
-                    } else {
-                        "not_declared"
-                    });
-            let missing_reason = evidence.missing_reason.as_deref().unwrap_or("not_declared");
-            let attachment = match evidence.status.as_str() {
-                "available" => "verified media_type=application/x-flatbuffers",
-                "unavailable" => "absent",
-                _ => "not_declared_legacy_unknown",
+            let sha256 = evidence.sha256.as_deref().unwrap_or_else(|| {
+                if evidence.status == ProvenanceStatus::Unavailable {
+                    "unavailable"
+                } else {
+                    "not_declared"
+                }
+            });
+            let missing_reason = evidence
+                .missing_reason
+                .unwrap_or(SnapshotMissingReason::NotDeclared)
+                .as_str();
+            let attachment = match evidence.status {
+                ProvenanceStatus::Available => "verified media_type=application/x-flatbuffers",
+                ProvenanceStatus::Unavailable => "absent",
+                ProvenanceStatus::LegacyUnknown => "not_declared_legacy_unknown",
             };
             for (field, value) in [
                 ("status", evidence.status.as_str()),
@@ -389,7 +391,9 @@ impl AnalysisEngine {
             relative,
             format!(
                 "configuration_acknowledged_application_status={}",
-                provenance.configuration_acknowledged_application_status
+                provenance
+                    .configuration_acknowledged_application_status
+                    .as_str()
             ),
         )?;
         status_text(
@@ -398,7 +402,7 @@ impl AnalysisEngine {
             relative,
             format!(
                 "recording_provenance.declaration={}",
-                provenance.declaration
+                provenance.declaration.as_str()
             ),
         )?;
         let visualizer = EventVisualizer::new(

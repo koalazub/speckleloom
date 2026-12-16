@@ -9,6 +9,9 @@ use mcap::records::{Metadata, op};
 use native_stream_types::recording_context::{
     CONTEXT_METADATA_NAME, MAX_CONTEXT_FIELDS, MAX_CONTEXT_TEXT_BYTES, RecordingContext,
 };
+use native_stream_types::recording_provenance::{
+    BENCH_METADATA_NAME, RECORDING_CONFIGURATION_METADATA_NAME,
+};
 
 use crate::cancellation::Cancellation;
 use crate::mcap::{
@@ -257,6 +260,50 @@ fn inspect_with_checkpoint(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundedMetadataKind {
+    RecordingContext,
+    RecordingConfiguration,
+    Bench,
+}
+
+impl BoundedMetadataKind {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            CONTEXT_METADATA_NAME => Some(Self::RecordingContext),
+            RECORDING_CONFIGURATION_METADATA_NAME => Some(Self::RecordingConfiguration),
+            BENCH_METADATA_NAME => Some(Self::Bench),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::RecordingContext => CONTEXT_METADATA_NAME,
+            Self::RecordingConfiguration => RECORDING_CONFIGURATION_METADATA_NAME,
+            Self::Bench => BENCH_METADATA_NAME,
+        }
+    }
+
+    const fn limits(self) -> (usize, usize, usize, usize) {
+        match self {
+            Self::RecordingContext => (MAX_CONTEXT_FIELDS, 64, MAX_CONTEXT_TEXT_BYTES, 16 * 1024),
+            Self::RecordingConfiguration => (
+                MAX_RECORDING_CONFIGURATION_FIELDS,
+                MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
+                MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
+                MAX_RECORDING_CONFIGURATION_BYTES,
+            ),
+            Self::Bench => (
+                MAX_BENCH_FIELDS,
+                MAX_BENCH_TEXT_BYTES,
+                MAX_BENCH_TEXT_BYTES,
+                MAX_BENCH_METADATA_BYTES,
+            ),
+        }
+    }
+}
+
 pub(crate) fn bounded_metadata(
     opcode: u8,
     data: &[u8],
@@ -265,23 +312,12 @@ pub(crate) fn bounded_metadata(
         return Ok(None);
     }
     let mut remaining = data;
-    let name = take_text(&mut remaining, MAX_MCAP_RECORD_BYTES)?;
-    let (max_fields, max_key, max_value, max_bytes) = match name.as_str() {
-        CONTEXT_METADATA_NAME => (MAX_CONTEXT_FIELDS, 64, MAX_CONTEXT_TEXT_BYTES, 16 * 1024),
-        "recording_configuration" => (
-            MAX_RECORDING_CONFIGURATION_FIELDS,
-            MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
-            MAX_RECORDING_CONFIGURATION_TEXT_BYTES,
-            MAX_RECORDING_CONFIGURATION_BYTES,
-        ),
-        "bench" => (
-            MAX_BENCH_FIELDS,
-            MAX_BENCH_TEXT_BYTES,
-            MAX_BENCH_TEXT_BYTES,
-            MAX_BENCH_METADATA_BYTES,
-        ),
-        _ => return Ok(None),
+    let raw_name = take_text(&mut remaining, MAX_MCAP_RECORD_BYTES)?;
+    let Some(kind) = BoundedMetadataKind::parse(&raw_name) else {
+        return Ok(None);
     };
+    let name = kind.name();
+    let (max_fields, max_key, max_value, max_bytes) = kind.limits();
     if data.len() > max_bytes {
         return Err(ProvenanceError::Metadata {
             message: format!("MCAP {name} metadata exceeds its {max_bytes}-byte limit"),
@@ -309,7 +345,7 @@ pub(crate) fn bounded_metadata(
         }
     }
     Ok(Some(Metadata {
-        name,
+        name: name.to_owned(),
         metadata: fields,
     }))
 }

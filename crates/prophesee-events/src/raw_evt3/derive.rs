@@ -18,9 +18,18 @@ use native_raw_evt3::{
     EMPTY_MANIFEST_VALUE, EvidenceManifest, RawEvt3Attachment, RawEvt3Stream, RawEvt3StreamItem,
     RawEvt3StreamSummary, SourceKind,
 };
+use native_stream_types::recording_context::{
+    CONTEXT_FIELD_SCHEMA, CONTEXT_METADATA_NAME, CONTEXT_METADATA_PREFIX, ContextFieldDescriptor,
+    ContextMetadataPart, ContextUnit, ContextValue, ContextValueState, RecordingContext,
+    RecordingIntent,
+};
+use native_stream_types::recording_provenance::{
+    BENCH_METADATA_NAME, BENCH_METADATA_PREFIX, ProvenanceSnapshotKind, ProvenanceStatus,
+    RECORDING_CONFIGURATION_METADATA_NAME, RECORDING_CONFIGURATION_METADATA_PREFIX,
+    RecordingProvenanceKey, SnapshotMetadata,
+};
 use native_stream_types::{
     MAX_NATIVE_BATCH_EVENTS, NativeEvent, NativeTrigger, decode_piezo_batch,
-    recording_context::{CONTEXT_METADATA_NAME, ContextValue, RecordingContext},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -53,21 +62,45 @@ const MAX_PIEZO_SPOOL_RECORD_BYTES: usize = 1024 * 1024;
 const CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
 pub const DERIVATION_VERSION: &str = "raw-evt3-to-mcap-v1";
 const INCOMPLETE_SUFFIX: &str = ".incomplete";
-const BENCH_PREFIX: &str = "bench.";
-const CONFIGURATION_PREFIX: &str = "recording_configuration.";
-const CONTEXT_PREFIX: &str = "recording_context.";
 const RAW_MANIFEST_CHUNK_FIELDS: usize = 32;
 const MAX_COMPLETION_PACKET_BYTES: usize = 64 * 1024;
 const CONFIGURATION_STATE_ATTACHMENT_NAME: &str = "configuration-state.pcapmsg";
 const DEVICE_CAPABILITIES_ATTACHMENT_NAME: &str = "device-capabilities.pcapmsg";
 const ATTACHMENT_MEDIA_TYPE: &str = "application/x-flatbuffers";
-const CONFIGURATION_ACKNOWLEDGED_STATUS: &str = "configuration_acknowledged_application_status";
-const ATTACHMENTS_REPRODUCED: &str = "reproduced_from_raw_evt3_evidence_v2";
-const ATTACHMENTS_PARTIAL: &str = "partial_from_raw_evt3_evidence_v2";
-const ATTACHMENTS_ABSENT: &str = "absent_from_raw_evt3_evidence_v2";
-const ATTACHMENTS_LEGACY: &str = "unavailable_in_raw_evt3_evidence_v1";
-const DECLARATIONS_RECONCILED: &str = "reconciled_from_container_attachments";
-const DECLARATIONS_STRIPPED: &str = "stripped_legacy_v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawDerivationAttachmentEvidence {
+    Reproduced,
+    Partial,
+    Absent,
+    LegacyUnavailable,
+}
+
+impl RawDerivationAttachmentEvidence {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reproduced => "reproduced_from_raw_evt3_evidence_v2",
+            Self::Partial => "partial_from_raw_evt3_evidence_v2",
+            Self::Absent => "absent_from_raw_evt3_evidence_v2",
+            Self::LegacyUnavailable => "unavailable_in_raw_evt3_evidence_v1",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawDerivationDeclarationState {
+    ReconciledFromContainerAttachments,
+    StrippedLegacyV1,
+}
+
+impl RawDerivationDeclarationState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReconciledFromContainerAttachments => "reconciled_from_container_attachments",
+            Self::StrippedLegacyV1 => "stripped_legacy_v1",
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DerivationError {
@@ -249,8 +282,8 @@ struct DerivedProvenance {
     device_attachment: Vec<u8>,
     attachments: Vec<DerivedAttachment>,
     unavailable_attachments: Vec<String>,
-    attachment_evidence: &'static str,
-    provenance_declarations: &'static str,
+    attachment_evidence: RawDerivationAttachmentEvidence,
+    provenance_declarations: RawDerivationDeclarationState,
     manifest_entry_count: usize,
 }
 
@@ -262,7 +295,7 @@ struct DerivedAttachment {
 struct DeclaredAttachment {
     attachment: Option<DerivedAttachment>,
     evidence: Option<crate::ProvenanceAttachment>,
-    declarations: Vec<(&'static str, String)>,
+    declarations: Vec<(RecordingProvenanceKey, String)>,
 }
 
 struct ChannelIds {
@@ -659,36 +692,29 @@ fn bound_checkpoint_index(
     index
 }
 
-fn complete_context_fields(
-    mut fields: std::collections::BTreeMap<String, String>,
-) -> std::collections::BTreeMap<String, String> {
-    let text_fields = [
-        "skin_sample",
-        "calibration_reference",
-        "reference_channel",
-        "rig_identity",
-        "profile_identity",
-        "profile_sha256",
-    ];
-    let quantity_fields = ["drift_rate", "contact_force", "contact_timing"];
-    for field in text_fields {
-        if !fields.contains_key(&format!("{field}.value"))
-            && fields
-                .get(&format!("{field}.state"))
-                .is_some_and(|state| matches!(state.as_str(), "unknown" | "not_applicable"))
-        {
-            fields.insert(format!("{field}.value"), String::new());
+fn complete_context_fields(mut fields: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    for descriptor in CONTEXT_FIELD_SCHEMA {
+        let state_key = descriptor.metadata_key(ContextMetadataPart::State);
+        let Some(state) = fields
+            .get(&state_key)
+            .and_then(|value| ContextValueState::parse(value).ok())
+        else {
+            continue;
+        };
+        if !state.is_absent() {
+            continue;
         }
-    }
-    for field in quantity_fields {
-        let absent = fields
-            .get(&format!("{field}.state"))
-            .is_some_and(|state| matches!(state.as_str(), "unknown" | "not_applicable"));
-        if absent {
-            fields.entry(format!("{field}.value")).or_default();
-            fields
-                .entry(format!("{field}.unit"))
-                .or_insert_with(|| "unspecified".into());
+        let value_key = descriptor.metadata_key(ContextMetadataPart::Value);
+        match descriptor {
+            ContextFieldDescriptor::Text { .. } => {
+                fields.entry(value_key).or_default();
+            }
+            ContextFieldDescriptor::Quantity { .. } => {
+                fields.entry(value_key).or_default();
+                fields
+                    .entry(descriptor.metadata_key(ContextMetadataPart::Unit))
+                    .or_insert_with(|| ContextUnit::Unspecified.as_str().to_owned());
+            }
         }
     }
     fields
@@ -705,11 +731,11 @@ fn build_provenance(
     let mut raw_manifest = BTreeMap::new();
     for (key, value) in manifest.entries() {
         let value = decode_manifest_value(value);
-        if let Some(key) = key.strip_prefix(BENCH_PREFIX) {
+        if let Some(key) = key.strip_prefix(BENCH_METADATA_PREFIX) {
             bench.insert(key.to_owned(), value.clone());
-        } else if let Some(key) = key.strip_prefix(CONFIGURATION_PREFIX) {
+        } else if let Some(key) = key.strip_prefix(RECORDING_CONFIGURATION_METADATA_PREFIX) {
             configuration.insert(key.to_owned(), value.clone());
-        } else if let Some(key) = key.strip_prefix(CONTEXT_PREFIX) {
+        } else if let Some(key) = key.strip_prefix(CONTEXT_METADATA_PREFIX) {
             context_fields.insert(key.to_owned(), value.clone());
         }
         raw_manifest.insert(key.to_owned(), value);
@@ -777,9 +803,8 @@ fn build_provenance(
         .entry("contrast_threshold_setting".into())
         .or_insert_with(|| "unknown".into());
     let acknowledged_declaration = configuration
-        .get(CONFIGURATION_ACKNOWLEDGED_STATUS)
-        .filter(|value| matches!(value.as_str(), "available" | "unavailable"))
-        .cloned();
+        .get(RecordingProvenanceKey::ConfigurationAcknowledgedApplicationStatus.key())
+        .and_then(|value| ProvenanceStatus::parse_declared(value).ok());
     let declares_attachments = ContainerVersion::from_code(header.version)
         .is_some_and(ContainerVersion::supports_attachments);
     let mut attachments = Vec::new();
@@ -789,46 +814,44 @@ fn build_provenance(
     ];
     let mut configuration_evidence = None;
     let mut capabilities_evidence = None;
-    let mut attachment_evidence = ATTACHMENTS_LEGACY;
-    let mut provenance_declarations = DECLARATIONS_STRIPPED;
+    let mut attachment_evidence = RawDerivationAttachmentEvidence::LegacyUnavailable;
+    let mut provenance_declarations = RawDerivationDeclarationState::StrippedLegacyV1;
     if declares_attachments {
         unavailable_attachments.clear();
         let configuration_state = declared_attachment(
             raw_attachments,
             AttachmentKind::ConfigurationState,
             CONFIGURATION_STATE_ATTACHMENT_NAME,
-            "configuration_state_status",
-            "configuration_state_sha256",
-            "configuration_state_missing_reason",
+            ProvenanceSnapshotKind::ConfigurationState,
         )?;
         let device_capabilities = declared_attachment(
             raw_attachments,
             AttachmentKind::DeviceCapabilities,
             DEVICE_CAPABILITIES_ATTACHMENT_NAME,
-            "device_capabilities_status",
-            "device_capabilities_sha256",
-            "device_capabilities_missing_reason",
+            ProvenanceSnapshotKind::DeviceCapabilities,
         )?;
         let configuration_state_available = configuration_state.evidence.is_some();
         let acknowledged = if configuration_state_available {
-            acknowledged_declaration.unwrap_or_else(|| "unavailable".to_owned())
+            acknowledged_declaration.unwrap_or(ProvenanceStatus::Unavailable)
         } else {
-            "unavailable".to_owned()
+            ProvenanceStatus::Unavailable
         };
-        for key in crate::RECORDING_PROVENANCE_KEYS
-            .iter()
-            .chain(crate::LEGACY_RECORDING_PROVENANCE_KEYS.iter())
-        {
-            configuration.remove(*key);
+        for key in RecordingProvenanceKey::ALL {
+            configuration.remove(key.key());
         }
         for (key, value) in configuration_state
             .declarations
             .iter()
             .chain(device_capabilities.declarations.iter())
         {
-            configuration.insert((*key).to_owned(), value.clone());
+            configuration.insert(key.key().to_owned(), value.clone());
         }
-        configuration.insert(CONFIGURATION_ACKNOWLEDGED_STATUS.to_owned(), acknowledged);
+        configuration.insert(
+            RecordingProvenanceKey::ConfigurationAcknowledgedApplicationStatus
+                .key()
+                .to_owned(),
+            acknowledged.as_str().to_owned(),
+        );
         if configuration.len() > 32 {
             return Err("raw EVT3 recording configuration exceeds 32 fields".into());
         }
@@ -853,17 +876,14 @@ fn build_provenance(
             configuration_evidence.is_some(),
             capabilities_evidence.is_some(),
         ) {
-            (true, true) => ATTACHMENTS_REPRODUCED,
-            (false, false) => ATTACHMENTS_ABSENT,
-            _ => ATTACHMENTS_PARTIAL,
+            (true, true) => RawDerivationAttachmentEvidence::Reproduced,
+            (false, false) => RawDerivationAttachmentEvidence::Absent,
+            _ => RawDerivationAttachmentEvidence::Partial,
         };
-        provenance_declarations = DECLARATIONS_RECONCILED;
+        provenance_declarations = RawDerivationDeclarationState::ReconciledFromContainerAttachments;
     } else {
-        for key in crate::RECORDING_PROVENANCE_KEYS
-            .iter()
-            .chain(crate::LEGACY_RECORDING_PROVENANCE_KEYS.iter())
-        {
-            configuration.remove(*key);
+        for key in RecordingProvenanceKey::ALL {
+            configuration.remove(key.key());
         }
     }
     crate::validate_recording_provenance(
@@ -890,9 +910,7 @@ fn declared_attachment(
     attachments: &[RawEvt3Attachment],
     kind: AttachmentKind,
     mcap_name: &'static str,
-    status_key: &'static str,
-    sha256_key: &'static str,
-    missing_reason_key: &'static str,
+    snapshot_kind: ProvenanceSnapshotKind,
 ) -> Result<DeclaredAttachment, DerivationError> {
     let Some(attachment) = attachments
         .iter()
@@ -901,14 +919,9 @@ fn declared_attachment(
         return Ok(DeclaredAttachment {
             attachment: None,
             evidence: None,
-            declarations: vec![
-                (status_key, "unavailable".to_owned()),
-                (sha256_key, "unavailable".to_owned()),
-                (
-                    missing_reason_key,
-                    "not_available_at_recording_start".to_owned(),
-                ),
-            ],
+            declarations: SnapshotMetadata::from_sha256(None)
+                .entries(snapshot_kind)
+                .to_vec(),
         });
     };
     if attachment.name != mcap_name {
@@ -920,23 +933,22 @@ fn declared_attachment(
     }
     let evidence =
         crate::provenance_attachment(mcap_name, ATTACHMENT_MEDIA_TYPE, &attachment.payload)?;
+    let declarations = SnapshotMetadata::from_sha256(Some(evidence.sha256.clone()))
+        .entries(snapshot_kind)
+        .to_vec();
     Ok(DeclaredAttachment {
         attachment: Some(DerivedAttachment {
             name: mcap_name,
             data: attachment.payload.clone(),
         }),
-        evidence: Some(evidence.clone()),
-        declarations: vec![
-            (status_key, "available".to_owned()),
-            (sha256_key, evidence.sha256),
-            (missing_reason_key, "not_applicable".to_owned()),
-        ],
+        evidence: Some(evidence),
+        declarations,
     })
 }
 
 fn mirror_context(bench: &mut BTreeMap<String, String>, context: &RecordingContext) {
     bench.entry("research_trial".into()).or_insert_with(|| {
-        if context.intent.as_str() == "research_declared" {
+        if context.intent == RecordingIntent::ResearchDeclared {
             "True".into()
         } else {
             "False".into()
@@ -1078,7 +1090,7 @@ fn write_initial_records(
     }
     writer
         .write_metadata(&Metadata {
-            name: "bench".into(),
+            name: BENCH_METADATA_NAME.into(),
             metadata: provenance.bench.clone(),
         })
         .map_err(|error| error.to_string())?;
@@ -1092,7 +1104,7 @@ fn write_initial_records(
     }
     writer
         .write_metadata(&Metadata {
-            name: "recording_configuration".into(),
+            name: RECORDING_CONFIGURATION_METADATA_NAME.into(),
             metadata: provenance.configuration.clone(),
         })
         .map_err(|error| error.to_string())?;
@@ -1404,7 +1416,7 @@ fn derivation_metadata(
     );
     metadata.insert(
         "provenance_attachments".into(),
-        provenance.attachment_evidence.into(),
+        provenance.attachment_evidence.as_str().into(),
     );
     metadata.insert(
         "reproduced_attachments".into(),
@@ -1421,7 +1433,7 @@ fn derivation_metadata(
     );
     metadata.insert(
         "provenance_declarations".into(),
-        provenance.provenance_declarations.into(),
+        provenance.provenance_declarations.as_str().into(),
     );
     metadata.insert(
         "device_attachment".into(),
@@ -1775,5 +1787,87 @@ mod tests {
         assert_eq!(report.sensor_clock_seed_us, None);
         assert_eq!(report.event_count, 1);
         assert_eq!(report.first_event_us, Some(0));
+    }
+
+    #[test]
+    fn context_completion_uses_typed_schema_for_legacy_partial_manifest_fields() {
+        let expected = RecordingContext::default().metadata().unwrap();
+        let mut fields = expected.clone();
+        for descriptor in CONTEXT_FIELD_SCHEMA {
+            fields.remove(&descriptor.metadata_key(ContextMetadataPart::Value));
+            if matches!(descriptor, ContextFieldDescriptor::Quantity { .. }) {
+                fields.remove(&descriptor.metadata_key(ContextMetadataPart::Unit));
+            }
+        }
+        assert_eq!(complete_context_fields(fields), expected);
+        let mut invalid_state = expected.clone();
+        invalid_state.insert(
+            "skin_sample.state".into(),
+            ContextValueState::Known.as_str().into(),
+        );
+        invalid_state.insert("skin_sample.value".into(), String::new());
+        assert_eq!(
+            complete_context_fields(invalid_state.clone()),
+            invalid_state
+        );
+        assert!(RecordingContext::from_metadata(&invalid_state).is_err());
+    }
+
+    #[test]
+    fn mirror_context_uses_typed_intent_and_emits_stable_labels() {
+        let mut bench = BTreeMap::new();
+        mirror_context(&mut bench, &RecordingContext::default());
+        assert_eq!(
+            bench,
+            BTreeMap::from([
+                ("research_trial".into(), "False".into()),
+                ("calibration".into(), "unknown".into()),
+                ("skin_sample".into(), "unknown".into()),
+                ("loading_mode".into(), "unknown".into()),
+                ("drift_rate_setting".into(), "unknown".into()),
+                ("contact_force_setting".into(), "unknown".into()),
+                ("contact_timing_setting".into(), "unknown".into()),
+            ])
+        );
+        let mut research = BTreeMap::new();
+        mirror_context(
+            &mut research,
+            &RecordingContext {
+                intent: RecordingIntent::ResearchDeclared,
+                ..RecordingContext::default()
+            },
+        );
+        assert_eq!(
+            research.get("research_trial").map(String::as_str),
+            Some("True")
+        );
+    }
+
+    #[test]
+    fn raw_derivation_provenance_wire_names_are_stable() {
+        assert_eq!(
+            [
+                RawDerivationAttachmentEvidence::Reproduced.as_str(),
+                RawDerivationAttachmentEvidence::Partial.as_str(),
+                RawDerivationAttachmentEvidence::Absent.as_str(),
+                RawDerivationAttachmentEvidence::LegacyUnavailable.as_str(),
+            ],
+            [
+                "reproduced_from_raw_evt3_evidence_v2",
+                "partial_from_raw_evt3_evidence_v2",
+                "absent_from_raw_evt3_evidence_v2",
+                "unavailable_in_raw_evt3_evidence_v1",
+            ]
+        );
+        assert_eq!(
+            [
+                RawDerivationDeclarationState::ReconciledFromContainerAttachments.as_str(),
+                RawDerivationDeclarationState::StrippedLegacyV1.as_str(),
+            ],
+            [
+                "reconciled_from_container_attachments",
+                "stripped_legacy_v1",
+            ]
+        );
     }
 }

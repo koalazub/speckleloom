@@ -1,5 +1,10 @@
 use std::collections::BTreeMap;
 
+use native_stream_types::recording_provenance::{
+    ProvenanceDeclaration, ProvenanceSnapshotKind, ProvenanceStatus, RecordingProvenanceKey,
+    RecordingProvenanceMetadata, RecordingProvenanceMetadataError, SnapshotMetadata,
+    SnapshotMissingReason,
+};
 use sha2::{Digest, Sha256};
 
 use crate::hex_digest;
@@ -7,16 +12,12 @@ use crate::wire;
 
 use super::attachment::attachment_envelope;
 use super::completion::completion_attachment_media_valid;
-use super::{
-    LEGACY_RECORDING_PROVENANCE_BASE_KEYS, LEGACY_RECORDING_PROVENANCE_KEYS,
-    RECORDING_PROVENANCE_KEYS,
-};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SnapshotEvidence {
-    pub(crate) status: String,
+    pub(crate) status: ProvenanceStatus,
     pub(crate) sha256: Option<String>,
-    pub(crate) missing_reason: Option<String>,
+    pub(crate) missing_reason: Option<SnapshotMissingReason>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,22 +31,22 @@ pub(crate) struct ProvenanceAttachment {
 pub(crate) struct RecordingProvenance {
     pub(crate) configuration_state: SnapshotEvidence,
     pub(crate) device_capabilities: SnapshotEvidence,
-    pub(crate) configuration_acknowledged_application_status: String,
-    pub(crate) declaration: String,
+    pub(crate) configuration_acknowledged_application_status: ProvenanceStatus,
+    pub(crate) declaration: ProvenanceDeclaration,
 }
 
 impl RecordingProvenance {
     fn legacy_unknown() -> Self {
         let unknown = SnapshotEvidence {
-            status: "legacy_unknown".into(),
+            status: ProvenanceStatus::LegacyUnknown,
             sha256: None,
             missing_reason: None,
         };
         Self {
             configuration_state: unknown.clone(),
             device_capabilities: unknown,
-            configuration_acknowledged_application_status: "legacy_unknown".into(),
-            declaration: "legacy_unknown".into(),
+            configuration_acknowledged_application_status: ProvenanceStatus::LegacyUnknown,
+            declaration: ProvenanceDeclaration::LegacyUnknown,
         }
     }
 }
@@ -87,71 +88,40 @@ pub(crate) fn provenance_attachment(
     })
 }
 
-pub(crate) fn validate_recording_provenance(
-    metadata: Option<&BTreeMap<String, String>>,
-    configuration_attachment: Option<&ProvenanceAttachment>,
-    capabilities_attachment: Option<&ProvenanceAttachment>,
-) -> Result<RecordingProvenance, String> {
-    let Some(metadata) = metadata else {
-        if configuration_attachment.is_some() || capabilities_attachment.is_some() {
-            return Err("MCAP provenance attachments have no metadata declaration".into());
-        }
-        return Ok(RecordingProvenance::legacy_unknown());
-    };
-    let declared = RECORDING_PROVENANCE_KEYS
-        .iter()
-        .chain(LEGACY_RECORDING_PROVENANCE_KEYS.iter())
-        .any(|key| metadata.contains_key(*key));
-    if !declared {
-        if configuration_attachment.is_some() || capabilities_attachment.is_some() {
-            return Err("MCAP provenance attachments have no metadata declaration".into());
-        }
-        return Ok(RecordingProvenance::legacy_unknown());
-    }
-    let complete = RECORDING_PROVENANCE_KEYS
-        .iter()
-        .all(|key| metadata.contains_key(*key));
-    if !complete
-        && LEGACY_RECORDING_PROVENANCE_BASE_KEYS
-            .iter()
-            .any(|key| !metadata.contains_key(*key))
-    {
-        return Err("MCAP recording provenance metadata is incomplete".into());
-    }
-    let declaration = if complete {
-        "complete"
-    } else {
-        "legacy_partial"
-    };
-
-    fn snapshot(
-        label: &str,
-        status: &str,
-        sha256: &str,
-        missing_reason: Option<&str>,
-        complete: bool,
-        attachment: Option<&ProvenanceAttachment>,
-    ) -> Result<SnapshotEvidence, String> {
-        if status != "available" && status != "unavailable" {
+fn snapshot(
+    kind: ProvenanceSnapshotKind,
+    snapshot: &SnapshotMetadata,
+    complete: bool,
+    attachment: Option<&ProvenanceAttachment>,
+) -> Result<SnapshotEvidence, String> {
+    let label = kind.label();
+    let status = snapshot.status();
+    let expected_reason = match status {
+        ProvenanceStatus::Available => SnapshotMissingReason::NotApplicable,
+        ProvenanceStatus::Unavailable => SnapshotMissingReason::NotAvailableAtRecordingStart,
+        ProvenanceStatus::LegacyUnknown => {
             return Err(format!("MCAP {label} provenance has an invalid status"));
         }
-        let expected_reason = if status == "available" {
-            "not_applicable"
-        } else {
-            "not_available_at_recording_start"
-        };
-        let missing_reason = missing_reason.unwrap_or("not_declared");
-        if complete && missing_reason != expected_reason {
-            return Err(format!(
-                "MCAP {label} provenance has an invalid missing reason"
-            ));
-        }
-        if !complete && missing_reason != expected_reason && missing_reason != "not_declared" {
-            return Err(format!(
-                "MCAP {label} provenance has an invalid missing reason"
-            ));
-        }
-        if status == "available" {
+    };
+    let missing_reason = snapshot.missing_reason();
+    if complete && missing_reason != expected_reason {
+        return Err(format!(
+            "MCAP {label} provenance has an invalid missing reason"
+        ));
+    }
+    if !complete
+        && missing_reason != expected_reason
+        && missing_reason != SnapshotMissingReason::NotDeclared
+    {
+        return Err(format!(
+            "MCAP {label} provenance has an invalid missing reason"
+        ));
+    }
+    match status {
+        ProvenanceStatus::Available => {
+            let Some(sha256) = snapshot.sha256() else {
+                return Err(format!("MCAP {label} provenance has a malformed SHA-256"));
+            };
             if sha256.len() != 64
                 || !sha256
                     .bytes()
@@ -169,64 +139,114 @@ pub(crate) fn validate_recording_provenance(
                     "MCAP {label} provenance SHA-256 does not match its attachment"
                 ));
             }
-            return Ok(SnapshotEvidence {
-                status: status.into(),
-                sha256: Some(sha256.into()),
-                missing_reason: Some(missing_reason.into()),
-            });
+            Ok(SnapshotEvidence {
+                status,
+                sha256: Some(sha256.to_owned()),
+                missing_reason: Some(missing_reason),
+            })
         }
-        if sha256 != "unavailable" {
-            return Err(format!(
-                "MCAP {label} unavailable provenance is inconsistent"
-            ));
+        ProvenanceStatus::Unavailable => {
+            if snapshot.sha256().is_some() {
+                return Err(format!(
+                    "MCAP {label} unavailable provenance is inconsistent"
+                ));
+            }
+            if attachment.is_some() {
+                return Err(format!(
+                    "MCAP {label} unavailable provenance has an attachment"
+                ));
+            }
+            Ok(SnapshotEvidence {
+                status,
+                sha256: None,
+                missing_reason: Some(missing_reason),
+            })
         }
-        if attachment.is_some() {
-            return Err(format!(
-                "MCAP {label} unavailable provenance has an attachment"
-            ));
+        ProvenanceStatus::LegacyUnknown => {
+            Err(format!("MCAP {label} provenance has an invalid status"))
         }
-        Ok(SnapshotEvidence {
-            status: status.into(),
-            sha256: None,
-            missing_reason: Some(missing_reason.into()),
-        })
     }
+}
 
-    let value = |key: &str| {
-        metadata
-            .get(key)
-            .map(String::as_str)
-            .ok_or_else(|| format!("MCAP recording provenance is missing {key}"))
+pub(crate) fn validate_recording_provenance(
+    metadata: Option<&BTreeMap<String, String>>,
+    configuration_attachment: Option<&ProvenanceAttachment>,
+    capabilities_attachment: Option<&ProvenanceAttachment>,
+) -> Result<RecordingProvenance, String> {
+    let Some(metadata) = metadata else {
+        if configuration_attachment.is_some() || capabilities_attachment.is_some() {
+            return Err("MCAP provenance attachments have no metadata declaration".into());
+        }
+        return Ok(RecordingProvenance::legacy_unknown());
     };
-    let reason = |key: &str| metadata.get(key).map(String::as_str);
+    let declared = RecordingProvenanceKey::ALL
+        .iter()
+        .any(|key| metadata.contains_key(key.key()));
+    if !declared {
+        if configuration_attachment.is_some() || capabilities_attachment.is_some() {
+            return Err("MCAP provenance attachments have no metadata declaration".into());
+        }
+        return Ok(RecordingProvenance::legacy_unknown());
+    }
+    let complete = RecordingProvenanceKey::COMPLETE
+        .iter()
+        .all(|key| metadata.contains_key(key.key()));
+    if !complete
+        && RecordingProvenanceKey::LEGACY_BASE
+            .iter()
+            .any(|key| !metadata.contains_key(key.key()))
+    {
+        return Err("MCAP recording provenance metadata is incomplete".into());
+    }
+    let declaration = if complete {
+        ProvenanceDeclaration::Complete
+    } else {
+        ProvenanceDeclaration::LegacyPartial
+    };
+    let decoded =
+        RecordingProvenanceMetadata::from_metadata(metadata).map_err(|error| match error {
+            RecordingProvenanceMetadataError::MissingField { key } => {
+                format!("MCAP recording provenance is missing {key}")
+            }
+            RecordingProvenanceMetadataError::InvalidStatus { snapshot, .. } => {
+                format!("MCAP {} provenance has an invalid status", snapshot.label())
+            }
+            RecordingProvenanceMetadataError::InvalidMissingReason { snapshot, .. } => {
+                format!(
+                    "MCAP {} provenance has an invalid missing reason",
+                    snapshot.label()
+                )
+            }
+            RecordingProvenanceMetadataError::InvalidAcknowledgedApplicationStatus { .. } => {
+                "MCAP acknowledged-application provenance has an invalid status".into()
+            }
+        })?;
     let configuration_state = snapshot(
-        "configuration state",
-        value("configuration_state_status")?,
-        value("configuration_state_sha256")?,
-        reason("configuration_state_missing_reason"),
+        ProvenanceSnapshotKind::ConfigurationState,
+        decoded.configuration_state(),
         complete,
         configuration_attachment,
     )?;
     let device_capabilities = snapshot(
-        "device capabilities",
-        value("device_capabilities_status")?,
-        value("device_capabilities_sha256")?,
-        reason("device_capabilities_missing_reason"),
+        ProvenanceSnapshotKind::DeviceCapabilities,
+        decoded.device_capabilities(),
         complete,
         capabilities_attachment,
     )?;
-    let acknowledged_status = value("configuration_acknowledged_application_status")?;
-    if acknowledged_status != "available" && acknowledged_status != "unavailable" {
+    let acknowledged = decoded.configuration_acknowledged_application_status();
+    if acknowledged == ProvenanceStatus::LegacyUnknown {
         return Err("MCAP acknowledged-application provenance has an invalid status".into());
     }
-    if configuration_state.status == "unavailable" && acknowledged_status != "unavailable" {
+    if configuration_state.status == ProvenanceStatus::Unavailable
+        && acknowledged != ProvenanceStatus::Unavailable
+    {
         return Err("MCAP acknowledged-application provenance lacks configuration state".into());
     }
     Ok(RecordingProvenance {
         configuration_state,
         device_capabilities,
-        configuration_acknowledged_application_status: acknowledged_status.into(),
-        declaration: declaration.into(),
+        configuration_acknowledged_application_status: acknowledged,
+        declaration,
     })
 }
 
@@ -244,13 +264,123 @@ pub(crate) fn recording_provenance_json(provenance: &RecordingProvenance) -> Str
             "\"configuration_acknowledged_application_status\":\"{}\",",
             "\"device_capabilities\":{{\"status\":\"{}\",\"sha256\":{},\"missing_reason\":{}}}}}"
         ),
-        provenance.declaration,
-        configuration.status,
+        provenance.declaration.as_str(),
+        configuration.status.as_str(),
         optional_json_string(configuration.sha256.as_deref()),
-        optional_json_string(configuration.missing_reason.as_deref()),
-        provenance.configuration_acknowledged_application_status,
-        capabilities.status,
+        optional_json_string(
+            configuration
+                .missing_reason
+                .map(SnapshotMissingReason::as_str)
+        ),
+        provenance
+            .configuration_acknowledged_application_status
+            .as_str(),
+        capabilities.status.as_str(),
         optional_json_string(capabilities.sha256.as_deref()),
-        optional_json_string(capabilities.missing_reason.as_deref()),
+        optional_json_string(
+            capabilities
+                .missing_reason
+                .map(SnapshotMissingReason::as_str)
+        ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attachment(sha256: &str) -> ProvenanceAttachment {
+        ProvenanceAttachment {
+            sha256: sha256.to_owned(),
+            media_type: "application/x-flatbuffers".into(),
+            size: 16,
+        }
+    }
+
+    #[test]
+    fn provenance_validation_enforces_typed_status_reason_and_attachment_contract() {
+        let hash = "a".repeat(64);
+        let base =
+            RecordingProvenanceMetadata::from_snapshot_hashes(Some(hash.clone()), None, true)
+                .to_metadata();
+        assert_eq!(
+            validate_recording_provenance(Some(&base), None, None).unwrap_err(),
+            "MCAP configuration state provenance is missing its attachment"
+        );
+        let valid =
+            validate_recording_provenance(Some(&base), Some(&attachment(&hash)), None).unwrap();
+        assert_eq!(valid.declaration, ProvenanceDeclaration::Complete);
+        assert_eq!(
+            valid.configuration_state.status,
+            ProvenanceStatus::Available
+        );
+        assert_eq!(
+            valid.configuration_state.missing_reason,
+            Some(SnapshotMissingReason::NotApplicable)
+        );
+
+        let mut invalid_status = base.clone();
+        invalid_status.insert("configuration_state_status".into(), "Available".into());
+        assert_eq!(
+            validate_recording_provenance(Some(&invalid_status), None, None).unwrap_err(),
+            "MCAP configuration state provenance has an invalid status"
+        );
+
+        let mut invalid_reason = base.clone();
+        invalid_reason.insert(
+            "configuration_state_missing_reason".into(),
+            "missing".into(),
+        );
+        assert_eq!(
+            validate_recording_provenance(Some(&invalid_reason), None, None).unwrap_err(),
+            "MCAP configuration state provenance has an invalid missing reason"
+        );
+
+        let mut unavailable_sha =
+            RecordingProvenanceMetadata::from_snapshot_hashes(None, None, false).to_metadata();
+        unavailable_sha.insert("device_capabilities_sha256".into(), hash.clone());
+        assert_eq!(
+            validate_recording_provenance(Some(&unavailable_sha), None, None).unwrap_err(),
+            "MCAP device capabilities unavailable provenance is inconsistent"
+        );
+
+        let mut legacy_partial = base.clone();
+        legacy_partial.remove("configuration_state_missing_reason");
+        legacy_partial.remove("device_capabilities_missing_reason");
+        legacy_partial.insert(
+            "configuration_acknowledged_application_sha256".into(),
+            "unavailable".into(),
+        );
+        legacy_partial.insert(
+            "configuration_acknowledged_application_request_id".into(),
+            "unavailable".into(),
+        );
+        let decoded =
+            validate_recording_provenance(Some(&legacy_partial), Some(&attachment(&hash)), None)
+                .unwrap();
+        assert_eq!(decoded.declaration, ProvenanceDeclaration::LegacyPartial);
+        assert_eq!(
+            decoded.configuration_state.missing_reason,
+            Some(SnapshotMissingReason::NotDeclared)
+        );
+        assert_eq!(
+            decoded.device_capabilities.missing_reason,
+            Some(SnapshotMissingReason::NotDeclared)
+        );
+
+        let missing = validate_recording_provenance(None, None, None).unwrap();
+        assert_eq!(missing.declaration, ProvenanceDeclaration::LegacyUnknown);
+        assert_eq!(
+            missing.configuration_state.status,
+            ProvenanceStatus::LegacyUnknown
+        );
+
+        let acknowledged_without_state =
+            RecordingProvenanceMetadata::from_snapshot_hashes(None, None, true).to_metadata();
+        assert_eq!(
+            validate_recording_provenance(Some(&acknowledged_without_state), None, None)
+                .unwrap_err(),
+            "MCAP acknowledged-application provenance lacks configuration state"
+        );
+    }
 }

@@ -85,6 +85,44 @@ pub struct UnknownWireEnum {
     pub raw: u16,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownMetadataName {
+    pub enum_name: &'static str,
+    pub value: String,
+}
+
+macro_rules! closed_wire_metadata_names {
+    ($name:ident { $($variant:ident => ($wire:literal, $legacy:literal)),+ $(,)? }) => {
+        impl $name {
+            pub const fn metadata_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire),+
+                }
+            }
+
+            pub fn parse_metadata_name(value: &str) -> Result<Self, UnknownMetadataName> {
+                match value {
+                    $($wire => Ok(Self::$variant),)+
+                    _ => Err(UnknownMetadataName {
+                        enum_name: stringify!($name),
+                        value: value.to_owned(),
+                    }),
+                }
+            }
+
+            pub fn parse_recorded_metadata_name(value: &str) -> Result<Self, UnknownMetadataName> {
+                match value {
+                    $($wire => Ok(Self::$variant), $legacy => Ok(Self::$variant),)+
+                    _ => Err(UnknownMetadataName {
+                        enum_name: stringify!($name),
+                        value: value.to_owned(),
+                    }),
+                }
+            }
+        }
+    };
+}
+
 closed_wire_enum!(
     RecordingPhase,
     u8,
@@ -424,3 +462,327 @@ closed_wire_enum!(
         Bitmap = 3,
     ]
 );
+
+closed_wire_metadata_names!(
+    RecordingPhase {
+        Idle => ("IDLE", "Idle"),
+        Starting => ("STARTING", "Starting"),
+        Recording => ("RECORDING", "Recording"),
+        Flushing => ("FLUSHING", "Flushing"),
+        Completed => ("COMPLETED", "Completed"),
+        Failed => ("FAILED", "Failed"),
+    }
+);
+
+closed_wire_metadata_names!(
+    ReadbackMode {
+        Unknown => ("UNKNOWN", "Unknown"),
+        DeviceReadback => ("DEVICE_READBACK", "DeviceReadback"),
+        ApplicationShadow => ("APPLICATION_SHADOW", "ApplicationShadow"),
+        Unavailable => ("UNAVAILABLE", "Unavailable"),
+    }
+);
+
+closed_wire_metadata_names!(
+    ValueOrigin {
+        Unknown => ("UNKNOWN", "Unknown"),
+        DriverDefault => ("DRIVER_DEFAULT", "DriverDefault"),
+        ApplicationRequest => ("APPLICATION_REQUEST", "ApplicationRequest"),
+        DeviceReadback => ("DEVICE_READBACK", "DeviceReadback"),
+        ApplicationShadow => ("APPLICATION_SHADOW", "ApplicationShadow"),
+    }
+);
+
+closed_wire_metadata_names!(
+    ApplyStatus {
+        NotRequested => ("NOT_REQUESTED", "NotRequested"),
+        Pending => ("PENDING", "Pending"),
+        Rejected => ("REJECTED", "Rejected"),
+        Submitted => ("SUBMITTED", "Submitted"),
+        DriverCallReturned => ("DRIVER_CALL_RETURNED", "DriverCallReturned"),
+        AppliedUnverified => ("APPLIED_UNVERIFIED", "AppliedUnverified"),
+        VerifiedReadback => ("VERIFIED_READBACK", "VerifiedReadback"),
+        Failed => ("FAILED", "Failed"),
+    }
+);
+
+closed_wire_metadata_names!(
+    SensorConfigurationPolicy {
+        FreezeDuringRecording => ("FREEZE_DURING_RECORDING", "FreezeDuringRecording"),
+        ExplicitOverrideRequired => ("EXPLICIT_OVERRIDE_REQUIRED", "ExplicitOverrideRequired"),
+    }
+);
+
+closed_wire_metadata_names!(
+    HotPixelBaselineStatus {
+        Idle => ("IDLE", "Idle"),
+        Running => ("RUNNING", "Running"),
+        Completed => ("COMPLETED", "Completed"),
+        Cancelled => ("CANCELLED", "Cancelled"),
+        RejectedStaleGeneration => ("REJECTED_STALE_GENERATION", "RejectedStaleGeneration"),
+        RejectedAlreadyRunning => ("REJECTED_ALREADY_RUNNING", "RejectedAlreadyRunning"),
+        RejectedUnknownGeneration => ("REJECTED_UNKNOWN_GENERATION", "RejectedUnknownGeneration"),
+        RejectedNotIdle => ("REJECTED_NOT_IDLE", "RejectedNotIdle"),
+        RejectedGeometry => ("REJECTED_GEOMETRY", "RejectedGeometry"),
+    }
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(values: &[&'static str]) -> Vec<&'static str> {
+        values.to_vec()
+    }
+
+    #[test]
+    fn persisted_wire_enums_pin_exact_screaming_snake_metadata_names() {
+        assert_eq!(
+            RecordingPhase::ALL
+                .iter()
+                .map(|value| value.metadata_name())
+                .collect::<Vec<_>>(),
+            names(&[
+                "IDLE",
+                "STARTING",
+                "RECORDING",
+                "FLUSHING",
+                "COMPLETED",
+                "FAILED"
+            ])
+        );
+        assert_eq!(
+            ReadbackMode::ALL
+                .iter()
+                .map(|value| value.metadata_name())
+                .collect::<Vec<_>>(),
+            names(&[
+                "UNKNOWN",
+                "DEVICE_READBACK",
+                "APPLICATION_SHADOW",
+                "UNAVAILABLE"
+            ])
+        );
+        assert_eq!(
+            ValueOrigin::ALL
+                .iter()
+                .map(|value| value.metadata_name())
+                .collect::<Vec<_>>(),
+            names(&[
+                "UNKNOWN",
+                "DRIVER_DEFAULT",
+                "APPLICATION_REQUEST",
+                "DEVICE_READBACK",
+                "APPLICATION_SHADOW",
+            ])
+        );
+        assert_eq!(
+            ApplyStatus::ALL
+                .iter()
+                .map(|value| value.metadata_name())
+                .collect::<Vec<_>>(),
+            names(&[
+                "NOT_REQUESTED",
+                "PENDING",
+                "REJECTED",
+                "SUBMITTED",
+                "DRIVER_CALL_RETURNED",
+                "APPLIED_UNVERIFIED",
+                "VERIFIED_READBACK",
+                "FAILED",
+            ])
+        );
+        assert_eq!(
+            SensorConfigurationPolicy::ALL
+                .iter()
+                .map(|value| value.metadata_name())
+                .collect::<Vec<_>>(),
+            names(&["FREEZE_DURING_RECORDING", "EXPLICIT_OVERRIDE_REQUIRED"])
+        );
+        assert_eq!(
+            HotPixelBaselineStatus::ALL
+                .iter()
+                .map(|value| value.metadata_name())
+                .collect::<Vec<_>>(),
+            names(&[
+                "IDLE",
+                "RUNNING",
+                "COMPLETED",
+                "CANCELLED",
+                "REJECTED_STALE_GENERATION",
+                "REJECTED_ALREADY_RUNNING",
+                "REJECTED_UNKNOWN_GENERATION",
+                "REJECTED_NOT_IDLE",
+                "REJECTED_GEOMETRY",
+            ])
+        );
+    }
+
+    fn assert_round_trip<T: Copy + std::fmt::Debug + PartialEq>(
+        values: &[(T, &str, &str)],
+        parse_metadata_name: fn(&str) -> Result<T, UnknownMetadataName>,
+        parse_recorded_metadata_name: fn(&str) -> Result<T, UnknownMetadataName>,
+        metadata_name: fn(T) -> &'static str,
+    ) {
+        for (value, wire, legacy) in values {
+            assert_eq!(metadata_name(*value), *wire);
+            assert_eq!(parse_metadata_name(wire).unwrap(), *value);
+            assert_eq!(parse_recorded_metadata_name(wire).unwrap(), *value);
+            assert_eq!(parse_recorded_metadata_name(legacy).unwrap(), *value);
+            assert!(parse_metadata_name(legacy).is_err());
+        }
+    }
+
+    #[test]
+    fn recorded_metadata_names_parse_canonical_and_legacy_names_exhaustively() {
+        assert_round_trip(
+            &[
+                (RecordingPhase::Idle, "IDLE", "Idle"),
+                (RecordingPhase::Starting, "STARTING", "Starting"),
+                (RecordingPhase::Recording, "RECORDING", "Recording"),
+                (RecordingPhase::Flushing, "FLUSHING", "Flushing"),
+                (RecordingPhase::Completed, "COMPLETED", "Completed"),
+                (RecordingPhase::Failed, "FAILED", "Failed"),
+            ],
+            RecordingPhase::parse_metadata_name,
+            RecordingPhase::parse_recorded_metadata_name,
+            RecordingPhase::metadata_name,
+        );
+        assert_round_trip(
+            &[
+                (ReadbackMode::Unknown, "UNKNOWN", "Unknown"),
+                (
+                    ReadbackMode::DeviceReadback,
+                    "DEVICE_READBACK",
+                    "DeviceReadback",
+                ),
+                (
+                    ReadbackMode::ApplicationShadow,
+                    "APPLICATION_SHADOW",
+                    "ApplicationShadow",
+                ),
+                (ReadbackMode::Unavailable, "UNAVAILABLE", "Unavailable"),
+            ],
+            ReadbackMode::parse_metadata_name,
+            ReadbackMode::parse_recorded_metadata_name,
+            ReadbackMode::metadata_name,
+        );
+        assert_round_trip(
+            &[
+                (ValueOrigin::Unknown, "UNKNOWN", "Unknown"),
+                (
+                    ValueOrigin::DriverDefault,
+                    "DRIVER_DEFAULT",
+                    "DriverDefault",
+                ),
+                (
+                    ValueOrigin::ApplicationRequest,
+                    "APPLICATION_REQUEST",
+                    "ApplicationRequest",
+                ),
+                (
+                    ValueOrigin::DeviceReadback,
+                    "DEVICE_READBACK",
+                    "DeviceReadback",
+                ),
+                (
+                    ValueOrigin::ApplicationShadow,
+                    "APPLICATION_SHADOW",
+                    "ApplicationShadow",
+                ),
+            ],
+            ValueOrigin::parse_metadata_name,
+            ValueOrigin::parse_recorded_metadata_name,
+            ValueOrigin::metadata_name,
+        );
+        assert_round_trip(
+            &[
+                (ApplyStatus::NotRequested, "NOT_REQUESTED", "NotRequested"),
+                (ApplyStatus::Pending, "PENDING", "Pending"),
+                (ApplyStatus::Rejected, "REJECTED", "Rejected"),
+                (ApplyStatus::Submitted, "SUBMITTED", "Submitted"),
+                (
+                    ApplyStatus::DriverCallReturned,
+                    "DRIVER_CALL_RETURNED",
+                    "DriverCallReturned",
+                ),
+                (
+                    ApplyStatus::AppliedUnverified,
+                    "APPLIED_UNVERIFIED",
+                    "AppliedUnverified",
+                ),
+                (
+                    ApplyStatus::VerifiedReadback,
+                    "VERIFIED_READBACK",
+                    "VerifiedReadback",
+                ),
+                (ApplyStatus::Failed, "FAILED", "Failed"),
+            ],
+            ApplyStatus::parse_metadata_name,
+            ApplyStatus::parse_recorded_metadata_name,
+            ApplyStatus::metadata_name,
+        );
+        assert_round_trip(
+            &[
+                (
+                    SensorConfigurationPolicy::FreezeDuringRecording,
+                    "FREEZE_DURING_RECORDING",
+                    "FreezeDuringRecording",
+                ),
+                (
+                    SensorConfigurationPolicy::ExplicitOverrideRequired,
+                    "EXPLICIT_OVERRIDE_REQUIRED",
+                    "ExplicitOverrideRequired",
+                ),
+            ],
+            SensorConfigurationPolicy::parse_metadata_name,
+            SensorConfigurationPolicy::parse_recorded_metadata_name,
+            SensorConfigurationPolicy::metadata_name,
+        );
+        assert_round_trip(
+            &[
+                (HotPixelBaselineStatus::Idle, "IDLE", "Idle"),
+                (HotPixelBaselineStatus::Running, "RUNNING", "Running"),
+                (HotPixelBaselineStatus::Completed, "COMPLETED", "Completed"),
+                (HotPixelBaselineStatus::Cancelled, "CANCELLED", "Cancelled"),
+                (
+                    HotPixelBaselineStatus::RejectedStaleGeneration,
+                    "REJECTED_STALE_GENERATION",
+                    "RejectedStaleGeneration",
+                ),
+                (
+                    HotPixelBaselineStatus::RejectedAlreadyRunning,
+                    "REJECTED_ALREADY_RUNNING",
+                    "RejectedAlreadyRunning",
+                ),
+                (
+                    HotPixelBaselineStatus::RejectedUnknownGeneration,
+                    "REJECTED_UNKNOWN_GENERATION",
+                    "RejectedUnknownGeneration",
+                ),
+                (
+                    HotPixelBaselineStatus::RejectedNotIdle,
+                    "REJECTED_NOT_IDLE",
+                    "RejectedNotIdle",
+                ),
+                (
+                    HotPixelBaselineStatus::RejectedGeometry,
+                    "REJECTED_GEOMETRY",
+                    "RejectedGeometry",
+                ),
+            ],
+            HotPixelBaselineStatus::parse_metadata_name,
+            HotPixelBaselineStatus::parse_recorded_metadata_name,
+            HotPixelBaselineStatus::metadata_name,
+        );
+        for invalid in ["", "applied_unverified", "APPLIED-UNVERIFIED", "unknown"] {
+            assert_eq!(
+                ApplyStatus::parse_metadata_name(invalid),
+                Err(UnknownMetadataName {
+                    enum_name: "ApplyStatus",
+                    value: invalid.into(),
+                })
+            );
+        }
+    }
+}

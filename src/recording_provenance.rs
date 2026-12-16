@@ -1,8 +1,11 @@
 use crate::{
-    capture_protocol::configuration,
+    capture_protocol::{configuration, wire},
     recording_context_ui::{
         CompletionEvidence, ProvenanceNotice, RecordingProvenance, ValidationEvidence,
     },
+};
+use native_stream_types::recording_provenance::{
+    ConfigurationStateMetadataKey, ProvenanceStatus, RecordingProvenanceKey, SnapshotMissingReason,
 };
 use prophesee_events::provenance::{CompletionClassification, RecordingInspection};
 use std::{
@@ -117,44 +120,130 @@ fn human_value(value: &str) -> String {
         "unavailable" => "Not recorded".into(),
         "not_applicable" => "Not applicable".into(),
         "not_available_at_recording_start" => "Not available at recording start".into(),
-        "NotRequested" => "No request".into(),
-        "Pending" => "Request pending".into(),
-        "Rejected" => "Rejected".into(),
-        "Submitted" => "Submitted".into(),
-        "DriverCallReturned" => "Driver call returned".into(),
-        "AppliedUnverified" => "Applied, not verified".into(),
-        "VerifiedReadback" => "Verified by device readback".into(),
-        "DriverDefault" => "Driver default".into(),
-        "ApplicationRequest" => "Application request".into(),
-        "DeviceReadback" => "Device readback".into(),
-        "ApplicationShadow" => "Application shadow".into(),
-        "FreezeDuringRecording" => "Frozen while recording".into(),
-        "ExplicitOverrideRequired" => "Explicit override required".into(),
         _ => human_words(value),
     }
 }
 
-fn configuration_metadata_label(key: &str) -> String {
-    match key {
-        "configuration_state_status" => "Configuration state",
-        "configuration_state_sha256" => "Configuration state SHA-256",
-        "configuration_state_missing_reason" => "Why configuration state is absent",
-        "configuration_acknowledged_application_status" => "Acknowledged application",
-        "configuration_session_generation" => "Session generation",
-        "configuration_request_id" => "Request ID",
-        "configuration_apply_status" => "Apply status",
-        "configuration_acknowledged_request_id" => "Acknowledged request ID",
-        "configuration_readback_mode" => "Readback mode",
-        "configuration_current_origin" => "Current value origin",
-        "configuration_applied_origin" => "Applied value origin",
-        "configuration_recording_phase" => "Recording phase",
-        "configuration_sensor_policy" => "Sensor configuration policy",
-        "device_capabilities_status" => "Device capabilities",
-        "device_capabilities_sha256" => "Device capabilities SHA-256",
-        "device_capabilities_missing_reason" => "Why capabilities are absent",
-        _ => return human_words(key),
+fn provenance_status_label(status: ProvenanceStatus) -> &'static str {
+    match status {
+        ProvenanceStatus::Available => "Available",
+        ProvenanceStatus::Unavailable => "Not recorded",
+        ProvenanceStatus::LegacyUnknown => "Legacy unknown",
     }
-    .into()
+}
+
+fn snapshot_missing_reason_label(reason: SnapshotMissingReason) -> &'static str {
+    match reason {
+        SnapshotMissingReason::NotApplicable => "Not applicable",
+        SnapshotMissingReason::NotAvailableAtRecordingStart => "Not available at recording start",
+        SnapshotMissingReason::NotDeclared => "Not declared",
+    }
+}
+
+fn apply_status_label(status: wire::ApplyStatus) -> &'static str {
+    match status {
+        wire::ApplyStatus::NotRequested => "No request",
+        wire::ApplyStatus::Pending => "Request pending",
+        wire::ApplyStatus::Rejected => "Rejected",
+        wire::ApplyStatus::Submitted => "Submitted",
+        wire::ApplyStatus::DriverCallReturned => "Driver call returned",
+        wire::ApplyStatus::AppliedUnverified => "Applied, not verified",
+        wire::ApplyStatus::VerifiedReadback => "Verified by device readback",
+        wire::ApplyStatus::Failed => "Failed",
+    }
+}
+
+fn readback_mode_label(mode: wire::ReadbackMode) -> &'static str {
+    match mode {
+        wire::ReadbackMode::Unknown => "Unknown",
+        wire::ReadbackMode::DeviceReadback => "Device readback",
+        wire::ReadbackMode::ApplicationShadow => "Application shadow",
+        wire::ReadbackMode::Unavailable => "Unavailable",
+    }
+}
+
+fn value_origin_label(origin: wire::ValueOrigin) -> &'static str {
+    match origin {
+        wire::ValueOrigin::Unknown => "Unknown",
+        wire::ValueOrigin::DriverDefault => "Driver default",
+        wire::ValueOrigin::ApplicationRequest => "Application request",
+        wire::ValueOrigin::DeviceReadback => "Device readback",
+        wire::ValueOrigin::ApplicationShadow => "Application shadow",
+    }
+}
+
+fn recording_phase_label(phase: wire::RecordingPhase) -> &'static str {
+    match phase {
+        wire::RecordingPhase::Idle => "Idle",
+        wire::RecordingPhase::Starting => "Starting",
+        wire::RecordingPhase::Recording => "Recording",
+        wire::RecordingPhase::Flushing => "Flushing",
+        wire::RecordingPhase::Completed => "Completed",
+        wire::RecordingPhase::Failed => "Failed",
+    }
+}
+
+fn sensor_policy_label(policy: wire::SensorConfigurationPolicy) -> &'static str {
+    match policy {
+        wire::SensorConfigurationPolicy::FreezeDuringRecording => "Frozen while recording",
+        wire::SensorConfigurationPolicy::ExplicitOverrideRequired => "Explicit override required",
+    }
+}
+
+fn hot_pixel_baseline_status_label(status: wire::HotPixelBaselineStatus) -> &'static str {
+    match status {
+        wire::HotPixelBaselineStatus::Idle => "Idle",
+        wire::HotPixelBaselineStatus::Running => "Running",
+        wire::HotPixelBaselineStatus::Completed => "Completed",
+        wire::HotPixelBaselineStatus::Cancelled => "Cancelled",
+        wire::HotPixelBaselineStatus::RejectedStaleGeneration => "Rejected stale generation",
+        wire::HotPixelBaselineStatus::RejectedAlreadyRunning => "Rejected already running",
+        wire::HotPixelBaselineStatus::RejectedUnknownGeneration => "Rejected unknown generation",
+        wire::HotPixelBaselineStatus::RejectedNotIdle => "Rejected not idle",
+        wire::HotPixelBaselineStatus::RejectedGeometry => "Rejected geometry",
+    }
+}
+
+fn configuration_metadata_label(key: &str) -> String {
+    if let Some(provenance_key) = RecordingProvenanceKey::from_key(key) {
+        let label = match provenance_key {
+            RecordingProvenanceKey::ConfigurationStateStatus => Some("Configuration state"),
+            RecordingProvenanceKey::ConfigurationStateSha256 => Some("Configuration state SHA-256"),
+            RecordingProvenanceKey::ConfigurationStateMissingReason => {
+                Some("Why configuration state is absent")
+            }
+            RecordingProvenanceKey::ConfigurationAcknowledgedApplicationStatus => {
+                Some("Acknowledged application")
+            }
+            RecordingProvenanceKey::DeviceCapabilitiesStatus => Some("Device capabilities"),
+            RecordingProvenanceKey::DeviceCapabilitiesSha256 => Some("Device capabilities SHA-256"),
+            RecordingProvenanceKey::DeviceCapabilitiesMissingReason => {
+                Some("Why capabilities are absent")
+            }
+            RecordingProvenanceKey::ConfigurationAcknowledgedApplicationSha256
+            | RecordingProvenanceKey::ConfigurationAcknowledgedApplicationRequestId => None,
+        };
+        if let Some(label) = label {
+            return label.into();
+        }
+    }
+    if let Some(state_key) = ConfigurationStateMetadataKey::from_key(key) {
+        return match state_key {
+            ConfigurationStateMetadataKey::SessionGeneration => "Session generation",
+            ConfigurationStateMetadataKey::RequestId => "Request ID",
+            ConfigurationStateMetadataKey::ApplyStatus => "Apply status",
+            ConfigurationStateMetadataKey::AcknowledgedRequestId => "Acknowledged request ID",
+            ConfigurationStateMetadataKey::ReadbackMode => "Readback mode",
+            ConfigurationStateMetadataKey::CurrentOrigin => "Current value origin",
+            ConfigurationStateMetadataKey::AppliedOrigin => "Applied value origin",
+            ConfigurationStateMetadataKey::RecordingPhase => "Recording phase",
+            ConfigurationStateMetadataKey::SensorConfigurationPolicy => {
+                "Sensor configuration policy"
+            }
+        }
+        .into();
+    }
+    human_words(key)
 }
 
 fn configuration_metadata_value(key: &str, value: &str) -> String {
@@ -162,12 +251,74 @@ fn configuration_metadata_value(key: &str, value: &str) -> String {
         value,
         "available" | "unavailable" | "not_applicable" | "not_available_at_recording_start"
     ) {
-        human_value(value)
-    } else if key.ends_with("_sha256") {
-        value.to_string()
-    } else {
-        human_value(value)
+        return human_value(value);
     }
+    if key.ends_with("_sha256") {
+        return value.to_owned();
+    }
+    if let Some(provenance_key) = RecordingProvenanceKey::from_key(key) {
+        match provenance_key {
+            RecordingProvenanceKey::ConfigurationStateStatus
+            | RecordingProvenanceKey::DeviceCapabilitiesStatus
+            | RecordingProvenanceKey::ConfigurationAcknowledgedApplicationStatus => {
+                if let Ok(status) = ProvenanceStatus::parse(value) {
+                    return provenance_status_label(status).into();
+                }
+            }
+            RecordingProvenanceKey::ConfigurationStateMissingReason
+            | RecordingProvenanceKey::DeviceCapabilitiesMissingReason => {
+                if let Ok(reason) = SnapshotMissingReason::parse(value) {
+                    return snapshot_missing_reason_label(reason).into();
+                }
+            }
+            RecordingProvenanceKey::ConfigurationStateSha256
+            | RecordingProvenanceKey::DeviceCapabilitiesSha256
+            | RecordingProvenanceKey::ConfigurationAcknowledgedApplicationSha256
+            | RecordingProvenanceKey::ConfigurationAcknowledgedApplicationRequestId => {}
+        }
+    }
+    if let Some(state_key) = ConfigurationStateMetadataKey::from_key(key) {
+        let label = match state_key {
+            ConfigurationStateMetadataKey::ApplyStatus => {
+                wire::ApplyStatus::parse_recorded_metadata_name(value)
+                    .ok()
+                    .map(apply_status_label)
+            }
+            ConfigurationStateMetadataKey::ReadbackMode => {
+                wire::ReadbackMode::parse_recorded_metadata_name(value)
+                    .ok()
+                    .map(readback_mode_label)
+            }
+            ConfigurationStateMetadataKey::CurrentOrigin
+            | ConfigurationStateMetadataKey::AppliedOrigin => {
+                wire::ValueOrigin::parse_recorded_metadata_name(value)
+                    .ok()
+                    .map(value_origin_label)
+            }
+            ConfigurationStateMetadataKey::RecordingPhase => {
+                wire::RecordingPhase::parse_recorded_metadata_name(value)
+                    .ok()
+                    .map(recording_phase_label)
+            }
+            ConfigurationStateMetadataKey::SensorConfigurationPolicy => {
+                wire::SensorConfigurationPolicy::parse_recorded_metadata_name(value)
+                    .ok()
+                    .map(sensor_policy_label)
+            }
+            ConfigurationStateMetadataKey::SessionGeneration
+            | ConfigurationStateMetadataKey::RequestId
+            | ConfigurationStateMetadataKey::AcknowledgedRequestId => None,
+        };
+        if let Some(label) = label {
+            return label.into();
+        }
+    }
+    if key == "hot_pixel_baseline_status"
+        && let Ok(status) = wire::HotPixelBaselineStatus::parse_recorded_metadata_name(value)
+    {
+        return hot_pixel_baseline_status_label(status).into();
+    }
+    human_value(value)
 }
 
 #[cfg(test)]
@@ -344,6 +495,69 @@ mod tests {
             notice.text.contains("AppliedUnverified")
                 || notice.text.contains("ApplicationShadow")
                 || notice.text.contains("FreezeDuringRecording")
+        }));
+    }
+
+    #[test]
+    fn provenance_presentation_parses_canonical_metadata_enum_wire_names() {
+        let mut source = inspection();
+        source.configuration_metadata = Some(BTreeMap::from([
+            (
+                "configuration_apply_status".into(),
+                "APPLIED_UNVERIFIED".into(),
+            ),
+            (
+                "configuration_current_origin".into(),
+                "APPLICATION_SHADOW".into(),
+            ),
+            (
+                "configuration_applied_origin".into(),
+                "APPLICATION_SHADOW".into(),
+            ),
+            (
+                "configuration_readback_mode".into(),
+                "APPLICATION_SHADOW".into(),
+            ),
+            ("configuration_recording_phase".into(), "FLUSHING".into()),
+            (
+                "configuration_sensor_policy".into(),
+                "FREEZE_DURING_RECORDING".into(),
+            ),
+            ("hot_pixel_baseline_status".into(), "COMPLETED".into()),
+            (
+                "configuration_state_missing_reason".into(),
+                "not_declared".into(),
+            ),
+        ]));
+        let view = present(source).unwrap();
+        let configuration = view
+            .notices
+            .iter()
+            .filter(|notice| notice.category == NoticeCategory::Configuration)
+            .collect::<Vec<_>>();
+        for (label, text) in [
+            ("Apply status", "Applied, not verified"),
+            ("Current value origin", "Application shadow"),
+            ("Applied value origin", "Application shadow"),
+            ("Readback mode", "Application shadow"),
+            ("Recording phase", "Flushing"),
+            ("Sensor configuration policy", "Frozen while recording"),
+            ("Hot pixel baseline status", "Completed"),
+            ("Why configuration state is absent", "Not declared"),
+        ] {
+            assert!(
+                configuration
+                    .iter()
+                    .any(|notice| notice.label == label && notice.text == text),
+                "missing {label} => {text} in {configuration:?}"
+            );
+        }
+        assert!(!configuration.iter().any(|notice| {
+            notice.text.contains("APPLIED_UNVERIFIED")
+                || notice.text.contains("APPLICATION_SHADOW")
+                || notice.text.contains("FREEZE_DURING_RECORDING")
+                || notice.text.contains("FLUSHING")
+                || notice.text.contains("COMPLETED")
         }));
     }
 

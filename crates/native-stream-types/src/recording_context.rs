@@ -230,6 +230,41 @@ context_enum!(ContextUnit {
     Microseconds = 9 => "us",
 });
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextValueState {
+    Unknown,
+    NotApplicable,
+    Known,
+}
+
+impl ContextValueState {
+    pub const ALL: [Self; 3] = [Self::Unknown, Self::NotApplicable, Self::Known];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::NotApplicable => "not_applicable",
+            Self::Known => "known",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, RecordingContextError> {
+        match value {
+            "unknown" => Ok(Self::Unknown),
+            "not_applicable" => Ok(Self::NotApplicable),
+            "known" => Ok(Self::Known),
+            _ => Err(RecordingContextError::InvalidEnumValue {
+                enum_name: "ContextValueState",
+                value: value.to_owned(),
+            }),
+        }
+    }
+
+    pub const fn is_absent(self) -> bool {
+        !matches!(self, Self::Known)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum ContextValue<T> {
     #[default]
@@ -239,12 +274,16 @@ pub enum ContextValue<T> {
 }
 
 impl<T> ContextValue<T> {
-    pub fn state_name(&self) -> &'static str {
+    pub fn state(&self) -> ContextValueState {
         match self {
-            Self::Unknown => "unknown",
-            Self::NotApplicable => "not_applicable",
-            Self::Known(_) => "known",
+            Self::Unknown => ContextValueState::Unknown,
+            Self::NotApplicable => ContextValueState::NotApplicable,
+            Self::Known(_) => ContextValueState::Known,
         }
+    }
+
+    pub fn state_name(&self) -> &'static str {
+        self.state().as_str()
     }
 
     pub fn is_unknown(&self) -> bool {
@@ -352,7 +391,7 @@ impl TextField {
         Ok(())
     }
 
-    fn metadata_key(self, part: MetadataPart) -> String {
+    pub fn metadata_key(self, part: ContextMetadataPart) -> String {
         format!("{}.{}", self.key(), part.suffix())
     }
 }
@@ -466,7 +505,7 @@ impl QuantityField {
         Ok(())
     }
 
-    fn metadata_key(self, part: MetadataPart) -> String {
+    pub fn metadata_key(self, part: ContextMetadataPart) -> String {
         format!("{}.{}", self.key(), part.suffix())
     }
 }
@@ -574,6 +613,10 @@ impl ContextFieldDescriptor {
             Self::Quantity { .. } => QUANTITY_METADATA_PARTS.len(),
         }
     }
+
+    pub fn metadata_key(self, part: ContextMetadataPart) -> String {
+        format!("{}.{}", self.key(), part.suffix())
+    }
 }
 
 const fn context_field_schema() -> [ContextFieldDescriptor; ContextField::COUNT] {
@@ -590,14 +633,14 @@ pub const CONTEXT_FIELD_SCHEMA: [ContextFieldDescriptor; ContextField::COUNT] =
     context_field_schema();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MetadataPart {
+pub enum ContextMetadataPart {
     State,
     Value,
     Unit,
 }
 
-impl MetadataPart {
-    const fn suffix(self) -> &'static str {
+impl ContextMetadataPart {
+    pub const fn suffix(self) -> &'static str {
         match self {
             Self::State => "state",
             Self::Value => "value",
@@ -606,9 +649,13 @@ impl MetadataPart {
     }
 }
 
-const TEXT_METADATA_PARTS: [MetadataPart; 2] = [MetadataPart::State, MetadataPart::Value];
-const QUANTITY_METADATA_PARTS: [MetadataPart; 3] =
-    [MetadataPart::State, MetadataPart::Value, MetadataPart::Unit];
+const TEXT_METADATA_PARTS: [ContextMetadataPart; 2] =
+    [ContextMetadataPart::State, ContextMetadataPart::Value];
+const QUANTITY_METADATA_PARTS: [ContextMetadataPart; 3] = [
+    ContextMetadataPart::State,
+    ContextMetadataPart::Value,
+    ContextMetadataPart::Unit,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BaseMetadataField {
@@ -664,24 +711,6 @@ impl MissingResearchField {
             Self::LoadingMode => BaseMetadataField::LoadingMode.key(),
             Self::Context(field) => field.key(),
             Self::CalibrationStatus => BaseMetadataField::CalibrationStatus.key(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MetadataValueState {
-    Unknown,
-    NotApplicable,
-    Known,
-}
-
-impl MetadataValueState {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "unknown" => Some(Self::Unknown),
-            "not_applicable" => Some(Self::NotApplicable),
-            "known" => Some(Self::Known),
-            _ => None,
         }
     }
 }
@@ -777,11 +806,11 @@ impl RecordingContext {
         for field in TextField::ALL {
             let value = field.value(self);
             metadata.insert(
-                field.metadata_key(MetadataPart::State),
+                field.metadata_key(ContextMetadataPart::State),
                 value.state_name().into(),
             );
             metadata.insert(
-                field.metadata_key(MetadataPart::Value),
+                field.metadata_key(ContextMetadataPart::Value),
                 match value {
                     ContextValue::Known(value) => value.clone(),
                     _ => String::new(),
@@ -791,15 +820,15 @@ impl RecordingContext {
         for field in QuantityField::ALL {
             let value = field.value(self);
             metadata.insert(
-                field.metadata_key(MetadataPart::State),
+                field.metadata_key(ContextMetadataPart::State),
                 value.state_name().into(),
             );
             let (number, unit) = match value {
                 ContextValue::Known(value) => (value.value.to_string(), value.unit.as_str()),
                 _ => (String::new(), ContextUnit::Unspecified.as_str()),
             };
-            metadata.insert(field.metadata_key(MetadataPart::Value), number);
-            metadata.insert(field.metadata_key(MetadataPart::Unit), unit.into());
+            metadata.insert(field.metadata_key(ContextMetadataPart::Value), number);
+            metadata.insert(field.metadata_key(ContextMetadataPart::Unit), unit.into());
         }
         Ok(metadata)
     }
@@ -842,34 +871,34 @@ impl RecordingContext {
             ..Self::default()
         };
         for field in TextField::ALL {
-            let state = get(&field.metadata_key(MetadataPart::State))?;
-            let value = get(&field.metadata_key(MetadataPart::Value))?;
-            let value = match MetadataValueState::parse(state) {
-                Some(MetadataValueState::Unknown) if value.is_empty() => ContextValue::Unknown,
-                Some(MetadataValueState::NotApplicable) if value.is_empty() => {
+            let state = get(&field.metadata_key(ContextMetadataPart::State))?;
+            let value = get(&field.metadata_key(ContextMetadataPart::Value))?;
+            let value = match ContextValueState::parse(state) {
+                Ok(ContextValueState::Unknown) if value.is_empty() => ContextValue::Unknown,
+                Ok(ContextValueState::NotApplicable) if value.is_empty() => {
                     ContextValue::NotApplicable
                 }
-                Some(MetadataValueState::Known) => ContextValue::Known(value.into()),
+                Ok(ContextValueState::Known) => ContextValue::Known(value.into()),
                 _ => return Err(RecordingContextError::InvalidTextFieldState { field }),
             };
             field.assign(&mut context, value);
         }
         for field in QuantityField::ALL {
-            let state = get(&field.metadata_key(MetadataPart::State))?;
-            let value = get(&field.metadata_key(MetadataPart::Value))?;
-            let unit = ContextUnit::parse(get(&field.metadata_key(MetadataPart::Unit))?)?;
-            let value = match MetadataValueState::parse(state) {
-                Some(MetadataValueState::Unknown)
+            let state = get(&field.metadata_key(ContextMetadataPart::State))?;
+            let value = get(&field.metadata_key(ContextMetadataPart::Value))?;
+            let unit = ContextUnit::parse(get(&field.metadata_key(ContextMetadataPart::Unit))?)?;
+            let value = match ContextValueState::parse(state) {
+                Ok(ContextValueState::Unknown)
                     if value.is_empty() && unit == ContextUnit::Unspecified =>
                 {
                     ContextValue::Unknown
                 }
-                Some(MetadataValueState::NotApplicable)
+                Ok(ContextValueState::NotApplicable)
                     if value.is_empty() && unit == ContextUnit::Unspecified =>
                 {
                     ContextValue::NotApplicable
                 }
-                Some(MetadataValueState::Known) => {
+                Ok(ContextValueState::Known) => {
                     let quantity = match value.parse::<f64>() {
                         Ok(quantity) => quantity,
                         Err(_) => return Err(RecordingContextError::InvalidNumber { field }),
@@ -999,6 +1028,82 @@ mod tests {
         ] {
             assert!(context.validate().is_err());
         }
+    }
+
+    #[test]
+    fn context_metadata_pins_exact_on_disk_contract() {
+        let profile_sha256 = "a".repeat(64);
+        let context = RecordingContext {
+            intent: RecordingIntent::ResearchDeclared,
+            loading_mode: LoadingMode::Combined,
+            skin_sample: ContextValue::Known("sample".into()),
+            drift_rate: ContextValue::Known(ContextQuantity {
+                value: 1.5,
+                unit: ContextUnit::MillimetersPerSecond,
+            }),
+            contact_force: ContextValue::Known(ContextQuantity {
+                value: 2.5,
+                unit: ContextUnit::RawCounts,
+            }),
+            contact_timing: ContextValue::NotApplicable,
+            calibration_status: CalibrationStatus::OperatorDeclaredCalibrated,
+            calibration_reference: ContextValue::Known("reference".into()),
+            reference_channel: ContextValue::Known("external-trigger:1".into()),
+            rig_identity: ContextValue::Known("rig".into()),
+            profile_identity: ContextValue::Known("profile".into()),
+            profile_sha256: ContextValue::Known(profile_sha256.clone()),
+        };
+        let expected = BTreeMap::from([
+            ("schema_version".to_owned(), "1".to_owned()),
+            ("qualification".to_owned(), CONTEXT_QUALIFICATION.to_owned()),
+            ("intent".to_owned(), "research_declared".to_owned()),
+            ("loading_mode".to_owned(), "combined".to_owned()),
+            (
+                "calibration_status".to_owned(),
+                "operator_declared_calibrated".to_owned(),
+            ),
+            ("skin_sample.state".to_owned(), "known".to_owned()),
+            ("skin_sample.value".to_owned(), "sample".to_owned()),
+            ("drift_rate.state".to_owned(), "known".to_owned()),
+            ("drift_rate.value".to_owned(), "1.5".to_owned()),
+            ("drift_rate.unit".to_owned(), "mm/s".to_owned()),
+            ("contact_force.state".to_owned(), "known".to_owned()),
+            ("contact_force.value".to_owned(), "2.5".to_owned()),
+            ("contact_force.unit".to_owned(), "raw_counts".to_owned()),
+            (
+                "contact_timing.state".to_owned(),
+                "not_applicable".to_owned(),
+            ),
+            ("contact_timing.value".to_owned(), String::new()),
+            ("contact_timing.unit".to_owned(), "unspecified".to_owned()),
+            ("calibration_reference.state".to_owned(), "known".to_owned()),
+            (
+                "calibration_reference.value".to_owned(),
+                "reference".to_owned(),
+            ),
+            ("reference_channel.state".to_owned(), "known".to_owned()),
+            (
+                "reference_channel.value".to_owned(),
+                "external-trigger:1".to_owned(),
+            ),
+            ("rig_identity.state".to_owned(), "known".to_owned()),
+            ("rig_identity.value".to_owned(), "rig".to_owned()),
+            ("profile_identity.state".to_owned(), "known".to_owned()),
+            ("profile_identity.value".to_owned(), "profile".to_owned()),
+            ("profile_sha256.state".to_owned(), "known".to_owned()),
+            ("profile_sha256.value".to_owned(), profile_sha256),
+        ]);
+        assert_eq!(expected.len(), MAX_CONTEXT_FIELDS);
+        assert_eq!(context.metadata().unwrap(), expected);
+        assert_eq!(RecordingContext::from_metadata(&expected).unwrap(), context);
+        assert_eq!(
+            ContextValueState::ALL.map(ContextValueState::as_str),
+            ["unknown", "not_applicable", "known"]
+        );
+        for state in ContextValueState::ALL {
+            assert_eq!(ContextValueState::parse(state.as_str()).unwrap(), state);
+        }
+        assert!(ContextValueState::parse("Known").is_err());
     }
 
     #[test]

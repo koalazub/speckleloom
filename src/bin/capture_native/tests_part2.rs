@@ -762,6 +762,11 @@ fn recording_start_queues_starting_snapshot_and_keeps_live_state_on_rejection() 
     assert_eq!(metadata["configuration_recording_phase"], "STARTING");
     assert_eq!(metadata["configuration_session_generation"], "73");
     assert_eq!(metadata["configuration_request_id"], "1");
+    assert_eq!(metadata["configuration_apply_status"], "APPLIED_UNVERIFIED");
+    assert_eq!(
+        metadata["configuration_sensor_policy"],
+        "FREEZE_DURING_RECORDING"
+    );
     assert_eq!(metadata["configuration_acknowledged_request_id"], "1");
     assert_eq!(
         metadata["configuration_acknowledged_application_status"],

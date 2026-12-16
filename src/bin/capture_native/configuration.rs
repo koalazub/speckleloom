@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Mutex};
+use std::sync::Mutex;
 
 use capture_protocol_core::{configuration, recording_context, wire};
 
@@ -7,13 +7,16 @@ use native_camera::{
     NativeConfigurationSubmission, NativeConfigurationTicket,
 };
 use native_stream_types::NativeRecordingConfiguration;
+use native_stream_types::recording_provenance::{
+    ConfigurationStateMetadataKey, RecordingProvenanceMetadata,
+};
 
 use super::{
     hot_pixel::{HotPixelRecordingEvidence, hot_pixel_baseline_metadata},
     native_configuration,
     output::{
-        OutputBus, configuration_state_packet, enum_metadata_name, publish_configuration_state,
-        publish_error, sha256_hex,
+        OutputBus, configuration_state_packet, publish_configuration_state, publish_error,
+        sha256_hex,
     },
     state::StreamStats,
 };
@@ -331,104 +334,66 @@ pub(super) fn recording_configuration_snapshot(
             && state.current_origin == wire::ValueOrigin::ApplicationShadow
             && state.acknowledged_request_id > 0
     });
-    let mut metadata = BTreeMap::from([
-        (
-            "configuration_state_status".to_owned(),
-            if state_packet.is_some() {
-                "available"
-            } else {
-                "unavailable"
-            }
-            .to_owned(),
-        ),
-        (
-            "configuration_state_sha256".to_owned(),
-            state_packet
-                .as_deref()
-                .map(sha256_hex)
-                .unwrap_or_else(|| "unavailable".to_owned()),
-        ),
-        (
-            "configuration_state_missing_reason".to_owned(),
-            if state_packet.is_some() {
-                "not_applicable"
-            } else {
-                "not_available_at_recording_start"
-            }
-            .to_owned(),
-        ),
-        (
-            "configuration_acknowledged_application_status".to_owned(),
-            if acknowledged_shadow {
-                "available"
-            } else {
-                "unavailable"
-            }
-            .to_owned(),
-        ),
-        (
-            "device_capabilities_status".to_owned(),
-            if capabilities_packet.is_some() {
-                "available"
-            } else {
-                "unavailable"
-            }
-            .to_owned(),
-        ),
-        (
-            "device_capabilities_sha256".to_owned(),
-            capabilities_packet
-                .map(sha256_hex)
-                .unwrap_or_else(|| "unavailable".to_owned()),
-        ),
-        (
-            "device_capabilities_missing_reason".to_owned(),
-            if capabilities_packet.is_some() {
-                "not_applicable"
-            } else {
-                "not_available_at_recording_start"
-            }
-            .to_owned(),
-        ),
-    ]);
+    let mut metadata = RecordingProvenanceMetadata::from_snapshot_hashes(
+        state_packet.as_deref().map(sha256_hex),
+        capabilities_packet.map(sha256_hex),
+        acknowledged_shadow,
+    )
+    .to_metadata();
     metadata.extend(hot_pixel_baseline_metadata(hot_pixel));
     if let Some(state) = state {
         metadata.extend([
             (
-                "configuration_session_generation".to_owned(),
+                ConfigurationStateMetadataKey::SessionGeneration
+                    .key()
+                    .to_owned(),
                 state.session_generation.to_string(),
             ),
             (
-                "configuration_request_id".to_owned(),
+                ConfigurationStateMetadataKey::RequestId.key().to_owned(),
                 state.request_id.to_string(),
             ),
             (
-                "configuration_apply_status".to_owned(),
-                enum_metadata_name(state.apply_status),
+                ConfigurationStateMetadataKey::ApplyStatus.key().to_owned(),
+                state.apply_status.metadata_name().to_owned(),
             ),
             (
-                "configuration_acknowledged_request_id".to_owned(),
+                ConfigurationStateMetadataKey::AcknowledgedRequestId
+                    .key()
+                    .to_owned(),
                 state.acknowledged_request_id.to_string(),
             ),
             (
-                "configuration_readback_mode".to_owned(),
-                enum_metadata_name(state.readback_mode),
+                ConfigurationStateMetadataKey::ReadbackMode.key().to_owned(),
+                state.readback_mode.metadata_name().to_owned(),
             ),
             (
-                "configuration_current_origin".to_owned(),
-                enum_metadata_name(state.current_origin),
+                ConfigurationStateMetadataKey::CurrentOrigin
+                    .key()
+                    .to_owned(),
+                state.current_origin.metadata_name().to_owned(),
             ),
             (
-                "configuration_applied_origin".to_owned(),
-                enum_metadata_name(state.applied_origin),
+                ConfigurationStateMetadataKey::AppliedOrigin
+                    .key()
+                    .to_owned(),
+                state.applied_origin.metadata_name().to_owned(),
             ),
             (
-                "configuration_recording_phase".to_owned(),
-                enum_metadata_name(state.recording.phase),
+                ConfigurationStateMetadataKey::RecordingPhase
+                    .key()
+                    .to_owned(),
+                state.recording.phase.metadata_name().to_owned(),
             ),
             (
-                "configuration_sensor_policy".to_owned(),
-                enum_metadata_name(state.recording.sensor_configuration_policy),
+                ConfigurationStateMetadataKey::SensorConfigurationPolicy
+                    .key()
+                    .to_owned(),
+                state
+                    .recording
+                    .sensor_configuration_policy
+                    .metadata_name()
+                    .to_owned(),
             ),
         ]);
     }

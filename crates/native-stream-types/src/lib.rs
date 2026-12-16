@@ -7,6 +7,7 @@ pub mod geometry;
 pub mod mcap_contract;
 pub mod pixel_profile;
 pub mod recording_context;
+pub mod recording_provenance;
 
 pub use batch::{NativeBatch, NativeDriverHealth, NativeEvent, NativeTrigger};
 pub use device::{NativeDeviceInfo, NativePreviewFrame};

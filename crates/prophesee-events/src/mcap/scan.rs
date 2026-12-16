@@ -10,6 +10,10 @@ use mcap::{
     records::Record,
     sans_io::{LinearReadEvent, LinearReader, LinearReaderOptions},
 };
+use native_stream_types::recording_context::CONTEXT_METADATA_NAME;
+use native_stream_types::recording_provenance::{
+    BENCH_METADATA_NAME, RECORDING_CONFIGURATION_METADATA_NAME,
+};
 use sha2::{Digest, Sha256};
 
 use crate::cancellation::Cancellation;
@@ -231,7 +235,7 @@ impl McapState {
                 if self.phase == McapPhase::AwaitingHeader {
                     return Err("MCAP record precedes the file header".into());
                 }
-                if metadata.name == "recording_configuration" {
+                if metadata.name == RECORDING_CONFIGURATION_METADATA_NAME {
                     if self.phase != McapPhase::Data {
                         return Err(
                             "MCAP recording_configuration occurs outside the data section".into(),
@@ -269,9 +273,7 @@ impl McapState {
                         }
                     }
                     self.recording_configuration_metadata = Some(fields);
-                } else if metadata.name
-                    == native_stream_types::recording_context::CONTEXT_METADATA_NAME
-                {
+                } else if metadata.name == CONTEXT_METADATA_NAME {
                     if self.stored_provenance.context_metadata.is_some() {
                         return Err(
                             "MCAP contains multiple recording_context metadata records".into()
@@ -284,7 +286,7 @@ impl McapState {
                         &metadata.metadata,
                     )?;
                     self.stored_provenance.context_metadata = Some(metadata.metadata);
-                } else if metadata.name == "bench" {
+                } else if metadata.name == BENCH_METADATA_NAME {
                     if self.phase != McapPhase::Data {
                         return Err("MCAP bench metadata occurs outside the data section".into());
                     }

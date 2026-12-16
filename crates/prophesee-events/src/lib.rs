@@ -32,9 +32,8 @@ pub(crate) use files::{
     verify_recording_completion_markers,
 };
 pub(crate) use mcap::{
-    DeviceGeometry, LEGACY_RECORDING_PROVENANCE_KEYS, ProvenanceAttachment,
-    RECORDING_PROVENANCE_KEYS, RecordingStats, ScanContext, ScanResult, SensorRecord, TimeStats,
-    provenance_attachment, report_progress, scan_mcap_visiting, scan_mcap_with_context,
+    DeviceGeometry, ProvenanceAttachment, RecordingStats, ScanContext, ScanResult, SensorRecord,
+    TimeStats, provenance_attachment, report_progress, scan_mcap_visiting, scan_mcap_with_context,
     scan_mcap_with_progress, validate_recording_provenance,
 };
 

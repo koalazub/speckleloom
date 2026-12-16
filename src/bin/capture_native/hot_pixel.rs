@@ -144,6 +144,26 @@ impl HotPixelEvidenceState {
     }
 }
 
+fn wire_hot_pixel_status(status: NativeHotPixelStatus) -> wire::HotPixelBaselineStatus {
+    match status {
+        NativeHotPixelStatus::Idle => wire::HotPixelBaselineStatus::Idle,
+        NativeHotPixelStatus::Running => wire::HotPixelBaselineStatus::Running,
+        NativeHotPixelStatus::Completed => wire::HotPixelBaselineStatus::Completed,
+        NativeHotPixelStatus::Cancelled => wire::HotPixelBaselineStatus::Cancelled,
+        NativeHotPixelStatus::RejectedStaleGeneration => {
+            wire::HotPixelBaselineStatus::RejectedStaleGeneration
+        }
+        NativeHotPixelStatus::RejectedAlreadyRunning => {
+            wire::HotPixelBaselineStatus::RejectedAlreadyRunning
+        }
+        NativeHotPixelStatus::RejectedUnknownGeneration => {
+            wire::HotPixelBaselineStatus::RejectedUnknownGeneration
+        }
+        NativeHotPixelStatus::RejectedNotIdle => wire::HotPixelBaselineStatus::RejectedNotIdle,
+        NativeHotPixelStatus::RejectedGeometry => wire::HotPixelBaselineStatus::RejectedGeometry,
+    }
+}
+
 pub(super) fn hot_pixel_baseline_metadata(
     source: HotPixelRecordingEvidence<'_>,
 ) -> BTreeMap<String, String> {
@@ -154,7 +174,9 @@ pub(super) fn hot_pixel_baseline_metadata(
     };
     let (status, missing_reason) = match source {
         HotPixelRecordingEvidence::Available(evidence) => (
-            super::output::enum_metadata_name(evidence.status),
+            wire_hot_pixel_status(evidence.status)
+                .metadata_name()
+                .to_owned(),
             "not_applicable",
         ),
         HotPixelRecordingEvidence::Unavailable(reason) => ("unavailable".to_owned(), reason),
@@ -262,23 +284,7 @@ pub(super) fn hot_pixel_baseline_metadata(
 }
 
 pub(super) fn hot_pixel_report_packet(report: &NativeHotPixelReport) -> Result<Vec<u8>, String> {
-    let status = match report.status {
-        NativeHotPixelStatus::Idle => wire::HotPixelBaselineStatus::Idle,
-        NativeHotPixelStatus::Running => wire::HotPixelBaselineStatus::Running,
-        NativeHotPixelStatus::Completed => wire::HotPixelBaselineStatus::Completed,
-        NativeHotPixelStatus::Cancelled => wire::HotPixelBaselineStatus::Cancelled,
-        NativeHotPixelStatus::RejectedStaleGeneration => {
-            wire::HotPixelBaselineStatus::RejectedStaleGeneration
-        }
-        NativeHotPixelStatus::RejectedAlreadyRunning => {
-            wire::HotPixelBaselineStatus::RejectedAlreadyRunning
-        }
-        NativeHotPixelStatus::RejectedUnknownGeneration => {
-            wire::HotPixelBaselineStatus::RejectedUnknownGeneration
-        }
-        NativeHotPixelStatus::RejectedNotIdle => wire::HotPixelBaselineStatus::RejectedNotIdle,
-        NativeHotPixelStatus::RejectedGeometry => wire::HotPixelBaselineStatus::RejectedGeometry,
-    };
+    let status = wire_hot_pixel_status(report.status);
     let candidates = report
         .candidates
         .iter()

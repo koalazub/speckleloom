@@ -28,6 +28,9 @@ use native_stream_types::mcap_contract::{
 use native_stream_types::recording_context::{
     CONTEXT_METADATA_NAME, ContextQuantity, ContextValue, RecordingContext, RecordingIntent,
 };
+use native_stream_types::recording_provenance::{
+    BENCH_METADATA_NAME, RECORDING_CONFIGURATION_METADATA_NAME,
+};
 use native_stream_types::{
     MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeEvent, NativeTrigger,
     PiezoBatch, SensorGeometry, encode_piezo_batch,
@@ -1231,7 +1234,7 @@ fn write_initial_records(
     );
     writer
         .write_metadata(&Metadata {
-            name: "bench".into(),
+            name: BENCH_METADATA_NAME.into(),
             metadata: bench,
         })
         .map_err(|error| error.to_string())?;
@@ -1243,7 +1246,7 @@ fn write_initial_records(
         .map_err(|error| error.to_string())?;
     writer
         .write_metadata(&Metadata {
-            name: "recording_configuration".into(),
+            name: RECORDING_CONFIGURATION_METADATA_NAME.into(),
             metadata: configuration.metadata.clone(),
         })
         .map_err(|error| error.to_string())?;

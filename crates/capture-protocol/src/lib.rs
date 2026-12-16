@@ -23,8 +23,8 @@ pub mod wire {
         DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance, DisplayAdjustmentReason,
         DisplayMode, DisplayPreset, FeatureId, FeatureSupport, HotPixelBaselineStatus, PiezoPhase,
         PixelMaskEncodingKind, PixelMaskSupport, RawEvidencePhase, ReadbackMode, RecordingOutcome,
-        RecordingPhase, SensorConfigurationPolicy, UnknownWireEnum, ValueOrigin,
-        VisualizationPhase, VisualizationSamplingPolicy,
+        RecordingPhase, SensorConfigurationPolicy, UnknownMetadataName, UnknownWireEnum,
+        ValueOrigin, VisualizationPhase, VisualizationSamplingPolicy,
     };
     pub mod raw {
         pub use crate::bindings::*;
@@ -40,15 +40,15 @@ pub(crate) mod wire {
         DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance, DisplayAdjustmentReason,
         DisplayMode, DisplayPreset, FeatureId, FeatureSupport, HotPixelBaselineStatus, PiezoPhase,
         PixelMaskEncodingKind, PixelMaskSupport, RawEvidencePhase, ReadbackMode, RecordingOutcome,
-        RecordingPhase, SensorConfigurationPolicy, UnknownWireEnum, ValueOrigin,
-        VisualizationPhase, VisualizationSamplingPolicy,
+        RecordingPhase, SensorConfigurationPolicy, UnknownMetadataName, UnknownWireEnum,
+        ValueOrigin, VisualizationPhase, VisualizationSamplingPolicy,
     };
     pub(crate) mod raw {
         pub use crate::bindings::*;
     }
 }
 
-pub use closed::UnknownWireEnum;
+pub use closed::{UnknownMetadataName, UnknownWireEnum};
 
 #[cfg(test)]
 #[allow(dead_code)]
