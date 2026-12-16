@@ -44,6 +44,10 @@ pub struct ReplayMetrics {
     pub dropped_frames: Option<u64>,
     pub reader_peak_retained_bytes: Option<u64>,
     pub preview_retained_bytes: Option<u64>,
+    pub diagnostics_requested: Option<u64>,
+    pub diagnostics_published: Option<u64>,
+    pub diagnostics_coalesced: Option<u64>,
+    pub diagnostics_forced: Option<u64>,
 }
 
 pub struct WorkerShutdown {
@@ -471,6 +475,10 @@ fn parse_metrics(lines: &[String]) -> Option<ReplayMetrics> {
             "dropped_frames" => metrics.dropped_frames = value,
             "reader_peak_retained_bytes" => metrics.reader_peak_retained_bytes = value,
             "preview_retained_bytes" => metrics.preview_retained_bytes = value,
+            "diagnostics_requested" => metrics.diagnostics_requested = value,
+            "diagnostics_published" => metrics.diagnostics_published = value,
+            "diagnostics_coalesced" => metrics.diagnostics_coalesced = value,
+            "diagnostics_forced" => metrics.diagnostics_forced = value,
             _ => {}
         }
     }

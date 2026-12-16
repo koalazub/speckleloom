@@ -42,12 +42,12 @@ fn emit_failure(
     message: &str,
 ) {
     if let Ok(packet) = protocol::session_error(category, message) {
-        let _ = output.send_control(&packet);
+        let _ = output.send_control(packet);
     }
     if let Ok(packet) =
         protocol::session_finished(total_events, started.elapsed().as_secs_f64(), Some(message))
     {
-        let _ = output.send_control(&packet);
+        let _ = output.send_control(packet);
     }
     output.close();
 }
@@ -203,15 +203,16 @@ pub(super) fn run() -> Result<u8, String> {
     let elapsed = started.elapsed().as_secs_f64();
     if std::env::var_os("CAPTURE_REPLAY_METRICS").is_some() {
         eprintln!(
-            "CAPTURE_REPLAY_METRICS dropped_frames={} reader_peak_retained_bytes={} preview_retained_bytes={} {}",
+            "CAPTURE_REPLAY_METRICS dropped_frames={} reader_peak_retained_bytes={} preview_retained_bytes={} {} {}",
             worker.dropped_frames(),
             worker.peak_retained_bytes(),
             worker.preview_retained_bytes(),
-            worker.wake_summary()
+            worker.wake_summary(),
+            worker.diagnostics_summary()
         );
     }
     let finished = protocol::session_finished(total_events, elapsed, error.as_deref())?;
-    let delivered = worker.send_final(&finished).is_ok();
+    let delivered = worker.send_final(finished).is_ok();
     worker.close_output();
     join_output(output_thread);
     if error.is_some() || !delivered {

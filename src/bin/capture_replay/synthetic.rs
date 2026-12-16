@@ -121,7 +121,7 @@ pub(super) fn run_synthetic(arguments: &Arguments) -> Result<u8, String> {
         && let Some(message) = failure_message.as_deref()
         && let Ok(packet) = protocol::session_error("replay", message)
     {
-        let _ = session_output.send_control(&packet);
+        let _ = session_output.send_control(packet);
     }
     if std::env::var_os("CAPTURE_REPLAY_METRICS").is_some() {
         eprintln!(
@@ -134,7 +134,7 @@ pub(super) fn run_synthetic(arguments: &Arguments) -> Result<u8, String> {
     let elapsed = started.elapsed().as_secs_f64();
     let total_events = worker.total_events;
     let finished = protocol::session_finished(total_events, elapsed, error.as_deref())?;
-    let delivered = worker.output.send_control(&finished).is_ok();
+    let delivered = worker.output.send_control(finished).is_ok();
     worker.output.close();
     let _ = output_thread.join();
     if error.is_some() || !delivered {
@@ -273,7 +273,7 @@ struct SyntheticWorker {
 
 impl SyntheticWorker {
     fn send_initial(&mut self, device: &protocol::DeviceInfo) -> Result<(), String> {
-        self.output.send_control(&protocol::session_ready_for(
+        self.output.send_control(protocol::session_ready_for(
             protocol::Source::Synthetic,
             Some(device),
             0,
@@ -326,7 +326,7 @@ impl SyntheticWorker {
                 WaitWake::Control(event) => match *event {
                     ControlEvent::Eof => break,
                     ControlEvent::Error(error) => {
-                        self.output.send_control(&protocol::session_error(
+                        self.output.send_control(protocol::session_error(
                             error.category,
                             &error.message,
                         )?)?;
@@ -353,7 +353,7 @@ impl SyntheticWorker {
                         self.advance()?;
                     }
                     ControlEvent::Message(ControlMessage::Replay(_)) => {
-                        self.output.send_control(&protocol::session_error(
+                        self.output.send_control(protocol::session_error(
                             "replay_analysis",
                             "replay requests are unavailable for the synthetic source",
                         )?)?;
@@ -573,7 +573,7 @@ impl SyntheticWorker {
         error: Option<&'static str>,
     ) -> Result<(), String> {
         self.output
-            .send_control(&protocol::configuration_state_packet(
+            .send_control(protocol::configuration_state_packet(
                 &protocol::ConfigurationStatePacket {
                     session_generation: self.generation,
                     request_id,
@@ -600,7 +600,7 @@ impl SyntheticWorker {
         };
         self.diagnostic_sequence = self.diagnostic_sequence.saturating_add(1);
         self.output
-            .send_control(&protocol::diagnostics_packet_with_recording(
+            .send_control(protocol::diagnostics_packet_with_recording(
                 &protocol::ReplayDiagnostics {
                     session_generation: self.generation,
                     diagnostic_sequence: self.diagnostic_sequence,
@@ -625,7 +625,7 @@ impl SyntheticWorker {
 
     fn send_error(&mut self, category: &str, message: &str) -> Result<(), String> {
         self.output
-            .send_control(&protocol::session_error(category, message)?)
+            .send_control(protocol::session_error(category, message)?)
     }
 
     fn finish_recording(&mut self) -> Option<String> {

@@ -19,7 +19,7 @@ use crate::{
     timeline::{FrameDisposition, ImmediateFrame, Playback, PositionReset, SourceState},
 };
 
-use super::Worker;
+use super::{DiagnosticsPriority, Worker};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EventAction {
@@ -452,7 +452,8 @@ impl Worker {
             delivered_endpoint_us: start_us,
             immediate: ImmediateFrame::NotRequested,
             output_frame: FrameDisposition::Discard,
-        })
+        })?;
+        self.request_diagnostics(Instant::now(), DiagnosticsPriority::Forced)
     }
 
     fn apply_seek(
@@ -532,7 +533,8 @@ impl Worker {
             None,
             Some(&snapshot),
         )?;
-        self.output.send_control(&packet)
+        self.output.send_control(packet)?;
+        self.request_diagnostics(Instant::now(), DiagnosticsPriority::Forced)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -643,7 +645,7 @@ impl Worker {
                         if let Ok(packet) =
                             protocol::export_progress_packet(generation, request_id, &progress)
                         {
-                            let _ = output_bus.send_control(&packet);
+                            let _ = output_bus.send_control(packet);
                         }
                     },
                 );
@@ -677,7 +679,7 @@ impl Worker {
                 };
                 let _ = finished_sender.send(request_id);
                 if let Ok(packet) = packet {
-                    let _ = output_bus.send_control(&packet);
+                    let _ = output_bus.send_control(packet);
                 }
                 let _ = wake.send(crate::transport::ControlEvent::ExportFinished(request_id));
             })
@@ -724,7 +726,7 @@ impl Worker {
         request_id: u64,
         message: &str,
     ) -> Result<(), String> {
-        self.output.send_control(&protocol::replay_result(
+        self.output.send_control(protocol::replay_result(
             generation,
             request_id,
             false,

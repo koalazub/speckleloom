@@ -1,5 +1,7 @@
+#[cfg(any(test, feature = "test-support"))]
+use native_preview::MetalError;
 use native_preview::{
-    MAX_PREVIEW_MEMORY_BYTES, MetalError, NativePreview, NativePreviewFrame, NativePreviewStats,
+    MAX_PREVIEW_MEMORY_BYTES, NativePreview, NativePreviewFrame, NativePreviewStats,
     PreviewAccumulator, PreviewAccumulatorState, PreviewConfig, PreviewError, PreviewResolution,
 };
 use native_replay::NativeReplayInfo;

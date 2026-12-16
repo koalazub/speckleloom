@@ -202,6 +202,52 @@ fn indexed_fixture_ready_first_frame_and_exact_finished_count() {
 }
 
 #[test]
+fn replay_coalesces_frame_diagnostics_and_publishes_final_state() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("coalesced-diagnostics.mcap");
+    let report = fixtures::fixture(&path, 400_000, true);
+    let mut process = ReplayWorker::spawn_benchmark_replay(&path, 120.0, true);
+    let (generation, _) = assert_initial_messages(&mut process, report.events - 1);
+    assert!(generation > 0);
+    let final_diagnostics = process.wait_for_message(|message| {
+        matches!(
+            message,
+            WorkerMessage::Diagnostics(diagnostics)
+                if diagnostics.total_events == Some(report.events)
+                    && diagnostics
+                        .sensor_clock_us
+                        .is_some_and(|clock| clock >= report.events - 1)
+        )
+    });
+    let WorkerMessage::Diagnostics(final_diagnostics) = final_diagnostics else {
+        unreachable!()
+    };
+    assert_eq!(final_diagnostics.total_events, Some(report.events));
+    let shutdown = process.shutdown();
+    assert!(shutdown.error.is_none());
+    assert_eq!(shutdown.total_events, report.events);
+    assert!(shutdown.success);
+    let metrics = shutdown.metrics.expect("replay metrics");
+    let requested = metrics
+        .diagnostics_requested
+        .expect("requested diagnostics");
+    let published = metrics
+        .diagnostics_published
+        .expect("published diagnostics");
+    let coalesced = metrics
+        .diagnostics_coalesced
+        .expect("coalesced diagnostics");
+    let forced = metrics.diagnostics_forced.expect("forced diagnostics");
+    assert!(requested > 0);
+    assert!(published > 0);
+    assert!(forced >= 1);
+    assert!(
+        coalesced >= requested / 2,
+        "diagnostics were not coalesced: requested={requested} published={published} coalesced={coalesced} forced={forced}"
+    );
+}
+
+#[test]
 fn seek_step_pause_resume_and_typed_rejections() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("controls.mcap");

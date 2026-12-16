@@ -30,6 +30,113 @@ use super::{
 #[path = "worker/commands.rs"]
 mod commands;
 
+const DIAGNOSTICS_MIN_INTERVAL: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiagnosticsPriority {
+    Coalesced,
+    Forced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiagnosticsTicket {
+    forced: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingDiagnostics {
+    forced: bool,
+    due_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DiagnosticsCounters {
+    pub(super) requested: u64,
+    pub(super) published: u64,
+    pub(super) coalesced: u64,
+    pub(super) forced: u64,
+}
+
+impl DiagnosticsCounters {
+    pub(super) fn render(&self) -> String {
+        format!(
+            "diagnostics_requested={} diagnostics_published={} diagnostics_coalesced={} diagnostics_forced={}",
+            self.requested, self.published, self.coalesced, self.forced
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DiagnosticsScheduler {
+    pending: Option<PendingDiagnostics>,
+    last_published: Option<Instant>,
+    counters: DiagnosticsCounters,
+}
+
+impl DiagnosticsScheduler {
+    fn open_at(&self, now: Instant) -> Instant {
+        self.last_published.map_or(now, |previous| {
+            previous
+                .checked_add(DIAGNOSTICS_MIN_INTERVAL)
+                .unwrap_or(now)
+                .max(now)
+        })
+    }
+
+    fn request(&mut self, now: Instant, priority: DiagnosticsPriority) {
+        self.counters.requested = self.counters.requested.saturating_add(1);
+        let forced = priority == DiagnosticsPriority::Forced;
+        match &mut self.pending {
+            Some(pending) => {
+                self.counters.coalesced = self.counters.coalesced.saturating_add(1);
+                if forced {
+                    pending.forced = true;
+                    pending.due_at = now;
+                }
+            }
+            None => {
+                self.pending = Some(PendingDiagnostics {
+                    forced,
+                    due_at: if forced { now } else { self.open_at(now) },
+                });
+            }
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> Option<DiagnosticsTicket> {
+        let pending = self.pending?;
+        if now < pending.due_at {
+            return None;
+        }
+        self.pending = None;
+        Some(DiagnosticsTicket {
+            forced: pending.forced,
+        })
+    }
+
+    fn complete(&mut self, now: Instant, ticket: DiagnosticsTicket) {
+        self.counters.published = self.counters.published.saturating_add(1);
+        if ticket.forced {
+            self.counters.forced = self.counters.forced.saturating_add(1);
+        }
+        self.last_published = Some(now);
+    }
+
+    fn flush(&mut self, now: Instant) {
+        if let Some(pending) = &mut self.pending {
+            pending.due_at = now;
+        }
+    }
+
+    fn pending_deadline(&self) -> Option<Instant> {
+        self.pending.map(|pending| pending.due_at)
+    }
+
+    fn counters(&self) -> DiagnosticsCounters {
+        self.counters
+    }
+}
+
 pub(super) struct ReplaySource {
     pub(super) reader: NativeReplayReader,
     pub(super) source_path: PathBuf,
@@ -87,6 +194,7 @@ pub(super) struct Worker {
     pub(super) output: OutputBus,
     pub(super) last_error: Option<String>,
     pub(super) wake_counters: WakeCounters,
+    diagnostics: DiagnosticsScheduler,
 }
 
 pub(super) struct WorkerInit {
@@ -181,6 +289,7 @@ impl Worker {
             output: init.output,
             last_error: None,
             wake_counters: WakeCounters::default(),
+            diagnostics: DiagnosticsScheduler::default(),
         })
     }
 
@@ -190,12 +299,12 @@ impl Worker {
         generation: u64,
     ) -> Result<(), String> {
         self.output
-            .send_control(&protocol::session_ready(device, 0)?)?;
+            .send_control(protocol::session_ready(device, 0)?)?;
         let snapshot = self.snapshot();
         self.output
-            .send_control(&protocol::replay_ready(generation, &snapshot)?)?;
+            .send_control(protocol::replay_ready(generation, &snapshot)?)?;
         self.output
-            .send_control(&protocol::configuration_state_packet(
+            .send_control(protocol::configuration_state_packet(
                 &ConfigurationStatePacket {
                     session_generation: generation,
                     request_id: protocol::INITIAL_CONFIGURATION_REQUEST_ID,
@@ -204,11 +313,12 @@ impl Worker {
                     error: None,
                 },
             )?)?;
-        self.send_diagnostics()
+        self.request_diagnostics(Instant::now(), DiagnosticsPriority::Forced)
     }
 
     pub(super) fn run(&mut self, controls: &Receiver<ControlEvent>) -> Result<(), String> {
         loop {
+            self.publish_due_diagnostics(Instant::now())?;
             if self.timeline.should_loop_now() {
                 if preview_frame_pending(&self.render.runtime) {
                     self.emit_frame()?;
@@ -288,6 +398,7 @@ impl Worker {
                             break;
                         }
                         self.timeline.source = SourceState::Exhausted;
+                        self.request_diagnostics(Instant::now(), DiagnosticsPriority::Forced)?;
                     }
                     Err(error) => {
                         let message = format!("replay read failed: {error}");
@@ -331,6 +442,9 @@ impl Worker {
             let message = format!("replay index failed: {failure}");
             self.fail("acquisition", &message)?;
         }
+        if self.last_error.is_none() {
+            self.flush_diagnostics(Instant::now())?;
+        }
         Ok(())
     }
 
@@ -344,6 +458,7 @@ impl Worker {
         }
         let navigation_before = self.timeline.navigation_generation;
         loop {
+            self.publish_due_diagnostics(Instant::now())?;
             let now = Instant::now();
             let pacing_deadline = self.timeline.pacing_deadline(endpoint_us);
             if now >= pacing_deadline || !self.timeline.playback.is_playing() {
@@ -370,15 +485,18 @@ impl Worker {
     }
 
     fn pacing_wait_deadline(&self, pacing_deadline: Instant) -> Instant {
-        if preview_frame_pending(&self.render.runtime) {
+        let deadline = if preview_frame_pending(&self.render.runtime) {
             self.render.next_frame_at.min(pacing_deadline)
         } else {
             pacing_deadline
-        }
+        };
+        self.diagnostics
+            .pending_deadline()
+            .map_or(deadline, |pending| deadline.min(pending))
     }
 
     fn wait_plan(&self, now: Instant) -> WaitPlan {
-        replay_wait_plan(
+        let plan = replay_wait_plan(
             self.render.immediate,
             self.timeline.playback,
             self.timeline.playback_loop,
@@ -386,7 +504,18 @@ impl Worker {
             &self.render.runtime,
             self.render.next_frame_at,
             now,
-        )
+        );
+        if plan == WaitPlan::Immediate {
+            return WaitPlan::Immediate;
+        }
+        match (plan, self.diagnostics.pending_deadline()) {
+            (plan, None) => plan,
+            (WaitPlan::Until(existing), Some(pending)) => {
+                WaitPlan::from_deadline(existing.min(pending), now)
+            }
+            (WaitPlan::Idle, Some(pending)) => WaitPlan::from_deadline(pending, now),
+            (WaitPlan::Immediate, Some(_)) => WaitPlan::Immediate,
+        }
     }
 
     fn should_emit_frame(&self) -> bool {
@@ -515,7 +644,7 @@ impl Worker {
         self.render.immediate = ImmediateFrame::NotRequested;
         self.render.next_frame_at = started + self.render.frame_interval;
         self.wake_counters.frames_emitted = self.wake_counters.frames_emitted.saturating_add(1);
-        self.send_diagnostics()
+        self.request_diagnostics(Instant::now(), DiagnosticsPriority::Coalesced)
     }
 
     fn emit_piezo(&mut self, sensor_clock_us: u64) -> Result<(), String> {
@@ -586,13 +715,13 @@ impl Worker {
                 CommandKind::PausePreview => {
                     self.render.runtime.pause();
                     self.render.immediate = ImmediateFrame::NotRequested;
-                    self.send_diagnostics()?;
+                    self.request_diagnostics(Instant::now(), DiagnosticsPriority::Forced)?;
                     Ok(commands::EventAction::Continue)
                 }
                 CommandKind::ResumePreview => {
                     self.render.runtime.resume();
                     self.render.immediate = ImmediateFrame::Requested;
-                    self.send_diagnostics()?;
+                    self.request_diagnostics(Instant::now(), DiagnosticsPriority::Forced)?;
                     Ok(commands::EventAction::Continue)
                 }
                 CommandKind::Shutdown => Ok(commands::EventAction::Stop),
@@ -704,7 +833,7 @@ impl Worker {
             self.render.visualization,
             None,
         )?;
-        self.send_diagnostics()
+        self.request_diagnostics(Instant::now(), DiagnosticsPriority::Forced)
     }
 
     fn preview_reset_failure(error: native_preview::PreviewError) -> String {
@@ -747,7 +876,7 @@ impl Worker {
         error: Option<&'static str>,
     ) -> Result<(), String> {
         self.output
-            .send_control(&protocol::configuration_state_packet(
+            .send_control(protocol::configuration_state_packet(
                 &ConfigurationStatePacket {
                     session_generation: self.source.generation,
                     request_id,
@@ -758,11 +887,34 @@ impl Worker {
             )?)
     }
 
-    pub(super) fn send_diagnostics(&mut self) -> Result<(), String> {
+    pub(super) fn request_diagnostics(
+        &mut self,
+        now: Instant,
+        priority: DiagnosticsPriority,
+    ) -> Result<(), String> {
+        self.diagnostics.request(now, priority);
+        self.publish_due_diagnostics(now)
+    }
+
+    fn publish_due_diagnostics(&mut self, now: Instant) -> Result<(), String> {
+        let Some(ticket) = self.diagnostics.take(now) else {
+            return Ok(());
+        };
+        self.send_diagnostics()?;
+        self.diagnostics.complete(now, ticket);
+        Ok(())
+    }
+
+    fn flush_diagnostics(&mut self, now: Instant) -> Result<(), String> {
+        self.diagnostics.flush(now);
+        self.publish_due_diagnostics(now)
+    }
+
+    fn send_diagnostics(&mut self) -> Result<(), String> {
         let stats = self.render.preview.stats();
         let rates = self.metrics.rate_window.rates();
         self.metrics.diagnostic_sequence = self.metrics.diagnostic_sequence.saturating_add(1);
-        let packets = protocol::diagnostics_packet(&ReplayDiagnostics {
+        let packet = protocol::diagnostics_packet(&ReplayDiagnostics {
             session_generation: self.source.generation,
             diagnostic_sequence: self.metrics.diagnostic_sequence,
             sensor_clock_us: stats.sensor_clock_us.unwrap_or(self.timeline.cursor_us),
@@ -782,12 +934,12 @@ impl Worker {
                 &self.metrics.rate_window,
             ),
         })?;
-        self.output.send_control(&packets)
+        self.output.send_control(packet)
     }
 
     fn send_error(&mut self, category: &str, message: &str) -> Result<(), String> {
         self.output
-            .send_control(&protocol::session_error(category, message)?)
+            .send_control(protocol::session_error(category, message)?)
     }
 
     fn fail(&mut self, category: &str, message: &str) -> Result<(), String> {
@@ -811,6 +963,10 @@ impl Worker {
         self.wake_counters.render()
     }
 
+    pub(super) fn diagnostics_summary(&self) -> String {
+        self.diagnostics.counters().render()
+    }
+
     pub(super) fn total_events(&self) -> u64 {
         self.metrics.total_events
     }
@@ -827,7 +983,7 @@ impl Worker {
             .map_err(|error| format!("replay seek to playback start failed: {error}"))
     }
 
-    pub(super) fn send_final(&self, packet: &[u8]) -> Result<(), String> {
+    pub(super) fn send_final(&self, packet: Vec<u8>) -> Result<(), String> {
         self.output.send_control(packet)
     }
 
@@ -843,6 +999,7 @@ mod tests {
         path::PathBuf,
         sync::mpsc::{Receiver, sync_channel},
         thread::JoinHandle,
+        time::Duration,
     };
 
     use native_replay::fixture::{FixtureConfig, write_fixture};
@@ -1085,5 +1242,99 @@ mod tests {
             configuration_request_before
         );
         assert_eq!(test.worker.render.preview.stats().accumulation_ms, 50);
+    }
+
+    #[test]
+    fn diagnostics_scheduler_coalesces_high_rate_frame_requests() {
+        let start = Instant::now();
+        let mut scheduler = DiagnosticsScheduler::default();
+        let mut published = 0_u64;
+        for frame in 0..600_u64 {
+            let clock = start + Duration::from_micros(frame * 4_166);
+            scheduler.request(clock, DiagnosticsPriority::Coalesced);
+            while let Some(ticket) = scheduler.take(clock) {
+                scheduler.complete(clock, ticket);
+                published += 1;
+            }
+        }
+        let counters = scheduler.counters();
+        assert_eq!(counters.requested, 600);
+        assert_eq!(counters.published, published);
+        assert_eq!(counters.forced, 0);
+        let uncoalesced = published + u64::from(scheduler.pending_deadline().is_some());
+        assert_eq!(counters.coalesced, 600 - uncoalesced);
+        assert!((15..=20).contains(&published), "{published}");
+        assert!(counters.coalesced > 570);
+    }
+
+    #[test]
+    fn diagnostics_scheduler_defers_coalesced_requests_and_publishes_forced_changes() {
+        let start = Instant::now();
+        let mut scheduler = DiagnosticsScheduler::default();
+        scheduler.request(start, DiagnosticsPriority::Forced);
+        let initial = scheduler.take(start).expect("initial diagnostics");
+        assert!(initial.forced);
+        scheduler.complete(start, initial);
+        let early = start + Duration::from_millis(10);
+        scheduler.request(early, DiagnosticsPriority::Coalesced);
+        assert!(scheduler.take(early).is_none());
+        assert_eq!(
+            scheduler.pending_deadline(),
+            Some(start + DIAGNOSTICS_MIN_INTERVAL)
+        );
+        let forced_at = start + Duration::from_millis(20);
+        scheduler.request(forced_at, DiagnosticsPriority::Forced);
+        assert_eq!(scheduler.pending_deadline(), Some(forced_at));
+        let forced = scheduler.take(forced_at).expect("forced diagnostics");
+        assert!(forced.forced);
+        scheduler.complete(forced_at, forced);
+        assert!(scheduler.take(forced_at).is_none());
+        let coalesced_at = start + Duration::from_millis(30);
+        scheduler.request(coalesced_at, DiagnosticsPriority::Coalesced);
+        let flush_at = start + Duration::from_millis(40);
+        scheduler.flush(flush_at);
+        let flushed = scheduler.take(flush_at).expect("flushed diagnostics");
+        assert!(!flushed.forced);
+        scheduler.complete(flush_at, flushed);
+        let counters = scheduler.counters();
+        assert_eq!(counters.requested, 4);
+        assert_eq!(counters.published, 3);
+        assert_eq!(counters.forced, 2);
+        assert_eq!(counters.coalesced, 1);
+    }
+
+    #[test]
+    fn frame_emission_coalesces_diagnostics_and_flush_publishes_final_state() {
+        let mut test = TestWorker::new(PreviewFault::Reset);
+        test.worker
+            .send_initial_messages(None, 1)
+            .expect("initial messages");
+        let initial = test.worker.diagnostics.counters();
+        assert_eq!(initial.requested, 1);
+        assert_eq!(initial.published, 1);
+        assert_eq!(initial.forced, 1);
+        let mut batch = empty_batch();
+        assert!(
+            test.worker
+                .source
+                .reader
+                .read_batch_into(&mut batch)
+                .expect("read fixture")
+        );
+        test.worker.metrics.batch = batch;
+        test.worker.accept_batch().expect("accept batch");
+        for _ in 0..200 {
+            test.worker.emit_frame().expect("emit frame");
+        }
+        let during = test.worker.diagnostics.counters();
+        assert_eq!(during.requested, 201);
+        assert!(during.coalesced >= 190, "{during:?}");
+        assert!(during.published <= 3, "{during:?}");
+        test.worker
+            .flush_diagnostics(Instant::now())
+            .expect("flush diagnostics");
+        let after = test.worker.diagnostics.counters();
+        assert!(after.published > initial.published);
+        assert!(after.published <= during.published + 1);
     }
 }

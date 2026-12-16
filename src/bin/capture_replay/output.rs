@@ -1,15 +1,64 @@
 use std::{
     collections::VecDeque,
-    io::{self, Write},
-    sync::{Arc, Condvar, Mutex, mpsc::SyncSender},
+    io,
+    os::fd::RawFd,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::SyncSender,
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 use super::transport::ControlEvent;
 
 const OUTPUT_QUEUE_LIMIT: usize = 64;
+const OUTPUT_CONTROL_BYTE_LIMIT: usize = 1024 * 1024;
+const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OutputLimits {
+    pub(super) control_count_limit: usize,
+    pub(super) control_byte_limit: usize,
+    pub(super) stall_timeout: Duration,
+    pub(super) drain_timeout: Duration,
+}
+
+impl Default for OutputLimits {
+    fn default() -> Self {
+        Self {
+            control_count_limit: OUTPUT_QUEUE_LIMIT,
+            control_byte_limit: OUTPUT_CONTROL_BYTE_LIMIT,
+            stall_timeout: OUTPUT_STALL_TIMEOUT,
+            drain_timeout: OUTPUT_DRAIN_TIMEOUT,
+        }
+    }
+}
+
+pub(super) trait IntoControlPacket {
+    fn into_control_packet(self) -> Vec<u8>;
+}
+
+impl IntoControlPacket for Vec<u8> {
+    fn into_control_packet(self) -> Vec<u8> {
+        self
+    }
+}
+
+impl IntoControlPacket for &[u8] {
+    fn into_control_packet(self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
+impl<const N: usize> IntoControlPacket for &[u8; N] {
+    fn into_control_packet(self) -> Vec<u8> {
+        self.to_vec()
+    }
+}
+
 pub(super) struct OutputBus {
     shared: Arc<OutputShared>,
     wake: SyncSender<ControlEvent>,
@@ -18,46 +67,109 @@ pub(super) struct OutputBus {
 struct OutputShared {
     state: Mutex<OutputState>,
     changed: Condvar,
+    limits: OutputLimits,
+    owners: AtomicUsize,
 }
 
+#[derive(Default)]
 struct OutputState {
     control: VecDeque<Vec<u8>>,
+    control_bytes: usize,
     frame: Option<Vec<u8>>,
     piezo: Option<Vec<u8>>,
     closed: bool,
     failed: Option<String>,
     dropped_frames: u64,
+    drain_deadline: Option<Instant>,
+}
+
+enum OutputTarget {
+    Descriptor(RawFd),
+    #[cfg(test)]
+    Stream(Box<dyn std::io::Write + Send>),
+}
+
+impl OutputShared {
+    fn new(limits: OutputLimits) -> Self {
+        Self {
+            state: Mutex::new(OutputState::default()),
+            changed: Condvar::new(),
+            limits,
+            owners: AtomicUsize::new(1),
+        }
+    }
+
+    fn write_deadline(&self, initial: Instant) -> Instant {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain_deadline
+            .map_or(initial, |deadline| initial.min(deadline))
+    }
+
+    fn wait_next_packet(&self) -> Option<Vec<u8>> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(packet) = state.control.pop_front() {
+                state.control_bytes = state.control_bytes.saturating_sub(packet.len());
+                return Some(packet);
+            }
+            if let Some(packet) = state.frame.take() {
+                return Some(packet);
+            }
+            if let Some(packet) = state.piezo.take() {
+                return Some(packet);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 impl OutputBus {
     pub(super) fn start(
         wake: SyncSender<ControlEvent>,
     ) -> Result<(Self, thread::JoinHandle<()>), String> {
-        Self::start_with(wake, io::stdout())
+        Self::start_target(
+            wake,
+            OutputTarget::Descriptor(libc::STDOUT_FILENO),
+            OutputLimits::default(),
+        )
     }
 
-    pub(super) fn start_with<W: Write + Send + 'static>(
+    #[cfg(test)]
+    pub(super) fn start_with<W: std::io::Write + Send + 'static>(
         wake: SyncSender<ControlEvent>,
         writer: W,
     ) -> Result<(Self, thread::JoinHandle<()>), String> {
-        let shared = Arc::new(OutputShared {
-            state: Mutex::new(OutputState {
-                control: VecDeque::new(),
-                frame: None,
-                piezo: None,
-                closed: false,
-                failed: None,
-                dropped_frames: 0,
-            }),
-            changed: Condvar::new(),
-        });
+        Self::start_target(
+            wake,
+            OutputTarget::Stream(Box::new(writer)),
+            OutputLimits::default(),
+        )
+    }
+
+    fn start_target(
+        wake: SyncSender<ControlEvent>,
+        target: OutputTarget,
+        limits: OutputLimits,
+    ) -> Result<(Self, thread::JoinHandle<()>), String> {
+        let shared = Arc::new(OutputShared::new(limits));
         let bus = Self {
             shared: Arc::clone(&shared),
             wake: wake.clone(),
         };
         let thread = thread::Builder::new()
             .name("replay-output-writer".to_owned())
-            .spawn(move || output_writer(shared, writer, wake))
+            .spawn(move || output_writer(shared, target, wake))
             .map_err(|error| format!("cannot start replay output writer: {error}"))?;
         Ok((bus, thread))
     }
@@ -66,7 +178,8 @@ impl OutputBus {
         self.wake.clone()
     }
 
-    pub(super) fn send_control(&self, packet: &[u8]) -> Result<(), String> {
+    pub(super) fn send_control<P: IntoControlPacket>(&self, packet: P) -> Result<(), String> {
+        let packet = packet.into_control_packet();
         let mut state = self
             .shared
             .state
@@ -78,10 +191,16 @@ impl OutputBus {
         if state.closed {
             return Err("protocol output is closed".to_owned());
         }
-        if state.control.len() >= OUTPUT_QUEUE_LIMIT {
+        if state.control.len() >= self.shared.limits.control_count_limit {
             return Err("protocol control output queue is full".to_owned());
         }
-        state.control.push_back(packet.to_vec());
+        if state.control_bytes.saturating_add(packet.len()) > self.shared.limits.control_byte_limit
+        {
+            return Err("protocol control output byte limit exceeded".to_owned());
+        }
+        state.control_bytes = state.control_bytes.saturating_add(packet.len());
+        state.control.push_back(packet);
+        drop(state);
         self.shared.changed.notify_one();
         Ok(())
     }
@@ -102,6 +221,7 @@ impl OutputBus {
             state.dropped_frames = state.dropped_frames.saturating_add(1);
         }
         state.frame = Some(packet);
+        drop(state);
         self.shared.changed.notify_one();
         Ok(())
     }
@@ -119,6 +239,7 @@ impl OutputBus {
             return Err("protocol output is closed".to_owned());
         }
         state.piezo = Some(packet);
+        drop(state);
         self.shared.changed.notify_one();
         Ok(())
     }
@@ -141,7 +262,11 @@ impl OutputBus {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.closed = true;
-        self.shared.changed.notify_one();
+        state
+            .drain_deadline
+            .get_or_insert_with(|| Instant::now() + self.shared.limits.drain_timeout);
+        drop(state);
+        self.shared.changed.notify_all();
     }
 
     pub(super) fn failed(&self) -> Option<String> {
@@ -162,60 +287,365 @@ impl OutputBus {
     }
 }
 
+impl Clone for OutputBus {
+    fn clone(&self) -> Self {
+        self.shared.owners.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared: Arc::clone(&self.shared),
+            wake: self.wake.clone(),
+        }
+    }
+}
+
 impl Drop for OutputBus {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.shared) == 1 {
+        if self.shared.owners.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.close();
         }
     }
 }
 
-fn output_writer<W: Write>(
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn stalled_output() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "protocol output stalled")
+}
+
+fn write_fd_packet(
+    fd: RawFd,
+    packet: &[u8],
+    shared: &OutputShared,
+    initial_deadline: Instant,
+) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < packet.len() {
+        let deadline = shared.write_deadline(initial_deadline);
+        if Instant::now() >= deadline {
+            return Err(stalled_output());
+        }
+        let written =
+            unsafe { libc::write(fd, packet[offset..].as_ptr().cast(), packet.len() - offset) };
+        if written > 0 {
+            offset += written as usize;
+            continue;
+        }
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "protocol output wrote no bytes",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() != io::ErrorKind::WouldBlock {
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(stalled_output());
+        }
+        let mut descriptor = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().clamp(1, 100) as i32;
+        if unsafe { libc::poll(&mut descriptor, 1, timeout_ms) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_output_writer(shared: &OutputShared, target: &mut OutputTarget) -> io::Result<()> {
+    match target {
+        OutputTarget::Descriptor(fd) => set_nonblocking(*fd)?,
+        #[cfg(test)]
+        OutputTarget::Stream(_) => {}
+    }
+    loop {
+        let Some(packet) = shared.wait_next_packet() else {
+            return Ok(());
+        };
+        let initial_deadline = Instant::now() + shared.limits.stall_timeout;
+        match target {
+            OutputTarget::Descriptor(fd) => {
+                write_fd_packet(*fd, &packet, shared, initial_deadline)?;
+            }
+            #[cfg(test)]
+            OutputTarget::Stream(writer) => {
+                writer.write_all(&packet)?;
+                writer.flush()?;
+            }
+        }
+    }
+}
+
+fn output_writer(
     shared: Arc<OutputShared>,
-    mut output: W,
+    mut target: OutputTarget,
     wake: SyncSender<ControlEvent>,
 ) {
-    loop {
-        let packet = {
+    if let Err(error) = run_output_writer(&shared, &mut target) {
+        let failure = format!("protocol output failed: {error}");
+        let recorded = {
             let mut state = shared
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            loop {
-                if let Some(packet) = state.control.pop_front() {
-                    break Some(packet);
-                }
-                if let Some(packet) = state.frame.take() {
-                    break Some(packet);
-                }
-                if let Some(packet) = state.piezo.take() {
-                    break Some(packet);
-                }
-                if state.closed {
-                    break None;
-                }
-                state = shared
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-            }
+            let recorded = state.failed.get_or_insert_with(|| failure.clone()).clone();
+            state.closed = true;
+            state.control.clear();
+            state.control_bytes = 0;
+            state.frame = None;
+            state.piezo = None;
+            shared.changed.notify_all();
+            recorded
         };
-        let Some(packet) = packet else {
-            return;
-        };
-        if let Err(error) = output.write_all(&packet).and_then(|_| output.flush()) {
-            let failure = format!("protocol output failed: {error}");
-            {
-                let mut state = shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state.failed = Some(failure.clone());
-                state.closed = true;
-                shared.changed.notify_all();
-            }
-            let _ = wake.send(ControlEvent::OutputFailed(failure));
-            return;
+        let _ = wake.try_send(ControlEvent::OutputFailed(recorded));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Write,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+        sync::mpsc,
+        thread,
+    };
+
+    use super::*;
+
+    struct CollectingWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for CollectingWriter {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buffer);
+            Ok(buffer.len())
         }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn queue_test_bus(limits: OutputLimits) -> (OutputBus, mpsc::Receiver<ControlEvent>) {
+        let (wake, receiver) = mpsc::sync_channel(4);
+        let bus = OutputBus {
+            shared: Arc::new(OutputShared::new(limits)),
+            wake,
+        };
+        (bus, receiver)
+    }
+
+    fn full_pipe() -> (OwnedFd, OwnedFd) {
+        let mut descriptors = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+        let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+        set_nonblocking(writer.as_raw_fd()).expect("nonblocking pipe writer");
+        let payload = [0_u8; 64 * 1024];
+        loop {
+            let written =
+                unsafe { libc::write(writer.as_raw_fd(), payload.as_ptr().cast(), payload.len()) };
+            if written < 0 {
+                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                break;
+            }
+            assert!(written > 0);
+        }
+        (reader, writer)
+    }
+
+    #[test]
+    fn control_queue_bounds_count_bytes_and_closed_state() {
+        let (bus, _receiver) = queue_test_bus(OutputLimits {
+            control_count_limit: 2,
+            control_byte_limit: 1024,
+            ..OutputLimits::default()
+        });
+        bus.send_control(b"a".as_slice()).expect("first packet");
+        bus.send_control(vec![b'b', b'c']).expect("second packet");
+        assert_eq!(
+            bus.send_control(b"d".as_slice()).unwrap_err(),
+            "protocol control output queue is full"
+        );
+
+        let (byte_bus, _byte_receiver) = queue_test_bus(OutputLimits {
+            control_count_limit: 8,
+            control_byte_limit: 4,
+            ..OutputLimits::default()
+        });
+        byte_bus
+            .send_control(vec![1_u8, 2, 3])
+            .expect("byte packet");
+        assert_eq!(
+            byte_bus.send_control(vec![4_u8, 5]).unwrap_err(),
+            "protocol control output byte limit exceeded"
+        );
+        byte_bus.close();
+        assert_eq!(
+            byte_bus.send_control(vec![6_u8]).unwrap_err(),
+            "protocol output is closed"
+        );
+    }
+
+    #[test]
+    fn stalled_descriptor_output_fails_within_deadline_and_wakes_worker() {
+        let (_reader, writer) = full_pipe();
+        let (wake_sender, wake_receiver) = mpsc::sync_channel(4);
+        let limits = OutputLimits {
+            stall_timeout: Duration::from_millis(25),
+            drain_timeout: Duration::from_secs(2),
+            ..OutputLimits::default()
+        };
+        let (bus, writer_thread) = OutputBus::start_target(
+            wake_sender,
+            OutputTarget::Descriptor(writer.as_raw_fd()),
+            limits,
+        )
+        .expect("output writer");
+        bus.send_control(vec![1_u8, 2, 3, 4])
+            .expect("queued packet");
+        let event = wake_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("output failure wake");
+        let ControlEvent::OutputFailed(message) = event else {
+            panic!("expected output failure, got {event:?}");
+        };
+        assert!(message.contains("stalled"), "unexpected failure: {message}");
+        assert_eq!(bus.failed().as_deref(), Some(message.as_str()));
+        let send_error = bus
+            .send_control(vec![5_u8])
+            .expect_err("failed output must reject packets");
+        assert!(send_error.contains("stalled"));
+        writer_thread.join().expect("writer thread");
+    }
+
+    #[test]
+    fn closing_output_cancels_a_stalled_writer_within_drain_timeout() {
+        let (_reader, writer) = full_pipe();
+        let (wake_sender, wake_receiver) = mpsc::sync_channel(4);
+        let limits = OutputLimits {
+            stall_timeout: Duration::from_secs(5),
+            drain_timeout: Duration::from_millis(25),
+            ..OutputLimits::default()
+        };
+        let (bus, writer_thread) = OutputBus::start_target(
+            wake_sender,
+            OutputTarget::Descriptor(writer.as_raw_fd()),
+            limits,
+        )
+        .expect("output writer");
+        bus.send_control(vec![1_u8, 2, 3]).expect("queued packet");
+        let closed_at = Instant::now();
+        bus.close();
+        let event = wake_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled output failure");
+        let ControlEvent::OutputFailed(message) = event else {
+            panic!("expected output failure, got {event:?}");
+        };
+        assert!(
+            closed_at.elapsed() < Duration::from_secs(1),
+            "close did not cancel stalled write promptly"
+        );
+        assert!(message.contains("stalled"), "unexpected failure: {message}");
+        writer_thread.join().expect("writer thread");
+    }
+
+    #[test]
+    fn stream_output_preserves_control_packet_order_and_framing() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (wake_sender, _wake_receiver) = mpsc::sync_channel(4);
+        let (bus, writer_thread) =
+            OutputBus::start_with(wake_sender, CollectingWriter(Arc::clone(&bytes)))
+                .expect("output writer");
+        bus.send_control(vec![1_u8, 2, 3]).expect("first packet");
+        bus.send_control(b"hello".as_slice())
+            .expect("second packet");
+        bus.close();
+        writer_thread.join().expect("writer thread");
+        assert_eq!(
+            &*bytes.lock().expect("collected bytes"),
+            b"\x01\x02\x03hello"
+        );
+    }
+
+    #[test]
+    fn dropping_last_bus_handle_drains_and_joins_writer() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (wake_sender, _wake_receiver) = mpsc::sync_channel(4);
+        let (bus, writer_thread) =
+            OutputBus::start_with(wake_sender, CollectingWriter(Arc::clone(&bytes)))
+                .expect("output writer");
+        let clone = bus.clone();
+        bus.send_control(vec![7_u8, 8, 9]).expect("queued packet");
+        drop(clone);
+        drop(bus);
+        writer_thread.join().expect("writer thread");
+        assert_eq!(&*bytes.lock().expect("collected bytes"), &[7_u8, 8, 9]);
+    }
+
+    #[test]
+    fn descriptor_writer_preserves_large_packet_across_partial_writes() {
+        let mut descriptors = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(descriptors.as_mut_ptr()) }, 0);
+        let reader = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+        let writer = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+        let expected = (0..256 * 1024)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let expected_read = expected.clone();
+        let reader_thread = thread::spawn(move || {
+            let mut received = vec![0_u8; expected_read.len()];
+            let mut offset = 0;
+            while offset < received.len() {
+                let read = unsafe {
+                    libc::read(
+                        reader.as_raw_fd(),
+                        received[offset..].as_mut_ptr().cast(),
+                        received.len() - offset,
+                    )
+                };
+                if read > 0 {
+                    offset += read as usize;
+                    continue;
+                }
+                let error = io::Error::last_os_error();
+                if read < 0 && error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("pipe read ended before the full packet: {error}");
+            }
+            received
+        });
+        let (wake_sender, _wake_receiver) = mpsc::sync_channel(4);
+        let (bus, writer_thread) = OutputBus::start_target(
+            wake_sender,
+            OutputTarget::Descriptor(writer.as_raw_fd()),
+            OutputLimits::default(),
+        )
+        .expect("output writer");
+        bus.send_control(expected.clone()).expect("large packet");
+        bus.close();
+        writer_thread.join().expect("writer thread");
+        let received = reader_thread.join().expect("reader thread");
+        assert_eq!(received, expected);
     }
 }
