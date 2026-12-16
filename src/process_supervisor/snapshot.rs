@@ -49,27 +49,74 @@ pub struct PreviewFrame {
     pub sensor_height: u32,
 }
 
+const PREVIEW_IMAGE_EDGE_LIMIT: u32 = native_stream_types::MAX_NATIVE_PREVIEW_EDGE;
+const PREVIEW_IMAGE_BYTES_PER_PIXEL: usize = 4;
+const PREVIEW_IMAGE_CHUNK_PIXELS: usize = 1024;
+const PREVIEW_IMAGE_PALETTE: [[u8; 4]; 3] =
+    [[0, 0, 0, 255], [255, 205, 0, 255], [0, 184, 255, 255]];
+
+#[derive(Clone)]
+pub(crate) struct SnapshotSource {
+    inner: Weak<Mutex<Snapshot>>,
+}
+
+impl SnapshotSource {
+    pub(crate) fn is_live(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+
+    pub(crate) fn matches(&self, supervisor: &Supervisor) -> bool {
+        self.inner.as_ptr() == Arc::as_ptr(&supervisor.inner)
+    }
+}
+
+impl Supervisor {
+    pub(crate) fn snapshot_source(&self) -> SnapshotSource {
+        SnapshotSource {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+}
+
 impl PreviewFrame {
     pub(super) fn make_image(
         pixels: &[u8],
         width: u32,
         height: u32,
     ) -> Option<(Arc<gpui::RenderImage>, u64, u64)> {
-        const PALETTE: [[u8; 4]; 3] = [[0, 0, 0, 255], [255, 205, 0, 255], [0, 184, 255, 255]];
-        let mut bgra = vec![0; pixels.len() * 4];
+        if width == 0
+            || height == 0
+            || width > PREVIEW_IMAGE_EDGE_LIMIT
+            || height > PREVIEW_IMAGE_EDGE_LIMIT
+        {
+            return None;
+        }
+        let expected = (width as usize).checked_mul(height as usize)?;
+        if pixels.len() != expected {
+            return None;
+        }
+        let mut bgra = Vec::with_capacity(expected.checked_mul(PREVIEW_IMAGE_BYTES_PER_PIXEL)?);
+        let mut chunk = [0u8; PREVIEW_IMAGE_BYTES_PER_PIXEL * PREVIEW_IMAGE_CHUNK_PIXELS];
         let mut positive_count = 0u64;
         let mut negative_count = 0u64;
-        for (pixel, target) in pixels.iter().zip(bgra.as_chunks_mut::<4>().0.iter_mut()) {
-            match pixel {
-                1 => positive_count += 1,
-                2 => negative_count += 1,
-                _ => {}
+        for block in pixels.chunks(PREVIEW_IMAGE_CHUNK_PIXELS) {
+            let mut written = 0;
+            for pixel in block {
+                let color = match pixel {
+                    1 => {
+                        positive_count += 1;
+                        PREVIEW_IMAGE_PALETTE[1]
+                    }
+                    2 => {
+                        negative_count += 1;
+                        PREVIEW_IMAGE_PALETTE[2]
+                    }
+                    _ => PREVIEW_IMAGE_PALETTE[0],
+                };
+                chunk[written..written + PREVIEW_IMAGE_BYTES_PER_PIXEL].copy_from_slice(&color);
+                written += PREVIEW_IMAGE_BYTES_PER_PIXEL;
             }
-            let color = PALETTE
-                .get(usize::from(*pixel))
-                .copied()
-                .unwrap_or([0, 0, 0, 255]);
-            target.copy_from_slice(&color);
+            bgra.extend_from_slice(&chunk[..written]);
         }
         let buffer = image::RgbaImage::from_raw(width, height, bgra)?;
         Some((
@@ -579,4 +626,54 @@ pub fn fail_pending_configuration(
     snapshot.pending_camera_reopen = false;
     snapshot.configuration_error = Some(error.to_owned());
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_image_conversion_preserves_palette_counts_and_rejects_invalid_bounds() {
+        let pixels = [0, 1, 2, 1, 255, 0, 2, 1];
+        let (image, positive_count, negative_count) =
+            PreviewFrame::make_image(&pixels, 4, 2).expect("valid preview image");
+        assert_eq!((positive_count, negative_count), (3, 2));
+        let bytes = image.as_bytes(0).expect("rendered image frame");
+        assert_eq!(bytes.len(), pixels.len() * 4);
+        assert_eq!(&bytes[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&bytes[4..8], &[255, 205, 0, 255]);
+        assert_eq!(&bytes[8..12], &[0, 184, 255, 255]);
+        assert_eq!(&bytes[16..20], &[0, 0, 0, 255]);
+        assert_eq!(image.size(0).width.0, 4);
+        assert_eq!(image.size(0).height.0, 2);
+        assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
+        assert!(PreviewFrame::make_image(&[], 0, 1).is_none());
+        assert!(PreviewFrame::make_image(&[], 1, 0).is_none());
+        assert!(
+            PreviewFrame::make_image(
+                &vec![0; PREVIEW_IMAGE_EDGE_LIMIT as usize + 1],
+                PREVIEW_IMAGE_EDGE_LIMIT + 1,
+                1
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn snapshot_source_tracks_supervisor_identity_through_clones_and_drop() {
+        let supervisor = Supervisor::new();
+        let source = supervisor.snapshot_source();
+        let clone = supervisor.clone();
+        let other = Supervisor::new();
+        assert!(source.matches(&supervisor));
+        assert!(source.matches(&clone));
+        assert!(!source.matches(&other));
+        drop(supervisor);
+        assert!(source.is_live());
+        drop(clone);
+        assert!(!source.is_live());
+        assert!(!source.matches(&other));
+        let replacement = Supervisor::new();
+        assert!(!source.matches(&replacement));
+    }
 }

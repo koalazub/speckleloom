@@ -5,6 +5,7 @@ use native_stream_types::NativeBatch;
 mod backend;
 mod cpu_accumulator;
 mod error;
+mod frame_buffer;
 mod metal_accumulator;
 mod metal_ffi;
 mod model;
@@ -12,10 +13,12 @@ mod slot;
 
 pub use backend::{AccumulatorFallbackReason, PreviewAccumulatorState};
 pub use error::{MetalError, PreviewAllocation, PreviewError};
+pub use frame_buffer::PreviewFrameBuffer;
 pub use native_stream_types::NativePreviewFrame;
 pub use slot::{LatestSlot, LatestSlotCounters, RetainedBytes};
 
 use backend::PreviewBackend;
+use frame_buffer::PreviewFrameMetadata;
 use model::PreviewModel;
 
 #[cfg(test)]
@@ -158,18 +161,9 @@ impl NativePreview {
     }
 
     pub fn frame(&mut self) -> Result<NativePreviewFrame, PreviewError> {
-        let (last_batch, sequence) = self.model.frame_context()?;
-        let cells = self.model.geometry().cells()?;
         let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(cells)
-            .map_err(|error| PreviewError::AllocationFailed {
-                resource: PreviewAllocation::FramePixels,
-                detail: error.to_string(),
-            })?;
-        pixels.resize(cells, 0);
-        self.backend.render(&self.model, &mut pixels)?;
-        let frame = NativePreviewFrame {
+        let (last_batch, sequence) = self.render_frame_pixels(&mut pixels)?;
+        Ok(NativePreviewFrame {
             sequence,
             width: self.model.width(),
             height: self.model.height(),
@@ -178,18 +172,52 @@ impl NativePreview {
             sensor_clock_us: last_batch.sensor_clock_us,
             received_at: last_batch.received_at,
             pixels,
-        };
+        })
+    }
+
+    pub fn render_into<'a>(
+        &mut self,
+        buffer: &'a mut PreviewFrameBuffer,
+    ) -> Result<&'a NativePreviewFrame, PreviewError> {
+        let (last_batch, sequence) = self.render_frame_pixels(buffer.pixels_mut())?;
+        buffer.commit(PreviewFrameMetadata {
+            sequence,
+            width: self.model.width(),
+            height: self.model.height(),
+            sensor_width: self.model.sensor_width(),
+            sensor_height: self.model.sensor_height(),
+            sensor_clock_us: last_batch.sensor_clock_us,
+            received_at: last_batch.received_at,
+        });
+        Ok(buffer.frame())
+    }
+
+    fn render_frame_pixels(
+        &mut self,
+        pixels: &mut Vec<u8>,
+    ) -> Result<(model::LastBatch, u64), PreviewError> {
+        let (last_batch, sequence) = self.model.frame_context()?;
+        let cells = self.model.geometry().cells()?;
+        self.ensure_frame_memory(pixels.capacity().max(cells))?;
+        prepare_frame_pixels(pixels, cells)?;
+        self.ensure_frame_memory(pixels.capacity())?;
+        self.backend.render(&self.model, pixels.as_mut_slice())?;
+        let pixel_bytes = pixels.len();
+        self.model.commit_frame(sequence, pixel_bytes);
+        Ok((last_batch, sequence))
+    }
+
+    fn ensure_frame_memory(&self, pixel_capacity: usize) -> Result<(), PreviewError> {
+        let frame_bytes = size_of::<NativePreviewFrame>().saturating_add(pixel_capacity);
         if self
             .retained_bytes()
             .saturating_add(self.backend.gpu_retained_bytes())
-            .saturating_add(frame.retained_bytes())
+            .saturating_add(frame_bytes)
             > self.model.memory_limit_bytes()
         {
             return Err(PreviewError::FrameMemoryExceeded);
         }
-        let pixel_bytes = frame.pixels.len();
-        self.model.commit_frame(sequence, pixel_bytes);
-        Ok(frame)
+        Ok(())
     }
 
     pub fn reset(&mut self) -> Result<(), PreviewError> {
@@ -248,6 +276,21 @@ impl NativePreview {
     pub(crate) fn metal_accumulator(&self) -> Option<&MetalAccumulator> {
         self.backend.metal_accumulator()
     }
+}
+
+fn prepare_frame_pixels(pixels: &mut Vec<u8>, cells: usize) -> Result<(), PreviewError> {
+    if pixels.len() != cells {
+        if pixels.len() < cells {
+            pixels
+                .try_reserve_exact(cells - pixels.len())
+                .map_err(|error| PreviewError::AllocationFailed {
+                    resource: PreviewAllocation::FramePixels,
+                    detail: error.to_string(),
+                })?;
+        }
+        pixels.resize(cells, 0);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

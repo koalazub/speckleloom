@@ -1,11 +1,111 @@
 use crate::*;
 use gpui::Window;
 
+const MAX_CACHED_PREFERENCES: usize = 2;
+const MAX_CACHED_CAPTURE_SNAPSHOTS: usize = 4;
+
+struct CachedPreferences {
+    source: std::sync::Weak<std::sync::Mutex<settings::Settings>>,
+    revision: u64,
+    settings: std::sync::Arc<settings::Settings>,
+}
+
+struct CachedCaptureSnapshot {
+    source: process_supervisor::SnapshotSource,
+    snapshot: std::sync::Arc<Snapshot>,
+}
+
+thread_local! {
+    static PREFERENCES_CACHE: std::cell::RefCell<Vec<CachedPreferences>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CAPTURE_SNAPSHOTS: std::cell::RefCell<Vec<CachedCaptureSnapshot>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn capture_preferences(
+    preferences: &std::sync::Arc<std::sync::Mutex<settings::Settings>>,
+) -> std::sync::Arc<settings::Settings> {
+    let revision = settings::preferences_revision();
+    let pointer = std::sync::Arc::as_ptr(preferences);
+    PREFERENCES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|entry| entry.source.strong_count() > 0);
+        if let Some(entry) = cache
+            .iter_mut()
+            .find(|entry| entry.source.as_ptr() == pointer)
+        {
+            if entry.revision == revision {
+                return std::sync::Arc::clone(&entry.settings);
+            }
+            let settings = std::sync::Arc::new(
+                preferences
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone(),
+            );
+            entry.revision = revision;
+            entry.settings = std::sync::Arc::clone(&settings);
+            return settings;
+        }
+        let settings = std::sync::Arc::new(
+            preferences
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        );
+        if cache.len() >= MAX_CACHED_PREFERENCES {
+            cache.remove(0);
+        }
+        cache.push(CachedPreferences {
+            source: std::sync::Arc::downgrade(preferences),
+            revision,
+            settings: std::sync::Arc::clone(&settings),
+        });
+        settings
+    })
+}
+
+pub(super) fn store_capture_snapshot(supervisor: &Supervisor, snapshot: std::sync::Arc<Snapshot>) {
+    let source = supervisor.snapshot_source();
+    CAPTURE_SNAPSHOTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|entry| entry.source.is_live() && !entry.source.matches(supervisor));
+        if cache.len() >= MAX_CACHED_CAPTURE_SNAPSHOTS {
+            cache.remove(0);
+        }
+        cache.push(CachedCaptureSnapshot { source, snapshot });
+    });
+}
+
+pub(super) fn forget_capture_snapshot(supervisor: &Supervisor) {
+    CAPTURE_SNAPSHOTS.with(|cache| {
+        cache
+            .borrow_mut()
+            .retain(|entry| entry.source.is_live() && !entry.source.matches(supervisor));
+    });
+}
+
+fn cached_capture_snapshot(supervisor: &Supervisor) -> Option<std::sync::Arc<Snapshot>> {
+    CAPTURE_SNAPSHOTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.retain(|entry| entry.source.is_live());
+        cache
+            .iter()
+            .find(|entry| entry.source.matches(supervisor))
+            .map(|entry| std::sync::Arc::clone(&entry.snapshot))
+    })
+}
+
+fn capture_snapshot(supervisor: &Supervisor) -> std::sync::Arc<Snapshot> {
+    cached_capture_snapshot(supervisor)
+        .unwrap_or_else(|| std::sync::Arc::new(supervisor.snapshot()))
+}
+
 pub(crate) struct CaptureViewModel {
     pub(crate) palette: ui_design::Palette,
     pub(crate) layout: ui_design::ShellLayout,
-    pub(crate) snapshot: Snapshot,
-    pub(crate) preferences: settings::Settings,
+    pub(crate) snapshot: std::sync::Arc<Snapshot>,
+    pub(crate) preferences: std::sync::Arc<settings::Settings>,
     pub(crate) developer_mode: bool,
     pub(crate) recording_phase: Option<capture_protocol::wire::RecordingPhase>,
     pub(crate) recording_live: bool,
@@ -22,7 +122,7 @@ impl CaptureViewModel {
         let palette = ui_design::Palette::for_appearance(window.appearance());
         let viewport = window.viewport_size();
         let layout = ui_design::shell_layout(viewport.width.into(), viewport.height.into());
-        let snapshot = capture.supervisor.snapshot();
+        let snapshot = capture_snapshot(&capture.supervisor);
         let sensor_clock_us = snapshot
             .diagnostics
             .as_ref()
@@ -56,11 +156,7 @@ impl CaptureViewModel {
             snapshot.phase,
             Phase::Starting | Phase::Running | Phase::Stopping
         );
-        let preferences = capture
-            .preferences
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let preferences = capture_preferences(&capture.preferences);
         let developer_mode = preferences.developer_mode();
         let fit_to_window = preferences.fit_to_window();
         let output_folder_name = preferences
@@ -83,5 +179,81 @@ impl CaptureViewModel {
             fit_to_window,
             output_folder_name,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::core::prelude::v1::test;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn preferences_cache_reuses_shared_settings_until_revision_changes() {
+        let preferences = Arc::new(Mutex::new(settings::Settings::default()));
+        let first = capture_preferences(&preferences);
+        let second = capture_preferences(&preferences);
+        assert!(Arc::ptr_eq(&first, &second));
+        let changed = preferences
+            .lock()
+            .unwrap()
+            .changed(settings::SettingsChanges {
+                developer_mode: Some(!first.developer_mode()),
+                ..Default::default()
+            })
+            .unwrap();
+        *preferences.lock().unwrap() = changed;
+        let third = capture_preferences(&preferences);
+        assert!(!Arc::ptr_eq(&second, &third));
+        assert_eq!(third.developer_mode(), !second.developer_mode());
+        let fourth = capture_preferences(&preferences);
+        assert!(Arc::ptr_eq(&third, &fourth));
+    }
+
+    #[test]
+    fn capture_snapshot_cache_reuses_arc_and_prunes_dropped_supervisors() {
+        let supervisor = Supervisor::new();
+        let snapshot = Arc::new(Snapshot {
+            message: "fixture".into(),
+            ..Snapshot::default()
+        });
+        store_capture_snapshot(&supervisor, Arc::clone(&snapshot));
+        let cached = cached_capture_snapshot(&supervisor).expect("cached snapshot");
+        assert!(Arc::ptr_eq(&cached, &snapshot));
+        let replacement = Arc::new(Snapshot {
+            message: "replacement".into(),
+            ..Snapshot::default()
+        });
+        store_capture_snapshot(&supervisor, Arc::clone(&replacement));
+        assert!(Arc::ptr_eq(
+            &cached_capture_snapshot(&supervisor).unwrap(),
+            &replacement
+        ));
+        let other = Supervisor::new();
+        assert!(cached_capture_snapshot(&other).is_none());
+        drop(supervisor);
+        forget_capture_snapshot(&other);
+        assert!(cached_capture_snapshot(&other).is_none());
+    }
+
+    #[test]
+    fn capture_snapshot_prefers_the_applied_view_snapshot_and_falls_back_when_forgotten() {
+        let supervisor = Supervisor::new();
+        let applied = Arc::new(Snapshot {
+            message: "applied".into(),
+            ..Snapshot::default()
+        });
+        store_capture_snapshot(&supervisor, Arc::clone(&applied));
+        let pending = Snapshot {
+            message: "pending".into(),
+            ..Snapshot::default()
+        };
+        let _control = supervisor.install_test_control_channel(pending.clone());
+        assert_eq!(supervisor.snapshot().message, "pending");
+        assert!(Arc::ptr_eq(&capture_snapshot(&supervisor), &applied));
+        forget_capture_snapshot(&supervisor);
+        let fresh = capture_snapshot(&supervisor);
+        assert_eq!(fresh.message, pending.message);
+        assert!(!Arc::ptr_eq(&fresh, &applied));
     }
 }

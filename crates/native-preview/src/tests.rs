@@ -1012,6 +1012,160 @@ fn metal_accumulation_matches_cpu_for_sensor_coordinate_downscaling() {
 }
 
 #[test]
+fn reusable_frame_buffer_preserves_sequence_pixels_and_allocation() {
+    let mut preview = full_preview_with(PreviewAccumulator::Cpu, 1_280, 720, 10);
+    let mut buffer = PreviewFrameBuffer::default();
+    preview
+        .update(&batch(
+            vec![
+                event(5, 0, 0, true),
+                event(6, 1_279, 719, false),
+                event(7, 640, 360, true),
+            ],
+            7,
+        ))
+        .unwrap();
+    let (first_pointer, first_capacity, first_retained, first_pixel_bytes) = {
+        let first = preview.render_into(&mut buffer).unwrap();
+        assert_eq!(first.sequence, 1);
+        assert_eq!(first.pixels.len(), 1_280 * 720);
+        assert_eq!(first.pixels[0], 1);
+        assert_eq!(first.pixels[719 * 1_280 + 1_279], 2);
+        assert_eq!(first.pixels[360 * 1_280 + 640], 1);
+        (
+            first.pixels.as_ptr(),
+            first.pixels.capacity(),
+            first.retained_bytes(),
+            preview.stats().frame_pixel_bytes_built,
+        )
+    };
+    assert_eq!(buffer.retained_bytes(), first_retained);
+
+    preview
+        .update(&batch(vec![event(20_000, 0, 0, false)], 20_000))
+        .unwrap();
+    {
+        let second = preview.render_into(&mut buffer).unwrap();
+        assert_eq!(second.sequence, 2);
+        assert_eq!(second.pixels.as_ptr(), first_pointer);
+        assert_eq!(second.pixels.capacity(), first_capacity);
+        assert_eq!(second.pixels[0], 2);
+        assert_eq!(second.pixels[719 * 1_280 + 1_279], 0);
+        assert_eq!(second.pixels[360 * 1_280 + 640], 0);
+        assert_eq!(second.sensor_clock_us, 20_000);
+    }
+    assert_eq!(
+        preview.stats().frame_pixel_bytes_built,
+        first_pixel_bytes + (1_280 * 720) as u64
+    );
+    assert!(preview.retained_bytes() + buffer.retained_bytes() <= MAX_PREVIEW_MEMORY_BYTES);
+
+    preview.reset().unwrap();
+    assert!(matches!(
+        preview.render_into(&mut buffer),
+        Err(PreviewError::NoBatch)
+    ));
+    assert_eq!(buffer.frame().sequence, 2);
+    preview
+        .update(&batch(vec![event(40_000, 0, 0, true)], 40_000))
+        .unwrap();
+    {
+        let third = preview.render_into(&mut buffer).unwrap();
+        assert_eq!(third.sequence, 3);
+        assert_eq!(third.pixels.as_ptr(), first_pointer);
+        assert_eq!(third.pixels.capacity(), first_capacity);
+        assert_eq!(third.pixels[0], 1);
+    }
+}
+
+#[test]
+fn reusable_frame_buffer_matches_one_shot_frames_for_cpu_and_metal() {
+    for accumulator in [PreviewAccumulator::Cpu, PreviewAccumulator::Metal] {
+        let mut one_shot = full_preview_with(accumulator, 32, 18, 10);
+        let mut reused = full_preview_with(accumulator, 32, 18, 10);
+        let mut buffer = PreviewFrameBuffer::new();
+        if accumulator == PreviewAccumulator::Metal {
+            assert_metal_or_fallback(&reused);
+        }
+        for round in 0..4_u64 {
+            let input = batch(
+                vec![
+                    event(round * 2_000 + 10, (round * 7) as u16 % 32, 3, true),
+                    event(round * 2_000 + 20, 31 - (round * 5) as u16 % 32, 17, false),
+                ],
+                round * 2_000 + 20,
+            );
+            one_shot.update(&input).unwrap();
+            reused.update(&input).unwrap();
+            let expected = one_shot.frame().unwrap();
+            {
+                let actual = reused.render_into(&mut buffer).unwrap();
+                assert_eq!(actual.sequence, expected.sequence);
+                assert_eq!(actual.width, expected.width);
+                assert_eq!(actual.height, expected.height);
+                assert_eq!(actual.sensor_width, expected.sensor_width);
+                assert_eq!(actual.sensor_height, expected.sensor_height);
+                assert_eq!(actual.sensor_clock_us, expected.sensor_clock_us);
+                assert_eq!(actual.received_at, expected.received_at);
+                assert_eq!(actual.pixels, expected.pixels);
+            }
+        }
+        assert_eq!(reused.stats().frames_built, one_shot.stats().frames_built);
+        assert_eq!(
+            reused.stats().frame_pixel_bytes_built,
+            one_shot.stats().frame_pixel_bytes_built
+        );
+    }
+}
+
+#[test]
+fn reusable_frame_buffer_enforces_memory_bound_and_rejects_oversized_buffer() {
+    let config = PreviewConfig {
+        resolution: PreviewResolution::Sensor,
+        accumulator: PreviewAccumulator::Cpu,
+        memory_limit_bytes: 16 * 1024,
+    };
+    let mut preview = NativePreview::new_with_config(4, 4, 10, config).unwrap();
+    preview.update(&batch(Vec::new(), 0)).unwrap();
+    let mut oversized = PreviewFrameBuffer::with_pixels_for_test(Vec::with_capacity(32 * 1024));
+    assert!(matches!(
+        preview.render_into(&mut oversized),
+        Err(PreviewError::FrameMemoryExceeded)
+    ));
+    assert_eq!(preview.stats().frames_built, 0);
+    assert_eq!(preview.stats().frame_pixel_bytes_built, 0);
+    assert_eq!(oversized.frame().sequence, 0);
+    assert!(oversized.frame().pixels.is_empty());
+
+    let mut bounded = PreviewFrameBuffer::new();
+    {
+        let frame = preview.render_into(&mut bounded).unwrap();
+        assert_eq!(frame.sequence, 1);
+    }
+    assert_eq!(preview.stats().frames_built, 1);
+    assert!(preview.retained_bytes() + bounded.retained_bytes() <= 16 * 1024);
+}
+
+#[test]
+fn reusable_frame_buffer_preserves_failed_backend_error_without_committing() {
+    let mut preview = NativePreview::new(2, 2, 10).unwrap();
+    let mut buffer = PreviewFrameBuffer::new();
+    preview
+        .update(&batch(vec![event(5, 1, 1, true)], 5))
+        .unwrap();
+    assert_eq!(preview.render_into(&mut buffer).unwrap().sequence, 1);
+    let failure = PreviewError::Metal(MetalError::ClearFailed);
+    preview.backend = crate::backend::PreviewBackend::Failed(failure.clone());
+    assert!(matches!(
+        preview.render_into(&mut buffer),
+        Err(error) if error == failure
+    ));
+    assert!(matches!(preview.frame(), Err(error) if error == failure));
+    assert_eq!(buffer.frame().sequence, 1);
+    assert_eq!(preview.stats().frames_built, 1);
+}
+
+#[test]
 fn gpu_buffer_budget_shortfall_selects_cpu_fallback() {
     let config = PreviewConfig {
         resolution: PreviewResolution::LongestEdge(WIRE_PREVIEW_MAX_EDGE),

@@ -10,12 +10,21 @@ where
     T: 'static,
 {
     cx.spawn(async move |this, cx| {
+        let capture_consumer =
+            std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::CaptureWindow>();
         while subscription.changed().await {
             let snapshot = supervisor.snapshot();
-            if this
-                .update(cx, |view, cx| update(view, &snapshot, cx))
-                .is_err()
-            {
+            let result = if capture_consumer {
+                let snapshot = std::sync::Arc::new(snapshot);
+                super::model::store_capture_snapshot(&supervisor, std::sync::Arc::clone(&snapshot));
+                this.update(cx, |view, cx| update(view, &snapshot, cx))
+            } else {
+                this.update(cx, |view, cx| update(view, &snapshot, cx))
+            };
+            if result.is_err() {
+                if capture_consumer {
+                    super::model::forget_capture_snapshot(&supervisor);
+                }
                 break;
             }
             if runtime_probe::enabled() {
