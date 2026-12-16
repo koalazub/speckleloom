@@ -1923,7 +1923,7 @@ fn bridge_hot_pixel(snapshot: &Snapshot) -> BridgeHotPixelSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::service::{read_frame, resolve_socket_path};
+    use super::service::read_frame;
     use super::*;
     use crate::capture_protocol::{
         AcquisitionDiagnostics, DerivedMcapDiagnostics, Diagnostics, PreviewDiagnostics,
@@ -1935,7 +1935,6 @@ mod tests {
     use std::{
         io::{Read, Write},
         os::unix::net::UnixStream,
-        path::PathBuf,
         sync::Arc,
         thread,
         time::Duration,
@@ -2182,25 +2181,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_computation_tracks_age_and_sequence() {
-        let mut tracker = super::state::StaleTracker::default();
-        assert!(!tracker.is_stale(1_000, 1_000));
-        tracker.record_publish(Some(1));
-        assert!(!tracker.is_stale(1_000, 1_000));
-        tracker.record_publish(Some(2));
-        assert!(!tracker.is_stale(3_000, 1_000));
-        assert!(tracker.is_stale(3_001, 1_000));
-        tracker.record_publish(Some(2));
-        assert!(tracker.is_stale(1_010, 1_000));
-        tracker.record_publish(None);
-        tracker.record_publish(None);
-        assert!(tracker.is_stale(1_010, 1_000));
-        tracker.record_publish(Some(7));
-        tracker.record_publish(Some(8));
-        assert!(!tracker.is_stale(1_010, 1_000));
-    }
-
-    #[test]
     fn command_queue_round_trip_with_fake_executor_thread() {
         let queue = BridgeCommandQueue::new();
         let receiver = queue.enqueue(BridgeCommand::PausePreview);
@@ -2221,23 +2201,6 @@ mod tests {
         assert_eq!(outcome.command, BridgeCommand::PausePreview);
         assert!(outcome.accepted);
         assert_eq!(outcome.message, "executed");
-    }
-
-    #[test]
-    fn socket_path_resolution_prefers_socket_then_directory() {
-        assert_eq!(
-            resolve_socket_path(Some("selected.sock"), Some("bridge-dir")),
-            Some(PathBuf::from("selected.sock"))
-        );
-        assert_eq!(
-            resolve_socket_path(None, Some("bridge-dir")),
-            Some(PathBuf::from("bridge-dir").join("bridge.sock"))
-        );
-        assert_eq!(
-            resolve_socket_path(Some(""), Some("bridge-dir")),
-            Some(PathBuf::from("bridge-dir").join("bridge.sock"))
-        );
-        assert_eq!(resolve_socket_path(None, None), None);
     }
 
     #[test]

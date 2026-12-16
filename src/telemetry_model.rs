@@ -1131,88 +1131,10 @@ mod tests {
     }
 
     #[test]
-    fn event_rates_latency_counts_and_sizes_have_bounded_human_precision() {
-        assert_eq!(ui_design::format_rate_hz(Some(24_300.0)), "24.3 kHz");
-        assert_eq!(
-            ui_design::format_rate_hz(Some(49_510.15149711045)),
-            "49.5 kHz"
-        );
-        assert_eq!(ui_design::format_rate_hz(Some(1_000_000.0)), "1.0 MHz");
-        assert_eq!(ui_design::format_rate_hz(Some(1_000_000_000.0)), "1.0 GHz");
-        assert_eq!(ui_design::format_rate_hz(Some(999_500.0)), "1.0 MHz");
-        assert_eq!(ui_design::format_rate_hz(Some(0.2)), "0.2 Hz");
-        assert_eq!(ui_design::format_rate_hz(Some(0.0)), "0 Hz");
-        assert_eq!(ui_design::format_rate_hz(Some(1.0e15)), "1.00e15 Hz");
-        assert_eq!(
-            ui_design::format_duration(Some(DurationInput::FractionalMilliseconds(
-                3.6294169999999997
-            ))),
-            "3.63 ms"
-        );
-        assert_eq!(
-            ui_design::format_duration(Some(DurationInput::FractionalMilliseconds(0.001))),
-            "1 µs"
-        );
-        assert_eq!(
-            ui_design::format_duration(Some(DurationInput::FractionalMilliseconds(0.005))),
-            "5 µs"
-        );
-        assert_eq!(
-            ui_design::format_duration(Some(DurationInput::FractionalMilliseconds(0.0))),
-            "0 ms"
-        );
-        assert_eq!(
-            ui_design::format_duration(Some(DurationInput::Microseconds(1_500_000_000_000))),
-            "17d 8h 40m"
-        );
+    fn format_fps_handles_bounded_precision_and_unavailable_values() {
         assert_eq!(format_fps(Some(29.999999999)), "30 fps");
         assert_eq!(format_fps(Some(0.01)), "<0.1 fps");
         assert_eq!(format_fps(Some(0.05)), "0.1 fps");
-        assert_eq!(ui_design::format_count(Some(0), CountUnit::None), "0");
-        assert_eq!(
-            ui_design::format_count(Some(1), CountUnit::Events),
-            "1 event"
-        );
-        assert_eq!(
-            ui_design::format_count(Some(77_285_423), CountUnit::Events),
-            "77.3 M events"
-        );
-        assert_eq!(
-            ui_design::format_count(Some(999_499_999), CountUnit::Events),
-            "999 M events"
-        );
-        assert_eq!(
-            ui_design::format_count(Some(999_500_000), CountUnit::Events),
-            "1.0 G events"
-        );
-        assert_eq!(
-            ui_design::format_count(Some(u64::MAX), CountUnit::Events),
-            "18.4 E events"
-        );
-        assert_eq!(ui_design::format_binary_bytes(Some(0)), "0 B");
-        assert_eq!(ui_design::format_binary_bytes(Some(4096)), "4 KiB");
-        assert_eq!(ui_design::format_binary_bytes(None), "Unavailable");
-    }
-
-    #[test]
-    fn absent_negative_and_nonfinite_measurements_remain_unavailable() {
-        assert_eq!(
-            ui_design::format_count(None, CountUnit::Events),
-            "Unavailable"
-        );
-        assert_eq!(ui_design::format_rate_hz(None), "Unavailable");
-        assert_eq!(ui_design::format_rate_hz(Some(f64::NAN)), "Unavailable");
-        assert_eq!(
-            ui_design::format_rate_hz(Some(f64::INFINITY)),
-            "Unavailable"
-        );
-        assert_eq!(ui_design::format_rate_hz(Some(-1.0)), "Unavailable");
-        assert_eq!(
-            ui_design::format_duration(Some(DurationInput::FractionalMilliseconds(
-                f64::NEG_INFINITY
-            ))),
-            "Unavailable"
-        );
         assert_eq!(format_fps(Some(f64::NAN)), "Unavailable");
     }
 

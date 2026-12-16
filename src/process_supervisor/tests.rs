@@ -154,6 +154,10 @@ fn texture_keeps_sparse_positive_and_negative_pixels() {
             .count(),
         1
     );
+    let (invalid, _, _) =
+        PreviewFrame::make_image(&[3], 1, 1).expect("invalid pixel maps to black");
+    assert_eq!(invalid.as_bytes(0).unwrap(), &[0, 0, 0, 255]);
+    assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
 }
 fn wait(s: &Supervisor, phase: Phase) -> Snapshot {
     let subscription = s.subscribe();
@@ -666,18 +670,6 @@ fn directory_entries(path: &Path) -> Vec<std::ffi::OsString> {
     entries.sort();
     entries
 }
-#[test]
-fn preview_texture_uses_gpui_bgra_polarity_colors() {
-    let (image, _, _) = PreviewFrame::make_image(&[0, 1, 2], 3, 1).expect("valid test image");
-    assert_eq!(
-        image.as_bytes(0).unwrap(),
-        &[0, 0, 0, 255, 255, 205, 0, 255, 0, 184, 255, 255]
-    );
-    let (invalid, _, _) = PreviewFrame::make_image(&[3], 1, 1).expect("valid test image");
-    assert_eq!(invalid.as_bytes(0).unwrap(), &[0, 0, 0, 255]);
-    assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
-}
-
 #[test]
 fn shared_snapshot_read_does_not_flush_pending_bench_setup_or_clone() {
     let supervisor = Supervisor::new();

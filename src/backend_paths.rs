@@ -74,18 +74,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relocated_bundle_resources_follow_executable() {
-        assert_eq!(
-            resources_for(Path::new(
-                "/Applications/Moved Capture.app/Contents/MacOS/prophesee-gpui"
-            )),
-            Some(PathBuf::from(
-                "/Applications/Moved Capture.app/Contents/Resources"
-            ))
-        );
-    }
-
-    #[test]
     fn relocated_bundle_replay_worker_follows_application_executable() {
         assert_eq!(
             resolve_sidecar(

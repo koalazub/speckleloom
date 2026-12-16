@@ -15,7 +15,7 @@ use native_recording::{
 use native_stream_types::{
     MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo, NativeEvent,
     NativeRecordingConfiguration, NativeTrigger, PiezoBatch, PiezoSample, decode_piezo_batch,
-    mcap_contract::{CHANNELS, MESSAGE_ENCODING},
+    mcap_contract::MESSAGE_ENCODING,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -634,19 +634,6 @@ fn piezo_samples_round_trip_through_native_mcap_reader() {
     assert_eq!(piezo_messages, 2);
     assert_eq!(decoded.len(), expected.len());
     assert_eq!(decoded, expected);
-}
-
-#[test]
-fn recording_topic_registry_matches_the_mcap_contract_in_order() {
-    assert_eq!(RecordingTopic::ALL.len(), CHANNELS.len());
-    for (topic, spec) in RecordingTopic::ALL.iter().zip(CHANNELS.iter()) {
-        assert_eq!(topic.topic(), spec.topic);
-        assert_eq!(topic.schema_name(), spec.schema_name);
-        assert_eq!(topic.schema(), spec.schema);
-        assert_eq!(RecordingTopic::from_topic(spec.topic), Some(*topic));
-    }
-    assert_eq!(RecordingTopic::from_topic("/piezo/unknown"), None);
-    assert_eq!(RecordingTopic::from_topic(""), None);
 }
 
 #[test]

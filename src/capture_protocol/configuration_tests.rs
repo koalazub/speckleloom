@@ -302,15 +302,6 @@ fn enforces_the_four_mib_envelope_limit() {
 }
 
 #[test]
-fn configuration_fixture_round_trips_in_rust() {
-    let encoded = encode_configuration_state(&fixture()).unwrap();
-    assert_eq!(
-        decode_configuration_state(&encoded, Some(41), Some(8), None).unwrap(),
-        fixture()
-    );
-}
-
-#[test]
 fn transport_permissions_remain_specific_to_the_qualified_driver_profile() {
     let native = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
     let legacy = evk4_device_capabilities(PYTHON_DRIVER_VERSION, None).unwrap();

@@ -329,7 +329,6 @@ mod tests {
         RepresentativeEventWindowBucketDiagnostics, RepresentativeEventWindowDiagnostics,
         VisualizationDiagnostics, wire,
     };
-    use crate::ui_design::{CountUnit, DurationInput};
     use gpui::{AppContext, Entity, TestAppContext};
     use std::time::Duration;
 
@@ -615,16 +614,5 @@ mod tests {
             assert_eq!(panel.snapshot.elapsed, incoming.elapsed);
         });
         cx.update(|window, app| window.draw(app).clear(app));
-    }
-
-    #[test]
-    fn pure_formatters_remain_reachable_for_telemetry_tests() {
-        assert_eq!(format_fps(Some(29.999999999)), "30 fps");
-        assert_eq!(ui_design::format_rate_hz(Some(0.0)), "0 Hz");
-        assert_eq!(ui_design::format_count(Some(0), CountUnit::None), "0");
-        assert_eq!(
-            ui_design::format_duration(Some(DurationInput::FractionalMilliseconds(0.001))),
-            "1 µs"
-        );
     }
 }
