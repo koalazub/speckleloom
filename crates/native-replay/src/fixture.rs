@@ -8,7 +8,10 @@ use std::{
 
 use mcap::records::{MessageHeader, Metadata};
 use mcap::{Attachment, Compression, WriteOptions, Writer};
-use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, PiezoBatch, PiezoSample, encode_piezo_batch};
+use native_stream_types::{
+    MAX_NATIVE_BATCH_EVENTS, PiezoBatch, PiezoSample, SensorGeometry, UINT16_SENSOR_BOUNDS,
+    encode_piezo_batch,
+};
 
 use crate::{
     EVENT_SCHEMA, EVENT_SCHEMA_NAME, EVENT_TOPIC, FRAME_SCHEMA, FRAME_SCHEMA_NAME, FRAME_TOPIC,
@@ -55,7 +58,22 @@ impl Default for FixtureConfig {
 }
 
 impl FixtureConfig {
+    fn geometry(&self) -> NativeReplayResult<SensorGeometry> {
+        SensorGeometry::new_bounded(self.width, self.height, UINT16_SENSOR_BOUNDS).map_err(
+            |error| {
+                NativeReplayError::InvalidOption(format!(
+                    "fixture geometry is outside the uint16 sensor bounds: {error}"
+                ))
+            },
+        )
+    }
+
     pub fn validate(&self) -> NativeReplayResult<()> {
+        let _ = self.geometry()?;
+        self.validate_fields()
+    }
+
+    fn validate_fields(&self) -> NativeReplayResult<()> {
         if self.events == 0 {
             return Err(NativeReplayError::InvalidOption(
                 "fixture event count must be positive".to_owned(),
@@ -69,15 +87,6 @@ impl FixtureConfig {
         if self.trigger_interval_us == 0 {
             return Err(NativeReplayError::InvalidOption(
                 "fixture trigger interval must be positive".to_owned(),
-            ));
-        }
-        if self.width == 0
-            || self.height == 0
-            || self.width > u32::from(u16::MAX)
-            || self.height > u32::from(u16::MAX)
-        {
-            return Err(NativeReplayError::InvalidOption(
-                "fixture geometry is outside the uint16 sensor bounds".to_owned(),
             ));
         }
         if self.chunk_size_bytes == 0 {
@@ -125,7 +134,8 @@ fn write_fixture_inner(
     config: &FixtureConfig,
     piezo_messages: u64,
 ) -> NativeReplayResult<FixtureReport> {
-    config.validate()?;
+    let geometry = config.geometry()?;
+    config.validate_fields()?;
     let options = WriteOptions::new()
         .profile("")
         .library("Prophesee Capture fixture")
@@ -181,8 +191,8 @@ fn write_fixture_inner(
     let mut bench = BTreeMap::new();
     bench.insert("schema_version".to_owned(), "1".to_owned());
     bench.insert("source_kind".to_owned(), "synthetic".to_owned());
-    bench.insert("sensor_width".to_owned(), config.width.to_string());
-    bench.insert("sensor_height".to_owned(), config.height.to_string());
+    bench.insert("sensor_width".to_owned(), geometry.width().to_string());
+    bench.insert("sensor_height".to_owned(), geometry.height().to_string());
     bench.insert("sensor_time_unit".to_owned(), "microseconds".to_owned());
     bench.insert("sensor_time_domain".to_owned(), "sensor_clock".to_owned());
     writer.write_metadata(&Metadata {
@@ -231,13 +241,7 @@ fn write_fixture_inner(
                     )
                 })?;
         }
-        let payload = event_payload(
-            batch_start_us,
-            count,
-            events_written,
-            config.width,
-            config.height,
-        );
+        let payload = event_payload(batch_start_us, count, events_written, geometry);
         write_message(
             &mut writer,
             event_channel,
@@ -274,8 +278,8 @@ fn write_fixture_inner(
     let mut run_stats = BTreeMap::new();
     run_stats.insert("events_total".to_owned(), events_written.to_string());
     run_stats.insert("triggers_total".to_owned(), triggers_written.to_string());
-    run_stats.insert("sensor_width".to_owned(), config.width.to_string());
-    run_stats.insert("sensor_height".to_owned(), config.height.to_string());
+    run_stats.insert("sensor_width".to_owned(), geometry.width().to_string());
+    run_stats.insert("sensor_height".to_owned(), geometry.height().to_string());
     writer.write_metadata(&Metadata {
         name: "run_stats".to_owned(),
         metadata: run_stats,
@@ -323,8 +327,7 @@ fn event_payload(
     base_us: u64,
     count: usize,
     first_ordinal: u64,
-    width: u32,
-    height: u32,
+    geometry: SensorGeometry,
 ) -> Vec<u8> {
     let mut payload = Vec::with_capacity(16 + count * 10);
     payload.extend_from_slice(b"EVB1");
@@ -333,8 +336,8 @@ fn event_payload(
     for ordinal in 0..count {
         let index = first_ordinal + ordinal as u64;
         let delta = ordinal as u32;
-        let x = ((index * 37 + 11) % u64::from(width)) as u16;
-        let y = ((index * 53 + 7) % u64::from(height)) as u16;
+        let x = ((index * 37 + 11) % u64::from(geometry.width())) as u16;
+        let y = ((index * 53 + 7) % u64::from(geometry.height())) as u16;
         payload.extend_from_slice(&delta.to_le_bytes());
         payload.extend_from_slice(&x.to_le_bytes());
         payload.extend_from_slice(&y.to_le_bytes());

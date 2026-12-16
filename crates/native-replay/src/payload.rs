@@ -81,7 +81,8 @@ pub(crate) fn decode_event_payload(
         if !geometry.contains(x, y) {
             return Err(NativeReplayError::InvalidSource(format!(
                 "EVB1 coordinate ({x}, {y}) exceeds geometry {}x{}",
-                geometry.width, geometry.height
+                geometry.width(),
+                geometry.height()
             )));
         }
         if ordinal > 0 && delta < previous_delta {
@@ -248,18 +249,29 @@ pub(crate) fn validate_frame_payload(
     }
     let width = u16::from_le_bytes([data[12], data[13]]);
     let height = u16::from_le_bytes([data[14], data[15]]);
-    if width == 0
-        || height == 0
-        || u32::from(width) > geometry.width
-        || u32::from(height) > geometry.height
-    {
+    let frame = SensorGeometry::new_bounded(
+        u32::from(width),
+        u32::from(height),
+        native_stream_types::UINT16_SENSOR_BOUNDS,
+    )
+    .map_err(|error| {
+        NativeReplayError::InvalidSource(format!(
+            "FRM1 frame geometry exceeds the sensor bounds: {error}"
+        ))
+    })?;
+    if !frame.fits_within(geometry) {
         return Err(NativeReplayError::InvalidSource(
             "FRM1 frame geometry exceeds the sensor bounds".to_owned(),
         ));
     }
-    let expected_len = usize::from(width)
-        .checked_mul(usize::from(height))
-        .and_then(|pixels| pixels.checked_mul(3))
+    let expected_len = frame
+        .pixel_count_usize()
+        .map_err(|error| {
+            NativeReplayError::InvalidSource(format!(
+                "FRM1 payload length overflows usize: {error}"
+            ))
+        })?
+        .checked_mul(3)
         .and_then(|bytes| bytes.checked_add(16))
         .ok_or_else(|| {
             NativeReplayError::InvalidSource("FRM1 payload length overflows usize".to_owned())
@@ -293,15 +305,8 @@ mod tests {
     #[test]
     fn event_payload_rejects_overflowing_timestamp_without_wrapping() {
         let payload = overflowing_event_payload(u64::MAX, 1);
-        let error = decode_event_payload(
-            &payload,
-            SensorGeometry {
-                width: 8,
-                height: 8,
-            },
-            |_| {},
-        )
-        .expect_err("overflow must be rejected");
+        let error = decode_event_payload(&payload, SensorGeometry::new(8, 8).unwrap(), |_| {})
+            .expect_err("overflow must be rejected");
         assert!(matches!(error, NativeReplayError::InvalidSource(_)));
         assert!(error.to_string().contains("uint64"))
     }
@@ -309,15 +314,26 @@ mod tests {
     #[test]
     fn event_payload_rejects_overflow_at_first_record() {
         let payload = overflowing_event_payload(u64::MAX, 7);
-        let error = decode_event_payload(
-            &payload,
-            SensorGeometry {
-                width: 8,
-                height: 8,
-            },
-            |_| {},
-        )
-        .expect_err("overflow must be rejected");
+        let error = decode_event_payload(&payload, SensorGeometry::new(8, 8).unwrap(), |_| {})
+            .expect_err("overflow must be rejected");
         assert!(matches!(error, NativeReplayError::InvalidSource(_)));
+    }
+
+    fn frame_payload(width: u16, height: u16, pixel_bytes: usize) -> Vec<u8> {
+        let mut payload = vec![0_u8; 16 + pixel_bytes];
+        payload[..4].copy_from_slice(b"FRM1");
+        payload[12..14].copy_from_slice(&width.to_le_bytes());
+        payload[14..16].copy_from_slice(&height.to_le_bytes());
+        payload
+    }
+
+    #[test]
+    fn frame_payload_uses_checked_geometry_for_zero_bounds_and_length() {
+        let geometry = SensorGeometry::new(8, 8).unwrap();
+        assert!(validate_frame_payload(&frame_payload(0, 1, 0), geometry).is_err());
+        assert!(validate_frame_payload(&frame_payload(1, 0, 0), geometry).is_err());
+        assert!(validate_frame_payload(&frame_payload(9, 1, 27), geometry).is_err());
+        assert!(validate_frame_payload(&frame_payload(2, 2, 11), geometry).is_err());
+        assert!(validate_frame_payload(&frame_payload(2, 2, 12), geometry).is_ok());
     }
 }

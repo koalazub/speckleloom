@@ -1,12 +1,15 @@
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
-use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeEvent, NativePreviewFrame};
+use native_stream_types::{
+    MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeEvent, NativePreviewFrame, PreviewEdge,
+    PreviewEdgeError, SensorGeometry, SensorGeometryError,
+};
 
 use crate::error::PreviewError;
 use crate::{
-    MAX_ACCUMULATION_MS, MAX_PREVIEW_MEMORY_BYTES, MAX_SENSOR_DIMENSION, MAX_SENSOR_PIXELS,
-    NativePreview, PREVIEW_TIME_BUCKETS, PreviewResolution,
+    MAX_ACCUMULATION_MS, MAX_PREVIEW_MEMORY_BYTES, NativePreview, PREVIEW_TIME_BUCKETS,
+    PreviewResolution,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,95 +72,102 @@ pub(crate) struct CpuHistogramLayout {
     pub(crate) bytes: usize,
 }
 
+fn preview_geometry_error(error: SensorGeometryError) -> PreviewError {
+    match error {
+        SensorGeometryError::ZeroDimension { .. } => PreviewError::SensorDimensionsNotPositive,
+        SensorGeometryError::EdgeExceeded { .. } => PreviewError::SensorDimensionsOutOfRange,
+        SensorGeometryError::PixelCountExceeded { .. } => PreviewError::SensorPixelLimitExceeded,
+        SensorGeometryError::PixelCountOverflow { .. } => PreviewError::DimensionOverflow,
+    }
+}
+
+fn preview_edge_error(error: PreviewEdgeError) -> PreviewError {
+    match error {
+        PreviewEdgeError::Zero => PreviewError::PreviewEdgeNotPositive,
+        PreviewEdgeError::ExceedsMaximum { value, max_edge_px } => {
+            PreviewError::PreviewEdgeOutOfRange {
+                edge: value,
+                max_edge_px,
+            }
+        }
+    }
+}
+
 pub(crate) struct PreviewGeometry {
-    sensor_width: u32,
-    sensor_height: u32,
-    width: u32,
-    height: u32,
+    sensor: SensorGeometry,
+    frame: SensorGeometry,
     x_cells: Vec<u32>,
     y_offsets: Vec<u32>,
 }
 
 impl PreviewGeometry {
     fn try_new(
-        sensor_width: u32,
-        sensor_height: u32,
+        sensor: SensorGeometry,
         resolution: PreviewResolution,
         bucket_count: usize,
         memory_limit_bytes: usize,
     ) -> Result<Self, PreviewError> {
-        if sensor_width == 0 || sensor_height == 0 {
-            return Err(PreviewError::SensorDimensionsNotPositive);
-        }
-        if sensor_width > MAX_SENSOR_DIMENSION || sensor_height > MAX_SENSOR_DIMENSION {
+        let requested = requested_dimensions(sensor, resolution)?;
+        let (width, height) =
+            fit_preview_dimensions(sensor, requested, bucket_count, memory_limit_bytes)?;
+        let frame = SensorGeometry::new(width, height).map_err(preview_geometry_error)?;
+        if !frame.fits_within(sensor) {
             return Err(PreviewError::SensorDimensionsOutOfRange);
         }
-        let sensor_pixels = u64::from(sensor_width) * u64::from(sensor_height);
-        if sensor_pixels > MAX_SENSOR_PIXELS {
-            return Err(PreviewError::SensorPixelLimitExceeded);
-        }
-        let requested = requested_dimensions(sensor_width, sensor_height, resolution)?;
-        let (width, height) = fit_preview_dimensions(
-            sensor_width,
-            sensor_height,
-            requested,
-            bucket_count,
-            memory_limit_bytes,
-        )?;
         let mut x_cells = Vec::new();
         x_cells
-            .try_reserve_exact(sensor_width as usize)
+            .try_reserve_exact(sensor.width() as usize)
             .map_err(|error| PreviewError::AllocationFailed {
                 resource: crate::error::PreviewAllocation::ColumnMapping,
                 detail: error.to_string(),
             })?;
-        for x in 0..sensor_width {
-            let mapped = (u64::from(x) * u64::from(width) / u64::from(sensor_width)) as usize;
+        for x in 0..sensor.width() {
+            let mapped = (u64::from(x) * u64::from(width) / u64::from(sensor.width())) as usize;
             x_cells.push(
                 u32::try_from(mapped).map_err(|_| PreviewError::CoordinateMappingOutOfRange)?,
             );
         }
         let mut y_offsets = Vec::new();
         y_offsets
-            .try_reserve_exact(sensor_height as usize)
+            .try_reserve_exact(sensor.height() as usize)
             .map_err(|error| PreviewError::AllocationFailed {
                 resource: crate::error::PreviewAllocation::RowMapping,
                 detail: error.to_string(),
             })?;
-        for y in 0..sensor_height {
-            let row = (u64::from(y) * u64::from(height) / u64::from(sensor_height)) as usize
+        for y in 0..sensor.height() {
+            let row = (u64::from(y) * u64::from(height) / u64::from(sensor.height())) as usize
                 * width as usize;
             y_offsets
                 .push(u32::try_from(row).map_err(|_| PreviewError::CoordinateMappingOutOfRange)?);
         }
         Ok(Self {
-            sensor_width,
-            sensor_height,
-            width,
-            height,
+            sensor,
+            frame,
             x_cells,
             y_offsets,
         })
     }
 
     pub(crate) fn sensor_width(&self) -> u32 {
-        self.sensor_width
+        self.sensor.width()
     }
 
     pub(crate) fn sensor_height(&self) -> u32 {
-        self.sensor_height
+        self.sensor.height()
     }
 
     pub(crate) fn width(&self) -> u32 {
-        self.width
+        self.frame.width()
     }
 
     pub(crate) fn height(&self) -> u32 {
-        self.height
+        self.frame.height()
     }
 
     pub(crate) fn cells(&self) -> Result<usize, PreviewError> {
-        cell_count(self.width, self.height)
+        self.frame
+            .pixel_count_usize()
+            .map_err(preview_geometry_error)
     }
 
     pub(crate) fn x_cells(&self) -> &[u32] {
@@ -217,14 +227,11 @@ impl PreviewModel {
                 limit_bytes: memory_limit_bytes,
             });
         }
+        let sensor =
+            SensorGeometry::new(sensor_width, sensor_height).map_err(preview_geometry_error)?;
         let (_, bucket_us, bucket_count) = accumulation_layout(accumulation_ms);
-        let geometry = PreviewGeometry::try_new(
-            sensor_width,
-            sensor_height,
-            resolution,
-            bucket_count,
-            memory_limit_bytes,
-        )?;
+        let geometry =
+            PreviewGeometry::try_new(sensor, resolution, bucket_count, memory_limit_bytes)?;
         Ok(Self {
             geometry,
             accumulation_ms,
@@ -285,8 +292,9 @@ impl PreviewModel {
     }
 
     pub(crate) fn maximum_frame_bytes(&self) -> usize {
-        (self.geometry.width() as usize)
-            .saturating_mul(self.geometry.height() as usize)
+        self.geometry
+            .cells()
+            .unwrap_or(0)
             .saturating_add(size_of::<NativePreviewFrame>())
     }
 
@@ -326,9 +334,7 @@ impl PreviewModel {
         }
         let mut previous_event_t_us = self.last_event_t_us;
         for event in &batch.events {
-            if u32::from(event.x) >= self.geometry.sensor_width()
-                || u32::from(event.y) >= self.geometry.sensor_height()
-            {
+            if !self.geometry.sensor.contains(event.x, event.y) {
                 return Err(PreviewError::EventCoordinateOutOfRange);
             }
             if let Some(previous) = previous_event_t_us
@@ -440,35 +446,33 @@ pub(crate) fn accumulation_layout(accumulation_ms: u32) -> (u64, u64, usize) {
 }
 
 fn requested_dimensions(
-    sensor_width: u32,
-    sensor_height: u32,
+    sensor: SensorGeometry,
     resolution: PreviewResolution,
 ) -> Result<(u32, u32), PreviewError> {
     match resolution {
-        PreviewResolution::Sensor => Ok((sensor_width, sensor_height)),
-        PreviewResolution::LongestEdge(0) => Err(PreviewError::PreviewEdgeNotPositive),
+        PreviewResolution::Sensor => Ok((sensor.width(), sensor.height())),
         PreviewResolution::LongestEdge(edge) => {
-            Ok(scale_to_edge(sensor_width, sensor_height, edge))
+            let edge = PreviewEdge::new(edge).map_err(preview_edge_error)?;
+            Ok(scale_to_edge(sensor, edge.get()))
         }
     }
 }
 
-fn scale_to_edge(sensor_width: u32, sensor_height: u32, edge: u32) -> (u32, u32) {
-    let longest = u64::from(sensor_width.max(sensor_height));
+fn scale_to_edge(sensor: SensorGeometry, edge: u32) -> (u32, u32) {
+    let longest = u64::from(sensor.width().max(sensor.height()));
     if longest <= u64::from(edge) {
-        return (sensor_width, sensor_height);
+        return (sensor.width(), sensor.height());
     }
     let edge = u64::from(edge);
-    let width = (u64::from(sensor_width) * edge / longest).max(1) as u32;
-    let height = (u64::from(sensor_height) * edge / longest).max(1) as u32;
+    let width = (u64::from(sensor.width()) * edge / longest).max(1) as u32;
+    let height = (u64::from(sensor.height()) * edge / longest).max(1) as u32;
     (width, height)
 }
 
 fn preview_required_bytes(
     cells: usize,
     bucket_count: usize,
-    sensor_width: u32,
-    sensor_height: u32,
+    sensor: SensorGeometry,
 ) -> Option<usize> {
     let histogram_entries = cells.checked_mul(bucket_count)?;
     let histogram_bytes = histogram_entries
@@ -477,8 +481,8 @@ fn preview_required_bytes(
     size_of::<NativePreview>()
         .checked_add(histogram_bytes)?
         .checked_add(
-            (sensor_width as usize)
-                .checked_add(sensor_height as usize)?
+            (sensor.width() as usize)
+                .checked_add(sensor.height() as usize)?
                 .checked_mul(size_of::<u32>())?,
         )?
         .checked_add(cells)?
@@ -486,8 +490,7 @@ fn preview_required_bytes(
 }
 
 fn fit_preview_dimensions(
-    sensor_width: u32,
-    sensor_height: u32,
+    sensor: SensorGeometry,
     requested: (u32, u32),
     bucket_count: usize,
     memory_limit_bytes: usize,
@@ -495,9 +498,7 @@ fn fit_preview_dimensions(
     let fits = |width, height| {
         cell_count(width, height)
             .ok()
-            .and_then(|cells| {
-                preview_required_bytes(cells, bucket_count, sensor_width, sensor_height)
-            })
+            .and_then(|cells| preview_required_bytes(cells, bucket_count, sensor))
             .is_some_and(|bytes| bytes <= memory_limit_bytes)
     };
     if fits(requested.0, requested.1) {
@@ -508,7 +509,7 @@ fn fit_preview_dimensions(
     let mut best = None;
     while low <= high {
         let middle = low + (high - low) / 2;
-        let candidate = scale_to_edge(sensor_width, sensor_height, middle);
+        let candidate = scale_to_edge(sensor, middle);
         if fits(candidate.0, candidate.1) {
             best = Some(candidate);
             if middle == u32::MAX {
@@ -525,7 +526,8 @@ fn fit_preview_dimensions(
 }
 
 pub(crate) fn cell_count(width: u32, height: u32) -> Result<usize, PreviewError> {
-    (width as usize)
-        .checked_mul(height as usize)
-        .ok_or(PreviewError::DimensionOverflow)
+    SensorGeometry::new(width, height)
+        .map_err(preview_geometry_error)?
+        .pixel_count_usize()
+        .map_err(preview_geometry_error)
 }

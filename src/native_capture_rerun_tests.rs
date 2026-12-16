@@ -1,6 +1,10 @@
 use super::*;
 use std::sync::mpsc;
 
+fn geometry() -> native_stream_types::SensorGeometry {
+    native_stream_types::SensorGeometry::new(32, 24).unwrap()
+}
+
 fn fixture_batch(count: usize) -> Arc<NativeBatch> {
     Arc::new(NativeBatch {
         events: (0..count)
@@ -38,7 +42,7 @@ fn finalized(
     let deadline = Instant::now() + Duration::from_secs(10);
     let marker = PathBuf::from(format!("{}.INCOMPLETE.txt", path.display()));
     loop {
-        reap_native_rerun(lifecycle, (32, 24), stats, bus);
+        reap_native_rerun(lifecycle, geometry(), stats, bus);
         if lifecycle.session.is_none() && path.is_file() && !marker.exists() {
             return;
         }
@@ -62,7 +66,7 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::RecordRerun(first.clone()),
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
@@ -78,20 +82,20 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::RecordRerun(second.clone()),
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        reap_native_rerun(&mut lifecycle, (32, 24), &stats, &bus);
+        reap_native_rerun(&mut lifecycle, geometry(), &stats, &bus);
         if lifecycle
             .session
             .as_ref()
@@ -105,7 +109,7 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
@@ -123,14 +127,14 @@ fn production_handler_finalizes_an_empty_headless_session() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::RecordRerun(path.clone()),
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
@@ -156,7 +160,7 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::RecordRerun(first.clone()),
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
@@ -164,14 +168,14 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::RecordRerun(second.clone()),
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
@@ -184,12 +188,12 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
         receiver
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("old session completion wakes the idle capture owner");
-        reap_native_rerun(&mut lifecycle, (32, 24), &stats, &bus);
+        reap_native_rerun(&mut lifecycle, geometry(), &stats, &bus);
     }
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
@@ -197,7 +201,7 @@ fn idle_disable_and_reenable_progress_only_from_lifecycle_notifications() {
         receiver
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("empty session finalization wakes the idle capture owner");
-        reap_native_rerun(&mut lifecycle, (32, 24), &stats, &bus);
+        reap_native_rerun(&mut lifecycle, geometry(), &stats, &bus);
     }
     for path in [first, second] {
         assert!(path.metadata().unwrap().len() > 0);
@@ -262,7 +266,7 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::RecordRerun(rerun_path.clone()),
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );
@@ -298,7 +302,7 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
     handle_rerun_command(
         &mut lifecycle,
         WorkerCommand::DisableRerun,
-        (32, 24),
+        geometry(),
         &stats,
         &bus,
     );

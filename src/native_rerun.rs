@@ -1,5 +1,8 @@
 use crate::{DisplayCadence, SessionWake};
-use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeEvent, PiezoBatch};
+use native_stream_types::{
+    MAX_NATIVE_BATCH_EVENTS, NativeBatch, NativeEvent, PiezoBatch, RERUN_PROJECTION_SENSOR_BOUNDS,
+    SensorGeometry,
+};
 use prophesee_events::signals::{SignalAccumulator, SignalConfig};
 use prophesee_events::signals_view::{log_signal_frame, log_signal_static};
 use rerun::{
@@ -38,7 +41,6 @@ const TIMELINE: &str = "sensor_time_rel_us";
 const PIEZO_TIMELINE: &str = "piezo_device_time_us";
 const MAX_PIEZO_BATCH_SAMPLES: usize = 65_536;
 const MAX_POINTS_PER_POLARITY: usize = 4096;
-const MAX_SENSOR_PIXELS: usize = 2_073_600;
 const MAX_PROJECTION_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 const DISPLAY_WINDOW_US: u64 = 10_000;
 const XYT_WINDOW_US: u64 = 400_000;
@@ -392,7 +394,7 @@ impl NativeRerun {
         signal: SignalConfig,
         wake: SessionWake,
     ) -> Result<Self, String> {
-        validate_geometry(width, height)?;
+        let geometry = validate_geometry(width, height)?;
         let signal = signal.validate()?;
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let recording_state = kind.recording_state();
@@ -422,8 +424,7 @@ impl NativeRerun {
                         worker_input.clone(),
                         worker_status.clone(),
                         kind,
-                        width,
-                        height,
+                        geometry,
                         signal,
                     )
                 }));
@@ -685,8 +686,7 @@ fn run_session(
     input: Arc<RerunInput>,
     status: Status,
     kind: SessionKind,
-    width: u32,
-    height: u32,
+    geometry: SensorGeometry,
     signal: SignalConfig,
 ) -> Result<(), String> {
     let live = matches!(kind, SessionKind::Streaming { .. });
@@ -726,7 +726,7 @@ fn run_session(
         .set_sinks(sinks)
         .map_err(|error| format!("cannot create native Rerun stream: {error}"))?;
     let _close_input = CloseRerunInput(Arc::clone(&input));
-    let mut projection = Projection::new(width, height, signal)?;
+    let mut projection = Projection::new(geometry, signal)?;
     log_signal_static(&rec, projection.signals.config())?;
     rec.log_static("events/xy_time", &ViewCoordinates::RDF())
         .map_err(|error| format!("cannot set live XY-time 3D view coordinates: {error}"))?;
@@ -736,8 +736,8 @@ fn run_session(
             "Live native camera projection at {}x{} from a {}x{} sensor. MCAP remains the full event/trigger record. Views are sampled, replace-latest batches may be skipped, and viewer acknowledgement is unavailable. Contact metadata is not inferred. Piezo pin voltage, when present, uses the separate piezo_device_time_us device clock and is not aligned to sensor time.",
             projection.display_width,
             projection.display_height,
-            projection.width,
-            projection.height
+            geometry.width(),
+            geometry.height()
         )),
     )
     .map_err(|error| format!("cannot log Rerun provenance: {error}"))?;
@@ -809,19 +809,14 @@ fn run_session(
     Ok(())
 }
 
-fn validate_geometry(width: u32, height: u32) -> Result<(), String> {
-    let pixels = (width as usize).saturating_mul(height as usize);
-    if width == 0 || height == 0 || pixels > MAX_SENSOR_PIXELS {
-        return Err(format!(
-            "sensor geometry {width}x{height} exceeds bounded visualization limits"
-        ));
-    }
-    Ok(())
+fn validate_geometry(width: u32, height: u32) -> Result<SensorGeometry, String> {
+    SensorGeometry::new_bounded(width, height, RERUN_PROJECTION_SENSOR_BOUNDS).map_err(|error| {
+        format!("sensor geometry {width}x{height} exceeds bounded visualization limits: {error}")
+    })
 }
 
 struct Projection {
-    width: usize,
-    height: usize,
+    geometry: SensorGeometry,
     display_width: usize,
     display_height: usize,
     last_on: Vec<u64>,
@@ -844,16 +839,13 @@ struct Projection {
 }
 
 impl Projection {
-    fn new(width: u32, height: u32, signal: SignalConfig) -> Result<Self, String> {
-        validate_geometry(width, height)?;
-        let signals = SignalAccumulator::new(width, height, signal)?;
-        let width = width as usize;
-        let height = height as usize;
-        let pixels = width
-            .checked_mul(height)
-            .ok_or_else(|| "native Rerun sensor pixels overflow".to_owned())?;
-        let display_width = width;
-        let display_height = height;
+    fn new(geometry: SensorGeometry, signal: SignalConfig) -> Result<Self, String> {
+        let signals = SignalAccumulator::new(geometry.width(), geometry.height(), signal)?;
+        let pixels = geometry
+            .pixel_count_usize()
+            .map_err(|error| format!("native Rerun sensor pixels overflow: {error}"))?;
+        let display_width = geometry.width() as usize;
+        let display_height = geometry.height() as usize;
         let display_pixels = pixels;
         let estimated =
             Self::estimated_allocation(pixels, display_pixels, signals.config().retained_bytes());
@@ -874,8 +866,7 @@ impl Projection {
         let activity = filled_vec(activity_bytes, 0_u8)?;
         let age_image = filled_vec(activity_bytes, 0_u8)?;
         Ok(Self {
-            width,
-            height,
+            geometry,
             display_width,
             display_height,
             last_on,
@@ -1247,10 +1238,8 @@ fn log_signal(
     if !frame.complete && !state.signal_started {
         return Ok(());
     }
-    let width = u32::try_from(state.width)
-        .map_err(|_| "native Rerun signal width exceeds uint32".to_string())?;
-    let height = u32::try_from(state.height)
-        .map_err(|_| "native Rerun signal height exceeds uint32".to_string())?;
+    let width = state.geometry.width();
+    let height = state.geometry.height();
     if log_signal_frame(rec, &frame, relative_us, width, height)? {
         state.signal_started = true;
     }
@@ -1326,11 +1315,11 @@ fn log_batch(
         state.coverage_start_us = Some(now);
     }
     for event in &batch.events {
-        let (x, y) = (usize::from(event.x), usize::from(event.y));
-        if x >= state.width || y >= state.height {
+        if !state.geometry.contains(event.x, event.y) {
             return Err("event coordinate exceeds sensor geometry".into());
         }
-        let index = y * state.width + x;
+        let (x, y) = (usize::from(event.x), usize::from(event.y));
+        let index = y * state.geometry.width() as usize + x;
         state.signals.observe(*event)?;
         if event.on {
             state.last_on[index] = event.t_us;
@@ -1381,8 +1370,8 @@ fn log_batch(
     let relative_now = relative(now)?;
     rec.set_time_sequence(TIMELINE, relative_now);
     log_signal(rec, state, now, relative_now)?;
-    let width = state.width;
-    let height = state.height;
+    let width = state.geometry.width() as usize;
+    let height = state.geometry.height() as usize;
     let display_width = state.display_width;
     let display_height = state.display_height;
     state.counts.fill([0, 0]);

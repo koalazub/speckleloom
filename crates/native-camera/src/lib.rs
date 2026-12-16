@@ -9,7 +9,10 @@ pub use catalog::*;
 use configuration::{
     ConfigurationSession, ValidatedConfigurationTicket, ValidatedSensorConfiguration,
 };
-use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeDriverHealth};
+use native_stream_types::{
+    NativeBatch, NativeDeviceInfo, NativeDriverHealth, PREVIEW_SENSOR_BOUNDS, PreviewEdge,
+    SensorGeometry, SensorGeometryError,
+};
 use neuromorphic_drivers::{devices::prophesee_evk4, flag::Flag, usb::Overflow};
 use std::{
     cmp::{Ordering, Reverse},
@@ -167,22 +170,28 @@ impl HotPixelDetector {
     pub fn new(profile: HotPixelProfile) -> Result<Self, HotPixelGeometryError> {
         let width = profile.mask.sensor_width;
         let height = profile.mask.sensor_height;
-        if width == 0
-            || height == 0
-            || width > native_stream_types::MAX_NATIVE_PREVIEW_EDGE
-            || height > native_stream_types::MAX_NATIVE_PREVIEW_EDGE
-        {
-            return Err(HotPixelGeometryError::OutsideSensorBounds { width, height });
-        }
-        let pixels = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(HotPixelGeometryError::Overflow)?;
+        let geometry =
+            SensorGeometry::new_bounded(width, height, PREVIEW_SENSOR_BOUNDS).map_err(|error| {
+                match error {
+                    SensorGeometryError::ZeroDimension { .. }
+                    | SensorGeometryError::EdgeExceeded { .. }
+                    | SensorGeometryError::PixelCountExceeded { .. } => {
+                        HotPixelGeometryError::OutsideSensorBounds { width, height }
+                    }
+                    SensorGeometryError::PixelCountOverflow { .. } => {
+                        HotPixelGeometryError::Overflow
+                    }
+                }
+            })?;
+        let Ok(pixels) = geometry.pixel_count_usize() else {
+            return Err(HotPixelGeometryError::Overflow);
+        };
         profile.mask.validate()?;
         profile.detection.validate()?;
         Ok(Self {
             profile,
-            width,
-            height,
+            width: geometry.width(),
+            height: geometry.height(),
             counts: vec![0; pixels],
             active: None,
             last_generation: 0,
@@ -457,10 +466,9 @@ impl HotPixelDetector {
 }
 
 fn report_edge(primary: u32, fallback: u32) -> u32 {
-    let supported = 1..=native_stream_types::MAX_NATIVE_PREVIEW_EDGE;
-    if supported.contains(&primary) {
+    if PreviewEdge::new(primary).is_ok() {
         primary
-    } else if supported.contains(&fallback) {
+    } else if PreviewEdge::new(fallback).is_ok() {
         fallback
     } else {
         1
@@ -675,7 +683,10 @@ impl NativeSensorConfiguration {
             return Err(NativeConfigurationValidationError::YMaskBeyondGeometry);
         }
         let mask_profile = EVK4_PIXEL_MASK_PROFILE;
-        let pixels = u64::from(mask_profile.sensor_width) * u64::from(mask_profile.sensor_height);
+        let Ok(mask_geometry) = mask_profile.sensor_geometry() else {
+            return Err(NativeConfigurationValidationError::YMaskBeyondGeometry);
+        };
+        let pixels = mask_geometry.pixel_count();
         for offset in 0..mask_profile.maximum_entries {
             let code = mask_profile
                 .read_entry(&self.pixel_mask, offset)

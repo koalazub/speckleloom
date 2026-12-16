@@ -3,8 +3,9 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 use crate::RawEvt3Error;
 use crate::format::{
     EVT3_ENCODING, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS,
-    MAX_EVT3_SENSOR_TIME_US, MAX_SENSOR_EDGE_PX, MAX_SENSOR_PIXELS, MAX_SOURCE_TEXT_BYTES,
+    MAX_EVT3_SENSOR_TIME_US, MAX_SOURCE_TEXT_BYTES,
 };
+use native_stream_types::{RAW_EVT3_SENSOR_BOUNDS, SensorGeometryError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Evt3TimestampStateError {
@@ -409,37 +410,66 @@ impl SourceModel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SensorGeometry {
-    pub width_px: u32,
-    pub height_px: u32,
-}
+pub struct SensorGeometry(native_stream_types::SensorGeometry);
 
 impl SensorGeometry {
     pub fn new(width_px: u32, height_px: u32) -> Result<Self, RawEvt3Error> {
-        let geometry = Self {
+        native_stream_types::SensorGeometry::new_bounded(
             width_px,
             height_px,
-        };
-        if geometry.is_valid() {
-            Ok(geometry)
-        } else {
-            Err(RawEvt3Error::InvalidConfiguration(format!(
-                "sensor geometry {width_px}x{height_px} is outside the supported bounds"
-            )))
-        }
+            RAW_EVT3_SENSOR_BOUNDS,
+        )
+        .map(Self)
+        .map_err(|error| invalid_configuration_geometry(width_px, height_px, error))
     }
 
-    pub(crate) fn is_valid(&self) -> bool {
-        let width = u64::from(self.width_px);
-        let height = u64::from(self.height_px);
-        self.width_px != 0
-            && self.height_px != 0
-            && self.width_px <= MAX_SENSOR_EDGE_PX
-            && self.height_px <= MAX_SENSOR_EDGE_PX
-            && width
-                .checked_mul(height)
-                .is_some_and(|pixels| pixels <= MAX_SENSOR_PIXELS)
+    pub(crate) fn from_header(width_px: u32, height_px: u32) -> Result<Self, RawEvt3Error> {
+        native_stream_types::SensorGeometry::new_bounded(
+            width_px,
+            height_px,
+            RAW_EVT3_SENSOR_BOUNDS,
+        )
+        .map(Self)
+        .map_err(|error| invalid_container_geometry(width_px, height_px, error))
     }
+
+    pub const fn width_px(self) -> u32 {
+        self.0.width()
+    }
+
+    pub const fn height_px(self) -> u32 {
+        self.0.height()
+    }
+
+    pub const fn pixel_count(self) -> u64 {
+        self.0.pixel_count()
+    }
+}
+
+impl From<SensorGeometry> for native_stream_types::SensorGeometry {
+    fn from(geometry: SensorGeometry) -> Self {
+        geometry.0
+    }
+}
+
+fn invalid_configuration_geometry(
+    width_px: u32,
+    height_px: u32,
+    error: SensorGeometryError,
+) -> RawEvt3Error {
+    RawEvt3Error::InvalidConfiguration(format!(
+        "sensor geometry {width_px}x{height_px} is outside the supported bounds: {error}"
+    ))
+}
+
+fn invalid_container_geometry(
+    width_px: u32,
+    height_px: u32,
+    error: SensorGeometryError,
+) -> RawEvt3Error {
+    RawEvt3Error::InvalidContainer(format!(
+        "sensor geometry {width_px}x{height_px} is outside the supported bounds: {error}"
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -567,12 +597,6 @@ impl RawEvt3Spec {
 
     pub(crate) fn validate(&self) -> Result<(), RawEvt3Error> {
         self.source.validate()?;
-        if !self.geometry.is_valid() {
-            return Err(RawEvt3Error::InvalidConfiguration(format!(
-                "sensor geometry {}x{} is outside the supported bounds",
-                self.geometry.width_px, self.geometry.height_px
-            )));
-        }
         if self.created_unix_ns == 0 {
             return Err(RawEvt3Error::InvalidConfiguration(
                 "container creation timestamp must be a known nonzero UNIX time".into(),

@@ -26,7 +26,7 @@ pub use self::filter::{
     SpatiotemporalNeighborFilter, TemporalRangeFilter,
 };
 pub use self::model::{
-    DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, MAX_NEIGHBOR_RADIUS, MAX_SENSOR_COORDINATE,
+    DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, MAX_NEIGHBOR_RADIUS, MAX_SENSOR_EDGE_PX,
     ReplayAnalysisOutcome, ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest,
     ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayExportCancelRequest, ReplayHostContext,
     ReplayOperation, ReplayRequestId, ReplaySessionGeneration, ReplayTimelineDescriptor,

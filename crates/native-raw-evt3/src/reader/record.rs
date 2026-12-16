@@ -74,15 +74,7 @@ pub(super) fn read_header(
     }
     let width_px = u32::from_le_bytes([fixed[16], fixed[17], fixed[18], fixed[19]]);
     let height_px = u32::from_le_bytes([fixed[20], fixed[21], fixed[22], fixed[23]]);
-    let geometry = SensorGeometry {
-        width_px,
-        height_px,
-    };
-    if !geometry.is_valid() {
-        return Err(RawEvt3Error::InvalidContainer(format!(
-            "sensor geometry {width_px}x{height_px} is outside the supported bounds"
-        )));
-    }
+    let geometry = SensorGeometry::from_header(width_px, height_px)?;
     let kind_code = u16::from_le_bytes([fixed[24], fixed[25]]);
     let kind = SourceKind::from_code(kind_code).ok_or_else(|| {
         RawEvt3Error::InvalidContainer(format!("unsupported source kind identifier {kind_code}"))

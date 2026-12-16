@@ -131,7 +131,7 @@ fn verify_native_readback(path: &Path, failed: bool) {
     let mut reader =
         native_replay::NativeReplayReader::open(path).expect("open finalized native MCAP");
     let info = reader.info().clone();
-    assert_eq!((info.geometry.width, info.geometry.height), (32, 24));
+    assert_eq!((info.geometry.width(), info.geometry.height()), (32, 24));
     let mut batch = NativeBatch {
         events: Vec::new(),
         triggers: Vec::new(),

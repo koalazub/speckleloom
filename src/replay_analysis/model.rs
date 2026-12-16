@@ -4,9 +4,9 @@ use super::timeline::{SensorTimeBounds, SensorTimeRange};
 use crate::capture_protocol::Source;
 use std::{path::PathBuf, time::Duration};
 
+pub use native_stream_types::{MAX_SENSOR_EDGE_PX, SensorGeometry};
+
 pub const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = 1_u128 << 64;
-pub const MAX_SENSOR_COORDINATE: u32 = 1 << 16;
-pub const MAX_SENSOR_PIXELS: u64 = 64_000_000;
 pub const MAX_STATE_SENSOR_PIXELS: u64 = 2_097_152;
 pub const MAX_FILTER_STATE_BYTES: u64 = 48 * 1024 * 1024;
 pub const MAX_NEIGHBOR_RADIUS: u8 = 4;
@@ -150,32 +150,6 @@ pub struct ReplaySessionGeneration(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReplayRequestId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SensorGeometry {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl SensorGeometry {
-    pub fn validate(self) -> Result<Self, ReplayControllerError> {
-        if self.width == 0
-            || self.height == 0
-            || self.width > MAX_SENSOR_COORDINATE
-            || self.height > MAX_SENSOR_COORDINATE
-            || u64::from(self.width) * u64::from(self.height) > MAX_SENSOR_PIXELS
-        {
-            return Err(ReplayControllerError::InvalidParameters(
-                "Sensor geometry exceeds the published 16-bit coordinate or 64-million-pixel bound.".into(),
-            ));
-        }
-        Ok(self)
-    }
-
-    pub fn pixel_count(self) -> u64 {
-        u64::from(self.width) * u64::from(self.height)
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReplayTimelineDescriptor {
     pub source_path: PathBuf,
@@ -237,7 +211,6 @@ impl ReplayTimelineDescriptor {
             self.sensor_time_range.start_us,
             self.sensor_time_range.end_us_inclusive,
         )?;
-        self.geometry.validate()?;
         if validate_playback_rate(self.rate).is_err()
             || self.activity_on.len() != self.activity_off.len()
             || self.activity_on.len() > MAX_ACTIVITY_BINS

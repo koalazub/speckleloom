@@ -17,6 +17,7 @@ use native_stream_types::mcap_contract::{
 };
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch};
 
+pub use native_stream_types::SensorGeometry;
 pub use reader::{NativeReplayReader, read_piezo_samples, read_piezo_samples_with_options};
 pub use source::SourceIdentity;
 
@@ -104,18 +105,6 @@ impl From<mcap::McapError> for NativeReplayError {
 }
 
 pub type NativeReplayResult<T> = Result<T, NativeReplayError>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SensorGeometry {
-    pub width: u32,
-    pub height: u32,
-}
-
-impl SensorGeometry {
-    pub fn contains(self, x: u16, y: u16) -> bool {
-        u32::from(x) < self.width && u32::from(y) < self.height
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeekStrategy {

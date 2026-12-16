@@ -407,7 +407,14 @@ impl PreviewHarness {
             let stats = Arc::clone(&stats);
             let bus = Arc::clone(&bus);
             thread::spawn(move || {
-                crate::preview::preview_worker(input, (8, 8), 50, 120, stats, bus)
+                crate::preview::preview_worker(
+                    input,
+                    native_stream_types::SensorGeometry::new(8, 8).unwrap(),
+                    50,
+                    120,
+                    stats,
+                    bus,
+                )
             })
         };
         Self {

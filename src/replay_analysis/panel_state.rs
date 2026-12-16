@@ -1135,8 +1135,8 @@ impl ReplayAnalysisPanel {
             .map(|snapshot| snapshot.timeline.geometry)
             && filter.x_min == 0
             && filter.y_min == 0
-            && filter.x_max_exclusive >= geometry.width
-            && filter.y_max_exclusive >= geometry.height
+            && filter.x_max_exclusive >= geometry.width()
+            && filter.y_max_exclusive >= geometry.height()
         {
             return None;
         }

@@ -514,7 +514,8 @@ fn skipped_batches_invalidate_fixed_window_rate_coverage() {
     let rec = RecordingStreamBuilder::new("synthetic-coverage-fixture")
         .save(directory.path().join("coverage.rrd"))
         .unwrap();
-    let mut state = Projection::new(8, 8, SignalConfig::DEFAULT).unwrap();
+    let mut state =
+        Projection::new(validate_geometry(8, 8).unwrap(), SignalConfig::DEFAULT).unwrap();
     let first = fixture_batch();
     log_batch(&rec, &first, &mut state, 0).unwrap();
     let mut second = Arc::try_unwrap(fixture_batch()).unwrap();
@@ -876,7 +877,11 @@ fn full_resolution_batch_log_cost_is_measured() {
     let rec = RecordingStreamBuilder::new("native-rerun-log-cost")
         .save(&path)
         .unwrap();
-    let mut state = Projection::new(1_280, 720, SignalConfig::DEFAULT).unwrap();
+    let mut state = Projection::new(
+        validate_geometry(1_280, 720).unwrap(),
+        SignalConfig::DEFAULT,
+    )
+    .unwrap();
     let batch = Arc::new(NativeBatch {
         events: (0..MAX_NATIVE_BATCH_EVENTS)
             .map(|index| NativeEvent {
@@ -911,7 +916,11 @@ fn full_resolution_batch_log_cost_is_measured() {
 
 #[test]
 fn projection_uses_full_sensor_resolution_with_bounded_state() {
-    let projection = Projection::new(1_280, 720, SignalConfig::DEFAULT).unwrap();
+    let projection = Projection::new(
+        validate_geometry(1_280, 720).unwrap(),
+        SignalConfig::DEFAULT,
+    )
+    .unwrap();
     assert_eq!(
         (projection.display_width, projection.display_height),
         (1_280, 720)
@@ -930,7 +939,11 @@ fn projection_uses_full_sensor_resolution_with_bounded_state() {
         ) <= MAX_PROJECTION_MEMORY_BYTES
     );
 
-    let full_hd = Projection::new(1_920, 1_080, SignalConfig::DEFAULT).unwrap();
+    let full_hd = Projection::new(
+        validate_geometry(1_920, 1_080).unwrap(),
+        SignalConfig::DEFAULT,
+    )
+    .unwrap();
     assert_eq!(
         (full_hd.display_width, full_hd.display_height),
         (1_920, 1_080)
@@ -943,7 +956,7 @@ fn projection_uses_full_sensor_resolution_with_bounded_state() {
             SignalConfig::DEFAULT.retained_bytes()
         ) > MAX_PROJECTION_MEMORY_BYTES
     );
-    assert!(Projection::new(3_840, 2_160, SignalConfig::DEFAULT).is_err());
+    assert!(validate_geometry(3_840, 2_160).is_err());
     eprintln!(
         "NATIVE_RERUN_PROJECTION hd_retained_bytes={} full_hd_retained_bytes={} limit_bytes={}",
         projection.retained_bytes(),

@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use native_stream_types::SensorGeometry;
 use prophesee_events::signals::SignalConfig;
 
 use super::{
@@ -89,7 +90,7 @@ impl NativeRerunLifecycle {
     pub(super) fn start(
         &mut self,
         request: RerunStartRequest,
-        dimensions: (u32, u32),
+        geometry: SensorGeometry,
         stats: &Arc<Mutex<StreamStats>>,
         bus: &OutputBus,
     ) {
@@ -98,8 +99,8 @@ impl NativeRerunLifecycle {
             .and_then(|kind| match kind {
                 native_rerun::SessionKind::Streaming { .. } => {
                     native_rerun::NativeRerun::start_streaming_with_wake(
-                        dimensions.0,
-                        dimensions.1,
+                        geometry.width(),
+                        geometry.height(),
                         self.signal,
                         Arc::clone(&self.wake),
                     )
@@ -107,8 +108,8 @@ impl NativeRerunLifecycle {
                 native_rerun::SessionKind::Recording { path } => {
                     native_rerun::NativeRerun::start_recording_with_wake(
                         path,
-                        dimensions.0,
-                        dimensions.1,
+                        geometry.width(),
+                        geometry.height(),
                         self.signal,
                         Arc::clone(&self.wake),
                     )
@@ -139,7 +140,7 @@ impl NativeRerunLifecycle {
 
     pub(super) fn poll(
         &mut self,
-        dimensions: (u32, u32),
+        geometry: SensorGeometry,
         stats: &Arc<Mutex<StreamStats>>,
         bus: &OutputBus,
     ) {
@@ -183,7 +184,7 @@ impl NativeRerunLifecycle {
         if self.session.is_none()
             && let Some(request) = self.pending_start.take()
         {
-            self.start(request, dimensions, stats, bus);
+            self.start(request, geometry, stats, bus);
         }
     }
 }
@@ -191,7 +192,7 @@ impl NativeRerunLifecycle {
 pub(super) fn request_rerun_start(
     lifecycle: &mut NativeRerunLifecycle,
     request: RerunStartRequest,
-    dimensions: (u32, u32),
+    geometry: SensorGeometry,
     stats: &Arc<Mutex<StreamStats>>,
     bus: &OutputBus,
 ) {
@@ -205,27 +206,27 @@ pub(super) fn request_rerun_start(
         }
     } else {
         lifecycle.pending_start = None;
-        lifecycle.start(request, dimensions, stats, bus);
+        lifecycle.start(request, geometry, stats, bus);
     }
 }
 
 pub(super) fn handle_rerun_command(
     lifecycle: &mut NativeRerunLifecycle,
     command: WorkerCommand,
-    dimensions: (u32, u32),
+    geometry: SensorGeometry,
     stats: &Arc<Mutex<StreamStats>>,
     bus: &OutputBus,
 ) {
     match command {
         WorkerCommand::EnableRerun => {
-            request_rerun_start(lifecycle, RerunStartRequest::Stream, dimensions, stats, bus);
+            request_rerun_start(lifecycle, RerunStartRequest::Stream, geometry, stats, bus);
         }
         #[cfg(test)]
         WorkerCommand::RecordRerun(path) => {
             request_rerun_start(
                 lifecycle,
                 RerunStartRequest::Record(path),
-                dimensions,
+                geometry,
                 stats,
                 bus,
             );
@@ -249,9 +250,9 @@ pub(super) fn handle_rerun_command(
 
 pub(super) fn reap_native_rerun(
     lifecycle: &mut NativeRerunLifecycle,
-    dimensions: (u32, u32),
+    geometry: SensorGeometry,
     stats: &Arc<Mutex<StreamStats>>,
     bus: &OutputBus,
 ) {
-    lifecycle.poll(dimensions, stats, bus);
+    lifecycle.poll(geometry, stats, bus);
 }

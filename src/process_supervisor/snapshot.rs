@@ -1,4 +1,5 @@
 use super::*;
+use native_stream_types::FrameGeometry;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -49,7 +50,6 @@ pub struct PreviewFrame {
     pub sensor_height: u32,
 }
 
-const PREVIEW_IMAGE_EDGE_LIMIT: u32 = native_stream_types::MAX_NATIVE_PREVIEW_EDGE;
 const PREVIEW_IMAGE_BYTES_PER_PIXEL: usize = 4;
 const PREVIEW_IMAGE_PALETTE: [[u8; 4]; 3] =
     [[0, 0, 0, 255], [255, 205, 0, 255], [0, 184, 255, 255]];
@@ -185,18 +185,12 @@ impl PreviewFrame {
         width: u32,
         height: u32,
     ) -> Option<(Arc<gpui::RenderImage>, u64, u64)> {
-        if width == 0
-            || height == 0
-            || width > PREVIEW_IMAGE_EDGE_LIMIT
-            || height > PREVIEW_IMAGE_EDGE_LIMIT
-        {
-            return None;
-        }
-        let expected = (width as usize).checked_mul(height as usize)?;
-        if pixels.len() != expected {
-            return None;
-        }
-        let byte_len = expected.checked_mul(PREVIEW_IMAGE_BYTES_PER_PIXEL)?;
+        let geometry = FrameGeometry::new(width, height, width, height).ok()?;
+        geometry.validate_pixels(pixels.len()).ok()?;
+        let byte_len = geometry
+            .sensor()
+            .pixel_bytes(PREVIEW_IMAGE_BYTES_PER_PIXEL)
+            .ok()?;
         let mut bgra = Vec::with_capacity(byte_len);
         let mut positive_count = 0u64;
         let mut negative_count = 0u64;
@@ -739,27 +733,16 @@ mod tests {
         assert!(PreviewFrame::make_image(&[0], 2, 2).is_none());
         assert!(PreviewFrame::make_image(&[], 0, 1).is_none());
         assert!(PreviewFrame::make_image(&[], 1, 0).is_none());
+        let edge_limit = native_stream_types::MAX_NATIVE_PREVIEW_EDGE;
         assert!(
-            PreviewFrame::make_image(
-                &vec![0; PREVIEW_IMAGE_EDGE_LIMIT as usize + 1],
-                PREVIEW_IMAGE_EDGE_LIMIT + 1,
-                1
-            )
-            .is_none()
+            PreviewFrame::make_image(&vec![0; edge_limit as usize + 1], edge_limit + 1, 1)
+                .is_none()
         );
-        assert!(
-            PreviewFrame::make_image(
-                &vec![0; PREVIEW_IMAGE_EDGE_LIMIT as usize],
-                PREVIEW_IMAGE_EDGE_LIMIT,
-                1
-            )
-            .is_some()
-        );
-        let max_pixels = vec![1; PREVIEW_IMAGE_EDGE_LIMIT as usize];
+        assert!(PreviewFrame::make_image(&vec![0; edge_limit as usize], edge_limit, 1).is_some());
+        let max_pixels = vec![1; edge_limit as usize];
         let (max_image, positive_count, negative_count) =
-            PreviewFrame::make_image(&max_pixels, PREVIEW_IMAGE_EDGE_LIMIT, 1)
-                .expect("edge-limit preview image");
-        assert_eq!(positive_count, u64::from(PREVIEW_IMAGE_EDGE_LIMIT));
+            PreviewFrame::make_image(&max_pixels, edge_limit, 1).expect("edge-limit preview image");
+        assert_eq!(positive_count, u64::from(edge_limit));
         assert_eq!(negative_count, 0);
         assert_eq!(
             max_image.as_bytes(0).expect("edge-limit frame").len(),

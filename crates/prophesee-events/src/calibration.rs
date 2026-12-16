@@ -80,13 +80,13 @@ pub fn analyze_calibration_recording(
             height: profile.mask.sensor_height,
         }
     })?;
-    let geometry = &recording.header.geometry;
-    if geometry.width_px != profile.mask.sensor_width
-        || geometry.height_px != profile.mask.sensor_height
+    let geometry = recording.header.geometry;
+    if geometry.width_px() != profile.mask.sensor_width
+        || geometry.height_px() != profile.mask.sensor_height
     {
         return Err(CalibrationAnalysisError::GeometryMismatch {
-            container_width: geometry.width_px,
-            container_height: geometry.height_px,
+            container_width: geometry.width_px(),
+            container_height: geometry.height_px(),
             profile_width: profile.mask.sensor_width,
             profile_height: profile.mask.sensor_height,
         });

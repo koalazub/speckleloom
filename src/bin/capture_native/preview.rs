@@ -5,7 +5,7 @@ use std::{
 
 use capture_protocol_core::{configuration, wire};
 use native_preview::{LatestSlot, NativePreview, PreviewFrameBuffer, RetainedBytes};
-use native_stream_types::NativeBatch;
+use native_stream_types::{NativeBatch, SensorGeometry};
 
 use super::{
     native_display_policy,
@@ -118,15 +118,15 @@ pub(super) fn fail_preview(
 
 pub(super) fn preview_worker(
     input: Arc<LatestSlot<PreviewInput>>,
-    dimensions: (u32, u32),
+    geometry: SensorGeometry,
     initial_accumulation_ms: u32,
     initial_target_fps: u16,
     stats: Arc<Mutex<StreamStats>>,
     bus: Arc<OutputBus>,
 ) {
     let initial = match NativePreview::new_full_resolution(
-        dimensions.0,
-        dimensions.1,
+        geometry.width(),
+        geometry.height(),
         initial_accumulation_ms,
     ) {
         Ok(preview) => preview,

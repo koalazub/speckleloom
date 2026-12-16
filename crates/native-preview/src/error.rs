@@ -132,6 +132,10 @@ pub enum PreviewError {
     SensorDimensionsOutOfRange,
     SensorPixelLimitExceeded,
     PreviewEdgeNotPositive,
+    PreviewEdgeOutOfRange {
+        edge: u32,
+        max_edge_px: u32,
+    },
     PreviewMemoryFitExceeded,
     AllocationFailed {
         resource: PreviewAllocation,
@@ -175,6 +179,10 @@ impl Display for PreviewError {
             Self::PreviewEdgeNotPositive => {
                 formatter.write_str("preview longest edge must be positive")
             }
+            Self::PreviewEdgeOutOfRange { edge, max_edge_px } => write!(
+                formatter,
+                "preview longest edge {edge} exceeds the {max_edge_px}-pixel maximum"
+            ),
             Self::PreviewMemoryFitExceeded => {
                 formatter.write_str("preview buffers cannot fit the memory limit")
             }

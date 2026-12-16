@@ -59,7 +59,7 @@ fn raw_spec_reuses_recording_snapshot_manifest_and_typed_attachments() {
     assert_eq!(spec.source.name, info.name);
     assert_eq!(spec.source.serial, info.serial);
     assert_eq!(
-        (spec.geometry.width_px, spec.geometry.height_px),
+        (spec.geometry.width_px(), spec.geometry.height_px()),
         (info.width, info.height)
     );
     assert_ne!(spec.session_id, [0_u8; 16]);

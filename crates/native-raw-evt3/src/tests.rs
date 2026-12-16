@@ -1864,6 +1864,28 @@ fn incomplete_reasons_stay_distinct_and_reach_admission_callers_as_a_source() {
 }
 
 #[test]
+fn sensor_geometry_preserves_raw_evt3_uint16_edge_and_pixel_limits() {
+    let evk4 = SensorGeometry::new(1280, 720).unwrap();
+    assert_eq!((evk4.width_px(), evk4.height_px()), (1280, 720));
+    assert_eq!(evk4.pixel_count(), 921_600);
+    let maximum_pixels = SensorGeometry::new(65_535, 256).unwrap();
+    assert_eq!(
+        (maximum_pixels.width_px(), maximum_pixels.height_px()),
+        (65_535, 256)
+    );
+    assert_eq!(maximum_pixels.pixel_count(), 16_776_960);
+    for (width, height) in [(0, 1), (1, 0), (65_536, 1), (1, 65_536), (65_535, 257)] {
+        assert!(
+            matches!(
+                SensorGeometry::new(width, height),
+                Err(RawEvt3Error::InvalidConfiguration(_))
+            ),
+            "{width}x{height} must remain outside raw EVT3 bounds"
+        );
+    }
+}
+
+#[test]
 fn version_two_requires_the_attachment_channel_before_blocks() {
     let directory = TestDirectory::new();
     let path = directory.path().join("missing-attachments.evt3");

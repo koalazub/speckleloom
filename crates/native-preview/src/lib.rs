@@ -26,8 +26,6 @@ use metal_accumulator::MetalAccumulator;
 
 pub const MAX_ACCUMULATION_MS: u32 = 10_000;
 pub const MAX_PREVIEW_MEMORY_BYTES: usize = 192 * 1024 * 1024;
-pub(crate) const MAX_SENSOR_PIXELS: u64 = 64_000_000;
-pub(crate) const MAX_SENSOR_DIMENSION: u32 = u16::MAX as u32 + 1;
 pub(crate) const WIRE_PREVIEW_MAX_EDGE: u32 = 640;
 pub(crate) const PREVIEW_TIME_BUCKETS: usize = 10;
 

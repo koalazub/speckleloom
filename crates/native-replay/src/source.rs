@@ -304,8 +304,8 @@ pub(crate) fn validate_channel(
         )));
     }
     for (key, expected) in [
-        ("sensor_width", geometry.width),
-        ("sensor_height", geometry.height),
+        ("sensor_width", geometry.width()),
+        ("sensor_height", geometry.height()),
     ] {
         if let Some(value) = signature.metadata.get(key) {
             let parsed = value.parse::<u32>().map_err(|error| {
@@ -419,13 +419,18 @@ pub(crate) fn sensor_geometry(
     })?;
     let width = metadata_u32(run_stats, "sensor_width")?;
     let height = metadata_u32(run_stats, "sensor_height")?;
-    if width == 0 || height == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX) {
-        return Err(NativeReplayError::InvalidSource(
-            "run_stats geometry is outside the uint16 sensor bounds".to_owned(),
-        ));
-    }
+    let geometry =
+        SensorGeometry::new_bounded(width, height, native_stream_types::UINT16_SENSOR_BOUNDS)
+            .map_err(|error| {
+                NativeReplayError::InvalidSource(format!(
+                    "run_stats geometry is outside the uint16 sensor bounds: {error}"
+                ))
+            })?;
     if let Some(bench) = metadata.get("bench") {
-        for (key, value) in [("sensor_width", width), ("sensor_height", height)] {
+        for (key, value) in [
+            ("sensor_width", geometry.width()),
+            ("sensor_height", geometry.height()),
+        ] {
             if let Some(encoded) = bench.get(key) {
                 let parsed = encoded.parse::<u32>().map_err(|error| {
                     NativeReplayError::InvalidSource(format!("bench {key} is invalid: {error}"))
@@ -438,7 +443,7 @@ pub(crate) fn sensor_geometry(
             }
         }
     }
-    Ok(SensorGeometry { width, height })
+    Ok(geometry)
 }
 
 pub(crate) fn expected_counts(

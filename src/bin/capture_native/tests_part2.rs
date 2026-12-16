@@ -32,7 +32,9 @@ fn invalid_preview_settings_publish_error_close_slot_and_skip_acknowledgement() 
         let input = Arc::clone(&input);
         let stats = Arc::clone(&stats);
         let bus = Arc::clone(&bus);
-        thread::spawn(move || preview_worker(input, (1, 1), 10, 120, stats, bus))
+        thread::spawn(move || {
+            preview_worker(input, SensorGeometry::new(1, 1).unwrap(), 10, 120, stats, bus)
+        })
     };
 
     assert!(
@@ -536,8 +538,7 @@ fn hot_pixel_report_packet_preserves_candidates_mask_and_rejections() {
     let rejected = rejected_hot_pixel_report(
         capture_protocol_core::HotPixelProfileState::Active(profile),
         9,
-        profile.mask.sensor_width,
-        profile.mask.sensor_height,
+        SensorGeometry::new(profile.mask.sensor_width, profile.mask.sensor_height).unwrap(),
         NativeHotPixelStatus::RejectedNotIdle,
     )
     .unwrap();

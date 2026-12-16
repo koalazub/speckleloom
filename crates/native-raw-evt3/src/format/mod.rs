@@ -69,8 +69,6 @@ pub(crate) const MAX_ATTACHMENT_NAME_BYTES: usize = 128;
 pub(crate) const MAX_ATTACHMENT_BODY_BYTES: usize = MAX_ATTACHMENTS
     * (ATTACHMENT_ENTRY_HEADER_BYTES + MAX_ATTACHMENT_NAME_BYTES + MAX_ATTACHMENT_BYTES)
     + 4;
-pub(crate) const MAX_SENSOR_EDGE_PX: u32 = 65_535;
-pub(crate) const MAX_SENSOR_PIXELS: u64 = 16_777_216;
 
 pub(crate) const MANIFEST_SOURCE_KIND: &str = "source.kind";
 pub(crate) const MANIFEST_SOURCE_MODEL: &str = "source.model";

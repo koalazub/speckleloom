@@ -1,4 +1,5 @@
 use flatbuffers::FlatBufferBuilder;
+use native_stream_types::FrameGeometry;
 
 use crate::message::Source;
 use crate::reports::{
@@ -101,13 +102,16 @@ pub struct FramePacket<'a> {
 }
 
 pub fn encode_frame_packet(frame: &FramePacket<'_>) -> Result<Vec<u8>, ProtocolError> {
-    message::validate_frame_geometry(
+    let geometry = FrameGeometry::new(
         frame.width,
         frame.height,
         frame.sensor_width,
         frame.sensor_height,
-        frame.pixels.len(),
-    )?;
+    )
+    .map_err(ProtocolError::InvalidFrameGeometry)?;
+    geometry
+        .validate_pixels(frame.pixels.len())
+        .map_err(ProtocolError::InvalidFrameGeometry)?;
     message::validate_frame_pixels(frame.pixels)?;
     let mut builder = FlatBufferBuilder::new();
     let pixels = builder.create_vector(frame.pixels);
@@ -115,10 +119,10 @@ pub fn encode_frame_packet(frame: &FramePacket<'_>) -> Result<Vec<u8>, ProtocolE
         &mut builder,
         &wire::FrameArgs {
             sequence: frame.sequence,
-            width: frame.width,
-            height: frame.height,
-            sensor_width: frame.sensor_width,
-            sensor_height: frame.sensor_height,
+            width: geometry.width(),
+            height: geometry.height(),
+            sensor_width: geometry.sensor().width(),
+            sensor_height: geometry.sensor().height(),
             sensor_clock_us: frame.sensor_clock_us,
             pixels: Some(pixels),
         },

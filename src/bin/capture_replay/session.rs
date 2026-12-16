@@ -28,7 +28,7 @@ fn decode_device(info: &NativeReplayInfo) -> Result<Option<protocol::DeviceInfo>
         return Ok(None);
     };
     let device = protocol::decode_device_attachment(bytes)?;
-    if device.width != info.geometry.width || device.height != info.geometry.height {
+    if device.width != info.geometry.width() || device.height != info.geometry.height() {
         return Err("MCAP device attachment geometry disagrees with run_stats".to_owned());
     }
     Ok(Some(device))
@@ -155,8 +155,8 @@ pub(super) fn run() -> Result<u8, String> {
         playback_end_us,
         selection: playback,
         playback_loop: arguments.playback_loop,
-        width: info.geometry.width,
-        height: info.geometry.height,
+        width: info.geometry.width(),
+        height: info.geometry.height(),
         preview,
         visualization,
         preview_fps: arguments.preview_fps,

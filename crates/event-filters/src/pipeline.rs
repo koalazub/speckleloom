@@ -1,44 +1,24 @@
-use native_stream_types::NativeEvent;
+use native_stream_types::{NativeEvent, SensorGeometry, SensorGeometryError};
 
 use crate::filter::{
     FilterCounts, FilterError, FilterKind, FilterSpec, FilterStageCounts, MAX_FILTER_COUNT,
-    MAX_FILTER_STATE_BYTES, MAX_SENSOR_COORDINATE, MAX_SENSOR_PIXELS, MAX_STATE_SENSOR_PIXELS,
+    MAX_FILTER_STATE_BYTES, MAX_STATE_SENSOR_PIXELS,
 };
 use crate::state::TemporalFilterState;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SensorGeometry {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) pixels: usize,
+fn filter_geometry_error(error: SensorGeometryError) -> FilterError {
+    match error {
+        SensorGeometryError::ZeroDimension { .. }
+        | SensorGeometryError::EdgeExceeded { .. }
+        | SensorGeometryError::PixelCountExceeded { .. } => FilterError::SensorGeometryOutOfBounds,
+        SensorGeometryError::PixelCountOverflow { .. } => FilterError::SensorGeometryOverflow,
+    }
 }
 
-impl SensorGeometry {
-    pub(crate) fn new(width: u32, height: u32) -> Result<Self, FilterError> {
-        let pixels = u64::from(width)
-            .checked_mul(u64::from(height))
-            .ok_or(FilterError::SensorGeometryOverflow)?;
-        if width == 0
-            || height == 0
-            || width > MAX_SENSOR_COORDINATE
-            || height > MAX_SENSOR_COORDINATE
-            || pixels > MAX_SENSOR_PIXELS
-        {
-            return Err(FilterError::SensorGeometryOutOfBounds);
-        }
-        let pixels = usize::try_from(pixels).map_err(|_| FilterError::SensorGeometryOutOfBounds)?;
-        Ok(Self {
-            width,
-            height,
-            pixels,
-        })
-    }
-
-    fn state_bytes(self, has_refractory: bool, has_neighbor: bool) -> u64 {
-        self.pixels as u64
-            * (std::mem::size_of::<u64>() as u64 + std::mem::size_of::<bool>() as u64)
-            * (u64::from(has_refractory) + 2 * u64::from(has_neighbor))
-    }
+fn state_bytes(geometry: SensorGeometry, has_refractory: bool, has_neighbor: bool) -> u64 {
+    geometry.pixel_count()
+        * (std::mem::size_of::<u64>() as u64 + std::mem::size_of::<bool>() as u64)
+        * (u64::from(has_refractory) + 2 * u64::from(has_neighbor))
 }
 
 pub struct EventFilterPipeline {
@@ -55,7 +35,7 @@ impl EventFilterPipeline {
     }
 
     pub fn try_new(width: u32, height: u32, filters: Vec<FilterSpec>) -> Result<Self, FilterError> {
-        let geometry = SensorGeometry::new(width, height)?;
+        let geometry = SensorGeometry::new(width, height).map_err(filter_geometry_error)?;
         let (filters, temporal) = Self::prepare(geometry, filters)?;
         Ok(Self {
             geometry,
@@ -100,13 +80,16 @@ impl EventFilterPipeline {
         }
         let has_refractory = kinds & FilterKind::PerPixelRefractory.bit() != 0;
         let has_neighbor = kinds & FilterKind::SpatiotemporalNeighbor.bit() != 0;
-        if (has_refractory || has_neighbor) && geometry.pixels as u64 > MAX_STATE_SENSOR_PIXELS {
+        if (has_refractory || has_neighbor) && geometry.pixel_count() > MAX_STATE_SENSOR_PIXELS {
             return Err(FilterError::SensorStateLimitExceeded);
         }
-        if geometry.state_bytes(has_refractory, has_neighbor) > MAX_FILTER_STATE_BYTES {
+        if state_bytes(geometry, has_refractory, has_neighbor) > MAX_FILTER_STATE_BYTES {
             return Err(FilterError::FilterStateByteBudgetExceeded);
         }
-        let temporal = TemporalFilterState::new(has_refractory, has_neighbor, geometry.pixels);
+        let pixels = geometry
+            .pixel_count_usize()
+            .map_err(filter_geometry_error)?;
+        let temporal = TemporalFilterState::new(has_refractory, has_neighbor, pixels);
         Ok((filters, temporal))
     }
 
@@ -172,15 +155,15 @@ impl EventFilterPipeline {
                 } => events.retain(|event| if event.on { include_on } else { include_off }),
                 FilterSpec::PerPixelRefractory { refractory_us } => self
                     .temporal
-                    .apply_refractory(events, self.geometry.width as usize, refractory_us)?,
+                    .apply_refractory(events, self.geometry.width() as usize, refractory_us)?,
                 FilterSpec::SpatiotemporalNeighbor {
                     time_window_us,
                     radius_px,
                     min_neighbors,
                 } => self.temporal.apply_neighbor(
                     events,
-                    self.geometry.width,
-                    self.geometry.height,
+                    self.geometry.width(),
+                    self.geometry.height(),
                     time_window_us,
                     radius_px,
                     min_neighbors,

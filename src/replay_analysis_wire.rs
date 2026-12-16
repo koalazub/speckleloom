@@ -12,7 +12,7 @@ use crate::{
     },
     replay_analysis_ui::{
         ClipExportMode, ClipExportProgress, ClipExportReceipt, ClipInputIdentity,
-        DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, MAX_NEIGHBOR_RADIUS, MAX_SENSOR_COORDINATE,
+        DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, MAX_NEIGHBOR_RADIUS, MAX_SENSOR_EDGE_PX,
         PerPixelRefractoryFilter, PlaybackSelection, PolarityFilter, ReplayAnalysisOutcome,
         ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest,
         ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayExportCancelRequest, ReplayFilterChain,
@@ -81,8 +81,8 @@ fn filter_fields(filter: &ReplayFilterSpec) -> Result<ReplayFilterFields, String
         ReplayFilterSpec::SpatialRoi(value) => {
             if value.x_min >= value.x_max_exclusive
                 || value.y_min >= value.y_max_exclusive
-                || value.x_max_exclusive > MAX_SENSOR_COORDINATE
-                || value.y_max_exclusive > MAX_SENSOR_COORDINATE
+                || value.x_max_exclusive > MAX_SENSOR_EDGE_PX
+                || value.y_max_exclusive > MAX_SENSOR_EDGE_PX
             {
                 return Err(
                     "replay spatial ROI must have positive area inside coordinate bounds".into(),
@@ -418,12 +418,8 @@ fn decode_snapshot(
         .ok_or_else(|| "replay snapshot has no source path".to_owned())?;
     let sensor_time_range = SensorTimeBounds::new(timeline.start_us, timeline.end_us_inclusive)
         .map_err(|error| format!("invalid replay sensor-time bounds: {error}"))?;
-    let geometry = SensorGeometry {
-        width: timeline.width,
-        height: timeline.height,
-    }
-    .validate()
-    .map_err(|error| format!("invalid replay geometry: {error}"))?;
+    let geometry = SensorGeometry::new(timeline.width, timeline.height)
+        .map_err(|error| format!("invalid replay geometry: {error}"))?;
     let out_point = if timeline.has_out_point {
         Some(sensor_time_from_halves(
             timeline.out_point_us_exclusive_hi,

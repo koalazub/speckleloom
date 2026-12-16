@@ -5,4 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
+native-stream-types = { path = "../native-stream-types" }
 thiserror = { workspace = true }

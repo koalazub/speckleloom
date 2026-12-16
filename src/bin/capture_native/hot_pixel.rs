@@ -7,7 +7,7 @@ use native_camera::{
 };
 use native_stream_types::{
     HotPixelDetectionProfile, HotPixelProfile, NativeBatch, PixelMaskEncoding, PixelMaskProfile,
-    PixelMaskSupport,
+    PixelMaskSupport, SensorGeometry,
 };
 
 use super::output::{OutputBus, publish_error};
@@ -340,8 +340,7 @@ fn publish_hot_pixel_cancellation(
 pub(super) fn rejected_hot_pixel_report(
     profile: capture_protocol_core::HotPixelProfileState,
     generation: u64,
-    width: u32,
-    height: u32,
+    geometry: SensorGeometry,
     status: NativeHotPixelStatus,
 ) -> Option<NativeHotPixelReport> {
     let (mask_profile, detection_profile, word_count) = match profile {
@@ -358,8 +357,8 @@ pub(super) fn rejected_hot_pixel_report(
         generation,
         mask_profile,
         detection_profile,
-        sensor_width: width,
-        sensor_height: height,
+        sensor_width: geometry.width(),
+        sensor_height: geometry.height(),
         start_sensor_time_us: 0,
         end_sensor_time_us: 0,
         window_duration_us: 0,
@@ -427,16 +426,14 @@ impl HotPixelRuntime {
         &mut self,
         recording_requested: bool,
         generation: u64,
-        width: u32,
-        height: u32,
+        geometry: SensorGeometry,
         bus: &OutputBus,
     ) -> Result<(), String> {
         let report = if recording_requested {
             rejected_hot_pixel_report(
                 self.profile,
                 generation,
-                width,
-                height,
+                geometry,
                 NativeHotPixelStatus::RejectedNotIdle,
             )
         } else if let HotPixelDetectorSlot::Active(detector) = &mut self.detector {
@@ -445,8 +442,7 @@ impl HotPixelRuntime {
             rejected_hot_pixel_report(
                 self.profile,
                 generation,
-                width,
-                height,
+                geometry,
                 NativeHotPixelStatus::RejectedGeometry,
             )
         };
@@ -466,8 +462,7 @@ impl HotPixelRuntime {
     pub(super) fn stop_baseline(
         &mut self,
         generation: u64,
-        width: u32,
-        height: u32,
+        geometry: SensorGeometry,
         bus: &OutputBus,
     ) -> Result<(), String> {
         let report = match &mut self.detector {
@@ -475,8 +470,7 @@ impl HotPixelRuntime {
             HotPixelDetectorSlot::Inactive => rejected_hot_pixel_report(
                 self.profile,
                 generation,
-                width,
-                height,
+                geometry,
                 NativeHotPixelStatus::RejectedGeometry,
             ),
         };

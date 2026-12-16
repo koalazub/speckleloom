@@ -406,10 +406,12 @@ fn write_derivation(
     file: File,
     piezo_spool: Option<&Path>,
 ) -> Result<(RawDerivationReport, File), DerivationError> {
-    let width = u16::try_from(header.geometry.width_px)
-        .map_err(|_| DerivationError::SensorWidthOverflow)?;
-    let height = u16::try_from(header.geometry.height_px)
-        .map_err(|_| DerivationError::SensorHeightOverflow)?;
+    let Ok(width) = u16::try_from(header.geometry.width_px()) else {
+        return Err(DerivationError::SensorWidthOverflow);
+    };
+    let Ok(height) = u16::try_from(header.geometry.height_px()) else {
+        return Err(DerivationError::SensorHeightOverflow);
+    };
     let mut writer = McapWriter::with_options(file, writer_options())
         .map_err(|error| format!("cannot initialize derived MCAP writer: {error}"))?;
     let channels = write_initial_records(
@@ -537,10 +539,13 @@ fn write_derivation(
     let mut run_stats = BTreeMap::new();
     run_stats.insert("events_total".into(), event_count.to_string());
     run_stats.insert("triggers_total".into(), trigger_count.to_string());
-    run_stats.insert("sensor_width".into(), header.geometry.width_px.to_string());
+    run_stats.insert(
+        "sensor_width".into(),
+        header.geometry.width_px().to_string(),
+    );
     run_stats.insert(
         "sensor_height".into(),
-        header.geometry.height_px.to_string(),
+        header.geometry.height_px().to_string(),
     );
     rates.append_metadata(&mut run_stats);
     writer
@@ -716,8 +721,8 @@ fn build_provenance(
         return Err("raw EVT3 recording configuration exceeds 32 fields".into());
     }
     for (key, expected) in [
-        ("sensor_width", header.geometry.width_px),
-        ("sensor_height", header.geometry.height_px),
+        ("sensor_width", header.geometry.width_px()),
+        ("sensor_height", header.geometry.height_px()),
     ] {
         if let Some(value) = bench.get(key) {
             let parsed = value
@@ -1473,8 +1478,8 @@ fn encode_device_attachment(header: &ContainerHeader) -> Result<Vec<u8>, Derivat
         &wire::DeviceArgs {
             name: Some(name),
             serial: Some(serial),
-            width: header.geometry.width_px,
-            height: header.geometry.height_px,
+            width: header.geometry.width_px(),
+            height: header.geometry.height_px(),
             error: None,
         },
     );

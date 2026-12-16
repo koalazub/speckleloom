@@ -1,5 +1,5 @@
 use event_filters::{EventFilterPipeline, FilterCounts, FilterSpec};
-use native_stream_types::NativeEvent;
+use native_stream_types::{NativeEvent, SensorGeometry};
 
 pub(super) enum FilterChange {
     Set(Vec<FilterSpec>),
@@ -20,18 +20,18 @@ enum FilterStatus {
 }
 
 pub(super) struct FilterState {
-    width: u32,
-    height: u32,
+    geometry: SensorGeometry,
     status: FilterStatus,
 }
 
 impl FilterState {
     pub(super) fn new(width: u32, height: u32) -> Result<Self, String> {
-        let pipeline = EventFilterPipeline::new(width, height, Vec::new())
+        let geometry = SensorGeometry::new(width, height)
+            .map_err(|error| format!("replay filter geometry: {error}"))?;
+        let pipeline = EventFilterPipeline::new(geometry.width(), geometry.height(), Vec::new())
             .map_err(|error| format!("replay filter pipeline: {error}"))?;
         Ok(Self {
-            width,
-            height,
+            geometry,
             status: FilterStatus::Active {
                 pipeline,
                 filters: Vec::new(),
@@ -51,7 +51,8 @@ impl FilterState {
         } else {
             filters.clone()
         };
-        let pipeline = EventFilterPipeline::new(self.width, self.height, configured)?;
+        let pipeline =
+            EventFilterPipeline::new(self.geometry.width(), self.geometry.height(), configured)?;
         let status = if bypassed {
             FilterStatus::Bypassed { pipeline, filters }
         } else {
@@ -62,8 +63,7 @@ impl FilterState {
             }
         };
         Ok(Self {
-            width: self.width,
-            height: self.height,
+            geometry: self.geometry,
             status,
         })
     }

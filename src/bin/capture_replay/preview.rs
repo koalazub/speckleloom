@@ -185,8 +185,8 @@ pub(super) fn new_preview(
     accumulation_ms: u32,
 ) -> Result<ReplayPreview, String> {
     ReplayPreview::new_with_config(
-        info.geometry.width,
-        info.geometry.height,
+        info.geometry.width(),
+        info.geometry.height(),
         accumulation_ms,
         PreviewConfig {
             resolution: PreviewResolution::LongestEdge(MAX_NATIVE_PREVIEW_EDGE),

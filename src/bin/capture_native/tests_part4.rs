@@ -336,7 +336,9 @@ fn display_acknowledgement_waits_for_actual_preview_settings_application() {
         let input = Arc::clone(&input);
         let stats = Arc::clone(&stats);
         let bus = Arc::clone(&bus);
-        thread::spawn(move || preview_worker(input, (8, 8), 10, 120, stats, bus))
+        thread::spawn(move || {
+            preview_worker(input, SensorGeometry::new(8, 8).unwrap(), 10, 120, stats, bus)
+        })
     };
     assert!(
         input

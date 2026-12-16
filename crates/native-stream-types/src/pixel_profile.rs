@@ -4,9 +4,14 @@ use std::{
     time::Duration,
 };
 
+use crate::geometry::{
+    EVK4_SENSOR_HEIGHT_PX, EVK4_SENSOR_WIDTH_PX, PREVIEW_SENSOR_BOUNDS, SensorGeometry,
+    SensorGeometryError,
+};
+
 pub const EVK4_PIXEL_MASK_PROFILE: PixelMaskProfile = PixelMaskProfile {
-    sensor_width: 1280,
-    sensor_height: 720,
+    sensor_width: EVK4_SENSOR_WIDTH_PX,
+    sensor_height: EVK4_SENSOR_HEIGHT_PX,
     maximum_entries: 64,
     code_bits: 21,
     word_count: 21,
@@ -116,21 +121,26 @@ impl PixelMaskProfile {
         self.word_count
     }
 
+    pub fn sensor_geometry(self) -> Result<SensorGeometry, PixelMaskProfileError> {
+        SensorGeometry::new_bounded(self.sensor_width, self.sensor_height, PREVIEW_SENSOR_BOUNDS)
+            .map_err(|error| match error {
+                SensorGeometryError::ZeroDimension { .. } => PixelMaskProfileError::ZeroGeometry,
+                SensorGeometryError::EdgeExceeded { .. }
+                | SensorGeometryError::PixelCountExceeded { .. }
+                | SensorGeometryError::PixelCountOverflow { .. } => {
+                    PixelMaskProfileError::GeometryBeyondSensorBounds {
+                        width: self.sensor_width,
+                        height: self.sensor_height,
+                    }
+                }
+            })
+    }
+
     pub fn validate(self) -> Result<(), PixelMaskProfileError> {
         if !self.support().is_supported() {
             return Err(PixelMaskProfileError::UnsupportedEncoding);
         }
-        if self.sensor_width == 0 || self.sensor_height == 0 {
-            return Err(PixelMaskProfileError::ZeroGeometry);
-        }
-        if self.sensor_width > crate::MAX_NATIVE_PREVIEW_EDGE
-            || self.sensor_height > crate::MAX_NATIVE_PREVIEW_EDGE
-        {
-            return Err(PixelMaskProfileError::GeometryBeyondSensorBounds {
-                width: self.sensor_width,
-                height: self.sensor_height,
-            });
-        }
+        let geometry = self.sensor_geometry()?;
         if self.maximum_entries == 0 {
             return Err(PixelMaskProfileError::ZeroMaximumEntries);
         }
@@ -178,7 +188,7 @@ impl PixelMaskProfile {
                         code_bits: self.code_bits,
                     });
                 }
-                let pixels = u64::from(self.sensor_width) * u64::from(self.sensor_height);
+                let pixels = geometry.pixel_count();
                 if pixels > self.maximum_entries as u64 {
                     return Err(PixelMaskProfileError::BitmapEntriesBelowPixels {
                         maximum_entries: self.maximum_entries,

@@ -53,19 +53,20 @@ pub(crate) fn decode_device_geometry(data: &[u8]) -> Result<DeviceGeometry, Stri
     let device = ready
         .device()
         .ok_or_else(|| "device.pcapmsg SessionReady has no device geometry".to_string())?;
-    let geometry = DeviceGeometry {
-        width: device.width(),
-        height: device.height(),
-    };
-    if geometry.width == 0
-        || geometry.height == 0
-        || geometry.width > u32::from(u16::MAX)
-        || geometry.height > u32::from(u16::MAX)
-    {
-        return Err(format!(
-            "device.pcapmsg geometry {}×{} is outside the speckle-bin-v1 uint16 bounds",
-            geometry.width, geometry.height
-        ));
-    }
-    Ok(geometry)
+    let geometry = native_stream_types::SensorGeometry::new_bounded(
+        device.width(),
+        device.height(),
+        native_stream_types::UINT16_SENSOR_BOUNDS,
+    )
+    .map_err(|error| {
+        format!(
+            "device.pcapmsg geometry {}×{} is outside the speckle-bin-v1 uint16 bounds: {error}",
+            device.width(),
+            device.height()
+        )
+    })?;
+    Ok(DeviceGeometry {
+        width: geometry.width(),
+        height: geometry.height(),
+    })
 }

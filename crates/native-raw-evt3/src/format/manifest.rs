@@ -213,10 +213,10 @@ impl EvidenceManifest {
         if self.required(MANIFEST_CONFIG_ENCODING)? != header.encoding.as_str() {
             return Err(manifest_mismatch(MANIFEST_CONFIG_ENCODING));
         }
-        if self.required(MANIFEST_SENSOR_WIDTH)? != header.geometry.width_px.to_string() {
+        if self.required(MANIFEST_SENSOR_WIDTH)? != header.geometry.width_px().to_string() {
             return Err(manifest_mismatch(MANIFEST_SENSOR_WIDTH));
         }
-        if self.required(MANIFEST_SENSOR_HEIGHT)? != header.geometry.height_px.to_string() {
+        if self.required(MANIFEST_SENSOR_HEIGHT)? != header.geometry.height_px().to_string() {
             return Err(manifest_mismatch(MANIFEST_SENSOR_HEIGHT));
         }
         if self.required(MANIFEST_PROVENANCE_CONTAINER)? != version.container_name() {
@@ -351,10 +351,13 @@ fn required_manifest_entries(header: &ContainerHeader) -> Vec<(&'static str, Str
             MANIFEST_CONFIG_ENCODING,
             header.encoding.as_str().to_owned(),
         ),
-        (MANIFEST_SENSOR_WIDTH, header.geometry.width_px.to_string()),
+        (
+            MANIFEST_SENSOR_WIDTH,
+            header.geometry.width_px().to_string(),
+        ),
         (
             MANIFEST_SENSOR_HEIGHT,
-            header.geometry.height_px.to_string(),
+            header.geometry.height_px().to_string(),
         ),
         (
             MANIFEST_PROVENANCE_CONTAINER,

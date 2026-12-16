@@ -276,7 +276,10 @@ pub(crate) fn validate_mask_entries(
     if !profile.support().is_supported() {
         return Err(PixelProfileError::UnsupportedMaskState);
     }
-    let pixels = u64::from(profile.sensor_width) * u64::from(profile.sensor_height);
+    let Ok(geometry) = profile.sensor_geometry() else {
+        return Err(PixelProfileError::InvalidMaskProfile);
+    };
+    let pixels = geometry.pixel_count();
     for slot in 0..profile.maximum_entries {
         let code = profile
             .read_entry(mask, slot)

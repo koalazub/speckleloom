@@ -42,6 +42,22 @@ fn fixture(
 }
 
 #[test]
+fn fixture_configuration_preserves_uint16_sensor_geometry_bounds() {
+    let mut config = FixtureConfig::DEFAULT;
+    config.width = 65_535;
+    config.height = 1;
+    config.validate().expect("maximum uint16 edge");
+    for (width, height) in [(0, 1), (1, 0), (65_536, 1), (1, 65_536)] {
+        config.width = width;
+        config.height = height;
+        assert!(
+            config.validate().is_err(),
+            "{width}x{height} must stay outside the uint16 sensor bounds"
+        );
+    }
+}
+
+#[test]
 fn reads_exact_counts_and_preserves_ordering() {
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("ordered.mcap");
@@ -71,8 +87,8 @@ fn reads_exact_counts_and_preserves_ordering() {
     let info = reader.info();
     assert_eq!(info.declared_event_count, Some(report.events));
     assert_eq!(info.declared_trigger_count, Some(report.triggers));
-    assert_eq!(info.geometry.width, 320);
-    assert_eq!(info.geometry.height, 240);
+    assert_eq!(info.geometry.width(), 320);
+    assert_eq!(info.geometry.height(), 240);
     assert_eq!(info.sensor_start_us, 10_000);
     assert_eq!(info.sensor_end_us, 10_000 + report.events - 1);
     assert_eq!(info.seek_strategy, SeekStrategy::ChunkMessageIndex);

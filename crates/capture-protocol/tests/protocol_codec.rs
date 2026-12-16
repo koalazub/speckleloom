@@ -10,8 +10,9 @@ use capture_protocol_core::{
 };
 use flatbuffers::FlatBufferBuilder;
 use native_stream_types::{
-    EVK4_HOT_PIXEL_PROFILE, HotPixelDetectionProfile, HotPixelProfile, PiezoBatch, PiezoSample,
-    PixelMaskEncoding, PixelMaskProfile,
+    EVK4_HOT_PIXEL_PROFILE, FrameGeometryError, GeometryAxis, HotPixelDetectionProfile,
+    HotPixelProfile, MAX_NATIVE_PREVIEW_EDGE, MAX_SENSOR_EDGE_PX, MAX_SENSOR_PIXELS, PiezoBatch,
+    PiezoSample, PixelMaskEncoding, PixelMaskProfile, PreviewEdgeError, SensorGeometryError,
 };
 use std::time::Duration;
 
@@ -1593,27 +1594,164 @@ fn frame_pixel_bounds_and_monotonic_sequence_are_enforced() {
     );
     assert_eq!(
         decode_size_prefixed(&raw_frame_packet(2, 2, 2, 1_280, 720, &[1]), &mut sequence),
-        Err(ProtocolError::InvalidFrameDimensions)
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::PixelLengthMismatch {
+                expected: 4,
+                actual: 1
+            }
+        ))
     );
     assert_eq!(
         encode_frame_packet(&frame_packet(2, 0, 1, &[])),
-        Err(ProtocolError::InvalidFrameDimensions)
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::FrameEdge {
+                axis: GeometryAxis::Width,
+                error: PreviewEdgeError::Zero
+            }
+        ))
     );
     let oversized_pixels = vec![1_u8; 1_281];
     assert_eq!(
         encode_frame_packet(&frame_packet(2, 1_281, 1, &oversized_pixels)),
-        Err(ProtocolError::InvalidFrameDimensions)
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::FrameEdge {
+                axis: GeometryAxis::Width,
+                error: PreviewEdgeError::ExceedsMaximum {
+                    value: 1_281,
+                    max_edge_px: MAX_NATIVE_PREVIEW_EDGE
+                }
+            }
+        ))
     );
     let drawn = [1_u8, 2];
     let mut narrow_sensor = frame_packet(1, 2, 1, &drawn);
     narrow_sensor.sensor_width = 1;
     assert_eq!(
         encode_frame_packet(&narrow_sensor),
-        Err(ProtocolError::InvalidFrameDimensions)
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::FrameExceedsSensor {
+                frame_width: 2,
+                frame_height: 1,
+                sensor_width: 1,
+                sensor_height: 720
+            }
+        ))
     );
     let mut sequence = 0;
     let packet = encode_frame_packet(&frame_packet(3, 1, 1, &[0])).unwrap();
     assert!(decode_size_prefixed(&packet, &mut sequence).is_ok());
+}
+
+#[test]
+fn frame_geometry_boundaries_report_structured_zero_overflow_sensor_and_maximum_errors() {
+    let mut sequence = 0;
+    assert_eq!(
+        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 0, 720, &[0]), &mut sequence),
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::Sensor(SensorGeometryError::ZeroDimension {
+                width: 0,
+                height: 720
+            })
+        ))
+    );
+    assert_eq!(
+        decode_size_prefixed(
+            &raw_frame_packet(1, 1, 1, MAX_SENSOR_EDGE_PX + 1, 1, &[0]),
+            &mut sequence
+        ),
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::Sensor(SensorGeometryError::EdgeExceeded {
+                width: MAX_SENSOR_EDGE_PX + 1,
+                height: 1,
+                max_edge_px: MAX_SENSOR_EDGE_PX
+            })
+        ))
+    );
+    assert_eq!(
+        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 65_536, 977, &[0]), &mut sequence),
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::Sensor(SensorGeometryError::PixelCountExceeded {
+                width: 65_536,
+                height: 977,
+                pixels: 64_028_672,
+                max_pixels: MAX_SENSOR_PIXELS
+            })
+        ))
+    );
+    assert_eq!(
+        decode_size_prefixed(
+            &raw_frame_packet(1, u32::MAX, u32::MAX, 1_280, 720, &[0]),
+            &mut sequence
+        ),
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::FrameEdge {
+                axis: GeometryAxis::Width,
+                error: PreviewEdgeError::ExceedsMaximum {
+                    value: u32::MAX,
+                    max_edge_px: MAX_NATIVE_PREVIEW_EDGE
+                }
+            }
+        ))
+    );
+    assert_eq!(
+        decode_size_prefixed(&raw_frame_packet(1, 1, 1, 65_536, 1, &[0]), &mut sequence).unwrap(),
+        CommonMessage::Frame(capture_protocol_core::FrameData {
+            sequence: 1,
+            width: 1,
+            height: 1,
+            sensor_width: 65_536,
+            sensor_height: 1,
+            sensor_clock_us: 77,
+            pixels: vec![0]
+        })
+    );
+    let maximum_pixels =
+        vec![1_u8; MAX_NATIVE_PREVIEW_EDGE as usize * MAX_NATIVE_PREVIEW_EDGE as usize];
+    let packet = encode_frame_packet(&FramePacket {
+        sequence: 2,
+        width: MAX_NATIVE_PREVIEW_EDGE,
+        height: MAX_NATIVE_PREVIEW_EDGE,
+        sensor_width: MAX_NATIVE_PREVIEW_EDGE,
+        sensor_height: MAX_NATIVE_PREVIEW_EDGE,
+        sensor_clock_us: 78,
+        pixels: &maximum_pixels,
+    })
+    .expect("maximum preview frame fits the envelope");
+    let CommonMessage::Frame(decoded) = decode_size_prefixed(&packet, &mut sequence).unwrap()
+    else {
+        panic!("frame expected");
+    };
+    assert_eq!(decoded.sequence, 2);
+    assert_eq!(
+        (decoded.width, decoded.height),
+        (MAX_NATIVE_PREVIEW_EDGE, MAX_NATIVE_PREVIEW_EDGE)
+    );
+    assert_eq!(
+        (decoded.sensor_width, decoded.sensor_height),
+        (MAX_NATIVE_PREVIEW_EDGE, MAX_NATIVE_PREVIEW_EDGE)
+    );
+    assert_eq!(decoded.pixels.len(), maximum_pixels.len());
+    assert_eq!(
+        decode_size_prefixed(
+            &raw_frame_packet(
+                3,
+                MAX_NATIVE_PREVIEW_EDGE,
+                MAX_NATIVE_PREVIEW_EDGE,
+                1_280,
+                720,
+                &maximum_pixels
+            ),
+            &mut sequence
+        ),
+        Err(ProtocolError::InvalidFrameGeometry(
+            FrameGeometryError::FrameExceedsSensor {
+                frame_width: MAX_NATIVE_PREVIEW_EDGE,
+                frame_height: MAX_NATIVE_PREVIEW_EDGE,
+                sensor_width: 1_280,
+                sensor_height: 720
+            }
+        ))
+    );
 }
 
 #[test]

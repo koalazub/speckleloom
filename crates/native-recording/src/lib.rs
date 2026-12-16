@@ -30,7 +30,7 @@ use native_stream_types::recording_context::{
 };
 use native_stream_types::{
     MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeEvent, NativeTrigger,
-    PiezoBatch, encode_piezo_batch,
+    PiezoBatch, SensorGeometry, encode_piezo_batch,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -532,7 +532,7 @@ impl NativeRecorder {
             return Err("native MCAP chunk size exceeds its writer reservation".into());
         }
         let index_budget = WriterIndexBudget::new(chunk_size_bytes);
-        validate_device(device)?;
+        let geometry = validate_device(device)?;
         let validated_configuration = ValidatedRecordingConfiguration::from_public(configuration)?;
         let empty_configuration = NativeRecordingConfiguration::default();
         let requested_configuration = configuration.unwrap_or(&empty_configuration);
@@ -627,6 +627,7 @@ impl NativeRecorder {
                     shared: worker_shared,
                     path: owned_path,
                     device: owned_device,
+                    geometry,
                     configuration: validated_configuration,
                     ready: ready_sender,
                 })
@@ -846,6 +847,7 @@ struct WriterTask {
     shared: Arc<SharedRecording>,
     path: PathBuf,
     device: NativeDeviceInfo,
+    geometry: SensorGeometry,
     configuration: ValidatedRecordingConfiguration,
     ready: SyncSender<Result<(), String>>,
 }
@@ -879,6 +881,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
         shared,
         path,
         device,
+        geometry,
         configuration,
         ready,
     } = task;
@@ -900,6 +903,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
     let setup = write_initial_records(
         &mut writer,
         &device,
+        geometry,
         &configuration,
         started_at_ns,
         &started_at_utc,
@@ -950,7 +954,7 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
             WriterItem::Camera(batch) => {
                 match validate_batch(
                     &batch,
-                    &device,
+                    geometry,
                     last_event_timestamp,
                     last_trigger_timestamp,
                 ) {
@@ -1073,8 +1077,8 @@ fn writer_thread(task: WriterTask) -> Result<NativeRecordingReceipt, String> {
                 &shared,
                 &rates,
                 started,
-                device.width,
-                device.height,
+                geometry.width(),
+                geometry.height(),
                 output_error.as_deref(),
             )
         })
@@ -1202,6 +1206,7 @@ fn writer_options(chunk_size_bytes: u64) -> WriteOptions {
 fn write_initial_records(
     writer: &mut McapWriter<File>,
     device: &NativeDeviceInfo,
+    geometry: SensorGeometry,
     configuration: &ValidatedRecordingConfiguration,
     started_at_ns: u64,
     started_at_utc: &str,
@@ -1218,7 +1223,7 @@ fn write_initial_records(
     }
     let context = &configuration.context;
     let bench = bench_metadata(
-        device,
+        geometry,
         configuration.source,
         started_at_ns,
         started_at_utc,
@@ -1242,7 +1247,7 @@ fn write_initial_records(
             metadata: configuration.metadata.clone(),
         })
         .map_err(|error| error.to_string())?;
-    let ready = encode_session_ready(device, configuration.source);
+    let ready = encode_session_ready(device, geometry, configuration.source);
     writer
         .attach(&Attachment {
             log_time: started_at_ns,
@@ -1269,16 +1274,19 @@ fn write_initial_records(
 
 fn validate_batch(
     batch: &NativeBatch,
-    device: &NativeDeviceInfo,
+    geometry: SensorGeometry,
     previous_event: Option<u64>,
     previous_trigger: Option<u64>,
 ) -> Result<(), String> {
     let mut last_event = previous_event;
     for event in &batch.events {
-        if u32::from(event.x) >= device.width || u32::from(event.y) >= device.height {
+        if !geometry.contains(event.x, event.y) {
             return Err(format!(
                 "event coordinate ({}, {}) exceeds device geometry {}x{}",
-                event.x, event.y, device.width, device.height
+                event.x,
+                event.y,
+                geometry.width(),
+                geometry.height()
             ));
         }
         if last_event.is_some_and(|timestamp| event.t_us < timestamp) {
@@ -1498,7 +1506,7 @@ fn run_statistics(
 }
 
 fn bench_metadata(
-    device: &NativeDeviceInfo,
+    geometry: SensorGeometry,
     source: RecordingSource,
     started_at_ns: u64,
     started_at_utc: &str,
@@ -1513,8 +1521,8 @@ fn bench_metadata(
     metadata.insert("capture_id".into(), format!("bench-{started_at_ns}"));
     metadata.insert("started_at_utc".into(), started_at_utc.into());
     metadata.insert("source_kind".into(), source_kind.into());
-    metadata.insert("sensor_width".into(), device.width.to_string());
-    metadata.insert("sensor_height".into(), device.height.to_string());
+    metadata.insert("sensor_width".into(), geometry.width().to_string());
+    metadata.insert("sensor_height".into(), geometry.height().to_string());
     metadata.insert("sensor_time_unit".into(), "microseconds".into());
     metadata.insert("sensor_time_domain".into(), "sensor_clock".into());
     metadata.insert(
@@ -1570,7 +1578,11 @@ fn declared_quantity_setting(quantity: &ContextValue<ContextQuantity>) -> String
     format!("{value} {}", quantity.unit.as_str())
 }
 
-fn encode_session_ready(device: &NativeDeviceInfo, source: RecordingSource) -> Vec<u8> {
+fn encode_session_ready(
+    device: &NativeDeviceInfo,
+    geometry: SensorGeometry,
+    source: RecordingSource,
+) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::new();
     let name = builder.create_string(&device.name);
     let serial = builder.create_string(&device.serial);
@@ -1579,8 +1591,8 @@ fn encode_session_ready(device: &NativeDeviceInfo, source: RecordingSource) -> V
         &wire::DeviceArgs {
             name: Some(name),
             serial: Some(serial),
-            width: device.width,
-            height: device.height,
+            width: geometry.width(),
+            height: geometry.height(),
             error: None,
         },
     );
@@ -1635,21 +1647,16 @@ fn encode_session_finished(
     builder.finished_data().to_vec()
 }
 
-fn validate_device(device: &NativeDeviceInfo) -> Result<(), String> {
+fn validate_device(device: &NativeDeviceInfo) -> Result<SensorGeometry, String> {
     if device.name.is_empty() {
         return Err("device name cannot be empty".into());
     }
     if device.name.len() > MAX_TEXT_BYTES || device.serial.len() > MAX_TEXT_BYTES {
         return Err("device identity exceeds the 1024-byte FlatBuffers text limit".into());
     }
-    if device.width == 0
-        || device.height == 0
-        || device.width > u32::from(u16::MAX)
-        || device.height > u32::from(u16::MAX)
-    {
-        return Err("device geometry must fit the speckle-bin-v1 uint16 range".into());
-    }
-    Ok(())
+    device.sensor_geometry().map_err(|error| {
+        format!("device geometry must fit the speckle-bin-v1 uint16 range: {error}")
+    })
 }
 
 fn batch_retained_bytes(batch: &NativeBatch) -> usize {
@@ -1812,6 +1819,32 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn device_geometry_policy_preserves_uint16_speckle_bounds() {
+        let valid = NativeDeviceInfo {
+            name: "device".into(),
+            serial: "serial".into(),
+            width: 65_535,
+            height: 1,
+        };
+        assert_eq!(
+            validate_device(&valid).unwrap(),
+            SensorGeometry::new_bounded(65_535, 1, native_stream_types::UINT16_SENSOR_BOUNDS)
+                .unwrap()
+        );
+        for (width, height) in [(0, 1), (1, 0), (65_536, 1), (1, 65_536)] {
+            let invalid = NativeDeviceInfo {
+                width,
+                height,
+                ..valid.clone()
+            };
+            assert!(
+                validate_device(&invalid).is_err(),
+                "{width}x{height} must stay outside device bounds"
+            );
+        }
+    }
 
     struct RecordingFixture(PathBuf);
 

@@ -1,4 +1,5 @@
 use crate::{ProtocolError, configuration, diagnostics::Diagnostics, wire};
+use native_stream_types::FrameGeometry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -140,19 +141,16 @@ pub fn decode_frame(
     last_sequence: &mut u64,
 ) -> Result<FrameData, ProtocolError> {
     let pixels = frame.pixels().ok_or(ProtocolError::InvalidFramePixels)?;
-    let count = (frame.width() as usize)
-        .checked_mul(frame.height() as usize)
-        .ok_or(ProtocolError::InvalidFrameDimensions)?;
-    validate_frame_geometry(
+    let geometry = FrameGeometry::new(
         frame.width(),
         frame.height(),
         frame.sensor_width(),
         frame.sensor_height(),
-        count,
-    )?;
-    if count != pixels.len() {
-        return Err(ProtocolError::InvalidFrameDimensions);
-    }
+    )
+    .map_err(ProtocolError::InvalidFrameGeometry)?;
+    geometry
+        .validate_pixels(pixels.len())
+        .map_err(ProtocolError::InvalidFrameGeometry)?;
     validate_frame_pixels(pixels.bytes())?;
     if frame.sequence() <= *last_sequence {
         return Err(ProtocolError::InvalidSequence {
@@ -163,38 +161,13 @@ pub fn decode_frame(
     *last_sequence = frame.sequence();
     Ok(FrameData {
         sequence: frame.sequence(),
-        width: frame.width(),
-        height: frame.height(),
-        sensor_width: frame.sensor_width(),
-        sensor_height: frame.sensor_height(),
+        width: geometry.width(),
+        height: geometry.height(),
+        sensor_width: geometry.sensor().width(),
+        sensor_height: geometry.sensor().height(),
         sensor_clock_us: frame.sensor_clock_us(),
         pixels: pixels.bytes().to_vec(),
     })
-}
-
-pub fn validate_frame_geometry(
-    width: u32,
-    height: u32,
-    sensor_width: u32,
-    sensor_height: u32,
-    pixel_count: usize,
-) -> Result<(), ProtocolError> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or(ProtocolError::InvalidFrameDimensions)?;
-    if width == 0
-        || height == 0
-        || width > native_stream_types::MAX_NATIVE_PREVIEW_EDGE
-        || height > native_stream_types::MAX_NATIVE_PREVIEW_EDGE
-        || sensor_width == 0
-        || sensor_height == 0
-        || width > sensor_width
-        || height > sensor_height
-        || expected != pixel_count
-    {
-        return Err(ProtocolError::InvalidFrameDimensions);
-    }
-    Ok(())
 }
 
 pub fn validate_frame_pixels(pixels: &[u8]) -> Result<(), ProtocolError> {

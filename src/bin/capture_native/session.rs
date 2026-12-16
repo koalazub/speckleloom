@@ -8,7 +8,7 @@ use capture_protocol_core::{configuration, wire};
 use native_camera::{NativeCamera, NativeCameraRead};
 use native_piezo::{PiezoBatch, PiezoReader};
 use native_preview::LatestSlot;
-use native_stream_types::NativeDeviceInfo;
+use native_stream_types::{NativeDeviceInfo, SensorGeometry};
 
 use super::{
     acquisition::{CameraReadPipeline, CameraReadProgress, CaptureWorkers, drain_piezo},
@@ -128,7 +128,7 @@ struct CommandContext<'a> {
     bus: &'a Arc<OutputBus>,
     recorder_queue: &'a Arc<RecorderQueue>,
     info: &'a NativeDeviceInfo,
-    dimensions: (u32, u32),
+    geometry: SensorGeometry,
     piezo_reader: &'a mut PiezoReader,
     piezo_receiver: &'a mut mpsc::Receiver<PiezoBatch>,
     last_diagnostic_clock_us: &'a mut u64,
@@ -230,7 +230,7 @@ impl CommandContext<'_> {
                 handle_rerun_command(
                     &mut *self.rerun,
                     command,
-                    self.dimensions,
+                    self.geometry,
                     self.stats,
                     self.bus,
                 );
@@ -240,7 +240,7 @@ impl CommandContext<'_> {
                 handle_rerun_command(
                     &mut *self.rerun,
                     command,
-                    self.dimensions,
+                    self.geometry,
                     self.stats,
                     self.bus,
                 );
@@ -252,18 +252,13 @@ impl CommandContext<'_> {
                 self.hot_pixel.start_baseline(
                     self.recording.is_requested(),
                     generation,
-                    self.info.width,
-                    self.info.height,
+                    self.geometry,
                     self.bus,
                 )?;
             }
             WorkerCommand::StopHotPixelBaseline(generation) => {
-                self.hot_pixel.stop_baseline(
-                    generation,
-                    self.info.width,
-                    self.info.height,
-                    self.bus,
-                )?;
+                self.hot_pixel
+                    .stop_baseline(generation, self.geometry, self.bus)?;
             }
             WorkerCommand::ReconnectPiezo => {
                 if self.recording.is_requested()
@@ -597,15 +592,13 @@ pub(super) fn run_camera(
     let info = camera_session.info().clone();
     let diagnostic_session_generation = native_configuration::session_generation();
     bus.set_session_generation(diagnostic_session_generation);
-    if info.width == 0
-        || info.height == 0
-        || info.width > u16::MAX as u32
-        || info.height > u16::MAX as u32
-    {
-        let _ = native_cleanup_owner::begin_cleanup();
-        return Err("camera reported invalid sensor dimensions".into());
-    }
-    let dimensions = (info.width, info.height);
+    let geometry = match info.sensor_geometry() {
+        Ok(geometry) => geometry,
+        Err(error) => {
+            let _ = native_cleanup_owner::begin_cleanup();
+            return Err(format!("camera reported invalid sensor dimensions: {error}").into());
+        }
+    };
     let transport_telemetry = camera_session.camera()?.transport_telemetry_handle();
     let preview_slot = Arc::new(LatestSlot::new());
     {
@@ -619,7 +612,7 @@ pub(super) fn run_camera(
         let stats = Arc::clone(&stats);
         let bus = Arc::clone(&bus);
         thread::spawn(move || {
-            preview_worker(input, dimensions, accumulation_ms, preview_fps, stats, bus)
+            preview_worker(input, geometry, accumulation_ms, preview_fps, stats, bus)
         })
     };
     let recorder_thread = {
@@ -776,7 +769,7 @@ pub(super) fn run_camera(
                                 bus: &bus,
                                 recorder_queue: &recorder_queue,
                                 info: &info,
-                                dimensions,
+                                geometry,
                                 piezo_reader: &mut piezo_reader,
                                 piezo_receiver: &mut piezo_receiver,
                                 last_diagnostic_clock_us: &mut last_diagnostic_clock_us,
@@ -813,7 +806,7 @@ pub(super) fn run_camera(
                 status = SessionStatus::Shutdown;
                 break;
             }
-            reap_native_rerun(&mut rerun_lifecycle, dimensions, &stats, &bus);
+            reap_native_rerun(&mut rerun_lifecycle, geometry, &stats, &bus);
             drain_piezo(
                 &piezo_reader,
                 &piezo_receiver,

@@ -5,6 +5,7 @@ use std::{
 };
 
 use flatbuffers::{FlatBufferBuilder, VerifierOptions, WIPOffset};
+use native_stream_types::FrameGeometryError;
 
 use crate::configuration::ConfigurationError;
 use crate::recording_context::RecordingContextCodecError;
@@ -28,7 +29,7 @@ pub enum ProtocolError {
     UnsupportedVersion(u16),
     UnsupportedPayload(wire::Payload),
     UnknownUnion,
-    InvalidFrameDimensions,
+    InvalidFrameGeometry(FrameGeometryError),
     InvalidFramePixels,
     InvalidSequence {
         previous: u64,
@@ -77,11 +78,12 @@ impl Display for ProtocolError {
             ProtocolError::UnknownUnion => formatter.write_str(
                 "The capture message does not identify a supported payload. Update or restart the app and worker together.",
             ),
-            ProtocolError::InvalidFrameDimensions => formatter.write_str(
-                "The preview frame dimensions are invalid. Restart preview and retry.",
+            ProtocolError::InvalidFrameGeometry(error) => write!(
+                formatter,
+                "The preview frame geometry is invalid: {error}. Restart preview and retry."
             ),
             ProtocolError::InvalidFramePixels => formatter.write_str(
-                "The preview frame contains an invalid pixel count. Restart preview and retry.",
+                "The preview frame contains an invalid pixel value. Restart preview and retry.",
             ),
             ProtocolError::InvalidSequence { previous, received } => write!(
                 formatter,
@@ -122,6 +124,7 @@ impl Error for ProtocolError {
         match self {
             Self::Configuration(error) => Some(error),
             Self::InvalidRecordingContext(error) => Some(error),
+            Self::InvalidFrameGeometry(error) => Some(error),
             _ => None,
         }
     }

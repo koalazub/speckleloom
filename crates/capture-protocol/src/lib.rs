@@ -82,7 +82,7 @@ pub use hot_pixel::{
 pub use message::{
     CommonMessage, DeviceIdentity, DeviceStatus, FrameData, Source, decode_device_descriptor,
     decode_device_identity, decode_device_list, decode_frame, source_from_wire,
-    validate_frame_geometry, validate_frame_pixels,
+    validate_frame_pixels,
 };
 pub use packets::{
     FramePacket, bounded_text, encode_device_list, encode_diagnostics, encode_frame_packet,

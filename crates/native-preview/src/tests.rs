@@ -583,12 +583,27 @@ fn constructor_rejects_invalid_geometry_and_accumulation() {
         Err(PreviewError::SensorDimensionsNotPositive)
     ));
     assert!(matches!(
-        NativePreview::new(MAX_SENSOR_DIMENSION + 1, 1, 1),
+        NativePreview::new(native_stream_types::MAX_SENSOR_EDGE_PX + 1, 1, 1),
         Err(PreviewError::SensorDimensionsOutOfRange)
     ));
     assert!(matches!(
         NativePreview::new(8_001, 8_000, 1),
         Err(PreviewError::SensorPixelLimitExceeded)
+    ));
+    assert!(matches!(
+        NativePreview::try_with_config(
+            1_280,
+            720,
+            10,
+            PreviewConfig {
+                resolution: PreviewResolution::LongestEdge(1_281),
+                ..PreviewConfig::full_resolution(PreviewAccumulator::Cpu)
+            }
+        ),
+        Err(PreviewError::PreviewEdgeOutOfRange {
+            edge: 1_281,
+            max_edge_px: 1_280
+        })
     ));
     assert!(matches!(
         NativePreview::new(1, 1, 0),

@@ -1215,18 +1215,17 @@ pub fn decode_device_attachment(bytes: &[u8]) -> Result<DeviceInfo, String> {
     let device = ready
         .device()
         .ok_or_else(|| "device attachment has no device table".to_owned())?;
-    if device.width() == 0
-        || device.height() == 0
-        || device.width() > u32::from(u16::MAX)
-        || device.height() > u32::from(u16::MAX)
-    {
-        return Err("device attachment geometry is outside uint16 bounds".to_owned());
-    }
+    let geometry = native_stream_types::SensorGeometry::new_bounded(
+        device.width(),
+        device.height(),
+        native_stream_types::UINT16_SENSOR_BOUNDS,
+    )
+    .map_err(|error| format!("device attachment geometry is outside uint16 bounds: {error}"))?;
     Ok(DeviceInfo {
         name: device.name().unwrap_or("Unknown model").to_owned(),
         serial: device.serial().unwrap_or("Unknown serial").to_owned(),
-        width: device.width(),
-        height: device.height(),
+        width: geometry.width(),
+        height: geometry.height(),
     })
 }
 

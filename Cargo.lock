@@ -4321,6 +4321,7 @@ dependencies = [
 name = "native-raw-evt3"
 version = "0.1.0"
 dependencies = [
+ "native-stream-types",
  "thiserror 2.0.21",
 ]
 

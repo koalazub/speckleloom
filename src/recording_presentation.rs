@@ -457,6 +457,7 @@ mod tests {
             RecordingPhaseClass::from_phase(Some(RecordingPhase::Failed)),
             RecordingPhaseClass::Failed
         );
+
         assert!(!phase_is_active(None));
     }
 

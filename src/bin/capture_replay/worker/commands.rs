@@ -405,8 +405,8 @@ impl Worker {
             }
         };
         let info = reader.info();
-        if info.geometry.width != self.source.width
-            || info.geometry.height != self.source.height
+        if info.geometry.width() != self.source.width
+            || info.geometry.height() != self.source.height
             || info.sensor_start_us != self.source.start_us
             || info.sensor_end_us != self.source.end_us
         {

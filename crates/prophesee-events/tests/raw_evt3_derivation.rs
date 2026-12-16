@@ -1615,8 +1615,8 @@ fn events_cli_derives_the_existing_raw_fixture_end_to_end() {
 
 fn container_geometry(recording: &RawEvt3Recording) -> (u16, u16) {
     (
-        u16::try_from(recording.header.geometry.width_px).unwrap(),
-        u16::try_from(recording.header.geometry.height_px).unwrap(),
+        u16::try_from(recording.header.geometry.width_px()).unwrap(),
+        u16::try_from(recording.header.geometry.height_px()).unwrap(),
     )
 }
 

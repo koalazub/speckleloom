@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 
 use flatbuffers::FlatBufferBuilder;
-use native_stream_types::PixelMaskEncoding;
+use native_stream_types::{PREVIEW_SENSOR_BOUNDS, PixelMaskEncoding, SensorGeometry};
 
 use crate::commands::{CommandKind, CommandSpec};
 use crate::pixel_profile::{self, HotPixelProfileState};
@@ -124,9 +124,11 @@ pub fn decode_hot_pixel_baseline_report(
             rate_hz: candidate.rate_hz(),
         })
         .collect::<Vec<_>>();
-    let profile =
+    let Ok(profile) =
         pixel_profile::decode_profile_state(value.mask_profile(), value.detection_profile())
-            .map_err(|_| ProtocolError::InvalidHotPixelReport)?;
+    else {
+        return Err(ProtocolError::InvalidHotPixelReport);
+    };
     let pixel_mask = value
         .pixel_mask()
         .ok_or(ProtocolError::InvalidHotPixelReport)?
@@ -154,11 +156,14 @@ pub fn decode_hot_pixel_baseline_report(
 }
 
 fn validate_hot_pixel_report(report: &HotPixelBaselineReport) -> Result<(), ProtocolError> {
-    if report.sensor_width == 0
-        || report.sensor_height == 0
-        || report.sensor_width > native_stream_types::MAX_NATIVE_PREVIEW_EDGE
-        || report.sensor_height > native_stream_types::MAX_NATIVE_PREVIEW_EDGE
-        || report.candidate_count as usize != report.candidates.len()
+    let Ok(geometry) = SensorGeometry::new_bounded(
+        report.sensor_width,
+        report.sensor_height,
+        PREVIEW_SENSOR_BOUNDS,
+    ) else {
+        return Err(ProtocolError::InvalidHotPixelReport);
+    };
+    if report.candidate_count as usize != report.candidates.len()
         || report.end_sensor_time_us < report.start_sensor_time_us
         || report.window_duration_us
             != report
@@ -190,8 +195,8 @@ fn validate_hot_pixel_report(report: &HotPixelBaselineReport) -> Result<(), Prot
             }
         }
         HotPixelProfileState::Active(profile) => {
-            if profile.mask.sensor_width != report.sensor_width
-                || profile.mask.sensor_height != report.sensor_height
+            if profile.mask.sensor_width != geometry.width()
+                || profile.mask.sensor_height != geometry.height()
                 || pixel_profile::validate_mask_entries(profile.mask, &report.pixel_mask).is_err()
                 || report.candidates.len() > profile.detection.candidate_limit
                 || (!report.candidates.is_empty()
@@ -211,8 +216,7 @@ fn validate_hot_pixel_report(report: &HotPixelBaselineReport) -> Result<(), Prot
         }
     }
     for candidate in &report.candidates {
-        if u32::from(candidate.x) >= report.sensor_width
-            || u32::from(candidate.y) >= report.sensor_height
+        if !geometry.contains(candidate.x, candidate.y)
             || candidate.event_count == 0
             || !candidate.rate_hz.is_finite()
             || candidate.rate_hz <= 0.0

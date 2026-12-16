@@ -28,10 +28,7 @@ fn snapshot() -> ReplayAnalysisSnapshot {
             playback: PlaybackSelection::Empty,
             previous_step_target_us: Some(180),
             next_step_target_us: Some(220),
-            geometry: SensorGeometry {
-                width: 1280,
-                height: 720,
-            },
+            geometry: SensorGeometry::new(1280, 720).unwrap(),
             rate: DEFAULT_PLAYBACK_RATE,
             activity_on: Vec::new(),
             activity_off: Vec::new(),
@@ -814,10 +811,7 @@ fn nonzero_recording_origin_uses_the_same_duration_for_labels_targets_and_select
 #[test]
 fn filter_contract_validates_half_open_ranges_geometry_order_and_bounds() {
     let bounds = SensorTimeRange::new(100, 301).unwrap();
-    let geometry = SensorGeometry {
-        width: 1280,
-        height: 720,
-    };
+    let geometry = SensorGeometry::new(1280, 720).unwrap();
     let mut chain = ReplayFilterChain {
         filters: vec![
             ReplayFilterSpec::TemporalRange(TemporalRangeFilter {
@@ -891,13 +885,7 @@ fn filter_contract_validates_half_open_ranges_geometry_order_and_bounds() {
                 PerPixelRefractoryFilter { refractory_us: 1 }
             )],
         }
-        .validate(
-            bounds,
-            SensorGeometry {
-                width: 2049,
-                height: 1024
-            }
-        )
+        .validate(bounds, SensorGeometry::new(2049, 1024).unwrap())
         .is_err()
     );
 }
@@ -912,10 +900,7 @@ fn combined_temporal_filters_respect_the_actual_state_budget() {
         radius_px: 1,
         min_neighbors: 1,
     });
-    let large = SensorGeometry {
-        width: 2048,
-        height: 1024,
-    };
+    let large = SensorGeometry::new(2048, 1024).unwrap();
     for filter in [&refractory, &neighbor] {
         ReplayFilterChain {
             filters: vec![filter.clone()],
@@ -929,26 +914,14 @@ fn combined_temporal_filters_respect_the_actual_state_budget() {
     for height in [911, 1024] {
         assert!(
             combined
-                .validate(
-                    bounds,
-                    SensorGeometry {
-                        width: 2048,
-                        height
-                    }
-                )
+                .validate(bounds, SensorGeometry::new(2048, height).unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("published budget")
         );
     }
     combined
-        .validate(
-            bounds,
-            SensorGeometry {
-                width: 2048,
-                height: 910,
-            },
-        )
+        .validate(bounds, SensorGeometry::new(2048, 910).unwrap())
         .unwrap();
 }
 

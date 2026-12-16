@@ -60,7 +60,6 @@ impl ReplayFilterChain {
         sensor_time_range: SensorTimeRange,
         geometry: SensorGeometry,
     ) -> Result<(), ReplayControllerError> {
-        geometry.validate()?;
         self.validate_identity()?;
         let mut has_temporal_state = false;
         for filter in &self.filters {
@@ -76,8 +75,8 @@ impl ReplayFilterChain {
                 ReplayFilterSpec::SpatialRoi(filter) => {
                     if filter.x_min >= filter.x_max_exclusive
                         || filter.y_min >= filter.y_max_exclusive
-                        || filter.x_max_exclusive > geometry.width
-                        || filter.y_max_exclusive > geometry.height
+                        || filter.x_max_exclusive > geometry.width()
+                        || filter.y_max_exclusive > geometry.height()
                     {
                         return Err(ReplayControllerError::InvalidParameters(
                             "The selected area must have a positive size and stay inside the sensor frame.".into(),

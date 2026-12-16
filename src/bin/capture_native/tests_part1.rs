@@ -224,7 +224,7 @@ fn idle_native_rerun_lifecycle_publishes_nothing() {
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = OutputBus::default();
     let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
-    lifecycle.poll((640, 480), &stats, &bus);
+    lifecycle.poll(SensorGeometry::new(640, 480).unwrap(), &stats, &bus);
     assert_eq!(bus.diagnostics_counters().requested, 0);
 }
 

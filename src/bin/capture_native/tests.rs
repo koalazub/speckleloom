@@ -46,7 +46,7 @@ use native_recording::NativeRecorder;
 use native_stream_types::{
     HotPixelDetectionProfile, HotPixelProfile, MAX_NATIVE_BATCH_EVENTS, MAX_NATIVE_RECORDING_BYTES,
     NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch, PiezoSample,
-    PixelMaskEncoding, PixelMaskProfile,
+    PixelMaskEncoding, PixelMaskProfile, SensorGeometry,
 };
 use std::{
     collections::BTreeMap,

@@ -1661,9 +1661,9 @@ impl ReplayAnalysisController {
                 })
             }
             ReplayFilterKind::SpatialRoi => {
-                let side = 64_u32.min(geometry.width).min(geometry.height).max(1);
-                let x_min = (geometry.width - side) / 2;
-                let y_min = (geometry.height - side) / 2;
+                let side = 64_u32.min(geometry.width()).min(geometry.height()).max(1);
+                let x_min = (geometry.width() - side) / 2;
+                let y_min = (geometry.height() - side) / 2;
                 super::filter::ReplayFilterSpec::SpatialRoi(super::filter::SpatialROIFilter {
                     x_min,
                     y_min,

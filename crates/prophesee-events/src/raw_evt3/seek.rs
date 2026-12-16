@@ -271,10 +271,12 @@ pub fn sequential_tail_digest(
 }
 
 fn container_geometry(recording: &RawEvt3Recording) -> Result<(u16, u16), RawSeekError> {
-    let width = u16::try_from(recording.header.geometry.width_px)
-        .map_err(|_| RawSeekError::GeometryOverflow)?;
-    let height = u16::try_from(recording.header.geometry.height_px)
-        .map_err(|_| RawSeekError::GeometryOverflow)?;
+    let Ok(width) = u16::try_from(recording.header.geometry.width_px()) else {
+        return Err(RawSeekError::GeometryOverflow);
+    };
+    let Ok(height) = u16::try_from(recording.header.geometry.height_px()) else {
+        return Err(RawSeekError::GeometryOverflow);
+    };
     Ok((width, height))
 }
 

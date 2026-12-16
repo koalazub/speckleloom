@@ -42,8 +42,8 @@ pub(crate) fn encode_header(
     };
     fixed[12..14].copy_from_slice(&flags.to_le_bytes());
     fixed[14..16].copy_from_slice(&0u16.to_le_bytes());
-    fixed[16..20].copy_from_slice(&header.geometry.width_px.to_le_bytes());
-    fixed[20..24].copy_from_slice(&header.geometry.height_px.to_le_bytes());
+    fixed[16..20].copy_from_slice(&header.geometry.width_px().to_le_bytes());
+    fixed[20..24].copy_from_slice(&header.geometry.height_px().to_le_bytes());
     fixed[24..26].copy_from_slice(&header.source.kind.code().to_le_bytes());
     fixed[26..28].copy_from_slice(&header.source.model.code().to_le_bytes());
     fixed[28..36].copy_from_slice(&header.created_unix_ns.to_le_bytes());

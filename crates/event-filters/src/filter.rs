@@ -3,11 +3,9 @@ use std::{
     fmt::{Display, Formatter},
 };
 
-use crate::pipeline::SensorGeometry;
+use native_stream_types::SensorGeometry;
 
 pub const MAX_FILTER_COUNT: usize = 5;
-pub const MAX_SENSOR_COORDINATE: u32 = 1 << 16;
-pub const MAX_SENSOR_PIXELS: u64 = 64_000_000;
 pub const MAX_STATE_SENSOR_PIXELS: u64 = 2_097_152;
 pub const MAX_FILTER_STATE_BYTES: u64 = 48 * 1024 * 1024;
 pub const MAX_NEIGHBOR_RADIUS: u8 = 4;
@@ -159,7 +157,7 @@ impl FilterSpec {
                 if x_max_exclusive <= x_min || y_max_exclusive <= y_min {
                     return Err(FilterError::InvalidSpatialRoi);
                 }
-                if x_max_exclusive > geometry.width || y_max_exclusive > geometry.height {
+                if x_max_exclusive > geometry.width() || y_max_exclusive > geometry.height() {
                     return Err(FilterError::SpatialRoiOutsideGeometry);
                 }
             }
