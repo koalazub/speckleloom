@@ -87,8 +87,16 @@ mod tests {
                     .name
             })
             .collect::<Vec<_>>();
-        assert!(attachments.iter().any(|name| name == "completion.pcapmsg"));
-        assert!(attachments.iter().any(|name| name == "device.pcapmsg"));
+        assert!(
+            attachments
+                .iter()
+                .any(|name| name == native_stream_types::mcap_contract::COMPLETION_ATTACHMENT_NAME)
+        );
+        assert!(
+            attachments
+                .iter()
+                .any(|name| name == native_stream_types::mcap_contract::DEVICE_ATTACHMENT_NAME)
+        );
     }
 
     #[test]

@@ -1,25 +1,22 @@
 use std::path::PathBuf;
 
-use event_filters::FilterKind as EventFilterKind;
+use event_filters::{FilterError, validate_filter_identity};
 
 use crate::{
     capture_protocol::{
         replay_wire::{
-            self, ReplayExportProgressFields, ReplayFilterDecodeError, ReplayFilterFields,
-            ReplayReceiptDecodeError,
+            self, ReplayExportProgressFields, ReplayFilterDecodeError, ReplayReceiptDecodeError,
         },
         wire,
     },
     replay_analysis_ui::{
         ClipExportMode, ClipExportProgress, ClipExportReceipt, ClipInputIdentity,
-        DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, MAX_NEIGHBOR_RADIUS, MAX_SENSOR_EDGE_PX,
-        PerPixelRefractoryFilter, PlaybackSelection, PolarityFilter, ReplayAnalysisOutcome,
+        DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, PlaybackSelection, ReplayAnalysisOutcome,
         ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest,
         ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayExportCancelRequest, ReplayFilterChain,
         ReplayFilterCounts, ReplayFilterKind, ReplayFilterSpec, ReplayFilterStageCounts,
         ReplayOperation, ReplayRequestId, ReplaySessionGeneration, ReplayTimelineDescriptor,
-        SensorGeometry, SensorTimeBounds, SensorTimeRange, SpatialROIFilter,
-        SpatiotemporalNeighborFilter, TemporalRangeFilter, validate_playback_rate,
+        SensorGeometry, SensorTimeBounds, SensorTimeRange, validate_playback_rate,
     },
 };
 
@@ -38,137 +35,39 @@ fn path_text<'a>(path: &'a std::path::Path, name: &str) -> Result<&'a str, Strin
         .ok_or_else(|| format!("{name} is not valid UTF-8"))
 }
 
-fn event_filter_kind(kind: ReplayFilterKind) -> EventFilterKind {
-    match kind {
-        ReplayFilterKind::TemporalRange => EventFilterKind::TemporalRange,
-        ReplayFilterKind::SpatialRoi => EventFilterKind::SpatialRoi,
-        ReplayFilterKind::Polarity => EventFilterKind::Polarity,
-        ReplayFilterKind::PerPixelRefractory => EventFilterKind::PerPixelRefractory,
-        ReplayFilterKind::SpatiotemporalNeighbor => EventFilterKind::SpatiotemporalNeighbor,
-    }
-}
-
-fn replay_filter_kind(kind: EventFilterKind) -> ReplayFilterKind {
-    match kind {
-        EventFilterKind::TemporalRange => ReplayFilterKind::TemporalRange,
-        EventFilterKind::SpatialRoi => ReplayFilterKind::SpatialRoi,
-        EventFilterKind::Polarity => ReplayFilterKind::Polarity,
-        EventFilterKind::PerPixelRefractory => ReplayFilterKind::PerPixelRefractory,
-        EventFilterKind::SpatiotemporalNeighbor => ReplayFilterKind::SpatiotemporalNeighbor,
-    }
-}
-
-fn to_wire_filter_kind(filter: &ReplayFilterSpec) -> wire::ReplayFilterKind {
-    replay_wire::filter_kind_to_wire(event_filter_kind(filter.kind()))
-}
-
 fn validate_range(start_us: u64, end_us_exclusive: u128) -> Result<(), String> {
     SensorTimeRange::new(start_us, end_us_exclusive)
         .map(|_| ())
         .map_err(|error| format!("invalid replay sensor-time range: {error}"))
 }
 
-fn filter_fields(filter: &ReplayFilterSpec) -> Result<ReplayFilterFields, String> {
-    match filter {
-        ReplayFilterSpec::TemporalRange(value) => {
-            validate_range(value.start_us, value.end_us_exclusive)?;
-            sensor_time_halves(value.end_us_exclusive, "temporal range end")?;
-            Ok(ReplayFilterFields::TemporalRange {
-                start_us: value.start_us,
-                end_us_exclusive: value.end_us_exclusive,
-            })
+fn filter_fields(filter: &ReplayFilterSpec) -> Result<event_filters::FilterSpec, String> {
+    let spec = filter.filter_spec();
+    spec.validate_encoding().map_err(|error| match error {
+        FilterError::InvalidTemporalRange => {
+            format!("invalid replay sensor-time range: {error}")
         }
-        ReplayFilterSpec::SpatialRoi(value) => {
-            if value.x_min >= value.x_max_exclusive
-                || value.y_min >= value.y_max_exclusive
-                || value.x_max_exclusive > MAX_SENSOR_EDGE_PX
-                || value.y_max_exclusive > MAX_SENSOR_EDGE_PX
-            {
-                return Err(
-                    "replay spatial ROI must have positive area inside coordinate bounds".into(),
-                );
-            }
-            Ok(ReplayFilterFields::SpatialRoi {
-                x_min: value.x_min,
-                y_min: value.y_min,
-                x_max_exclusive: value.x_max_exclusive,
-                y_max_exclusive: value.y_max_exclusive,
-            })
+        FilterError::InvalidSpatialRoi => {
+            "replay spatial ROI must have positive area inside coordinate bounds".into()
         }
-        ReplayFilterSpec::Polarity(value) => Ok(ReplayFilterFields::Polarity {
-            include_on: value.include_on,
-            include_off: value.include_off,
-        }),
-        ReplayFilterSpec::PerPixelRefractory(value) => {
-            if value.refractory_us == 0 {
-                return Err("replay refractory duration must be positive".into());
-            }
-            Ok(ReplayFilterFields::PerPixelRefractory {
-                refractory_us: value.refractory_us,
-            })
+        FilterError::ZeroRefractory => "replay refractory duration must be positive".into(),
+        FilterError::ZeroNeighborWindow | FilterError::InvalidNeighborRadius => {
+            "replay neighbor window or radius is outside bounds".into()
         }
-        ReplayFilterSpec::SpatiotemporalNeighbor(value) => {
-            if value.time_window_us == 0 || !(1..=MAX_NEIGHBOR_RADIUS).contains(&value.radius_px) {
-                return Err("replay neighbor window or radius is outside bounds".into());
-            }
-            let neighbor_limit = (2 * u32::from(value.radius_px) + 1).pow(2) - 1;
-            if value.min_neighbors == 0 || u32::from(value.min_neighbors) > neighbor_limit {
-                return Err("replay neighbor count is outside its radius bound".into());
-            }
-            Ok(ReplayFilterFields::SpatiotemporalNeighbor {
-                time_window_us: value.time_window_us,
-                radius_px: value.radius_px,
-                min_neighbors: value.min_neighbors,
-            })
+        FilterError::InvalidNeighborCount { .. } => {
+            "replay neighbor count is outside its radius bound".into()
         }
-    }
-}
-
-fn replay_filter_from_fields(fields: ReplayFilterFields) -> ReplayFilterSpec {
-    match fields {
-        ReplayFilterFields::TemporalRange {
-            start_us,
-            end_us_exclusive,
-        } => ReplayFilterSpec::TemporalRange(TemporalRangeFilter {
-            start_us,
-            end_us_exclusive,
-        }),
-        ReplayFilterFields::SpatialRoi {
-            x_min,
-            y_min,
-            x_max_exclusive,
-            y_max_exclusive,
-        } => ReplayFilterSpec::SpatialRoi(SpatialROIFilter {
-            x_min,
-            y_min,
-            x_max_exclusive,
-            y_max_exclusive,
-        }),
-        ReplayFilterFields::Polarity {
-            include_on,
-            include_off,
-        } => ReplayFilterSpec::Polarity(PolarityFilter {
-            include_on,
-            include_off,
-        }),
-        ReplayFilterFields::PerPixelRefractory { refractory_us } => {
-            ReplayFilterSpec::PerPixelRefractory(PerPixelRefractoryFilter { refractory_us })
-        }
-        ReplayFilterFields::SpatiotemporalNeighbor {
-            time_window_us,
-            radius_px,
-            min_neighbors,
-        } => ReplayFilterSpec::SpatiotemporalNeighbor(SpatiotemporalNeighborFilter {
-            time_window_us,
-            radius_px,
-            min_neighbors,
-        }),
-    }
+        other => format!("invalid replay filter: {other}"),
+    })?;
+    Ok(spec)
 }
 
 fn filter_decode_error_message(error: ReplayFilterDecodeError) -> String {
     match error {
-        ReplayFilterDecodeError::UnknownKind => "unknown replay filter kind".into(),
+        ReplayFilterDecodeError::UnknownKind(error) => format!(
+            "unknown replay filter kind {} discriminant {}",
+            error.enum_name, error.raw
+        ),
         ReplayFilterDecodeError::EndExceedsSensorBoundary => {
             "temporal range end exceeds the 2^64 exclusive sensor-time boundary".into()
         }
@@ -187,17 +86,20 @@ fn encode_filter_chain<'a>(
     >,
     String,
 > {
-    if chain.filters.len() > MAX_FILTER_COUNT {
-        return Err("replay filter chain exceeds five filters".into());
-    }
-    let mut kinds = Vec::new();
+    let specs = chain
+        .filters
+        .iter()
+        .map(ReplayFilterSpec::filter_spec)
+        .collect::<Vec<_>>();
+    validate_filter_identity(&specs).map_err(|error| match error {
+        FilterError::FilterCountExceeded => "replay filter chain exceeds five filters".to_owned(),
+        FilterError::DuplicateFilterKind(_) => {
+            "replay filter chain contains a duplicate filter kind".to_owned()
+        }
+        other => format!("invalid replay filter chain: {other}"),
+    })?;
     let mut fields = Vec::with_capacity(chain.filters.len());
     for filter in &chain.filters {
-        let kind = to_wire_filter_kind(filter);
-        if kinds.contains(&kind) {
-            return Err("replay filter chain contains a duplicate filter kind".into());
-        }
-        kinds.push(kind);
         fields.push(filter_fields(filter)?);
     }
     if fields.is_empty() {
@@ -214,21 +116,21 @@ fn decode_filter_chain(
         flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'_>>>,
     >,
 ) -> Result<ReplayFilterChain, String> {
-    let fields =
+    let specs =
         replay_wire::decode_replay_filter_chain(values).map_err(filter_decode_error_message)?;
-    let filters = fields
-        .into_iter()
-        .map(replay_filter_from_fields)
-        .collect::<Vec<_>>();
-    let mut kinds = Vec::new();
-    for filter in &filters {
-        let kind = to_wire_filter_kind(filter);
-        if kinds.contains(&kind) {
-            return Err("replay filter chain contains a duplicate filter kind".into());
+    validate_filter_identity(&specs).map_err(|error| match error {
+        FilterError::FilterCountExceeded => "replay filter chain exceeds five filters".to_owned(),
+        FilterError::DuplicateFilterKind(_) => {
+            "replay filter chain contains a duplicate filter kind".to_owned()
         }
-        kinds.push(kind);
-    }
-    Ok(ReplayFilterChain { filters })
+        other => format!("invalid replay filter chain: {other}"),
+    })?;
+    Ok(ReplayFilterChain {
+        filters: specs
+            .into_iter()
+            .map(ReplayFilterSpec::from_filter_spec)
+            .collect(),
+    })
 }
 
 pub(crate) fn encode_request(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, String> {
@@ -262,7 +164,7 @@ fn encode_request_payload(request: &ReplayAnalysisRequest) -> Result<Vec<u8>, St
         }
         ReplayOperation::SetRate { rate } => {
             args.operation = wire::ReplayOperationKind::SetRate;
-            args.rate = validate_playback_rate(*rate)?;
+            args.rate = validate_playback_rate(*rate).map_err(|error| error.to_string())?;
         }
         ReplayOperation::Seek {
             sensor_time_us,
@@ -467,7 +369,10 @@ fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<ReplayFil
         return Err("replay filter counts exceed five stages".into());
     }
     let fields = replay_wire::decode_replay_filter_counts(value).map_err(|error| match error {
-        ReplayFilterDecodeError::UnknownKind => "unknown replay filter count kind".to_owned(),
+        ReplayFilterDecodeError::UnknownKind(error) => format!(
+            "unknown replay filter count kind {} discriminant {}",
+            error.enum_name, error.raw
+        ),
         ReplayFilterDecodeError::EndExceedsSensorBoundary => {
             "temporal range end exceeds the 2^64 exclusive sensor-time boundary".to_owned()
         }
@@ -483,7 +388,7 @@ fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<ReplayFil
             .stages
             .into_iter()
             .map(|stage| ReplayFilterStageCounts {
-                filter: replay_filter_kind(stage.kind),
+                filter: ReplayFilterKind::from(stage.kind),
                 input_count: stage.input_count,
                 retained_count: stage.retained_count,
                 rejected_count: stage.rejected_count,
@@ -507,11 +412,14 @@ fn decode_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ClipExportReceip
         ReplayReceiptDecodeError::InputIdentity => "clip receipt has no input identity".to_owned(),
         ReplayReceiptDecodeError::InputPath => "clip receipt has no input path".to_owned(),
         ReplayReceiptDecodeError::OutputPath => "clip receipt has no output path".to_owned(),
+        ReplayReceiptDecodeError::UnknownClipMode(error) => format!(
+            "clip receipt has unknown clip export mode {} discriminant {}",
+            error.enum_name, error.raw
+        ),
     })?;
     let clip_type = match fields.clip_type {
-        wire::ClipExportMode::OriginalEvents => ClipExportMode::OriginalEvents,
-        wire::ClipExportMode::FilteredDerived => ClipExportMode::FilteredDerived,
-        _ => return Err("unknown clip export mode".into()),
+        replay_wire::ReplayClipExportMode::OriginalEvents => ClipExportMode::OriginalEvents,
+        replay_wire::ReplayClipExportMode::FilteredDerived => ClipExportMode::FilteredDerived,
     };
     let end_sensor_time_us_exclusive = sensor_time_from_halves(
         fields.end_sensor_time_us_exclusive_hi,
@@ -634,8 +542,15 @@ fn decode_result_payload(
     if value.generation() == 0 || value.request_id() == 0 {
         return Err("replay result generation and request ID must be nonzero".into());
     }
-    let outcome = match value.outcome() {
-        wire::ReplayAnalysisOutcomeKind::Applied => ReplayAnalysisOutcome::Applied {
+    let outcome =
+        replay_wire::ReplayAnalysisOutcomeKind::from_wire(value.outcome()).map_err(|error| {
+            format!(
+                "unknown replay-analysis outcome {} discriminant {}",
+                error.enum_name, error.raw
+            )
+        })?;
+    let outcome = match outcome {
+        replay_wire::ReplayAnalysisOutcomeKind::Applied => ReplayAnalysisOutcome::Applied {
             snapshot: decode_snapshot(
                 value
                     .snapshot()
@@ -643,26 +558,29 @@ fn decode_result_payload(
             )?,
             temporal_state_reset: value.temporal_state_reset(),
         },
-        wire::ReplayAnalysisOutcomeKind::Rejected => ReplayAnalysisOutcome::Rejected(
+        replay_wire::ReplayAnalysisOutcomeKind::Rejected => ReplayAnalysisOutcome::Rejected(
             value.message().unwrap_or("request rejected").to_owned(),
         ),
-        wire::ReplayAnalysisOutcomeKind::Exported => {
+        replay_wire::ReplayAnalysisOutcomeKind::Exported => {
             ReplayAnalysisOutcome::Exported(decode_receipt(
                 value
                     .receipt()
                     .ok_or_else(|| "exported replay result has no receipt".to_owned())?,
             )?)
         }
-        wire::ReplayAnalysisOutcomeKind::ExportFailed => ReplayAnalysisOutcome::ExportFailed(
-            value.message().unwrap_or("clip export failed").to_owned(),
-        ),
-        wire::ReplayAnalysisOutcomeKind::ExportCancelled => ReplayAnalysisOutcome::ExportCancelled(
-            value
-                .message()
-                .unwrap_or("clip export cancelled")
-                .to_owned(),
-        ),
-        _ => return Err("unknown replay-analysis outcome".into()),
+        replay_wire::ReplayAnalysisOutcomeKind::ExportFailed => {
+            ReplayAnalysisOutcome::ExportFailed(
+                value.message().unwrap_or("clip export failed").to_owned(),
+            )
+        }
+        replay_wire::ReplayAnalysisOutcomeKind::ExportCancelled => {
+            ReplayAnalysisOutcome::ExportCancelled(
+                value
+                    .message()
+                    .unwrap_or("clip export cancelled")
+                    .to_owned(),
+            )
+        }
     };
     Ok(ReplayAnalysisResult {
         generation: ReplaySessionGeneration(value.generation()),
@@ -674,6 +592,10 @@ fn decode_result_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::replay_analysis_ui::{
+        PerPixelRefractoryFilter, PolarityFilter, SpatialROIFilter, SpatiotemporalNeighborFilter,
+        TemporalRangeFilter,
+    };
 
     #[test]
     fn relocate_source_encodes_the_new_path() {

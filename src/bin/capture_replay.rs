@@ -1,7 +1,7 @@
 #[allow(dead_code)]
 #[path = "../replay_worker_protocol.rs"]
 mod protocol;
-#[path = "capture_native/rate_window.rs"]
+#[path = "shared/rate_window.rs"]
 mod rate_window;
 #[path = "../replay_clip.rs"]
 mod replay_clip;

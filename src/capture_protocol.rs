@@ -91,58 +91,14 @@ impl From<CommonMessage> for Message {
     }
 }
 
-struct PrefixCapturingReader<'a, R> {
-    inner: &'a mut R,
-    prefix: [u8; capture_protocol_core::ENVELOPE_PREFIX_BYTES],
-    captured: usize,
-    truncated_prefix: bool,
-}
-
-impl<R: Read> Read for PrefixCapturingReader<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = self.inner.read(buffer)?;
-        if self.captured < self.prefix.len() {
-            if count == 0 && self.captured > 0 {
-                self.truncated_prefix = true;
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "capture protocol truncated prefix",
-                ));
-            }
-            let available = count.min(self.prefix.len() - self.captured);
-            self.prefix[self.captured..self.captured + available]
-                .copy_from_slice(&buffer[..available]);
-            self.captured += available;
-        }
-        Ok(count)
-    }
-}
-
 pub fn read_message<R: Read>(
     reader: &mut R,
     last_sequence: &mut u64,
 ) -> io::Result<Option<Result<Message, ProtocolError>>> {
-    let mut recording = PrefixCapturingReader {
-        inner: reader,
-        prefix: [0_u8; capture_protocol_core::ENVELOPE_PREFIX_BYTES],
-        captured: 0,
-        truncated_prefix: false,
-    };
-    match capture_protocol_core::read_packet(&mut recording) {
-        Ok(None) => Ok(None),
-        Ok(Some(packet)) => Ok(Some(decode_size_prefixed(&packet, last_sequence))),
-        Err(error) => {
-            if recording.truncated_prefix {
-                return Ok(Some(Err(ProtocolError::TruncatedPrefix)));
-            }
-            if recording.captured < recording.prefix.len() {
-                return Err(error);
-            }
-            match capture_protocol_core::declared_packet_length(recording.prefix) {
-                Ok(_) => Ok(Some(Err(ProtocolError::LengthMismatch))),
-                Err(error) => Ok(Some(Err(error))),
-            }
-        }
+    match capture_protocol_core::ProtocolError::read_packet_frame(reader)? {
+        None => Ok(None),
+        Some(Err(error)) => Ok(Some(Err(error))),
+        Some(Ok(packet)) => Ok(Some(decode_size_prefixed(&packet, last_sequence))),
     }
 }
 

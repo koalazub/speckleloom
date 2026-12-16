@@ -20,22 +20,24 @@ pub use self::clip::{ClipExportMode, ClipExportProgress, ClipExportReceipt, Clip
 pub use self::controller::ReplayAnalysisController;
 #[cfg(test)]
 pub use self::filter::{FilterParameter, ReplayFilterField};
+#[cfg(test)]
 pub use self::filter::{
-    PerPixelRefractoryFilter, PolarityFilter, ReplayFilterChain, ReplayFilterCounts,
-    ReplayFilterKind, ReplayFilterSpec, ReplayFilterStageCounts, SpatialROIFilter,
-    SpatiotemporalNeighborFilter, TemporalRangeFilter,
+    PerPixelRefractoryFilter, PolarityFilter, SpatiotemporalNeighborFilter, TemporalRangeFilter,
+};
+pub use self::filter::{
+    ReplayFilterChain, ReplayFilterCounts, ReplayFilterKind, ReplayFilterSpec,
+    ReplayFilterStageCounts, SpatialROIFilter,
 };
 pub use self::model::{
-    DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, MAX_NEIGHBOR_RADIUS, MAX_SENSOR_EDGE_PX,
-    ReplayAnalysisOutcome, ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisRequest,
-    ReplayAnalysisResult, ReplayAnalysisSnapshot, ReplayExportCancelRequest, ReplayHostContext,
-    ReplayOperation, ReplayRequestId, ReplaySessionGeneration, ReplayTimelineDescriptor,
-    SensorGeometry, validate_playback_rate,
+    DEFAULT_PLAYBACK_RATE, MAX_FILTER_COUNT, ReplayAnalysisOutcome, ReplayAnalysisProgressEvent,
+    ReplayAnalysisReady, ReplayAnalysisRequest, ReplayAnalysisResult, ReplayAnalysisSnapshot,
+    ReplayExportCancelRequest, ReplayHostContext, ReplayOperation, ReplayRequestId,
+    ReplaySessionGeneration, ReplayTimelineDescriptor, SensorGeometry, validate_playback_rate,
 };
 #[cfg(test)]
 pub use self::model::{
-    MAX_PLAYBACK_RATE, REQUEST_CANCEL_DEADLINE, REQUEST_DISPATCH_DEADLINE, ReplayControllerError,
-    ReplayRate, ReplayTransportGate, SENSOR_TIME_END_EXCLUSIVE_MAX,
+    MAX_NEIGHBOR_RADIUS, MAX_PLAYBACK_RATE, REQUEST_CANCEL_DEADLINE, REQUEST_DISPATCH_DEADLINE,
+    ReplayControllerError, ReplayRate, ReplayTransportGate, SENSOR_TIME_END_EXCLUSIVE_MAX,
 };
 pub use self::panel_state::ReplayAnalysisPanel;
 pub use self::panel_view::ReplaySectionLayout;

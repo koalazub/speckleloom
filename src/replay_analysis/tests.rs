@@ -40,6 +40,49 @@ fn snapshot() -> ReplayAnalysisSnapshot {
 }
 
 #[test]
+fn replay_domain_types_and_constants_are_the_shared_event_filters_contract() {
+    use std::any::TypeId;
+    assert_eq!(
+        TypeId::of::<PlaybackSelection>(),
+        TypeId::of::<crate::replay_selection::PlaybackSelection>()
+    );
+    assert_eq!(
+        TypeId::of::<PlaybackSelection>(),
+        TypeId::of::<event_filters::replay::PlaybackSelection>()
+    );
+    assert_eq!(
+        TypeId::of::<SensorTimeRange>(),
+        TypeId::of::<crate::replay_selection::SensorTimeRange>()
+    );
+    assert_eq!(
+        TypeId::of::<SensorTimeRange>(),
+        TypeId::of::<event_filters::replay::SensorTimeRange>()
+    );
+    assert_eq!(
+        TypeId::of::<SensorTimeBounds>(),
+        TypeId::of::<event_filters::replay::SensorTimeBounds>()
+    );
+    assert_eq!(MAX_FILTER_COUNT, event_filters::MAX_FILTER_COUNT);
+    assert_eq!(MAX_NEIGHBOR_RADIUS, event_filters::MAX_NEIGHBOR_RADIUS);
+    assert_eq!(
+        super::model::MAX_STATE_SENSOR_PIXELS,
+        event_filters::MAX_STATE_SENSOR_PIXELS
+    );
+    assert_eq!(
+        super::model::MAX_FILTER_STATE_BYTES,
+        event_filters::MAX_FILTER_STATE_BYTES
+    );
+    assert_eq!(
+        SENSOR_TIME_END_EXCLUSIVE_MAX,
+        event_filters::replay::SENSOR_TIME_END_EXCLUSIVE_MAX
+    );
+    assert_eq!(
+        DEFAULT_PLAYBACK_RATE,
+        event_filters::replay::DEFAULT_PLAYBACK_RATE
+    );
+}
+
+#[test]
 fn playback_selection_validates_against_timeline_bounds() {
     let bounds = SensorTimeBounds::new(100, 300).unwrap();
     assert!(PlaybackSelection::Empty.validate(bounds).is_ok());

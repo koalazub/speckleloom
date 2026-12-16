@@ -5,10 +5,18 @@ use std::{
 
 use native_stream_types::SensorGeometry;
 
+use crate::replay::{SENSOR_TIME_END_EXCLUSIVE_MAX, SensorTimeRange};
+
 pub const MAX_FILTER_COUNT: usize = 5;
 pub const MAX_STATE_SENSOR_PIXELS: u64 = 2_097_152;
 pub const MAX_FILTER_STATE_BYTES: u64 = 48 * 1024 * 1024;
 pub const MAX_NEIGHBOR_RADIUS: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterChainRequirements {
+    pub has_refractory: bool,
+    pub has_neighbor: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterKind {
@@ -40,6 +48,7 @@ pub enum FilterError {
     SensorStateLimitExceeded,
     FilterStateByteBudgetExceeded,
     InvalidTemporalRange,
+    TemporalRangeOutsideReplay,
     InvalidSpatialRoi,
     SpatialRoiOutsideGeometry,
     ZeroRefractory,
@@ -70,6 +79,9 @@ impl Display for FilterError {
             }
             Self::InvalidTemporalRange => {
                 formatter.write_str("end_us_exclusive must be greater than start_us")
+            }
+            Self::TemporalRangeOutsideReplay => {
+                formatter.write_str("temporal range must stay inside the replay bounds")
             }
             Self::InvalidSpatialRoi => {
                 formatter.write_str("spatial ROI must have positive width and height")
@@ -138,13 +150,15 @@ impl FilterSpec {
         }
     }
 
-    pub(crate) fn validate(&self, geometry: SensorGeometry) -> Result<(), FilterError> {
+    pub fn validate_encoding(&self) -> Result<(), FilterError> {
         match *self {
             Self::TemporalRange {
                 start_us,
                 end_us_exclusive,
             } => {
-                if end_us_exclusive <= u128::from(start_us) {
+                if end_us_exclusive > SENSOR_TIME_END_EXCLUSIVE_MAX
+                    || end_us_exclusive <= u128::from(start_us)
+                {
                     return Err(FilterError::InvalidTemporalRange);
                 }
             }
@@ -156,9 +170,6 @@ impl FilterSpec {
             } => {
                 if x_max_exclusive <= x_min || y_max_exclusive <= y_min {
                     return Err(FilterError::InvalidSpatialRoi);
-                }
-                if x_max_exclusive > geometry.width() || y_max_exclusive > geometry.height() {
-                    return Err(FilterError::SpatialRoiOutsideGeometry);
                 }
             }
             Self::Polarity { .. } => {}
@@ -186,6 +197,80 @@ impl FilterSpec {
         }
         Ok(())
     }
+
+    pub fn validate(&self, geometry: SensorGeometry) -> Result<(), FilterError> {
+        self.validate_encoding()?;
+        if let Self::SpatialRoi {
+            x_max_exclusive,
+            y_max_exclusive,
+            ..
+        } = *self
+            && (x_max_exclusive > geometry.width() || y_max_exclusive > geometry.height())
+        {
+            return Err(FilterError::SpatialRoiOutsideGeometry);
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_filter_identity(filters: &[FilterSpec]) -> Result<(), FilterError> {
+    if filters.len() > MAX_FILTER_COUNT {
+        return Err(FilterError::FilterCountExceeded);
+    }
+    let mut kinds = 0_u8;
+    for filter in filters {
+        let kind = filter.kind();
+        let bit = kind.bit();
+        if kinds & bit != 0 {
+            return Err(FilterError::DuplicateFilterKind(kind));
+        }
+        kinds |= bit;
+    }
+    Ok(())
+}
+
+pub fn validate_filter_chain(
+    filters: &[FilterSpec],
+    geometry: SensorGeometry,
+    replay_bounds: Option<SensorTimeRange>,
+) -> Result<FilterChainRequirements, FilterError> {
+    validate_filter_identity(filters)?;
+    let mut has_refractory = false;
+    let mut has_neighbor = false;
+    for filter in filters {
+        filter.validate(geometry)?;
+        match *filter {
+            FilterSpec::TemporalRange {
+                start_us,
+                end_us_exclusive,
+            } => {
+                if let Some(bounds) = replay_bounds {
+                    let Ok(range) = SensorTimeRange::new(start_us, end_us_exclusive) else {
+                        return Err(FilterError::InvalidTemporalRange);
+                    };
+                    if !bounds.includes(range) {
+                        return Err(FilterError::TemporalRangeOutsideReplay);
+                    }
+                }
+            }
+            FilterSpec::PerPixelRefractory { .. } => has_refractory = true,
+            FilterSpec::SpatiotemporalNeighbor { .. } => has_neighbor = true,
+            FilterSpec::SpatialRoi { .. } | FilterSpec::Polarity { .. } => {}
+        }
+    }
+    if (has_refractory || has_neighbor) && geometry.pixel_count() > MAX_STATE_SENSOR_PIXELS {
+        return Err(FilterError::SensorStateLimitExceeded);
+    }
+    let state_bytes = geometry.pixel_count()
+        * (std::mem::size_of::<u64>() as u64 + std::mem::size_of::<bool>() as u64)
+        * (u64::from(has_refractory) + 2 * u64::from(has_neighbor));
+    if state_bytes > MAX_FILTER_STATE_BYTES {
+        return Err(FilterError::FilterStateByteBudgetExceeded);
+    }
+    Ok(FilterChainRequirements {
+        has_refractory,
+        has_neighbor,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

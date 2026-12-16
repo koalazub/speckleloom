@@ -11,7 +11,10 @@ use mcap::{
 };
 use memmap2::Mmap;
 use native_replay::{NativeReplayReader, ReplayOptions};
-use native_stream_types::mcap_contract::{CHANNELS, EVENT_CHANNEL, MESSAGE_ENCODING};
+use native_stream_types::mcap_contract::{
+    ATTACHMENT_MEDIA_TYPE, CHANNELS, COMPLETION_ATTACHMENT_NAME, DEVICE_ATTACHMENT_NAME,
+    EVENT_CHANNEL, MESSAGE_ENCODING,
+};
 use native_stream_types::{NativeBatch, NativeEvent, NativeTrigger};
 use std::{
     borrow::Cow,
@@ -190,7 +193,7 @@ fn write_clip(
         writer.write_metadata(record).map_err(rejected)?;
     }
     for attachment in attachments {
-        if attachment.name != "completion.pcapmsg" {
+        if attachment.name != COMPLETION_ATTACHMENT_NAME {
             writer.attach(attachment).map_err(rejected)?;
         }
     }
@@ -304,8 +307,8 @@ fn write_clip(
         .attach(&Attachment {
             log_time: completed,
             create_time: completed,
-            name: "completion.pcapmsg".into(),
-            media_type: "application/x-flatbuffers".into(),
+            name: COMPLETION_ATTACHMENT_NAME.into(),
+            media_type: ATTACHMENT_MEDIA_TYPE.into(),
             data: Cow::Owned(
                 capture_protocol_core::encode_session_finished(events_written, 0.0, None)
                     .map_err(|error| rejected(error.to_string()))?,
@@ -431,7 +434,7 @@ fn decoded_sensor_bytes(batch: &NativeBatch) -> u64 {
 fn device_geometry(attachments: &[Attachment<'_>]) -> Result<(u32, u32), ClipError> {
     let device = attachments
         .iter()
-        .find(|attachment| attachment.name == "device.pcapmsg")
+        .find(|attachment| attachment.name == DEVICE_ATTACHMENT_NAME)
         .ok_or_else(|| ClipError::Rejected("MCAP is missing its device attachment".into()))?;
     let info = crate::protocol::decode_device_attachment(&device.data)
         .map_err(|error| ClipError::Rejected(format!("invalid device attachment: {error}")))?;

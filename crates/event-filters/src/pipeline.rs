@@ -1,8 +1,7 @@
 use native_stream_types::{NativeEvent, SensorGeometry, SensorGeometryError};
 
 use crate::filter::{
-    FilterCounts, FilterError, FilterKind, FilterSpec, FilterStageCounts, MAX_FILTER_COUNT,
-    MAX_FILTER_STATE_BYTES, MAX_STATE_SENSOR_PIXELS,
+    FilterCounts, FilterError, FilterSpec, FilterStageCounts, validate_filter_chain,
 };
 use crate::state::TemporalFilterState;
 
@@ -13,12 +12,6 @@ fn filter_geometry_error(error: SensorGeometryError) -> FilterError {
         | SensorGeometryError::PixelCountExceeded { .. } => FilterError::SensorGeometryOutOfBounds,
         SensorGeometryError::PixelCountOverflow { .. } => FilterError::SensorGeometryOverflow,
     }
-}
-
-fn state_bytes(geometry: SensorGeometry, has_refractory: bool, has_neighbor: bool) -> u64 {
-    geometry.pixel_count()
-        * (std::mem::size_of::<u64>() as u64 + std::mem::size_of::<bool>() as u64)
-        * (u64::from(has_refractory) + 2 * u64::from(has_neighbor))
 }
 
 pub struct EventFilterPipeline {
@@ -66,30 +59,15 @@ impl EventFilterPipeline {
         geometry: SensorGeometry,
         filters: Vec<FilterSpec>,
     ) -> Result<(Vec<FilterSpec>, TemporalFilterState), FilterError> {
-        if filters.len() > MAX_FILTER_COUNT {
-            return Err(FilterError::FilterCountExceeded);
-        }
-        let mut kinds = 0_u8;
-        for filter in &filters {
-            filter.validate(geometry)?;
-            let bit = filter.kind().bit();
-            if kinds & bit != 0 {
-                return Err(FilterError::DuplicateFilterKind(filter.kind()));
-            }
-            kinds |= bit;
-        }
-        let has_refractory = kinds & FilterKind::PerPixelRefractory.bit() != 0;
-        let has_neighbor = kinds & FilterKind::SpatiotemporalNeighbor.bit() != 0;
-        if (has_refractory || has_neighbor) && geometry.pixel_count() > MAX_STATE_SENSOR_PIXELS {
-            return Err(FilterError::SensorStateLimitExceeded);
-        }
-        if state_bytes(geometry, has_refractory, has_neighbor) > MAX_FILTER_STATE_BYTES {
-            return Err(FilterError::FilterStateByteBudgetExceeded);
-        }
+        let requirements = validate_filter_chain(&filters, geometry, None)?;
         let pixels = geometry
             .pixel_count_usize()
             .map_err(filter_geometry_error)?;
-        let temporal = TemporalFilterState::new(has_refractory, has_neighbor, pixels);
+        let temporal = TemporalFilterState::new(
+            requirements.has_refractory,
+            requirements.has_neighbor,
+            pixels,
+        );
         Ok((filters, temporal))
     }
 
@@ -188,6 +166,7 @@ impl EventFilterPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::FilterKind;
 
     fn event(t_us: u64, x: u16, y: u16, on: bool) -> NativeEvent {
         NativeEvent { t_us, x, y, on }

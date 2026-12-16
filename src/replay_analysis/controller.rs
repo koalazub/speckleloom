@@ -1431,7 +1431,8 @@ impl ReplayAnalysisController {
     pub fn request_rate(&mut self, rate: f64) -> Result<ReplayRequestId, ReplayControllerError> {
         let now = self.now();
         self.ensure_action_available()?;
-        validate_playback_rate(rate).map_err(ReplayControllerError::InvalidParameters)?;
+        validate_playback_rate(rate)
+            .map_err(|error| ReplayControllerError::InvalidParameters(error.to_string()))?;
         self.queue_at(ReplayOperation::SetRate { rate }, now)
     }
 

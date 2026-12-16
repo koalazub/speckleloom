@@ -1,93 +1,14 @@
 use super::request::ReplayRequest;
-use std::{fmt, path::PathBuf};
+pub use event_filters::replay::PlaybackSelection;
+#[cfg(test)]
+pub use event_filters::replay::{PlaybackSelectionError, SensorTimeRange};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayCompletion {
     NaturalEnd,
     OperatorStop,
     Failure,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SensorTimeRange {
-    pub start_us: u64,
-    pub end_us_exclusive: u128,
-}
-
-const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = 1_u128 << 64;
-
-impl SensorTimeRange {
-    pub fn new(start_us: u64, end_us_exclusive: u128) -> Result<Self, PlaybackSelectionError> {
-        if end_us_exclusive > SENSOR_TIME_END_EXCLUSIVE_MAX
-            || end_us_exclusive <= u128::from(start_us)
-        {
-            return Err(PlaybackSelectionError::EmptyRange {
-                start_us,
-                end_us_exclusive,
-            });
-        }
-        Ok(Self {
-            start_us,
-            end_us_exclusive,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PlaybackSelection {
-    #[default]
-    Empty,
-    InPoint {
-        in_point_us: u64,
-    },
-    OutPointExclusive {
-        out_point_us_exclusive: u128,
-    },
-    Committed(SensorTimeRange),
-}
-
-impl PlaybackSelection {
-    pub fn from_endpoints(
-        in_point_us: Option<u64>,
-        out_point_us_exclusive: Option<u128>,
-    ) -> Result<Self, PlaybackSelectionError> {
-        match (in_point_us, out_point_us_exclusive) {
-            (Some(in_point_us), Some(out_point_us_exclusive)) => Ok(Self::Committed(
-                SensorTimeRange::new(in_point_us, out_point_us_exclusive)?,
-            )),
-            (Some(in_point_us), None) => Ok(Self::InPoint { in_point_us }),
-            (None, Some(out_point_us_exclusive)) => Ok(Self::OutPointExclusive {
-                out_point_us_exclusive,
-            }),
-            (None, None) => Ok(Self::Empty),
-        }
-    }
-
-    pub fn committed(self) -> Option<SensorTimeRange> {
-        match self {
-            Self::Committed(range) => Some(range),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlaybackSelectionError {
-    EmptyRange {
-        start_us: u64,
-        end_us_exclusive: u128,
-    },
-}
-
-impl fmt::Display for PlaybackSelectionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyRange { .. } => write!(
-                formatter,
-                "The playback in point must come before the exclusive out point."
-            ),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

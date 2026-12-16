@@ -216,6 +216,31 @@ fn validate_packet_size_bounded(
     Ok(())
 }
 
+impl ProtocolError {
+    pub fn read_packet_frame<R: Read>(
+        reader: &mut R,
+    ) -> io::Result<Option<Result<Vec<u8>, ProtocolError>>> {
+        let prefix = match read_prefix(reader)? {
+            PrefixFrame::Eof => return Ok(None),
+            PrefixFrame::Partial => return Ok(Some(Err(ProtocolError::TruncatedPrefix))),
+            PrefixFrame::Complete(prefix) => prefix,
+        };
+        let length = match declared_packet_length(prefix) {
+            Ok(length) => length,
+            Err(error) => return Ok(Some(Err(error))),
+        };
+        let mut bytes = vec![0; length + ENVELOPE_PREFIX_BYTES];
+        bytes[..ENVELOPE_PREFIX_BYTES].copy_from_slice(&prefix);
+        if reader
+            .read_exact(&mut bytes[ENVELOPE_PREFIX_BYTES..])
+            .is_err()
+        {
+            return Ok(Some(Err(ProtocolError::LengthMismatch)));
+        }
+        Ok(Some(Ok(bytes)))
+    }
+}
+
 pub fn read_packet<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     let prefix = match read_prefix(reader)? {
         PrefixFrame::Eof => return Ok(None),

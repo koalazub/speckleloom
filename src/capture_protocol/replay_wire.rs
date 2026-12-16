@@ -1,5 +1,5 @@
-use capture_protocol_core::{ProtocolError, wire};
-use event_filters::{FilterKind, MAX_FILTER_COUNT};
+use capture_protocol_core::{ProtocolError, UnknownWireEnum, wire};
+use event_filters::{FilterKind, FilterSpec, MAX_FILTER_COUNT};
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = 1_u128 << 64;
@@ -7,6 +7,16 @@ const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = 1_u128 << 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SensorTimeBoundaryError {
     ExceedsExclusiveMaximum,
+}
+
+impl std::fmt::Display for SensorTimeBoundaryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExceedsExclusiveMaximum => {
+                formatter.write_str("exceeds the 2^64 exclusive sensor-time maximum")
+            }
+        }
+    }
 }
 
 pub(crate) fn split_sensor_time_end(value: u128) -> Result<(u64, u64), SensorTimeBoundaryError> {
@@ -53,141 +63,269 @@ pub(crate) fn filter_kind_to_wire(kind: FilterKind) -> wire::ReplayFilterKind {
     }
 }
 
-fn filter_kind_from_wire(kind: wire::ReplayFilterKind) -> Option<FilterKind> {
-    match kind {
-        wire::ReplayFilterKind::TemporalRange => Some(FilterKind::TemporalRange),
-        wire::ReplayFilterKind::SpatialRoi => Some(FilterKind::SpatialRoi),
-        wire::ReplayFilterKind::Polarity => Some(FilterKind::Polarity),
-        wire::ReplayFilterKind::PerPixelRefractory => Some(FilterKind::PerPixelRefractory),
-        wire::ReplayFilterKind::SpatiotemporalNeighbor => Some(FilterKind::SpatiotemporalNeighbor),
-        _ => None,
+const FILTER_KINDS: [Option<FilterKind>; 6] = [
+    None,
+    Some(FilterKind::TemporalRange),
+    Some(FilterKind::SpatialRoi),
+    Some(FilterKind::Polarity),
+    Some(FilterKind::PerPixelRefractory),
+    Some(FilterKind::SpatiotemporalNeighbor),
+];
+
+pub(crate) fn filter_kind_from_wire(
+    kind: wire::ReplayFilterKind,
+) -> Result<FilterKind, UnknownWireEnum> {
+    let raw = kind.0;
+    FILTER_KINDS
+        .get(usize::from(raw))
+        .copied()
+        .flatten()
+        .ok_or(UnknownWireEnum {
+            enum_name: "ReplayFilterKind",
+            raw: u16::from(raw),
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayClipExportMode {
+    OriginalEvents,
+    FilteredDerived,
+}
+
+const CLIP_EXPORT_MODES: [Option<ReplayClipExportMode>; 2] = [
+    Some(ReplayClipExportMode::OriginalEvents),
+    Some(ReplayClipExportMode::FilteredDerived),
+];
+
+impl ReplayClipExportMode {
+    pub(crate) fn from_wire(mode: wire::ClipExportMode) -> Result<Self, UnknownWireEnum> {
+        let raw = mode.0;
+        CLIP_EXPORT_MODES
+            .get(usize::from(raw))
+            .copied()
+            .flatten()
+            .ok_or(UnknownWireEnum {
+                enum_name: "ClipExportMode",
+                raw: u16::from(raw),
+            })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn to_wire(self) -> wire::ClipExportMode {
+        match self {
+            Self::OriginalEvents => wire::ClipExportMode::OriginalEvents,
+            Self::FilteredDerived => wire::ClipExportMode::FilteredDerived,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReplayFilterFields {
-    TemporalRange {
-        start_us: u64,
-        end_us_exclusive: u128,
-    },
-    SpatialRoi {
-        x_min: u32,
-        y_min: u32,
-        x_max_exclusive: u32,
-        y_max_exclusive: u32,
-    },
-    Polarity {
-        include_on: bool,
-        include_off: bool,
-    },
-    PerPixelRefractory {
-        refractory_us: u64,
-    },
-    SpatiotemporalNeighbor {
-        time_window_us: u64,
-        radius_px: u8,
-        min_neighbors: u16,
-    },
+pub(crate) enum ReplayAnalysisOutcomeKind {
+    Applied,
+    Rejected,
+    Exported,
+    ExportFailed,
+    ExportCancelled,
 }
 
-impl ReplayFilterFields {
-    fn kind(self) -> FilterKind {
-        match self {
-            Self::TemporalRange { .. } => FilterKind::TemporalRange,
-            Self::SpatialRoi { .. } => FilterKind::SpatialRoi,
-            Self::Polarity { .. } => FilterKind::Polarity,
-            Self::PerPixelRefractory { .. } => FilterKind::PerPixelRefractory,
-            Self::SpatiotemporalNeighbor { .. } => FilterKind::SpatiotemporalNeighbor,
-        }
+const ANALYSIS_OUTCOME_KINDS: [Option<ReplayAnalysisOutcomeKind>; 6] = [
+    None,
+    Some(ReplayAnalysisOutcomeKind::Applied),
+    Some(ReplayAnalysisOutcomeKind::Rejected),
+    Some(ReplayAnalysisOutcomeKind::Exported),
+    Some(ReplayAnalysisOutcomeKind::ExportFailed),
+    Some(ReplayAnalysisOutcomeKind::ExportCancelled),
+];
+
+impl ReplayAnalysisOutcomeKind {
+    pub(crate) fn from_wire(
+        outcome: wire::ReplayAnalysisOutcomeKind,
+    ) -> Result<Self, UnknownWireEnum> {
+        let raw = outcome.0;
+        ANALYSIS_OUTCOME_KINDS
+            .get(usize::from(raw))
+            .copied()
+            .flatten()
+            .ok_or(UnknownWireEnum {
+                enum_name: "ReplayAnalysisOutcomeKind",
+                raw: u16::from(raw),
+            })
     }
 
-    pub(crate) fn encode<'a>(
-        self,
-        builder: &mut FlatBufferBuilder<'a>,
-    ) -> WIPOffset<wire::ReplayFilterSpec<'a>> {
-        let mut args = wire::ReplayFilterSpecArgs {
-            kind: filter_kind_to_wire(self.kind()),
-            ..Default::default()
-        };
+    #[allow(dead_code)]
+    pub(crate) const fn to_wire(self) -> wire::ReplayAnalysisOutcomeKind {
         match self {
-            Self::TemporalRange {
-                start_us,
-                end_us_exclusive,
-            } => {
-                args.start_us = start_us;
-                args.end_us_exclusive_hi = (end_us_exclusive >> 64) as u64;
-                args.end_us_exclusive_lo = end_us_exclusive as u64;
-            }
-            Self::SpatialRoi {
-                x_min,
-                y_min,
-                x_max_exclusive,
-                y_max_exclusive,
-            } => {
-                args.x_min = x_min;
-                args.y_min = y_min;
-                args.x_max_exclusive = x_max_exclusive;
-                args.y_max_exclusive = y_max_exclusive;
-            }
-            Self::Polarity {
-                include_on,
-                include_off,
-            } => {
-                args.include_on = include_on;
-                args.include_off = include_off;
-            }
-            Self::PerPixelRefractory { refractory_us } => {
-                args.refractory_us = refractory_us;
-            }
-            Self::SpatiotemporalNeighbor {
-                time_window_us,
-                radius_px,
-                min_neighbors,
-            } => {
-                args.time_window_us = time_window_us;
-                args.radius_px = radius_px;
-                args.min_neighbors = min_neighbors;
-            }
+            Self::Applied => wire::ReplayAnalysisOutcomeKind::Applied,
+            Self::Rejected => wire::ReplayAnalysisOutcomeKind::Rejected,
+            Self::Exported => wire::ReplayAnalysisOutcomeKind::Exported,
+            Self::ExportFailed => wire::ReplayAnalysisOutcomeKind::ExportFailed,
+            Self::ExportCancelled => wire::ReplayAnalysisOutcomeKind::ExportCancelled,
         }
-        wire::ReplayFilterSpec::create(builder, &args)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ReplayOperationKind {
+    SetPlayback,
+    Seek,
+    StepBackward,
+    StepForward,
+    SetInPoint,
+    SetOutPoint,
+    SetRange,
+    SetFilters,
+    SetBypass,
+    ResetFilters,
+    ExportClip,
+    SetRate,
+    RelocateSource,
+    SetPlaybackLoop,
+    SelectRange,
+}
+
+#[allow(dead_code)]
+const OPERATION_KINDS: [Option<ReplayOperationKind>; 16] = [
+    None,
+    Some(ReplayOperationKind::SetPlayback),
+    Some(ReplayOperationKind::Seek),
+    Some(ReplayOperationKind::StepBackward),
+    Some(ReplayOperationKind::StepForward),
+    Some(ReplayOperationKind::SetInPoint),
+    Some(ReplayOperationKind::SetOutPoint),
+    Some(ReplayOperationKind::SetRange),
+    Some(ReplayOperationKind::SetFilters),
+    Some(ReplayOperationKind::SetBypass),
+    Some(ReplayOperationKind::ResetFilters),
+    Some(ReplayOperationKind::ExportClip),
+    Some(ReplayOperationKind::SetRate),
+    Some(ReplayOperationKind::RelocateSource),
+    Some(ReplayOperationKind::SetPlaybackLoop),
+    Some(ReplayOperationKind::SelectRange),
+];
+
+impl ReplayOperationKind {
+    #[allow(dead_code)]
+    pub(crate) fn from_wire(operation: wire::ReplayOperationKind) -> Result<Self, UnknownWireEnum> {
+        let raw = operation.0;
+        OPERATION_KINDS
+            .get(usize::from(raw))
+            .copied()
+            .flatten()
+            .ok_or(UnknownWireEnum {
+                enum_name: "ReplayOperationKind",
+                raw: u16::from(raw),
+            })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn to_wire(self) -> wire::ReplayOperationKind {
+        match self {
+            Self::SetPlayback => wire::ReplayOperationKind::SetPlayback,
+            Self::Seek => wire::ReplayOperationKind::Seek,
+            Self::StepBackward => wire::ReplayOperationKind::StepBackward,
+            Self::StepForward => wire::ReplayOperationKind::StepForward,
+            Self::SetInPoint => wire::ReplayOperationKind::SetInPoint,
+            Self::SetOutPoint => wire::ReplayOperationKind::SetOutPoint,
+            Self::SetRange => wire::ReplayOperationKind::SetRange,
+            Self::SetFilters => wire::ReplayOperationKind::SetFilters,
+            Self::SetBypass => wire::ReplayOperationKind::SetBypass,
+            Self::ResetFilters => wire::ReplayOperationKind::ResetFilters,
+            Self::ExportClip => wire::ReplayOperationKind::ExportClip,
+            Self::SetRate => wire::ReplayOperationKind::SetRate,
+            Self::RelocateSource => wire::ReplayOperationKind::RelocateSource,
+            Self::SetPlaybackLoop => wire::ReplayOperationKind::SetPlaybackLoop,
+            Self::SelectRange => wire::ReplayOperationKind::SelectRange,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplayFilterDecodeError {
-    UnknownKind,
+    UnknownKind(UnknownWireEnum),
     EndExceedsSensorBoundary,
     ChainTooLong,
 }
 
+fn encode_replay_filter<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    filter: &FilterSpec,
+) -> WIPOffset<wire::ReplayFilterSpec<'a>> {
+    let mut args = wire::ReplayFilterSpecArgs {
+        kind: filter_kind_to_wire(filter.kind()),
+        ..Default::default()
+    };
+    match *filter {
+        FilterSpec::TemporalRange {
+            start_us,
+            end_us_exclusive,
+        } => {
+            args.start_us = start_us;
+            args.end_us_exclusive_hi = (end_us_exclusive >> 64) as u64;
+            args.end_us_exclusive_lo = end_us_exclusive as u64;
+        }
+        FilterSpec::SpatialRoi {
+            x_min,
+            y_min,
+            x_max_exclusive,
+            y_max_exclusive,
+        } => {
+            args.x_min = x_min;
+            args.y_min = y_min;
+            args.x_max_exclusive = x_max_exclusive;
+            args.y_max_exclusive = y_max_exclusive;
+        }
+        FilterSpec::Polarity {
+            include_on,
+            include_off,
+        } => {
+            args.include_on = include_on;
+            args.include_off = include_off;
+        }
+        FilterSpec::PerPixelRefractory { refractory_us } => {
+            args.refractory_us = refractory_us;
+        }
+        FilterSpec::SpatiotemporalNeighbor {
+            time_window_us,
+            radius_px,
+            min_neighbors,
+        } => {
+            args.time_window_us = time_window_us;
+            args.radius_px = radius_px;
+            args.min_neighbors = min_neighbors;
+        }
+    }
+    wire::ReplayFilterSpec::create(builder, &args)
+}
+
 pub(crate) fn decode_replay_filter(
     value: wire::ReplayFilterSpec<'_>,
-) -> Result<ReplayFilterFields, ReplayFilterDecodeError> {
-    let kind = filter_kind_from_wire(value.kind()).ok_or(ReplayFilterDecodeError::UnknownKind)?;
+) -> Result<FilterSpec, ReplayFilterDecodeError> {
+    let kind = filter_kind_from_wire(value.kind()).map_err(ReplayFilterDecodeError::UnknownKind)?;
     match kind {
         FilterKind::TemporalRange => {
             let end_us_exclusive =
                 join_sensor_time_end(value.end_us_exclusive_hi(), value.end_us_exclusive_lo())
                     .map_err(|_| ReplayFilterDecodeError::EndExceedsSensorBoundary)?;
-            Ok(ReplayFilterFields::TemporalRange {
+            Ok(FilterSpec::TemporalRange {
                 start_us: value.start_us(),
                 end_us_exclusive,
             })
         }
-        FilterKind::SpatialRoi => Ok(ReplayFilterFields::SpatialRoi {
+        FilterKind::SpatialRoi => Ok(FilterSpec::SpatialRoi {
             x_min: value.x_min(),
             y_min: value.y_min(),
             x_max_exclusive: value.x_max_exclusive(),
             y_max_exclusive: value.y_max_exclusive(),
         }),
-        FilterKind::Polarity => Ok(ReplayFilterFields::Polarity {
+        FilterKind::Polarity => Ok(FilterSpec::Polarity {
             include_on: value.include_on(),
             include_off: value.include_off(),
         }),
-        FilterKind::PerPixelRefractory => Ok(ReplayFilterFields::PerPixelRefractory {
+        FilterKind::PerPixelRefractory => Ok(FilterSpec::PerPixelRefractory {
             refractory_us: value.refractory_us(),
         }),
-        FilterKind::SpatiotemporalNeighbor => Ok(ReplayFilterFields::SpatiotemporalNeighbor {
+        FilterKind::SpatiotemporalNeighbor => Ok(FilterSpec::SpatiotemporalNeighbor {
             time_window_us: value.time_window_us(),
             radius_px: value.radius_px(),
             min_neighbors: value.min_neighbors(),
@@ -199,7 +337,7 @@ pub(crate) fn decode_replay_filter_chain(
     values: Option<
         flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'_>>>,
     >,
-) -> Result<Vec<ReplayFilterFields>, ReplayFilterDecodeError> {
+) -> Result<Vec<FilterSpec>, ReplayFilterDecodeError> {
     let Some(values) = values else {
         return Ok(Vec::new());
     };
@@ -211,11 +349,11 @@ pub(crate) fn decode_replay_filter_chain(
 
 pub(crate) fn encode_replay_filter_vector<'a>(
     builder: &mut FlatBufferBuilder<'a>,
-    filters: &[ReplayFilterFields],
+    filters: &[FilterSpec],
 ) -> WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'a>>>> {
     let offsets = filters
         .iter()
-        .map(|filter| filter.encode(builder))
+        .map(|filter| encode_replay_filter(builder, filter))
         .collect::<Vec<_>>();
     builder.create_vector(&offsets)
 }
@@ -242,8 +380,8 @@ pub(crate) fn decode_replay_filter_counts(
     let mut stages = Vec::new();
     if let Some(values) = value.stages() {
         for stage in values.iter() {
-            let kind =
-                filter_kind_from_wire(stage.kind()).ok_or(ReplayFilterDecodeError::UnknownKind)?;
+            let kind = filter_kind_from_wire(stage.kind())
+                .map_err(ReplayFilterDecodeError::UnknownKind)?;
             stages.push(ReplayFilterStageFields {
                 kind,
                 input_count: stage.input_count(),
@@ -350,7 +488,7 @@ pub(crate) struct ReplayReceiptFields {
     pub start_sensor_time_us: u64,
     pub end_sensor_time_us_exclusive_hi: u64,
     pub end_sensor_time_us_exclusive_lo: u64,
-    pub clip_type: wire::ClipExportMode,
+    pub clip_type: ReplayClipExportMode,
     pub events_written: u64,
     pub triggers_written: u64,
     pub decoded_sensor_bytes: u64,
@@ -364,6 +502,7 @@ pub(crate) enum ReplayReceiptDecodeError {
     InputIdentity,
     InputPath,
     OutputPath,
+    UnknownClipMode(UnknownWireEnum),
 }
 
 pub(crate) fn decode_replay_receipt(
@@ -380,6 +519,8 @@ pub(crate) fn decode_replay_receipt(
         .output_path()
         .ok_or(ReplayReceiptDecodeError::OutputPath)?
         .to_owned();
+    let clip_type = ReplayClipExportMode::from_wire(value.clip_type())
+        .map_err(ReplayReceiptDecodeError::UnknownClipMode)?;
     Ok(ReplayReceiptFields {
         input_path,
         input_device: identity.device(),
@@ -391,7 +532,7 @@ pub(crate) fn decode_replay_receipt(
         start_sensor_time_us: value.start_sensor_time_us(),
         end_sensor_time_us_exclusive_hi: value.end_sensor_time_us_exclusive_hi(),
         end_sensor_time_us_exclusive_lo: value.end_sensor_time_us_exclusive_lo(),
-        clip_type: value.clip_type(),
+        clip_type,
         events_written: value.events_written(),
         triggers_written: value.triggers_written(),
         decoded_sensor_bytes: value.decoded_sensor_bytes(),
@@ -399,4 +540,115 @@ pub(crate) fn decode_replay_receipt(
         output_file_bytes: value.output_file_bytes(),
         applied_filters_json: value.applied_filters_json().unwrap_or_default().to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_replay_wire_enums_round_trip_every_known_discriminant() {
+        for kind in [
+            FilterKind::TemporalRange,
+            FilterKind::SpatialRoi,
+            FilterKind::Polarity,
+            FilterKind::PerPixelRefractory,
+            FilterKind::SpatiotemporalNeighbor,
+        ] {
+            assert_eq!(filter_kind_from_wire(filter_kind_to_wire(kind)), Ok(kind));
+        }
+        for mode in [
+            ReplayClipExportMode::OriginalEvents,
+            ReplayClipExportMode::FilteredDerived,
+        ] {
+            assert_eq!(ReplayClipExportMode::from_wire(mode.to_wire()), Ok(mode));
+        }
+        for outcome in [
+            ReplayAnalysisOutcomeKind::Applied,
+            ReplayAnalysisOutcomeKind::Rejected,
+            ReplayAnalysisOutcomeKind::Exported,
+            ReplayAnalysisOutcomeKind::ExportFailed,
+            ReplayAnalysisOutcomeKind::ExportCancelled,
+        ] {
+            assert_eq!(
+                ReplayAnalysisOutcomeKind::from_wire(outcome.to_wire()),
+                Ok(outcome)
+            );
+        }
+        for operation in [
+            ReplayOperationKind::SetPlayback,
+            ReplayOperationKind::Seek,
+            ReplayOperationKind::StepBackward,
+            ReplayOperationKind::StepForward,
+            ReplayOperationKind::SetInPoint,
+            ReplayOperationKind::SetOutPoint,
+            ReplayOperationKind::SetRange,
+            ReplayOperationKind::SetFilters,
+            ReplayOperationKind::SetBypass,
+            ReplayOperationKind::ResetFilters,
+            ReplayOperationKind::ExportClip,
+            ReplayOperationKind::SetRate,
+            ReplayOperationKind::RelocateSource,
+            ReplayOperationKind::SetPlaybackLoop,
+            ReplayOperationKind::SelectRange,
+        ] {
+            assert_eq!(
+                ReplayOperationKind::from_wire(operation.to_wire()),
+                Ok(operation)
+            );
+        }
+    }
+
+    #[test]
+    fn closed_replay_wire_enums_reject_unknown_discriminants_with_typed_causes() {
+        assert_eq!(
+            filter_kind_from_wire(wire::ReplayFilterKind::Unknown),
+            Err(UnknownWireEnum {
+                enum_name: "ReplayFilterKind",
+                raw: 0,
+            })
+        );
+        assert_eq!(
+            filter_kind_from_wire(wire::ReplayFilterKind(250)),
+            Err(UnknownWireEnum {
+                enum_name: "ReplayFilterKind",
+                raw: 250,
+            })
+        );
+        assert_eq!(
+            ReplayClipExportMode::from_wire(wire::ClipExportMode(250)),
+            Err(UnknownWireEnum {
+                enum_name: "ClipExportMode",
+                raw: 250,
+            })
+        );
+        assert_eq!(
+            ReplayAnalysisOutcomeKind::from_wire(wire::ReplayAnalysisOutcomeKind::Unknown),
+            Err(UnknownWireEnum {
+                enum_name: "ReplayAnalysisOutcomeKind",
+                raw: 0,
+            })
+        );
+        assert_eq!(
+            ReplayAnalysisOutcomeKind::from_wire(wire::ReplayAnalysisOutcomeKind(250)),
+            Err(UnknownWireEnum {
+                enum_name: "ReplayAnalysisOutcomeKind",
+                raw: 250,
+            })
+        );
+        assert_eq!(
+            ReplayOperationKind::from_wire(wire::ReplayOperationKind::Unknown),
+            Err(UnknownWireEnum {
+                enum_name: "ReplayOperationKind",
+                raw: 0,
+            })
+        );
+        assert_eq!(
+            ReplayOperationKind::from_wire(wire::ReplayOperationKind(250)),
+            Err(UnknownWireEnum {
+                enum_name: "ReplayOperationKind",
+                raw: 250,
+            })
+        );
+    }
 }

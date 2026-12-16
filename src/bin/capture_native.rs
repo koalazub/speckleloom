@@ -37,7 +37,7 @@ mod interrupts;
 mod output;
 #[path = "capture_native/preview.rs"]
 mod preview;
-#[path = "capture_native/rate_window.rs"]
+#[path = "shared/rate_window.rs"]
 mod rate_window;
 #[path = "capture_native/raw_recording.rs"]
 mod raw_recording;

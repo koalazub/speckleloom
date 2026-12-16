@@ -6,6 +6,11 @@ pub struct ChannelSpec {
 }
 
 pub const MESSAGE_ENCODING: &str = "speckle-bin-v1";
+pub const DEVICE_ATTACHMENT_NAME: &str = "device.pcapmsg";
+pub const COMPLETION_ATTACHMENT_NAME: &str = "completion.pcapmsg";
+pub const CONFIGURATION_STATE_ATTACHMENT_NAME: &str = "configuration-state.pcapmsg";
+pub const DEVICE_CAPABILITIES_ATTACHMENT_NAME: &str = "device-capabilities.pcapmsg";
+pub const ATTACHMENT_MEDIA_TYPE: &str = "application/x-flatbuffers";
 pub const EVENT_HEADER_BYTES: usize = 16;
 pub const EVENT_RECORD_BYTES: usize = 10;
 pub const TRIGGER_RECORD_BYTES: usize = 10;

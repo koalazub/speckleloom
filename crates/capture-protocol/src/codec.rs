@@ -82,25 +82,11 @@ pub fn read_message_ext<M, R: Read>(
 where
     M: From<CommonMessage>,
 {
-    let prefix = match crate::envelope::read_prefix(reader)? {
-        crate::envelope::PrefixFrame::Eof => return Ok(None),
-        crate::envelope::PrefixFrame::Partial => {
-            return Ok(Some(Err(ProtocolError::TruncatedPrefix)));
-        }
-        crate::envelope::PrefixFrame::Complete(prefix) => prefix,
+    let bytes = match ProtocolError::read_packet_frame(reader)? {
+        None => return Ok(None),
+        Some(Err(error)) => return Ok(Some(Err(error))),
+        Some(Ok(bytes)) => bytes,
     };
-    let length = match crate::envelope::declared_packet_length(prefix) {
-        Ok(length) => length,
-        Err(error) => return Ok(Some(Err(error))),
-    };
-    let mut bytes = vec![0; length + crate::envelope::ENVELOPE_PREFIX_BYTES];
-    bytes[..crate::envelope::ENVELOPE_PREFIX_BYTES].copy_from_slice(&prefix);
-    if reader
-        .read_exact(&mut bytes[crate::envelope::ENVELOPE_PREFIX_BYTES..])
-        .is_err()
-    {
-        return Ok(Some(Err(ProtocolError::LengthMismatch)));
-    }
     Ok(Some(decode_size_prefixed_ext(
         &bytes,
         last_sequence,

@@ -4,17 +4,22 @@ use super::timeline::{SensorTimeBounds, SensorTimeRange};
 use crate::capture_protocol::Source;
 use std::{path::PathBuf, time::Duration};
 
-pub use native_stream_types::{MAX_SENSOR_EDGE_PX, SensorGeometry};
+use event_filters::PlaybackSelectionError;
 
-pub const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = 1_u128 << 64;
-pub const MAX_STATE_SENSOR_PIXELS: u64 = 2_097_152;
-pub const MAX_FILTER_STATE_BYTES: u64 = 48 * 1024 * 1024;
-pub const MAX_NEIGHBOR_RADIUS: u8 = 4;
-pub const MAX_FILTER_COUNT: usize = 5;
+#[cfg(test)]
+pub const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = event_filters::SENSOR_TIME_END_EXCLUSIVE_MAX;
+#[cfg(test)]
+pub const MAX_STATE_SENSOR_PIXELS: u64 = event_filters::MAX_STATE_SENSOR_PIXELS;
+pub const MAX_FILTER_STATE_BYTES: u64 = event_filters::MAX_FILTER_STATE_BYTES;
+pub const MAX_NEIGHBOR_RADIUS: u8 = event_filters::MAX_NEIGHBOR_RADIUS;
+pub const MAX_FILTER_COUNT: usize = event_filters::MAX_FILTER_COUNT;
+pub const DEFAULT_PLAYBACK_RATE: f64 = event_filters::DEFAULT_PLAYBACK_RATE;
+#[cfg(test)]
+pub const MAX_PLAYBACK_RATE: f64 = event_filters::MAX_PLAYBACK_RATE;
+pub use event_filters::validate_playback_rate;
+pub use native_stream_types::SensorGeometry;
+
 pub const MAX_ACTIVITY_BINS: usize = 256;
-pub const DEFAULT_PLAYBACK_RATE: f64 = 1.0;
-pub const MIN_PLAYBACK_RATE: f64 = 0.1;
-pub const MAX_PLAYBACK_RATE: f64 = 2.0;
 
 pub(crate) const SEEK_STEP_US: i64 = 5_000_000;
 pub(crate) const SEEK_LONG_US: i64 = 10_000_000;
@@ -133,15 +138,6 @@ impl ReplayRate {
                 .and_then(|index| Self::ALL.get(index).copied())
         }
     }
-}
-
-pub fn validate_playback_rate(rate: f64) -> Result<f64, String> {
-    if !rate.is_finite() || !(MIN_PLAYBACK_RATE..=MAX_PLAYBACK_RATE).contains(&rate) {
-        return Err(format!(
-            "Playback speed must be between {MIN_PLAYBACK_RATE}x and {MAX_PLAYBACK_RATE}x."
-        ));
-    }
-    Ok(rate)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -483,6 +479,26 @@ impl std::fmt::Display for ReplayControllerError {
 }
 
 impl std::error::Error for ReplayControllerError {}
+
+impl From<PlaybackSelectionError> for ReplayControllerError {
+    fn from(error: PlaybackSelectionError) -> Self {
+        match error {
+            PlaybackSelectionError::EmptyRange { .. }
+            | PlaybackSelectionError::EndExceedsSensorBoundary { .. } => Self::InvalidRange(
+                "Enter a valid time range. The start must come before the end.".into(),
+            ),
+            PlaybackSelectionError::UnorderedBounds { .. } => {
+                Self::InvalidRange("Inclusive replay time bounds must be ordered.".into())
+            }
+            PlaybackSelectionError::SelectionOutsideBounds => {
+                Self::InvalidRange("The playback selection is outside the recording.".into())
+            }
+            PlaybackSelectionError::NonFiniteFraction => {
+                Self::InvalidParameters("The replay timeline position must be finite.".into())
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplayHostContext {

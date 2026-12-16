@@ -1,8 +1,11 @@
 use super::model::{
-    MAX_FILTER_COUNT, MAX_FILTER_STATE_BYTES, MAX_NEIGHBOR_RADIUS, MAX_STATE_SENSOR_PIXELS,
-    ReplayControllerError, SensorGeometry,
+    MAX_FILTER_COUNT, MAX_FILTER_STATE_BYTES, MAX_NEIGHBOR_RADIUS, ReplayControllerError,
+    SensorGeometry,
 };
 use super::timeline::{SensorTimeRange, format_duration_us};
+use event_filters::{
+    FilterError, FilterKind, FilterSpec, validate_filter_chain, validate_filter_identity,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemporalRangeFilter {
@@ -55,112 +58,82 @@ impl ReplayFilterChain {
         Self::default()
     }
 
+    pub(super) fn filter_specs(&self) -> Vec<FilterSpec> {
+        self.filters
+            .iter()
+            .map(ReplayFilterSpec::filter_spec)
+            .collect()
+    }
+
     pub fn validate(
         &self,
         sensor_time_range: SensorTimeRange,
         geometry: SensorGeometry,
     ) -> Result<(), ReplayControllerError> {
-        self.validate_identity()?;
-        let mut has_temporal_state = false;
-        for filter in &self.filters {
-            match filter {
-                ReplayFilterSpec::TemporalRange(filter) => {
-                    let range = SensorTimeRange::new(filter.start_us, filter.end_us_exclusive)?;
-                    if !sensor_time_range.includes(range) {
-                        return Err(ReplayControllerError::InvalidRange(
-                            "Choose a time range inside the replay.".into(),
-                        ));
-                    }
-                }
-                ReplayFilterSpec::SpatialRoi(filter) => {
-                    if filter.x_min >= filter.x_max_exclusive
-                        || filter.y_min >= filter.y_max_exclusive
-                        || filter.x_max_exclusive > geometry.width()
-                        || filter.y_max_exclusive > geometry.height()
-                    {
-                        return Err(ReplayControllerError::InvalidParameters(
-                            "The selected area must have a positive size and stay inside the sensor frame.".into(),
-                        ));
-                    }
-                }
-                ReplayFilterSpec::Polarity(_) => {}
-                ReplayFilterSpec::PerPixelRefractory(filter) => {
-                    if filter.refractory_us == 0 {
-                        return Err(ReplayControllerError::InvalidParameters(
-                            "Per-pixel refractory duration must be at least 1 microsecond.".into(),
-                        ));
-                    }
-                    has_temporal_state = true;
-                }
-                ReplayFilterSpec::SpatiotemporalNeighbor(filter) => {
-                    if filter.time_window_us == 0
-                        || !(1..=MAX_NEIGHBOR_RADIUS).contains(&filter.radius_px)
-                    {
-                        return Err(ReplayControllerError::InvalidParameters(format!(
-                            "Neighbor time window must be positive and radius must be 1–{MAX_NEIGHBOR_RADIUS} pixels."
-                        )));
-                    }
-                    let radius = u64::from(filter.radius_px);
-                    let neighbor_limit = (2 * radius + 1).pow(2) - 1;
-                    if filter.min_neighbors == 0 || u64::from(filter.min_neighbors) > neighbor_limit
-                    {
-                        return Err(ReplayControllerError::InvalidParameters(format!(
-                            "Minimum neighbors must be 1–{neighbor_limit} for a {}-pixel radius.",
-                            filter.radius_px
-                        )));
-                    }
-                    has_temporal_state = true;
-                }
-            }
-        }
-        if has_temporal_state {
-            if geometry.pixel_count() > MAX_STATE_SENSOR_PIXELS {
-                return Err(ReplayControllerError::InvalidParameters(
-                    "This sensor is too large for temporal filters.".into(),
-                ));
-            }
-            let state_bytes = geometry.pixel_count()
-                * self
-                    .filters
-                    .iter()
-                    .map(|filter| match filter {
-                        ReplayFilterSpec::PerPixelRefractory(_) => 9,
-                        ReplayFilterSpec::SpatiotemporalNeighbor(_) => 18,
-                        _ => 0,
-                    })
-                    .sum::<u64>();
-            if state_bytes > MAX_FILTER_STATE_BYTES {
-                return Err(ReplayControllerError::InvalidParameters(format!(
-                    "Temporal filter state exceeds the {MAX_FILTER_STATE_BYTES}-byte published budget."
-                )));
-            }
-        }
-        Ok(())
+        let specs = self.filter_specs();
+        validate_filter_chain(&specs, geometry, Some(sensor_time_range))
+            .map(|_| ())
+            .map_err(filter_error_to_controller)
     }
 
     pub(super) fn validate_identity(&self) -> Result<(), ReplayControllerError> {
-        if self.filters.len() > MAX_FILTER_COUNT {
-            return Err(ReplayControllerError::InvalidParameters(format!(
-                "At most {MAX_FILTER_COUNT} distinct filters are supported."
-            )));
-        }
-        let mut seen = [false; MAX_FILTER_COUNT];
-        for filter in &self.filters {
-            let kind = filter.kind();
-            let index = kind.index();
-            if seen[index] {
-                return Err(ReplayControllerError::InvalidParameters(format!(
-                    "{} may appear only once in the ordered filter chain.",
-                    kind.label()
-                )));
-            }
-            seen[index] = true;
-        }
-        Ok(())
+        let specs = self.filter_specs();
+        validate_filter_identity(&specs).map_err(filter_error_to_controller)
     }
 
     pub fn kind_order(&self) -> Vec<ReplayFilterKind> {
         self.filters.iter().map(ReplayFilterSpec::kind).collect()
+    }
+}
+
+fn filter_error_to_controller(error: FilterError) -> ReplayControllerError {
+    match error {
+        FilterError::SensorGeometryOverflow | FilterError::SensorGeometryOutOfBounds => {
+            ReplayControllerError::InvalidParameters(error.to_string())
+        }
+        FilterError::FilterCountExceeded => ReplayControllerError::InvalidParameters(format!(
+            "At most {MAX_FILTER_COUNT} distinct filters are supported."
+        )),
+        FilterError::DuplicateFilterKind(kind) => {
+            ReplayControllerError::InvalidParameters(format!(
+                "{} may appear only once in the ordered filter chain.",
+                ReplayFilterKind::from(kind).label()
+            ))
+        }
+        FilterError::SensorStateLimitExceeded => ReplayControllerError::InvalidParameters(
+            "This sensor is too large for temporal filters.".into(),
+        ),
+        FilterError::FilterStateByteBudgetExceeded => {
+            ReplayControllerError::InvalidParameters(format!(
+                "Temporal filter state exceeds the {MAX_FILTER_STATE_BYTES}-byte published budget."
+            ))
+        }
+        FilterError::InvalidTemporalRange => ReplayControllerError::InvalidRange(
+            "Enter a valid time range. The start must come before the end.".into(),
+        ),
+        FilterError::TemporalRangeOutsideReplay => {
+            ReplayControllerError::InvalidRange("Choose a time range inside the replay.".into())
+        }
+        FilterError::InvalidSpatialRoi | FilterError::SpatialRoiOutsideGeometry => {
+            ReplayControllerError::InvalidParameters(
+                "The selected area must have a positive size and stay inside the sensor frame."
+                    .into(),
+            )
+        }
+        FilterError::ZeroRefractory => ReplayControllerError::InvalidParameters(
+            "Per-pixel refractory duration must be at least 1 microsecond.".into(),
+        ),
+        FilterError::ZeroNeighborWindow | FilterError::InvalidNeighborRadius => {
+            ReplayControllerError::InvalidParameters(format!(
+                "Neighbor time window must be positive and radius must be 1–{MAX_NEIGHBOR_RADIUS} pixels."
+            ))
+        }
+        FilterError::InvalidNeighborCount { maximum } => ReplayControllerError::InvalidParameters(
+            format!("Minimum neighbors must be 1–{maximum}."),
+        ),
+        FilterError::TemporalStateNotConfigured => {
+            ReplayControllerError::InvalidParameters(error.to_string())
+        }
     }
 }
 
@@ -173,18 +146,20 @@ pub enum ReplayFilterKind {
     SpatiotemporalNeighbor,
 }
 
-impl ReplayFilterKind {
-    pub(super) fn index(self) -> usize {
-        match self {
-            Self::TemporalRange => 0,
-            Self::SpatialRoi => 1,
-            Self::Polarity => 2,
-            Self::PerPixelRefractory => 3,
-            Self::SpatiotemporalNeighbor => 4,
+impl From<FilterKind> for ReplayFilterKind {
+    fn from(kind: FilterKind) -> Self {
+        match kind {
+            FilterKind::TemporalRange => Self::TemporalRange,
+            FilterKind::SpatialRoi => Self::SpatialRoi,
+            FilterKind::Polarity => Self::Polarity,
+            FilterKind::PerPixelRefractory => Self::PerPixelRefractory,
+            FilterKind::SpatiotemporalNeighbor => Self::SpatiotemporalNeighbor,
         }
     }
+}
 
-    pub fn label(self) -> &'static str {
+impl ReplayFilterKind {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::TemporalRange => "Temporal range",
             Self::SpatialRoi => "Spatial ROI",
@@ -206,6 +181,75 @@ impl ReplayFilterKind {
 }
 
 impl ReplayFilterSpec {
+    pub(crate) fn filter_spec(&self) -> FilterSpec {
+        match self {
+            Self::TemporalRange(filter) => FilterSpec::TemporalRange {
+                start_us: filter.start_us,
+                end_us_exclusive: filter.end_us_exclusive,
+            },
+            Self::SpatialRoi(filter) => FilterSpec::SpatialRoi {
+                x_min: filter.x_min,
+                y_min: filter.y_min,
+                x_max_exclusive: filter.x_max_exclusive,
+                y_max_exclusive: filter.y_max_exclusive,
+            },
+            Self::Polarity(filter) => FilterSpec::Polarity {
+                include_on: filter.include_on,
+                include_off: filter.include_off,
+            },
+            Self::PerPixelRefractory(filter) => FilterSpec::PerPixelRefractory {
+                refractory_us: filter.refractory_us,
+            },
+            Self::SpatiotemporalNeighbor(filter) => FilterSpec::SpatiotemporalNeighbor {
+                time_window_us: filter.time_window_us,
+                radius_px: filter.radius_px,
+                min_neighbors: filter.min_neighbors,
+            },
+        }
+    }
+
+    pub(crate) fn from_filter_spec(spec: FilterSpec) -> Self {
+        match spec {
+            FilterSpec::TemporalRange {
+                start_us,
+                end_us_exclusive,
+            } => Self::TemporalRange(TemporalRangeFilter {
+                start_us,
+                end_us_exclusive,
+            }),
+            FilterSpec::SpatialRoi {
+                x_min,
+                y_min,
+                x_max_exclusive,
+                y_max_exclusive,
+            } => Self::SpatialRoi(SpatialROIFilter {
+                x_min,
+                y_min,
+                x_max_exclusive,
+                y_max_exclusive,
+            }),
+            FilterSpec::Polarity {
+                include_on,
+                include_off,
+            } => Self::Polarity(PolarityFilter {
+                include_on,
+                include_off,
+            }),
+            FilterSpec::PerPixelRefractory { refractory_us } => {
+                Self::PerPixelRefractory(PerPixelRefractoryFilter { refractory_us })
+            }
+            FilterSpec::SpatiotemporalNeighbor {
+                time_window_us,
+                radius_px,
+                min_neighbors,
+            } => Self::SpatiotemporalNeighbor(SpatiotemporalNeighborFilter {
+                time_window_us,
+                radius_px,
+                min_neighbors,
+            }),
+        }
+    }
+
     pub fn kind(&self) -> ReplayFilterKind {
         match self {
             Self::TemporalRange(_) => ReplayFilterKind::TemporalRange,
