@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     mem::size_of,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use rerun::{
@@ -22,9 +22,9 @@ use crate::{
 
 use super::blueprint::make_blueprint;
 use super::config::{
-    AnalysisConfig, AnalysisSummary, MAX_ANALYSIS_PIXELS, MAX_PENDING_ANALYSIS_BYTES,
-    MAX_PENDING_ANALYSIS_RECORDS, MAX_RRD_BYTES, MAX_WINDOW_EVENTS, RERUN_PIPELINE_BYTES,
-    SPATIAL_ESTIMATED_POINT_BYTES, TIMELINE,
+    ANALYSIS_FLUSH_TIMEOUT, AnalysisConfig, AnalysisSummary, MAX_ANALYSIS_PIXELS,
+    MAX_PENDING_ANALYSIS_BYTES, MAX_PENDING_ANALYSIS_RECORDS, MAX_RRD_BYTES, MAX_WINDOW_EVENTS,
+    RERUN_PIPELINE_BYTES, SPATIAL_ESTIMATED_POINT_BYTES, TIMELINE,
 };
 use super::logging::{boundary_at_or_after, log_scalar, relative_time, status_text};
 use super::spatial::{CellAge, CellIndexSet, SpatialPlan, retained_budget_bytes};
@@ -661,10 +661,11 @@ impl AnalysisEngine {
                     }
                 }
                 status_text(rec, "events/window/status", 0, message)?;
-                rec.flush_with_timeout(Duration::from_secs(15))
+                rec.flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT)
                     .map_err(|error| {
                         format!(
-                            "Rerun receiver did not acknowledge first validated MCAP sensor data within 15 seconds: {error}"
+                            "Rerun receiver did not acknowledge first validated MCAP sensor data within {} seconds: {error}",
+                            ANALYSIS_FLUSH_TIMEOUT.as_secs()
                         )
                     })?;
                 self.live_data = LiveDataState::Flushed;
@@ -981,8 +982,13 @@ impl AnalysisEngine {
             return Ok(());
         }
         self.stream()?
-            .flush_with_timeout(Duration::from_secs(15))
-            .map_err(|error| format!("Rerun stream did not flush within 15 seconds: {error}"))?;
+            .flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT)
+            .map_err(|error| {
+                format!(
+                    "Rerun stream did not flush within {} seconds: {error}",
+                    ANALYSIS_FLUSH_TIMEOUT.as_secs()
+                )
+            })?;
         if let Some(reservation) = self.reservation.as_ref() {
             reservation
                 .check_budget()
@@ -1005,7 +1011,7 @@ impl AnalysisEngine {
             0,
             format!("INCOMPLETE: {cause}; validated completion was not reached"),
         );
-        let _ = rec.flush_with_timeout(Duration::from_secs(15));
+        let _ = rec.flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT);
     }
 
     pub(super) fn finish(
@@ -1219,7 +1225,7 @@ impl AnalysisEngine {
             ),
         )?;
         self.stream()?
-            .flush_with_timeout(Duration::from_secs(15))
+            .flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT)
             .map_err(|error| format!("Rerun stream did not flush before finalization: {error}"))?;
         let visual_observed_bytes = self
             .reservation
@@ -1238,13 +1244,13 @@ impl AnalysisEngine {
                 ),
             )?;
             self.stream()?
-                .flush_with_timeout(Duration::from_secs(15))
+                .flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT)
                 .map_err(|error| format!("Rerun stream did not flush visual status: {error}"))?;
         }
         if let Some(kymograph) = &self.kymograph {
             kymograph.log(self.stream()?, TIMELINE, summary_relative)?;
             self.stream()?
-                .flush_with_timeout(Duration::from_secs(15))
+                .flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT)
                 .map_err(|error| format!("Rerun stream did not flush kymograph: {error}"))?;
         }
         cancellation.check()?;

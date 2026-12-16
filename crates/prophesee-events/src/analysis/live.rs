@@ -12,7 +12,9 @@ use crate::{
 };
 
 use super::blueprint::make_blueprint;
-use super::config::{AnalysisConfig, AnalysisSummary, RERUN_PIPELINE_BYTES, validate_config};
+use super::config::{
+    ANALYSIS_FLUSH_TIMEOUT, AnalysisConfig, AnalysisSummary, RERUN_PIPELINE_BYTES, validate_config,
+};
 use super::engine::{AnalysisEngine, ChannelExpectation};
 use super::logging::status_text;
 
@@ -203,7 +205,7 @@ where
                     0,
                     format!("INCOMPLETE: {error}; no sensor record was validated"),
                 );
-                let _ = rec.flush_with_timeout(std::time::Duration::from_secs(15));
+                let _ = rec.flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT);
             }
             return Err(error);
         }

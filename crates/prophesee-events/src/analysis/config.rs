@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use crate::signals::SignalConfig;
 use crate::visuals::DEFAULT_VISUAL_SOFT_BUDGET_BYTES;
@@ -24,6 +24,7 @@ pub(super) const SPATIAL_SCRATCH_BYTES: u64 = 2 * 1024 * 1024;
 pub(super) const RRD_FINALIZATION_RESERVE_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const NO_CELL_SLOT: u32 = u32::MAX;
 pub(super) const RERUN_PIPELINE_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const ANALYSIS_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
 pub(super) const TIMELINE: &str = "sensor_time_rel_us";
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -3,7 +3,9 @@ use rerun::{Color, LineStrips3D, Points2D, Points3D, RecordingStream};
 
 use crate::signals_view::log_signal_frame;
 
-use super::config::{MAX_SNAPSHOTS, MAX_XY_POINTS, SPATIAL_WATERMARK_CHECK_FRAMES, TIMELINE};
+use super::config::{
+    ANALYSIS_FLUSH_TIMEOUT, MAX_SNAPSHOTS, MAX_XY_POINTS, SPATIAL_WATERMARK_CHECK_FRAMES, TIMELINE,
+};
 use super::engine::{AnalysisEngine, SignalPublication};
 use super::logging::{clear_scalar, log_scalar, relative_time, status_text};
 use super::spatial::sample_cell_indices;
@@ -265,7 +267,7 @@ impl AnalysisEngine {
             self.rec
                 .as_ref()
                 .ok_or_else(|| "Rerun stream is unavailable".to_string())?
-                .flush_with_timeout(std::time::Duration::from_secs(15))
+                .flush_with_timeout(ANALYSIS_FLUSH_TIMEOUT)
                 .map_err(|error| {
                     format!("Rerun stream did not flush for spatial budget check: {error}")
                 })?;
