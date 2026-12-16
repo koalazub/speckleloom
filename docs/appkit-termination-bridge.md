@@ -57,7 +57,7 @@ env -u ZSTD_SYS_USE_PKG_CONFIG nix develop --command just swift-build
 env -u ZSTD_SYS_USE_PKG_CONFIG nix develop --command just swift-test
 ```
 
-The bridge suite covers delegate replacement, retained forwarding, start-decision mapping, conflict refusal, single-reply enforcement, unhandled-selector rejection and common/modal wake delivery. The `contractValuesMatchTheRustBridge` Swift test and the `termination_contract_matches_the_swift_bridge` Rust test assert the canonical values consumed by both languages, so a divergent value fails the owning suite.
+The bridge suite covers delegate replacement, retained forwarding, start-decision mapping, conflict refusal, single-reply enforcement, unhandled-selector rejection and common/modal wake delivery. Rust and Swift both compile against the shared `PropheseeAppKitContract.h` header, while the remaining Swift status and enum tests exercise those contract constants.
 
 Focused Rust tests:
 
@@ -65,6 +65,6 @@ Focused Rust tests:
 env -u ZSTD_SYS_USE_PKG_CONFIG nix develop --command just rust-test 'test(native_termination) | test(native_usb) | test(display_capabilities)'
 ```
 
-They cover the slow MCAP flush with child reaping, retained finalization failure, the eight-second cleanup deadline and admission reopening, the nine-second fallback reply, late-result rejection, stale-completion handling, the main-thread installation guard and the shared contract values.
+They cover the slow MCAP flush with child reaping, retained finalization failure, the eight-second cleanup deadline and admission reopening, the nine-second fallback reply, late-result rejection, stale-completion handling, the main-thread installation guard and the shared header contract.
 
 Packaging checks are in `flake.nix` and `nix/application.nix`: the `appkit-bridge` derivation builds and tests the library, the Rust application depends on the artifact, the bundle contains and signs `Contents/Frameworks/libPropheseeAppKitBridge.dylib`, and `bundleCheck` asserts the install name, executable dependency and executable rpath.

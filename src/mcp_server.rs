@@ -518,7 +518,10 @@ mod tests {
             let name = kind.name();
             assert!(names.insert(name), "duplicate prompt name {name}");
             assert_eq!(McpPromptKind::from_name(name), Some(kind));
-            assert!(!kind.body().is_empty());
+            let body = kind.body();
+            assert!(!body.is_empty());
+            assert!(body.contains("stale flag"));
+            assert!(body.contains("calibrated force or contact timing"));
         }
         assert_eq!(McpPromptKind::ALL.len(), 3);
         assert_eq!(McpPromptKind::from_name("unknown"), None);
@@ -531,9 +534,26 @@ mod tests {
             let name = kind.name();
             assert!(names.insert(name), "duplicate tool name {name}");
             assert_eq!(McpToolKind::from_name(name), Some(kind));
-            assert!(!kind.description().is_empty());
+            let description = kind.description();
+            assert!(!description.is_empty());
             assert_eq!(kind.read_only(), matches!(kind, McpToolKind::Read(_)));
+            if !kind.read_only() {
+                assert!(description.contains("supervisor gates"));
+                assert!(description.contains("never opens hardware"));
+            }
         }
+        let piezo = McpToolKind::Read(BridgeTool::Piezo).description();
+        assert!(piezo.contains("uncalibrated pin millivolts"));
+        assert!(piezo.contains("not calibrated force or contact timing"));
+        let configuration = McpToolKind::Read(BridgeTool::Configuration).description();
+        assert!(configuration.contains("shadow values"));
+        assert!(configuration.contains("not hardware readback"));
+        let recording = McpToolKind::Read(BridgeTool::Recording).description();
+        assert!(recording.contains("finalized only after"));
+        assert!(recording.contains("flush"));
+        let stop_recording = McpToolKind::Write(BridgeCommand::StopRecording).description();
+        assert!(stop_recording.contains("finalized only after"));
+        assert!(stop_recording.contains("get_recording_status"));
         assert_eq!(McpToolKind::ALL.len(), 16);
         assert_eq!(McpToolKind::from_name("unknown"), None);
     }
