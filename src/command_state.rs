@@ -1,11 +1,13 @@
-use crate::{
-    capture_protocol,
-    capture_protocol::Source,
-    process_supervisor::{Phase, Snapshot},
-};
+mod observation;
+pub(crate) mod recording_destination;
+mod supervisor;
+
+use crate::{capture_protocol, capture_protocol::Source};
 use std::fmt;
 
 use capture_protocol::wire::{RecordingOutcome, RecordingPhase, VisualizationPhase};
+use observation::{SessionLifecycle, SessionObservation};
+use recording_destination::recording_destination_matches;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandTransitionError {
@@ -110,68 +112,110 @@ struct CriticalError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CommandNotice {
     text: String,
-    alert: String,
+    detail: Option<String>,
     severity: NoticeSeverity,
     topic: NoticeTopic,
 }
 
 impl CommandNotice {
     fn progress(topic: NoticeTopic, text: impl Into<String>) -> Self {
-        let text = text.into();
-        Self {
-            alert: text.clone(),
-            text,
-            severity: NoticeSeverity::Progress,
-            topic,
-        }
+        Self::new(topic, text, NoticeSeverity::Progress)
     }
 
     fn warning(topic: NoticeTopic, text: impl Into<String>) -> Self {
-        let text = text.into();
-        Self {
-            alert: text.clone(),
-            text,
-            severity: NoticeSeverity::Warning,
-            topic,
-        }
+        Self::new(topic, text, NoticeSeverity::Warning)
     }
 
     fn failure(topic: NoticeTopic, text: impl Into<String>) -> Self {
-        let text = text.into();
+        Self::new(topic, text, NoticeSeverity::Failure)
+    }
+
+    fn new(topic: NoticeTopic, text: impl Into<String>, severity: NoticeSeverity) -> Self {
         Self {
-            alert: text.clone(),
-            text,
-            severity: NoticeSeverity::Failure,
+            text: text.into(),
+            detail: None,
+            severity,
             topic,
         }
     }
 
-    fn with_alert(mut self, alert: impl Into<String>) -> Self {
-        self.alert = alert.into();
+    fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
         self
+    }
+
+    fn alert(&self) -> &str {
+        self.detail.as_deref().unwrap_or(&self.text)
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum CommandStatus {
+    #[default]
+    Clear,
+    Notice(CommandNotice),
+    Critical(CriticalError),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PreviewCommand {
+enum PreviewReading {
     #[default]
     Unreported,
-    Applied {
-        paused: bool,
-    },
+    Paused,
+    Resumed,
+}
+
+impl PreviewReading {
+    fn paused(self) -> Option<bool> {
+        match self {
+            Self::Unreported => None,
+            Self::Paused => Some(true),
+            Self::Resumed => Some(false),
+        }
+    }
+
+    fn from_paused(paused: bool) -> Self {
+        if paused { Self::Paused } else { Self::Resumed }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewTarget {
+    Pause,
+    Resume,
+}
+
+impl PreviewTarget {
+    fn from_paused(paused: bool) -> Self {
+        if paused { Self::Pause } else { Self::Resume }
+    }
+
+    fn paused(self) -> bool {
+        matches!(self, Self::Pause)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreviewCommand {
+    Reported(PreviewReading),
     Requested {
-        paused: bool,
-        applied: Option<bool>,
+        target: PreviewTarget,
+        applied: PreviewReading,
         after_sequence: u64,
     },
+}
+
+impl Default for PreviewCommand {
+    fn default() -> Self {
+        Self::Reported(PreviewReading::Unreported)
+    }
 }
 
 impl PreviewCommand {
     fn paused(self) -> Option<bool> {
         match self {
-            Self::Unreported => None,
-            Self::Applied { paused } => Some(paused),
-            Self::Requested { applied, .. } => applied,
+            Self::Reported(reading) => reading.paused(),
+            Self::Requested { applied, .. } => applied.paused(),
         }
     }
 
@@ -179,56 +223,60 @@ impl PreviewCommand {
         matches!(self, Self::Requested { .. })
     }
 
+    fn reading(self) -> PreviewReading {
+        match self {
+            Self::Reported(reading) => reading,
+            Self::Requested { applied, .. } => applied,
+        }
+    }
+
     fn request(self, paused: bool, sequence: u64) -> Result<Self, CommandTransitionError> {
         if self.pending() {
             return Err(CommandTransitionError::AlreadyPending);
         }
         Ok(Self::Requested {
-            paused,
-            applied: self.paused(),
+            target: PreviewTarget::from_paused(paused),
+            applied: self.reading(),
             after_sequence: sequence,
         })
     }
 
     fn reject(self) -> Self {
         match self {
-            Self::Requested { applied, .. } => {
-                applied.map_or(Self::Unreported, |paused| Self::Applied { paused })
-            }
-            Self::Unreported | Self::Applied { .. } => self,
+            Self::Requested { applied, .. } => Self::Reported(applied),
+            Self::Reported(_) => self,
         }
     }
 
     fn confirmed(self, paused: bool, sequence: u64) -> (Self, bool) {
         match self {
             Self::Requested {
-                paused: target,
+                target,
                 after_sequence,
                 ..
-            } if sequence > after_sequence && target == paused => (Self::Applied { paused }, true),
+            } if sequence > after_sequence && target.paused() == paused => {
+                (Self::Reported(PreviewReading::from_paused(paused)), true)
+            }
             Self::Requested {
-                paused: target,
+                target,
                 after_sequence,
                 ..
             } => (
                 Self::Requested {
-                    paused: target,
-                    applied: Some(paused),
+                    target,
+                    applied: PreviewReading::from_paused(paused),
                     after_sequence,
                 },
                 false,
             ),
-            Self::Unreported | Self::Applied { .. } => (Self::Applied { paused }, false),
+            Self::Reported(_) => (Self::Reported(PreviewReading::from_paused(paused)), false),
         }
     }
 
     fn cancel_pending(self) -> (Self, bool) {
         match self {
-            Self::Requested { applied, .. } => (
-                applied.map_or(Self::Unreported, |paused| Self::Applied { paused }),
-                true,
-            ),
-            Self::Unreported | Self::Applied { .. } => (self, false),
+            Self::Requested { applied, .. } => (Self::Reported(applied), true),
+            Self::Reported(_) => (self, false),
         }
     }
 }
@@ -258,29 +306,49 @@ impl RecordingReport {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum RecordingCommand {
+enum RecordingBaseline {
     #[default]
     Unreported,
     Reported(RecordingReport),
-    Starting {
-        path: String,
-        after_sequence: u64,
-        observed: Option<RecordingReport>,
-    },
-    Stopping {
-        path: String,
-        after_sequence: u64,
-        observed: Option<RecordingReport>,
-    },
 }
 
-impl RecordingCommand {
+impl RecordingBaseline {
     fn report(&self) -> Option<&RecordingReport> {
         match self {
             Self::Unreported => None,
             Self::Reported(report) => Some(report),
-            Self::Starting { observed, .. } | Self::Stopping { observed, .. } => observed.as_ref(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordingRequest {
+    Start { path: String, after_sequence: u64 },
+    Stop { path: String, after_sequence: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecordingCommand {
+    Settled(RecordingBaseline),
+    Pending {
+        request: RecordingRequest,
+        prior: RecordingBaseline,
+    },
+}
+
+impl Default for RecordingCommand {
+    fn default() -> Self {
+        Self::Settled(RecordingBaseline::Unreported)
+    }
+}
+
+impl RecordingCommand {
+    fn report(&self) -> Option<&RecordingReport> {
+        let baseline = match self {
+            Self::Settled(baseline) => baseline,
+            Self::Pending { prior, .. } => prior,
+        };
+        baseline.report()
     }
 
     fn phase(&self) -> Option<RecordingPhase> {
@@ -292,7 +360,14 @@ impl RecordingCommand {
     }
 
     fn pending(&self) -> bool {
-        matches!(self, Self::Starting { .. } | Self::Stopping { .. })
+        matches!(self, Self::Pending { .. })
+    }
+
+    fn baseline(&self) -> RecordingBaseline {
+        match self {
+            Self::Settled(baseline) => baseline.clone(),
+            Self::Pending { prior, .. } => prior.clone(),
+        }
     }
 
     fn request_start(&self, path: String, sequence: u64) -> Result<Self, CommandTransitionError> {
@@ -302,10 +377,12 @@ impl RecordingCommand {
         if self.report().is_some_and(|report| !report.startable()) {
             return Err(CommandTransitionError::InvalidPhase);
         }
-        Ok(Self::Starting {
-            path,
-            after_sequence: sequence,
-            observed: self.report().cloned(),
+        Ok(Self::Pending {
+            request: RecordingRequest::Start {
+                path,
+                after_sequence: sequence,
+            },
+            prior: self.baseline(),
         })
     }
 
@@ -316,19 +393,19 @@ impl RecordingCommand {
         if self.phase() != Some(RecordingPhase::Recording) {
             return Err(CommandTransitionError::InvalidPhase);
         }
-        Ok(Self::Stopping {
-            path,
-            after_sequence: sequence,
-            observed: self.report().cloned(),
+        Ok(Self::Pending {
+            request: RecordingRequest::Stop {
+                path,
+                after_sequence: sequence,
+            },
+            prior: self.baseline(),
         })
     }
 
     fn reject(&self) -> Self {
         match self {
-            Self::Starting { observed, .. } | Self::Stopping { observed, .. } => {
-                observed.clone().map_or(Self::Unreported, Self::Reported)
-            }
-            Self::Unreported | Self::Reported(_) => self.clone(),
+            Self::Pending { prior, .. } => Self::Settled(prior.clone()),
+            Self::Settled(_) => self.clone(),
         }
     }
 
@@ -344,13 +421,16 @@ impl RecordingCommand {
             recording_destination_matches(record_path.as_deref(), path) && sequence > after_sequence
         };
         match self {
-            Self::Starting {
-                path,
-                after_sequence,
+            Self::Pending {
+                request:
+                    RecordingRequest::Start {
+                        path,
+                        after_sequence,
+                    },
                 ..
             } if matched(&path, after_sequence) => match report.phase {
                 RecordingPhase::Recording => (
-                    Self::Reported(report),
+                    Self::Settled(RecordingBaseline::Reported(report)),
                     Some(CommandNotice::progress(
                         NoticeTopic::Recording,
                         format!("Recording to {path}."),
@@ -362,8 +442,11 @@ impl RecordingCommand {
                         NoticeTopic::Recording,
                         format!("Could not start recording at {path}: {reason}"),
                     )
-                    .with_alert(reason);
-                    (Self::Reported(report), Some(notice))
+                    .with_detail(reason);
+                    (
+                        Self::Settled(RecordingBaseline::Reported(report)),
+                        Some(notice),
+                    )
                 }
                 RecordingPhase::Failed => {
                     let reason = error.unwrap_or("the worker reported failure without details");
@@ -371,44 +454,70 @@ impl RecordingCommand {
                         NoticeTopic::Recording,
                         format!("Could not start recording at {path}: {reason}"),
                     )
-                    .with_alert(reason);
-                    (Self::Reported(report), Some(notice))
-                }
-                RecordingPhase::Idle
-                    if !finalized && error.is_some_and(|error| !error.trim().is_empty()) =>
-                {
-                    let reason = error.expect("explicit recording start rejection");
-                    let notice = CommandNotice::failure(
-                        NoticeTopic::Recording,
-                        format!("Could not start recording at {path}: {reason}"),
+                    .with_detail(reason);
+                    (
+                        Self::Settled(RecordingBaseline::Reported(report)),
+                        Some(notice),
                     )
-                    .with_alert(reason);
-                    (Self::Reported(report), Some(notice))
+                }
+                RecordingPhase::Idle if !finalized => {
+                    if let Some(reason) = error.filter(|reason| !reason.trim().is_empty()) {
+                        let notice = CommandNotice::failure(
+                            NoticeTopic::Recording,
+                            format!("Could not start recording at {path}: {reason}"),
+                        )
+                        .with_detail(reason);
+                        (
+                            Self::Settled(RecordingBaseline::Reported(report)),
+                            Some(notice),
+                        )
+                    } else {
+                        (
+                            Self::Pending {
+                                request: RecordingRequest::Start {
+                                    path,
+                                    after_sequence,
+                                },
+                                prior: RecordingBaseline::Reported(report),
+                            },
+                            None,
+                        )
+                    }
                 }
                 _ => (
-                    Self::Starting {
-                        path,
-                        after_sequence,
-                        observed: Some(report),
+                    Self::Pending {
+                        request: RecordingRequest::Start {
+                            path,
+                            after_sequence,
+                        },
+                        prior: RecordingBaseline::Reported(report),
                     },
                     None,
                 ),
             },
-            Self::Starting {
-                path,
-                after_sequence,
+            Self::Pending {
+                request:
+                    RecordingRequest::Start {
+                        path,
+                        after_sequence,
+                    },
                 ..
             } => (
-                Self::Starting {
-                    path,
-                    after_sequence,
-                    observed: Some(report),
+                Self::Pending {
+                    request: RecordingRequest::Start {
+                        path,
+                        after_sequence,
+                    },
+                    prior: RecordingBaseline::Reported(report),
                 },
                 None,
             ),
-            Self::Stopping {
-                path,
-                after_sequence,
+            Self::Pending {
+                request:
+                    RecordingRequest::Stop {
+                        path,
+                        after_sequence,
+                    },
                 ..
             } if matched(&path, after_sequence) => {
                 if finalized
@@ -418,7 +527,7 @@ impl RecordingCommand {
                     )
                 {
                     (
-                        Self::Reported(report),
+                        Self::Settled(RecordingBaseline::Reported(report)),
                         Some(CommandNotice::progress(
                             NoticeTopic::Recording,
                             format!("Recording saved: {path}"),
@@ -430,64 +539,110 @@ impl RecordingCommand {
                         NoticeTopic::Recording,
                         format!("Could not save recording at {path}: {reason}"),
                     )
-                    .with_alert(reason);
-                    (Self::Reported(report), Some(notice))
+                    .with_detail(reason);
+                    (
+                        Self::Settled(RecordingBaseline::Reported(report)),
+                        Some(notice),
+                    )
                 } else {
                     (
-                        Self::Stopping {
-                            path,
-                            after_sequence,
-                            observed: Some(report),
+                        Self::Pending {
+                            request: RecordingRequest::Stop {
+                                path,
+                                after_sequence,
+                            },
+                            prior: RecordingBaseline::Reported(report),
                         },
                         None,
                     )
                 }
             }
-            Self::Stopping {
-                path,
-                after_sequence,
+            Self::Pending {
+                request:
+                    RecordingRequest::Stop {
+                        path,
+                        after_sequence,
+                    },
                 ..
             } => (
-                Self::Stopping {
-                    path,
-                    after_sequence,
-                    observed: Some(report),
+                Self::Pending {
+                    request: RecordingRequest::Stop {
+                        path,
+                        after_sequence,
+                    },
+                    prior: RecordingBaseline::Reported(report),
                 },
                 None,
             ),
-            Self::Unreported | Self::Reported(_) => (Self::Reported(report), None),
+            Self::Settled(_) => (Self::Settled(RecordingBaseline::Reported(report)), None),
         }
     }
 
     fn cancel_pending(&self) -> (Self, bool) {
         match self {
-            Self::Starting { observed, .. } | Self::Stopping { observed, .. } => (
-                observed.clone().map_or(Self::Unreported, Self::Reported),
-                true,
-            ),
-            Self::Unreported | Self::Reported(_) => (self.clone(), false),
+            Self::Pending { prior, .. } => (Self::Settled(prior.clone()), true),
+            Self::Settled(_) => (self.clone(), false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RerunTarget {
+    Connect,
+    Disconnect,
+}
+
+impl RerunTarget {
+    fn from_connected(connected: bool) -> Self {
+        if connected {
+            Self::Connect
+        } else {
+            Self::Disconnect
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum RerunCommand {
+enum RerunReading {
     #[default]
     Unreported,
     Reported(VisualizationPhase),
+}
+
+impl RerunReading {
+    fn phase(self) -> Option<VisualizationPhase> {
+        match self {
+            Self::Unreported => None,
+            Self::Reported(phase) => Some(phase),
+        }
+    }
+
+    fn from_phase(phase: VisualizationPhase) -> Self {
+        Self::Reported(phase)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RerunCommand {
+    Settled(RerunReading),
     Requested {
-        connected: bool,
-        observed: Option<VisualizationPhase>,
+        target: RerunTarget,
+        observed: RerunReading,
         after_sequence: u64,
     },
+}
+
+impl Default for RerunCommand {
+    fn default() -> Self {
+        Self::Settled(RerunReading::Unreported)
+    }
 }
 
 impl RerunCommand {
     fn phase(self) -> Option<VisualizationPhase> {
         match self {
-            Self::Unreported => None,
-            Self::Reported(phase) => Some(phase),
-            Self::Requested { observed, .. } => observed,
+            Self::Settled(reading) => reading.phase(),
+            Self::Requested { observed, .. } => observed.phase(),
         }
     }
 
@@ -499,30 +654,35 @@ impl RerunCommand {
         if self.pending() {
             return Err(CommandTransitionError::AlreadyPending);
         }
+        let target = RerunTarget::from_connected(connected);
         let valid = matches!(
-            (connected, self.phase()),
+            (target, self.phase()),
             (
-                true,
+                RerunTarget::Connect,
                 None | Some(VisualizationPhase::Disabled | VisualizationPhase::Failed)
             ) | (
-                false,
+                RerunTarget::Disconnect,
                 Some(VisualizationPhase::Connecting | VisualizationPhase::Connected)
             )
         );
         if !valid {
             return Err(CommandTransitionError::InvalidPhase);
         }
+        let reading = match self {
+            Self::Settled(reading) => reading,
+            Self::Requested { observed, .. } => observed,
+        };
         Ok(Self::Requested {
-            connected,
-            observed: self.phase(),
+            target,
+            observed: reading,
             after_sequence: sequence,
         })
     }
 
     fn reject(self) -> Self {
         match self {
-            Self::Requested { observed, .. } => observed.map_or(Self::Unreported, Self::Reported),
-            Self::Unreported | Self::Reported(_) => self,
+            Self::Requested { observed, .. } => Self::Settled(observed),
+            Self::Settled(_) => self,
         }
     }
 
@@ -535,19 +695,22 @@ impl RerunCommand {
         let failed = |phase: VisualizationPhase| {
             let reason = error.unwrap_or("worker diagnostics did not provide details");
             let notice =
-                CommandNotice::failure(NoticeTopic::Rerun, format!("Rerun failed: {reason}"))
-                    .with_alert(format!("Rerun failed: {reason}"));
+                CommandNotice::failure(NoticeTopic::Rerun, format!("Rerun failed: {reason}"));
             let critical = error.map(|error| format!("Rerun backend failure: {error}"));
-            (Self::Reported(phase), Some(notice), critical)
+            (
+                Self::Settled(RerunReading::from_phase(phase)),
+                Some(notice),
+                critical,
+            )
         };
         match self {
             Self::Requested {
-                connected: true,
+                target: RerunTarget::Connect,
                 after_sequence,
                 ..
             } if sequence > after_sequence => match phase {
                 VisualizationPhase::Connecting => (
-                    Self::Reported(phase),
+                    Self::Settled(RerunReading::from_phase(phase)),
                     Some(CommandNotice::progress(
                         NoticeTopic::Rerun,
                         "Rerun request accepted. Viewer connection is unconfirmed.",
@@ -555,7 +718,7 @@ impl RerunCommand {
                     None,
                 ),
                 VisualizationPhase::Connected => (
-                    Self::Reported(phase),
+                    Self::Settled(RerunReading::from_phase(phase)),
                     Some(CommandNotice::progress(
                         NoticeTopic::Rerun,
                         "Rerun connection confirmed by visualization diagnostics.",
@@ -565,8 +728,8 @@ impl RerunCommand {
                 VisualizationPhase::Failed => failed(phase),
                 _ => (
                     Self::Requested {
-                        connected: true,
-                        observed: Some(phase),
+                        target: RerunTarget::Connect,
+                        observed: RerunReading::from_phase(phase),
                         after_sequence,
                     },
                     None,
@@ -574,12 +737,12 @@ impl RerunCommand {
                 ),
             },
             Self::Requested {
-                connected: false,
+                target: RerunTarget::Disconnect,
                 after_sequence,
                 ..
             } if sequence > after_sequence => match phase {
                 VisualizationPhase::Disabled => (
-                    Self::Reported(phase),
+                    Self::Settled(RerunReading::from_phase(phase)),
                     Some(CommandNotice::progress(
                         NoticeTopic::Rerun,
                         "Rerun disabled by worker diagnostics.",
@@ -589,8 +752,8 @@ impl RerunCommand {
                 VisualizationPhase::Failed => failed(phase),
                 _ => (
                     Self::Requested {
-                        connected: false,
-                        observed: Some(phase),
+                        target: RerunTarget::Disconnect,
+                        observed: RerunReading::from_phase(phase),
                         after_sequence,
                     },
                     None,
@@ -598,23 +761,23 @@ impl RerunCommand {
                 ),
             },
             Self::Requested {
-                connected,
+                target,
                 after_sequence,
                 ..
             } => (
                 Self::Requested {
-                    connected,
-                    observed: Some(phase),
+                    target,
+                    observed: RerunReading::from_phase(phase),
                     after_sequence,
                 },
                 None,
                 None,
             ),
-            Self::Unreported | Self::Reported(_) => {
+            Self::Settled(_) => {
                 if phase == VisualizationPhase::Failed {
                     failed(phase)
                 } else {
-                    (Self::Reported(phase), None, None)
+                    (Self::Settled(RerunReading::from_phase(phase)), None, None)
                 }
             }
         }
@@ -622,10 +785,8 @@ impl RerunCommand {
 
     fn cancel_pending(self) -> (Self, bool) {
         match self {
-            Self::Requested { observed, .. } => {
-                (observed.map_or(Self::Unreported, Self::Reported), true)
-            }
-            Self::Unreported | Self::Reported(_) => (self, false),
+            Self::Requested { observed, .. } => (Self::Settled(observed), true),
+            Self::Settled(_) => (self, false),
         }
     }
 
@@ -648,12 +809,14 @@ impl RerunCommand {
     fn label(self) -> &'static str {
         match self {
             Self::Requested {
-                connected: true, ..
+                target: RerunTarget::Connect,
+                ..
             } => "Rerun request pending…",
             Self::Requested {
-                connected: false, ..
+                target: RerunTarget::Disconnect,
+                ..
             } => "Cancelling Rerun…",
-            Self::Unreported | Self::Reported(_) => match self.phase() {
+            Self::Settled(_) => match self.phase() {
                 Some(VisualizationPhase::Connected) => "Stop Rerun Stream",
                 Some(VisualizationPhase::Disabled) => "Start Rerun Stream",
                 Some(VisualizationPhase::Connecting) => "Cancel Rerun Connection",
@@ -665,138 +828,184 @@ impl RerunCommand {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SessionSource {
+    #[default]
+    Unknown,
+    Selected(Source),
+}
+
+impl SessionSource {
+    fn from_option(source: Option<Source>) -> Self {
+        source.map_or(Self::Unknown, Self::Selected)
+    }
+
+    fn get(self) -> Option<Source> {
+        match self {
+            Self::Unknown => None,
+            Self::Selected(source) => Some(source),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SessionGeneration {
+    #[default]
+    Unknown,
+    Known(u64),
+}
+
+impl SessionGeneration {
+    fn from_option(generation: Option<u64>) -> Self {
+        generation.map_or(Self::Unknown, Self::Known)
+    }
+
+    fn get(self) -> Option<u64> {
+        match self {
+            Self::Unknown => None,
+            Self::Known(generation) => Some(generation),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiagnosticTag {
+    #[default]
+    Untagged,
+    Tagged(u64),
+}
+
+impl DiagnosticTag {
+    fn sequence(self) -> Option<u64> {
+        match self {
+            Self::Untagged => None,
+            Self::Tagged(sequence) => Some(sequence),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SessionCore {
+    source: SessionSource,
+    generation: SessionGeneration,
+    phase: SessionLifecycle,
+    diagnostic_tag: DiagnosticTag,
+    preview: PreviewCommand,
+    recording: RecordingCommand,
+    rerun: RerunCommand,
+}
+
+impl SessionCore {
+    fn new(source: Option<Source>, generation: Option<u64>, phase: SessionLifecycle) -> Self {
+        Self {
+            source: SessionSource::from_option(source),
+            generation: SessionGeneration::from_option(generation),
+            phase,
+            diagnostic_tag: DiagnosticTag::default(),
+            preview: PreviewCommand::default(),
+            recording: RecordingCommand::default(),
+            rerun: RerunCommand::default(),
+        }
+    }
+
+    fn with_resolved(
+        mut self,
+        source: SessionSource,
+        generation: SessionGeneration,
+        phase: SessionLifecycle,
+    ) -> Self {
+        self.source = source;
+        self.generation = generation;
+        self.phase = phase;
+        self
+    }
+
+    fn at_phase(mut self, source: SessionSource, phase: SessionLifecycle) -> Self {
+        self.source = source;
+        self.phase = phase;
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum WorkerSession {
     #[default]
     Detached,
     Starting {
-        source: Option<Source>,
+        source: SessionSource,
     },
-    Attached {
-        source: Option<Source>,
-        generation: u64,
-        phase: Phase,
-        diagnostics_sequence: Option<u64>,
-        preview: PreviewCommand,
-        recording: RecordingCommand,
-        rerun: RerunCommand,
-    },
-    Terminal {
-        source: Option<Source>,
-        generation: Option<u64>,
-        phase: Phase,
-        diagnostics_sequence: Option<u64>,
-        preview: PreviewCommand,
-        recording: RecordingCommand,
-        rerun: RerunCommand,
-    },
+    Attached(SessionCore),
+    Terminal(SessionCore),
 }
 
 impl WorkerSession {
-    fn start(source: Option<Source>, generation: Option<u64>, phase: Phase) -> Self {
-        if phase == Phase::Idle {
+    fn start(source: Option<Source>, generation: Option<u64>, phase: SessionLifecycle) -> Self {
+        if phase == SessionLifecycle::Idle {
             return Self::Detached;
         }
-        if phase == Phase::Starting {
-            return Self::Starting { source };
-        }
-        if phase.is_terminal() {
-            return Self::Terminal {
-                source,
-                generation,
-                phase,
-                diagnostics_sequence: None,
-                preview: PreviewCommand::default(),
-                recording: RecordingCommand::default(),
-                rerun: RerunCommand::default(),
+        if phase == SessionLifecycle::Starting {
+            return Self::Starting {
+                source: SessionSource::from_option(source),
             };
         }
-        match generation {
-            Some(generation) => Self::Attached {
-                source,
-                generation,
-                phase,
-                diagnostics_sequence: None,
-                preview: PreviewCommand::default(),
-                recording: RecordingCommand::default(),
-                rerun: RerunCommand::default(),
-            },
-            None => Self::Starting { source },
+        if phase.is_terminal() {
+            return Self::Terminal(SessionCore::new(source, generation, phase));
+        }
+        if generation.is_some() {
+            return Self::Attached(SessionCore::new(source, generation, phase));
+        }
+        Self::Starting {
+            source: SessionSource::from_option(source),
         }
     }
 
-    fn advanced(self, snapshot: &Snapshot, generation: Option<u64>) -> Self {
-        let source = snapshot.source.or(self.source());
-        let phase = snapshot.phase.clone();
+    fn advanced(
+        self,
+        incoming_source: Option<Source>,
+        phase: SessionLifecycle,
+        generation: Option<u64>,
+    ) -> Self {
+        let source = incoming_source.or(self.source());
         match self {
             Self::Detached | Self::Starting { .. } => Self::start(source, generation, phase),
-            Self::Attached {
-                generation: attached_generation,
-                diagnostics_sequence,
-                preview,
-                recording,
-                rerun,
-                ..
-            } => {
+            Self::Attached(core) => {
+                let resolved_source =
+                    SessionSource::from_option(incoming_source.or(core.source.get()));
                 if phase.is_terminal() {
-                    Self::Terminal {
-                        source,
-                        generation: Some(attached_generation),
-                        phase,
-                        diagnostics_sequence,
-                        preview,
-                        recording,
-                        rerun,
-                    }
+                    Self::Terminal(core.at_phase(resolved_source, phase))
                 } else {
-                    Self::Attached {
-                        source,
-                        generation: attached_generation,
-                        phase,
-                        diagnostics_sequence,
-                        preview,
-                        recording,
-                        rerun,
-                    }
+                    Self::Attached(core.at_phase(resolved_source, phase))
                 }
             }
-            Self::Terminal {
-                generation: terminal_generation,
-                diagnostics_sequence,
-                preview,
-                recording,
-                rerun,
-                ..
-            } => {
-                let generation = generation.or(terminal_generation);
-                if phase == Phase::Idle {
+            Self::Terminal(core) => {
+                let resolved_source =
+                    SessionSource::from_option(incoming_source.or(core.source.get()));
+                let resolved_generation =
+                    SessionGeneration::from_option(generation.or(core.generation.get()));
+                if phase == SessionLifecycle::Idle {
                     return Self::Detached;
                 }
-                if phase == Phase::Starting {
-                    return Self::Starting { source };
-                }
-                if phase.is_terminal() {
-                    return Self::Terminal {
-                        source,
-                        generation,
-                        phase,
-                        diagnostics_sequence,
-                        preview,
-                        recording,
-                        rerun,
+                if phase == SessionLifecycle::Starting {
+                    return Self::Starting {
+                        source: resolved_source,
                     };
                 }
-                match generation {
-                    Some(generation) => Self::Attached {
-                        source,
-                        generation,
+                if phase.is_terminal() {
+                    return Self::Terminal(core.with_resolved(
+                        resolved_source,
+                        resolved_generation,
                         phase,
-                        diagnostics_sequence,
-                        preview,
-                        recording,
-                        rerun,
+                    ));
+                }
+                match resolved_generation.get() {
+                    Some(_) => Self::Attached(core.with_resolved(
+                        resolved_source,
+                        resolved_generation,
+                        phase,
+                    )),
+                    None => Self::Starting {
+                        source: resolved_source,
                     },
-                    None => Self::Starting { source },
                 }
             }
         }
@@ -805,96 +1014,78 @@ impl WorkerSession {
     fn source(&self) -> Option<Source> {
         match self {
             Self::Detached => None,
-            Self::Starting { source }
-            | Self::Attached { source, .. }
-            | Self::Terminal { source, .. } => *source,
+            Self::Starting { source } => source.get(),
+            Self::Attached(core) | Self::Terminal(core) => core.source.get(),
         }
     }
 
     fn generation(&self) -> Option<u64> {
         match self {
-            Self::Attached { generation, .. } => Some(*generation),
-            Self::Terminal { generation, .. } => *generation,
+            Self::Attached(core) | Self::Terminal(core) => core.generation.get(),
             Self::Detached | Self::Starting { .. } => None,
         }
     }
 
-    fn phase(&self) -> Option<Phase> {
+    fn phase(&self) -> Option<SessionLifecycle> {
         match self {
             Self::Detached => None,
-            Self::Starting { .. } => Some(Phase::Starting),
-            Self::Attached { phase, .. } | Self::Terminal { phase, .. } => Some(phase.clone()),
+            Self::Starting { .. } => Some(SessionLifecycle::Starting),
+            Self::Attached(core) | Self::Terminal(core) => Some(core.phase),
         }
     }
 
     fn diagnostics_sequence(&self) -> Option<u64> {
         match self {
-            Self::Attached {
-                diagnostics_sequence,
-                ..
-            }
-            | Self::Terminal {
-                diagnostics_sequence,
-                ..
-            } => *diagnostics_sequence,
+            Self::Attached(core) | Self::Terminal(core) => core.diagnostic_tag.sequence(),
             Self::Detached | Self::Starting { .. } => None,
         }
     }
 
     fn set_diagnostics_sequence(&mut self, sequence: u64) {
         match self {
-            Self::Attached {
-                diagnostics_sequence,
-                ..
+            Self::Attached(core) | Self::Terminal(core) => {
+                core.diagnostic_tag = DiagnosticTag::Tagged(sequence);
             }
-            | Self::Terminal {
-                diagnostics_sequence,
-                ..
-            } => *diagnostics_sequence = Some(sequence),
             Self::Detached | Self::Starting { .. } => {}
         }
     }
 
-    fn preview(&self) -> Option<&PreviewCommand> {
+    fn core(&self) -> Option<&SessionCore> {
         match self {
-            Self::Attached { preview, .. } | Self::Terminal { preview, .. } => Some(preview),
+            Self::Attached(core) | Self::Terminal(core) => Some(core),
             Self::Detached | Self::Starting { .. } => None,
         }
+    }
+
+    fn core_mut(&mut self) -> Option<&mut SessionCore> {
+        match self {
+            Self::Attached(core) | Self::Terminal(core) => Some(core),
+            Self::Detached | Self::Starting { .. } => None,
+        }
+    }
+
+    fn preview(&self) -> Option<&PreviewCommand> {
+        self.core().map(|core| &core.preview)
     }
 
     fn preview_mut(&mut self) -> Option<&mut PreviewCommand> {
-        match self {
-            Self::Attached { preview, .. } | Self::Terminal { preview, .. } => Some(preview),
-            Self::Detached | Self::Starting { .. } => None,
-        }
+        self.core_mut().map(|core| &mut core.preview)
     }
 
     fn recording(&self) -> Option<&RecordingCommand> {
-        match self {
-            Self::Attached { recording, .. } | Self::Terminal { recording, .. } => Some(recording),
-            Self::Detached | Self::Starting { .. } => None,
-        }
+        self.core().map(|core| &core.recording)
     }
 
     fn recording_mut(&mut self) -> Option<&mut RecordingCommand> {
-        match self {
-            Self::Attached { recording, .. } | Self::Terminal { recording, .. } => Some(recording),
-            Self::Detached | Self::Starting { .. } => None,
-        }
+        self.core_mut().map(|core| &mut core.recording)
     }
 
     fn rerun(&self) -> Option<&RerunCommand> {
-        match self {
-            Self::Attached { rerun, .. } | Self::Terminal { rerun, .. } => Some(rerun),
-            Self::Detached | Self::Starting { .. } => None,
-        }
+        self.core().map(|core| &core.rerun)
     }
 
     fn rerun_mut(&mut self) -> Option<&mut RerunCommand> {
-        match self {
-            Self::Attached { rerun, .. } | Self::Terminal { rerun, .. } => Some(rerun),
-            Self::Detached | Self::Starting { .. } => None,
-        }
+        self.core_mut().map(|core| &mut core.rerun)
     }
 
     fn cancel_preview(&mut self) -> bool {
@@ -928,29 +1119,14 @@ impl WorkerSession {
 #[derive(Clone, Debug, Default)]
 pub struct CommandState {
     session: WorkerSession,
-    notice: Option<CommandNotice>,
-    critical_error: Option<CriticalError>,
-}
-
-fn raw_evidence_path(recording_path: &str) -> String {
-    std::path::Path::new(recording_path)
-        .with_extension("evt3")
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn recording_destination_matches(diagnostic_path: Option<&str>, requested: &str) -> bool {
-    let Some(diagnostic_path) = diagnostic_path else {
-        return false;
-    };
-    diagnostic_path == requested || diagnostic_path == raw_evidence_path(requested)
+    status: CommandStatus,
 }
 
 impl CommandState {
     pub fn begin_source(&mut self, source: Source) {
         *self = Self {
             session: WorkerSession::Starting {
-                source: Some(source),
+                source: SessionSource::Selected(source),
             },
             ..Self::default()
         };
@@ -1012,37 +1188,37 @@ impl CommandState {
     }
 
     pub fn message(&self) -> Option<&str> {
-        self.critical_error
-            .as_ref()
-            .map(|error| error.message.as_str())
-            .or(self.notice.as_ref().map(|notice| notice.text.as_str()))
+        match &self.status {
+            CommandStatus::Clear => None,
+            CommandStatus::Notice(notice) => Some(&notice.text),
+            CommandStatus::Critical(critical) => Some(&critical.message),
+        }
     }
 
     #[cfg(test)]
     pub fn notice_severity(&self) -> Option<NoticeSeverity> {
-        self.critical_error
-            .as_ref()
-            .map(|_| NoticeSeverity::Failure)
-            .or_else(|| self.notice.as_ref().map(|notice| notice.severity))
+        match &self.status {
+            CommandStatus::Clear => None,
+            CommandStatus::Notice(notice) => Some(notice.severity),
+            CommandStatus::Critical(_) => Some(NoticeSeverity::Failure),
+        }
     }
 
     pub fn problem(&self) -> Option<CommandProblem> {
-        if let Some(critical) = &self.critical_error {
-            return Some(CommandProblem {
+        match &self.status {
+            CommandStatus::Clear => None,
+            CommandStatus::Critical(critical) => Some(CommandProblem {
                 severity: NoticeSeverity::Failure,
                 topic: critical.topic,
                 message: critical.message.clone(),
-            });
+            }),
+            CommandStatus::Notice(notice) if notice.severity.is_problem() => Some(CommandProblem {
+                severity: notice.severity,
+                topic: notice.topic,
+                message: notice.alert().to_owned(),
+            }),
+            CommandStatus::Notice(_) => None,
         }
-        let notice = self.notice.as_ref()?;
-        if !notice.severity.is_problem() {
-            return None;
-        }
-        Some(CommandProblem {
-            severity: notice.severity,
-            topic: notice.topic,
-            message: notice.alert.clone(),
-        })
     }
 
     #[cfg(test)]
@@ -1052,11 +1228,19 @@ impl CommandState {
 
     pub fn preview_label(&self) -> &'static str {
         match self.session.preview() {
-            Some(PreviewCommand::Requested { paused: true, .. }) => "Pausing Preview…",
-            Some(PreviewCommand::Requested { paused: false, .. }) => "Resuming Preview…",
-            Some(PreviewCommand::Applied { paused: true }) => "Resume Preview",
-            Some(PreviewCommand::Applied { paused: false }) => "Pause Preview",
-            Some(PreviewCommand::Unreported) | None => "Preview Unavailable",
+            Some(PreviewCommand::Requested {
+                target: PreviewTarget::Pause,
+                ..
+            }) => "Pausing Preview…",
+            Some(PreviewCommand::Requested {
+                target: PreviewTarget::Resume,
+                ..
+            }) => "Resuming Preview…",
+            Some(PreviewCommand::Reported(PreviewReading::Paused)) => "Resume Preview",
+            Some(PreviewCommand::Reported(PreviewReading::Resumed)) => "Pause Preview",
+            Some(PreviewCommand::Reported(PreviewReading::Unreported)) | None => {
+                "Preview Unavailable"
+            }
         }
     }
 
@@ -1065,10 +1249,16 @@ impl CommandState {
             return "Recording Unavailable";
         };
         match recording {
-            RecordingCommand::Starting { .. } => "Starting Recording…",
-            RecordingCommand::Stopping { .. } => "Saving Recording…",
-            RecordingCommand::Unreported => "Recording Unavailable",
-            RecordingCommand::Reported(report) => match report.phase {
+            RecordingCommand::Pending {
+                request: RecordingRequest::Start { .. },
+                ..
+            } => "Starting Recording…",
+            RecordingCommand::Pending {
+                request: RecordingRequest::Stop { .. },
+                ..
+            } => "Saving Recording…",
+            RecordingCommand::Settled(RecordingBaseline::Unreported) => "Recording Unavailable",
+            RecordingCommand::Settled(RecordingBaseline::Reported(report)) => match report.phase {
                 RecordingPhase::Starting => "Starting Recording…",
                 RecordingPhase::Recording => "Stop Recording",
                 RecordingPhase::Flushing => "Saving Recording…",
@@ -1102,7 +1292,7 @@ impl CommandState {
     }
 
     fn session_is_running(&self) -> bool {
-        self.session.phase() == Some(Phase::Running)
+        self.session.phase() == Some(SessionLifecycle::Running)
     }
 
     pub fn preview_action_available(&self) -> bool {
@@ -1127,19 +1317,27 @@ impl CommandState {
             .map_or("Rerun Unavailable", |rerun| rerun.label())
     }
 
+    fn attached_core_mut(&mut self) -> Result<&mut SessionCore, CommandTransitionError> {
+        match &mut self.session {
+            WorkerSession::Attached(core) => Ok(core),
+            WorkerSession::Terminal(_) => Err(CommandTransitionError::SessionEnded),
+            WorkerSession::Detached | WorkerSession::Starting { .. } => {
+                Err(CommandTransitionError::NotAttached)
+            }
+        }
+    }
+
+    fn set_notice(&mut self, notice: CommandNotice) {
+        if !matches!(&self.status, CommandStatus::Critical(_)) {
+            self.status = CommandStatus::Notice(notice);
+        }
+    }
+
     pub fn request_preview(&mut self, paused: bool) -> Result<(), CommandTransitionError> {
         let sequence = self.session.diagnostics_sequence().unwrap_or(0);
-        let preview = match &mut self.session {
-            WorkerSession::Attached { preview, .. } => preview,
-            WorkerSession::Terminal { .. } => {
-                return Err(CommandTransitionError::SessionEnded);
-            }
-            WorkerSession::Detached | WorkerSession::Starting { .. } => {
-                return Err(CommandTransitionError::NotAttached);
-            }
-        };
-        *preview = preview.request(paused, sequence)?;
-        self.notice = Some(CommandNotice::progress(
+        let core = self.attached_core_mut()?;
+        core.preview = core.preview.request(paused, sequence)?;
+        self.set_notice(CommandNotice::progress(
             NoticeTopic::Preview,
             if paused {
                 "Pausing preview. Waiting for confirmation."
@@ -1154,28 +1352,20 @@ impl CommandState {
         if let Some(preview) = self.session.preview_mut() {
             *preview = preview.reject();
         }
-        self.notice = Some(
+        self.set_notice(
             CommandNotice::failure(
                 NoticeTopic::Preview,
                 format!("Preview command rejected: {error}. Preview state is unchanged."),
             )
-            .with_alert(error),
+            .with_detail(error),
         );
     }
 
     pub fn request_recording_start(&mut self, path: String) -> Result<(), CommandTransitionError> {
         let sequence = self.session.diagnostics_sequence().unwrap_or(0);
-        let recording = match &mut self.session {
-            WorkerSession::Attached { recording, .. } => recording,
-            WorkerSession::Terminal { .. } => {
-                return Err(CommandTransitionError::SessionEnded);
-            }
-            WorkerSession::Detached | WorkerSession::Starting { .. } => {
-                return Err(CommandTransitionError::NotAttached);
-            }
-        };
-        *recording = recording.request_start(path, sequence)?;
-        self.notice = Some(CommandNotice::progress(
+        let core = self.attached_core_mut()?;
+        core.recording = core.recording.request_start(path, sequence)?;
+        self.set_notice(CommandNotice::progress(
             NoticeTopic::Recording,
             "Starting recording. Waiting for confirmation.",
         ));
@@ -1184,17 +1374,9 @@ impl CommandState {
 
     pub fn request_recording_stop(&mut self, path: String) -> Result<(), CommandTransitionError> {
         let sequence = self.session.diagnostics_sequence().unwrap_or(0);
-        let recording = match &mut self.session {
-            WorkerSession::Attached { recording, .. } => recording,
-            WorkerSession::Terminal { .. } => {
-                return Err(CommandTransitionError::SessionEnded);
-            }
-            WorkerSession::Detached | WorkerSession::Starting { .. } => {
-                return Err(CommandTransitionError::NotAttached);
-            }
-        };
-        *recording = recording.request_stop(path, sequence)?;
-        self.notice = Some(CommandNotice::progress(
+        let core = self.attached_core_mut()?;
+        core.recording = core.recording.request_stop(path, sequence)?;
+        self.set_notice(CommandNotice::progress(
             NoticeTopic::Recording,
             "Saving recording. Waiting for confirmation.",
         ));
@@ -1205,28 +1387,20 @@ impl CommandState {
         if let Some(recording) = self.session.recording_mut() {
             *recording = recording.reject();
         }
-        self.notice = Some(
+        self.set_notice(
             CommandNotice::failure(
                 NoticeTopic::Recording,
                 format!("Recording command rejected: {error}. Recording state is unchanged."),
             )
-            .with_alert(error),
+            .with_detail(error),
         );
     }
 
     pub fn request_rerun(&mut self, connected: bool) -> Result<(), CommandTransitionError> {
         let sequence = self.session.diagnostics_sequence().unwrap_or(0);
-        let rerun = match &mut self.session {
-            WorkerSession::Attached { rerun, .. } => rerun,
-            WorkerSession::Terminal { .. } => {
-                return Err(CommandTransitionError::SessionEnded);
-            }
-            WorkerSession::Detached | WorkerSession::Starting { .. } => {
-                return Err(CommandTransitionError::NotAttached);
-            }
-        };
-        *rerun = rerun.request(connected, sequence)?;
-        self.notice = Some(CommandNotice::progress(
+        let core = self.attached_core_mut()?;
+        core.rerun = core.rerun.request(connected, sequence)?;
+        self.set_notice(CommandNotice::progress(
             NoticeTopic::Rerun,
             if connected {
                 "Rerun request queued. Viewer connection is unconfirmed."
@@ -1241,12 +1415,12 @@ impl CommandState {
         if let Some(rerun) = self.session.rerun_mut() {
             *rerun = rerun.reject();
         }
-        self.notice = Some(
+        self.set_notice(
             CommandNotice::failure(
                 NoticeTopic::Rerun,
                 format!("Rerun command rejected: {error}. Rerun state is unchanged."),
             )
-            .with_alert(error),
+            .with_detail(error),
         );
     }
 
@@ -1258,7 +1432,8 @@ impl CommandState {
             UiCommand::EnableRerun | UiCommand::DisableRerun => NoticeTopic::Rerun,
             UiCommand::Shutdown
             | UiCommand::StartHotPixelBaseline
-            | UiCommand::StopHotPixelBaseline => NoticeTopic::Session,
+            | UiCommand::StopHotPixelBaseline
+            | UiCommand::ReconnectPiezo => NoticeTopic::Session,
         };
         let pending = match failure.command {
             UiCommand::PausePreview | UiCommand::ResumePreview => self.session.cancel_preview(),
@@ -1266,7 +1441,8 @@ impl CommandState {
             UiCommand::EnableRerun | UiCommand::DisableRerun => self.session.cancel_rerun(),
             UiCommand::Shutdown
             | UiCommand::StartHotPixelBaseline
-            | UiCommand::StopHotPixelBaseline => false,
+            | UiCommand::StopHotPixelBaseline
+            | UiCommand::ReconnectPiezo => false,
         };
         self.latch_critical(
             topic,
@@ -1277,7 +1453,7 @@ impl CommandState {
             ),
         );
         if pending {
-            self.notice = Some(
+            self.set_notice(
                 CommandNotice::failure(
                     topic,
                     format!(
@@ -1285,7 +1461,7 @@ impl CommandState {
                         failure.command.label()
                     ),
                 )
-                .with_alert(format!(
+                .with_detail(format!(
                     "{} command could not be delivered.",
                     failure.command.label()
                 )),
@@ -1293,31 +1469,26 @@ impl CommandState {
         }
     }
 
-    #[cfg(test)]
-    pub fn reconcile(&mut self, snapshot: &Snapshot) {
-        self.reconcile_with_delivery(snapshot, None);
-    }
-
-    pub fn reconcile_with_delivery(
+    fn observe_session(
         &mut self,
-        snapshot: &Snapshot,
+        observation: SessionObservation<'_>,
         failure: Option<&ControlDeliveryFailure>,
     ) {
-        if !self.reconcile_session(snapshot) {
+        if !self.reconcile_session(&observation) {
             return;
         }
-        if snapshot.session_errors.is_empty() && snapshot.phase == Phase::Error {
-            self.latch_critical(NoticeTopic::Session, &snapshot.message);
+        if observation.session_errors_empty && observation.phase == SessionLifecycle::Error {
+            self.latch_critical(NoticeTopic::Session, observation.message);
         }
         if let Some(failure) = failure {
             self.observe_control_delivery_failure(failure);
         }
-        let Some(diagnostics) = snapshot.diagnostics.as_ref() else {
-            self.resolve_pending_on_terminal(snapshot);
+        let Some(diagnostics) = observation.diagnostics else {
+            self.resolve_pending_on_terminal(observation.message);
             return;
         };
         if !self.accept_diagnostics(diagnostics) {
-            self.resolve_pending_on_terminal(snapshot);
+            self.resolve_pending_on_terminal(observation.message);
             return;
         }
 
@@ -1338,7 +1509,7 @@ impl CommandState {
             );
             *recording = next;
             if let Some(notice) = notice {
-                self.notice = Some(notice);
+                self.set_notice(notice);
             }
         }
 
@@ -1347,7 +1518,7 @@ impl CommandState {
                 preview.confirmed(diagnostics.preview.paused, diagnostics.diagnostic_sequence);
             *preview = next;
             if acknowledged {
-                self.notice = Some(CommandNotice::progress(
+                self.set_notice(CommandNotice::progress(
                     NoticeTopic::Preview,
                     if diagnostics.preview.paused {
                         "Preview paused."
@@ -1369,7 +1540,7 @@ impl CommandState {
             );
             *rerun = next;
             if let Some(notice) = notice {
-                self.notice = Some(notice);
+                self.set_notice(notice);
             }
             if let Some(critical) = critical {
                 self.latch_critical(NoticeTopic::Rerun, &critical);
@@ -1379,7 +1550,7 @@ impl CommandState {
             if recording_diagnostics.phase == Some(RecordingPhase::Completed)
                 && recording_diagnostics.outcome == RecordingOutcome::Completed
             {
-                self.notice = Some(CommandNotice::warning(
+                self.set_notice(CommandNotice::warning(
                     NoticeTopic::Recording,
                     format!("Raw EVT3 recording saved. Derived MCAP unavailable: {error}"),
                 ));
@@ -1395,17 +1566,13 @@ impl CommandState {
                 self.latch_critical(NoticeTopic::Recording, &format!("{category}: {error}"));
             }
         }
-        self.resolve_pending_on_terminal(snapshot);
+        self.resolve_pending_on_terminal(observation.message);
     }
 
-    fn reconcile_session(&mut self, snapshot: &Snapshot) -> bool {
-        let incoming_generation = snapshot
-            .configuration_state
-            .as_ref()
-            .map(|state| state.session_generation);
-        let diagnostics_generation = snapshot
+    fn reconcile_session(&mut self, observation: &SessionObservation<'_>) -> bool {
+        let incoming_generation = observation.incoming_generation;
+        let diagnostics_generation = observation
             .diagnostics
-            .as_ref()
             .map(|diagnostics| diagnostics.session_generation)
             .filter(|generation| *generation != 0);
         let current_generation = self.session.generation();
@@ -1415,22 +1582,27 @@ impl CommandState {
         {
             return false;
         }
-        let source_changed = snapshot.source.is_some() && snapshot.source != self.session.source();
+        let source_changed =
+            observation.source.is_some() && observation.source != self.session.source();
         let restarted_without_generation = current_generation.is_some()
             && incoming_generation.is_none()
-            && snapshot.diagnostics.is_none()
-            && matches!(snapshot.phase, Phase::Starting | Phase::Running);
+            && observation.diagnostics.is_none()
+            && matches!(
+                observation.phase,
+                SessionLifecycle::Starting | SessionLifecycle::Running
+            );
         let generation = incoming_generation.or(diagnostics_generation);
         if source_changed || restarted_without_generation {
-            self.session =
-                WorkerSession::start(snapshot.source, generation, snapshot.phase.clone());
+            self.session = WorkerSession::start(observation.source, generation, observation.phase);
             return true;
         }
-        if snapshot.phase == Phase::Starting && self.session.phase() != Some(Phase::Starting) {
+        if observation.phase == SessionLifecycle::Starting
+            && self.session.phase() != Some(SessionLifecycle::Starting)
+        {
             self.session = WorkerSession::start(
-                snapshot.source.or(self.session.source()),
+                observation.source.or(self.session.source()),
                 generation,
-                snapshot.phase.clone(),
+                observation.phase,
             );
             return true;
         }
@@ -1438,13 +1610,17 @@ impl CommandState {
             && current_generation.is_some_and(|current| current != incoming)
         {
             self.session = WorkerSession::start(
-                snapshot.source.or(self.session.source()),
+                observation.source.or(self.session.source()),
                 Some(incoming),
-                snapshot.phase.clone(),
+                observation.phase,
             );
             return true;
         }
-        self.session = std::mem::take(&mut self.session).advanced(snapshot, generation);
+        self.session = std::mem::take(&mut self.session).advanced(
+            observation.source,
+            observation.phase,
+            generation,
+        );
         true
     }
 
@@ -1468,32 +1644,22 @@ impl CommandState {
         true
     }
 
-    fn resolve_pending_on_terminal(&mut self, snapshot: &Snapshot) {
-        let WorkerSession::Terminal {
-            preview,
-            recording,
-            rerun,
-            ..
-        } = &mut self.session
-        else {
+    fn resolve_pending_on_terminal(&mut self, session_message: &str) {
+        let WorkerSession::Terminal(core) = &mut self.session else {
             return;
         };
-        let (next_preview, preview_pending) = preview.cancel_pending();
-        *preview = next_preview;
-        let (next_recording, recording_pending) = recording.cancel_pending();
-        *recording = next_recording;
-        let (next_rerun, rerun_pending) = rerun.cancel_pending();
-        *rerun = next_rerun;
+        let (next_preview, preview_pending) = core.preview.cancel_pending();
+        core.preview = next_preview;
+        let (next_recording, recording_pending) = core.recording.cancel_pending();
+        core.recording = next_recording;
+        let (next_rerun, rerun_pending) = core.rerun.cancel_pending();
+        core.rerun = next_rerun;
         if preview_pending || recording_pending || rerun_pending {
             let message = format!(
-                "Worker session ended before command state was confirmed: {}",
-                snapshot.message
+                "Worker session ended before command state was confirmed: {session_message}"
             );
-            self.notice = Some(CommandNotice::failure(
-                NoticeTopic::Session,
-                message.clone(),
-            ));
-            self.latch_critical(NoticeTopic::Session, &snapshot.message);
+            self.set_notice(CommandNotice::failure(NoticeTopic::Session, message));
+            self.latch_critical(NoticeTopic::Session, session_message);
         }
     }
 
@@ -1502,14 +1668,16 @@ impl CommandState {
         if message.is_empty() {
             return;
         }
-        match self.critical_error.as_mut() {
-            Some(current) if !current.message.contains(message) => {
+        match &mut self.status {
+            CommandStatus::Critical(current) => {
+                if current.message == message {
+                    return;
+                }
                 current.message.push_str(". ");
                 current.message.push_str(message);
             }
-            Some(_) => {}
-            None => {
-                self.critical_error = Some(CriticalError {
+            CommandStatus::Clear | CommandStatus::Notice(_) => {
+                self.status = CommandStatus::Critical(CriticalError {
                     topic,
                     message: message.to_owned(),
                 });
@@ -2312,6 +2480,7 @@ mod tests {
                 dropped_packets_available: false,
                 delivery_latency_ms: None,
                 driver_status_available: false,
+                representative_window: None,
             },
             recording: RecordingDiagnostics {
                 phase: Some(recording_phase),
@@ -2387,7 +2556,7 @@ mod tests {
             state
                 .message()
                 .unwrap()
-                .contains("derived MCAP unavailable")
+                .contains("Derived MCAP unavailable")
         );
     }
 

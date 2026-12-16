@@ -42,7 +42,7 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut header = [0u8; 32];
     file.read_exact(&mut header)?;
-    let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     if magic != MH_MAGIC_64 {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -52,8 +52,8 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
             ),
         ));
     }
-    let commands = u32::from_le_bytes(header[16..20].try_into().unwrap()) as u64;
-    let command_bytes = u32::from_le_bytes(header[20..24].try_into().unwrap()) as u64;
+    let commands = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as u64;
+    let command_bytes = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as u64;
     let command_end = MACH_HEADER_64
         .checked_add(command_bytes)
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "load command span overflow"))?;
@@ -62,8 +62,8 @@ fn patch(path: &Path, uuid: [u8; 16]) -> Result<()> {
         file.seek(SeekFrom::Start(offset))?;
         let mut command = [0u8; 8];
         file.read_exact(&mut command)?;
-        let kind = u32::from_le_bytes(command[0..4].try_into().unwrap());
-        let size = u32::from_le_bytes(command[4..8].try_into().unwrap()) as u64;
+        let kind = u32::from_le_bytes([command[0], command[1], command[2], command[3]]);
+        let size = u32::from_le_bytes([command[4], command[5], command[6], command[7]]) as u64;
         let next = offset
             .checked_add(size)
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "load command size overflow"))?;

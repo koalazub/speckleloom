@@ -1,22 +1,9 @@
-use serde::{Deserialize, Serialize};
-use std::{
-    collections::VecDeque,
-    future::Future,
-    io::{self, Read, Write},
-    os::unix::{
-        fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, Sender},
-    },
-    task::{Context, Poll, Wake, Waker},
-    thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+mod command_queue;
+mod service;
+mod state;
+
+pub(crate) use command_queue::BridgeCommandQueue;
+pub(crate) use service::{AgentBridge, socket_path_from_env};
 
 use crate::capture_protocol::{
     HotPixelBaselineReport, HotPixelProfileState, configuration::Evk4DeviceCapabilities, wire,
@@ -28,12 +15,9 @@ use crate::process_supervisor::{
     RecordingPreparationStage, Snapshot, Supervisor,
 };
 use crate::session_diagnostics::{DiagnosticKind, DiagnosticSeverity};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub const MAX_BRIDGE_MESSAGE_BYTES: usize = 1_048_576;
-pub const MAX_QUEUED_BRIDGE_COMMANDS: usize = 64;
-pub const BRIDGE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
-const STALE_AFTER_MS: u64 = 2_000;
+pub(crate) const MAX_BRIDGE_MESSAGE_BYTES: usize = 1_048_576;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BridgePhase {
@@ -72,6 +56,27 @@ pub struct BridgeAppSnapshot {
     pub completion_reason: Option<BridgeCompletionReason>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeEventWindowBucket {
+    pub start_us: u64,
+    pub total_events: u64,
+    pub positive_events: u64,
+    pub negative_events: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BridgeRepresentativeEventWindow {
+    pub bucket_duration_us: u64,
+    pub window_duration_us: u64,
+    pub total_events: u64,
+    pub positive_events: u64,
+    pub negative_events: u64,
+    pub total_rate_hz: f64,
+    pub positive_rate_hz: f64,
+    pub negative_rate_hz: f64,
+    pub buckets: Vec<BridgeEventWindowBucket>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BridgeAcquisitionSnapshot {
     pub sensor_clock_us: Option<u64>,
@@ -86,6 +91,7 @@ pub struct BridgeAcquisitionSnapshot {
     pub dropped_packets_available: bool,
     pub delivery_latency_ms: Option<f64>,
     pub driver_status_available: bool,
+    pub representative_window: Option<BridgeRepresentativeEventWindow>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -687,14 +693,84 @@ pub enum BridgeHotPixelCalibrationStatus {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BridgeHotPixelSnapshot {
     pub lifecycle: BridgeHotPixelLifecycle,
     pub next_generation: u64,
-    pub requested_generation: u64,
-    pub awaiting_generation: Option<u64>,
     pub latest_report: Option<BridgeHotPixelReport>,
     pub calibration_status: BridgeHotPixelCalibrationStatus,
+}
+
+#[derive(Serialize)]
+struct BridgeHotPixelSnapshotSerialized<'a> {
+    lifecycle: &'a BridgeHotPixelLifecycle,
+    next_generation: u64,
+    requested_generation: u64,
+    awaiting_generation: Option<u64>,
+    latest_report: &'a Option<BridgeHotPixelReport>,
+    calibration_status: BridgeHotPixelCalibrationStatus,
+}
+
+#[derive(Deserialize)]
+struct BridgeHotPixelSnapshotDeserialized {
+    lifecycle: BridgeHotPixelLifecycle,
+    next_generation: u64,
+    #[serde(default)]
+    requested_generation: u64,
+    #[serde(default)]
+    awaiting_generation: Option<u64>,
+    latest_report: Option<BridgeHotPixelReport>,
+    calibration_status: BridgeHotPixelCalibrationStatus,
+}
+
+impl BridgeHotPixelSnapshot {
+    pub fn requested_generation(&self) -> u64 {
+        self.next_generation.saturating_sub(1)
+    }
+
+    pub fn awaiting_generation(&self) -> Option<u64> {
+        match &self.lifecycle {
+            BridgeHotPixelLifecycle::Running { generation, .. } => Some(*generation),
+            BridgeHotPixelLifecycle::Idle
+            | BridgeHotPixelLifecycle::Completed
+            | BridgeHotPixelLifecycle::Cancelled { .. }
+            | BridgeHotPixelLifecycle::Rejected { .. } => None,
+        }
+    }
+}
+
+impl Serialize for BridgeHotPixelSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        BridgeHotPixelSnapshotSerialized {
+            lifecycle: &self.lifecycle,
+            next_generation: self.next_generation,
+            requested_generation: self.requested_generation(),
+            awaiting_generation: self.awaiting_generation(),
+            latest_report: &self.latest_report,
+            calibration_status: self.calibration_status,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BridgeHotPixelSnapshot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let BridgeHotPixelSnapshotDeserialized {
+            lifecycle,
+            next_generation,
+            requested_generation,
+            awaiting_generation,
+            latest_report,
+            calibration_status,
+        } = BridgeHotPixelSnapshotDeserialized::deserialize(deserializer)?;
+        let _ = (requested_generation, awaiting_generation);
+        Ok(Self {
+            lifecycle,
+            next_generation,
+            latest_report,
+            calibration_status,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,13 +800,62 @@ pub struct CachedCamera {
     pub supported: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedDiscovery {
     pub state: BridgeDiscoveryState,
     pub error: Option<String>,
     pub cameras: Vec<CachedCamera>,
-    pub supported_count: usize,
-    pub unsupported_count: usize,
+}
+
+#[derive(Serialize)]
+struct CachedDiscoverySerialized<'a> {
+    state: BridgeDiscoveryState,
+    error: &'a Option<String>,
+    cameras: &'a [CachedCamera],
+    supported_count: usize,
+    unsupported_count: usize,
+}
+
+#[derive(Deserialize)]
+struct CachedDiscoveryDeserialized {
+    state: BridgeDiscoveryState,
+    error: Option<String>,
+    cameras: Vec<CachedCamera>,
+    #[serde(default)]
+    supported_count: usize,
+    #[serde(default)]
+    unsupported_count: usize,
+}
+
+impl Serialize for CachedDiscovery {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CachedDiscoverySerialized {
+            state: self.state,
+            error: &self.error,
+            cameras: &self.cameras,
+            supported_count: self.supported_count(),
+            unsupported_count: self.unsupported_count(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CachedDiscovery {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let CachedDiscoveryDeserialized {
+            state,
+            error,
+            cameras,
+            supported_count,
+            unsupported_count,
+        } = CachedDiscoveryDeserialized::deserialize(deserializer)?;
+        let _ = (supported_count, unsupported_count);
+        Ok(Self {
+            state,
+            error,
+            cameras,
+        })
+    }
 }
 
 impl CachedDiscovery {
@@ -739,15 +864,22 @@ impl CachedDiscovery {
         error: Option<String>,
         cameras: Vec<CachedCamera>,
     ) -> Self {
-        let supported_count = cameras.iter().filter(|camera| camera.supported).count();
-        let unsupported_count = cameras.len() - supported_count;
         Self {
             state,
             error,
             cameras,
-            supported_count,
-            unsupported_count,
         }
+    }
+
+    pub fn supported_count(&self) -> usize {
+        self.cameras
+            .iter()
+            .filter(|camera| camera.supported)
+            .count()
+    }
+
+    pub fn unsupported_count(&self) -> usize {
+        self.cameras.len() - self.supported_count()
     }
 }
 
@@ -970,6 +1102,28 @@ fn bridge_acquisition(snapshot: &Snapshot) -> BridgeAcquisitionSnapshot {
                 dropped_packets_available: acquisition.dropped_packets_available,
                 delivery_latency_ms: acquisition.delivery_latency_ms,
                 driver_status_available: acquisition.driver_status_available,
+                representative_window: acquisition.representative_window.as_ref().map(|window| {
+                    BridgeRepresentativeEventWindow {
+                        bucket_duration_us: window.bucket_duration_us,
+                        window_duration_us: window.window_duration_us,
+                        total_events: window.total_events,
+                        positive_events: window.positive_events,
+                        negative_events: window.negative_events,
+                        total_rate_hz: window.total_rate_hz,
+                        positive_rate_hz: window.positive_rate_hz,
+                        negative_rate_hz: window.negative_rate_hz,
+                        buckets: window
+                            .buckets
+                            .iter()
+                            .map(|bucket| BridgeEventWindowBucket {
+                                start_us: bucket.start_us,
+                                total_events: bucket.total_events,
+                                positive_events: bucket.positive_events,
+                                negative_events: bucket.negative_events,
+                            })
+                            .collect(),
+                    }
+                }),
             }
         }
         None => BridgeAcquisitionSnapshot::default(),
@@ -1280,7 +1434,7 @@ fn bridge_instrument_setup(
             }
         }
         native_instruments::InstrumentSetupState::Unreachable => BridgeInstrumentSetup::Unreachable,
-        native_instruments::InstrumentSetupState::Failed { message } => {
+        native_instruments::InstrumentSetupState::Failed { message, .. } => {
             BridgeInstrumentSetup::Failed {
                 message: message.clone(),
             }
@@ -1756,8 +1910,6 @@ fn bridge_hot_pixel(snapshot: &Snapshot) -> BridgeHotPixelSnapshot {
     BridgeHotPixelSnapshot {
         lifecycle,
         next_generation: snapshot.hot_pixel.next_generation,
-        requested_generation: snapshot.hot_pixel.requested_generation(),
-        awaiting_generation: snapshot.hot_pixel.awaiting_generation(),
         latest_report: snapshot
             .hot_pixel
             .latest_report
@@ -1769,539 +1921,25 @@ fn bridge_hot_pixel(snapshot: &Snapshot) -> BridgeHotPixelSnapshot {
     }
 }
 
-#[derive(Default)]
-struct CommandQueueState {
-    entries: VecDeque<QueuedCommandInner>,
-}
-
-struct QueuedCommandInner {
-    command: BridgeCommand,
-    responder: Sender<BridgeCommandOutcome>,
-}
-
-pub struct BridgeQueuedCommand {
-    pub command: BridgeCommand,
-    responder: Option<Sender<BridgeCommandOutcome>>,
-}
-
-impl BridgeQueuedCommand {
-    pub fn complete(self, accepted: bool, message: String) {
-        let command = self.command;
-        self.reply(BridgeCommandOutcome {
-            command,
-            accepted,
-            message,
-        });
-    }
-
-    pub fn reply(mut self, outcome: BridgeCommandOutcome) {
-        if let Some(responder) = self.responder.take() {
-            let _ = responder.send(outcome);
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct BridgeCommandQueue {
-    inner: Arc<Mutex<CommandQueueState>>,
-}
-
-impl BridgeCommandQueue {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn enqueue(&self, command: BridgeCommand) -> Receiver<BridgeCommandOutcome> {
-        let (responder, receiver) = mpsc::channel();
-        let mut state = lock_command_queue(&self.inner);
-        if state.entries.len() >= MAX_QUEUED_BRIDGE_COMMANDS {
-            drop(state);
-            let _ = responder.send(BridgeCommandOutcome {
-                command,
-                accepted: false,
-                message: "command queue full".to_owned(),
-            });
-            return receiver;
-        }
-        state
-            .entries
-            .push_back(QueuedCommandInner { command, responder });
-        receiver
-    }
-
-    pub fn take_next(&self) -> Option<BridgeQueuedCommand> {
-        let mut state = lock_command_queue(&self.inner);
-        state.entries.pop_front().map(|entry| BridgeQueuedCommand {
-            command: entry.command,
-            responder: Some(entry.responder),
-        })
-    }
-}
-
-#[derive(Default)]
-struct HarvestState {
-    discovery: Option<CachedDiscovery>,
-    paint: Option<PaintEvidence>,
-}
-
-#[derive(Default)]
-struct BridgeState {
-    envelope: Option<BridgeSnapshotEnvelope>,
-    next_bridge_sequence: u64,
-    harvest: HarvestState,
-    harvest_dirty: bool,
-    last_diagnostic_sequence: Option<Option<u64>>,
-    prior_diagnostic_sequence: Option<Option<u64>>,
-}
-
-struct BridgeWaker(thread::Thread);
-
-impl Wake for BridgeWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-pub struct AgentBridge {
-    state: Arc<Mutex<BridgeState>>,
-    socket_path: PathBuf,
-    socket_identity: Option<(u64, u64)>,
-    stop: Arc<AtomicBool>,
-    harvest_thread: Option<JoinHandle<()>>,
-    listener_thread: Option<JoinHandle<()>>,
-}
-
-impl AgentBridge {
-    pub fn start(
-        supervisor: Supervisor,
-        socket_path: PathBuf,
-        commands: BridgeCommandQueue,
-    ) -> io::Result<Self> {
-        prepare_socket_path(&socket_path)?;
-        let listener = UnixListener::bind(&socket_path)?;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-        let socket_identity = std::fs::metadata(&socket_path)
-            .ok()
-            .map(|metadata| (metadata.dev(), metadata.ino()));
-        let state = Arc::new(Mutex::new(BridgeState {
-            next_bridge_sequence: 1,
-            ..BridgeState::default()
-        }));
-        let stop = Arc::new(AtomicBool::new(false));
-        let harvest_state = Arc::clone(&state);
-        let harvest_stop = Arc::clone(&stop);
-        let harvest_supervisor = supervisor.clone();
-        let harvest_thread = thread::Builder::new()
-            .name("agent-bridge-harvest".to_owned())
-            .spawn(move || harvest_loop(harvest_supervisor, harvest_state, harvest_stop));
-        let harvest_thread = match harvest_thread {
-            Ok(handle) => handle,
-            Err(error) => {
-                remove_created_socket(&socket_path, socket_identity);
-                return Err(error);
-            }
-        };
-        let listener_state = Arc::clone(&state);
-        let listener_stop = Arc::clone(&stop);
-        let listener_thread = thread::Builder::new()
-            .name("agent-bridge-listener".to_owned())
-            .spawn(move || listener_loop(listener, listener_state, commands, listener_stop));
-        let listener_thread = match listener_thread {
-            Ok(handle) => handle,
-            Err(error) => {
-                stop.store(true, Ordering::SeqCst);
-                let _ = harvest_thread.join();
-                remove_created_socket(&socket_path, socket_identity);
-                return Err(error);
-            }
-        };
-        Ok(Self {
-            state,
-            socket_path,
-            socket_identity,
-            stop,
-            harvest_thread: Some(harvest_thread),
-            listener_thread: Some(listener_thread),
-        })
-    }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    pub fn set_harvest(&self, discovery: Option<CachedDiscovery>, paint: Option<PaintEvidence>) {
-        let mut state = lock_state(&self.state);
-        state.harvest.discovery = discovery;
-        state.harvest.paint = paint;
-        state.harvest_dirty = true;
-    }
-
-    fn request_shutdown(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = UnixStream::connect(&self.socket_path);
-        if let Some(handle) = self.listener_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.harvest_thread.take() {
-            let _ = handle.join();
-        }
-        remove_created_socket(&self.socket_path, self.socket_identity);
-    }
-}
-
-impl Drop for AgentBridge {
-    fn drop(&mut self) {
-        self.request_shutdown();
-    }
-}
-
-pub fn socket_path_from_env() -> Option<PathBuf> {
-    let socket = std::env::var("PROPHESEE_AGENT_BRIDGE_SOCKET").ok();
-    let directory = std::env::var("PROPHESEE_AGENT_BRIDGE_DIR").ok();
-    resolve_socket_path(socket.as_deref(), directory.as_deref())
-}
-
-fn resolve_socket_path(socket: Option<&str>, directory: Option<&str>) -> Option<PathBuf> {
-    if let Some(socket) = socket.filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(socket));
-    }
-    directory
-        .filter(|value| !value.is_empty())
-        .map(|value| PathBuf::from(value).join("bridge.sock"))
-}
-
-fn lock_state(state: &Mutex<BridgeState>) -> MutexGuard<'_, BridgeState> {
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn lock_command_queue(state: &Mutex<CommandQueueState>) -> MutexGuard<'_, CommandQueueState> {
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn now_wall_clock_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
-        .unwrap_or(0)
-}
-
-fn compute_stale(
-    now_wall_clock_unix_ms: u64,
-    harvested_wall_clock_unix_ms: u64,
-    prior_diagnostic_sequence: Option<Option<u64>>,
-    last_diagnostic_sequence: Option<Option<u64>>,
-) -> bool {
-    now_wall_clock_unix_ms.saturating_sub(harvested_wall_clock_unix_ms) > STALE_AFTER_MS
-        || matches!(
-            (prior_diagnostic_sequence, last_diagnostic_sequence),
-            (Some(prior), Some(last)) if prior == last
-        )
-}
-
-fn publish_snapshot(supervisor: &Supervisor, state: &Arc<Mutex<BridgeState>>) {
-    let snapshot = supervisor.snapshot();
-    let bridge_sequence = {
-        let mut guard = lock_state(state);
-        let sequence = guard.next_bridge_sequence;
-        guard.next_bridge_sequence = guard.next_bridge_sequence.wrapping_add(1);
-        guard.harvest_dirty = false;
-        sequence
-    };
-    let (discovery, paint) = {
-        let guard = lock_state(state);
-        (guard.harvest.discovery.clone(), guard.harvest.paint)
-    };
-    let harvested_wall_clock_unix_ms = now_wall_clock_unix_ms();
-    let diagnostic_sequence = snapshot
-        .diagnostics
-        .as_ref()
-        .map(|diagnostics| diagnostics.diagnostic_sequence);
-    let session_generation = snapshot
-        .diagnostics
-        .as_ref()
-        .map(|diagnostics| diagnostics.session_generation)
-        .or_else(|| {
-            snapshot
-                .configuration_state
-                .as_ref()
-                .map(|configuration| configuration.session_generation)
-        });
-    let sensor_clock_us = snapshot
-        .diagnostics
-        .as_ref()
-        .and_then(|diagnostics| diagnostics.acquisition.sensor_clock_us);
-    let dto = BridgeSnapshot::from_snapshot(&snapshot, discovery, paint, bridge_bench(supervisor));
-    let mut envelope = BridgeSnapshotEnvelope {
-        bridge_sequence,
-        harvested_wall_clock_unix_ms,
-        snapshot_age_ms: 0,
-        stale: false,
-        diagnostic_sequence,
-        session_generation,
-        sensor_clock_us,
-        snapshot: dto,
-    };
-    let mut guard = lock_state(state);
-    guard.prior_diagnostic_sequence = guard.last_diagnostic_sequence;
-    guard.last_diagnostic_sequence = Some(envelope.diagnostic_sequence);
-    envelope.stale = compute_stale(
-        harvested_wall_clock_unix_ms,
-        harvested_wall_clock_unix_ms,
-        guard.prior_diagnostic_sequence,
-        guard.last_diagnostic_sequence,
-    );
-    guard.envelope = Some(envelope);
-}
-
-fn latest_envelope(state: &Mutex<BridgeState>) -> Option<BridgeSnapshotEnvelope> {
-    let guard = lock_state(state);
-    let mut envelope = guard.envelope.clone()?;
-    let now = now_wall_clock_unix_ms();
-    envelope.snapshot_age_ms = now.saturating_sub(envelope.harvested_wall_clock_unix_ms);
-    envelope.stale = compute_stale(
-        now,
-        envelope.harvested_wall_clock_unix_ms,
-        guard.prior_diagnostic_sequence,
-        guard.last_diagnostic_sequence,
-    );
-    Some(envelope)
-}
-
-fn harvest_loop(supervisor: Supervisor, state: Arc<Mutex<BridgeState>>, stop: Arc<AtomicBool>) {
-    let subscription = supervisor.subscribe();
-    let waker = Waker::from(Arc::new(BridgeWaker(thread::current())));
-    publish_snapshot(&supervisor, &state);
-    let mut next_publish_at = Instant::now() + PUBLISH_INTERVAL;
-    let mut dirty = false;
-    while !stop.load(Ordering::SeqCst) {
-        let mut context = Context::from_waker(&waker);
-        let mut changed = Box::pin(subscription.changed());
-        if matches!(changed.as_mut().poll(&mut context), Poll::Ready(_)) {
-            dirty = true;
-        }
-        drop(changed);
-        {
-            let guard = lock_state(&state);
-            if guard.harvest_dirty {
-                dirty = true;
-            }
-        }
-        if dirty && Instant::now() >= next_publish_at {
-            publish_snapshot(&supervisor, &state);
-            dirty = false;
-            next_publish_at = Instant::now() + PUBLISH_INTERVAL;
-        }
-        thread::park_timeout(Duration::from_millis(50));
-    }
-}
-
-fn listener_loop(
-    listener: UnixListener,
-    state: Arc<Mutex<BridgeState>>,
-    commands: BridgeCommandQueue,
-    stop: Arc<AtomicBool>,
-) {
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, _address)) => {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let connection_state = Arc::clone(&state);
-                let connection_commands = commands.clone();
-                let connection_stop = Arc::clone(&stop);
-                let _ = thread::Builder::new()
-                    .name("agent-bridge-connection".to_owned())
-                    .spawn(move || {
-                        handle_connection(
-                            stream,
-                            connection_state,
-                            connection_commands,
-                            connection_stop,
-                        )
-                    });
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                thread::park_timeout(Duration::from_millis(10));
-            }
-        }
-    }
-}
-
-fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
-    let mut prefix = [0_u8; 4];
-    reader.read_exact(&mut prefix)?;
-    let length = u32::from_le_bytes(prefix) as usize;
-    if length > MAX_BRIDGE_MESSAGE_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "bridge message too large",
-        ));
-    }
-    let mut payload = vec![0_u8; length];
-    reader.read_exact(&mut payload)?;
-    Ok(payload)
-}
-
-fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
-    writer.write_all(&(payload.len() as u32).to_le_bytes())?;
-    writer.write_all(payload)?;
-    writer.flush()
-}
-
-fn send_bridge_message<W: Write>(writer: &mut W, message: &BridgeMessage) -> bool {
-    let bytes = match serde_json::to_vec(message) {
-        Ok(bytes) if bytes.len() <= MAX_BRIDGE_MESSAGE_BYTES => bytes,
-        Ok(_) => {
-            let fallback = BridgeMessage::Response {
-                id: 0,
-                result: Box::new(Err("bridge response too large".to_owned())),
-            };
-            match serde_json::to_vec(&fallback) {
-                Ok(bytes) => bytes,
-                Err(_) => return false,
-            }
-        }
-        Err(_) => return false,
-    };
-    write_frame(writer, &bytes).is_ok()
-}
-
-fn handle_connection(
-    stream: UnixStream,
-    state: Arc<Mutex<BridgeState>>,
-    commands: BridgeCommandQueue,
-    stop: Arc<AtomicBool>,
-) {
-    let Ok(mut writer) = stream.try_clone() else {
-        return;
-    };
-    let mut reader = io::BufReader::new(stream);
-    while !stop.load(Ordering::SeqCst) {
-        let payload = match read_frame(&mut reader) {
-            Ok(payload) => payload,
-            Err(_) => break,
-        };
-        let message: BridgeMessage = match serde_json::from_slice(&payload) {
-            Ok(message) => message,
-            Err(error) => {
-                let response = BridgeMessage::Response {
-                    id: 0,
-                    result: Box::new(Err(format!("malformed bridge message: {error}"))),
-                };
-                if !send_bridge_message(&mut writer, &response) {
-                    break;
-                }
-                continue;
-            }
-        };
-        let response = match message {
-            BridgeMessage::Request { id, .. } => BridgeMessage::Response {
-                id,
-                result: Box::new(
-                    latest_envelope(&state).ok_or_else(|| "no snapshot harvested yet".to_owned()),
-                ),
-            },
-            BridgeMessage::Command { id, command } => {
-                let receiver = commands.enqueue(command);
-                let outcome = match receiver.recv_timeout(BRIDGE_COMMAND_TIMEOUT) {
-                    Ok(outcome) => outcome,
-                    Err(mpsc::RecvTimeoutError::Timeout) => BridgeCommandOutcome {
-                        command,
-                        accepted: false,
-                        message: "timed out".to_owned(),
-                    },
-                    Err(mpsc::RecvTimeoutError::Disconnected) => BridgeCommandOutcome {
-                        command,
-                        accepted: false,
-                        message: "command executor unavailable".to_owned(),
-                    },
-                };
-                BridgeMessage::CommandResult { id, outcome }
-            }
-            BridgeMessage::Response { id, .. } | BridgeMessage::CommandResult { id, .. } => {
-                BridgeMessage::Response {
-                    id,
-                    result: Box::new(Err("unexpected message direction".to_owned())),
-                }
-            }
-        };
-        if !send_bridge_message(&mut writer, &response) {
-            break;
-        }
-    }
-}
-
-fn ensure_socket_parent_dir(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let existed = parent.exists();
-    std::fs::create_dir_all(parent)?;
-    if !existed {
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
-}
-
-fn prepare_socket_path(path: &Path) -> io::Result<()> {
-    ensure_socket_parent_dir(path)?;
-    match std::fs::metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => match UnixStream::connect(path) {
-            Ok(_) => Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "agent bridge socket already in use",
-            )),
-            Err(_) => {
-                std::fs::remove_file(path)?;
-                Ok(())
-            }
-        },
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "agent bridge socket path exists and is not a socket",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn remove_created_socket(path: &Path, identity: Option<(u64, u64)>) {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return;
-    };
-    if !metadata.file_type().is_socket() {
-        return;
-    }
-    if identity.is_some_and(|(device, inode)| metadata.dev() != device || metadata.ino() != inode) {
-        return;
-    }
-    let _ = std::fs::remove_file(path);
-}
-
 #[cfg(test)]
 mod tests {
+    use super::service::{read_frame, resolve_socket_path};
     use super::*;
     use crate::capture_protocol::{
         AcquisitionDiagnostics, DerivedMcapDiagnostics, Diagnostics, PreviewDiagnostics,
         RawEvidenceDiagnostics, RecordingDiagnostics, VisualizationDiagnostics,
     };
     use crate::piezo_graph::{PiezoBucket, PiezoSignalFrame, PiezoSignalStats};
+    use crate::process_supervisor::Supervisor;
+    use std::os::unix::fs::PermissionsExt;
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        path::PathBuf,
+        sync::Arc,
+        thread,
+        time::Duration,
+    };
 
     fn sample_diagnostics() -> Diagnostics {
         Diagnostics {
@@ -2318,6 +1956,32 @@ mod tests {
                 dropped_packets_available: false,
                 delivery_latency_ms: None,
                 driver_status_available: false,
+                representative_window: Some(
+                    crate::capture_protocol::RepresentativeEventWindowDiagnostics {
+                        bucket_duration_us: 200_000,
+                        window_duration_us: 400_000,
+                        total_events: 10,
+                        positive_events: 6,
+                        negative_events: 4,
+                        total_rate_hz: 25.0,
+                        positive_rate_hz: 15.0,
+                        negative_rate_hz: 10.0,
+                        buckets: vec![
+                            crate::capture_protocol::RepresentativeEventWindowBucketDiagnostics {
+                                start_us: 200_000,
+                                total_events: 5,
+                                positive_events: 3,
+                                negative_events: 2,
+                            },
+                            crate::capture_protocol::RepresentativeEventWindowBucketDiagnostics {
+                                start_us: 400_000,
+                                total_events: 5,
+                                positive_events: 3,
+                                negative_events: 2,
+                            },
+                        ],
+                    },
+                ),
             },
             recording: RecordingDiagnostics {
                 phase: Some(wire::RecordingPhase::Recording),
@@ -2456,6 +2120,7 @@ mod tests {
         );
         assert_eq!(absent.app.phase, BridgePhase::Idle);
         assert_eq!(absent.acquisition.sensor_clock_us, None);
+        assert_eq!(absent.acquisition.representative_window, None);
         assert!(!absent.acquisition.dropped_packets_available);
         assert!(!absent.acquisition.driver_status_available);
         assert_eq!(absent.recording.outcome, BridgeRecordingOutcome::Unknown);
@@ -2477,6 +2142,14 @@ mod tests {
         );
         assert_eq!(present.app.phase, BridgePhase::Running);
         assert_eq!(present.acquisition.sensor_clock_us, Some(123));
+        let window = present
+            .acquisition
+            .representative_window
+            .as_ref()
+            .expect("representative window DTO");
+        assert_eq!(window.window_duration_us, 400_000);
+        assert_eq!(window.total_events, 10);
+        assert_eq!(window.buckets.len(), 2);
         assert_eq!(
             present.recording.phase,
             Some(BridgeRecordingPhase::Recording)
@@ -2510,12 +2183,21 @@ mod tests {
 
     #[test]
     fn stale_computation_tracks_age_and_sequence() {
-        assert!(!compute_stale(1_000, 1_000, None, Some(Some(1))));
-        assert!(!compute_stale(3_000, 1_000, Some(Some(1)), Some(Some(2))));
-        assert!(compute_stale(3_001, 1_000, Some(Some(1)), Some(Some(2))));
-        assert!(compute_stale(1_010, 1_000, Some(Some(7)), Some(Some(7))));
-        assert!(compute_stale(1_010, 1_000, Some(None), Some(None)));
-        assert!(!compute_stale(1_010, 1_000, Some(Some(7)), Some(Some(8))));
+        let mut tracker = super::state::StaleTracker::default();
+        assert!(!tracker.is_stale(1_000, 1_000));
+        tracker.record_publish(Some(1));
+        assert!(!tracker.is_stale(1_000, 1_000));
+        tracker.record_publish(Some(2));
+        assert!(!tracker.is_stale(3_000, 1_000));
+        assert!(tracker.is_stale(3_001, 1_000));
+        tracker.record_publish(Some(2));
+        assert!(tracker.is_stale(1_010, 1_000));
+        tracker.record_publish(None);
+        tracker.record_publish(None);
+        assert!(tracker.is_stale(1_010, 1_000));
+        tracker.record_publish(Some(7));
+        tracker.record_publish(Some(8));
+        assert!(!tracker.is_stale(1_010, 1_000));
     }
 
     #[test]

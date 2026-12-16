@@ -1,3 +1,5 @@
+mod text_input_model;
+
 use crate::ui_design::{FONT_SIZE_REM, PRIMARY_CONTROL_MIN_HEIGHT_REM, Palette};
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
@@ -6,7 +8,7 @@ use gpui::{
     Window, actions, div, fill, point, prelude::*, px, relative, rems, rgb, size,
 };
 use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
+use text_input_model::TextBuffer;
 
 actions!(
     context_text_input,
@@ -89,120 +91,62 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-#[derive(Clone, Debug, Default)]
-struct TextBuffer {
-    text: String,
-    selection: Range<usize>,
-    reversed: bool,
-    marked: Option<Range<usize>>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerSelection {
+    Idle,
+    Extending,
 }
 
-impl TextBuffer {
-    fn cursor(&self) -> usize {
-        if self.reversed {
-            self.selection.start
-        } else {
-            self.selection.end
+impl PointerSelection {
+    fn is_extending(self) -> bool {
+        matches!(self, Self::Extending)
+    }
+}
+
+struct InputGeometry {
+    layout: Option<ShapedLine>,
+    bounds: Option<Bounds<Pixels>>,
+    horizontal_offset: Pixels,
+}
+
+impl InputGeometry {
+    fn new() -> Self {
+        Self {
+            layout: None,
+            bounds: None,
+            horizontal_offset: px(0.),
         }
     }
 
-    fn move_to(&mut self, offset: usize, extend: bool) {
-        if extend {
-            let anchor = if self.reversed {
-                self.selection.end
-            } else {
-                self.selection.start
-            };
-            self.selection = anchor.min(offset)..anchor.max(offset);
-            self.reversed = offset < anchor;
-        } else {
-            self.selection = offset..offset;
-            self.reversed = false;
+    fn mouse_index(&self, buffer: &TextBuffer, position: Point<Pixels>) -> usize {
+        let (Some(bounds), Some(layout)) = (self.bounds, &self.layout) else {
+            return 0;
+        };
+        if buffer.byte_len() == 0 {
+            return 0;
         }
+        let index = layout.closest_index_for_x(position.x - bounds.left() + self.horizontal_offset);
+        buffer.nearest_grapheme_boundary(index)
     }
 
-    fn previous(&self) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .rev()
-            .find_map(|(offset, _)| (offset < self.cursor()).then_some(offset))
-            .unwrap_or(0)
-    }
-
-    fn next(&self) -> usize {
-        self.text
-            .grapheme_indices(true)
-            .find_map(|(offset, _)| (offset > self.cursor()).then_some(offset))
-            .unwrap_or(self.text.len())
-    }
-
-    fn previous_word(&self) -> usize {
-        let cursor = self.cursor();
-        self.text[..cursor]
-            .split_word_bound_indices()
-            .rev()
-            .find_map(|(offset, segment)| {
-                (!segment.chars().all(char::is_whitespace)).then_some(offset)
-            })
-            .unwrap_or(0)
-    }
-
-    fn next_word(&self) -> usize {
-        let cursor = self.cursor();
-        self.text
-            .split_word_bound_indices()
-            .find_map(|(offset, segment)| {
-                let end = offset + segment.len();
-                (end > cursor && !segment.chars().all(char::is_whitespace)).then_some(end)
-            })
-            .unwrap_or(self.text.len())
-    }
-
-    fn from_utf16(text: &str, offset: usize) -> usize {
-        let mut count = 0;
-        for (byte, ch) in text.char_indices() {
-            if count >= offset {
-                return byte;
-            }
-            count += ch.len_utf16();
-        }
-        text.len()
-    }
-
-    fn range_from_utf16(&self, range: Range<usize>) -> Range<usize> {
-        let start = Self::from_utf16(&self.text, range.start);
-        start..Self::from_utf16(&self.text, range.end).max(start)
-    }
-
-    fn range_to_utf16(&self, range: Range<usize>) -> Range<usize> {
-        self.text[..range.start].encode_utf16().count()
-            ..self.text[..range.end].encode_utf16().count()
-    }
-
-    fn replace(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        marked_selection: Option<Option<Range<usize>>>,
-    ) {
-        let range = range
-            .map(|range| self.range_from_utf16(range))
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| self.selection.clone());
-        let text = text.replace(['\n', '\r', '\t'], " ");
-        self.text.replace_range(range.clone(), &text);
-        let end = range.start + text.len();
-        self.selection = end..end;
-        self.reversed = false;
-        self.marked = None;
-        if let Some(selection) = marked_selection {
-            self.marked = (!text.is_empty()).then_some(range.start..end);
-            if let Some(selection) = selection {
-                let start = Self::from_utf16(&text, selection.start);
-                let end = Self::from_utf16(&text, selection.end).max(start);
-                self.selection = range.start + start..range.start + end;
-            }
-        }
+    fn bounds_for_utf16_range(
+        &self,
+        buffer: &TextBuffer,
+        range: Range<usize>,
+    ) -> Option<Bounds<Pixels>> {
+        let layout = self.layout.as_ref()?;
+        let bounds = self.bounds?;
+        let range = buffer.byte_range_from_utf16(range);
+        Some(Bounds::from_corners(
+            point(
+                bounds.left() + layout.x_for_index(range.start) - self.horizontal_offset,
+                bounds.top(),
+            ),
+            point(
+                bounds.left() + layout.x_for_index(range.end) - self.horizontal_offset,
+                bounds.bottom(),
+            ),
+        ))
     }
 }
 
@@ -212,10 +156,8 @@ pub struct ContextTextInput {
     buffer: TextBuffer,
     read_only: bool,
     error: Option<SharedString>,
-    layout: Option<ShapedLine>,
-    bounds: Option<Bounds<Pixels>>,
-    horizontal_offset: Pixels,
-    selecting: bool,
+    geometry: InputGeometry,
+    pointer_selection: PointerSelection,
 }
 
 impl ContextTextInput {
@@ -223,22 +165,16 @@ impl ContextTextInput {
         Self {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             label: label.into(),
-            buffer: TextBuffer {
-                selection: text.len()..text.len(),
-                text,
-                ..Default::default()
-            },
+            buffer: TextBuffer::new(text),
             read_only: false,
             error: None,
-            layout: None,
-            bounds: None,
-            horizontal_offset: px(0.),
-            selecting: false,
+            geometry: InputGeometry::new(),
+            pointer_selection: PointerSelection::Idle,
         }
     }
 
     pub fn text(&self) -> &str {
-        &self.buffer.text
+        self.buffer.text()
     }
 
     pub fn has_error(&self) -> bool {
@@ -246,7 +182,7 @@ impl ContextTextInput {
     }
 
     pub fn is_composing(&self) -> bool {
-        self.buffer.marked.is_some()
+        self.buffer.is_composing()
     }
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<'_, Self>) {
@@ -255,7 +191,7 @@ impl ContextTextInput {
         }
         self.read_only = read_only;
         if read_only {
-            self.buffer.marked = None;
+            self.buffer.unmark();
         }
         cx.notify();
     }
@@ -267,25 +203,18 @@ impl ContextTextInput {
 
     #[cfg(test)]
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<'_, Self>) {
-        let text = text.into();
-        let end = text.len();
-        self.buffer.text = text;
-        self.buffer.selection = end..end;
-        self.buffer.marked = None;
+        self.buffer.set_text(text.into());
         cx.notify();
     }
 
     pub fn select_range(&mut self, range: Range<usize>, cx: &mut Context<'_, Self>) {
-        let start = range.start.min(self.buffer.text.len());
-        let end = range.end.min(self.buffer.text.len()).max(start);
-        self.buffer.selection = start..end;
-        self.buffer.reversed = false;
+        self.buffer.select_range(range);
         cx.notify();
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<'_, Self>) {
         if !self.read_only {
-            cx.emit(ContextTextInputEvent::Submit(self.buffer.text.clone()));
+            cx.emit(ContextTextInputEvent::Submit(self.buffer.text().to_owned()));
         }
     }
 
@@ -294,47 +223,37 @@ impl ContextTextInput {
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<'_, Self>) {
-        let offset = if self.buffer.selection.is_empty() {
-            self.buffer.previous()
-        } else {
-            self.buffer.selection.start
-        };
-        self.buffer.move_to(offset, false);
+        self.buffer.move_left();
         cx.notify();
     }
 
     fn right(&mut self, _: &Right, _: &mut Window, cx: &mut Context<'_, Self>) {
-        let offset = if self.buffer.selection.is_empty() {
-            self.buffer.next()
-        } else {
-            self.buffer.selection.end
-        };
-        self.buffer.move_to(offset, false);
+        self.buffer.move_right();
         cx.notify();
     }
 
     fn word_left(&mut self, _: &WordLeft, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(self.buffer.previous_word(), false);
+        self.buffer.move_word_left();
         cx.notify();
     }
 
     fn word_right(&mut self, _: &WordRight, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(self.buffer.next_word(), false);
+        self.buffer.move_word_right();
         cx.notify();
     }
 
     fn select_left(&mut self, _: &SelectLeft, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(self.buffer.previous(), true);
+        self.buffer.select_left();
         cx.notify();
     }
 
     fn select_right(&mut self, _: &SelectRight, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(self.buffer.next(), true);
+        self.buffer.select_right();
         cx.notify();
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(self.buffer.previous_word(), true);
+        self.buffer.select_word_left();
         cx.notify();
     }
 
@@ -344,109 +263,97 @@ impl ContextTextInput {
         _: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.buffer.move_to(self.buffer.next_word(), true);
+        self.buffer.select_word_right();
         cx.notify();
     }
 
     fn select_home(&mut self, _: &SelectHome, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(0, true);
+        self.buffer.select_home();
         cx.notify();
     }
 
     fn select_end(&mut self, _: &SelectEnd, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(self.buffer.text.len(), true);
+        self.buffer.select_end();
         cx.notify();
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(0, false);
-        self.buffer.move_to(self.buffer.text.len(), true);
+        self.buffer.select_all();
         cx.notify();
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(0, false);
+        self.buffer.home();
         cx.notify();
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.move_to(self.buffer.text.len(), false);
+        self.buffer.end();
         cx.notify();
     }
 
-    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<'_, Self>) {
         if self.read_only {
             return;
         }
-        if self.buffer.selection.is_empty() {
-            self.buffer.move_to(self.buffer.previous(), true);
-        }
-        self.replace_text_in_range(None, "", window, cx);
+        self.buffer.backspace();
+        self.error = None;
+        cx.notify();
     }
 
-    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<'_, Self>) {
         if self.read_only {
             return;
         }
-        if self.buffer.selection.is_empty() {
-            self.buffer.move_to(self.buffer.next(), true);
-        }
-        self.replace_text_in_range(None, "", window, cx);
+        self.buffer.delete();
+        self.error = None;
+        cx.notify();
     }
 
     fn delete_word_backward(
         &mut self,
         _: &DeleteWordBackward,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.read_only {
             return;
         }
-        if self.buffer.selection.is_empty() {
-            self.buffer.move_to(self.buffer.previous_word(), true);
-        }
-        self.replace_text_in_range(None, "", window, cx);
+        self.buffer.delete_word_backward();
+        self.error = None;
+        cx.notify();
     }
 
     fn delete_word_forward(
         &mut self,
         _: &DeleteWordForward,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.read_only {
             return;
         }
-        if self.buffer.selection.is_empty() {
-            self.buffer.move_to(self.buffer.next_word(), true);
-        }
-        self.replace_text_in_range(None, "", window, cx);
+        self.buffer.delete_word_forward();
+        self.error = None;
+        cx.notify();
     }
 
-    fn delete_to_start(
-        &mut self,
-        _: &DeleteToStart,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
+    fn delete_to_start(&mut self, _: &DeleteToStart, _: &mut Window, cx: &mut Context<'_, Self>) {
         if self.read_only {
             return;
         }
-        if self.buffer.selection.is_empty() {
-            self.buffer.move_to(0, true);
-        }
-        self.replace_text_in_range(None, "", window, cx);
+        self.buffer.delete_to_start();
+        self.error = None;
+        cx.notify();
     }
 
-    fn delete_to_end(&mut self, _: &DeleteToEnd, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn delete_to_end(&mut self, _: &DeleteToEnd, _: &mut Window, cx: &mut Context<'_, Self>) {
         if self.read_only {
             return;
         }
-        if self.buffer.selection.is_empty() {
-            self.buffer.move_to(self.buffer.text.len(), true);
-        }
-        self.replace_text_in_range(None, "", window, cx);
+        self.buffer.delete_to_end();
+        self.error = None;
+        cx.notify();
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -456,35 +363,20 @@ impl ContextTextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<'_, Self>) {
-        if !self.buffer.selection.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.buffer.text[self.buffer.selection.clone()].into(),
-            ));
+        if let Some(text) = self.buffer.selected_text().map(str::to_owned) {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.copy(&Copy, window, cx);
-        if !self.buffer.selection.is_empty() {
+        if self.buffer.has_selection() {
             self.replace_text_in_range(None, "", window, cx);
         }
     }
 
     fn mouse_index(&self, position: Point<Pixels>) -> usize {
-        let (Some(bounds), Some(layout)) = (self.bounds, &self.layout) else {
-            return 0;
-        };
-        if self.buffer.text.is_empty() {
-            return 0;
-        }
-        let index = layout.closest_index_for_x(position.x - bounds.left() + self.horizontal_offset);
-        self.buffer
-            .text
-            .grapheme_indices(true)
-            .map(|(offset, _)| offset)
-            .chain(std::iter::once(self.buffer.text.len()))
-            .min_by_key(|offset| offset.abs_diff(index))
-            .unwrap_or(0)
+        self.geometry.mouse_index(&self.buffer, position)
     }
 }
 
@@ -502,9 +394,9 @@ impl EntityInputHandler for ContextTextInput {
         _: &mut Window,
         _: &mut Context<'_, Self>,
     ) -> Option<String> {
-        let range = self.buffer.range_from_utf16(range);
-        *actual = Some(self.buffer.range_to_utf16(range.clone()));
-        Some(self.buffer.text[range].into())
+        let range = self.buffer.byte_range_from_utf16(range);
+        *actual = Some(self.buffer.utf16_range_from_bytes(range.clone()));
+        Some(self.buffer.text()[range].to_owned())
     }
 
     fn selected_text_range(
@@ -516,21 +408,19 @@ impl EntityInputHandler for ContextTextInput {
         if self.read_only && !ignore_disabled {
             return None;
         }
+        let selection = self.buffer.utf16_selection();
         Some(UTF16Selection {
-            range: self.buffer.range_to_utf16(self.buffer.selection.clone()),
-            reversed: self.buffer.reversed,
+            range: selection.range,
+            reversed: selection.reversed,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<'_, Self>) -> Option<Range<usize>> {
-        self.buffer
-            .marked
-            .clone()
-            .map(|range| self.buffer.range_to_utf16(range))
+        self.buffer.marked_utf16_range()
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) {
-        self.buffer.marked = None;
+        self.buffer.unmark();
         cx.notify();
     }
 
@@ -544,7 +434,7 @@ impl EntityInputHandler for ContextTextInput {
         if self.read_only {
             return;
         }
-        self.buffer.replace(range, text, None);
+        self.buffer.replace_text_utf16(range, text);
         self.error = None;
         cx.notify();
     }
@@ -560,7 +450,8 @@ impl EntityInputHandler for ContextTextInput {
         if self.read_only {
             return;
         }
-        self.buffer.replace(range, text, Some(selection));
+        self.buffer
+            .replace_and_mark_text_utf16(range, text, selection);
         self.error = None;
         cx.notify();
     }
@@ -572,19 +463,7 @@ impl EntityInputHandler for ContextTextInput {
         _: &mut Window,
         _: &mut Context<'_, Self>,
     ) -> Option<Bounds<Pixels>> {
-        let layout = self.layout.as_ref()?;
-        let bounds = self.bounds?;
-        let range = self.buffer.range_from_utf16(range);
-        Some(Bounds::from_corners(
-            point(
-                bounds.left() + layout.x_for_index(range.start) - self.horizontal_offset,
-                bounds.top(),
-            ),
-            point(
-                bounds.left() + layout.x_for_index(range.end) - self.horizontal_offset,
-                bounds.bottom(),
-            ),
-        ))
+        self.geometry.bounds_for_utf16_range(&self.buffer, range)
     }
 
     fn character_index_for_point(
@@ -594,12 +473,32 @@ impl EntityInputHandler for ContextTextInput {
         _: &mut Context<'_, Self>,
     ) -> Option<usize> {
         let index = self.mouse_index(position);
-        Some(self.buffer.text[..index].encode_utf16().count())
+        Some(self.buffer.utf16_prefix_len(index))
     }
 }
 
 struct InputText {
     input: Entity<ContextTextInput>,
+}
+
+impl InputText {
+    fn defer_geometry_update(
+        &self,
+        bounds: Bounds<Pixels>,
+        line: ShapedLine,
+        offset: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let input = self.input.clone();
+        window.defer(cx, move |_window, cx| {
+            input.update(cx, |input, _| {
+                input.geometry.layout = Some(line);
+                input.geometry.bounds = Some(bounds);
+                input.geometry.horizontal_offset = offset;
+            });
+        });
+    }
 }
 
 struct InputPaint {
@@ -644,24 +543,25 @@ impl Element for InputText {
         cx: &mut App,
     ) -> InputPaint {
         let input = self.input.read(cx);
+        let buffer = &input.buffer;
         let palette = Palette::for_appearance(window.appearance());
         let style = window.text_style();
         let run = TextRun {
-            len: input.buffer.text.len(),
+            len: buffer.byte_len(),
             font: style.font(),
             color: rgb(palette.text).into(),
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked) = &input.buffer.marked {
+        let runs = if let Some(marked) = buffer.marked_range() {
             vec![
                 TextRun {
                     len: marked.start,
                     ..run.clone()
                 },
                 TextRun {
-                    len: marked.len(),
+                    len: marked.end - marked.start,
                     underline: Some(UnderlineStyle {
                         color: Some(run.color),
                         thickness: px(1.),
@@ -681,27 +581,29 @@ impl Element for InputText {
             vec![run]
         };
         let line = window.text_system().shape_line(
-            input.buffer.text.clone().into(),
+            buffer.text().to_owned().into(),
             style.font_size.to_pixels(window.rem_size()),
             &runs,
             None,
         );
-        let caret_x = line.x_for_index(input.buffer.cursor());
+        let caret_x = line.x_for_index(buffer.cursor());
         let available = (bounds.size.width - px(3.)).max(px(0.));
         let offset = input
+            .geometry
             .horizontal_offset
             .max(caret_x - available)
             .min(caret_x)
             .max(px(0.));
         let origin = point(bounds.left() - offset, bounds.top());
-        let selection = (!input.buffer.selection.is_empty()).then(|| {
+        let selection_range = buffer.selection_range();
+        let selection = buffer.has_selection().then(|| {
             Bounds::from_corners(
                 point(
-                    origin.x + line.x_for_index(input.buffer.selection.start),
+                    origin.x + line.x_for_index(selection_range.start),
                     bounds.top(),
                 ),
                 point(
-                    origin.x + line.x_for_index(input.buffer.selection.end),
+                    origin.x + line.x_for_index(selection_range.end),
                     bounds.bottom(),
                 ),
             )
@@ -755,11 +657,7 @@ impl Element for InputText {
                 window.paint_quad(fill(state.caret, rgb(state.palette.accent)));
             }
         });
-        self.input.update(cx, |input, _| {
-            input.layout = Some(state.line.clone());
-            input.bounds = Some(bounds);
-            input.horizontal_offset = state.offset;
-        });
+        self.defer_geometry_update(bounds, state.line.clone(), state.offset, window, cx);
     }
 }
 
@@ -773,13 +671,13 @@ impl Render for ContextTextInput {
             .key_context("ContextTextInput")
             .role(gpui::Role::TextInput)
             .aria_label(self.label.clone())
-            .aria_value(self.buffer.text.clone())
+            .aria_value(self.buffer.text().to_owned())
             .on_a11y_action(gpui::AccessibleAction::SetValue, {
                 let input = cx.entity();
                 move |data, window, cx| {
                     if let Some(gpui::accesskit::ActionData::Value(text)) = data {
                         input.update(cx, |input, cx| {
-                            let end = input.buffer.text.encode_utf16().count();
+                            let end = input.buffer.utf16_len();
                             input.replace_text_in_range(Some(0..end), text, window, cx);
                         });
                     }
@@ -843,25 +741,26 @@ impl Render for ContextTextInput {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    this.selecting = true;
-                    this.buffer
-                        .move_to(this.mouse_index(event.position), event.modifiers.shift);
+                    this.pointer_selection = PointerSelection::Extending;
+                    let offset = this.mouse_index(event.position);
+                    this.buffer.move_to(offset, event.modifiers.shift);
                     cx.notify();
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                if this.selecting {
-                    this.buffer.move_to(this.mouse_index(event.position), true);
+                if this.pointer_selection.is_extending() {
+                    let offset = this.mouse_index(event.position);
+                    this.buffer.move_to(offset, true);
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
+                cx.listener(|this, _, _, _| this.pointer_selection = PointerSelection::Idle),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.selecting = false),
+                cx.listener(|this, _, _, _| this.pointer_selection = PointerSelection::Idle),
             )
             .child(InputText { input: cx.entity() })
     }
@@ -870,24 +769,6 @@ impl Render for ContextTextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn composition_uses_replacement_relative_utf16_ranges() {
-        let mut buffer = TextBuffer {
-            text: "A🧪B".into(),
-            selection: 5..5,
-            ..Default::default()
-        };
-        buffer.replace(Some(1..3), "に🧪", Some(Some(1..3)));
-        assert_eq!(buffer.text, "Aに🧪B");
-        assert_eq!(buffer.marked, Some(1..8));
-        assert_eq!(buffer.selection, 4..8);
-        assert_eq!(buffer.range_to_utf16(buffer.selection.clone()), 2..4);
-        buffer.replace(None, "日本", None);
-        assert_eq!(buffer.text, "A日本B");
-        assert_eq!(buffer.selection, 7..7);
-        assert_eq!(buffer.marked, None);
-    }
 
     #[test]
     fn selection_text_and_focus_tokens_meet_contrast_in_both_themes() {
@@ -920,22 +801,6 @@ mod tests {
             assert!(contrast(palette.accent, palette.surface) >= 3.);
             assert!(contrast(palette.control_border, palette.inset) >= 3.);
         }
-    }
-
-    #[test]
-    fn navigation_keeps_combining_marks_and_emoji_sequences_together() {
-        let text = "e\u{301}👩🏽‍🔬".to_string();
-        let mut buffer = TextBuffer {
-            selection: text.len()..text.len(),
-            text,
-            ..Default::default()
-        };
-        buffer.move_to(buffer.previous(), true);
-        buffer.replace(None, "", None);
-        assert_eq!(buffer.text, "e\u{301}");
-        buffer.move_to(buffer.previous(), true);
-        buffer.replace(None, "", None);
-        assert_eq!(buffer.text, "");
     }
 
     #[gpui::test]
