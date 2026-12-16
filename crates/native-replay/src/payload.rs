@@ -26,11 +26,7 @@ pub(crate) fn decode_event_payload(
             "invalid EVB1 event payload header".to_owned(),
         ));
     }
-    let count = u32::from_le_bytes(
-        data[4..8]
-            .try_into()
-            .expect("four-byte event payload count"),
-    );
+    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     let count = usize::try_from(count).map_err(|error| {
         NativeReplayError::InvalidSource(format!("event payload count is invalid: {error}"))
     })?;
@@ -51,11 +47,9 @@ pub(crate) fn decode_event_payload(
             data.len()
         )));
     }
-    let base_us = u64::from_le_bytes(
-        data[8..16]
-            .try_into()
-            .expect("eight-byte event timestamp base"),
-    );
+    let base_us = u64::from_le_bytes([
+        data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+    ]);
     if count == 0 {
         if base_us != 0 {
             return Err(NativeReplayError::InvalidSource(
@@ -71,16 +65,12 @@ pub(crate) fn decode_event_payload(
         ));
     }
     let mut previous_delta = 0_u32;
-    let mut first_delta = 0_u32;
-    let mut last_delta = 0_u32;
+    let mut first_us = None;
+    let mut last_us = 0_u64;
     for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
-        let delta = u32::from_le_bytes(
-            record[0..4]
-                .try_into()
-                .expect("four-byte event timestamp delta"),
-        );
-        let x = u16::from_le_bytes(record[4..6].try_into().expect("two-byte event x"));
-        let y = u16::from_le_bytes(record[6..8].try_into().expect("two-byte event y"));
+        let delta = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
+        let x = u16::from_le_bytes([record[4], record[5]]);
+        let y = u16::from_le_bytes([record[6], record[7]]);
         let polarity = record[8];
         let padding = record[9];
         if polarity > 1 || padding != 0 {
@@ -99,23 +89,25 @@ pub(crate) fn decode_event_payload(
                 "EVB1 event timestamps regress within a batch".to_owned(),
             ));
         }
-        if ordinal == 0 {
-            first_delta = delta;
-        }
+        let timestamp_us = base_us.checked_add(u64::from(delta)).ok_or_else(|| {
+            NativeReplayError::InvalidSource(
+                "EVB1 absolute sensor timestamp exceeds uint64 microseconds".to_owned(),
+            )
+        })?;
         previous_delta = delta;
-        last_delta = delta;
+        if first_us.is_none() {
+            first_us = Some(timestamp_us);
+        }
+        last_us = timestamp_us;
         push(NativeEvent {
-            t_us: base_us + u64::from(delta),
+            t_us: timestamp_us,
             x,
             y,
             on: polarity == 1,
         });
     }
-    let first_us = base_us + u64::from(first_delta);
-    let last_us = base_us.checked_add(u64::from(last_delta)).ok_or_else(|| {
-        NativeReplayError::InvalidSource(
-            "EVB1 absolute sensor timestamp exceeds uint64 microseconds".to_owned(),
-        )
+    let first_us = first_us.ok_or_else(|| {
+        NativeReplayError::InvalidSource("EVB1 nonempty batch has no timestamps".to_owned())
     })?;
     Ok(Some(EventPayloadSummary {
         count: count as u64,
@@ -133,11 +125,7 @@ pub(crate) fn decode_trigger_payload(
             "invalid TRG1 trigger payload header".to_owned(),
         ));
     }
-    let count = u32::from_le_bytes(
-        data[4..8]
-            .try_into()
-            .expect("four-byte trigger payload count"),
-    );
+    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     let count = usize::try_from(count).map_err(|error| {
         NativeReplayError::InvalidSource(format!("trigger payload count is invalid: {error}"))
     })?;
@@ -171,11 +159,9 @@ pub(crate) fn decode_trigger_payload(
     let mut first_us = 0_u64;
     let mut last_us = 0_u64;
     for (ordinal, record) in records.as_chunks::<10>().0.iter().enumerate() {
-        let timestamp_us = u64::from_le_bytes(
-            record[0..8]
-                .try_into()
-                .expect("eight-byte trigger timestamp"),
-        );
+        let timestamp_us = u64::from_le_bytes([
+            record[0], record[1], record[2], record[3], record[4], record[5], record[6], record[7],
+        ]);
         let id = record[8];
         let rising = record[9];
         if rising > 1 {
@@ -212,7 +198,7 @@ pub(crate) fn validate_rate_payload(data: &[u8]) -> NativeReplayResult<()> {
             "invalid RTE1 rate payload header".to_owned(),
         ));
     }
-    let count = u32::from_le_bytes(data[4..8].try_into().expect("four-byte rate payload count"));
+    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     let count = usize::try_from(count).map_err(|error| {
         NativeReplayError::InvalidSource(format!("rate payload count is invalid: {error}"))
     })?;
@@ -235,11 +221,12 @@ pub(crate) fn validate_rate_payload(data: &[u8]) -> NativeReplayResult<()> {
     }
     for record in data[8..].as_chunks::<24>().0 {
         for offset in [8, 12, 16, 20] {
-            let value = f32::from_le_bytes(
-                record[offset..offset + 4]
-                    .try_into()
-                    .expect("four-byte rate value"),
-            );
+            let value = f32::from_le_bytes([
+                record[offset],
+                record[offset + 1],
+                record[offset + 2],
+                record[offset + 3],
+            ]);
             if !value.is_finite() || value < 0.0 {
                 return Err(NativeReplayError::InvalidSource(
                     "RTE1 rate contains an invalid value".to_owned(),
@@ -259,8 +246,8 @@ pub(crate) fn validate_frame_payload(
             "invalid FRM1 frame payload header".to_owned(),
         ));
     }
-    let width = u16::from_le_bytes(data[12..14].try_into().expect("two-byte frame width"));
-    let height = u16::from_le_bytes(data[14..16].try_into().expect("two-byte frame height"));
+    let width = u16::from_le_bytes([data[12], data[13]]);
+    let height = u16::from_le_bytes([data[14], data[15]]);
     if width == 0
         || height == 0
         || u32::from(width) > geometry.width
@@ -284,4 +271,53 @@ pub(crate) fn validate_frame_payload(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overflowing_event_payload(base_us: u64, delta: u32) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(26);
+        payload.extend_from_slice(b"EVB1");
+        payload.extend_from_slice(&1_u32.to_le_bytes());
+        payload.extend_from_slice(&base_us.to_le_bytes());
+        payload.extend_from_slice(&delta.to_le_bytes());
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.push(0);
+        payload.push(0);
+        payload
+    }
+
+    #[test]
+    fn event_payload_rejects_overflowing_timestamp_without_wrapping() {
+        let payload = overflowing_event_payload(u64::MAX, 1);
+        let error = decode_event_payload(
+            &payload,
+            SensorGeometry {
+                width: 8,
+                height: 8,
+            },
+            |_| {},
+        )
+        .expect_err("overflow must be rejected");
+        assert!(matches!(error, NativeReplayError::InvalidSource(_)));
+        assert!(error.to_string().contains("uint64"))
+    }
+
+    #[test]
+    fn event_payload_rejects_overflow_at_first_record() {
+        let payload = overflowing_event_payload(u64::MAX, 7);
+        let error = decode_event_payload(
+            &payload,
+            SensorGeometry {
+                width: 8,
+                height: 8,
+            },
+            |_| {},
+        )
+        .expect_err("overflow must be rejected");
+        assert!(matches!(error, NativeReplayError::InvalidSource(_)));
+    }
 }

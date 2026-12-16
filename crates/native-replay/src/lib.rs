@@ -1,12 +1,13 @@
 mod catalog;
 pub mod fixture;
 mod index;
+mod mapped;
 mod payload;
 mod reader;
 mod source;
 
 use std::{
-    fmt, io,
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -16,7 +17,7 @@ use native_stream_types::mcap_contract::{
 };
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch};
 
-pub use reader::{NativeReplayReader, read_piezo_samples};
+pub use reader::{NativeReplayReader, read_piezo_samples, read_piezo_samples_with_options};
 pub use source::SourceIdentity;
 
 pub const EVENT_TOPIC: &str = EVENT_CHANNEL.topic;
@@ -49,7 +50,7 @@ pub(crate) const DEFAULT_MAX_PARTIAL_STEP_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Debug)]
 pub enum NativeReplayError {
     Io(io::Error),
-    Mcap(String),
+    Mcap(mcap::McapError),
     InvalidSource(String),
     UnsupportedLayout(String),
     SourceChanged,
@@ -58,8 +59,8 @@ pub enum NativeReplayError {
     Cancelled,
 }
 
-impl fmt::Display for NativeReplayError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for NativeReplayError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "{error}"),
             Self::Mcap(error) => write!(formatter, "MCAP error: {error}"),
@@ -75,7 +76,20 @@ impl fmt::Display for NativeReplayError {
     }
 }
 
-impl std::error::Error for NativeReplayError {}
+impl std::error::Error for NativeReplayError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Mcap(error) => Some(error),
+            Self::InvalidSource(_)
+            | Self::UnsupportedLayout(_)
+            | Self::SourceChanged
+            | Self::LimitExceeded(_)
+            | Self::InvalidOption(_)
+            | Self::Cancelled => None,
+        }
+    }
+}
 
 impl From<io::Error> for NativeReplayError {
     fn from(error: io::Error) -> Self {
@@ -85,7 +99,7 @@ impl From<io::Error> for NativeReplayError {
 
 impl From<mcap::McapError> for NativeReplayError {
     fn from(error: mcap::McapError) -> Self {
-        Self::Mcap(error.to_string())
+        Self::Mcap(error)
     }
 }
 
@@ -189,26 +203,118 @@ pub enum ReplayIndexPhase {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaySensorIndexState {
+    Pending,
+    Complete,
+}
+
+impl ReplaySensorIndexState {
+    pub fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReplayIndexState {
-    pub phase: ReplayIndexPhase,
-    pub chunks_indexed: usize,
+pub struct ReplayIndexMetrics {
     pub chunks_total: usize,
+    pub chunks_indexed: usize,
     pub messages_indexed: u64,
     pub events_indexed: u64,
     pub triggers_indexed: u64,
-    pub sensor_index_complete: bool,
-    pub activity_complete: bool,
-    pub failure: Option<String>,
+    pub sensor_index: ReplaySensorIndexState,
+}
+
+impl ReplayIndexMetrics {
+    pub fn pending(chunks_total: usize) -> Self {
+        Self {
+            chunks_total,
+            chunks_indexed: 0,
+            messages_indexed: 0,
+            events_indexed: 0,
+            triggers_indexed: 0,
+            sensor_index: ReplaySensorIndexState::Pending,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplayIndexState {
+    Pending(ReplayIndexMetrics),
+    Indexing(ReplayIndexMetrics),
+    Complete(ReplayIndexMetrics),
+    Failed {
+        metrics: ReplayIndexMetrics,
+        failure: String,
+    },
+    Cancelled {
+        metrics: ReplayIndexMetrics,
+        failure: String,
+    },
 }
 
 impl ReplayIndexState {
+    pub fn metrics(&self) -> &ReplayIndexMetrics {
+        match self {
+            Self::Pending(metrics)
+            | Self::Indexing(metrics)
+            | Self::Complete(metrics)
+            | Self::Failed { metrics, .. }
+            | Self::Cancelled { metrics, .. } => metrics,
+        }
+    }
+
+    pub fn phase(&self) -> ReplayIndexPhase {
+        match self {
+            Self::Pending(_) => ReplayIndexPhase::Pending,
+            Self::Indexing(_) => ReplayIndexPhase::Indexing,
+            Self::Complete(_) => ReplayIndexPhase::Complete,
+            Self::Failed { .. } => ReplayIndexPhase::Failed,
+            Self::Cancelled { .. } => ReplayIndexPhase::Cancelled,
+        }
+    }
+
+    pub fn chunks_total(&self) -> usize {
+        self.metrics().chunks_total
+    }
+
+    pub fn chunks_indexed(&self) -> usize {
+        self.metrics().chunks_indexed
+    }
+
+    pub fn messages_indexed(&self) -> u64 {
+        self.metrics().messages_indexed
+    }
+
+    pub fn events_indexed(&self) -> u64 {
+        self.metrics().events_indexed
+    }
+
+    pub fn triggers_indexed(&self) -> u64 {
+        self.metrics().triggers_indexed
+    }
+
+    pub fn sensor_index_complete(&self) -> bool {
+        self.metrics().sensor_index.is_complete()
+    }
+
+    pub fn activity_complete(&self) -> bool {
+        self.is_complete()
+    }
+
+    pub fn failure(&self) -> Option<&str> {
+        match self {
+            Self::Failed { failure, .. } | Self::Cancelled { failure, .. } => Some(failure),
+            Self::Pending(_) | Self::Indexing(_) | Self::Complete(_) => None,
+        }
+    }
+
     pub fn is_complete(&self) -> bool {
-        self.phase == ReplayIndexPhase::Complete
+        matches!(self, Self::Complete(_))
     }
 
     pub fn is_failed(&self) -> bool {
-        self.phase == ReplayIndexPhase::Failed
+        matches!(self, Self::Failed { .. })
     }
 
     pub fn counts_complete(&self) -> bool {
@@ -299,4 +405,17 @@ pub fn read_all_batches(
         consume(&batch)?;
     }
     Ok(reader.counters())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcap_error_keeps_its_source() {
+        let mcap_error = mcap::read::footer(&[]).expect_err("empty MCAP has no footer");
+        let error = NativeReplayError::from(mcap_error);
+        assert!(matches!(error, NativeReplayError::Mcap(_)));
+        assert!(std::error::Error::source(&error).is_some());
+    }
 }

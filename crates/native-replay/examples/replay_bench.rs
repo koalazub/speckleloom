@@ -60,14 +60,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         .input
         .clone()
         .or_else(|| fixture_path.clone())
-        .expect("input or fixture path");
+        .ok_or("input or fixture path is missing")?;
     let options = ReplayOptions {
         max_events_per_batch: arguments.max_events_per_batch,
         ..ReplayOptions::default()
     };
     let mut reader = NativeReplayReader::open_with_options(&input, options)?;
     let info = reader.info().clone();
-    let initial_index_phase = format!("{:?}", info.index_state.phase);
+    let initial_index_phase = format!("{:?}", info.index_state.phase());
     let mut batch = NativeBatch {
         events: Vec::new(),
         triggers: Vec::new(),

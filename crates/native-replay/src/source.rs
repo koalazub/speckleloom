@@ -3,15 +3,14 @@ use std::{
     fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use mcap::{
     read::{footer, metadata as read_metadata_record},
     sans_io::{LinearReadEvent, LinearReader as SansIoLinearReader, LinearReaderOptions},
 };
-use memmap2::Mmap;
 
+use crate::mapped::SharedMapping;
 use crate::{
     EVENT_SCHEMA, EVENT_SCHEMA_NAME, EVENT_TOPIC, FRAME_SCHEMA, FRAME_SCHEMA_NAME, FRAME_TOPIC,
     MESSAGE_ENCODING, NativeReplayError, NativeReplayResult, PIEZO_SCHEMA, PIEZO_SCHEMA_NAME,
@@ -69,6 +68,35 @@ fn unix_ns(seconds: i64, nanos: i64) -> NativeReplayResult<u64> {
         })
 }
 
+pub(crate) fn validate_file_crcs(bytes: &[u8]) -> NativeReplayResult<()> {
+    let options = LinearReaderOptions::default()
+        .with_emit_chunks(true)
+        .with_validate_data_section_crc(true)
+        .with_validate_summary_section_crc(true)
+        .with_record_length_limit(bytes.len());
+    let mut reader = SansIoLinearReader::new_with_options(options);
+    let mut cursor = 0_usize;
+    while let Some(event) = reader.next_event() {
+        match event? {
+            LinearReadEvent::ReadRequest(hint) => {
+                let available = bytes.len().saturating_sub(cursor);
+                let take = hint.min(available);
+                if take == 0 {
+                    reader.notify_read(0);
+                    continue;
+                }
+                reader
+                    .insert(take)
+                    .copy_from_slice(&bytes[cursor..cursor + take]);
+                cursor += take;
+                reader.notify_read(take);
+            }
+            LinearReadEvent::Record { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn visit_records(
     data: &[u8],
     mut visit: impl FnMut(mcap::records::Record<'_>) -> NativeReplayResult<()>,
@@ -106,7 +134,7 @@ pub(crate) fn visit_records(
 
 pub(crate) struct SourceFile {
     path: PathBuf,
-    mmap: Arc<Mmap>,
+    mmap: SharedMapping,
     identity: SourceIdentity,
 }
 
@@ -115,12 +143,7 @@ impl SourceFile {
         let file = File::open(path)?;
         let metadata = file.metadata()?;
         let identity = SourceIdentity::from_metadata(&metadata)?;
-        let mmap = Arc::new(unsafe { Mmap::map(&file)? });
-        if mmap.len() as u64 != identity.size {
-            return Err(NativeReplayError::InvalidSource(
-                "memory-mapped length disagrees with file metadata".to_owned(),
-            ));
-        }
+        let mmap = SharedMapping::map_checked(&file, identity.size)?;
         let source = Self {
             path: path.to_path_buf(),
             mmap,
@@ -130,8 +153,8 @@ impl SourceFile {
         Ok(source)
     }
 
-    pub(crate) fn shared_bytes(&self) -> Arc<Mmap> {
-        Arc::clone(&self.mmap)
+    pub(crate) fn shared_bytes(&self) -> SharedMapping {
+        self.mmap.clone()
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -139,7 +162,7 @@ impl SourceFile {
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.mmap
+        self.mmap.bytes()
     }
 
     pub(crate) fn identity(&self) -> SourceIdentity {
@@ -207,6 +230,16 @@ pub(crate) fn expected_schema(topic: &str) -> Option<(&'static str, &'static [u8
     }
 }
 
+const LEGACY_PIEZO_SCHEMA: &[u8] =
+    b"PZO1:t_start_device_us:u64,host_start_mono_ns:u64,count:u32;dt_us:u32,raw:u16,host_dt_us:u32";
+
+fn accepted_schema_data(name: &str) -> Option<&'static [u8]> {
+    match name {
+        PIEZO_SCHEMA_NAME => Some(LEGACY_PIEZO_SCHEMA),
+        _ => None,
+    }
+}
+
 pub(crate) fn validate_schema(signature: &SchemaSignature) -> NativeReplayResult<()> {
     let Some((expected_name, expected_data)) = topic_for_schema(signature) else {
         return Err(NativeReplayError::InvalidSource(format!(
@@ -226,9 +259,11 @@ pub(crate) fn validate_schema(signature: &SchemaSignature) -> NativeReplayResult
             signature.name
         )));
     }
-    if !signature.data.starts_with(&expected_data[..4]) {
+    if signature.data != expected_data
+        && !accepted_schema_data(&signature.name).is_some_and(|data| signature.data == data)
+    {
         return Err(NativeReplayError::InvalidSource(format!(
-            "schema {expected_name} does not declare its binary layout"
+            "schema {expected_name} does not match its expected binary layout"
         )));
     }
     Ok(())

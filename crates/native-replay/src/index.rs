@@ -7,17 +7,17 @@ use std::{
     thread,
 };
 
-use memmap2::Mmap;
-
 use crate::{
-    NativeReplayError, NativeReplayResult, ReplayIndexPhase, ReplayIndexState, ReplayOptions,
-    SensorGeometry,
+    NativeReplayError, NativeReplayResult, ReplayIndexMetrics, ReplayIndexPhase, ReplayIndexState,
+    ReplayOptions, ReplaySensorIndexState, SensorGeometry,
     catalog::{Catalog, ReplayChunk, Signatures, build_full, read_chunk_payload},
+    mapped::SharedMapping,
+    payload::{decode_event_payload, decode_trigger_payload},
     source::SourceIdentity,
 };
 
 pub(crate) struct IndexJob {
-    pub(crate) bytes: Arc<Mmap>,
+    pub(crate) bytes: SharedMapping,
     pub(crate) path: PathBuf,
     pub(crate) identity: SourceIdentity,
     pub(crate) data_end: usize,
@@ -32,19 +32,16 @@ pub(crate) struct IndexJob {
     pub(crate) expected_triggers: Option<u64>,
 }
 
-struct IndexProgress {
-    phase: ReplayIndexPhase,
-    chunks_total: usize,
-    chunks_indexed: usize,
-    messages_indexed: u64,
-    event_count: u64,
-    trigger_count: u64,
-    failure: Option<String>,
-    catalog: Option<Catalog>,
-    starts_complete: bool,
-    starts_trusted: bool,
+struct SensorIndexHints {
     event_starts: Vec<(u32, u64)>,
     trigger_starts: Vec<(u32, u64)>,
+    trusted: bool,
+}
+
+struct IndexProgress {
+    state: ReplayIndexState,
+    sensor_hints: Option<SensorIndexHints>,
+    catalog: Option<Catalog>,
 }
 
 pub(crate) struct IndexShared {
@@ -62,18 +59,9 @@ impl IndexShared {
     pub(crate) fn new(chunks_total: usize) -> Self {
         Self {
             progress: Mutex::new(IndexProgress {
-                phase: ReplayIndexPhase::Pending,
-                chunks_total,
-                chunks_indexed: 0,
-                messages_indexed: 0,
-                event_count: 0,
-                trigger_count: 0,
-                failure: None,
+                state: ReplayIndexState::Pending(ReplayIndexMetrics::pending(chunks_total)),
+                sensor_hints: None,
                 catalog: None,
-                starts_complete: false,
-                starts_trusted: true,
-                event_starts: Vec::new(),
-                trigger_starts: Vec::new(),
             }),
             ready: Condvar::new(),
             cancel: AtomicBool::new(false),
@@ -96,8 +84,8 @@ impl IndexShared {
 
     pub(crate) fn mark_indexing(&self) {
         let mut progress = self.lock();
-        if progress.phase == ReplayIndexPhase::Pending {
-            progress.phase = ReplayIndexPhase::Indexing;
+        if let ReplayIndexState::Pending(metrics) = &progress.state {
+            progress.state = ReplayIndexState::Indexing(metrics.clone());
         }
     }
 
@@ -105,27 +93,13 @@ impl IndexShared {
         let mut progress = self.lock();
         let catalog = progress.catalog.take();
         IndexPoll {
-            state: Self::state_locked(&progress),
+            state: progress.state.clone(),
             catalog,
         }
     }
 
     pub(crate) fn state(&self) -> ReplayIndexState {
-        Self::state_locked(&self.lock())
-    }
-
-    fn state_locked(progress: &IndexProgress) -> ReplayIndexState {
-        ReplayIndexState {
-            phase: progress.phase,
-            chunks_indexed: progress.chunks_indexed,
-            chunks_total: progress.chunks_total,
-            messages_indexed: progress.messages_indexed,
-            events_indexed: progress.event_count,
-            triggers_indexed: progress.trigger_count,
-            sensor_index_complete: progress.starts_complete,
-            activity_complete: progress.phase == ReplayIndexPhase::Complete,
-            failure: progress.failure.clone(),
-        }
+        self.lock().state.clone()
     }
 
     fn record_starts(
@@ -135,10 +109,12 @@ impl IndexShared {
         trusted: bool,
     ) {
         let mut progress = self.lock();
-        progress.event_starts = event_starts;
-        progress.trigger_starts = trigger_starts;
-        progress.starts_trusted = trusted;
-        progress.starts_complete = true;
+        set_sensor_index_complete(&mut progress.state);
+        progress.sensor_hints = Some(SensorIndexHints {
+            event_starts,
+            trigger_starts,
+            trusted,
+        });
         self.ready.notify_all();
     }
 
@@ -147,18 +123,19 @@ impl IndexShared {
         target_us: u64,
     ) -> Option<(Option<usize>, Option<usize>)> {
         let progress = self.lock();
-        if !progress.starts_complete || !progress.starts_trusted {
+        let hints = progress.sensor_hints.as_ref()?;
+        if !hints.trusted {
             return None;
         }
-        let event = last_start_at_or_before(&progress.event_starts, target_us);
-        let trigger = last_start_at_or_before(&progress.trigger_starts, target_us);
+        let event = last_start_at_or_before(&hints.event_starts, target_us);
+        let trigger = last_start_at_or_before(&hints.trigger_starts, target_us);
         Some((event, trigger))
     }
 
     pub(crate) fn wait(&self) {
         let mut progress = self.lock();
         while matches!(
-            progress.phase,
+            progress.state.phase(),
             ReplayIndexPhase::Pending | ReplayIndexPhase::Indexing
         ) {
             progress = self
@@ -170,31 +147,53 @@ impl IndexShared {
 
     fn complete(&self, catalog: Catalog) {
         let mut progress = self.lock();
-        progress.chunks_indexed = progress.chunks_total;
-        progress.messages_indexed = catalog.message_count.unwrap_or(0);
-        progress.event_count = catalog.event_count.unwrap_or(0);
-        progress.trigger_count = catalog.trigger_count.unwrap_or(0);
-        progress.phase = ReplayIndexPhase::Complete;
+        let metrics = progress.state.metrics().clone();
+        let completed = ReplayIndexMetrics {
+            chunks_total: metrics.chunks_total,
+            chunks_indexed: metrics.chunks_total,
+            messages_indexed: catalog.message_count.unwrap_or(0),
+            events_indexed: catalog.event_count.unwrap_or(0),
+            triggers_indexed: catalog.trigger_count.unwrap_or(0),
+            sensor_index: metrics.sensor_index,
+        };
+        progress.state = ReplayIndexState::Complete(completed);
         progress.catalog = Some(catalog);
         self.ready.notify_all();
     }
 
     pub(crate) fn fail(&self, message: String) {
         let mut progress = self.lock();
-        if progress.phase == ReplayIndexPhase::Cancelled {
+        if matches!(progress.state, ReplayIndexState::Cancelled { .. }) {
             return;
         }
-        progress.phase = ReplayIndexPhase::Failed;
-        progress.failure = Some(message);
+        let metrics = progress.state.metrics().clone();
+        progress.state = ReplayIndexState::Failed {
+            metrics,
+            failure: message,
+        };
         self.ready.notify_all();
     }
 
     fn cancelled(&self) {
         let mut progress = self.lock();
-        progress.phase = ReplayIndexPhase::Cancelled;
-        progress.failure = Some("replay index construction was cancelled".to_owned());
+        let metrics = progress.state.metrics().clone();
+        progress.state = ReplayIndexState::Cancelled {
+            metrics,
+            failure: "replay index construction was cancelled".to_owned(),
+        };
         self.ready.notify_all();
     }
+}
+
+fn set_sensor_index_complete(state: &mut ReplayIndexState) {
+    let metrics = match state {
+        ReplayIndexState::Pending(metrics)
+        | ReplayIndexState::Indexing(metrics)
+        | ReplayIndexState::Complete(metrics)
+        | ReplayIndexState::Failed { metrics, .. }
+        | ReplayIndexState::Cancelled { metrics, .. } => metrics,
+    };
+    metrics.sensor_index = ReplaySensorIndexState::Complete;
 }
 
 impl Drop for IndexShared {
@@ -232,7 +231,7 @@ fn run(shared: &Arc<IndexShared>, job: IndexJob) {
         shared.cancelled();
         return;
     }
-    let bytes = &job.bytes[..];
+    let bytes = job.bytes.bytes();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         build_full(crate::catalog::FullBuildInput {
             bytes,
@@ -271,6 +270,7 @@ fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
     let mut last_event = None;
     let mut last_trigger = None;
     let mut trusted = true;
+    let bytes = job.bytes.bytes();
     for (ordinal, chunk) in job.chunks.iter().enumerate() {
         if shared.is_cancelled() {
             return;
@@ -278,7 +278,7 @@ fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
         let Ok(ordinal) = u32::try_from(ordinal) else {
             return;
         };
-        let Ok((header, data)) = read_chunk_payload(&job.bytes[..], chunk, ordinal as usize) else {
+        let Ok((header, data)) = read_chunk_payload(bytes, chunk, ordinal as usize) else {
             return;
         };
         let Ok(mut reader) = mcap::read::ChunkReader::new(header, data) else {
@@ -292,19 +292,19 @@ fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
             };
             if let mcap::records::Record::Message { header, data } = record {
                 if header.channel_id == job.event_channel_id && event.is_none() {
-                    match first_event_us(&data) {
-                        Ok(Some(value)) => event = Some(value),
+                    match decode_event_payload(&data, job.geometry, |_| {}) {
+                        Ok(Some(summary)) => event = Some(summary.first_us),
                         Ok(None) => {}
                         Err(_) => return,
                     }
                 } else if header.channel_id == job.trigger_channel_id && trigger.is_none() {
-                    match first_trigger_us(&data) {
-                        Ok(Some(value)) => trigger = Some(value),
+                    match decode_trigger_payload(&data, |_| {}) {
+                        Ok(Some(summary)) => trigger = Some(summary.first_us),
                         Ok(None) => {}
                         Err(_) => return,
                     }
                 }
-                if event.is_some() {
+                if event.is_some() && trigger.is_some() {
                     break;
                 }
             }
@@ -325,50 +325,6 @@ fn scan_chunk_starts(shared: &Arc<IndexShared>, job: &IndexJob) {
         }
     }
     shared.record_starts(event_starts, trigger_starts, trusted);
-}
-
-fn first_event_us(data: &[u8]) -> NativeReplayResult<Option<u64>> {
-    if data.len() < 16 || &data[..4] != b"EVB1" {
-        return Err(NativeReplayError::InvalidSource(
-            "invalid EVB1 event payload header".to_owned(),
-        ));
-    }
-    let count = u32::from_le_bytes(data[4..8].try_into().expect("event count"));
-    if count == 0 {
-        return Ok(None);
-    }
-    let expected = 16_usize.saturating_add(count as usize * 10);
-    if data.len() != expected || data.len() < 26 {
-        return Err(NativeReplayError::InvalidSource(
-            "EVB1 payload length is invalid".to_owned(),
-        ));
-    }
-    let base = u64::from_le_bytes(data[8..16].try_into().expect("event base"));
-    let delta = u32::from_le_bytes(data[16..20].try_into().expect("event delta"));
-    base.checked_add(u64::from(delta)).map(Some).ok_or_else(|| {
-        NativeReplayError::InvalidSource("EVB1 absolute sensor timestamp exceeds uint64".to_owned())
-    })
-}
-
-fn first_trigger_us(data: &[u8]) -> NativeReplayResult<Option<u64>> {
-    if data.len() < 8 || &data[..4] != b"TRG1" {
-        return Err(NativeReplayError::InvalidSource(
-            "invalid TRG1 trigger payload header".to_owned(),
-        ));
-    }
-    let count = u32::from_le_bytes(data[4..8].try_into().expect("trigger count"));
-    if count == 0 {
-        return Ok(None);
-    }
-    let expected = 8_usize.saturating_add(count as usize * 10);
-    if data.len() != expected {
-        return Err(NativeReplayError::InvalidSource(
-            "TRG1 payload length is invalid".to_owned(),
-        ));
-    }
-    Ok(Some(u64::from_le_bytes(
-        data[8..16].try_into().expect("trigger timestamp"),
-    )))
 }
 
 fn last_start_at_or_before(starts: &[(u32, u64)], target_us: u64) -> Option<usize> {

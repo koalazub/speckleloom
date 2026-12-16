@@ -82,7 +82,7 @@ fn reads_exact_counts_and_preserves_ordering() {
     let info = reader.info();
     assert_eq!(info.indexed_event_count, report.events);
     assert_eq!(info.indexed_trigger_count, report.triggers);
-    assert_eq!(info.index_state.phase, ReplayIndexPhase::Complete);
+    assert_eq!(info.index_state.phase(), ReplayIndexPhase::Complete);
     assert!(info.activity_complete);
     assert_eq!(info.activity_on.len(), 256);
     let mut buffer = batch();
@@ -464,7 +464,7 @@ fn open_work_is_bounded_independently_of_data_section_size() {
         "open decompressed {} bytes",
         large_info.open_bytes_decompressed
     );
-    assert_eq!(large_info.index_state.phase, ReplayIndexPhase::Pending);
+    assert_eq!(large_info.index_state.phase(), ReplayIndexPhase::Pending);
     assert!(large_info.activity_on.is_empty());
     assert!(!large_info.index_state.counts_complete());
     assert_eq!(large_info.declared_event_count, Some(large.events));
@@ -480,7 +480,7 @@ fn lazy_open_plays_and_seeks_exactly_before_and_after_indexing() {
         ..ReplayOptions::default()
     };
     let mut reader = NativeReplayReader::open_with_options(&path, options).expect("open");
-    assert_eq!(reader.info().index_state.phase, ReplayIndexPhase::Pending);
+    assert_eq!(reader.info().index_state.phase(), ReplayIndexPhase::Pending);
     assert!(reader.info().activity_on.is_empty());
     let lazy_targets = reader.step_targets(50_000);
     assert!(lazy_targets.previous_us.is_some_and(|value| value < 50_000));
@@ -673,6 +673,333 @@ fn reads_recording_with_piezo_channel() {
             .len(),
         8
     );
+}
+
+fn write_custom_recording(
+    path: &Path,
+    indexed: bool,
+    separate_chunks: bool,
+    event_payloads: &[Vec<u8>],
+    trigger_payloads: &[Vec<u8>],
+    events_total: u64,
+    triggers_total: u64,
+) {
+    use mcap::{
+        WriteOptions, Writer,
+        records::{MessageHeader, Metadata},
+    };
+    use native_replay::{
+        EVENT_SCHEMA, EVENT_SCHEMA_NAME, EVENT_TOPIC, TRIGGER_SCHEMA, TRIGGER_SCHEMA_NAME,
+        TRIGGER_TOPIC,
+    };
+    use native_stream_types::mcap_contract::MESSAGE_ENCODING;
+
+    let options = WriteOptions::new()
+        .profile("")
+        .library("native-replay test fixture")
+        .compression(None)
+        .chunk_size(Some(64 * 1024))
+        .emit_summary_records(indexed)
+        .emit_summary_offsets(indexed)
+        .emit_message_indexes(indexed)
+        .emit_chunk_indexes(indexed)
+        .emit_statistics(indexed)
+        .emit_metadata_indexes(indexed)
+        .emit_attachment_indexes(indexed)
+        .repeat_channels(indexed)
+        .repeat_schemas(indexed)
+        .calculate_chunk_crcs(true)
+        .calculate_data_section_crc(true)
+        .calculate_summary_section_crc(indexed);
+    let file = std::fs::File::create(path).expect("create custom recording");
+    let mut writer =
+        Writer::with_options(std::io::BufWriter::new(file), options).expect("custom writer");
+    let event_schema = writer
+        .add_schema(EVENT_SCHEMA_NAME, MESSAGE_ENCODING, EVENT_SCHEMA)
+        .expect("event schema");
+    let trigger_schema = writer
+        .add_schema(TRIGGER_SCHEMA_NAME, MESSAGE_ENCODING, TRIGGER_SCHEMA)
+        .expect("trigger schema");
+    let event_channel = writer
+        .add_channel(
+            event_schema,
+            EVENT_TOPIC,
+            MESSAGE_ENCODING,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("event channel");
+    let trigger_channel = writer
+        .add_channel(
+            trigger_schema,
+            TRIGGER_TOPIC,
+            MESSAGE_ENCODING,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("trigger channel");
+    writer
+        .write_metadata(&Metadata {
+            name: "bench".to_owned(),
+            metadata: std::collections::BTreeMap::from([
+                ("schema_version".to_owned(), "1".to_owned()),
+                ("source_kind".to_owned(), "synthetic".to_owned()),
+                ("sensor_width".to_owned(), "320".to_owned()),
+                ("sensor_height".to_owned(), "240".to_owned()),
+            ]),
+        })
+        .expect("bench metadata");
+    writer
+        .write_metadata(&Metadata {
+            name: "run_stats".to_owned(),
+            metadata: std::collections::BTreeMap::from([
+                ("events_total".to_owned(), events_total.to_string()),
+                ("triggers_total".to_owned(), triggers_total.to_string()),
+                ("sensor_width".to_owned(), "320".to_owned()),
+                ("sensor_height".to_owned(), "240".to_owned()),
+            ]),
+        })
+        .expect("run stats metadata");
+    let mut sequence = 0_u32;
+    let write_payload = |writer: &mut Writer<std::io::BufWriter<std::fs::File>>,
+                         channel_id: u16,
+                         payload: &[u8],
+                         sequence: &mut u32,
+                         flush: bool| {
+        let log_time = 1_700_000_000_000_000_000_u64 + u64::from(*sequence);
+        writer
+            .write_to_known_channel(
+                &MessageHeader {
+                    channel_id,
+                    sequence: *sequence,
+                    log_time,
+                    publish_time: log_time,
+                },
+                payload,
+            )
+            .expect("write custom message");
+        *sequence = sequence.wrapping_add(1);
+        if flush {
+            writer.flush().expect("flush custom chunk");
+        }
+    };
+    for payload in trigger_payloads {
+        write_payload(
+            &mut writer,
+            trigger_channel,
+            payload,
+            &mut sequence,
+            separate_chunks,
+        );
+    }
+    for payload in event_payloads {
+        write_payload(
+            &mut writer,
+            event_channel,
+            payload,
+            &mut sequence,
+            separate_chunks,
+        );
+    }
+    writer.finish().expect("finish custom recording");
+}
+
+fn event_payload_with_step(base_us: u64, count: usize, step_us: u32) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(16 + count * 10);
+    payload.extend_from_slice(b"EVB1");
+    payload.extend_from_slice(&(count as u32).to_le_bytes());
+    payload.extend_from_slice(&base_us.to_le_bytes());
+    for ordinal in 0..count {
+        let delta = (ordinal as u32).saturating_mul(step_us);
+        payload.extend_from_slice(&delta.to_le_bytes());
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.extend_from_slice(&1_u16.to_le_bytes());
+        payload.push((ordinal % 2) as u8);
+        payload.push(0);
+    }
+    payload
+}
+
+#[test]
+fn activity_buckets_are_accounted_in_index_byte_limits() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("activity-accounting.mcap");
+    let events = 2_000_usize;
+    write_custom_recording(
+        &path,
+        true,
+        false,
+        &[event_payload_with_step(0, events, 10_000)],
+        &[],
+        events as u64,
+        0,
+    );
+    let mut reader = NativeReplayReader::open_with_options(
+        &path,
+        ReplayOptions {
+            background_index: false,
+            max_index_bytes: 16 * 1024,
+            ..ReplayOptions::default()
+        },
+    )
+    .expect("open lazy");
+    let error = reader
+        .index_now()
+        .expect_err("activity buckets must count toward the index byte limit");
+    let message = format!("{error}");
+    assert!(
+        message.contains("index") && message.contains("bytes"),
+        "{message}"
+    );
+}
+
+fn single_event_payload(base_us: u64, x: u16, y: u16) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(26);
+    payload.extend_from_slice(b"EVB1");
+    payload.extend_from_slice(&1_u32.to_le_bytes());
+    payload.extend_from_slice(&base_us.to_le_bytes());
+    payload.extend_from_slice(&0_u32.to_le_bytes());
+    payload.extend_from_slice(&x.to_le_bytes());
+    payload.extend_from_slice(&y.to_le_bytes());
+    payload.push(0);
+    payload.push(0);
+    payload
+}
+
+#[test]
+fn schema_mismatch_beyond_magic_is_rejected() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let valid = directory.path().join("valid-schema.mcap");
+    fixture(&valid, 1_000, 100, 0);
+    let mut corrupted = fs::read(&valid).expect("read fixture");
+    let schema = find_first(&corrupted, b"EVB1:dt_us").expect("event schema");
+    let last = schema + b"EVB1:dt_us:u32,x:u16,y:u16,polarity:u8,pad:u8;t_start_us:u64".len() - 1;
+    corrupted[last] = b'X';
+    let bad = directory.path().join("bad-schema-tail.mcap");
+    fs::write(&bad, &corrupted).expect("write bad schema");
+    let error = match NativeReplayReader::open(&bad) {
+        Ok(_) => panic!("schema mismatch must be rejected"),
+        Err(error) => error,
+    };
+    assert!(format!("{error}").contains("binary layout"));
+}
+
+#[test]
+fn sequential_read_rejects_cross_chunk_timestamp_regression() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("cross-chunk-regression.mcap");
+    write_custom_recording(
+        &path,
+        false,
+        true,
+        &[
+            single_event_payload(1_000, 1, 1),
+            single_event_payload(500, 2, 2),
+        ],
+        &[],
+        2,
+        0,
+    );
+    let mut reader = NativeReplayReader::open_with_options(
+        &path,
+        ReplayOptions {
+            background_index: false,
+            ..ReplayOptions::default()
+        },
+    )
+    .expect("open");
+    let mut buffer = batch();
+    let error = loop {
+        match reader.read_batch_into(&mut buffer) {
+            Ok(true) => continue,
+            Ok(false) => break None,
+            Err(error) => break Some(error),
+        }
+    }
+    .expect("cross-chunk regression must fail");
+    assert!(format!("{error}").contains("regress across chunks"));
+}
+
+#[test]
+fn sequential_completion_rejects_run_stats_count_mismatch() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("stats-mismatch.mcap");
+    write_custom_recording(
+        &path,
+        false,
+        false,
+        &[
+            single_event_payload(100, 1, 1),
+            single_event_payload(200, 2, 2),
+        ],
+        &[],
+        3,
+        0,
+    );
+    let mut reader = NativeReplayReader::open_with_options(
+        &path,
+        ReplayOptions {
+            background_index: false,
+            ..ReplayOptions::default()
+        },
+    )
+    .expect("open");
+    assert_eq!(reader.info().declared_event_count, Some(3));
+    let mut buffer = batch();
+    let error = loop {
+        match reader.read_batch_into(&mut buffer) {
+            Ok(true) => continue,
+            Ok(false) => break None,
+            Err(error) => break Some(error),
+        }
+    }
+    .expect("run_stats mismatch must fail");
+    assert!(format!("{error}").contains("disagrees with run_stats 3"));
+}
+
+#[test]
+fn seek_includes_all_messages_sharing_the_target_start_timestamp() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let cases = [
+        ("indexed-tie.mcap", true, false),
+        ("unindexed-tie.mcap", false, false),
+        ("unindexed-tie-chunks.mcap", false, true),
+    ];
+    for (name, indexed, separate_chunks) in cases {
+        let path = directory.path().join(name);
+        write_custom_recording(
+            &path,
+            indexed,
+            separate_chunks,
+            &[
+                single_event_payload(100, 1, 1),
+                single_event_payload(100, 2, 2),
+                single_event_payload(100, 3, 3),
+            ],
+            &[],
+            3,
+            0,
+        );
+        let mut reader = NativeReplayReader::open_with_options(
+            &path,
+            ReplayOptions {
+                background_index: false,
+                ..ReplayOptions::default()
+            },
+        )
+        .expect("open");
+        if indexed {
+            reader.index_now().expect("index");
+        }
+        let seek = reader.seek(100).expect("seek tie");
+        assert_eq!(seek.position_us, 100);
+        let mut buffer = batch();
+        assert!(reader.read_batch_into(&mut buffer).expect("seek batch"));
+        let tied = buffer
+            .events
+            .iter()
+            .filter(|event| event.t_us == 100)
+            .count();
+        assert_eq!(tied, 3, "{name}: seek={seek:?} events={:?}", buffer.events);
+    }
 }
 
 fn find_first(haystack: &[u8], needle: &[u8]) -> Option<usize> {

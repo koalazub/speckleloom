@@ -1,18 +1,41 @@
 pub use capture_protocol_core::{CommandKind, Source, read_packet, wire};
 
+#[path = "capture_protocol/replay_wire.rs"]
+mod replay_wire;
+
 use capture_protocol_core::{
-    CommonMessage, DeviceDescriptor, FramePacket, ProtocolError, encode_packet,
-    encode_packet_bounded,
+    CommonMessage, DeviceDescriptor, FramePacket, ProtocolError,
+    configuration::{DeviceSensorConfiguration, TransportOptions},
+    encode_packet,
 };
-use event_filters::{FilterCounts, FilterKind, FilterSpec, FilterStageCounts};
+use event_filters::{FilterCounts, FilterSpec, FilterStageCounts};
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 use native_preview::NativePreviewFrame;
+use replay_wire::{
+    ReplayExportProgressFields, ReplayFilterDecodeError, ReplayFilterFields,
+    ReplayReceiptDecodeError,
+};
 
 pub const MAX_CONTROL_QUEUE: usize = 64;
 pub const CONFIGURATION_SCHEMA_VERSION: u16 = 1;
 pub const INITIAL_CONFIGURATION_REQUEST_ID: u64 = 1;
 pub const MIN_PLAYBACK_RATE: f64 = 0.1;
 pub const MAX_PLAYBACK_RATE: f64 = 2.0;
+pub const SENSOR_TIME_END_EXCLUSIVE_MAX: u128 = 1_u128 << 64;
+
+fn join_sensor_time_end(high: u64, low: u64) -> Result<u128, String> {
+    if high > 1 || (high == 1 && low != 0) {
+        return Err("sensor-time exclusive end exceeds the 2^64 boundary".to_owned());
+    }
+    Ok((u128::from(high) << 64) | u128::from(low))
+}
+
+fn split_sensor_time_end(value: u128) -> Result<(u64, u64), String> {
+    if value > SENSOR_TIME_END_EXCLUSIVE_MAX {
+        return Err("sensor-time exclusive end exceeds the 2^64 boundary".to_owned());
+    }
+    Ok(((value >> 64) as u64, value as u64))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
@@ -68,7 +91,7 @@ pub enum PlaybackSelection {
         in_point_us: u64,
     },
     OutPointExclusive {
-        out_point_us_exclusive: u64,
+        out_point_us_exclusive: u128,
     },
     Committed(SensorTimeRange),
 }
@@ -76,7 +99,7 @@ pub enum PlaybackSelection {
 impl PlaybackSelection {
     pub fn from_endpoints(
         in_point_us: Option<u64>,
-        out_point_us_exclusive: Option<u64>,
+        out_point_us_exclusive: Option<u128>,
     ) -> Result<Self, PlaybackSelectionError> {
         match (in_point_us, out_point_us_exclusive) {
             (Some(in_point_us), Some(out_point_us_exclusive)) => Ok(Self::Committed(
@@ -98,20 +121,13 @@ impl PlaybackSelection {
         }
     }
 
-    pub fn out_point_us_exclusive(self) -> Option<u64> {
+    pub fn out_point_us_exclusive(self) -> Option<u128> {
         match self {
             Self::OutPointExclusive {
                 out_point_us_exclusive,
             } => Some(out_point_us_exclusive),
             Self::Committed(range) => Some(range.end_us_exclusive),
             Self::Empty | Self::InPoint { .. } => None,
-        }
-    }
-
-    pub fn committed(self) -> Option<SensorTimeRange> {
-        match self {
-            Self::Committed(range) => Some(range),
-            _ => None,
         }
     }
 
@@ -133,7 +149,7 @@ impl PlaybackSelection {
 
     pub fn with_out_point_exclusive(
         self,
-        out_point_us_exclusive: u64,
+        out_point_us_exclusive: u128,
     ) -> Result<Self, PlaybackSelectionError> {
         match self {
             Self::InPoint { in_point_us } => Ok(Self::Committed(SensorTimeRange::new(
@@ -154,12 +170,14 @@ impl PlaybackSelection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SensorTimeRange {
     pub start_us: u64,
-    pub end_us_exclusive: u64,
+    pub end_us_exclusive: u128,
 }
 
 impl SensorTimeRange {
-    pub fn new(start_us: u64, end_us_exclusive: u64) -> Result<Self, PlaybackSelectionError> {
-        if end_us_exclusive <= start_us {
+    pub fn new(start_us: u64, end_us_exclusive: u128) -> Result<Self, PlaybackSelectionError> {
+        if end_us_exclusive > SENSOR_TIME_END_EXCLUSIVE_MAX
+            || end_us_exclusive <= u128::from(start_us)
+        {
             return Err(PlaybackSelectionError::EmptyRange {
                 start_us,
                 end_us_exclusive,
@@ -176,7 +194,7 @@ impl SensorTimeRange {
 pub enum PlaybackSelectionError {
     EmptyRange {
         start_us: u64,
-        end_us_exclusive: u64,
+        end_us_exclusive: u128,
     },
 }
 
@@ -222,15 +240,15 @@ pub enum ReplayOperation {
         sensor_time_us: u64,
     },
     SetOutPoint {
-        end_us_exclusive: u64,
+        end_us_exclusive: u128,
     },
     SetRange {
         start_us: u64,
-        end_us_exclusive: u64,
+        end_us_exclusive: u128,
     },
     SelectRange {
         start_us: u64,
-        end_us_exclusive: u64,
+        end_us_exclusive: u128,
     },
     SetFilters {
         filters: Vec<FilterSpec>,
@@ -245,7 +263,7 @@ pub enum ReplayOperation {
     },
     ExportClip {
         start_us: u64,
-        end_us_exclusive: u64,
+        end_us_exclusive: u128,
         clip_mode: wire::ClipExportMode,
         output_path: Option<String>,
         filters: Vec<FilterSpec>,
@@ -264,6 +282,27 @@ pub enum ControlMessage {
     ExportCancel { generation: u64, request_id: u64 },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeCategory {
+    Control,
+    Command,
+    Configuration,
+    ReplayAnalysis,
+    Protocol,
+}
+
+impl DecodeCategory {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Command => "command",
+            Self::Configuration => "configuration",
+            Self::ReplayAnalysis => "replay_analysis",
+            Self::Protocol => "protocol",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {
     pub category: &'static str,
@@ -272,36 +311,32 @@ pub struct DecodeError {
 }
 
 impl DecodeError {
-    fn control(message: impl Into<String>) -> Self {
+    fn new(category: DecodeCategory, message: impl Into<String>, fatal: bool) -> Self {
         Self {
-            category: "control",
+            category: category.label(),
             message: message.into(),
-            fatal: false,
+            fatal,
         }
+    }
+
+    fn control(message: impl Into<String>) -> Self {
+        Self::new(DecodeCategory::Control, message, false)
     }
 
     fn command(message: impl Into<String>) -> Self {
-        Self {
-            category: "command",
-            message: message.into(),
-            fatal: false,
-        }
+        Self::new(DecodeCategory::Command, message, false)
     }
 
     fn configuration(message: impl Into<String>) -> Self {
-        Self {
-            category: "configuration",
-            message: message.into(),
-            fatal: false,
-        }
+        Self::new(DecodeCategory::Configuration, message, false)
     }
 
     fn replay(message: impl Into<String>) -> Self {
-        Self {
-            category: "replay_analysis",
-            message: message.into(),
-            fatal: false,
-        }
+        Self::new(DecodeCategory::ReplayAnalysis, message, false)
+    }
+
+    fn protocol(message: impl Into<String>) -> Self {
+        Self::new(DecodeCategory::Protocol, message, true)
     }
 }
 
@@ -309,108 +344,128 @@ pub fn decode_control(bytes: &[u8]) -> Result<ControlMessage, DecodeError> {
     let envelope = capture_protocol_core::decode_envelope(bytes)
         .map_err(|error| DecodeError::control(error.to_string()))?;
     match envelope.payload_type() {
-        wire::Payload::Command => {
-            let command = envelope
-                .payload_as_command()
-                .ok_or_else(|| DecodeError::command("missing command payload"))?;
-            let recording_context =
-                capture_protocol_core::recording_context::command_context(command)
-                    .map_err(DecodeError::command)?;
-            Ok(ControlMessage::Command(Command {
-                kind: CommandKind::from_wire(command.kind())
-                    .ok_or_else(|| DecodeError::command("unknown command kind"))?,
-                path: command.path().unwrap_or_default().to_owned(),
-                accumulation_ms: command.accumulation_ms(),
-                recording_context,
-            }))
-        }
+        wire::Payload::Command => decode_command_envelope(&envelope).map(ControlMessage::Command),
         wire::Payload::ConfigurationState => {
-            let state = envelope
-                .payload_as_configuration_state()
-                .ok_or_else(|| DecodeError::configuration("missing configuration payload"))?;
-            if state.configuration_schema_version() != CONFIGURATION_SCHEMA_VERSION {
-                return Err(DecodeError::configuration(
-                    "unsupported configuration schema version",
-                ));
-            }
-            if state.session_generation() == 0 {
-                return Err(DecodeError::configuration(
-                    "configuration session generation is zero",
-                ));
-            }
-            if state.request_id() == 0 {
-                return Err(DecodeError::configuration(
-                    "configuration request id is zero",
-                ));
-            }
-            if state.acknowledged_request_id() != 0 {
-                return Err(DecodeError::configuration(
-                    "display request must not acknowledge a request",
-                ));
-            }
-            if state.error().is_some_and(|error| !error.is_empty()) {
-                return Err(DecodeError::configuration(
-                    "display request must not carry an error",
-                ));
-            }
-            let visualization = state
-                .visualization()
-                .ok_or_else(|| DecodeError::configuration("missing visualization settings"))?;
-            Ok(ControlMessage::Configuration(DisplayConfigurationRequest {
-                session_generation: state.session_generation(),
-                request_id: state.request_id(),
-                acknowledged_request_id: state.acknowledged_request_id(),
-                visualization: decode_visualization(visualization)?,
-                runtime_state_unchanged: configuration_runtime_state_unchanged(&state),
-            }))
+            decode_configuration_envelope(&envelope).map(ControlMessage::Configuration)
         }
         wire::Payload::ReplayAnalysisRequest => {
-            let request = envelope
-                .payload_as_replay_analysis_request()
-                .ok_or_else(|| DecodeError::replay("missing replay request payload"))?;
-            if request.generation() == 0 || request.request_id() == 0 {
-                return Err(DecodeError::replay(
-                    "replay request generation or request id is zero",
-                ));
-            }
-            if request.range_end_us_exclusive_hi() != 0 {
-                return Err(DecodeError::replay(
-                    "replay range end exceeds the uint64 sensor boundary",
-                ));
-            }
-            let filters = request
-                .filters()
-                .map(|values| {
-                    values
-                        .iter()
-                        .map(decode_filter)
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
-            let operation = decode_replay_operation(request.operation(), &request, filters)?;
-            Ok(ControlMessage::Replay(ReplayCommand {
-                generation: request.generation(),
-                request_id: request.request_id(),
-                source_generation: request.source_generation(),
-                input_path: request.input_path().map(str::to_owned),
-                operation,
-            }))
+            decode_replay_envelope(&envelope).map(ControlMessage::Replay)
         }
-        wire::Payload::ReplayExportCancelRequest => {
-            let cancel = envelope
-                .payload_as_replay_export_cancel_request()
-                .ok_or_else(|| DecodeError::replay("missing export cancel payload"))?;
-            Ok(ControlMessage::ExportCancel {
-                generation: cancel.generation(),
-                request_id: cancel.export_request_id(),
-            })
-        }
+        wire::Payload::ReplayExportCancelRequest => decode_export_cancel_envelope(&envelope),
         other => Err(DecodeError::control(format!(
             "unsupported control payload {}",
             other.variant_name().unwrap_or("unknown")
         ))),
     }
+}
+
+fn decode_command_envelope(envelope: &wire::Envelope<'_>) -> Result<Command, DecodeError> {
+    let command = envelope
+        .payload_as_command()
+        .ok_or_else(|| DecodeError::command("missing command payload"))?;
+    let recording_context = capture_protocol_core::recording_context::command_context(command)
+        .map_err(DecodeError::command)?;
+    Ok(Command {
+        kind: CommandKind::from_wire(command.kind())
+            .ok_or_else(|| DecodeError::command("unknown command kind"))?,
+        path: command.path().unwrap_or_default().to_owned(),
+        accumulation_ms: command.accumulation_ms(),
+        recording_context,
+    })
+}
+
+fn decode_configuration_envelope(
+    envelope: &wire::Envelope<'_>,
+) -> Result<DisplayConfigurationRequest, DecodeError> {
+    let state = envelope
+        .payload_as_configuration_state()
+        .ok_or_else(|| DecodeError::configuration("missing configuration payload"))?;
+    if state.configuration_schema_version() != CONFIGURATION_SCHEMA_VERSION {
+        return Err(DecodeError::configuration(
+            "unsupported configuration schema version",
+        ));
+    }
+    if state.session_generation() == 0 {
+        return Err(DecodeError::configuration(
+            "configuration session generation is zero",
+        ));
+    }
+    if state.request_id() == 0 {
+        return Err(DecodeError::configuration(
+            "configuration request id is zero",
+        ));
+    }
+    if state.acknowledged_request_id() != 0 {
+        return Err(DecodeError::configuration(
+            "display request must not acknowledge a request",
+        ));
+    }
+    if state.error().is_some_and(|error| !error.is_empty()) {
+        return Err(DecodeError::configuration(
+            "display request must not carry an error",
+        ));
+    }
+    let visualization = state
+        .visualization()
+        .ok_or_else(|| DecodeError::configuration("missing visualization settings"))?;
+    Ok(DisplayConfigurationRequest {
+        session_generation: state.session_generation(),
+        request_id: state.request_id(),
+        acknowledged_request_id: state.acknowledged_request_id(),
+        visualization: decode_visualization(visualization)?,
+        runtime_state_unchanged: configuration_runtime_state_unchanged(&state),
+    })
+}
+
+fn decode_replay_envelope(envelope: &wire::Envelope<'_>) -> Result<ReplayCommand, DecodeError> {
+    let request = envelope
+        .payload_as_replay_analysis_request()
+        .ok_or_else(|| DecodeError::replay("missing replay request payload"))?;
+    if request.generation() == 0 || request.request_id() == 0 {
+        return Err(DecodeError::replay(
+            "replay request generation or request id is zero",
+        ));
+    }
+    let range_end_us_exclusive = join_sensor_time_end(
+        request.range_end_us_exclusive_hi(),
+        request.range_end_us_exclusive_lo(),
+    )
+    .map_err(DecodeError::replay)?;
+    let filters = request
+        .filters()
+        .map(|values| {
+            values
+                .iter()
+                .map(decode_filter)
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let operation = decode_replay_operation(
+        request.operation(),
+        &request,
+        filters,
+        range_end_us_exclusive,
+    )?;
+    Ok(ReplayCommand {
+        generation: request.generation(),
+        request_id: request.request_id(),
+        source_generation: request.source_generation(),
+        input_path: request.input_path().map(str::to_owned),
+        operation,
+    })
+}
+
+fn decode_export_cancel_envelope(
+    envelope: &wire::Envelope<'_>,
+) -> Result<ControlMessage, DecodeError> {
+    let cancel = envelope
+        .payload_as_replay_export_cancel_request()
+        .ok_or_else(|| DecodeError::replay("missing export cancel payload"))?;
+    Ok(ControlMessage::ExportCancel {
+        generation: cancel.generation(),
+        request_id: cancel.export_request_id(),
+    })
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -489,7 +544,7 @@ pub struct ExportReceipt {
     pub input_capture_id: Option<String>,
     pub output_path: String,
     pub start_sensor_time_us: u64,
-    pub end_sensor_time_us_exclusive: u64,
+    pub end_sensor_time_us_exclusive: u128,
     pub clip_type: wire::ClipExportMode,
     pub events_written: u64,
     pub triggers_written: u64,
@@ -540,43 +595,26 @@ pub struct DecodedReplaySnapshot {
 }
 
 pub fn decode_worker_message(bytes: &[u8]) -> Result<WorkerMessage, DecodeError> {
-    capture_protocol_core::decode_size_prefixed_ext(bytes, &mut 0, decode_replay_extension).map_err(
-        |error| DecodeError {
-            category: "protocol",
-            message: error.to_string(),
-            fatal: true,
-        },
-    )
+    capture_protocol_core::decode_size_prefixed_ext(bytes, &mut 0, decode_replay_extension)
+        .map_err(|error| DecodeError::protocol(error.to_string()))
 }
 
 fn decode_replay_extension(
     payload_type: wire::Payload,
     envelope: &wire::Envelope<'_>,
 ) -> Result<WorkerMessage, ProtocolError> {
-    let message = match payload_type {
+    match payload_type {
         wire::Payload::ReplayAnalysisReady => {
-            decode_replay_ready(envelope).map_err(|message| ProtocolError::Extension {
-                payload_type,
-                message,
-            })?
+            replay_wire::wrap_extension(payload_type, decode_replay_ready(envelope))
         }
         wire::Payload::ReplayAnalysisResult => {
-            decode_replay_result(envelope).map_err(|message| ProtocolError::Extension {
-                payload_type,
-                message,
-            })?
+            replay_wire::wrap_extension(payload_type, decode_replay_result(envelope))
         }
         wire::Payload::ReplayAnalysisProgressEvent => {
-            decode_replay_progress(envelope).map_err(|message| ProtocolError::Extension {
-                payload_type,
-                message,
-            })?
+            replay_wire::wrap_extension(payload_type, decode_replay_progress(envelope))
         }
-        other => {
-            return Err(ProtocolError::UnsupportedPayload(other));
-        }
-    };
-    Ok(message)
+        other => Err(ProtocolError::UnsupportedPayload(other)),
+    }
 }
 
 fn decode_replay_ready(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, String> {
@@ -614,47 +652,55 @@ fn decode_replay_progress(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage
     let progress = event
         .progress()
         .ok_or_else(|| "missing clip export progress".to_owned())?;
+    let progress = ReplayExportProgressFields::from_wire(progress);
     Ok(WorkerMessage::ReplayProgress {
         generation: event.generation(),
         request_id: event.request_id(),
         progress: DecodedExportProgress {
-            input_events: progress.input_events(),
-            input_triggers: progress.input_triggers(),
-            selected_events: progress.selected_events(),
-            selected_triggers: progress.selected_triggers(),
-            decoded_sensor_bytes: progress.decoded_sensor_bytes(),
-            output_payload_bytes: progress.output_payload_bytes(),
+            input_events: progress.input_events,
+            input_triggers: progress.input_triggers,
+            selected_events: progress.selected_events,
+            selected_triggers: progress.selected_triggers,
+            decoded_sensor_bytes: progress.decoded_sensor_bytes,
+            output_payload_bytes: progress.output_payload_bytes,
         },
     })
 }
 
 fn decode_export_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ExportReceipt, String> {
-    let identity = value
-        .input_identity()
-        .ok_or_else(|| "clip receipt is missing its input identity".to_owned())?;
+    let fields = replay_wire::decode_replay_receipt(value).map_err(|error| match error {
+        ReplayReceiptDecodeError::InputIdentity => {
+            "clip receipt is missing its input identity".to_owned()
+        }
+        ReplayReceiptDecodeError::InputPath => "clip receipt is missing its input path".to_owned(),
+        ReplayReceiptDecodeError::OutputPath => {
+            "clip receipt is missing its output path".to_owned()
+        }
+    })?;
+    let end_sensor_time_us_exclusive = join_sensor_time_end(
+        fields.end_sensor_time_us_exclusive_hi,
+        fields.end_sensor_time_us_exclusive_lo,
+    )?;
+    if end_sensor_time_us_exclusive <= u128::from(fields.start_sensor_time_us) {
+        return Err("clip receipt has an empty sensor-time range".to_owned());
+    }
     Ok(ExportReceipt {
-        input_path: identity
-            .path()
-            .ok_or_else(|| "clip receipt is missing its input path".to_owned())?
-            .to_owned(),
-        input_device: identity.device(),
-        input_inode: identity.inode(),
-        input_size_bytes: identity.size_bytes(),
-        input_modified_ns: identity.modified_ns(),
-        input_capture_id: identity.capture_id().map(str::to_owned),
-        output_path: value
-            .output_path()
-            .ok_or_else(|| "clip receipt is missing its output path".to_owned())?
-            .to_owned(),
-        start_sensor_time_us: value.start_sensor_time_us(),
-        end_sensor_time_us_exclusive: value.end_sensor_time_us_exclusive_lo(),
-        clip_type: value.clip_type(),
-        events_written: value.events_written(),
-        triggers_written: value.triggers_written(),
-        decoded_sensor_bytes: value.decoded_sensor_bytes(),
-        output_payload_bytes: value.output_payload_bytes(),
-        output_file_bytes: value.output_file_bytes(),
-        applied_filters_json: value.applied_filters_json().unwrap_or_default().to_owned(),
+        input_path: fields.input_path,
+        input_device: fields.input_device,
+        input_inode: fields.input_inode,
+        input_size_bytes: fields.input_size_bytes,
+        input_modified_ns: fields.input_modified_ns,
+        input_capture_id: fields.input_capture_id,
+        output_path: fields.output_path,
+        start_sensor_time_us: fields.start_sensor_time_us,
+        end_sensor_time_us_exclusive,
+        clip_type: fields.clip_type,
+        events_written: fields.events_written,
+        triggers_written: fields.triggers_written,
+        decoded_sensor_bytes: fields.decoded_sensor_bytes,
+        output_payload_bytes: fields.output_payload_bytes,
+        output_file_bytes: fields.output_file_bytes,
+        applied_filters_json: fields.applied_filters_json,
     })
 }
 
@@ -741,130 +787,128 @@ impl From<CommonMessage> for WorkerMessage {
     }
 }
 
-fn filter_kind_to_wire(kind: FilterKind) -> wire::ReplayFilterKind {
-    match kind {
-        FilterKind::TemporalRange => wire::ReplayFilterKind::TemporalRange,
-        FilterKind::SpatialRoi => wire::ReplayFilterKind::SpatialRoi,
-        FilterKind::Polarity => wire::ReplayFilterKind::Polarity,
-        FilterKind::PerPixelRefractory => wire::ReplayFilterKind::PerPixelRefractory,
-        FilterKind::SpatiotemporalNeighbor => wire::ReplayFilterKind::SpatiotemporalNeighbor,
-    }
-}
-
-fn decode_filter(value: wire::ReplayFilterSpec<'_>) -> Result<FilterSpec, DecodeError> {
-    let kind = value.kind();
-    match kind {
-        wire::ReplayFilterKind::TemporalRange => {
-            let high = value.end_us_exclusive_hi();
-            let low = value.end_us_exclusive_lo();
-            if high > 1 || (high == 1 && low != 0) {
-                return Err(DecodeError::replay(
-                    "temporal range end exceeds the 2^64 sensor boundary",
-                ));
-            }
-            Ok(FilterSpec::TemporalRange {
-                start_us: value.start_us(),
-                end_us_exclusive: (u128::from(high) << 64) | u128::from(low),
-            })
+fn replay_filter_decode_message(error: ReplayFilterDecodeError) -> &'static str {
+    match error {
+        ReplayFilterDecodeError::UnknownKind => "unknown replay filter kind",
+        ReplayFilterDecodeError::EndExceedsSensorBoundary => {
+            "temporal range end exceeds the 2^64 sensor boundary"
         }
-        wire::ReplayFilterKind::SpatialRoi => Ok(FilterSpec::SpatialRoi {
-            x_min: value.x_min(),
-            y_min: value.y_min(),
-            x_max_exclusive: value.x_max_exclusive(),
-            y_max_exclusive: value.y_max_exclusive(),
-        }),
-        wire::ReplayFilterKind::Polarity => Ok(FilterSpec::Polarity {
-            include_on: value.include_on(),
-            include_off: value.include_off(),
-        }),
-        wire::ReplayFilterKind::PerPixelRefractory => Ok(FilterSpec::PerPixelRefractory {
-            refractory_us: value.refractory_us(),
-        }),
-        wire::ReplayFilterKind::SpatiotemporalNeighbor => Ok(FilterSpec::SpatiotemporalNeighbor {
-            time_window_us: value.time_window_us(),
-            radius_px: value.radius_px(),
-            min_neighbors: value.min_neighbors(),
-        }),
-        _ => Err(DecodeError::replay("unknown replay filter kind")),
+        ReplayFilterDecodeError::ChainTooLong => "replay snapshot filter chain exceeds five stages",
     }
 }
 
-fn encode_filter<'a>(
-    builder: &mut FlatBufferBuilder<'a>,
-    filter: &FilterSpec,
-) -> WIPOffset<wire::ReplayFilterSpec<'a>> {
-    let mut args = wire::ReplayFilterSpecArgs {
-        kind: filter_kind_to_wire(filter.kind()),
-        ..Default::default()
-    };
-    match filter {
+fn filter_fields_from_spec(filter: &FilterSpec) -> ReplayFilterFields {
+    match *filter {
         FilterSpec::TemporalRange {
             start_us,
             end_us_exclusive,
-        } => {
-            args.start_us = *start_us;
-            args.end_us_exclusive_hi = (*end_us_exclusive >> 64) as u64;
-            args.end_us_exclusive_lo = *end_us_exclusive as u64;
-        }
+        } => ReplayFilterFields::TemporalRange {
+            start_us,
+            end_us_exclusive,
+        },
         FilterSpec::SpatialRoi {
             x_min,
             y_min,
             x_max_exclusive,
             y_max_exclusive,
-        } => {
-            args.x_min = *x_min;
-            args.y_min = *y_min;
-            args.x_max_exclusive = *x_max_exclusive;
-            args.y_max_exclusive = *y_max_exclusive;
-        }
+        } => ReplayFilterFields::SpatialRoi {
+            x_min,
+            y_min,
+            x_max_exclusive,
+            y_max_exclusive,
+        },
         FilterSpec::Polarity {
             include_on,
             include_off,
-        } => {
-            args.include_on = *include_on;
-            args.include_off = *include_off;
-        }
+        } => ReplayFilterFields::Polarity {
+            include_on,
+            include_off,
+        },
         FilterSpec::PerPixelRefractory { refractory_us } => {
-            args.refractory_us = *refractory_us;
+            ReplayFilterFields::PerPixelRefractory { refractory_us }
         }
         FilterSpec::SpatiotemporalNeighbor {
             time_window_us,
             radius_px,
             min_neighbors,
-        } => {
-            args.time_window_us = *time_window_us;
-            args.radius_px = *radius_px;
-            args.min_neighbors = *min_neighbors;
-        }
+        } => ReplayFilterFields::SpatiotemporalNeighbor {
+            time_window_us,
+            radius_px,
+            min_neighbors,
+        },
     }
-    wire::ReplayFilterSpec::create(builder, &args)
+}
+
+fn filter_spec_from_fields(fields: ReplayFilterFields) -> FilterSpec {
+    match fields {
+        ReplayFilterFields::TemporalRange {
+            start_us,
+            end_us_exclusive,
+        } => FilterSpec::TemporalRange {
+            start_us,
+            end_us_exclusive,
+        },
+        ReplayFilterFields::SpatialRoi {
+            x_min,
+            y_min,
+            x_max_exclusive,
+            y_max_exclusive,
+        } => FilterSpec::SpatialRoi {
+            x_min,
+            y_min,
+            x_max_exclusive,
+            y_max_exclusive,
+        },
+        ReplayFilterFields::Polarity {
+            include_on,
+            include_off,
+        } => FilterSpec::Polarity {
+            include_on,
+            include_off,
+        },
+        ReplayFilterFields::PerPixelRefractory { refractory_us } => {
+            FilterSpec::PerPixelRefractory { refractory_us }
+        }
+        ReplayFilterFields::SpatiotemporalNeighbor {
+            time_window_us,
+            radius_px,
+            min_neighbors,
+        } => FilterSpec::SpatiotemporalNeighbor {
+            time_window_us,
+            radius_px,
+            min_neighbors,
+        },
+    }
+}
+
+fn decode_filter(value: wire::ReplayFilterSpec<'_>) -> Result<FilterSpec, DecodeError> {
+    replay_wire::decode_replay_filter(value)
+        .map(filter_spec_from_fields)
+        .map_err(|error| DecodeError::replay(replay_filter_decode_message(error)))
 }
 
 fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<FilterCounts, String> {
-    let mut stages = Vec::new();
-    if let Some(values) = value.stages() {
-        for stage in values.iter() {
-            let kind = match stage.kind() {
-                wire::ReplayFilterKind::TemporalRange => FilterKind::TemporalRange,
-                wire::ReplayFilterKind::SpatialRoi => FilterKind::SpatialRoi,
-                wire::ReplayFilterKind::Polarity => FilterKind::Polarity,
-                wire::ReplayFilterKind::PerPixelRefractory => FilterKind::PerPixelRefractory,
-                wire::ReplayFilterKind::SpatiotemporalNeighbor => {
-                    FilterKind::SpatiotemporalNeighbor
-                }
-                _ => return Err("unknown replay filter count kind".to_owned()),
-            };
-            stages.push(FilterStageCounts {
-                kind,
-                input_count: stage.input_count(),
-                retained_count: stage.retained_count(),
-            });
+    let fields = replay_wire::decode_replay_filter_counts(value).map_err(|error| match error {
+        ReplayFilterDecodeError::UnknownKind => "unknown replay filter count kind".to_owned(),
+        ReplayFilterDecodeError::EndExceedsSensorBoundary => {
+            "temporal range end exceeds the 2^64 sensor boundary".to_owned()
         }
-    }
+        ReplayFilterDecodeError::ChainTooLong => {
+            "replay snapshot filter chain exceeds five stages".to_owned()
+        }
+    })?;
     Ok(FilterCounts {
-        input_count: value.input_count(),
-        retained_count: value.retained_count(),
-        stages,
+        input_count: fields.input_count,
+        retained_count: fields.retained_count,
+        stages: fields
+            .stages
+            .into_iter()
+            .map(|stage| FilterStageCounts {
+                kind: stage.kind,
+                input_count: stage.input_count,
+                retained_count: stage.retained_count,
+            })
+            .collect(),
     })
 }
 
@@ -879,7 +923,7 @@ fn encode_filter_counts<'a>(
             wire::ReplayFilterStageCounts::create(
                 builder,
                 &wire::ReplayFilterStageCountsArgs {
-                    kind: filter_kind_to_wire(stage.kind),
+                    kind: replay_wire::filter_kind_to_wire(stage.kind),
                     input_count: stage.input_count,
                     retained_count: stage.retained_count,
                     rejected_count: stage.rejected_count(),
@@ -904,16 +948,9 @@ fn decode_filter_chain(
         flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'_>>>,
     >,
 ) -> Result<Vec<FilterSpec>, String> {
-    let Some(values) = values else {
-        return Ok(Vec::new());
-    };
-    if values.len() > event_filters::MAX_FILTER_COUNT {
-        return Err("replay snapshot filter chain exceeds five stages".to_owned());
-    }
-    values
-        .iter()
-        .map(|value| decode_filter(value).map_err(|error| error.message))
-        .collect()
+    let fields = replay_wire::decode_replay_filter_chain(values)
+        .map_err(|error| replay_filter_decode_message(error).to_owned())?;
+    Ok(fields.into_iter().map(filter_spec_from_fields).collect())
 }
 
 fn decode_snapshot(
@@ -922,50 +959,38 @@ fn decode_snapshot(
     let timeline = snapshot
         .timeline()
         .ok_or_else(|| "missing replay timeline".to_owned())?;
-    let activity_bins = timeline
-        .activity_on()
-        .map(|values| values.len())
-        .unwrap_or_default();
-    if timeline
-        .activity_off()
-        .map(|values| values.len())
-        .unwrap_or_default()
-        != activity_bins
-    {
+    let timeline = replay_wire::decode_replay_timeline(timeline);
+    let activity_bins = timeline.activity_on.len();
+    if timeline.activity_off.len() != activity_bins {
         return Err("replay activity vectors disagree".to_owned());
     }
     if activity_bins > 256 {
         return Err("replay activity exceeds 256 bins".to_owned());
     }
-    if timeline.out_point_us_exclusive_hi() != 0 {
-        return Err("replay out point exceeds the uint64 sensor boundary".to_owned());
-    }
-    let playback = PlaybackSelection::from_endpoints(
-        timeline.has_in_point().then_some(timeline.in_point_us()),
-        timeline
-            .has_out_point()
-            .then_some(timeline.out_point_us_exclusive_lo()),
-    )
-    .map_err(|error| format!("mismatched replay in and out points: {error}"))?;
+    let out_point_us_exclusive = if timeline.has_out_point {
+        Some(join_sensor_time_end(
+            timeline.out_point_us_exclusive_hi,
+            timeline.out_point_us_exclusive_lo,
+        )?)
+    } else {
+        None
+    };
+    let playback = PlaybackSelection::from_endpoints(timeline.in_point_us, out_point_us_exclusive)
+        .map_err(|error| format!("mismatched replay in and out points: {error}"))?;
     Ok(DecodedReplaySnapshot {
         source_path: timeline
-            .source_path()
-            .ok_or_else(|| "replay timeline has no source path".to_owned())?
-            .to_owned(),
-        start_us: timeline.start_us(),
-        end_us_inclusive: timeline.end_us_inclusive(),
-        cursor_us: timeline.cursor_us(),
-        playing: timeline.playing(),
-        playback_loop: timeline.playback_loop(),
-        previous_step_target_us: timeline
-            .has_previous_step_target()
-            .then_some(timeline.previous_step_target_us()),
-        next_step_target_us: timeline
-            .has_next_step_target()
-            .then_some(timeline.next_step_target_us()),
-        width: timeline.width(),
-        height: timeline.height(),
-        rate: timeline.rate(),
+            .source_path
+            .ok_or_else(|| "replay timeline has no source path".to_owned())?,
+        start_us: timeline.start_us,
+        end_us_inclusive: timeline.end_us_inclusive,
+        cursor_us: timeline.cursor_us,
+        playing: timeline.playing,
+        playback_loop: timeline.playback_loop,
+        previous_step_target_us: timeline.previous_step_target_us,
+        next_step_target_us: timeline.next_step_target_us,
+        width: timeline.width,
+        height: timeline.height,
+        rate: timeline.rate,
         playback,
         filters: decode_filter_chain(snapshot.filters())?,
         filters_bypassed: snapshot.filters_bypassed(),
@@ -973,14 +998,8 @@ fn decode_snapshot(
             .filter_counts()
             .map(decode_filter_counts)
             .transpose()?,
-        activity_on: timeline
-            .activity_on()
-            .map(|values| values.iter().collect())
-            .unwrap_or_default(),
-        activity_off: timeline
-            .activity_off()
-            .map(|values| values.iter().collect())
-            .unwrap_or_default(),
+        activity_on: timeline.activity_on,
+        activity_off: timeline.activity_off,
         activity_bins,
     })
 }
@@ -1017,30 +1036,31 @@ fn configuration_runtime_state_unchanged(state: &wire::ConfigurationState<'_>) -
     {
         return false;
     }
+    let defaults = DeviceSensorConfiguration::default();
     let Some(requested) = state.requested() else {
         return false;
     };
     let Some(biases) = requested.biases() else {
         return false;
     };
-    if biases.pr() != 0
-        || biases.fo() != 0
-        || biases.hpf() != 0
-        || biases.diff_on() != 0
-        || biases.diff() != 0
-        || biases.diff_off() != 0
-        || biases.inv() != 0
-        || biases.refr() != 0
-        || biases.reqpuy() != 0
-        || biases.reqpux() != 0
-        || biases.sendreqpdy() != 0
-        || biases.unknown_1() != 0
-        || biases.unknown_2() != 0
-        || requested.mask_intersection_only()
-        || !requested.enable_external_trigger()
-        || requested.clock() != wire::ClockValue::Internal
-        || requested.rate_limiter().is_some()
-        || !requested.enable_output()
+    if biases.pr() != defaults.biases.pr
+        || biases.fo() != defaults.biases.fo
+        || biases.hpf() != defaults.biases.hpf
+        || biases.diff_on() != defaults.biases.diff_on
+        || biases.diff() != defaults.biases.diff
+        || biases.diff_off() != defaults.biases.diff_off
+        || biases.inv() != defaults.biases.inv
+        || biases.refr() != defaults.biases.refr
+        || biases.reqpuy() != defaults.biases.reqpuy
+        || biases.reqpux() != defaults.biases.reqpux
+        || biases.sendreqpdy() != defaults.biases.sendreqpdy
+        || biases.unknown_1() != defaults.biases.unknown_1
+        || biases.unknown_2() != defaults.biases.unknown_2
+        || requested.mask_intersection_only() != defaults.mask_intersection_only
+        || requested.enable_external_trigger() != defaults.enable_external_trigger
+        || requested.clock() != defaults.clock
+        || requested.rate_limiter().is_some() != defaults.rate_limiter.is_some()
+        || requested.enable_output() != defaults.enable_output
     {
         return false;
     }
@@ -1053,32 +1073,44 @@ fn configuration_runtime_state_unchanged(state: &wire::ConfigurationState<'_>) -
     let Some(pixel_mask) = requested.pixel_mask() else {
         return false;
     };
-    if x_mask.len() != 20
-        || y_mask.len() != 12
-        || pixel_mask.len() != 21
-        || x_mask.iter().any(|value| value != 0)
-        || y_mask.iter().any(|value| value != 0)
-        || pixel_mask.iter().any(|value| value != 0)
+    if x_mask.len() != defaults.x_mask.len()
+        || y_mask.len() != defaults.y_mask.len()
+        || pixel_mask.len() != defaults.pixel_mask.len()
+        || x_mask
+            .iter()
+            .zip(&defaults.x_mask)
+            .any(|(wire, default)| wire != *default)
+        || y_mask
+            .iter()
+            .zip(&defaults.y_mask)
+            .any(|(wire, default)| wire != *default)
+        || pixel_mask
+            .iter()
+            .zip(&defaults.pixel_mask)
+            .any(|(wire, default)| wire != *default)
     {
         return false;
     }
+    let transport_defaults = TransportOptions::DEFAULT;
     let Some(transport) = state.transport() else {
         return false;
     };
-    if transport.raw()
+    if transport.raw() != transport_defaults.raw
         || transport.iterator_timeout_seconds_present()
-        || transport.serial_selector().is_some()
-        || transport.address_selector().is_some()
-        || transport.iterator_maximum_raw_packets() != 64
+            != transport_defaults.iterator_timeout_seconds.is_some()
+        || transport.serial_selector().is_some() != transport_defaults.serial_selector.is_some()
+        || transport.address_selector().is_some() != transport_defaults.address_selector.is_some()
+        || transport.iterator_maximum_raw_packets()
+            != transport_defaults.iterator_maximum_raw_packets
     {
         return false;
     }
     let Some(ring) = transport.ring() else {
         return false;
     };
-    if ring.buffer_length() != 131_072
-        || ring.ring_length() != 4_096
-        || ring.parallel_submissions() != 32
+    if ring.buffer_length() != transport_defaults.ring.buffer_length
+        || ring.ring_length() != transport_defaults.ring.ring_length
+        || ring.parallel_submissions() != transport_defaults.ring.parallel_submissions
     {
         return false;
     }
@@ -1096,6 +1128,7 @@ fn decode_replay_operation(
     operation: wire::ReplayOperationKind,
     request: &wire::ReplayAnalysisRequest<'_>,
     filters: Vec<FilterSpec>,
+    range_end_us_exclusive: u128,
 ) -> Result<ReplayOperation, DecodeError> {
     let preserve_original_events = request.preserve_original_events();
     Ok(match operation {
@@ -1117,15 +1150,15 @@ fn decode_replay_operation(
             sensor_time_us: request.sensor_time_us(),
         },
         wire::ReplayOperationKind::SetOutPoint => ReplayOperation::SetOutPoint {
-            end_us_exclusive: request.range_end_us_exclusive_lo(),
+            end_us_exclusive: range_end_us_exclusive,
         },
         wire::ReplayOperationKind::SetRange => ReplayOperation::SetRange {
             start_us: request.range_start_us(),
-            end_us_exclusive: request.range_end_us_exclusive_lo(),
+            end_us_exclusive: range_end_us_exclusive,
         },
         wire::ReplayOperationKind::SelectRange => ReplayOperation::SelectRange {
             start_us: request.range_start_us(),
-            end_us_exclusive: request.range_end_us_exclusive_lo(),
+            end_us_exclusive: range_end_us_exclusive,
         },
         wire::ReplayOperationKind::SetFilters => ReplayOperation::SetFilters {
             filters,
@@ -1140,7 +1173,7 @@ fn decode_replay_operation(
         },
         wire::ReplayOperationKind::ExportClip => ReplayOperation::ExportClip {
             start_us: request.range_start_us(),
-            end_us_exclusive: request.range_end_us_exclusive_lo(),
+            end_us_exclusive: range_end_us_exclusive,
             clip_mode: request.clip_mode(),
             output_path: request.output_path().map(str::to_owned),
             filters,
@@ -1188,8 +1221,7 @@ fn finish_packet(
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
 ) -> Result<Vec<u8>, String> {
-    encode_packet_bounded(builder, payload_type, payload)
-        .map_err(|error| format!("protocol packet rejected: {error}"))
+    replay_wire::encode_replay_packet(builder, payload_type, payload, "protocol packet rejected")
 }
 
 pub fn session_ready(device: Option<&DeviceInfo>, sensor_clock_us: u64) -> Result<Vec<u8>, String> {
@@ -1249,7 +1281,7 @@ pub fn frame_packet(frame: &NativePreviewFrame) -> Result<Vec<u8>, String> {
     .map_err(|error| format!("preview frame is outside the capture protocol bounds: {error}"))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ReplayDiagnostics {
     pub session_generation: u64,
     pub diagnostic_sequence: u64,
@@ -1266,6 +1298,7 @@ pub struct ReplayDiagnostics {
     pub preview_paused: bool,
     pub skipped_batches: u64,
     pub processing_ms: f64,
+    pub representative_window: Option<capture_protocol_core::RepresentativeEventWindowReport>,
 }
 
 pub struct RecordingDiagnosticsView<'a> {
@@ -1318,6 +1351,7 @@ pub fn diagnostics_packet_with_recording(
                 delivery_latency_ms: 0.0,
                 driver_status_available: false,
                 dropped_packets_available: false,
+                representative_window: value.representative_window.clone(),
             },
             recording: capture_protocol_core::RecordingReport {
                 phase: recording.phase,
@@ -1397,59 +1431,47 @@ pub struct ConfigurationStatePacket {
     pub error: Option<&'static str>,
 }
 
+impl ConfigurationOutcome {
+    const fn apply_status(self) -> wire::ApplyStatus {
+        match self {
+            Self::Rejected => wire::ApplyStatus::Rejected,
+            Self::Initial | Self::Applied => wire::ApplyStatus::NotRequested,
+        }
+    }
+
+    const fn acknowledged_request_id(self, request_id: u64) -> u64 {
+        match self {
+            Self::Applied => request_id,
+            Self::Initial | Self::Rejected => 0,
+        }
+    }
+}
+
 pub fn configuration_state_packet(value: &ConfigurationStatePacket) -> Result<Vec<u8>, String> {
+    encode_configuration_state_packet(
+        value.session_generation,
+        value.request_id,
+        value.outcome,
+        value.visualization,
+        value.error,
+    )
+}
+
+fn encode_configuration_state_packet(
+    session_generation: u64,
+    request_id: u64,
+    outcome: ConfigurationOutcome,
+    visualization: VisualizationSettings,
+    error: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let mut builder = FlatBufferBuilder::new();
-    let requested = default_sensor_configuration(&mut builder);
-    let transport = default_transport(&mut builder);
-    let visualization = wire::VisualizationSettings::create(
+    let state = build_configuration_state(
         &mut builder,
-        &wire::VisualizationSettingsArgs {
-            target_fps: value.visualization.target_fps,
-            accumulation_ms: value.visualization.accumulation_ms,
-            sampling_policy: value.visualization.sampling_policy,
-            display_mode: value.visualization.display_mode,
-            display_preset: value.visualization.display_preset,
-        },
-    );
-    let recording = wire::RecordingState::create(
-        &mut builder,
-        &wire::RecordingStateArgs {
-            phase: wire::RecordingPhase::Idle,
-            output_path: None,
-            session_generation: value.session_generation,
-            sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording,
-        },
-    );
-    let error = value.error.map(|error| builder.create_string(error));
-    let state = wire::ConfigurationState::create(
-        &mut builder,
-        &wire::ConfigurationStateArgs {
-            model: wire::DeviceModel::PropheseeEvk4,
-            configuration_schema_version: CONFIGURATION_SCHEMA_VERSION,
-            session_generation: value.session_generation,
-            request_id: value.request_id,
-            requested: Some(requested),
-            current: None,
-            current_origin: wire::ValueOrigin::Unknown,
-            applied: None,
-            applied_origin: wire::ValueOrigin::Unknown,
-            apply_status: match value.outcome {
-                ConfigurationOutcome::Rejected => wire::ApplyStatus::Rejected,
-                ConfigurationOutcome::Initial | ConfigurationOutcome::Applied => {
-                    wire::ApplyStatus::NotRequested
-                }
-            },
-            readback_mode: wire::ReadbackMode::Unavailable,
-            acknowledged_request_id: if value.outcome == ConfigurationOutcome::Applied {
-                value.request_id
-            } else {
-                0
-            },
-            transport: Some(transport),
-            visualization: Some(visualization),
-            recording: Some(recording),
-            error,
-        },
+        session_generation,
+        request_id,
+        outcome,
+        visualization,
+        error,
     );
     finish_packet(
         &mut builder,
@@ -1458,13 +1480,74 @@ pub fn configuration_state_packet(value: &ConfigurationStatePacket) -> Result<Ve
     )
 }
 
+fn build_configuration_state<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    session_generation: u64,
+    request_id: u64,
+    outcome: ConfigurationOutcome,
+    visualization: VisualizationSettings,
+    error: Option<&str>,
+) -> WIPOffset<wire::ConfigurationState<'a>> {
+    let requested = default_sensor_configuration(builder);
+    let transport = default_transport(builder);
+    let visualization = encode_visualization_settings(builder, visualization);
+    let recording = wire::RecordingState::create(
+        builder,
+        &wire::RecordingStateArgs {
+            phase: wire::RecordingPhase::Idle,
+            output_path: None,
+            session_generation,
+            sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording,
+        },
+    );
+    let error = error.map(|error| builder.create_string(error));
+    wire::ConfigurationState::create(
+        builder,
+        &wire::ConfigurationStateArgs {
+            model: wire::DeviceModel::PropheseeEvk4,
+            configuration_schema_version: CONFIGURATION_SCHEMA_VERSION,
+            session_generation,
+            request_id,
+            requested: Some(requested),
+            current: None,
+            current_origin: wire::ValueOrigin::Unknown,
+            applied: None,
+            applied_origin: wire::ValueOrigin::Unknown,
+            apply_status: outcome.apply_status(),
+            readback_mode: wire::ReadbackMode::Unavailable,
+            acknowledged_request_id: outcome.acknowledged_request_id(request_id),
+            transport: Some(transport),
+            visualization: Some(visualization),
+            recording: Some(recording),
+            error,
+        },
+    )
+}
+
+fn encode_visualization_settings<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
+    visualization: VisualizationSettings,
+) -> WIPOffset<wire::VisualizationSettings<'a>> {
+    wire::VisualizationSettings::create(
+        builder,
+        &wire::VisualizationSettingsArgs {
+            target_fps: visualization.target_fps,
+            accumulation_ms: visualization.accumulation_ms,
+            sampling_policy: visualization.sampling_policy,
+            display_mode: visualization.display_mode,
+            display_preset: visualization.display_preset,
+        },
+    )
+}
+
 fn default_sensor_configuration<'a>(
     builder: &mut FlatBufferBuilder<'a>,
 ) -> WIPOffset<wire::DeviceSensorConfiguration<'a>> {
+    let defaults = DeviceSensorConfiguration::default();
     let biases = wire::Biases::create(builder, &wire::BiasesArgs::default());
-    let x_mask = builder.create_vector(&[0_u64; 20]);
-    let y_mask = builder.create_vector(&[0_u64; 12]);
-    let pixel_mask = builder.create_vector(&[0_u64; 21]);
+    let x_mask = builder.create_vector(&defaults.x_mask);
+    let y_mask = builder.create_vector(&defaults.y_mask);
+    let pixel_mask = builder.create_vector(&defaults.pixel_mask);
     wire::DeviceSensorConfiguration::create(
         builder,
         &wire::DeviceSensorConfigurationArgs {
@@ -1472,11 +1555,11 @@ fn default_sensor_configuration<'a>(
             x_mask: Some(x_mask),
             y_mask: Some(y_mask),
             pixel_mask: Some(pixel_mask),
-            mask_intersection_only: false,
-            enable_external_trigger: true,
-            clock: wire::ClockValue::Internal,
+            mask_intersection_only: defaults.mask_intersection_only,
+            enable_external_trigger: defaults.enable_external_trigger,
+            clock: defaults.clock,
             rate_limiter: None,
-            enable_output: true,
+            enable_output: defaults.enable_output,
         },
     )
 }
@@ -1484,24 +1567,26 @@ fn default_sensor_configuration<'a>(
 fn default_transport<'a>(
     builder: &mut FlatBufferBuilder<'a>,
 ) -> WIPOffset<wire::TransportOptions<'a>> {
+    let defaults = TransportOptions::DEFAULT;
+    let ring = defaults.ring;
     let ring = wire::RingConfiguration::create(
         builder,
         &wire::RingConfigurationArgs {
-            buffer_length: 131_072,
-            ring_length: 4_096,
-            parallel_submissions: 32,
+            buffer_length: ring.buffer_length,
+            ring_length: ring.ring_length,
+            parallel_submissions: ring.parallel_submissions,
         },
     );
     wire::TransportOptions::create(
         builder,
         &wire::TransportOptionsArgs {
-            iterator_timeout_seconds_present: false,
-            iterator_timeout_seconds: 0.0,
-            raw: false,
+            iterator_timeout_seconds_present: defaults.iterator_timeout_seconds.is_some(),
+            iterator_timeout_seconds: defaults.iterator_timeout_seconds.unwrap_or(0.0),
+            raw: defaults.raw,
             serial_selector: None,
             address_selector: None,
             ring: Some(ring),
-            iterator_maximum_raw_packets: 64,
+            iterator_maximum_raw_packets: defaults.iterator_maximum_raw_packets,
         },
     )
 }
@@ -1529,7 +1614,7 @@ pub struct ReplaySnapshot<'a> {
 
 pub fn replay_ready(generation: u64, snapshot: &ReplaySnapshot<'_>) -> Result<Vec<u8>, String> {
     let mut builder = FlatBufferBuilder::new();
-    let snapshot = encode_snapshot(&mut builder, snapshot);
+    let snapshot = encode_snapshot(&mut builder, snapshot)?;
     let ready = wire::ReplayAnalysisReady::create(
         &mut builder,
         &wire::ReplayAnalysisReadyArgs {
@@ -1553,7 +1638,9 @@ pub fn replay_result(
     snapshot: Option<&ReplaySnapshot<'_>>,
 ) -> Result<Vec<u8>, String> {
     let mut builder = FlatBufferBuilder::new();
-    let snapshot = snapshot.map(|snapshot| encode_snapshot(&mut builder, snapshot));
+    let snapshot = snapshot
+        .map(|snapshot| encode_snapshot(&mut builder, snapshot))
+        .transpose()?;
     let message = message
         .map(|message| builder.create_string(&capture_protocol_core::bounded_text(message, 8192)));
     let result = wire::ReplayAnalysisResult::create(
@@ -1587,7 +1674,9 @@ pub fn replay_export_result(
     receipt: Option<&ExportReceipt>,
 ) -> Result<Vec<u8>, String> {
     let mut builder = FlatBufferBuilder::new();
-    let receipt = receipt.map(|receipt| encode_export_receipt(&mut builder, receipt));
+    let receipt = receipt
+        .map(|receipt| encode_export_receipt(&mut builder, receipt))
+        .transpose()?;
     let message = message
         .map(|message| builder.create_string(&capture_protocol_core::bounded_text(message, 8192)));
     let result = wire::ReplayAnalysisResult::create(
@@ -1612,7 +1701,8 @@ pub fn replay_export_result(
 fn encode_export_receipt<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     receipt: &ExportReceipt,
-) -> WIPOffset<wire::ClipExportReceipt<'a>> {
+) -> Result<WIPOffset<wire::ClipExportReceipt<'a>>, String> {
+    let (end_hi, end_lo) = split_sensor_time_end(receipt.end_sensor_time_us_exclusive)?;
     let path = builder.create_string(&receipt.input_path);
     let capture_id = receipt
         .input_capture_id
@@ -1634,14 +1724,14 @@ fn encode_export_receipt<'a>(
         &receipt.applied_filters_json,
         4096,
     ));
-    wire::ClipExportReceipt::create(
+    Ok(wire::ClipExportReceipt::create(
         builder,
         &wire::ClipExportReceiptArgs {
             input_identity: Some(identity),
             output_path: Some(output_path),
             start_sensor_time_us: receipt.start_sensor_time_us,
-            end_sensor_time_us_exclusive_hi: 0,
-            end_sensor_time_us_exclusive_lo: receipt.end_sensor_time_us_exclusive,
+            end_sensor_time_us_exclusive_hi: end_hi,
+            end_sensor_time_us_exclusive_lo: end_lo,
             clip_type: receipt.clip_type,
             events_written: receipt.events_written,
             triggers_written: receipt.triggers_written,
@@ -1650,7 +1740,7 @@ fn encode_export_receipt<'a>(
             output_file_bytes: receipt.output_file_bytes,
             applied_filters_json: Some(filters),
         },
-    )
+    ))
 }
 
 pub fn export_progress_packet(
@@ -1688,7 +1778,11 @@ pub fn export_progress_packet(
 fn encode_snapshot<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     snapshot: &ReplaySnapshot<'_>,
-) -> WIPOffset<wire::ReplayAnalysisSnapshot<'a>> {
+) -> Result<WIPOffset<wire::ReplayAnalysisSnapshot<'a>>, String> {
+    let (out_point_hi, out_point_lo) = match snapshot.playback.out_point_us_exclusive() {
+        Some(value) => split_sensor_time_end(value)?,
+        None => (0, 0),
+    };
     let source_path = builder.create_string(snapshot.source_path);
     let activity_on = builder.create_vector(snapshot.activity_on);
     let activity_off = builder.create_vector(snapshot.activity_off);
@@ -1703,8 +1797,8 @@ fn encode_snapshot<'a>(
             has_in_point: snapshot.playback.in_point_us().is_some(),
             in_point_us: snapshot.playback.in_point_us().unwrap_or(0),
             has_out_point: snapshot.playback.out_point_us_exclusive().is_some(),
-            out_point_us_exclusive_hi: 0,
-            out_point_us_exclusive_lo: snapshot.playback.out_point_us_exclusive().unwrap_or(0),
+            out_point_us_exclusive_hi: out_point_hi,
+            out_point_us_exclusive_lo: out_point_lo,
             has_previous_step_target: snapshot.previous_step_target_us.is_some(),
             previous_step_target_us: snapshot.previous_step_target_us.unwrap_or(0),
             has_next_step_target: snapshot.next_step_target_us.is_some(),
@@ -1720,13 +1814,13 @@ fn encode_snapshot<'a>(
     let filters = snapshot
         .filters
         .iter()
-        .map(|filter| encode_filter(builder, filter))
+        .map(filter_fields_from_spec)
         .collect::<Vec<_>>();
-    let filters = builder.create_vector(&filters);
+    let filters = replay_wire::encode_replay_filter_vector(builder, &filters);
     let filter_counts = snapshot
         .filter_counts
         .map(|counts| encode_filter_counts(builder, counts));
-    wire::ReplayAnalysisSnapshot::create(
+    Ok(wire::ReplayAnalysisSnapshot::create(
         builder,
         &wire::ReplayAnalysisSnapshotArgs {
             timeline: Some(timeline),
@@ -1734,7 +1828,7 @@ fn encode_snapshot<'a>(
             filters_bypassed: snapshot.filters_bypassed,
             filter_counts,
         },
-    )
+    ))
 }
 
 pub fn encode_command(kind: wire::CommandKind) -> Vec<u8> {
@@ -1771,47 +1865,13 @@ pub fn encode_display_request(
     visualization: VisualizationSettings,
 ) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::new();
-    let requested = default_sensor_configuration(&mut builder);
-    let transport = default_transport(&mut builder);
-    let visualization = wire::VisualizationSettings::create(
+    let state = build_configuration_state(
         &mut builder,
-        &wire::VisualizationSettingsArgs {
-            target_fps: visualization.target_fps,
-            accumulation_ms: visualization.accumulation_ms,
-            sampling_policy: visualization.sampling_policy,
-            display_mode: visualization.display_mode,
-            display_preset: visualization.display_preset,
-        },
-    );
-    let recording = wire::RecordingState::create(
-        &mut builder,
-        &wire::RecordingStateArgs {
-            phase: wire::RecordingPhase::Idle,
-            output_path: None,
-            session_generation,
-            sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording,
-        },
-    );
-    let state = wire::ConfigurationState::create(
-        &mut builder,
-        &wire::ConfigurationStateArgs {
-            model: wire::DeviceModel::PropheseeEvk4,
-            configuration_schema_version: CONFIGURATION_SCHEMA_VERSION,
-            session_generation,
-            request_id,
-            requested: Some(requested),
-            current: None,
-            current_origin: wire::ValueOrigin::Unknown,
-            applied: None,
-            applied_origin: wire::ValueOrigin::Unknown,
-            apply_status: wire::ApplyStatus::NotRequested,
-            readback_mode: wire::ReadbackMode::Unavailable,
-            acknowledged_request_id: 0,
-            transport: Some(transport),
-            visualization: Some(visualization),
-            recording: Some(recording),
-            error: None,
-        },
+        session_generation,
+        request_id,
+        ConfigurationOutcome::Initial,
+        visualization,
+        None,
     );
     encode_packet(
         &mut builder,
@@ -1869,7 +1929,8 @@ pub fn encode_replay_command(command: &ReplayCommand) -> Vec<u8> {
         }
         ReplayOperation::SetOutPoint { end_us_exclusive } => {
             args.operation = wire::ReplayOperationKind::SetOutPoint;
-            args.range_end_us_exclusive_lo = *end_us_exclusive;
+            args.range_end_us_exclusive_hi = (*end_us_exclusive >> 64) as u64;
+            args.range_end_us_exclusive_lo = *end_us_exclusive as u64;
         }
         ReplayOperation::SetRange {
             start_us,
@@ -1877,7 +1938,8 @@ pub fn encode_replay_command(command: &ReplayCommand) -> Vec<u8> {
         } => {
             args.operation = wire::ReplayOperationKind::SetRange;
             args.range_start_us = *start_us;
-            args.range_end_us_exclusive_lo = *end_us_exclusive;
+            args.range_end_us_exclusive_hi = (*end_us_exclusive >> 64) as u64;
+            args.range_end_us_exclusive_lo = *end_us_exclusive as u64;
         }
         ReplayOperation::SelectRange {
             start_us,
@@ -1885,7 +1947,8 @@ pub fn encode_replay_command(command: &ReplayCommand) -> Vec<u8> {
         } => {
             args.operation = wire::ReplayOperationKind::SelectRange;
             args.range_start_us = *start_us;
-            args.range_end_us_exclusive_lo = *end_us_exclusive;
+            args.range_end_us_exclusive_hi = (*end_us_exclusive >> 64) as u64;
+            args.range_end_us_exclusive_lo = *end_us_exclusive as u64;
         }
         ReplayOperation::SetFilters {
             filters,
@@ -1923,7 +1986,8 @@ pub fn encode_replay_command(command: &ReplayCommand) -> Vec<u8> {
         } => {
             args.operation = wire::ReplayOperationKind::ExportClip;
             args.range_start_us = *start_us;
-            args.range_end_us_exclusive_lo = *end_us_exclusive;
+            args.range_end_us_exclusive_hi = (*end_us_exclusive >> 64) as u64;
+            args.range_end_us_exclusive_lo = *end_us_exclusive as u64;
             args.clip_mode = *clip_mode;
             args.output_path = output_path
                 .as_deref()
@@ -1950,16 +2014,121 @@ fn encode_filter_chain<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     filters: &[FilterSpec],
 ) -> WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'a>>>> {
-    let filters = filters
+    let fields = filters
         .iter()
-        .map(|filter| encode_filter(builder, filter))
+        .map(filter_fields_from_spec)
         .collect::<Vec<_>>();
-    builder.create_vector(&filters)
+    replay_wire::encode_replay_filter_vector(builder, &fields)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_snapshot_round_trips_all_filters_and_counts() {
+        let filters = vec![
+            FilterSpec::TemporalRange {
+                start_us: 10,
+                end_us_exclusive: 1_000,
+            },
+            FilterSpec::SpatialRoi {
+                x_min: 1,
+                y_min: 2,
+                x_max_exclusive: 30,
+                y_max_exclusive: 40,
+            },
+            FilterSpec::Polarity {
+                include_on: true,
+                include_off: false,
+            },
+            FilterSpec::PerPixelRefractory { refractory_us: 25 },
+            FilterSpec::SpatiotemporalNeighbor {
+                time_window_us: 50,
+                radius_px: 2,
+                min_neighbors: 8,
+            },
+        ];
+        let counts = FilterCounts {
+            input_count: 100,
+            retained_count: 40,
+            stages: vec![
+                event_filters::FilterStageCounts {
+                    kind: event_filters::FilterKind::TemporalRange,
+                    input_count: 100,
+                    retained_count: 60,
+                },
+                event_filters::FilterStageCounts {
+                    kind: event_filters::FilterKind::Polarity,
+                    input_count: 60,
+                    retained_count: 40,
+                },
+            ],
+        };
+        let snapshot = ReplaySnapshot {
+            source_path: "/recordings/source.mcap",
+            start_us: 0,
+            end_us_inclusive: 2_000,
+            cursor_us: 500,
+            playing: true,
+            playback_loop: true,
+            previous_step_target_us: Some(400),
+            next_step_target_us: Some(600),
+            width: 320,
+            height: 240,
+            rate: 1.5,
+            playback: PlaybackSelection::Committed(SensorTimeRange::new(100, 1_900).unwrap()),
+            filters: &filters,
+            filters_bypassed: false,
+            filter_counts: Some(&counts),
+            activity_on: &[1, 2, 3],
+            activity_off: &[3, 2, 1],
+        };
+        let packet = replay_ready(9, &snapshot).expect("ready packet");
+        let WorkerMessage::ReplayReady {
+            generation,
+            snapshot: decoded,
+        } = decode_worker_message(&packet).expect("worker message")
+        else {
+            panic!("expected replay ready");
+        };
+        assert_eq!(generation, 9);
+        assert_eq!(decoded.source_path.as_str(), snapshot.source_path);
+        assert_eq!(decoded.playback, snapshot.playback);
+        assert_eq!(decoded.filters, filters);
+        assert_eq!(decoded.filter_counts.as_ref(), Some(&counts));
+        assert_eq!(decoded.activity_on.as_slice(), snapshot.activity_on);
+        assert_eq!(decoded.activity_off.as_slice(), snapshot.activity_off);
+        assert_eq!(decoded.activity_bins, 3);
+    }
+
+    #[test]
+    fn initial_configuration_packet_matches_display_request_wire_format() {
+        let visualization = VisualizationSettings {
+            target_fps: 60,
+            accumulation_ms: 80,
+            ..VisualizationSettings::default()
+        };
+        let display = encode_display_request(9, 3, visualization);
+        let initial = configuration_state_packet(&ConfigurationStatePacket {
+            session_generation: 9,
+            request_id: 3,
+            outcome: ConfigurationOutcome::Initial,
+            visualization,
+            error: None,
+        })
+        .expect("initial configuration");
+        assert_eq!(display, initial);
+        let ControlMessage::Configuration(request) =
+            decode_control(&display).expect("display request")
+        else {
+            panic!("expected display configuration request");
+        };
+        assert_eq!(request.session_generation, 9);
+        assert_eq!(request.request_id, 3);
+        assert_eq!(request.visualization, visualization);
+        assert!(request.runtime_state_unchanged);
+    }
 
     #[test]
     fn device_attachment_round_trips() {
@@ -2178,6 +2347,7 @@ mod tests {
             preview_paused: true,
             skipped_batches: 3,
             processing_ms: 8.25,
+            representative_window: None,
         })
         .expect("diagnostics packet");
         let WorkerMessage::Diagnostics(decoded) = decode_worker_message(&diagnostics).unwrap()
@@ -2209,5 +2379,177 @@ mod tests {
         };
         assert_eq!(sequence, 1);
         assert_eq!(pixels, vec![1, 2]);
+    }
+
+    #[test]
+    fn exclusive_endpoint_two_to_the_64_round_trips_through_commands_and_snapshots() {
+        let exclusive_max = SENSOR_TIME_END_EXCLUSIVE_MAX;
+        for operation in [
+            ReplayOperation::SetOutPoint {
+                end_us_exclusive: exclusive_max,
+            },
+            ReplayOperation::SetRange {
+                start_us: u64::MAX - 1,
+                end_us_exclusive: exclusive_max,
+            },
+            ReplayOperation::SelectRange {
+                start_us: u64::MAX - 1,
+                end_us_exclusive: exclusive_max,
+            },
+            ReplayOperation::ExportClip {
+                start_us: u64::MAX - 1,
+                end_us_exclusive: exclusive_max,
+                clip_mode: wire::ClipExportMode::OriginalEvents,
+                output_path: Some("/tmp/clip.mcap".to_owned()),
+                filters: Vec::new(),
+            },
+        ] {
+            let command = ReplayCommand {
+                generation: 7,
+                request_id: 11,
+                source_generation: 7,
+                input_path: Some("/recordings/source.mcap".to_owned()),
+                operation,
+            };
+            let packet = encode_replay_command(&command);
+            assert_eq!(
+                decode_control(&packet).expect("full u128 endpoint command"),
+                ControlMessage::Replay(command)
+            );
+        }
+
+        let snapshot = ReplaySnapshot {
+            source_path: "/recordings/source.mcap",
+            start_us: 0,
+            end_us_inclusive: u64::MAX,
+            cursor_us: u64::MAX,
+            playing: false,
+            playback_loop: false,
+            previous_step_target_us: None,
+            next_step_target_us: None,
+            width: 320,
+            height: 240,
+            rate: 1.0,
+            playback: PlaybackSelection::Committed(
+                SensorTimeRange::new(u64::MAX - 1, exclusive_max).unwrap(),
+            ),
+            filters: &[],
+            filters_bypassed: false,
+            filter_counts: None,
+            activity_on: &[],
+            activity_off: &[],
+        };
+        let packet = replay_ready(9, &snapshot).expect("ready with exclusive max");
+        let WorkerMessage::ReplayReady {
+            snapshot: decoded, ..
+        } = decode_worker_message(&packet).expect("decode ready")
+        else {
+            panic!("expected replay ready");
+        };
+        assert_eq!(
+            decoded.playback.out_point_us_exclusive(),
+            Some(exclusive_max)
+        );
+
+        let out_only = ReplaySnapshot {
+            playback_loop: true,
+            playback: PlaybackSelection::OutPointExclusive {
+                out_point_us_exclusive: exclusive_max,
+            },
+            ..snapshot
+        };
+        let packet = replay_ready(9, &out_only).expect("ready with out-only max");
+        let WorkerMessage::ReplayReady {
+            snapshot: decoded, ..
+        } = decode_worker_message(&packet).expect("decode ready")
+        else {
+            panic!("expected replay ready");
+        };
+        assert_eq!(
+            decoded.playback,
+            PlaybackSelection::OutPointExclusive {
+                out_point_us_exclusive: exclusive_max
+            }
+        );
+    }
+
+    #[test]
+    fn exclusive_endpoint_above_two_to_the_64_is_rejected() {
+        let invalid = SENSOR_TIME_END_EXCLUSIVE_MAX + 1;
+        let command = ReplayCommand {
+            generation: 7,
+            request_id: 11,
+            source_generation: 7,
+            input_path: Some("/recordings/source.mcap".to_owned()),
+            operation: ReplayOperation::SetOutPoint {
+                end_us_exclusive: invalid,
+            },
+        };
+        let packet = encode_replay_command(&command);
+        let error = decode_control(&packet).expect_err("out-of-range endpoint");
+        assert!(error.message.contains("2^64"));
+        assert!(
+            SensorTimeRange::new(0, invalid).is_err(),
+            "range constructor must reject values above the exclusive maximum"
+        );
+        assert_eq!(
+            SensorTimeRange::new(u64::MAX, SENSOR_TIME_END_EXCLUSIVE_MAX)
+                .expect("max endpoint is accepted")
+                .end_us_exclusive,
+            SENSOR_TIME_END_EXCLUSIVE_MAX
+        );
+    }
+
+    #[test]
+    fn export_receipt_exclusive_max_round_trips_and_invalid_halves_reject() {
+        let receipt = ExportReceipt {
+            input_path: "/recordings/source.mcap".to_owned(),
+            input_device: 1,
+            input_inode: 2,
+            input_size_bytes: 3,
+            input_modified_ns: 4,
+            input_capture_id: None,
+            output_path: "/recordings/clip.mcap".to_owned(),
+            start_sensor_time_us: u64::MAX - 1,
+            end_sensor_time_us_exclusive: SENSOR_TIME_END_EXCLUSIVE_MAX,
+            clip_type: wire::ClipExportMode::OriginalEvents,
+            events_written: 1,
+            triggers_written: 0,
+            decoded_sensor_bytes: 10,
+            output_payload_bytes: 26,
+            output_file_bytes: 100,
+            applied_filters_json: "[]".to_owned(),
+        };
+        let packet = replay_export_result(
+            7,
+            11,
+            wire::ReplayAnalysisOutcomeKind::Exported,
+            None,
+            Some(&receipt),
+        )
+        .expect("export result");
+        let WorkerMessage::ReplayResult {
+            receipt: Some(decoded),
+            ..
+        } = decode_worker_message(&packet).expect("decode export result")
+        else {
+            panic!("expected export receipt");
+        };
+        assert_eq!(decoded, receipt);
+
+        let invalid = ExportReceipt {
+            end_sensor_time_us_exclusive: SENSOR_TIME_END_EXCLUSIVE_MAX + 1,
+            ..receipt
+        };
+        assert!(
+            replay_export_result(
+                7,
+                11,
+                wire::ReplayAnalysisOutcomeKind::Exported,
+                None,
+                Some(&invalid),
+            )
+            .is_err()
+        );
     }
 }
