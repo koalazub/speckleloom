@@ -3144,6 +3144,7 @@ impl Render for CaptureWindow {
                 .child(design_controls::nested_y_scroll(
                     div()
                         .id("session-technical-details")
+                        .debug_selector(|| "session-technical-details".to_owned())
                         .w_full()
                         .min_w_0()
                         .max_h(rems(7.5))
@@ -3867,6 +3868,16 @@ impl Render for CaptureWindow {
             },
             cx,
         );
+        let body = div()
+            .id("capture-workspace")
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(body)
+            .when_some(notification_tray, |workspace, tray| workspace.child(tray));
 
         let command_palette_overlay = match self.command_palette.as_ref() {
             Some(state) => {
@@ -4011,7 +4022,6 @@ impl Render for CaptureWindow {
                 )
             })
             .child(body)
-            .when_some(notification_tray, |root, tray| root.child(tray))
             .child(
                 div()
                     .id("replay-drop-feedback")
