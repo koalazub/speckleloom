@@ -18,7 +18,7 @@ pub enum RecordingContextCodecError {
     InvalidTextValue,
     InvalidQuantityValue,
     ContextOnNonStartCommand,
-    PacketTooLarge,
+    PacketTooLarge(Box<crate::ProtocolError>),
 }
 
 impl Display for RecordingContextCodecError {
@@ -43,7 +43,9 @@ impl Display for RecordingContextCodecError {
             Self::ContextOnNonStartCommand => {
                 formatter.write_str("recording context is only valid on StartRecording")
             }
-            Self::PacketTooLarge => formatter.write_str("recording command exceeds the 4 MiB payload limit"),
+            Self::PacketTooLarge(_) => {
+                formatter.write_str("recording command exceeds the 4 MiB payload limit")
+            }
         }
     }
 }
@@ -52,6 +54,7 @@ impl Error for RecordingContextCodecError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Context(error) => Some(error),
+            Self::PacketTooLarge(error) => Some(error.as_ref()),
             _ => None,
         }
     }

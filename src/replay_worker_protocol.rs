@@ -1007,11 +1007,22 @@ fn decode_visualization(
     value: wire::VisualizationSettings<'_>,
 ) -> Result<VisualizationSettings, DecodeError> {
     let sampling_policy = wire::VisualizationSamplingPolicy::try_from(value.sampling_policy())
-        .map_err(|_| DecodeError::configuration("unknown visualization sampling policy"))?;
-    let display_mode = wire::DisplayMode::try_from(value.display_mode())
-        .map_err(|_| DecodeError::configuration("unknown visualization display mode"))?;
-    let display_preset = wire::DisplayPreset::try_from(value.display_preset())
-        .map_err(|_| DecodeError::configuration("unknown visualization display preset"))?;
+        .map_err(|error| {
+            DecodeError::configuration(format!(
+                "unknown visualization sampling policy {}",
+                error.raw
+            ))
+        })?;
+    let display_mode = wire::DisplayMode::try_from(value.display_mode()).map_err(|error| {
+        DecodeError::configuration(format!("unknown visualization display mode {}", error.raw))
+    })?;
+    let display_preset =
+        wire::DisplayPreset::try_from(value.display_preset()).map_err(|error| {
+            DecodeError::configuration(format!(
+                "unknown visualization display preset {}",
+                error.raw
+            ))
+        })?;
     if !(1..=240).contains(&value.target_fps())
         || !(1..=10_000).contains(&value.accumulation_ms())
         || sampling_policy != wire::VisualizationSamplingPolicy::ReplaceLatest

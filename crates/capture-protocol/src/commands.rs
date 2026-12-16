@@ -357,7 +357,7 @@ pub(crate) fn encode_wire_command(
         wire::Payload::Command,
         command.as_union_value(),
     )
-    .map_err(|_| RecordingContextCodecError::PacketTooLarge)
+    .map_err(|error| RecordingContextCodecError::PacketTooLarge(Box::new(error)))
 }
 
 pub fn encode_command(

@@ -111,7 +111,7 @@ pub fn decode_hot_pixel_baseline_report(
         .payload_as_hot_pixel_baseline_report()
         .ok_or(ProtocolError::UnknownUnion)?;
     let status = wire::HotPixelBaselineStatus::try_from(value.status())
-        .map_err(|_| ProtocolError::InvalidHotPixelReport)?;
+        .map_err(ProtocolError::UnknownEnum)?;
     let candidates = value
         .candidates()
         .ok_or(ProtocolError::InvalidHotPixelReport)?;

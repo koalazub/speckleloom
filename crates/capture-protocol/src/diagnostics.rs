@@ -387,14 +387,10 @@ fn decode_representative_window(
 pub fn decode_display_adjustment(
     value: wire::DisplayAdjustmentDiagnostics<'_>,
 ) -> Result<DisplayAdjustmentDiagnostics, ProtocolError> {
-    let mode = wire::DisplayMode::try_from(value.mode())
-        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
-    let preset = wire::DisplayPreset::try_from(value.preset())
-        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
-    let reason = wire::DisplayAdjustmentReason::try_from(value.reason())
-        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
-    let provenance = wire::DisplayAdjustmentProvenance::try_from(value.provenance())
-        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
+    let mode: wire::DisplayMode = decode_wire_enum(value.mode())?;
+    let preset: wire::DisplayPreset = decode_wire_enum(value.preset())?;
+    let reason: wire::DisplayAdjustmentReason = decode_wire_enum(value.reason())?;
+    let provenance: wire::DisplayAdjustmentProvenance = decode_wire_enum(value.provenance())?;
     if !(1..=10_000).contains(&value.applied_accumulation_ms())
         || value
             .median_events_per_us()

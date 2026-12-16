@@ -974,7 +974,12 @@ fn hot_pixel_baseline_report_decode_rejects_unknown_wire_status() {
     builder.finish_size_prefixed(envelope, Some("PCAP"));
     assert_eq!(
         decode_hot_pixel_baseline_report(builder.finished_data()),
-        Err(ProtocolError::InvalidHotPixelReport)
+        Err(ProtocolError::UnknownEnum(
+            capture_protocol_core::UnknownWireEnum {
+                enum_name: "HotPixelBaselineStatus",
+                raw: 9,
+            }
+        ))
     );
 }
 

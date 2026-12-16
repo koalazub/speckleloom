@@ -5,7 +5,7 @@ use native_stream_types::{
     HotPixelDetectionProfile, HotPixelProfile, PixelMaskEncoding, PixelMaskProfile,
 };
 
-use crate::wire;
+use crate::{UnknownWireEnum, wire};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotPixelProfileState {
@@ -41,8 +41,8 @@ impl HotPixelProfileState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PixelProfileError {
     UnpairedProfiles,
-    UnknownSupport,
-    UnknownEncoding,
+    UnknownSupport(UnknownWireEnum),
+    UnknownEncoding(UnknownWireEnum),
     UnexpectedIndexOffset,
     SupportEncodingMismatch,
     InvalidMaskProfile,
@@ -69,7 +69,7 @@ pub(crate) fn decode_profile_state(
         _ => return Err(PixelProfileError::UnpairedProfiles),
     };
     let encoding_kind = wire::PixelMaskEncodingKind::try_from(mask.encoding())
-        .map_err(|_| PixelProfileError::UnknownEncoding)?;
+        .map_err(PixelProfileError::UnknownEncoding)?;
     let encoding = match encoding_kind {
         wire::PixelMaskEncodingKind::Unsupported => {
             if mask.index_offset() != 0 {
@@ -105,7 +105,7 @@ pub(crate) fn decode_profile_state(
         encoding,
     };
     let support_kind = wire::PixelMaskSupport::try_from(mask.support())
-        .map_err(|_| PixelProfileError::UnknownSupport)?;
+        .map_err(PixelProfileError::UnknownSupport)?;
     let supported = match support_kind {
         wire::PixelMaskSupport::Supported => true,
         wire::PixelMaskSupport::Unsupported => false,

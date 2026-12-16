@@ -207,26 +207,44 @@ fn display_diagnostics_decode_rejects_unknown_wire_enums() {
     };
     let (mode, preset, reason, provenance) = valid();
     let invalid = [
-        raw_packet(wire::raw::DisplayMode(2), preset, reason, provenance),
-        raw_packet(mode, wire::raw::DisplayPreset(3), reason, provenance),
-        raw_packet(
-            mode,
-            preset,
-            wire::raw::DisplayAdjustmentReason(6),
-            provenance,
+        (
+            raw_packet(wire::raw::DisplayMode(2), preset, reason, provenance),
+            "DisplayMode",
+            2,
         ),
-        raw_packet(
-            mode,
-            preset,
-            reason,
-            wire::raw::DisplayAdjustmentProvenance(4),
+        (
+            raw_packet(mode, wire::raw::DisplayPreset(3), reason, provenance),
+            "DisplayPreset",
+            3,
+        ),
+        (
+            raw_packet(
+                mode,
+                preset,
+                wire::raw::DisplayAdjustmentReason(6),
+                provenance,
+            ),
+            "DisplayAdjustmentReason",
+            6,
+        ),
+        (
+            raw_packet(
+                mode,
+                preset,
+                reason,
+                wire::raw::DisplayAdjustmentProvenance(4),
+            ),
+            "DisplayAdjustmentProvenance",
+            4,
         ),
     ];
-    for packet in invalid {
+    for (packet, enum_name, raw) in invalid {
         let mut sequence = 42;
         assert_eq!(
             decode_size_prefixed(&packet, &mut sequence),
-            Err(ProtocolError::InvalidDisplayAdjustment)
+            Err(ProtocolError::UnknownEnum(
+                capture_protocol_core::UnknownWireEnum { enum_name, raw }
+            ))
         );
         assert_eq!(sequence, 42);
     }

@@ -195,8 +195,12 @@ fn validate_packet_size_bounded(
     if packet.len() > max_packet_bytes.min(MAX_ENVELOPE_PACKET_BYTES) {
         return Err(ProtocolError::TooLarge);
     }
-    let prefix = <[u8; ENVELOPE_PREFIX_BYTES]>::try_from(&packet[..ENVELOPE_PREFIX_BYTES])
-        .map_err(|_| ProtocolError::InvalidLength)?;
+    let prefix = [
+        packet[0],
+        packet[1],
+        packet[2],
+        packet[ENVELOPE_PREFIX_BYTES - 1],
+    ];
     let declared = declared_packet_length(prefix)?;
     if declared != packet.len() - ENVELOPE_PREFIX_BYTES {
         return Err(ProtocolError::LengthMismatch);

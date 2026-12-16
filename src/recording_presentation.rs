@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn phase_class_maps_active_completed_failed_idle_unavailable_and_unknown() {
+    fn phase_class_maps_active_completed_failed_idle_and_unavailable() {
         assert_eq!(
             RecordingPhaseClass::from_phase(None),
             RecordingPhaseClass::Unavailable
@@ -456,10 +456,6 @@ mod tests {
         assert_eq!(
             RecordingPhaseClass::from_phase(Some(RecordingPhase::Failed)),
             RecordingPhaseClass::Failed
-        );
-        assert_eq!(
-            RecordingPhaseClass::from_phase(Some(RecordingPhase(255))),
-            RecordingPhaseClass::Unknown
         );
         assert!(!phase_is_active(None));
     }
