@@ -396,7 +396,8 @@ fn control_decoder_maps_piezo_reconnect_without_payload() {
         capture_protocol_core::CommandKind::ReconnectPiezo,
         "",
         0,
-    );
+    )
+    .unwrap();
     let WorkerCommand::ReconnectPiezo = decode_control(&packet).unwrap() else {
         panic!("piezo reconnect command was lost");
     };
@@ -404,7 +405,8 @@ fn control_decoder_maps_piezo_reconnect_without_payload() {
         capture_protocol_core::CommandKind::ReconnectPiezo,
         "/unexpected",
         0,
-    );
+    )
+    .unwrap();
     assert!(matches!(
         decode_control(&with_path),
         Ok(WorkerCommand::Unsupported(_))
@@ -433,7 +435,8 @@ fn control_decoder_carries_hot_pixel_baseline_generations() {
         capture_protocol_core::CommandKind::StartHotPixelBaseline,
         "",
         0,
-    );
+    )
+    .unwrap();
     assert!(matches!(
         decode_control(&missing).unwrap(),
         WorkerCommand::Unsupported(message) if message.contains("nonzero generation")
@@ -453,7 +456,8 @@ fn rerun_stream_command_is_view_only_and_rejects_a_recording_path() {
         capture_protocol_core::CommandKind::EnableRerun,
         "",
         0,
-    );
+    )
+    .unwrap();
     assert!(matches!(
         decode_control(&stream).unwrap(),
         WorkerCommand::EnableRerun
@@ -462,7 +466,8 @@ fn rerun_stream_command_is_view_only_and_rejects_a_recording_path() {
         capture_protocol_core::CommandKind::EnableRerun,
         "/fixture/view.rrd",
         0,
-    );
+    )
+    .unwrap();
     assert!(matches!(
         decode_control(&recording).unwrap(),
         WorkerCommand::Unsupported(message) if message.contains("view-only")
@@ -636,7 +641,7 @@ fn rejected_recording_start_preserves_stream_state_and_creates_no_file() {
             false,
             snapshot.recording.phase()
         ));
-        let packet = diagnostics_packet(&snapshot, 0, 1, 1);
+        let packet = diagnostics_packet(&snapshot, 0, 1, 1).unwrap();
         let recording = packet_envelope(&packet)
             .payload_as_diagnostics()
             .unwrap()
@@ -881,12 +886,12 @@ fn ready_and_terminal_packets_use_the_production_v1_envelope() {
         width: 640,
         height: 480,
     };
-    let ready = ready_packet(&info, 17);
+    let ready = ready_packet(&info, 17).unwrap();
     let envelope = packet_envelope(&ready);
     assert_eq!(envelope.version(), 1);
     assert_eq!(envelope.payload_type(), wire::Payload::SessionReady);
     assert!(flatbuffers::buffer_has_identifier(&ready, "PCAP", true));
-    let finished = finished_packet(12, 0.5, None);
+    let finished = finished_packet(12, 0.5, None).unwrap();
     let envelope = packet_envelope(&finished);
     assert_eq!(envelope.version(), 1);
     assert_eq!(envelope.payload_type(), wire::Payload::SessionFinished);
@@ -898,7 +903,7 @@ fn latest_frame_output_is_coalesced_before_terminal_completion() {
     let bus = OutputBus::default();
     assert!(!bus.publish_frame(vec![1]));
     assert!(bus.publish_frame(vec![2]));
-    bus.publish_terminal(finished_packet(0, 0.0, None)).unwrap();
+    bus.publish_terminal(finished_packet(0, 0.0, None).unwrap()).unwrap();
     assert!(matches!(bus.wait_next(), Some(OutputItem::Packet(_))));
     assert!(bus.wait_next().is_none());
 }
@@ -1251,7 +1256,7 @@ fn pending_start_and_queue_overflow_abort_without_successful_finalization() {
                     let snapshot = stats
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    diagnostics_packet(&snapshot, queue.pending_bytes(), 1, 1)
+                    diagnostics_packet(&snapshot, queue.pending_bytes(), 1, 1).unwrap()
                 };
                 bus.complete_diagnostics(ticket);
                 let diagnostics = packet_envelope(&packet)
@@ -1286,9 +1291,9 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let bus = Arc::new(OutputBus::default());
     for _ in 0..OUTPUT_CONTROL_LIMIT {
-        bus.publish_critical(ready_packet(&info, 0)).unwrap();
+        bus.publish_critical(ready_packet(&info, 0).unwrap()).unwrap();
     }
-    assert!(bus.publish_critical(ready_packet(&info, 0)).is_err());
+    assert!(bus.publish_critical(ready_packet(&info, 0).unwrap()).is_err());
     queue
         .push_control(unavailable_recording_start(path.clone()))
         .unwrap();
@@ -1346,7 +1351,7 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
         bus.state.lock().unwrap().critical.len(),
         OUTPUT_CONTROL_LIMIT
     );
-    assert!(bus.publish_terminal(finished_packet(0, 0.0, None)).is_ok());
+    assert!(bus.publish_terminal(finished_packet(0, 0.0, None).unwrap()).is_ok());
     bus.close();
     let mut ordinary_packets = 0;
     let mut terminal_packets = 0;

@@ -61,11 +61,6 @@ pub(crate) fn bench_piezo_card(
             },
             p.warning,
         ),
-        _ => (
-            "Unknown".to_owned(),
-            "The piezo state is unavailable.".to_owned(),
-            p.secondary,
-        ),
     };
     let wavegen_status = if targets.includes_wavegen() {
         match bench.wavegen_setup {

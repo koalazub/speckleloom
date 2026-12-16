@@ -1,3 +1,5 @@
+type PresetMutation = fn(&mut DeviceSensorConfiguration);
+
 fn preset_snapshot() -> Snapshot {
     let mut state = configuration_state(44, 2, 2, wire::ApplyStatus::AppliedUnverified);
     state.current = Some(state.requested.clone());
@@ -233,6 +235,67 @@ fn preset_load_cannot_bypass_descriptor_access_or_changed_driver() {
                 .stage_preset(&preset, &checkpoint, &changed, false)
                 .is_err()
         );
+        assert_eq!(controller.configuration().cloned(), original.configuration().cloned());
+        assert_eq!(controller.applied().cloned(), original.applied().cloned());
+    }
+}
+
+#[test]
+fn preset_rejects_unavailable_mask_and_flag_fields_with_their_own_labels() {
+    fn change_x_mask(configuration: &mut DeviceSensorConfiguration) {
+        configuration.x_mask[0] = 1;
+    }
+    fn change_y_mask(configuration: &mut DeviceSensorConfiguration) {
+        configuration.y_mask[0] = 1;
+    }
+    fn change_pixel_mask(configuration: &mut DeviceSensorConfiguration) {
+        configuration.pixel_mask[0] = 1;
+    }
+    fn change_mask_intersection_only(configuration: &mut DeviceSensorConfiguration) {
+        configuration.mask_intersection_only = !configuration.mask_intersection_only;
+    }
+    fn change_enable_output(configuration: &mut DeviceSensorConfiguration) {
+        configuration.enable_output = !configuration.enable_output;
+    }
+    let snapshot = preset_snapshot();
+    let mut original = DeviceControlsController::default();
+    original.sync(&snapshot);
+    let checkpoint = original.preset_checkpoint(&snapshot).unwrap();
+    let cases: [(wire::AttributeId, &str, PresetMutation); 5] = [
+        (wire::AttributeId::XMask, "X mask", change_x_mask),
+        (wire::AttributeId::YMask, "Y mask", change_y_mask),
+        (wire::AttributeId::PixelMask, "Pixel mask", change_pixel_mask),
+        (
+            wire::AttributeId::MaskIntersectionOnly,
+            "mask intersection only",
+            change_mask_intersection_only,
+        ),
+        (
+            wire::AttributeId::EnableOutput,
+            "event output",
+            change_enable_output,
+        ),
+    ];
+    for (id, label, change) in cases {
+        let mut candidate = checkpoint.draft.clone();
+        change(&mut candidate);
+        let preset = preset_for(&snapshot, candidate);
+        let mut blocked = snapshot.clone();
+        blocked
+            .device_capabilities
+            .as_mut()
+            .unwrap()
+            .attributes
+            .iter_mut()
+            .find(|attribute| attribute.id == id)
+            .unwrap()
+            .writable = false;
+        let mut controller = original.clone();
+        let error = controller
+            .stage_preset(&preset, &checkpoint, &blocked, false)
+            .unwrap_err();
+        assert!(error.contains(label), "{error}");
+        assert!(!error.contains("unknown bias"), "{error}");
         assert_eq!(controller.configuration().cloned(), original.configuration().cloned());
         assert_eq!(controller.applied().cloned(), original.applied().cloned());
     }

@@ -328,11 +328,6 @@ pub(super) fn hot_pixel_report_assessment(
                 recovery: "Use a longer baseline with a stable, nonzero median. Cover the aperture for a dark defect run, then check again. Do not apply a mask from this report.",
             }
         }
-        _ => HotPixelReportAssessment::Rejected {
-            status: "Unsupported baseline status",
-            detail: "The report status is not recognised by this build.".into(),
-            recovery: "Update the application or start a new preview.",
-        },
     }
 }
 
@@ -448,10 +443,6 @@ pub(super) fn hot_pixel_start_reason(snapshot: &Snapshot) -> Option<String> {
         Some(wire::RecordingPhase::Failed) => {
             Some("Start a new preview after the recording error before checking hot pixels.".into())
         }
-        Some(_) => Some(
-            "Recording state is unknown. Wait until it is confirmed idle before checking hot pixels."
-                .into(),
-        ),
         None => Some("Wait for recording to be confirmed idle before checking hot pixels.".into()),
     }
 }

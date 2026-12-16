@@ -257,11 +257,12 @@ pub(crate) fn device_attachment_payload(meta: &TrialMeta, geometry: SensorGeomet
         height: u32::from(geometry.height),
         error: None,
     };
-    encode_session_ready(source, Some(&descriptor), 0)
+    let ready = encode_session_ready(source, Some(&descriptor), 0).expect("device attachment");
+    ready
 }
 
 pub(crate) fn completion_attachment_payload(events_total: u64, elapsed_seconds: f64) -> Vec<u8> {
-    encode_session_finished(events_total, elapsed_seconds, None)
+    encode_session_finished(events_total, elapsed_seconds, None).expect("completion attachment")
 }
 
 pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, TrialIoError> {

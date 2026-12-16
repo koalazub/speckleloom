@@ -391,7 +391,6 @@ pub fn hot_pixel_baseline_status_copy(
         capture_protocol::wire::HotPixelBaselineStatus::RejectedGeometry => {
             "an unsupported geometry"
         }
-        _ => "an unknown status",
     }
 }
 

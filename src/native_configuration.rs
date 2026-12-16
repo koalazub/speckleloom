@@ -229,7 +229,6 @@ fn native_sensor_configuration_checked(
                 NativeSensorClock::InternalWithOutputEnabled
             }
             wire::ClockValue::External => NativeSensorClock::External,
-            _ => return Err(ConfigurationError::UnknownClockValue),
         },
         rate_limiter: configuration
             .rate_limiter
@@ -345,12 +344,6 @@ fn validate_visualization_settings_checked(
     }
     if settings.sampling_policy != wire::VisualizationSamplingPolicy::ReplaceLatest {
         return Err(ConfigurationError::UnknownSamplingPolicy);
-    }
-    if !matches!(
-        settings.display_mode,
-        wire::DisplayMode::Manual | wire::DisplayMode::Automatic
-    ) {
-        return Err(ConfigurationError::UnknownDisplayMode);
     }
     crate::native_display_policy::DisplayPolicy::for_preset(settings.display_preset)
         .map_err(ConfigurationError::DisplayPresetUnsupported)?;
@@ -791,7 +784,7 @@ mod tests {
         let previous = baseline_state();
         let mut requested = previous.clone();
         requested.request_id += 1;
-        requested.visualization.display_mode = wire::DisplayMode(255);
+        requested.visualization.accumulation_ms = 0;
         let error = validate_visualization_settings(&requested.visualization).unwrap_err();
         let rejected = rejected_state(requested, &previous, error);
         assert_eq!(rejected.visualization, previous.visualization);
@@ -810,11 +803,11 @@ mod tests {
             Err(ConfigurationError::TargetFpsOutOfRange { .. })
         ));
         settings.target_fps = 30;
-        settings.display_preset = wire::DisplayPreset(255);
-        assert!(matches!(
+        settings.sampling_policy = wire::VisualizationSamplingPolicy::FixedRate;
+        assert_eq!(
             validate_visualization_settings_checked(&settings),
-            Err(ConfigurationError::DisplayPresetUnsupported(_))
-        ));
+            Err(ConfigurationError::UnknownSamplingPolicy)
+        );
     }
 
     #[test]

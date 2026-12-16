@@ -594,10 +594,12 @@ pub(super) fn recorder_worker(
                         queue.complete_control_operation();
                         continue;
                     }
-                    let _ = bus.publish_critical(super::output::error_packet(
+                    if let Ok(packet) = super::output::error_packet(
                         "recording_stop",
                         "recording stop rejected because no recording is active",
-                    ));
+                    ) {
+                        let _ = bus.publish_critical(packet);
+                    }
                     bus.force_diagnostics();
                     queue.complete_control_operation();
                     continue;
@@ -697,10 +699,11 @@ pub(super) fn reject_recording_start(
         }
     }
     bus.force_diagnostics();
-    bus.publish_critical(super::output::error_packet(
+    let packet = super::output::error_packet(
         "recording_start",
         &message.chars().take(512).collect::<String>(),
-    ))
+    )?;
+    bus.publish_critical(packet)
 }
 
 #[derive(Clone, Copy)]

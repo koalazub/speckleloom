@@ -3,6 +3,28 @@ use crate::capture_protocol::wire;
 
 use std::collections::BTreeMap;
 
+fn attribute(
+    descriptor: &Evk4DeviceCapabilities,
+    id: wire::AttributeId,
+) -> &AttributeCapabilityDescriptor {
+    descriptor
+        .attributes
+        .iter()
+        .find(|attribute| attribute.id == id)
+        .unwrap()
+}
+
+fn attribute_mut(
+    descriptor: &mut Evk4DeviceCapabilities,
+    id: wire::AttributeId,
+) -> &mut AttributeCapabilityDescriptor {
+    descriptor
+        .attributes
+        .iter_mut()
+        .find(|attribute| attribute.id == id)
+        .unwrap()
+}
+
 fn fixture() -> ConfigurationState {
     let requested = DeviceSensorConfiguration {
         biases: Biases {
@@ -246,22 +268,40 @@ fn evk4_capabilities_publish_actual_factory_bias_register_defaults() {
     };
     let descriptor =
         evk4_device_capabilities_with_bias_defaults("0.17.0", None, &defaults).unwrap();
-    let bias_values = descriptor.attributes[..13]
-        .iter()
-        .map(|attribute| attribute.default_value.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        bias_values,
-        [124, 83, 0, 102, 77, 73, 91, 20, 140, 124, 148, 116, 81]
-            .into_iter()
-            .map(|value| Some(CapabilityValue::Int16(value)))
-            .collect::<Vec<_>>()
-    );
-    for attribute in &descriptor.attributes[..13] {
-        if matches!(
-            attribute.id,
-            wire::AttributeId::BiasDiffOn | wire::AttributeId::BiasDiffOff
-        ) {
+    let expected = [
+        (BiasField::Pr, 124),
+        (BiasField::Fo, 83),
+        (BiasField::Hpf, 0),
+        (BiasField::DiffOn, 102),
+        (BiasField::Diff, 77),
+        (BiasField::DiffOff, 73),
+        (BiasField::Inv, 91),
+        (BiasField::Refr, 20),
+        (BiasField::Reqpuy, 140),
+        (BiasField::Reqpux, 124),
+        (BiasField::Sendreqpdy, 148),
+        (BiasField::Unknown1, 116),
+        (BiasField::Unknown2, 81),
+    ];
+    for field in BiasField::ALL {
+        let attribute = attribute(
+            &descriptor,
+            wire::AttributeId::from_raw(field.attribute_number()).unwrap(),
+        );
+        let expected_value = expected
+            .iter()
+            .find(|(expected_field, _)| *expected_field == field)
+            .map(|(_, value)| *value)
+            .unwrap();
+        assert_eq!(
+            attribute.default_value,
+            Some(CapabilityValue::Int16(expected_value))
+        );
+        assert_eq!(
+            attribute.default_value,
+            Some(CapabilityValue::Int16(field.value(&defaults)))
+        );
+        if matches!(field, BiasField::DiffOn | BiasField::DiffOff) {
             assert_eq!(attribute.bounds.knowledge, wire::ConstraintKnowledge::Known);
             assert_eq!(
                 attribute.bounds.provenance,
@@ -366,12 +406,14 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
         descriptor
             .attributes
             .iter()
-            .map(|item| item.id.0)
+            .map(|item| item.id.raw_value())
             .collect::<Vec<_>>(),
         (1..=43).collect::<Vec<_>>()
     );
     assert_eq!(
-        descriptor.attributes[0].bounds.knowledge,
+        attribute(&descriptor, wire::AttributeId::BiasPr)
+            .bounds
+            .knowledge,
         wire::ConstraintKnowledge::Unknown
     );
     let encoded = encode_device_capabilities(&descriptor).unwrap();
@@ -382,7 +424,7 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
         .find(|attribute| attribute.id == wire::AttributeId::SystemTime)
         .unwrap();
     assert_eq!(system_time.field_path, "system_time");
-    assert_eq!(system_time.value_type, wire::AttributeValueType::Float64);
+    assert_eq!(system_time.value_type(), wire::AttributeValueType::Float64);
     assert_eq!(system_time.unit, wire::AttributeUnit::Seconds);
     assert!(system_time.readable);
     assert!(!system_time.writable);
@@ -480,33 +522,44 @@ fn evk4_capability_codec_round_trips_and_rejects_bad_metadata() {
     assert_rejected(invalid);
 
     let mut invalid = bounded.clone();
-    invalid.attributes[0].bounds.minimum = Some(CapabilityValue::Int16(22));
+    attribute_mut(&mut invalid, wire::AttributeId::BiasPr)
+        .bounds
+        .minimum = Some(CapabilityValue::Int16(22));
     assert_rejected(invalid);
 
     let mut invalid = bounded.clone();
-    invalid.attributes[0].bounds.maximum = None;
+    attribute_mut(&mut invalid, wire::AttributeId::BiasPr)
+        .bounds
+        .maximum = None;
     assert_rejected(invalid);
 
     let mut invalid = bounded.clone();
-    invalid.attributes[0].bounds.minimum_provenance = wire::ConstraintProvenance::WireType;
+    attribute_mut(&mut invalid, wire::AttributeId::BiasPr)
+        .bounds
+        .minimum_provenance = wire::ConstraintProvenance::WireType;
     assert_rejected(invalid);
 
     let mut invalid = descriptor.clone();
-    invalid.attributes[0].default_value = Some(CapabilityValue::Boolean(true));
+    attribute_mut(&mut invalid, wire::AttributeId::BiasPr).default_value =
+        Some(CapabilityValue::Boolean(true));
     assert!(validate_device_capabilities(&invalid).is_err());
     let mut invalid = descriptor.clone();
-    invalid.attributes[1].id = invalid.attributes[0].id;
+    attribute_mut(&mut invalid, wire::AttributeId::BiasFo).id = wire::AttributeId::BiasPr;
     assert!(validate_device_capabilities(&invalid).is_err());
     let mut invalid = descriptor.clone();
-    invalid.attributes[0].field_path = "x".repeat(257);
+    attribute_mut(&mut invalid, wire::AttributeId::BiasPr).field_path = "x".repeat(257);
     assert!(validate_device_capabilities(&invalid).is_err());
     assert!(matches!(
         decode_device_capabilities(&encoded[..encoded.len() - 1]),
         Err(ConfigurationError::InvalidLength)
     ));
     assert!(matches!(
-        decode_device_capabilities(&vec![0; MAX_ENVELOPE_BYTES + 1]),
+        decode_device_capabilities(&vec![0; MAX_ENVELOPE_PACKET_BYTES + 1]),
         Err(ConfigurationError::TooLarge)
+    ));
+    assert!(matches!(
+        decode_device_capabilities(&vec![0; MAX_ENVELOPE_BYTES + 1]),
+        Err(ConfigurationError::InvalidLength)
     ));
     let protocol_two = encode_device_capabilities_with_versions(&descriptor, 2, 1).unwrap();
     assert!(matches!(

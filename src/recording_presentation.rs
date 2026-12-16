@@ -18,7 +18,6 @@ pub enum RecordingPhaseClass {
     Active,
     Completed,
     Failed,
-    Unknown,
 }
 
 impl RecordingPhaseClass {
@@ -31,7 +30,6 @@ impl RecordingPhaseClass {
             ) => Self::Active,
             Some(RecordingPhase::Completed) => Self::Completed,
             Some(RecordingPhase::Failed) => Self::Failed,
-            Some(_) => Self::Unknown,
         }
     }
 
@@ -110,9 +108,7 @@ impl RecordingPresentation {
             RecordingPhaseClass::Active
             | RecordingPhaseClass::Completed
             | RecordingPhaseClass::Failed => input.recording_file.map(str::to_owned),
-            RecordingPhaseClass::Unavailable
-            | RecordingPhaseClass::Idle
-            | RecordingPhaseClass::Unknown => None,
+            RecordingPhaseClass::Unavailable | RecordingPhaseClass::Idle => None,
         };
         let name = if phase_is_active(input.phase) {
             recorded_name.or(pending_name)
@@ -129,9 +125,7 @@ impl RecordingPresentation {
             RecordingPhaseClass::Failed => RecordingTone::Danger,
             RecordingPhaseClass::Completed => RecordingTone::Success,
             RecordingPhaseClass::Active => RecordingTone::Live,
-            RecordingPhaseClass::Unavailable
-            | RecordingPhaseClass::Idle
-            | RecordingPhaseClass::Unknown => RecordingTone::Normal,
+            RecordingPhaseClass::Unavailable | RecordingPhaseClass::Idle => RecordingTone::Normal,
         };
         let note = match class {
             RecordingPhaseClass::Failed => "Check the save folder, then start another recording.",
@@ -139,16 +133,12 @@ impl RecordingPresentation {
             RecordingPhaseClass::Active => {
                 "Recording does not stop the preview. Stop the preview to end the session."
             }
-            RecordingPhaseClass::Unavailable
-            | RecordingPhaseClass::Idle
-            | RecordingPhaseClass::Unknown
+            RecordingPhaseClass::Unavailable | RecordingPhaseClass::Idle
                 if input.preview.is_active() =>
             {
                 "Stop the preview to end the session, or record events to an MCAP file."
             }
-            RecordingPhaseClass::Unavailable
-            | RecordingPhaseClass::Idle
-            | RecordingPhaseClass::Unknown => {
+            RecordingPhaseClass::Unavailable | RecordingPhaseClass::Idle => {
                 "Start the preview, then record events to an MCAP file."
             }
         };
@@ -303,7 +293,6 @@ pub fn recording_summary(phase: Option<RecordingPhase>) -> &'static str {
         Some(RecordingPhase::Completed) => "Recording saved",
         Some(RecordingPhase::Failed) => "Recording failed",
         None => "Recording status unavailable",
-        Some(_) => "Recording status unavailable",
     }
 }
 
@@ -312,9 +301,7 @@ pub fn recording_symbol(phase: Option<RecordingPhase>) -> &'static str {
         RecordingPhaseClass::Active => "●",
         RecordingPhaseClass::Completed => "✓",
         RecordingPhaseClass::Failed => "!",
-        RecordingPhaseClass::Idle
-        | RecordingPhaseClass::Unavailable
-        | RecordingPhaseClass::Unknown => "○",
+        RecordingPhaseClass::Idle | RecordingPhaseClass::Unavailable => "○",
     }
 }
 
@@ -423,11 +410,11 @@ mod tests {
     }
 
     #[test]
-    fn typed_presentation_input_derives_editable_from_phase_and_handles_unknown_phase() {
+    fn typed_presentation_input_derives_editable_from_phase_and_handles_absent_phase() {
         assert!(!phase_is_active(None));
         assert!(phase_is_active(Some(RecordingPhase::Recording)));
         let presentation = RecordingPresentation::from_input(RecordingPresentationInput {
-            phase: Some(RecordingPhase(255)),
+            phase: None,
             preview: PreviewActivity::Inactive,
             recording_file: Some("ignored.mcap"),
             pending: Some(Path::new("/tmp/pending.mcap")),
@@ -437,8 +424,8 @@ mod tests {
         assert_eq!(presentation.name, "pending.mcap");
         assert_eq!(presentation.status, "Recording status unavailable");
         assert_eq!(
-            RecordingPhaseClass::from_phase(Some(RecordingPhase(255))),
-            RecordingPhaseClass::Unknown
+            RecordingPhaseClass::from_phase(None),
+            RecordingPhaseClass::Unavailable
         );
     }
 

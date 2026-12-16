@@ -376,7 +376,7 @@ fn native_diagnostics_keep_unavailable_drop_count_separate_from_measured_zero() 
             }),
         };
         record_batch_stats(&mut stats, &batch);
-        let packet = diagnostics_packet(&stats, 0, 1, 1);
+        let packet = diagnostics_packet(&stats, 0, 1, 1).unwrap();
         let diagnostics = packet_envelope(&packet)
             .payload_as_diagnostics()
             .expect("diagnostics payload");
@@ -518,7 +518,7 @@ fn representative_window_snapshot_keeps_fixed_bucket_history() {
 fn diagnostics_packet_exposes_representative_window() {
     let mut stats = StreamStats::default();
     record_batch_stats(&mut stats, &rate_test_batch(0, 200_000, 5_000));
-    let packet = diagnostics_packet(&stats, 0, 3, 9);
+    let packet = diagnostics_packet(&stats, 0, 3, 9).unwrap();
     let envelope = packet_envelope(&packet);
     let diagnostics = envelope
         .payload_as_diagnostics()

@@ -822,7 +822,6 @@ impl RerunCommand {
                 Some(VisualizationPhase::Connecting) => "Cancel Rerun Connection",
                 Some(VisualizationPhase::Failed) => "Retry Rerun Stream",
                 None => "Rerun Unavailable",
-                Some(_) => "Rerun Unavailable",
             },
         }
     }
@@ -1265,7 +1264,6 @@ impl CommandState {
                 RecordingPhase::Failed if report.retryable() => "Start Recording",
                 RecordingPhase::Failed => "Recording Failed",
                 RecordingPhase::Idle | RecordingPhase::Completed => "Start Recording",
-                _ => "Recording Unavailable",
             },
         }
     }

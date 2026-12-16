@@ -86,7 +86,8 @@ impl CameraSession {
     }
 
     fn command(&mut self, kind: CommandKind, path: Option<&str>) {
-        let packet = capture_protocol_core::encode_command(kind, path.unwrap_or(""), 20);
+        let packet = capture_protocol_core::encode_command(kind, path.unwrap_or(""), 20)
+            .expect("fixture command packet");
         let input = self.input.as_mut().unwrap();
         input.write_all(&packet).unwrap();
         input.flush().unwrap();

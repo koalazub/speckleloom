@@ -258,7 +258,16 @@ fn send_shutdown_command(
     child_stdin: &mut ControlPipe<std::process::ChildStdin>,
     stderr_text: &mut String,
 ) -> bool {
-    let bytes = capture_protocol::encode_command(UiCommand::Shutdown, "", 0);
+    let bytes = match capture_protocol::encode_command(UiCommand::Shutdown, "", 0) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            append_limited(
+                stderr_text,
+                &format!("Graceful shutdown command could not be encoded: {error}\n"),
+            );
+            return false;
+        }
+    };
     if let Err(error) = child_stdin.send(&bytes) {
         append_limited(
             stderr_text,
@@ -717,7 +726,26 @@ pub fn run_worker(
                         });
                     }
                     Ok(Control::Command(kind, path, accumulation_ms)) => {
-                        let bytes = capture_protocol::encode_command(kind, &path, accumulation_ms);
+                        let bytes = match capture_protocol::encode_command(
+                            kind,
+                            &path,
+                            accumulation_ms,
+                        ) {
+                            Ok(bytes) => bytes,
+                            Err(error) => {
+                                append_limited(
+                                    &mut stderr_text,
+                                    &format!("{} command encoding failed: {error}\n", kind.label()),
+                                );
+                                set(&inner, &notifications, |snapshot| {
+                                    snapshot.message = format!(
+                                        "The {} command could not be encoded. Restart capture, then retry.",
+                                        kind.label()
+                                    );
+                                });
+                                continue;
+                            }
+                        };
                         if let Err(error) = child_stdin.send(&bytes) {
                             append_limited(
                                 &mut stderr_text,

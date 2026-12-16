@@ -1312,7 +1312,7 @@ fn diagnostics_text(snapshot: &Snapshot) -> Option<String> {
                 .unwrap_or_else(|| "Unavailable".into());
             lines.push(format!(
                 "transport id={} path={} host_shadow={} unit={:?} change_mode={:?} default={}",
-                attribute.id.0,
+                attribute.id.raw_value(),
                 attribute.field_path,
                 active,
                 attribute.unit,
@@ -2083,8 +2083,10 @@ impl DeviceControlsWindow {
                 bias_control_status(id, descriptor(id), bounds, writable)
             };
             let row = div()
-                .id(ElementId::Name(format!("dc-bias-{}", id.0).into()))
-                .debug_selector(move || format!("dc-bias-row-{}", id.0))
+                .id(ElementId::Name(
+                    format!("dc-bias-{}", id.raw_value()).into(),
+                ))
+                .debug_selector(move || format!("dc-bias-row-{}", id.raw_value()))
                 .tab_index(0)
                 .tab_stop(can_edit)
                 .role(if editing {
@@ -2119,7 +2121,7 @@ impl DeviceControlsWindow {
                 .py_1()
                 .child(
                     div()
-                        .debug_selector(move || format!("dc-bias-label-{}", id.0))
+                        .debug_selector(move || format!("dc-bias-label-{}", id.raw_value()))
                         .min_w_0()
                         .flex_basis(gpui::rems(10.5))
                         .flex_shrink(1.)
@@ -2131,7 +2133,7 @@ impl DeviceControlsWindow {
                 )
                 .child(
                     div()
-                        .debug_selector(move || format!("dc-bias-value-{}", id.0))
+                        .debug_selector(move || format!("dc-bias-value-{}", id.raw_value()))
                         .min_w(rems(7.5))
                         .flex_grow(1.)
                         .flex_shrink(1.)
@@ -2177,7 +2179,7 @@ impl DeviceControlsWindow {
                 .child(row);
             let shell = if editing {
                 shell.child(action_button(
-                    format!("dc-paste-bias-{}", id.0),
+                    format!("dc-paste-bias-{}", id.raw_value()),
                     "Paste Value",
                     palette,
                     cx.listener(|this, _, _, cx| this.paste_edit(cx)),
@@ -2353,7 +2355,7 @@ impl DeviceControlsWindow {
                 let status = descriptor_control_status(descriptor(id), writable);
                 switches = switches
                     .child(boolean_control(
-                        format!("dc-flag-{}", id.0),
+                        format!("dc-flag-{}", id.raw_value()),
                         label,
                         is_on,
                         palette,
@@ -2834,7 +2836,7 @@ impl DeviceControlsWindow {
                 ] {
                     if let Some(attribute) = descriptor(id) {
                         diagnostics = diagnostics.child(readable_value_box(
-                            format!("dc-descriptor-{}", id.0),
+                            format!("dc-descriptor-{}", id.raw_value()),
                             format!(
                                 "{}, readable={}, live value unavailable",
                                 attribute.field_path, attribute.readable
@@ -2856,10 +2858,12 @@ impl DeviceControlsWindow {
                             .unwrap_or_else(|| "Unavailable".into());
                         diagnostics = diagnostics
                             .child(readable_value_box(
-                                format!("dc-transport-{}", id.0),
+                                format!("dc-transport-{}", id.raw_value()),
                                 format!(
                                     "ID {}, {}, host shadow {}",
-                                    attribute.id.0, attribute.field_path, active
+                                    attribute.id.raw_value(),
+                                    attribute.field_path,
+                                    active
                                 ),
                                 palette,
                                 false,
@@ -4129,7 +4133,7 @@ mod tests {
                 .find(|attribute| attribute.id == id)
                 .unwrap();
             assert_eq!(descriptor.field_path, expected_path);
-            assert_eq!(descriptor.value_type, wire::AttributeValueType::Int16);
+            assert_eq!(descriptor.value_type(), wire::AttributeValueType::Int16);
             assert!(descriptor.writable);
             assert_eq!(descriptor.change_mode, wire::ChangeMode::LiveUpdate);
             assert_eq!(

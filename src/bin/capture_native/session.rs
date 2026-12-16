@@ -530,7 +530,8 @@ impl CommandContext<'_> {
             let reopened_info = self.camera_session.info().clone();
             let reopened_capabilities = native_configuration::evk4_capabilities()?;
             let reopened_capabilities_packet = device_capabilities_packet(&reopened_capabilities)?;
-            self.bus.publish_critical(ready_packet(&reopened_info, 0))?;
+            self.bus
+                .publish_critical(ready_packet(&reopened_info, 0)?)?;
             self.bus
                 .publish_critical(reopened_capabilities_packet.clone())?;
             publish_configuration_state(self.bus, &reopened_state)?;
@@ -671,7 +672,7 @@ pub(super) fn run_camera(
     let mut hot_pixel = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy)?;
 
     let session_result = (|| -> Result<(), NativeWorkerFailure> {
-        bus.publish_critical(ready_packet(&info, 0))?;
+        bus.publish_critical(ready_packet(&info, 0)?)?;
         let capabilities = if camera_session
             .camera()?
             .capabilities()

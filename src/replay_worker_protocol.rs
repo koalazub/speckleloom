@@ -6,7 +6,6 @@ mod replay_wire;
 use capture_protocol_core::{
     CommonMessage, DeviceDescriptor, FramePacket, ProtocolError,
     configuration::{DeviceSensorConfiguration, TransportOptions},
-    encode_packet,
 };
 use event_filters::{FilterCounts, FilterSpec, FilterStageCounts};
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
@@ -1007,11 +1006,15 @@ fn decode_snapshot(
 fn decode_visualization(
     value: wire::VisualizationSettings<'_>,
 ) -> Result<VisualizationSettings, DecodeError> {
+    let sampling_policy = wire::VisualizationSamplingPolicy::try_from(value.sampling_policy())
+        .map_err(|_| DecodeError::configuration("unknown visualization sampling policy"))?;
+    let display_mode = wire::DisplayMode::try_from(value.display_mode())
+        .map_err(|_| DecodeError::configuration("unknown visualization display mode"))?;
+    let display_preset = wire::DisplayPreset::try_from(value.display_preset())
+        .map_err(|_| DecodeError::configuration("unknown visualization display preset"))?;
     if !(1..=240).contains(&value.target_fps())
         || !(1..=10_000).contains(&value.accumulation_ms())
-        || value.sampling_policy() != wire::VisualizationSamplingPolicy::ReplaceLatest
-        || value.display_mode().variant_name().is_none()
-        || value.display_preset().variant_name().is_none()
+        || sampling_policy != wire::VisualizationSamplingPolicy::ReplaceLatest
     {
         return Err(DecodeError::configuration(
             "visualization settings are outside replay bounds",
@@ -1020,9 +1023,9 @@ fn decode_visualization(
     Ok(VisualizationSettings {
         target_fps: value.target_fps(),
         accumulation_ms: value.accumulation_ms(),
-        sampling_policy: value.sampling_policy(),
-        display_mode: value.display_mode(),
-        display_preset: value.display_preset(),
+        sampling_policy,
+        display_mode,
+        display_preset,
     })
 }
 
@@ -1240,18 +1243,16 @@ pub fn session_ready_for(
         height: device.height,
         error: None,
     });
-    Ok(capture_protocol_core::encode_session_ready(
-        source,
-        descriptor.as_ref(),
-        sensor_clock_us,
-    ))
+    capture_protocol_core::encode_session_ready(source, descriptor.as_ref(), sensor_clock_us)
+        .map_err(|error| error.to_string())
 }
 
 pub fn session_error(category: &str, message: &str) -> Result<Vec<u8>, String> {
-    Ok(capture_protocol_core::encode_session_error(
+    capture_protocol_core::encode_session_error(
         category,
         &capture_protocol_core::bounded_text(message, 8192),
-    ))
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub fn session_finished(
@@ -1259,13 +1260,14 @@ pub fn session_finished(
     elapsed_seconds: f64,
     error: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    Ok(capture_protocol_core::encode_session_finished(
+    capture_protocol_core::encode_session_finished(
         total_events,
         elapsed_seconds,
         error
             .map(|message| capture_protocol_core::bounded_text(message, 8192))
             .as_deref(),
-    ))
+    )
+    .map_err(|error| error.to_string())
 }
 
 pub fn frame_packet(frame: &NativePreviewFrame) -> Result<Vec<u8>, String> {
@@ -1334,85 +1336,84 @@ pub fn diagnostics_packet_with_recording(
     value: &ReplayDiagnostics,
     recording: RecordingDiagnosticsView<'_>,
 ) -> Result<Vec<u8>, String> {
-    Ok(capture_protocol_core::encode_diagnostics(
-        &capture_protocol_core::DiagnosticsReport {
-            session_generation: value.session_generation,
-            diagnostic_sequence: value.diagnostic_sequence,
-            acquisition: capture_protocol_core::AcquisitionReport {
-                sensor_clock_us: value.sensor_clock_us,
-                total_events: value.total_events,
-                positive_events: value.positive_events,
-                negative_events: value.negative_events,
-                total_rate_hz: value.total_rate_hz,
-                positive_rate_hz: value.positive_rate_hz,
-                negative_rate_hz: value.negative_rate_hz,
-                backlog: 0,
-                dropped_packets: 0,
-                delivery_latency_ms: 0.0,
-                driver_status_available: false,
-                dropped_packets_available: false,
-                representative_window: value.representative_window.clone(),
-            },
-            recording: capture_protocol_core::RecordingReport {
-                phase: recording.phase,
-                path: recording.path.map(str::to_owned),
-                bytes_written: recording.bytes_written,
-                events_written: recording.events_written,
-                triggers_written: recording.triggers_written,
-                queue_bytes: recording.queue_bytes,
-                finalized: recording.finalized,
-                error: recording.error.map(str::to_owned),
-                outcome: recording.outcome,
-                raw_evidence: capture_protocol_core::RawEvidenceReport {
-                    phase: wire::RawEvidencePhase::Idle,
-                    path: None,
-                    bytes_written: 0,
-                    blocks_written: 0,
-                    blocks_admitted: 0,
-                    finalized: false,
-                    error: None,
-                },
-                derived_mcap: capture_protocol_core::DerivedMcapReport {
-                    phase: wire::DerivedMcapPhase::Idle,
-                    path: recording.path.map(str::to_owned),
-                    events_written: recording.events_written,
-                    triggers_written: recording.triggers_written,
-                    bytes_written: recording.bytes_written,
-                    queue_bytes: recording.queue_bytes,
-                    queue_high_water_bytes: 0,
-                    live_failures: 0,
-                    admission_failures: 0,
-                    recovery_attempts: 0,
-                    derivation_elapsed_ms: 0,
-                    finalized: recording.finalized,
-                    error: recording.error.map(str::to_owned),
-                    piezo_samples_written: 0,
-                },
-            },
-            preview: capture_protocol_core::PreviewReport {
-                sequence: value.preview_sequence,
-                fps: value.preview_fps,
-                accumulation_ms: value.accumulation_ms,
-                paused: value.preview_paused,
-                skipped_batches: value.skipped_batches,
-                processing_ms: value.processing_ms,
-                display_adjustment: None,
-            },
-            visualization: capture_protocol_core::VisualizationReport {
-                phase: wire::VisualizationPhase::Disabled,
-                sampled_events: 0,
-                skipped_batches: 0,
-                queue_bytes: 0,
+    capture_protocol_core::encode_diagnostics(&capture_protocol_core::DiagnosticsReport {
+        session_generation: value.session_generation,
+        diagnostic_sequence: value.diagnostic_sequence,
+        acquisition: capture_protocol_core::AcquisitionReport {
+            sensor_clock_us: value.sensor_clock_us,
+            total_events: value.total_events,
+            positive_events: value.positive_events,
+            negative_events: value.negative_events,
+            total_rate_hz: value.total_rate_hz,
+            positive_rate_hz: value.positive_rate_hz,
+            negative_rate_hz: value.negative_rate_hz,
+            backlog: 0,
+            dropped_packets: 0,
+            delivery_latency_ms: 0.0,
+            driver_status_available: false,
+            dropped_packets_available: false,
+            representative_window: value.representative_window.clone(),
+        },
+        recording: capture_protocol_core::RecordingReport {
+            phase: recording.phase,
+            path: recording.path.map(str::to_owned),
+            bytes_written: recording.bytes_written,
+            events_written: recording.events_written,
+            triggers_written: recording.triggers_written,
+            queue_bytes: recording.queue_bytes,
+            finalized: recording.finalized,
+            error: recording.error.map(str::to_owned),
+            outcome: recording.outcome,
+            raw_evidence: capture_protocol_core::RawEvidenceReport {
+                phase: wire::RawEvidencePhase::Idle,
+                path: None,
+                bytes_written: 0,
+                blocks_written: 0,
+                blocks_admitted: 0,
+                finalized: false,
                 error: None,
             },
-            piezo: capture_protocol_core::PiezoReport {
-                phase: wire::PiezoPhase::Absent,
-                port: None,
-                message: None,
-                samples_received: 0,
+            derived_mcap: capture_protocol_core::DerivedMcapReport {
+                phase: wire::DerivedMcapPhase::Idle,
+                path: recording.path.map(str::to_owned),
+                events_written: recording.events_written,
+                triggers_written: recording.triggers_written,
+                bytes_written: recording.bytes_written,
+                queue_bytes: recording.queue_bytes,
+                queue_high_water_bytes: 0,
+                live_failures: 0,
+                admission_failures: 0,
+                recovery_attempts: 0,
+                derivation_elapsed_ms: 0,
+                finalized: recording.finalized,
+                error: recording.error.map(str::to_owned),
+                piezo_samples_written: 0,
             },
         },
-    ))
+        preview: capture_protocol_core::PreviewReport {
+            sequence: value.preview_sequence,
+            fps: value.preview_fps,
+            accumulation_ms: value.accumulation_ms,
+            paused: value.preview_paused,
+            skipped_batches: value.skipped_batches,
+            processing_ms: value.processing_ms,
+            display_adjustment: None,
+        },
+        visualization: capture_protocol_core::VisualizationReport {
+            phase: wire::VisualizationPhase::Disabled,
+            sampled_events: 0,
+            skipped_batches: 0,
+            queue_bytes: 0,
+            error: None,
+        },
+        piezo: capture_protocol_core::PiezoReport {
+            phase: wire::PiezoPhase::Absent,
+            port: None,
+            message: None,
+            samples_received: 0,
+        },
+    })
+    .map_err(|error| error.to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1494,27 +1495,28 @@ fn build_configuration_state<'a>(
     let recording = wire::RecordingState::create(
         builder,
         &wire::RecordingStateArgs {
-            phase: wire::RecordingPhase::Idle,
+            phase: wire::RecordingPhase::Idle.into(),
             output_path: None,
             session_generation,
-            sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording,
+            sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording
+                .into(),
         },
     );
     let error = error.map(|error| builder.create_string(error));
     wire::ConfigurationState::create(
         builder,
         &wire::ConfigurationStateArgs {
-            model: wire::DeviceModel::PropheseeEvk4,
+            model: wire::DeviceModel::PropheseeEvk4.into(),
             configuration_schema_version: CONFIGURATION_SCHEMA_VERSION,
             session_generation,
             request_id,
             requested: Some(requested),
             current: None,
-            current_origin: wire::ValueOrigin::Unknown,
+            current_origin: wire::ValueOrigin::Unknown.into(),
             applied: None,
-            applied_origin: wire::ValueOrigin::Unknown,
-            apply_status: outcome.apply_status(),
-            readback_mode: wire::ReadbackMode::Unavailable,
+            applied_origin: wire::ValueOrigin::Unknown.into(),
+            apply_status: outcome.apply_status().into(),
+            readback_mode: wire::ReadbackMode::Unavailable.into(),
             acknowledged_request_id: outcome.acknowledged_request_id(request_id),
             transport: Some(transport),
             visualization: Some(visualization),
@@ -1533,9 +1535,9 @@ fn encode_visualization_settings<'a>(
         &wire::VisualizationSettingsArgs {
             target_fps: visualization.target_fps,
             accumulation_ms: visualization.accumulation_ms,
-            sampling_policy: visualization.sampling_policy,
-            display_mode: visualization.display_mode,
-            display_preset: visualization.display_preset,
+            sampling_policy: visualization.sampling_policy.into(),
+            display_mode: visualization.display_mode.into(),
+            display_preset: visualization.display_preset.into(),
         },
     )
 }
@@ -1557,7 +1559,7 @@ fn default_sensor_configuration<'a>(
             pixel_mask: Some(pixel_mask),
             mask_intersection_only: defaults.mask_intersection_only,
             enable_external_trigger: defaults.enable_external_trigger,
-            clock: defaults.clock,
+            clock: defaults.clock.into(),
             rate_limiter: None,
             enable_output: defaults.enable_output,
         },
@@ -1831,7 +1833,7 @@ fn encode_snapshot<'a>(
     ))
 }
 
-pub fn encode_command(kind: wire::CommandKind) -> Vec<u8> {
+pub fn encode_command(kind: wire::CommandKind) -> Result<Vec<u8>, String> {
     encode_command_with_path(kind, "", 0)
 }
 
@@ -1839,7 +1841,7 @@ pub fn encode_command_with_path(
     kind: wire::CommandKind,
     path: &str,
     accumulation_ms: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut builder = FlatBufferBuilder::new();
     let path = (!path.is_empty()).then(|| builder.create_string(path));
     let command = wire::Command::create(
@@ -1852,7 +1854,7 @@ pub fn encode_command_with_path(
             baseline_generation: 0,
         },
     );
-    encode_packet(
+    finish_packet(
         &mut builder,
         wire::Payload::Command,
         command.as_union_value(),
@@ -1863,7 +1865,7 @@ pub fn encode_display_request(
     session_generation: u64,
     request_id: u64,
     visualization: VisualizationSettings,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut builder = FlatBufferBuilder::new();
     let state = build_configuration_state(
         &mut builder,
@@ -1873,14 +1875,14 @@ pub fn encode_display_request(
         visualization,
         None,
     );
-    encode_packet(
+    finish_packet(
         &mut builder,
         wire::Payload::ConfigurationState,
         state.as_union_value(),
     )
 }
 
-pub fn encode_replay_command(command: &ReplayCommand) -> Vec<u8> {
+pub fn encode_replay_command(command: &ReplayCommand) -> Result<Vec<u8>, String> {
     let mut builder = FlatBufferBuilder::new();
     let input_path = builder.create_string(command.input_path.as_deref().unwrap_or(""));
     let mut args = wire::ReplayAnalysisRequestArgs {
@@ -2003,7 +2005,7 @@ pub fn encode_replay_command(command: &ReplayCommand) -> Vec<u8> {
         }
     }
     let payload = wire::ReplayAnalysisRequest::create(&mut builder, &args);
-    encode_packet(
+    finish_packet(
         &mut builder,
         wire::Payload::ReplayAnalysisRequest,
         payload.as_union_value(),
@@ -2109,7 +2111,7 @@ mod tests {
             accumulation_ms: 80,
             ..VisualizationSettings::default()
         };
-        let display = encode_display_request(9, 3, visualization);
+        let display = encode_display_request(9, 3, visualization).unwrap();
         let initial = configuration_state_packet(&ConfigurationStatePacket {
             session_generation: 9,
             request_id: 3,
@@ -2226,7 +2228,7 @@ mod tests {
                 operation,
                 ..base.clone()
             };
-            let packet = encode_replay_command(&command);
+            let packet = encode_replay_command(&command).unwrap();
             assert_eq!(
                 decode_control(&packet).expect("typed replay command"),
                 ControlMessage::Replay(command)
@@ -2411,7 +2413,7 @@ mod tests {
                 input_path: Some("/recordings/source.mcap".to_owned()),
                 operation,
             };
-            let packet = encode_replay_command(&command);
+            let packet = encode_replay_command(&command).unwrap();
             assert_eq!(
                 decode_control(&packet).expect("full u128 endpoint command"),
                 ControlMessage::Replay(command)
@@ -2485,7 +2487,7 @@ mod tests {
                 end_us_exclusive: invalid,
             },
         };
-        let packet = encode_replay_command(&command);
+        let packet = encode_replay_command(&command).unwrap();
         let error = decode_control(&packet).expect_err("out-of-range endpoint");
         assert!(error.message.contains("2^64"));
         assert!(

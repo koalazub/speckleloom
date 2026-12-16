@@ -370,7 +370,8 @@ impl OutputBus {
         }
         if matches!(state.recording_failure, FailurePublication::None) {
             let bounded = message.chars().take(512).collect::<String>();
-            state.recording_failure = FailurePublication::Pending(error_packet(category, &bounded));
+            let packet = error_packet(category, &bounded)?;
+            state.recording_failure = FailurePublication::Pending(packet);
             state
                 .diagnostics
                 .request(Instant::now(), DiagnosticsPriority::Forced);
@@ -547,16 +548,18 @@ impl OutputBus {
     }
 }
 
-pub(super) fn error_packet(category: &str, message: &str) -> Vec<u8> {
+pub(super) fn error_packet(category: &str, message: &str) -> Result<Vec<u8>, String> {
     capture_protocol_core::encode_session_error(category, message)
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn finished_packet(
     total_events: u64,
     elapsed_seconds: f64,
     error: Option<&str>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     capture_protocol_core::encode_session_finished(total_events, elapsed_seconds, error)
+        .map_err(|error| error.to_string())
 }
 
 pub(super) fn frame_packet(frame: &NativePreviewFrame, sequence: u64) -> Result<Vec<u8>, String> {
@@ -574,7 +577,10 @@ pub(super) fn frame_packet(frame: &NativePreviewFrame, sequence: u64) -> Result<
     })
 }
 
-pub(super) fn ready_packet(info: &NativeDeviceInfo, sensor_clock_us: u64) -> Vec<u8> {
+pub(super) fn ready_packet(
+    info: &NativeDeviceInfo,
+    sensor_clock_us: u64,
+) -> Result<Vec<u8>, String> {
     capture_protocol_core::encode_session_ready(
         capture_protocol_core::Source::Camera,
         Some(&capture_protocol_core::DeviceDescriptor {
@@ -586,6 +592,7 @@ pub(super) fn ready_packet(info: &NativeDeviceInfo, sensor_clock_us: u64) -> Vec
         }),
         sensor_clock_us,
     )
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn configuration_state_packet(
@@ -626,7 +633,18 @@ pub(super) fn enum_metadata_name(value: impl std::fmt::Debug) -> String {
 
 pub(super) fn publish_error(bus: &OutputBus, category: &str, message: &str) {
     let bounded = message.chars().take(512).collect::<String>();
-    if let Err(reason) = bus.publish_critical(error_packet(category, &bounded)) {
+    let packet = match error_packet(category, &bounded) {
+        Ok(packet) => packet,
+        Err(error) => {
+            bus.fail_output(OutputFailure::Report {
+                category: category.to_owned(),
+                message: bounded,
+                reason: error,
+            });
+            return;
+        }
+    };
+    if let Err(reason) = bus.publish_critical(packet) {
         bus.fail_output(OutputFailure::Report {
             category: category.to_owned(),
             message: bounded,
@@ -730,7 +748,7 @@ pub(super) fn output_writer(
     recorder_queue: Arc<RecorderQueue>,
 ) -> thread::JoinHandle<io::Result<()>> {
     thread::spawn(move || {
-        let result = (|| {
+        let result: io::Result<()> = (|| {
             unix_lifecycle::set_nonblocking(libc::STDOUT_FILENO)?;
             while let Some(item) = bus.wait_next() {
                 let packet = match item {
@@ -747,19 +765,18 @@ pub(super) fn output_writer(
                                 generation,
                                 sequence,
                             )
+                            .map_err(io::Error::other)?
                         };
                         bus.complete_diagnostics(ticket);
                         packet
                     }
                 };
-                if packet.len() < 8
-                    || packet.len() > super::MAX_ENVELOPE_BYTES + std::mem::size_of::<u32>()
-                {
-                    return Err(io::Error::new(
+                capture_protocol_core::validate_packet_size(&packet).map_err(|error| {
+                    io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "worker attempted to write an invalid protocol packet size",
-                    ));
-                }
+                        format!("worker attempted to write an invalid protocol packet: {error}"),
+                    )
+                })?;
                 write_output_packet(
                     libc::STDOUT_FILENO,
                     &packet,
@@ -783,23 +800,12 @@ pub(super) fn diagnostics_packet(
     recording_queue_bytes: usize,
     session_generation: u64,
     diagnostic_sequence: u64,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let display_adjustment = stats
         .preview
         .display_policy
         .zip(stats.preview.applied_settings.as_ref())
-        .map(|(applied, settings)| {
-            let args = applied.diagnostic_args(settings);
-            capture_protocol_core::DisplayAdjustmentReport {
-                applied_accumulation_ms: args.applied_accumulation_ms,
-                mode: args.mode,
-                preset: args.preset,
-                reason: args.reason,
-                provenance: args.provenance,
-                observed_batches: args.observed_batches,
-                median_events_per_us: args.median_events_per_us,
-            }
-        });
+        .map(|(applied, settings)| applied.diagnostic_report(settings));
     let representative_window = representative_window_report(&stats.acquisition.rate_window);
     capture_protocol_core::encode_diagnostics(&capture_protocol_core::DiagnosticsReport {
         session_generation,
@@ -843,6 +849,7 @@ pub(super) fn diagnostics_packet(
             samples_received: stats.piezo.samples_received,
         },
     })
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

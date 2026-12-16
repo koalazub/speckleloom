@@ -68,7 +68,9 @@ pub(crate) fn decode_profile_state(
         (Some(mask), Some(detection)) => (mask, detection),
         _ => return Err(PixelProfileError::UnpairedProfiles),
     };
-    let encoding = match mask.encoding() {
+    let encoding_kind = wire::PixelMaskEncodingKind::try_from(mask.encoding())
+        .map_err(|_| PixelProfileError::UnknownEncoding)?;
+    let encoding = match encoding_kind {
         wire::PixelMaskEncodingKind::Unsupported => {
             if mask.index_offset() != 0 {
                 return Err(PixelProfileError::UnexpectedIndexOffset);
@@ -90,7 +92,6 @@ pub(crate) fn decode_profile_state(
             }
             PixelMaskEncoding::Bitmap
         }
-        _ => return Err(PixelProfileError::UnknownEncoding),
     };
     let mask_profile = PixelMaskProfile {
         sensor_width: mask.width(),
@@ -103,10 +104,11 @@ pub(crate) fn decode_profile_state(
         word_bits: mask.word_bits(),
         encoding,
     };
-    let supported = match mask.support() {
+    let support_kind = wire::PixelMaskSupport::try_from(mask.support())
+        .map_err(|_| PixelProfileError::UnknownSupport)?;
+    let supported = match support_kind {
         wire::PixelMaskSupport::Supported => true,
         wire::PixelMaskSupport::Unsupported => false,
-        _ => return Err(PixelProfileError::UnknownSupport),
     };
     if supported != mask_profile.support().is_supported() {
         return Err(PixelProfileError::SupportEncodingMismatch);
@@ -204,14 +206,14 @@ fn build_mask_profile<'a>(
     Ok(wire::PixelMaskProfile::create(
         builder,
         &wire::PixelMaskProfileArgs {
-            support,
+            support: support.into(),
             width: profile.sensor_width,
             height: profile.sensor_height,
             maximum_entries,
             code_bits: profile.code_bits,
             word_count,
             word_bits: profile.word_bits,
-            encoding,
+            encoding: encoding.into(),
             index_offset,
         },
     ))

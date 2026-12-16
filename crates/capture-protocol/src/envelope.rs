@@ -8,12 +8,15 @@ use flatbuffers::{FlatBufferBuilder, VerifierOptions, WIPOffset};
 
 use crate::configuration::ConfigurationError;
 use crate::recording_context::RecordingContextCodecError;
-use crate::wire;
+use crate::{UnknownWireEnum, wire};
 
 pub const MAX_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
+pub const ENVELOPE_PREFIX_BYTES: usize = std::mem::size_of::<u32>();
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const ENVELOPE_IDENTIFIER: &str = "PCAP";
-pub const MAX_ENVELOPE_PACKET_BYTES: usize = MAX_ENVELOPE_BYTES + std::mem::size_of::<u32>();
+pub const MAX_ENVELOPE_PACKET_BYTES: usize = MAX_ENVELOPE_BYTES + ENVELOPE_PREFIX_BYTES;
+pub const MIN_ENVELOPE_BYTES: usize = 8;
+pub const MIN_ENVELOPE_PACKET_BYTES: usize = MIN_ENVELOPE_BYTES + ENVELOPE_PREFIX_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -33,6 +36,7 @@ pub enum ProtocolError {
     },
     Configuration(ConfigurationError),
     InvalidRecordingContext(RecordingContextCodecError),
+    UnknownEnum(UnknownWireEnum),
     InvalidCommand,
     InvalidDisplayAdjustment,
     InvalidAcquisitionWindow,
@@ -85,6 +89,11 @@ impl Display for ProtocolError {
             ),
             ProtocolError::Configuration(detail) => detail.fmt(formatter),
             ProtocolError::InvalidRecordingContext(detail) => detail.fmt(formatter),
+            ProtocolError::UnknownEnum(detail) => write!(
+                formatter,
+                "The capture protocol message contains an unknown {} discriminant {}. Update or restart the app and worker together.",
+                detail.enum_name, detail.raw
+            ),
             ProtocolError::InvalidCommand => formatter.write_str(
                 "The capture protocol command does not match its command kind. Restart capture and retry.",
             ),
@@ -122,21 +131,7 @@ pub(crate) fn decode_envelope_bounded(
     bytes: &[u8],
     max_packet_bytes: usize,
 ) -> Result<wire::Envelope<'_>, ProtocolError> {
-    if bytes.len() < 12 {
-        return Err(ProtocolError::InvalidLength);
-    }
-    if bytes.len() > max_packet_bytes {
-        return Err(ProtocolError::TooLarge);
-    }
-    let declared = u32::from_le_bytes(
-        bytes
-            .get(..std::mem::size_of::<u32>())
-            .and_then(|prefix| <[u8; std::mem::size_of::<u32>()]>::try_from(prefix).ok())
-            .ok_or(ProtocolError::InvalidLength)?,
-    ) as usize;
-    if declared != bytes.len() - std::mem::size_of::<u32>() {
-        return Err(ProtocolError::LengthMismatch);
-    }
+    validate_packet_size_bounded(bytes, max_packet_bytes)?;
     if !flatbuffers::buffer_has_identifier(bytes, ENVELOPE_IDENTIFIER, true) {
         return Err(ProtocolError::InvalidFlatbuffer(
             "file identifier is not PCAP".into(),
@@ -158,11 +153,11 @@ pub fn decode_envelope(bytes: &[u8]) -> Result<wire::Envelope<'_>, ProtocolError
 pub(crate) enum PrefixFrame {
     Eof,
     Partial,
-    Complete([u8; std::mem::size_of::<u32>()]),
+    Complete([u8; ENVELOPE_PREFIX_BYTES]),
 }
 
 pub(crate) fn read_prefix<R: Read>(reader: &mut R) -> io::Result<PrefixFrame> {
-    let mut prefix = [0_u8; std::mem::size_of::<u32>()];
+    let mut prefix = [0_u8; ENVELOPE_PREFIX_BYTES];
     let mut got = 0;
     while got < prefix.len() {
         match reader.read(&mut prefix[got..])? {
@@ -174,12 +169,37 @@ pub(crate) fn read_prefix<R: Read>(reader: &mut R) -> io::Result<PrefixFrame> {
     Ok(PrefixFrame::Complete(prefix))
 }
 
+pub fn declared_packet_length(prefix: [u8; ENVELOPE_PREFIX_BYTES]) -> Result<usize, ProtocolError> {
+    let length = u32::from_le_bytes(prefix) as usize;
+    validate_prefix_length(length)?;
+    Ok(length)
+}
+
 pub(crate) fn validate_prefix_length(length: usize) -> Result<(), ProtocolError> {
-    if length < 8 {
+    if length < MIN_ENVELOPE_BYTES {
         return Err(ProtocolError::InvalidLength);
     }
     if length > MAX_ENVELOPE_BYTES {
         return Err(ProtocolError::TooLarge);
+    }
+    Ok(())
+}
+
+fn validate_packet_size_bounded(
+    packet: &[u8],
+    max_packet_bytes: usize,
+) -> Result<(), ProtocolError> {
+    if packet.len() < MIN_ENVELOPE_PACKET_BYTES {
+        return Err(ProtocolError::InvalidLength);
+    }
+    if packet.len() > max_packet_bytes.min(MAX_ENVELOPE_PACKET_BYTES) {
+        return Err(ProtocolError::TooLarge);
+    }
+    let prefix = <[u8; ENVELOPE_PREFIX_BYTES]>::try_from(&packet[..ENVELOPE_PREFIX_BYTES])
+        .map_err(|_| ProtocolError::InvalidLength)?;
+    let declared = declared_packet_length(prefix)?;
+    if declared != packet.len() - ENVELOPE_PREFIX_BYTES {
+        return Err(ProtocolError::LengthMismatch);
     }
     Ok(())
 }
@@ -195,16 +215,15 @@ pub fn read_packet<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
         }
         PrefixFrame::Complete(prefix) => prefix,
     };
-    let length = u32::from_le_bytes(prefix) as usize;
-    if validate_prefix_length(length).is_err() {
-        return Err(io::Error::new(
+    let length = declared_packet_length(prefix).map_err(|error| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
-            "packet length is outside protocol bounds",
-        ));
-    }
-    let mut bytes = vec![0_u8; length + prefix.len()];
-    bytes[..prefix.len()].copy_from_slice(&prefix);
-    reader.read_exact(&mut bytes[prefix.len()..])?;
+            format!("packet length is outside protocol bounds: {error}"),
+        )
+    })?;
+    let mut bytes = vec![0_u8; length + ENVELOPE_PREFIX_BYTES];
+    bytes[..ENVELOPE_PREFIX_BYTES].copy_from_slice(&prefix);
+    reader.read_exact(&mut bytes[ENVELOPE_PREFIX_BYTES..])?;
     Ok(Some(bytes))
 }
 
@@ -229,9 +248,8 @@ pub fn encode_packet(
     builder: &mut FlatBufferBuilder<'_>,
     payload_type: wire::Payload,
     payload: WIPOffset<flatbuffers::UnionWIPOffset>,
-) -> Vec<u8> {
-    finish_envelope(builder, PROTOCOL_VERSION, payload_type, payload);
-    builder.finished_data().to_vec()
+) -> Result<Vec<u8>, ProtocolError> {
+    encode_packet_bounded(builder, payload_type, payload)
 }
 
 pub fn encode_packet_bounded(
@@ -266,18 +284,27 @@ pub(crate) fn encode_packet_versioned_with_limit(
 ) -> Result<Vec<u8>, ProtocolError> {
     finish_envelope(builder, version, payload_type, payload);
     let packet = builder.finished_data();
-    if packet.len() > max_packet_bytes {
+    if packet.len() > max_packet_bytes.min(MAX_ENVELOPE_PACKET_BYTES) {
         return Err(ProtocolError::TooLarge);
     }
     Ok(packet.to_vec())
 }
 
+pub(crate) fn encode_packet_versioned(
+    builder: &mut FlatBufferBuilder<'_>,
+    version: u16,
+    payload_type: wire::Payload,
+    payload: WIPOffset<flatbuffers::UnionWIPOffset>,
+) -> Result<Vec<u8>, ProtocolError> {
+    encode_packet_versioned_with_limit(
+        builder,
+        version,
+        payload_type,
+        payload,
+        MAX_ENVELOPE_PACKET_BYTES,
+    )
+}
+
 pub fn validate_packet_size(packet: &[u8]) -> Result<(), ProtocolError> {
-    if packet.len() < 8 {
-        return Err(ProtocolError::InvalidLength);
-    }
-    if packet.len() > MAX_ENVELOPE_PACKET_BYTES {
-        return Err(ProtocolError::TooLarge);
-    }
-    Ok(())
+    validate_packet_size_bounded(packet, MAX_ENVELOPE_PACKET_BYTES)
 }

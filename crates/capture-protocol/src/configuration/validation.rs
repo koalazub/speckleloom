@@ -4,13 +4,13 @@ use native_stream_types::EVK4_PIXEL_MASK_PROFILE;
 
 use crate::configuration::capabilities::capability_profile_supported;
 use crate::configuration::model::{
-    ConfigurationError, ConfigurationState, DeviceSensorConfiguration, Evk4DeviceCapabilities,
-    TransportOptions,
+    CONFIGURATION_SCHEMA_VERSION, ConfigurationError, ConfigurationState,
+    DeviceSensorConfiguration, Evk4DeviceCapabilities, TransportOptions,
 };
 use crate::pixel_profile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BiasField {
+pub enum BiasField {
     Pr,
     Fo,
     Hpf,
@@ -27,7 +27,7 @@ pub(crate) enum BiasField {
 }
 
 impl BiasField {
-    pub(crate) const ALL: [Self; 13] = [
+    pub const ALL: [Self; 13] = [
         Self::Pr,
         Self::Fo,
         Self::Hpf,
@@ -43,7 +43,7 @@ impl BiasField {
         Self::Unknown2,
     ];
 
-    pub(crate) const fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Pr => "pr",
             Self::Fo => "fo",
@@ -61,7 +61,7 @@ impl BiasField {
         }
     }
 
-    pub(crate) const fn attribute_number(self) -> u16 {
+    pub const fn attribute_number(self) -> u16 {
         match self {
             Self::Pr => 1,
             Self::Fo => 2,
@@ -79,13 +79,13 @@ impl BiasField {
         }
     }
 
-    pub(crate) fn from_attribute_number(number: u16) -> Option<Self> {
+    pub fn from_attribute_number(number: u16) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|field| field.attribute_number() == number)
     }
 
-    pub(crate) const fn value(self, biases: &crate::configuration::Biases) -> i16 {
+    pub const fn value(self, biases: &crate::configuration::Biases) -> i16 {
         match self {
             Self::Pr => biases.pr,
             Self::Fo => biases.fo,
@@ -256,112 +256,86 @@ pub fn validate_transport_options(options: &TransportOptions) -> Result<(), Conf
     Ok(())
 }
 
-pub(crate) enum ConfigurationValidation<'a> {
-    State {
-        expected_generation: Option<u64>,
-        last_request_id: Option<u64>,
-        bias_bounds: Option<&'a BTreeMap<&'static str, (i16, i16)>>,
-    },
-    Request,
+pub(crate) fn validate_configuration_header(
+    model: crate::wire::DeviceModel,
+    schema_version: u16,
+) -> Result<(), ConfigurationError> {
+    if model != crate::wire::DeviceModel::PropheseeEvk4 {
+        return Err(ConfigurationError::UnsupportedModel);
+    }
+    if schema_version != CONFIGURATION_SCHEMA_VERSION {
+        return Err(ConfigurationError::UnsupportedSchemaVersion(schema_version));
+    }
+    Ok(())
 }
 
-impl<'a> ConfigurationValidation<'a> {
-    fn expected_generation(&self) -> Option<u64> {
-        match self {
-            Self::State {
-                expected_generation,
-                ..
-            } => *expected_generation,
-            Self::Request => None,
-        }
-    }
-
-    fn last_request_id(&self) -> Option<u64> {
-        match self {
-            Self::State {
-                last_request_id, ..
-            } => *last_request_id,
-            Self::Request => None,
-        }
-    }
-
-    fn bias_bounds(&self) -> Option<&'a BTreeMap<&'static str, (i16, i16)>> {
-        match self {
-            Self::State { bias_bounds, .. } => *bias_bounds,
-            Self::Request => None,
-        }
-    }
-
-    const fn validates_sensor_state(&self) -> bool {
-        matches!(self, Self::State { .. })
-    }
-}
-
-pub(crate) fn validate_configuration_state_for(
+fn validate_configuration_identity(
     state: &ConfigurationState,
-    validation: ConfigurationValidation<'_>,
+    expected_generation: Option<u64>,
+    last_request_id: Option<u64>,
 ) -> Result<(), ConfigurationError> {
     if state.session_generation == 0
-        || validation
-            .expected_generation()
-            .is_some_and(|value| value != state.session_generation)
+        || expected_generation.is_some_and(|value| value != state.session_generation)
     {
         return Err(ConfigurationError::InvalidGeneration);
     }
-    if state.request_id == 0
-        || validation
-            .last_request_id()
-            .is_some_and(|value| state.request_id <= value)
-    {
+    if state.request_id == 0 || last_request_id.is_some_and(|value| state.request_id <= value) {
         return Err(ConfigurationError::InvalidRequestId);
     }
     if state.acknowledged_request_id > state.request_id {
         return Err(ConfigurationError::InvalidAcknowledgement);
     }
-    if validation.validates_sensor_state() {
-        let bias_bounds = validation.bias_bounds();
-        validate_sensor_configuration(&state.requested, bias_bounds)?;
-        if let Some(current) = &state.current {
-            validate_sensor_configuration(current, bias_bounds)?;
-            if !matches!(
-                state.current_origin,
-                crate::wire::ValueOrigin::ApplicationShadow
-                    | crate::wire::ValueOrigin::DeviceReadback
-            ) {
-                return Err(ConfigurationError::InvalidField("current origin"));
-            }
-        } else if state.current_origin != crate::wire::ValueOrigin::Unknown {
-            return Err(ConfigurationError::InvalidField("absent current origin"));
+    Ok(())
+}
+
+fn validate_configuration_sensor_state(
+    state: &ConfigurationState,
+    bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+) -> Result<(), ConfigurationError> {
+    validate_sensor_configuration(&state.requested, bias_bounds)?;
+    if let Some(current) = &state.current {
+        validate_sensor_configuration(current, bias_bounds)?;
+        if !matches!(
+            state.current_origin,
+            crate::wire::ValueOrigin::ApplicationShadow | crate::wire::ValueOrigin::DeviceReadback
+        ) {
+            return Err(ConfigurationError::InvalidField("current origin"));
         }
-        if let Some(applied) = &state.applied {
-            validate_sensor_configuration(applied, bias_bounds)?;
-            if !matches!(
-                state.applied_origin,
-                crate::wire::ValueOrigin::ApplicationShadow
-                    | crate::wire::ValueOrigin::DeviceReadback
-            ) {
-                return Err(ConfigurationError::InvalidField("applied origin"));
-            }
-        } else if state.applied_origin != crate::wire::ValueOrigin::Unknown {
-            return Err(ConfigurationError::InvalidField("absent applied origin"));
-        }
-        if matches!(
-            state.apply_status,
-            crate::wire::ApplyStatus::AppliedUnverified
-                | crate::wire::ApplyStatus::VerifiedReadback
-        ) && (state.acknowledged_request_id != state.request_id || state.applied.is_none())
-        {
-            return Err(ConfigurationError::InvalidAcknowledgement);
-        }
-        if state.apply_status == crate::wire::ApplyStatus::VerifiedReadback
-            && (state.applied_origin != crate::wire::ValueOrigin::DeviceReadback
-                || state.readback_mode != crate::wire::ReadbackMode::DeviceReadback)
-        {
-            return Err(ConfigurationError::InvalidField(
-                "verified readback provenance",
-            ));
-        }
+    } else if state.current_origin != crate::wire::ValueOrigin::Unknown {
+        return Err(ConfigurationError::InvalidField("absent current origin"));
     }
+    if let Some(applied) = &state.applied {
+        validate_sensor_configuration(applied, bias_bounds)?;
+        if !matches!(
+            state.applied_origin,
+            crate::wire::ValueOrigin::ApplicationShadow | crate::wire::ValueOrigin::DeviceReadback
+        ) {
+            return Err(ConfigurationError::InvalidField("applied origin"));
+        }
+    } else if state.applied_origin != crate::wire::ValueOrigin::Unknown {
+        return Err(ConfigurationError::InvalidField("absent applied origin"));
+    }
+    if matches!(
+        state.apply_status,
+        crate::wire::ApplyStatus::AppliedUnverified | crate::wire::ApplyStatus::VerifiedReadback
+    ) && (state.acknowledged_request_id != state.request_id || state.applied.is_none())
+    {
+        return Err(ConfigurationError::InvalidAcknowledgement);
+    }
+    if state.apply_status == crate::wire::ApplyStatus::VerifiedReadback
+        && (state.applied_origin != crate::wire::ValueOrigin::DeviceReadback
+            || state.readback_mode != crate::wire::ReadbackMode::DeviceReadback)
+    {
+        return Err(ConfigurationError::InvalidField(
+            "verified readback provenance",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_configuration_recording_and_transport(
+    state: &ConfigurationState,
+) -> Result<(), ConfigurationError> {
     if state.recording.session_generation != 0
         && state.recording.session_generation != state.session_generation
     {
@@ -370,18 +344,31 @@ pub(crate) fn validate_configuration_state_for(
     validate_transport_options(&state.transport)
 }
 
+pub(crate) fn validate_configuration_request(
+    state: &ConfigurationState,
+) -> Result<(), ConfigurationError> {
+    validate_configuration_identity(state, None, None)?;
+    validate_configuration_recording_and_transport(state)
+}
+
+pub(crate) fn validate_configuration_response(
+    state: &ConfigurationState,
+    expected_generation: Option<u64>,
+    last_request_id: Option<u64>,
+    bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
+) -> Result<(), ConfigurationError> {
+    validate_configuration_identity(state, expected_generation, last_request_id)?;
+    validate_configuration_sensor_state(state, bias_bounds)?;
+    validate_configuration_recording_and_transport(state)
+}
+
 pub fn validate_configuration_state(
     state: &ConfigurationState,
     expected_generation: Option<u64>,
     last_request_id: Option<u64>,
     bias_bounds: Option<&BTreeMap<&'static str, (i16, i16)>>,
 ) -> Result<(), ConfigurationError> {
-    validate_configuration_state_for(
-        state,
-        ConfigurationValidation::State {
-            expected_generation,
-            last_request_id,
-            bias_bounds,
-        },
-    )
+    validate_configuration_identity(state, expected_generation, last_request_id)?;
+    validate_configuration_sensor_state(state, bias_bounds)?;
+    validate_configuration_recording_and_transport(state)
 }

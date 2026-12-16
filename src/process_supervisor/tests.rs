@@ -364,10 +364,10 @@ fn diagnostics_message_tagged(
     let recording = capture_protocol::wire::RecordingDiagnostics::create(
         &mut builder,
         &capture_protocol::wire::RecordingDiagnosticsArgs {
-            phase,
+            phase: phase.into(),
             path: Some(path),
             finalized: false,
-            outcome,
+            outcome: outcome.into(),
             ..Default::default()
         },
     );

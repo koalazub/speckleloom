@@ -8,7 +8,7 @@ use crate::reports::{
 };
 use crate::{DeviceDescriptor, ProtocolError, envelope, message, wire};
 
-pub fn encode_device_list(devices: &[DeviceDescriptor]) -> Vec<u8> {
+pub fn encode_device_list(devices: &[DeviceDescriptor]) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let devices = devices
         .iter()
@@ -21,7 +21,7 @@ pub fn encode_device_list(devices: &[DeviceDescriptor]) -> Vec<u8> {
             devices: Some(devices),
         },
     );
-    envelope::encode_packet(
+    envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::DeviceList,
         list.as_union_value(),
@@ -32,7 +32,7 @@ pub fn encode_session_ready(
     source: Source,
     device: Option<&DeviceDescriptor>,
     sensor_clock_us: u64,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let device = device.map(|device| encode_device(&mut builder, device));
     let ready = wire::SessionReady::create(
@@ -43,14 +43,14 @@ pub fn encode_session_ready(
             sensor_clock_us,
         },
     );
-    envelope::encode_packet(
+    envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::SessionReady,
         ready.as_union_value(),
     )
 }
 
-pub fn encode_session_error(category: &str, message: &str) -> Vec<u8> {
+pub fn encode_session_error(category: &str, message: &str) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let category = builder.create_string(category);
     let message = builder.create_string(message);
@@ -61,7 +61,7 @@ pub fn encode_session_error(category: &str, message: &str) -> Vec<u8> {
             message: Some(message),
         },
     );
-    envelope::encode_packet(
+    envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::SessionError,
         error.as_union_value(),
@@ -72,7 +72,7 @@ pub fn encode_session_finished(
     total_events: u64,
     elapsed_seconds: f64,
     error: Option<&str>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let error = error.map(|message| builder.create_string(message));
     let finished = wire::SessionFinished::create(
@@ -83,7 +83,7 @@ pub fn encode_session_finished(
             error,
         },
     );
-    envelope::encode_packet(
+    envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::SessionFinished,
         finished.as_union_value(),
@@ -126,7 +126,7 @@ pub fn encode_frame_packet(frame: &FramePacket<'_>) -> Result<Vec<u8>, ProtocolE
     envelope::encode_packet_bounded(&mut builder, wire::Payload::Frame, value.as_union_value())
 }
 
-pub fn encode_diagnostics(report: &DiagnosticsReport) -> Vec<u8> {
+pub fn encode_diagnostics(report: &DiagnosticsReport) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let acquisition = encode_acquisition(&mut builder, &report.acquisition);
     let recording = encode_recording(&mut builder, &report.recording);
@@ -145,7 +145,7 @@ pub fn encode_diagnostics(report: &DiagnosticsReport) -> Vec<u8> {
             piezo: Some(piezo),
         },
     );
-    envelope::encode_packet(
+    envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::Diagnostics,
         diagnostics.as_union_value(),
@@ -233,7 +233,7 @@ fn encode_recording<'a>(
     wire::RecordingDiagnostics::create(
         builder,
         &wire::RecordingDiagnosticsArgs {
-            phase: report.phase,
+            phase: report.phase.into(),
             path,
             bytes_written: report.bytes_written,
             events_written: report.events_written,
@@ -241,7 +241,7 @@ fn encode_recording<'a>(
             queue_bytes: report.queue_bytes,
             finalized: report.finalized,
             error,
-            outcome: report.outcome,
+            outcome: report.outcome.into(),
             raw_evidence: Some(raw_evidence),
             derived_mcap: Some(derived_mcap),
         },
@@ -263,7 +263,7 @@ fn encode_raw_evidence<'a>(
     wire::RawEvidenceDiagnostics::create(
         builder,
         &wire::RawEvidenceDiagnosticsArgs {
-            phase: report.phase,
+            phase: report.phase.into(),
             path,
             bytes_written: report.bytes_written,
             blocks_written: report.blocks_written,
@@ -289,7 +289,7 @@ fn encode_derived_mcap<'a>(
     wire::DerivedMcapDiagnostics::create(
         builder,
         &wire::DerivedMcapDiagnosticsArgs {
-            phase: report.phase,
+            phase: report.phase.into(),
             path,
             events_written: report.events_written,
             triggers_written: report.triggers_written,
@@ -337,10 +337,10 @@ fn encode_display_adjustment<'a>(
         builder,
         &wire::DisplayAdjustmentDiagnosticsArgs {
             applied_accumulation_ms: value.applied_accumulation_ms,
-            mode: value.mode,
-            preset: value.preset,
-            reason: value.reason,
-            provenance: value.provenance,
+            mode: value.mode.into(),
+            preset: value.preset.into(),
+            reason: value.reason.into(),
+            provenance: value.provenance.into(),
             observed_batches: value.observed_batches,
             median_events_per_us: value.median_events_per_us,
         },
@@ -358,7 +358,7 @@ fn encode_visualization<'a>(
     wire::VisualizationDiagnostics::create(
         builder,
         &wire::VisualizationDiagnosticsArgs {
-            phase: report.phase,
+            phase: report.phase.into(),
             sampled_events: report.sampled_events,
             skipped_batches: report.skipped_batches,
             queue_bytes: report.queue_bytes,
@@ -382,7 +382,7 @@ fn encode_piezo<'a>(
     wire::PiezoReport::create(
         builder,
         &wire::PiezoReportArgs {
-            phase: report.phase,
+            phase: report.phase.into(),
             port,
             message,
             samples_received: report.samples_received,

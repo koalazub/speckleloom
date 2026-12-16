@@ -1037,7 +1037,6 @@ impl Render for CaptureWindow {
                     "Receiving samples".to_owned()
                 }
             }
-            _ => "Unknown".to_owned(),
         };
         let piezo_header_text = piezo_hover_text.unwrap_or_else(|| {
             let view = piezo_view_state.borrow();

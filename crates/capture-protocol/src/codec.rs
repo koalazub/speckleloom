@@ -89,13 +89,16 @@ where
         }
         crate::envelope::PrefixFrame::Complete(prefix) => prefix,
     };
-    let length = u32::from_le_bytes(prefix) as usize;
-    if let Err(error) = crate::envelope::validate_prefix_length(length) {
-        return Ok(Some(Err(error)));
-    }
-    let mut bytes = vec![0; length + prefix.len()];
-    bytes[..prefix.len()].copy_from_slice(&prefix);
-    if reader.read_exact(&mut bytes[prefix.len()..]).is_err() {
+    let length = match crate::envelope::declared_packet_length(prefix) {
+        Ok(length) => length,
+        Err(error) => return Ok(Some(Err(error))),
+    };
+    let mut bytes = vec![0; length + crate::envelope::ENVELOPE_PREFIX_BYTES];
+    bytes[..crate::envelope::ENVELOPE_PREFIX_BYTES].copy_from_slice(&prefix);
+    if reader
+        .read_exact(&mut bytes[crate::envelope::ENVELOPE_PREFIX_BYTES..])
+        .is_err()
+    {
         return Ok(Some(Err(ProtocolError::LengthMismatch)));
     }
     Ok(Some(decode_size_prefixed_ext(

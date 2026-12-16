@@ -1,4 +1,11 @@
-use crate::{ProtocolError, wire};
+use crate::{ProtocolError, UnknownWireEnum, wire};
+
+fn decode_wire_enum<T, W>(value: W) -> Result<T, ProtocolError>
+where
+    T: TryFrom<W, Error = UnknownWireEnum>,
+{
+    T::try_from(value).map_err(ProtocolError::UnknownEnum)
+}
 
 pub const MAX_REPRESENTATIVE_WINDOW_BUCKETS: usize = 64;
 
@@ -194,6 +201,13 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
     let derived_mcap = recording.and_then(|value| value.derived_mcap());
     let preview = item.preview();
     let visualization = item.visualization();
+    let piezo = item.piezo();
+    let recording_phase = recording.map(|value| value.phase());
+    let recording_outcome = recording.map(|value| value.outcome());
+    let raw_evidence_phase = raw_evidence.map(|value| value.phase());
+    let derived_mcap_phase = derived_mcap.map(|value| value.phase());
+    let visualization_phase = visualization.map(|value| value.phase());
+    let piezo_phase = piezo.map(|value| value.phase());
     Ok(Diagnostics {
         acquisition: AcquisitionDiagnostics {
             sensor_clock_us: acquisition.map(|value| value.sensor_clock_us()),
@@ -214,7 +228,7 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
                 .transpose()?,
         },
         recording: RecordingDiagnostics {
-            phase: recording.map(|value| value.phase()),
+            phase: recording_phase.map(decode_wire_enum).transpose()?,
             path: recording.and_then(|value| value.path().map(str::to_owned)),
             bytes_written: recording.map(|value| value.bytes_written()),
             events_written: recording.map(|value| value.events_written()),
@@ -222,9 +236,12 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
             queue_bytes: recording.map(|value| value.queue_bytes()),
             finalized: recording.is_some_and(|value| value.finalized()),
             error: recording.and_then(|value| value.error().map(str::to_owned)),
-            outcome: recording.map_or(wire::RecordingOutcome::Unknown, |value| value.outcome()),
+            outcome: recording_outcome
+                .map(decode_wire_enum)
+                .transpose()?
+                .unwrap_or_default(),
             raw_evidence: RawEvidenceDiagnostics {
-                phase: raw_evidence.map(|value| value.phase()),
+                phase: raw_evidence_phase.map(decode_wire_enum).transpose()?,
                 path: raw_evidence.and_then(|value| value.path().map(str::to_owned)),
                 bytes_written: raw_evidence.map(|value| value.bytes_written()),
                 blocks_written: raw_evidence.map(|value| value.blocks_written()),
@@ -233,7 +250,7 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
                 error: raw_evidence.and_then(|value| value.error().map(str::to_owned)),
             },
             derived_mcap: DerivedMcapDiagnostics {
-                phase: derived_mcap.map(|value| value.phase()),
+                phase: derived_mcap_phase.map(decode_wire_enum).transpose()?,
                 path: derived_mcap.and_then(|value| value.path().map(str::to_owned)),
                 events_written: derived_mcap.map(|value| value.events_written()),
                 triggers_written: derived_mcap.map(|value| value.triggers_written()),
@@ -262,20 +279,17 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
                 .transpose()?,
         },
         visualization: VisualizationDiagnostics {
-            phase: visualization.map(|value| value.phase()),
+            phase: visualization_phase.map(decode_wire_enum).transpose()?,
             sampled_events: visualization.map(|value| value.sampled_events()),
             skipped_batches: visualization.map(|value| value.skipped_batches()),
             queue_bytes: visualization.map(|value| value.queue_bytes()),
             error: visualization.and_then(|value| value.error().map(str::to_owned)),
         },
-        piezo: {
-            let piezo = item.piezo();
-            PiezoDiagnostics {
-                phase: piezo.map(|value| value.phase()),
-                port: piezo.and_then(|value| value.port().map(str::to_owned)),
-                message: piezo.and_then(|value| value.message().map(str::to_owned)),
-                samples_received: piezo.map(|value| value.samples_received()),
-            }
+        piezo: PiezoDiagnostics {
+            phase: piezo_phase.map(decode_wire_enum).transpose()?,
+            port: piezo.and_then(|value| value.port().map(str::to_owned)),
+            message: piezo.and_then(|value| value.message().map(str::to_owned)),
+            samples_received: piezo.map(|value| value.samples_received()),
         },
         session_generation: item.session_generation(),
         diagnostic_sequence: item.diagnostic_sequence(),
@@ -373,11 +387,15 @@ fn decode_representative_window(
 pub fn decode_display_adjustment(
     value: wire::DisplayAdjustmentDiagnostics<'_>,
 ) -> Result<DisplayAdjustmentDiagnostics, ProtocolError> {
+    let mode = wire::DisplayMode::try_from(value.mode())
+        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
+    let preset = wire::DisplayPreset::try_from(value.preset())
+        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
+    let reason = wire::DisplayAdjustmentReason::try_from(value.reason())
+        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
+    let provenance = wire::DisplayAdjustmentProvenance::try_from(value.provenance())
+        .map_err(|_| ProtocolError::InvalidDisplayAdjustment)?;
     if !(1..=10_000).contains(&value.applied_accumulation_ms())
-        || value.mode().variant_name().is_none()
-        || value.preset().variant_name().is_none()
-        || value.reason().variant_name().is_none()
-        || value.provenance().variant_name().is_none()
         || value
             .median_events_per_us()
             .is_some_and(|rate| !rate.is_finite() || rate <= 0.0)
@@ -387,10 +405,10 @@ pub fn decode_display_adjustment(
     }
     Ok(DisplayAdjustmentDiagnostics {
         applied_accumulation_ms: value.applied_accumulation_ms(),
-        mode: value.mode(),
-        preset: value.preset(),
-        reason: value.reason(),
-        provenance: value.provenance(),
+        mode,
+        preset,
+        reason,
+        provenance,
         observed_batches: value.observed_batches(),
         median_events_per_us: value.median_events_per_us(),
     })

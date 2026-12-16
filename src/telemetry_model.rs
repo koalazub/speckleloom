@@ -876,7 +876,7 @@ pub(crate) fn raw_evidence_status(value: Option<&RawEvidenceDiagnostics>) -> &'s
         Some(wire::RawEvidencePhase::Finalizing) => "Finalizing",
         Some(wire::RawEvidencePhase::Complete) => "Complete",
         Some(wire::RawEvidencePhase::Failed) => "Failed",
-        Some(_) | None => "Unavailable",
+        None => "Unavailable",
     }
 }
 
@@ -888,7 +888,7 @@ pub(crate) fn derived_mcap_status(value: Option<&DerivedMcapDiagnostics>) -> &'s
         Some(wire::DerivedMcapPhase::DerivingFromRaw) => "Deriving from raw EVT3",
         Some(wire::DerivedMcapPhase::Complete) => "Complete",
         Some(wire::DerivedMcapPhase::Unavailable) => "Unavailable",
-        Some(_) | None => "Unavailable",
+        None => "Unavailable",
     }
 }
 
@@ -901,7 +901,7 @@ pub(crate) fn recording_status(value: Option<&RecordingDiagnostics>) -> &'static
         Some(wire::RecordingPhase::Flushing) => "Saving recording…",
         Some(wire::RecordingPhase::Completed) => "Recording saved",
         Some(wire::RecordingPhase::Failed) => "Recording failed",
-        Some(_) | None => "Recording unavailable",
+        None => "Recording unavailable",
     }
 }
 
@@ -911,7 +911,7 @@ pub(crate) fn visualization_status(value: Option<&VisualizationDiagnostics>) -> 
         Some(wire::VisualizationPhase::Connecting) => "Connecting",
         Some(wire::VisualizationPhase::Connected) => "Connected",
         Some(wire::VisualizationPhase::Failed) => "Failed",
-        Some(_) | None => "Unavailable",
+        None => "Unavailable",
     }
 }
 
@@ -942,30 +942,28 @@ pub(crate) fn display_adjustment_rows(
             let mode = match value.mode {
                 wire::DisplayMode::Manual => "Manual",
                 wire::DisplayMode::Automatic => "Automatic",
-                _ => "Unknown mode",
             };
             let preset = match value.preset {
                 wire::DisplayPreset::Balanced => "Balanced",
                 wire::DisplayPreset::Detail => "Detail",
                 wire::DisplayPreset::Context => "Context",
-                _ => "Unknown preset",
             };
             format!("{mode} · {preset}")
         },
     );
     let reason = adjustment.map_or("Unavailable", |value| match value.reason {
+        wire::DisplayAdjustmentReason::Unknown => "Unknown",
         wire::DisplayAdjustmentReason::Manual => "Manual window requested",
         wire::DisplayAdjustmentReason::AwaitingStatistics => "Waiting for event-batch statistics",
         wire::DisplayAdjustmentReason::TargetEventCount => "Adjusted to target event count",
         wire::DisplayAdjustmentReason::MinimumWindow => "Limited to preset minimum window",
         wire::DisplayAdjustmentReason::MaximumWindow => "Limited to preset maximum window",
-        _ => "Unknown",
     });
     let evidence = adjustment.map_or("Unavailable", |value| match value.provenance {
+        wire::DisplayAdjustmentProvenance::Unknown => "Unknown",
         wire::DisplayAdjustmentProvenance::ApplicationPolicy => "Application display policy",
         wire::DisplayAdjustmentProvenance::EventBatchSensorClock => "Event-batch sensor timestamps",
         wire::DisplayAdjustmentProvenance::ManualRequest => "Operator display request",
-        _ => "Unknown",
     });
     [
         (

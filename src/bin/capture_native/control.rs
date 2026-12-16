@@ -1,6 +1,6 @@
 use std::{io, path::PathBuf, sync::mpsc::SyncSender, thread};
 
-use capture_protocol_core::{configuration, read_packet, recording_context, wire};
+use capture_protocol_core::{CommandKind, configuration, read_packet, recording_context, wire};
 
 #[derive(Clone, Debug)]
 pub(super) enum WorkerCommand {
@@ -23,12 +23,6 @@ pub(super) enum WorkerCommand {
 }
 
 pub(super) fn decode_control(packet: &[u8]) -> Result<WorkerCommand, String> {
-    if packet.len() < 8 || packet.len() > super::MAX_ENVELOPE_BYTES + std::mem::size_of::<u32>() {
-        return Err("control packet length is outside the version 1 bounds".into());
-    }
-    if !flatbuffers::buffer_has_identifier(packet, "PCAP", true) {
-        return Err("control packet identifier is not PCAP".into());
-    }
     let envelope = capture_protocol_core::decode_envelope(packet)
         .map_err(|error| format!("invalid control packet: {error}"))?;
     if envelope.payload_type() == wire::Payload::ConfigurationState {
@@ -61,43 +55,46 @@ pub(super) fn decode_control(packet: &[u8]) -> Result<WorkerCommand, String> {
             super::MAX_CONTROL_PATH_BYTES
         )));
     }
-    match command.kind() {
-        wire::CommandKind::StartRecording if !path.is_empty() => Ok(WorkerCommand::StartRecording(
+    let Some(kind) = CommandKind::from_wire(command.kind()) else {
+        return Ok(WorkerCommand::Unsupported(format!(
+            "unknown native control command {:?}",
+            command.kind()
+        )));
+    };
+    match kind {
+        CommandKind::StartRecording if !path.is_empty() => Ok(WorkerCommand::StartRecording(
             PathBuf::from(path),
             command.accumulation_ms(),
             context,
         )),
-        wire::CommandKind::StartRecording => Ok(WorkerCommand::Unsupported(
+        CommandKind::StartRecording => Ok(WorkerCommand::Unsupported(
             "recording start requires a destination path".into(),
         )),
-        wire::CommandKind::StopRecording => Ok(WorkerCommand::StopRecording),
-        wire::CommandKind::PausePreview => Ok(WorkerCommand::PausePreview),
-        wire::CommandKind::ResumePreview => Ok(WorkerCommand::ResumePreview),
-        wire::CommandKind::Shutdown => Ok(WorkerCommand::Shutdown),
-        wire::CommandKind::EnableRerun if path.is_empty() => Ok(WorkerCommand::EnableRerun),
-        wire::CommandKind::EnableRerun => Ok(WorkerCommand::Unsupported(
+        CommandKind::StopRecording => Ok(WorkerCommand::StopRecording),
+        CommandKind::PausePreview => Ok(WorkerCommand::PausePreview),
+        CommandKind::ResumePreview => Ok(WorkerCommand::ResumePreview),
+        CommandKind::Shutdown => Ok(WorkerCommand::Shutdown),
+        CommandKind::EnableRerun if path.is_empty() => Ok(WorkerCommand::EnableRerun),
+        CommandKind::EnableRerun => Ok(WorkerCommand::Unsupported(
             "Rerun stream start is view-only and must not carry a recording path".into(),
         )),
-        wire::CommandKind::DisableRerun => Ok(WorkerCommand::DisableRerun),
-        wire::CommandKind::StartHotPixelBaseline if command.baseline_generation() > 0 => Ok(
+        CommandKind::DisableRerun => Ok(WorkerCommand::DisableRerun),
+        CommandKind::StartHotPixelBaseline if command.baseline_generation() > 0 => Ok(
             WorkerCommand::StartHotPixelBaseline(command.baseline_generation()),
         ),
-        wire::CommandKind::StartHotPixelBaseline => Ok(WorkerCommand::Unsupported(
+        CommandKind::StartHotPixelBaseline => Ok(WorkerCommand::Unsupported(
             "hot-pixel baseline start requires a nonzero generation".into(),
         )),
-        wire::CommandKind::StopHotPixelBaseline if command.baseline_generation() > 0 => Ok(
+        CommandKind::StopHotPixelBaseline if command.baseline_generation() > 0 => Ok(
             WorkerCommand::StopHotPixelBaseline(command.baseline_generation()),
         ),
-        wire::CommandKind::StopHotPixelBaseline => Ok(WorkerCommand::Unsupported(
+        CommandKind::StopHotPixelBaseline => Ok(WorkerCommand::Unsupported(
             "hot-pixel baseline stop requires a nonzero generation".into(),
         )),
-        wire::CommandKind::ReconnectPiezo if path.is_empty() => Ok(WorkerCommand::ReconnectPiezo),
-        wire::CommandKind::ReconnectPiezo => Ok(WorkerCommand::Unsupported(
+        CommandKind::ReconnectPiezo if path.is_empty() => Ok(WorkerCommand::ReconnectPiezo),
+        CommandKind::ReconnectPiezo => Ok(WorkerCommand::Unsupported(
             "piezo reconnect must not carry a path".into(),
         )),
-        other => Ok(WorkerCommand::Unsupported(format!(
-            "unknown native control command {other:?}"
-        ))),
     }
 }
 

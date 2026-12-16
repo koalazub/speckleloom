@@ -40,7 +40,6 @@ pub struct DisplayPolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DisplayPolicyError {
-    UnknownPreset,
     InvalidSettings(String),
     InvalidBounds,
     InvalidObjective,
@@ -51,7 +50,6 @@ pub enum DisplayPolicyError {
 impl Display for DisplayPolicyError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnknownPreset => formatter.write_str("unknown native display preset"),
             Self::InvalidSettings(message) => formatter.write_str(message),
             Self::InvalidBounds => formatter.write_str("native display window bounds are invalid"),
             Self::InvalidObjective => formatter.write_str("native display objective is invalid"),
@@ -81,7 +79,6 @@ impl DisplayPolicy {
             wire::DisplayPreset::Balanced => (5, 500, 5, 5_000),
             wire::DisplayPreset::Detail => (5, 250, 5, 2_500),
             wire::DisplayPreset::Context => (10, 1_000, 10, 7_500),
-            _ => return Err(DisplayPolicyError::UnknownPreset),
         };
         Ok(Self {
             bounds: DisplayWindowBounds {
@@ -240,11 +237,11 @@ impl AppliedDisplay {
         }
     }
 
-    pub fn diagnostic_args(
+    pub fn diagnostic_report(
         self,
         settings: &VisualizationSettings,
-    ) -> wire::DisplayAdjustmentDiagnosticsArgs {
-        wire::DisplayAdjustmentDiagnosticsArgs {
+    ) -> capture_protocol_core::DisplayAdjustmentReport {
+        capture_protocol_core::DisplayAdjustmentReport {
             applied_accumulation_ms: self.accumulation_ms,
             mode: settings.display_mode,
             preset: settings.display_preset,

@@ -172,13 +172,22 @@ pub(super) fn main() -> ExitCode {
         final_generation,
         final_sequence,
     );
-    let _ = bus.publish_critical(final_diagnostics);
-    let terminal = finished_packet(
+    match final_diagnostics {
+        Ok(packet) => {
+            let _ = bus.publish_critical(packet);
+        }
+        Err(error) => eprintln!("native worker final diagnostics could not be encoded: {error}"),
+    }
+    match finished_packet(
         total_events,
         started.elapsed().as_secs_f64(),
         terminal_error.as_deref(),
-    );
-    let _ = bus.publish_terminal(terminal);
+    ) {
+        Ok(terminal) => {
+            let _ = bus.publish_terminal(terminal);
+        }
+        Err(error) => eprintln!("native worker terminal packet could not be encoded: {error}"),
+    }
     bus.close();
     let writer_result = writer
         .join()

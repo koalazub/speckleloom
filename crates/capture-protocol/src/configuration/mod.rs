@@ -6,7 +6,7 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
-pub use crate::envelope::{MAX_ENVELOPE_BYTES, PROTOCOL_VERSION};
+pub use crate::envelope::{MAX_ENVELOPE_BYTES, MAX_ENVELOPE_PACKET_BYTES, PROTOCOL_VERSION};
 pub use capabilities::{
     NATIVE_DRIVER_VERSION, PATCHED_PYTHON_DRIVER_VERSION, PYTHON_DRIVER_VERSION,
     evk3_hd_device_capabilities, evk4_device_capabilities,
@@ -21,11 +21,12 @@ pub use codec::{
 };
 pub use model::{
     AttributeCapabilityDescriptor, Biases, CONFIGURATION_SCHEMA_VERSION, CapabilityBounds,
-    CapabilityValue, ConfigurationError, ConfigurationState, DeviceCapabilities,
-    DeviceSensorConfiguration, Evk4DeviceCapabilities, RateLimiter, RecordingState,
+    CapabilityValue, CapabilityValueKind, ConfigurationError, ConfigurationState,
+    DeviceCapabilities, DeviceSensorConfiguration, Evk4DeviceCapabilities, FieldError,
+    FieldIdentity, FieldProblem, MAX_CAPABILITY_STRING_BYTES, RateLimiter, RecordingState,
     RingConfiguration, TransportOptions, VisualizationSettings,
 };
 pub use validation::{
-    validate_configuration_state, validate_reopen_sensor_configuration,
+    BiasField, validate_configuration_state, validate_reopen_sensor_configuration,
     validate_sensor_configuration, validate_transport_options,
 };

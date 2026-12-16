@@ -1,4 +1,5 @@
 mod bindings;
+mod closed;
 mod codec;
 mod commands;
 mod diagnostics;
@@ -16,12 +17,43 @@ pub mod recording_context;
 #[cfg(feature = "raw-wire")]
 pub mod wire {
     pub use crate::bindings::*;
+    pub use crate::closed::{
+        ApplyStatus, AttributeId, AttributeUnit, AttributeValueType, ChangeMode, ClockValue,
+        ConnectionKind, ConstraintKnowledge, ConstraintProvenance, DefaultProvenance,
+        DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance, DisplayAdjustmentReason,
+        DisplayMode, DisplayPreset, FeatureId, FeatureSupport, HotPixelBaselineStatus, PiezoPhase,
+        PixelMaskEncodingKind, PixelMaskSupport, RawEvidencePhase, ReadbackMode, RecordingOutcome,
+        RecordingPhase, SensorConfigurationPolicy, UnknownWireEnum, ValueOrigin,
+        VisualizationPhase, VisualizationSamplingPolicy,
+    };
+    pub mod raw {
+        pub use crate::bindings::*;
+    }
 }
 
 #[cfg(not(feature = "raw-wire"))]
 pub(crate) mod wire {
     pub use crate::bindings::*;
+    pub use crate::closed::{
+        ApplyStatus, AttributeId, AttributeUnit, AttributeValueType, ChangeMode, ClockValue,
+        ConnectionKind, ConstraintKnowledge, ConstraintProvenance, DefaultProvenance,
+        DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance, DisplayAdjustmentReason,
+        DisplayMode, DisplayPreset, FeatureId, FeatureSupport, HotPixelBaselineStatus, PiezoPhase,
+        PixelMaskEncodingKind, PixelMaskSupport, RawEvidencePhase, ReadbackMode, RecordingOutcome,
+        RecordingPhase, SensorConfigurationPolicy, UnknownWireEnum, ValueOrigin,
+        VisualizationPhase, VisualizationSamplingPolicy,
+    };
+    pub(crate) mod raw {
+        pub use crate::bindings::*;
+    }
 }
+
+pub use closed::UnknownWireEnum;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../build_support/flatbuffers_codegen.rs"]
+mod flatbuffers_codegen_contract;
 
 pub use codec::{
     decode_message_ext, decode_size_prefixed, decode_size_prefixed_ext, read_message,
@@ -38,8 +70,9 @@ pub use diagnostics::{
     VisualizationDiagnostics, decode_diagnostics, decode_display_adjustment,
 };
 pub use envelope::{
-    ENVELOPE_IDENTIFIER, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_PACKET_BYTES, PROTOCOL_VERSION,
-    ProtocolError, decode_envelope, encode_packet, encode_packet_bounded, read_packet,
+    ENVELOPE_IDENTIFIER, ENVELOPE_PREFIX_BYTES, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_PACKET_BYTES,
+    MIN_ENVELOPE_BYTES, MIN_ENVELOPE_PACKET_BYTES, PROTOCOL_VERSION, ProtocolError,
+    declared_packet_length, decode_envelope, encode_packet, encode_packet_bounded, read_packet,
     validate_packet_size,
 };
 pub use hot_pixel::{

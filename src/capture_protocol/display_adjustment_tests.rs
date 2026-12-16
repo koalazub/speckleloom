@@ -94,10 +94,10 @@ fn packet(value: Option<&DisplayAdjustmentDiagnostics>) -> Vec<u8> {
             &mut builder,
             &wire::DisplayAdjustmentDiagnosticsArgs {
                 applied_accumulation_ms: value.applied_accumulation_ms,
-                mode: value.mode,
-                preset: value.preset,
-                reason: value.reason,
-                provenance: value.provenance,
+                mode: value.mode.into(),
+                preset: value.preset.into(),
+                reason: value.reason.into(),
+                provenance: value.provenance.into(),
                 observed_batches: value.observed_batches,
                 median_events_per_us: value.median_events_per_us,
             },
@@ -152,7 +152,88 @@ fn display_diagnostics_absent_and_known_values_round_trip_in_rust() {
 }
 
 #[test]
-fn display_diagnostics_reject_unknown_enums_invalid_windows_and_nonfinite_rates() {
+fn display_diagnostics_decode_rejects_unknown_wire_enums() {
+    fn raw_packet(
+        mode: wire::raw::DisplayMode,
+        preset: wire::raw::DisplayPreset,
+        reason: wire::raw::DisplayAdjustmentReason,
+        provenance: wire::raw::DisplayAdjustmentProvenance,
+    ) -> Vec<u8> {
+        let mut builder = flatbuffers::FlatBufferBuilder::new();
+        let display_adjustment = wire::DisplayAdjustmentDiagnostics::create(
+            &mut builder,
+            &wire::DisplayAdjustmentDiagnosticsArgs {
+                applied_accumulation_ms: 5,
+                mode,
+                preset,
+                reason,
+                provenance,
+                observed_batches: None,
+                median_events_per_us: None,
+            },
+        );
+        let preview = wire::PreviewDiagnostics::create(
+            &mut builder,
+            &wire::PreviewDiagnosticsArgs {
+                display_adjustment: Some(display_adjustment),
+                ..Default::default()
+            },
+        );
+        let diagnostics = wire::Diagnostics::create(
+            &mut builder,
+            &wire::DiagnosticsArgs {
+                preview: Some(preview),
+                ..Default::default()
+            },
+        );
+        let envelope = wire::Envelope::create(
+            &mut builder,
+            &wire::EnvelopeArgs {
+                version: 1,
+                payload_type: wire::Payload::Diagnostics,
+                payload: Some(diagnostics.as_union_value()),
+            },
+        );
+        builder.finish_size_prefixed(envelope, Some("PCAP"));
+        builder.finished_data().to_vec()
+    }
+    let valid = || {
+        (
+            wire::raw::DisplayMode::Automatic,
+            wire::raw::DisplayPreset::Balanced,
+            wire::raw::DisplayAdjustmentReason::TargetEventCount,
+            wire::raw::DisplayAdjustmentProvenance::ApplicationPolicy,
+        )
+    };
+    let (mode, preset, reason, provenance) = valid();
+    let invalid = [
+        raw_packet(wire::raw::DisplayMode(2), preset, reason, provenance),
+        raw_packet(mode, wire::raw::DisplayPreset(3), reason, provenance),
+        raw_packet(
+            mode,
+            preset,
+            wire::raw::DisplayAdjustmentReason(6),
+            provenance,
+        ),
+        raw_packet(
+            mode,
+            preset,
+            reason,
+            wire::raw::DisplayAdjustmentProvenance(4),
+        ),
+    ];
+    for packet in invalid {
+        let mut sequence = 42;
+        assert_eq!(
+            decode_size_prefixed(&packet, &mut sequence),
+            Err(ProtocolError::InvalidDisplayAdjustment)
+        );
+        assert_eq!(sequence, 42);
+    }
+}
+
+#[test]
+fn display_diagnostics_reject_invalid_windows_and_nonfinite_rates() {
     let original = fixtures()[3].clone().unwrap();
     let mut invalid = Vec::new();
     for window in [0, 10_001] {
@@ -161,22 +242,6 @@ fn display_diagnostics_reject_unknown_enums_invalid_windows_and_nonfinite_rates(
             ..original.clone()
         });
     }
-    invalid.push(DisplayAdjustmentDiagnostics {
-        mode: wire::DisplayMode(255),
-        ..original.clone()
-    });
-    invalid.push(DisplayAdjustmentDiagnostics {
-        preset: wire::DisplayPreset(255),
-        ..original.clone()
-    });
-    invalid.push(DisplayAdjustmentDiagnostics {
-        reason: wire::DisplayAdjustmentReason(255),
-        ..original.clone()
-    });
-    invalid.push(DisplayAdjustmentDiagnostics {
-        provenance: wire::DisplayAdjustmentProvenance(255),
-        ..original.clone()
-    });
     invalid.push(DisplayAdjustmentDiagnostics {
         observed_batches: Some(0),
         ..original.clone()

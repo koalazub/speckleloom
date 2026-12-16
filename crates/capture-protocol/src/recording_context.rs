@@ -18,6 +18,7 @@ pub enum RecordingContextCodecError {
     InvalidTextValue,
     InvalidQuantityValue,
     ContextOnNonStartCommand,
+    PacketTooLarge,
 }
 
 impl Display for RecordingContextCodecError {
@@ -42,6 +43,7 @@ impl Display for RecordingContextCodecError {
             Self::ContextOnNonStartCommand => {
                 formatter.write_str("recording context is only valid on StartRecording")
             }
+            Self::PacketTooLarge => formatter.write_str("recording command exceeds the 4 MiB payload limit"),
         }
     }
 }

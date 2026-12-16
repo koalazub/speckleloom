@@ -306,11 +306,10 @@ fn write_clip(
             create_time: completed,
             name: "completion.pcapmsg".into(),
             media_type: "application/x-flatbuffers".into(),
-            data: Cow::Owned(capture_protocol_core::encode_session_finished(
-                events_written,
-                0.0,
-                None,
-            )),
+            data: Cow::Owned(
+                capture_protocol_core::encode_session_finished(events_written, 0.0, None)
+                    .map_err(|error| rejected(error.to_string()))?,
+            ),
         })
         .map_err(rejected)?;
     writer.finish().map_err(rejected)?;

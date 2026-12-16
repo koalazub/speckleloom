@@ -977,7 +977,6 @@ fn apply_status_label(status: wire::ApplyStatus) -> &'static str {
         wire::ApplyStatus::AppliedUnverified => "Reported applied, not verified",
         wire::ApplyStatus::VerifiedReadback => "Verified by device readback",
         wire::ApplyStatus::Failed => "Apply failed",
-        _ => "Unknown apply status",
     }
 }
 
@@ -997,7 +996,6 @@ fn apply_status_detail(status: wire::ApplyStatus) -> &'static str {
         }
         wire::ApplyStatus::VerifiedReadback => "Device readback confirms the applied values.",
         wire::ApplyStatus::Failed => "The configuration request failed.",
-        _ => "The meaning of this recorded status is unknown.",
     }
 }
 
@@ -1008,7 +1006,6 @@ fn value_origin_label(origin: wire::ValueOrigin) -> &'static str {
         wire::ValueOrigin::ApplicationRequest => "Application request",
         wire::ValueOrigin::DeviceReadback => "Device readback",
         wire::ValueOrigin::ApplicationShadow => "Application shadow",
-        _ => "Unknown origin",
     }
 }
 
@@ -1018,7 +1015,6 @@ fn readback_mode_label(mode: wire::ReadbackMode) -> &'static str {
         wire::ReadbackMode::DeviceReadback => "Device readback",
         wire::ReadbackMode::ApplicationShadow => "Application shadow",
         wire::ReadbackMode::Unavailable => "Readback unavailable",
-        _ => "Unknown readback mode",
     }
 }
 
@@ -1036,7 +1032,6 @@ fn readback_mode_detail(mode: wire::ReadbackMode) -> &'static str {
         wire::ReadbackMode::Unavailable => {
             "This device or connection does not provide readback for these values."
         }
-        _ => "The meaning of this recorded readback mode is unknown.",
     }
 }
 
@@ -1045,7 +1040,6 @@ fn device_model_label(model: wire::DeviceModel) -> &'static str {
         wire::DeviceModel::Unknown => "Device model unknown",
         wire::DeviceModel::PropheseeEvk4 => "Prophesee EVK4",
         wire::DeviceModel::PropheseeEvk3Hd => "Prophesee EVK3 HD",
-        _ => "Unknown device model",
     }
 }
 
@@ -1053,7 +1047,6 @@ fn sensor_policy_label(policy: wire::SensorConfigurationPolicy) -> &'static str 
     match policy {
         wire::SensorConfigurationPolicy::FreezeDuringRecording => "Frozen while recording",
         wire::SensorConfigurationPolicy::ExplicitOverrideRequired => "Explicit override required",
-        _ => "Unknown policy",
     }
 }
 

@@ -37,11 +37,246 @@ pub(super) const BIAS_FIELDS: [(wire::AttributeId, &str); 12] = [
     (wire::AttributeId::BiasUnknown2, "unknown_2"),
 ];
 
-pub(super) fn bias_field_label(id: wire::AttributeId) -> &'static str {
-    BIAS_FIELDS
-        .iter()
-        .find(|(field, _)| *field == id)
-        .map_or("unknown bias", |(_, label)| *label)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MaskKind {
+    X,
+    Y,
+    Pixel,
+}
+
+impl MaskKind {
+    pub(super) const ALL: [Self; 3] = [Self::X, Self::Y, Self::Pixel];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::X => "X mask",
+            Self::Y => "Y mask",
+            Self::Pixel => "Pixel mask",
+        }
+    }
+
+    pub(super) const fn attribute_id(self) -> wire::AttributeId {
+        match self {
+            Self::X => wire::AttributeId::XMask,
+            Self::Y => wire::AttributeId::YMask,
+            Self::Pixel => wire::AttributeId::PixelMask,
+        }
+    }
+
+    pub(super) const fn from_attribute_id(id: wire::AttributeId) -> Option<Self> {
+        match id {
+            wire::AttributeId::XMask => Some(Self::X),
+            wire::AttributeId::YMask => Some(Self::Y),
+            wire::AttributeId::PixelMask => Some(Self::Pixel),
+            _ => None,
+        }
+    }
+
+    pub(super) const fn edit_target(self) -> EditTarget {
+        match self {
+            Self::X => EditTarget::XMask,
+            Self::Y => EditTarget::YMask,
+            Self::Pixel => EditTarget::PixelMask,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AttributeKind {
+    Bias(configuration::BiasField),
+    Mask(MaskKind),
+    MaskIntersectionOnly,
+    EnableExternalTrigger,
+    Clock,
+    RateLimiter,
+    EnableOutput,
+    RingBufferLength,
+    RingLength,
+    ParallelSubmissions,
+    IteratorTimeout,
+    RawPackets,
+    SerialSelector,
+    AddressSelector,
+    IteratorMaximumRawPackets,
+    DeviceSerial,
+    SensorWidth,
+    SensorHeight,
+    DeviceName,
+    Connection,
+    TemperatureCelsius,
+    Illuminance,
+    Backlog,
+    Overflow,
+    SystemTime,
+    RawPacketsReceived,
+    DroppedPackets,
+    CurrentSensorTime,
+    ClearBacklog,
+}
+
+impl AttributeKind {
+    pub(super) const fn from_id(id: wire::AttributeId) -> Option<Self> {
+        Some(match id {
+            wire::AttributeId::Unknown => return None,
+            wire::AttributeId::BiasPr => Self::Bias(configuration::BiasField::Pr),
+            wire::AttributeId::BiasFo => Self::Bias(configuration::BiasField::Fo),
+            wire::AttributeId::BiasHpf => Self::Bias(configuration::BiasField::Hpf),
+            wire::AttributeId::BiasDiffOn => Self::Bias(configuration::BiasField::DiffOn),
+            wire::AttributeId::BiasDiff => Self::Bias(configuration::BiasField::Diff),
+            wire::AttributeId::BiasDiffOff => Self::Bias(configuration::BiasField::DiffOff),
+            wire::AttributeId::BiasInv => Self::Bias(configuration::BiasField::Inv),
+            wire::AttributeId::BiasRefr => Self::Bias(configuration::BiasField::Refr),
+            wire::AttributeId::BiasReqpuy => Self::Bias(configuration::BiasField::Reqpuy),
+            wire::AttributeId::BiasReqpux => Self::Bias(configuration::BiasField::Reqpux),
+            wire::AttributeId::BiasSendreqpdy => Self::Bias(configuration::BiasField::Sendreqpdy),
+            wire::AttributeId::BiasUnknown1 => Self::Bias(configuration::BiasField::Unknown1),
+            wire::AttributeId::BiasUnknown2 => Self::Bias(configuration::BiasField::Unknown2),
+            wire::AttributeId::XMask => Self::Mask(MaskKind::X),
+            wire::AttributeId::YMask => Self::Mask(MaskKind::Y),
+            wire::AttributeId::PixelMask => Self::Mask(MaskKind::Pixel),
+            wire::AttributeId::MaskIntersectionOnly => Self::MaskIntersectionOnly,
+            wire::AttributeId::EnableExternalTrigger => Self::EnableExternalTrigger,
+            wire::AttributeId::Clock => Self::Clock,
+            wire::AttributeId::RateLimiter => Self::RateLimiter,
+            wire::AttributeId::EnableOutput => Self::EnableOutput,
+            wire::AttributeId::RingBufferLength => Self::RingBufferLength,
+            wire::AttributeId::RingLength => Self::RingLength,
+            wire::AttributeId::ParallelSubmissions => Self::ParallelSubmissions,
+            wire::AttributeId::IteratorTimeout => Self::IteratorTimeout,
+            wire::AttributeId::RawPackets => Self::RawPackets,
+            wire::AttributeId::SerialSelector => Self::SerialSelector,
+            wire::AttributeId::AddressSelector => Self::AddressSelector,
+            wire::AttributeId::IteratorMaximumRawPackets => Self::IteratorMaximumRawPackets,
+            wire::AttributeId::DeviceSerial => Self::DeviceSerial,
+            wire::AttributeId::SensorWidth => Self::SensorWidth,
+            wire::AttributeId::SensorHeight => Self::SensorHeight,
+            wire::AttributeId::DeviceName => Self::DeviceName,
+            wire::AttributeId::Connection => Self::Connection,
+            wire::AttributeId::TemperatureCelsius => Self::TemperatureCelsius,
+            wire::AttributeId::Illuminance => Self::Illuminance,
+            wire::AttributeId::Backlog => Self::Backlog,
+            wire::AttributeId::Overflow => Self::Overflow,
+            wire::AttributeId::SystemTime => Self::SystemTime,
+            wire::AttributeId::RawPacketsReceived => Self::RawPacketsReceived,
+            wire::AttributeId::DroppedPackets => Self::DroppedPackets,
+            wire::AttributeId::CurrentSensorTime => Self::CurrentSensorTime,
+            wire::AttributeId::ClearBacklog => Self::ClearBacklog,
+        })
+    }
+
+    pub(super) const fn attribute_id(self) -> wire::AttributeId {
+        match self {
+            Self::Bias(field) => match field {
+                configuration::BiasField::Pr => wire::AttributeId::BiasPr,
+                configuration::BiasField::Fo => wire::AttributeId::BiasFo,
+                configuration::BiasField::Hpf => wire::AttributeId::BiasHpf,
+                configuration::BiasField::DiffOn => wire::AttributeId::BiasDiffOn,
+                configuration::BiasField::Diff => wire::AttributeId::BiasDiff,
+                configuration::BiasField::DiffOff => wire::AttributeId::BiasDiffOff,
+                configuration::BiasField::Inv => wire::AttributeId::BiasInv,
+                configuration::BiasField::Refr => wire::AttributeId::BiasRefr,
+                configuration::BiasField::Reqpuy => wire::AttributeId::BiasReqpuy,
+                configuration::BiasField::Reqpux => wire::AttributeId::BiasReqpux,
+                configuration::BiasField::Sendreqpdy => wire::AttributeId::BiasSendreqpdy,
+                configuration::BiasField::Unknown1 => wire::AttributeId::BiasUnknown1,
+                configuration::BiasField::Unknown2 => wire::AttributeId::BiasUnknown2,
+            },
+            Self::Mask(mask) => mask.attribute_id(),
+            Self::MaskIntersectionOnly => wire::AttributeId::MaskIntersectionOnly,
+            Self::EnableExternalTrigger => wire::AttributeId::EnableExternalTrigger,
+            Self::Clock => wire::AttributeId::Clock,
+            Self::RateLimiter => wire::AttributeId::RateLimiter,
+            Self::EnableOutput => wire::AttributeId::EnableOutput,
+            Self::RingBufferLength => wire::AttributeId::RingBufferLength,
+            Self::RingLength => wire::AttributeId::RingLength,
+            Self::ParallelSubmissions => wire::AttributeId::ParallelSubmissions,
+            Self::IteratorTimeout => wire::AttributeId::IteratorTimeout,
+            Self::RawPackets => wire::AttributeId::RawPackets,
+            Self::SerialSelector => wire::AttributeId::SerialSelector,
+            Self::AddressSelector => wire::AttributeId::AddressSelector,
+            Self::IteratorMaximumRawPackets => wire::AttributeId::IteratorMaximumRawPackets,
+            Self::DeviceSerial => wire::AttributeId::DeviceSerial,
+            Self::SensorWidth => wire::AttributeId::SensorWidth,
+            Self::SensorHeight => wire::AttributeId::SensorHeight,
+            Self::DeviceName => wire::AttributeId::DeviceName,
+            Self::Connection => wire::AttributeId::Connection,
+            Self::TemperatureCelsius => wire::AttributeId::TemperatureCelsius,
+            Self::Illuminance => wire::AttributeId::Illuminance,
+            Self::Backlog => wire::AttributeId::Backlog,
+            Self::Overflow => wire::AttributeId::Overflow,
+            Self::SystemTime => wire::AttributeId::SystemTime,
+            Self::RawPacketsReceived => wire::AttributeId::RawPacketsReceived,
+            Self::DroppedPackets => wire::AttributeId::DroppedPackets,
+            Self::CurrentSensorTime => wire::AttributeId::CurrentSensorTime,
+            Self::ClearBacklog => wire::AttributeId::ClearBacklog,
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Bias(field) => bias_field_label(field),
+            Self::Mask(mask) => mask.label(),
+            Self::MaskIntersectionOnly => "mask intersection only",
+            Self::EnableExternalTrigger => "external trigger",
+            Self::Clock => "clock",
+            Self::RateLimiter => "rate limiter",
+            Self::EnableOutput => "event output",
+            Self::RingBufferLength => "ring buffer length",
+            Self::RingLength => "ring length",
+            Self::ParallelSubmissions => "parallel submissions",
+            Self::IteratorTimeout => "iterator timeout",
+            Self::RawPackets => "raw packets",
+            Self::SerialSelector => "serial selector",
+            Self::AddressSelector => "address selector",
+            Self::IteratorMaximumRawPackets => "iterator maximum raw packets",
+            Self::DeviceSerial => "device serial",
+            Self::SensorWidth => "sensor width",
+            Self::SensorHeight => "sensor height",
+            Self::DeviceName => "device name",
+            Self::Connection => "connection",
+            Self::TemperatureCelsius => "temperature",
+            Self::Illuminance => "illuminance",
+            Self::Backlog => "backlog",
+            Self::Overflow => "overflow",
+            Self::SystemTime => "system time",
+            Self::RawPacketsReceived => "raw packets received",
+            Self::DroppedPackets => "dropped packets",
+            Self::CurrentSensorTime => "current sensor time",
+            Self::ClearBacklog => "clear backlog",
+        }
+    }
+}
+
+pub(super) const fn bias_field_label(field: configuration::BiasField) -> &'static str {
+    match field {
+        configuration::BiasField::Pr => "pr",
+        configuration::BiasField::Fo => "fo",
+        configuration::BiasField::Hpf => "hpf",
+        configuration::BiasField::DiffOn => "ON threshold bias (diff_on)",
+        configuration::BiasField::Diff => "diff",
+        configuration::BiasField::DiffOff => "OFF threshold bias (diff_off)",
+        configuration::BiasField::Inv => "inv",
+        configuration::BiasField::Refr => "refr",
+        configuration::BiasField::Reqpuy => "reqpuy",
+        configuration::BiasField::Reqpux => "reqpux",
+        configuration::BiasField::Sendreqpdy => "sendreqpdy",
+        configuration::BiasField::Unknown1 => "unknown_1",
+        configuration::BiasField::Unknown2 => "unknown_2",
+    }
+}
+
+pub(super) fn attribute_label(id: wire::AttributeId) -> Result<&'static str, String> {
+    if let Some(mask) = MaskKind::from_attribute_id(id) {
+        return Ok(mask.label());
+    }
+    AttributeKind::from_id(id)
+        .map(AttributeKind::label)
+        .ok_or_else(|| {
+            format!(
+                "Attribute {} is not a recognized camera field.",
+                id.raw_value()
+            )
+        })
 }
 
 pub(super) fn device_model_label(model: wire::DeviceModel) -> &'static str {
@@ -49,7 +284,6 @@ pub(super) fn device_model_label(model: wire::DeviceModel) -> &'static str {
         wire::DeviceModel::PropheseeEvk4 => "Prophesee EVK4",
         wire::DeviceModel::PropheseeEvk3Hd => "Prophesee EVK3 HD",
         wire::DeviceModel::Unknown => "Unknown",
-        _ => "Unknown",
     }
 }
 
@@ -59,7 +293,6 @@ pub(super) fn readback_mode_label(mode: wire::ReadbackMode) -> &'static str {
         wire::ReadbackMode::DeviceReadback => "Device readback",
         wire::ReadbackMode::ApplicationShadow => "Application shadow",
         wire::ReadbackMode::Unavailable => "Unavailable",
-        _ => "Unknown",
     }
 }
 
@@ -936,23 +1169,25 @@ impl DeviceControlsController {
             if bias_value(candidate, id) == bias_value(baseline, id) {
                 continue;
             }
+            let field = configuration::BiasField::from_attribute_number(id.raw_value())
+                .ok_or_else(|| format!("Attribute {} is not a bias field.", id.raw_value()))?;
             if matches!(id, wire::AttributeId::BiasPr | wire::AttributeId::BiasDiff) {
                 return Err(format!(
                     "Preset changes read-only bias {}.",
-                    bias_field_label(id)
+                    bias_field_label(field)
                 ));
             }
             let Some(value) = bias_value(candidate, id) else {
                 return Err(format!(
                     "Preset bias {} is not a camera bias field.",
-                    bias_field_label(id)
+                    bias_field_label(field)
                 ));
             };
             if let Some((minimum, maximum)) = bias_bounds(capabilities, id) {
                 if !(minimum..=maximum).contains(&value) {
                     return Err(format!(
                         "Preset {} is outside the documented range {minimum}–{maximum}.",
-                        bias_field_label(id)
+                        bias_field_label(field)
                     ));
                 }
             } else if !(expert_raw_thresholds
@@ -960,29 +1195,36 @@ impl DeviceControlsController {
             {
                 return Err(format!(
                     "Preset changes {} without documented safe bounds. ON/OFF raw codes require explicit expert entry opt-in before loading.",
-                    bias_field_label(id)
+                    bias_field_label(field)
+                ));
+            }
+        }
+        for mask in MaskKind::ALL {
+            let id = AttributeKind::Mask(mask).attribute_id();
+            let changed = match mask {
+                MaskKind::X => candidate.x_mask != baseline.x_mask,
+                MaskKind::Y => candidate.y_mask != baseline.y_mask,
+                MaskKind::Pixel => candidate.pixel_mask != baseline.pixel_mask,
+            };
+            if changed
+                && !capabilities
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.id == id && descriptor_live_writable(attribute))
+            {
+                return Err(format!(
+                    "Preset changes unavailable or read-only field {}.",
+                    attribute_label(id)?
                 ));
             }
         }
         for (id, changed) in [
             (
-                wire::AttributeId::XMask,
-                candidate.x_mask != baseline.x_mask,
-            ),
-            (
-                wire::AttributeId::YMask,
-                candidate.y_mask != baseline.y_mask,
-            ),
-            (
-                wire::AttributeId::PixelMask,
-                candidate.pixel_mask != baseline.pixel_mask,
-            ),
-            (
-                wire::AttributeId::MaskIntersectionOnly,
+                AttributeKind::MaskIntersectionOnly.attribute_id(),
                 candidate.mask_intersection_only != baseline.mask_intersection_only,
             ),
             (
-                wire::AttributeId::EnableOutput,
+                AttributeKind::EnableOutput.attribute_id(),
                 candidate.enable_output != baseline.enable_output,
             ),
         ] {
@@ -994,7 +1236,7 @@ impl DeviceControlsController {
             {
                 return Err(format!(
                     "Preset changes unavailable or read-only field {}.",
-                    bias_field_label(id)
+                    attribute_label(id)?
                 ));
             }
         }
@@ -1104,22 +1346,17 @@ impl DeviceControlsController {
     }
 
     pub(super) fn set_mask(&mut self, target: EditTarget, text: &str) -> Result<(), String> {
+        let mask = target.mask_kind().ok_or("Not a mask field.")?;
         let mut candidate = self
             .session
             .draft()
             .cloned()
             .ok_or_else(|| "Camera configuration is not available.".to_string())?;
-        match target {
-            EditTarget::XMask => {
-                candidate.x_mask = parse_mask_words(text, X_MASK_WORDS)?;
-            }
-            EditTarget::YMask => {
-                candidate.y_mask = parse_mask_words(text, Y_MASK_WORDS)?;
-            }
-            EditTarget::PixelMask => {
-                candidate.pixel_mask = parse_mask_words(text, PIXEL_MASK_WORDS)?;
-            }
-            _ => return Err("Not a mask field.".into()),
+        let words = parse_mask_words(text, mask_length(mask.edit_target()))?;
+        match mask {
+            MaskKind::X => candidate.x_mask = words,
+            MaskKind::Y => candidate.y_mask = words,
+            MaskKind::Pixel => candidate.pixel_mask = words,
         }
         configuration::validate_sensor_configuration(&candidate, None)
             .map_err(|error| error.to_string())?;
@@ -1640,7 +1877,7 @@ pub(super) fn raw_threshold_descriptor(
         .find(|attribute| attribute.id == id)?;
     let bounds = &descriptor.bounds;
     if descriptor.field_path != expected_path
-        || descriptor.value_type != wire::AttributeValueType::Int16
+        || descriptor.value_type() != wire::AttributeValueType::Int16
         || descriptor.unit != wire::AttributeUnit::Unspecified
         || descriptor.readback_mode != wire::ReadbackMode::ApplicationShadow
         || !descriptor_live_writable(descriptor)
@@ -1779,18 +2016,22 @@ pub(super) fn native_reopen_descriptor(
     {
         return None;
     }
-    let (field_path, value_type) = match id {
-        wire::AttributeId::EnableExternalTrigger => {
-            ("enable_external_trigger", wire::AttributeValueType::Boolean)
-        }
-        wire::AttributeId::Clock => ("clock", wire::AttributeValueType::Clock),
-        wire::AttributeId::RateLimiter => ("rate_limiter", wire::AttributeValueType::RateLimiter),
+    let (field_path, value_kind) = match id {
+        wire::AttributeId::EnableExternalTrigger => (
+            "enable_external_trigger",
+            configuration::CapabilityValueKind::Boolean,
+        ),
+        wire::AttributeId::Clock => ("clock", configuration::CapabilityValueKind::Clock),
+        wire::AttributeId::RateLimiter => (
+            "rate_limiter",
+            configuration::CapabilityValueKind::RateLimiter,
+        ),
         _ => return None,
     };
     capabilities.attributes.iter().find(|attribute| {
         attribute.id == id
             && attribute.field_path == field_path
-            && attribute.value_type == value_type
+            && attribute.value_kind() == value_kind
             && attribute.writable
             && attribute.change_mode == wire::ChangeMode::ReopenRequired
             && attribute.readback_mode == wire::ReadbackMode::ApplicationShadow
@@ -2024,7 +2265,6 @@ pub(super) fn default_provenance_label(provenance: wire::DefaultProvenance) -> &
         wire::DefaultProvenance::HostTransport => "host transport default",
         wire::DefaultProvenance::NoDefault => "no default",
         wire::DefaultProvenance::Unknown => "unknown",
-        _ => "unknown",
     }
 }
 
@@ -2072,21 +2312,30 @@ pub(super) fn transport_value(
     })
 }
 
+impl EditTarget {
+    pub(super) const fn mask_kind(self) -> Option<MaskKind> {
+        match self {
+            Self::XMask => Some(MaskKind::X),
+            Self::YMask => Some(MaskKind::Y),
+            Self::PixelMask => Some(MaskKind::Pixel),
+            Self::Bias(_) | Self::RatePeriod | Self::RateMaximum => None,
+        }
+    }
+}
+
 pub(super) fn mask_length(target: EditTarget) -> usize {
-    match target {
-        EditTarget::XMask => X_MASK_WORDS,
-        EditTarget::YMask => Y_MASK_WORDS,
-        EditTarget::PixelMask => PIXEL_MASK_WORDS,
-        _ => 0,
+    match target.mask_kind() {
+        Some(MaskKind::X) => X_MASK_WORDS,
+        Some(MaskKind::Y) => Y_MASK_WORDS,
+        Some(MaskKind::Pixel) => PIXEL_MASK_WORDS,
+        None => 0,
     }
 }
 
 pub(super) fn mask_label(target: EditTarget) -> &'static str {
-    match target {
-        EditTarget::XMask => "X mask",
-        EditTarget::YMask => "Y mask",
-        EditTarget::PixelMask => "Pixel mask",
-        _ => "Mask",
+    match target.mask_kind() {
+        Some(mask) => mask.label(),
+        None => "Mask",
     }
 }
 
@@ -2094,11 +2343,10 @@ pub(super) fn mask_words(
     configuration: &DeviceSensorConfiguration,
     target: EditTarget,
 ) -> Option<&Vec<u64>> {
-    match target {
-        EditTarget::XMask => Some(&configuration.x_mask),
-        EditTarget::YMask => Some(&configuration.y_mask),
-        EditTarget::PixelMask => Some(&configuration.pixel_mask),
-        _ => None,
+    match target.mask_kind()? {
+        MaskKind::X => Some(&configuration.x_mask),
+        MaskKind::Y => Some(&configuration.y_mask),
+        MaskKind::Pixel => Some(&configuration.pixel_mask),
     }
 }
 
@@ -2331,5 +2579,66 @@ pub(super) fn sensor_footer_state(
         "Acknowledged. Readback unverified."
     } else {
         "No camera configuration."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attribute_and_mask_field_identities_cover_every_wire_attribute() {
+        for id in wire::AttributeId::ENUM_VALUES {
+            match AttributeKind::from_id(*id) {
+                Some(kind) => {
+                    assert_eq!(kind.attribute_id(), *id);
+                    assert!(!kind.label().is_empty());
+                    assert_ne!(kind.label(), "unknown bias");
+                }
+                None => assert_eq!(*id, wire::AttributeId::Unknown),
+            }
+        }
+        assert_eq!(AttributeKind::from_id(wire::AttributeId::Unknown), None);
+        for mask in MaskKind::ALL {
+            assert_eq!(MaskKind::from_attribute_id(mask.attribute_id()), Some(mask));
+            assert_eq!(mask.edit_target().mask_kind(), Some(mask));
+            assert!(!mask.label().is_empty());
+        }
+        assert_eq!(attribute_label(wire::AttributeId::XMask), Ok("X mask"));
+        assert_eq!(attribute_label(wire::AttributeId::BiasPr), Ok("pr"));
+        assert_eq!(
+            attribute_label(wire::AttributeId::Unknown),
+            Err("Attribute 0 is not a recognized camera field.".into())
+        );
+        for field in configuration::BiasField::ALL {
+            assert!(!bias_field_label(field).is_empty());
+            assert_eq!(
+                AttributeKind::from_id(AttributeKind::Bias(field).attribute_id()),
+                Some(AttributeKind::Bias(field))
+            );
+        }
+    }
+
+    #[test]
+    fn preset_stage_reports_non_bias_fields_by_their_own_label() {
+        let capabilities = configuration::evk4_device_capabilities("0.17.0", None).unwrap();
+        for (id, expected) in [
+            (wire::AttributeId::XMask, "X mask"),
+            (wire::AttributeId::YMask, "Y mask"),
+            (wire::AttributeId::PixelMask, "Pixel mask"),
+            (
+                wire::AttributeId::MaskIntersectionOnly,
+                "mask intersection only",
+            ),
+            (wire::AttributeId::EnableOutput, "event output"),
+        ] {
+            assert_eq!(attribute_label(id), Ok(expected));
+        }
+        let mask = capabilities
+            .attributes
+            .iter()
+            .find(|attribute| attribute.id == wire::AttributeId::MaskIntersectionOnly)
+            .unwrap();
+        assert!(descriptor_live_writable(mask));
     }
 }

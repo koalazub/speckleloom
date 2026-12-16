@@ -319,9 +319,10 @@ pub(super) fn recording_configuration_snapshot(
 ) -> Result<NativeRecordingConfiguration, String> {
     let state_packet = state.map(configuration_state_packet).transpose()?;
     if state_packet
-        .as_ref()
-        .is_some_and(|packet| packet.len() > super::MAX_ENVELOPE_BYTES)
-        || capabilities_packet.is_some_and(|packet| packet.len() > super::MAX_ENVELOPE_BYTES)
+        .as_deref()
+        .is_some_and(|packet| capture_protocol_core::validate_packet_size(packet).is_err())
+        || capabilities_packet
+            .is_some_and(|packet| capture_protocol_core::validate_packet_size(packet).is_err())
     {
         return Err("recording configuration packet exceeds the 4 MiB envelope limit".into());
     }

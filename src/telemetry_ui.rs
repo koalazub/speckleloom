@@ -327,7 +327,7 @@ mod tests {
     use crate::capture_protocol::{
         AcquisitionDiagnostics, Diagnostics, PreviewDiagnostics, RecordingDiagnostics,
         RepresentativeEventWindowBucketDiagnostics, RepresentativeEventWindowDiagnostics,
-        VisualizationDiagnostics, wire,
+        VisualizationDiagnostics, decode_diagnostics, wire,
     };
     use gpui::{AppContext, Entity, TestAppContext};
     use std::time::Duration;
@@ -427,22 +427,55 @@ mod tests {
     }
 
     #[gpui::test]
-    fn unrecognized_wire_statuses_remain_unavailable(_cx: &mut TestAppContext) {
-        let mut diagnostics = running_telemetry_snapshot().diagnostics.unwrap();
+    fn unknown_wire_statuses_are_rejected_at_decode_and_known_labels_are_exhaustive(
+        _cx: &mut TestAppContext,
+    ) {
         for raw in 6..=u8::MAX {
-            diagnostics.recording.phase = Some(wire::RecordingPhase(raw));
-            assert_eq!(
-                recording_status(Some(&diagnostics.recording)),
-                "Recording unavailable"
+            let mut builder = flatbuffers::FlatBufferBuilder::new();
+            let recording = wire::raw::RecordingDiagnostics::create(
+                &mut builder,
+                &wire::raw::RecordingDiagnosticsArgs {
+                    phase: wire::raw::RecordingPhase(raw),
+                    ..Default::default()
+                },
             );
+            let diagnostics = wire::raw::Diagnostics::create(
+                &mut builder,
+                &wire::raw::DiagnosticsArgs {
+                    recording: Some(recording),
+                    ..Default::default()
+                },
+            );
+            builder.finish(diagnostics, None);
+            let accepted = flatbuffers::root::<wire::Diagnostics<'_>>(builder.finished_data())
+                .ok()
+                .is_some_and(|diagnostics| decode_diagnostics(diagnostics).is_ok());
+            assert!(!accepted, "raw recording phase {raw}");
         }
         for raw in 4..=u8::MAX {
-            diagnostics.visualization.phase = Some(wire::VisualizationPhase(raw));
-            assert_eq!(
-                visualization_status(Some(&diagnostics.visualization)),
-                "Unavailable"
+            let mut builder = flatbuffers::FlatBufferBuilder::new();
+            let visualization = wire::raw::VisualizationDiagnostics::create(
+                &mut builder,
+                &wire::raw::VisualizationDiagnosticsArgs {
+                    phase: wire::raw::VisualizationPhase(raw),
+                    ..Default::default()
+                },
             );
+            let diagnostics = wire::raw::Diagnostics::create(
+                &mut builder,
+                &wire::raw::DiagnosticsArgs {
+                    visualization: Some(visualization),
+                    ..Default::default()
+                },
+            );
+            builder.finish(diagnostics, None);
+            let accepted = flatbuffers::root::<wire::Diagnostics<'_>>(builder.finished_data())
+                .ok()
+                .is_some_and(|diagnostics| decode_diagnostics(diagnostics).is_ok());
+            assert!(!accepted, "raw visualization phase {raw}");
         }
+        let mut snapshot = running_telemetry_snapshot();
+        let diagnostics = snapshot.diagnostics.as_mut().unwrap();
         diagnostics.recording.phase = None;
         diagnostics.visualization.phase = None;
         assert_eq!(

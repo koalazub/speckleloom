@@ -708,7 +708,7 @@ fn diagnostics_report_raw_evidence_separately_from_derived_event_output() {
         ..DerivedMcapStats::default()
     };
     stats.recording.error = Some("MCAP writer failed".into());
-    let packet = diagnostics_packet(&stats, 0, 1, 1);
+    let packet = diagnostics_packet(&stats, 0, 1, 1).unwrap();
     let recording = packet_envelope(&packet)
         .payload_as_diagnostics()
         .unwrap()
@@ -1128,7 +1128,7 @@ fn output_error_unwinds_through_worker_cleanup_and_finalizes_an_incomplete_recor
         height: 24,
     };
     for _ in 0..OUTPUT_CONTROL_LIMIT {
-        bus.publish_critical(ready_packet(&info, 0)).unwrap();
+        bus.publish_critical(ready_packet(&info, 0).unwrap()).unwrap();
     }
     queue
         .push_control(unavailable_recording_start(path.clone()))

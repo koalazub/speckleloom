@@ -1138,7 +1138,6 @@ fn bridge_recording_phase(phase: wire::RecordingPhase) -> BridgeRecordingPhase {
         wire::RecordingPhase::Flushing => BridgeRecordingPhase::Flushing,
         wire::RecordingPhase::Completed => BridgeRecordingPhase::Completed,
         wire::RecordingPhase::Failed => BridgeRecordingPhase::Failed,
-        _ => BridgeRecordingPhase::Unknown,
     }
 }
 
@@ -1149,7 +1148,6 @@ fn bridge_recording_outcome(outcome: wire::RecordingOutcome) -> BridgeRecordingO
         wire::RecordingOutcome::FailedIncomplete => BridgeRecordingOutcome::FailedIncomplete,
         wire::RecordingOutcome::AbortedIncomplete => BridgeRecordingOutcome::AbortedIncomplete,
         wire::RecordingOutcome::Rejected => BridgeRecordingOutcome::Rejected,
-        _ => BridgeRecordingOutcome::Unknown,
     }
 }
 
@@ -1160,7 +1158,6 @@ fn bridge_raw_evidence_phase(phase: wire::RawEvidencePhase) -> BridgeRawEvidence
         wire::RawEvidencePhase::Finalizing => BridgeRawEvidencePhase::Finalizing,
         wire::RawEvidencePhase::Complete => BridgeRawEvidencePhase::Complete,
         wire::RawEvidencePhase::Failed => BridgeRawEvidencePhase::Failed,
-        _ => BridgeRawEvidencePhase::Unknown,
     }
 }
 
@@ -1172,7 +1169,6 @@ fn bridge_derived_mcap_phase(phase: wire::DerivedMcapPhase) -> BridgeDerivedMcap
         wire::DerivedMcapPhase::DerivingFromRaw => BridgeDerivedMcapPhase::DerivingFromRaw,
         wire::DerivedMcapPhase::Complete => BridgeDerivedMcapPhase::Complete,
         wire::DerivedMcapPhase::Unavailable => BridgeDerivedMcapPhase::Unavailable,
-        _ => BridgeDerivedMcapPhase::Unknown,
     }
 }
 
@@ -1247,13 +1243,11 @@ fn bridge_preview(snapshot: &Snapshot) -> BridgePreviewSnapshot {
                         mode: match adjustment.mode {
                             wire::DisplayMode::Manual => BridgeDisplayMode::Manual,
                             wire::DisplayMode::Automatic => BridgeDisplayMode::Automatic,
-                            _ => BridgeDisplayMode::Unknown,
                         },
                         preset: match adjustment.preset {
                             wire::DisplayPreset::Balanced => BridgeDisplayPreset::Balanced,
                             wire::DisplayPreset::Detail => BridgeDisplayPreset::Detail,
                             wire::DisplayPreset::Context => BridgeDisplayPreset::Context,
-                            _ => BridgeDisplayPreset::Unknown,
                         },
                         reason: match adjustment.reason {
                             wire::DisplayAdjustmentReason::Unknown => {
@@ -1274,7 +1268,6 @@ fn bridge_preview(snapshot: &Snapshot) -> BridgePreviewSnapshot {
                             wire::DisplayAdjustmentReason::MaximumWindow => {
                                 BridgeDisplayAdjustmentReason::MaximumWindow
                             }
-                            _ => BridgeDisplayAdjustmentReason::Unknown,
                         },
                         provenance: match adjustment.provenance {
                             wire::DisplayAdjustmentProvenance::Unknown => {
@@ -1289,7 +1282,6 @@ fn bridge_preview(snapshot: &Snapshot) -> BridgePreviewSnapshot {
                             wire::DisplayAdjustmentProvenance::ManualRequest => {
                                 BridgeDisplayAdjustmentProvenance::ManualRequest
                             }
-                            _ => BridgeDisplayAdjustmentProvenance::Unknown,
                         },
                         observed_batches: adjustment.observed_batches,
                         median_events_per_us: adjustment.median_events_per_us,
@@ -1311,7 +1303,6 @@ fn bridge_visualization_phase(phase: wire::VisualizationPhase) -> BridgeVisualiz
         wire::VisualizationPhase::Connecting => BridgeVisualizationPhase::Connecting,
         wire::VisualizationPhase::Connected => BridgeVisualizationPhase::Connected,
         wire::VisualizationPhase::Failed => BridgeVisualizationPhase::Failed,
-        _ => BridgeVisualizationPhase::Unknown,
     }
 }
 
@@ -1337,7 +1328,6 @@ fn bridge_piezo_phase(phase: wire::PiezoPhase) -> BridgePiezoPhase {
         wire::PiezoPhase::Connecting => BridgePiezoPhase::Connecting,
         wire::PiezoPhase::Streaming => BridgePiezoPhase::Streaming,
         wire::PiezoPhase::Failed => BridgePiezoPhase::Failed,
-        _ => BridgePiezoPhase::Unknown,
     }
 }
 
@@ -1589,7 +1579,6 @@ fn bridge_apply_status(status: wire::ApplyStatus) -> BridgeApplyStatus {
         wire::ApplyStatus::AppliedUnverified => BridgeApplyStatus::AppliedUnverified,
         wire::ApplyStatus::VerifiedReadback => BridgeApplyStatus::VerifiedReadback,
         wire::ApplyStatus::Failed => BridgeApplyStatus::Failed,
-        _ => BridgeApplyStatus::Unknown,
     }
 }
 
@@ -1599,7 +1588,6 @@ fn bridge_readback_mode(mode: wire::ReadbackMode) -> BridgeReadbackMode {
         wire::ReadbackMode::DeviceReadback => BridgeReadbackMode::DeviceReadback,
         wire::ReadbackMode::ApplicationShadow => BridgeReadbackMode::ApplicationShadow,
         wire::ReadbackMode::Unavailable => BridgeReadbackMode::Unavailable,
-        _ => BridgeReadbackMode::Unknown,
     }
 }
 
@@ -1610,7 +1598,6 @@ fn bridge_value_origin(origin: wire::ValueOrigin) -> BridgeValueOrigin {
         wire::ValueOrigin::ApplicationRequest => BridgeValueOrigin::ApplicationRequest,
         wire::ValueOrigin::DeviceReadback => BridgeValueOrigin::DeviceReadback,
         wire::ValueOrigin::ApplicationShadow => BridgeValueOrigin::ApplicationShadow,
-        _ => BridgeValueOrigin::Unknown,
     }
 }
 
@@ -1620,7 +1607,6 @@ fn bridge_change_mode(mode: wire::ChangeMode) -> BridgeChangeMode {
         wire::ChangeMode::LiveUpdate => BridgeChangeMode::LiveUpdate,
         wire::ChangeMode::ReopenRequired => BridgeChangeMode::ReopenRequired,
         wire::ChangeMode::ReadOnly => BridgeChangeMode::ReadOnly,
-        _ => BridgeChangeMode::Unknown,
     }
 }
 
@@ -1638,17 +1624,12 @@ fn bridge_attribute_unit(unit: wire::AttributeUnit) -> BridgeAttributeUnit {
         wire::AttributeUnit::Events => BridgeAttributeUnit::Events,
         wire::AttributeUnit::Packets => BridgeAttributeUnit::Packets,
         wire::AttributeUnit::BitWords => BridgeAttributeUnit::BitWords,
-        _ => BridgeAttributeUnit::Unknown,
     }
 }
 
 fn bridge_capabilities(capabilities: &Evk4DeviceCapabilities) -> BridgeCapabilitiesSummary {
     BridgeCapabilitiesSummary {
-        model: capabilities
-            .model
-            .variant_name()
-            .unwrap_or("Unknown")
-            .to_owned(),
+        model: capabilities.model.name().to_owned(),
         driver_name: capabilities.driver_name.clone(),
         driver_version: capabilities.driver_version.clone(),
         configuration_schema_version: capabilities.configuration_schema_version,
@@ -1659,8 +1640,8 @@ fn bridge_capabilities(capabilities: &Evk4DeviceCapabilities) -> BridgeCapabilit
             .attributes
             .iter()
             .map(|attribute| BridgeCapabilitySummary {
-                id: attribute.id.variant_name().unwrap_or("Unknown").to_owned(),
-                id_value: attribute.id.0,
+                id: attribute.id.name().to_owned(),
+                id_value: attribute.id.raw_value(),
                 field_path: attribute.field_path.clone(),
                 unit: bridge_attribute_unit(attribute.unit),
                 readable: attribute.readable,
@@ -1673,8 +1654,8 @@ fn bridge_capabilities(capabilities: &Evk4DeviceCapabilities) -> BridgeCapabilit
             .features
             .iter()
             .map(|feature| BridgeFeatureSummary {
-                id: feature.0.variant_name().unwrap_or("Unknown").to_owned(),
-                support: feature.1.variant_name().unwrap_or("Unknown").to_owned(),
+                id: feature.0.name().to_owned(),
+                support: feature.1.name().to_owned(),
             })
             .collect(),
     }
@@ -1779,7 +1760,6 @@ fn bridge_hot_pixel_status(status: wire::HotPixelBaselineStatus) -> BridgeHotPix
         wire::HotPixelBaselineStatus::RejectedGeometry => {
             BridgeHotPixelBaselineStatus::RejectedGeometry
         }
-        _ => BridgeHotPixelBaselineStatus::Unknown,
     }
 }
 

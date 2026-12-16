@@ -174,10 +174,356 @@ pub struct ConfigurationState {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldIdentity {
+    Model,
+    SchemaVersion,
+    SessionGeneration,
+    RequestId,
+    Requested,
+    Current,
+    CurrentOrigin,
+    Applied,
+    AppliedOrigin,
+    ApplyStatus,
+    ReadbackMode,
+    AcknowledgedRequestId,
+    Transport,
+    Ring,
+    Visualization,
+    Recording,
+    Error,
+    Biases,
+    XMask,
+    YMask,
+    PixelMask,
+    RateLimiter,
+    DriverName,
+    DriverVersion,
+    Width,
+    Height,
+    Attributes,
+    Features,
+    HotPixelProfile,
+    AttributeId,
+    FieldPath,
+    ValueType,
+    Unit,
+    DefaultValue,
+    Bounds,
+    BoundsMinimum,
+    BoundsMaximum,
+    ChangeMode,
+    Dependency,
+    DefaultProvenance,
+    ConstraintKnowledge,
+    ConstraintProvenance,
+    ClockValue,
+    SamplingPolicy,
+    DisplayMode,
+    DisplayPreset,
+    ValueOrigin,
+    RecordingPhase,
+    SensorPolicy,
+    FeatureId,
+    FeatureSupport,
+}
+
+impl FieldIdentity {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Model => "device model",
+            Self::SchemaVersion => "configuration schema version",
+            Self::SessionGeneration => "session generation",
+            Self::RequestId => "request identifier",
+            Self::Requested => "requested configuration",
+            Self::Current => "current configuration",
+            Self::CurrentOrigin => "current configuration origin",
+            Self::Applied => "applied configuration",
+            Self::AppliedOrigin => "applied configuration origin",
+            Self::ApplyStatus => "apply status",
+            Self::ReadbackMode => "readback mode",
+            Self::AcknowledgedRequestId => "acknowledged request identifier",
+            Self::Transport => "transport options",
+            Self::Ring => "ring configuration",
+            Self::Visualization => "visualization settings",
+            Self::Recording => "recording state",
+            Self::Error => "configuration error",
+            Self::Biases => "bias configuration",
+            Self::XMask => "x mask",
+            Self::YMask => "y mask",
+            Self::PixelMask => "pixel mask",
+            Self::RateLimiter => "rate limiter",
+            Self::DriverName => "driver name",
+            Self::DriverVersion => "driver version",
+            Self::Width => "sensor width",
+            Self::Height => "sensor height",
+            Self::Attributes => "capability attributes",
+            Self::Features => "capability features",
+            Self::HotPixelProfile => "hot-pixel profile",
+            Self::AttributeId => "attribute identifier",
+            Self::FieldPath => "attribute field path",
+            Self::ValueType => "attribute value type",
+            Self::Unit => "attribute unit",
+            Self::DefaultValue => "attribute default value",
+            Self::Bounds => "attribute bounds",
+            Self::BoundsMinimum => "minimum bound",
+            Self::BoundsMaximum => "maximum bound",
+            Self::ChangeMode => "change mode",
+            Self::Dependency => "attribute dependency",
+            Self::DefaultProvenance => "default provenance",
+            Self::ConstraintKnowledge => "constraint knowledge",
+            Self::ConstraintProvenance => "constraint provenance",
+            Self::ClockValue => "clock value",
+            Self::SamplingPolicy => "visualization sampling policy",
+            Self::DisplayMode => "display mode",
+            Self::DisplayPreset => "display preset",
+            Self::ValueOrigin => "value origin",
+            Self::RecordingPhase => "recording phase",
+            Self::SensorPolicy => "sensor configuration policy",
+            Self::FeatureId => "feature identifier",
+            Self::FeatureSupport => "feature support",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::SchemaVersion => "configuration_schema_version",
+            Self::SessionGeneration => "session_generation",
+            Self::RequestId => "request_id",
+            Self::Requested => "requested",
+            Self::Current => "current",
+            Self::CurrentOrigin => "current_origin",
+            Self::Applied => "applied",
+            Self::AppliedOrigin => "applied_origin",
+            Self::ApplyStatus => "apply_status",
+            Self::ReadbackMode => "readback_mode",
+            Self::AcknowledgedRequestId => "acknowledged_request_id",
+            Self::Transport => "transport",
+            Self::Ring => "ring",
+            Self::Visualization => "visualization",
+            Self::Recording => "recording",
+            Self::Error => "error",
+            Self::Biases => "biases",
+            Self::XMask => "x_mask",
+            Self::YMask => "y_mask",
+            Self::PixelMask => "pixel_mask",
+            Self::RateLimiter => "rate_limiter",
+            Self::DriverName => "driver_name",
+            Self::DriverVersion => "driver_version",
+            Self::Width => "width",
+            Self::Height => "height",
+            Self::Attributes => "attributes",
+            Self::Features => "features",
+            Self::HotPixelProfile => "hot_pixel_profile",
+            Self::AttributeId => "id",
+            Self::FieldPath => "field_path",
+            Self::ValueType => "value_type",
+            Self::Unit => "unit",
+            Self::DefaultValue => "default_value",
+            Self::Bounds => "bounds",
+            Self::BoundsMinimum => "minimum",
+            Self::BoundsMaximum => "maximum",
+            Self::ChangeMode => "change_mode",
+            Self::Dependency => "dependency",
+            Self::DefaultProvenance => "default_provenance",
+            Self::ConstraintKnowledge => "knowledge",
+            Self::ConstraintProvenance => "provenance",
+            Self::ClockValue => "clock",
+            Self::SamplingPolicy => "sampling_policy",
+            Self::DisplayMode => "display_mode",
+            Self::DisplayPreset => "display_preset",
+            Self::ValueOrigin => "origin",
+            Self::RecordingPhase => "phase",
+            Self::SensorPolicy => "sensor_configuration_policy",
+            Self::FeatureId => "id",
+            Self::FeatureSupport => "support",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldProblem {
+    Missing,
+    Invalid,
+    ValueTypeMismatch {
+        expected: wire::AttributeValueType,
+        actual: wire::AttributeValueType,
+    },
+    WrongUnionTag {
+        expected: wire::AttributeValue,
+        actual: wire::AttributeValue,
+    },
+    UnknownUnionTag(wire::AttributeValue),
+    MissingUnionPayload(wire::AttributeValue),
+    NonFiniteFloat64,
+    StringTooLong {
+        actual: usize,
+        maximum: usize,
+    },
+    InvalidBounds,
+    UnknownEnum(crate::closed::UnknownWireEnum),
+    UnsupportedProtocolVersion(u16),
+    UnsupportedSchemaVersion(u16),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: FieldIdentity,
+    pub problem: FieldProblem,
+}
+
+impl FieldError {
+    pub const fn new(field: FieldIdentity, problem: FieldProblem) -> Self {
+        Self { field, problem }
+    }
+}
+
+impl Display for FieldError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.field.label())?;
+        match self.problem {
+            FieldProblem::Missing => formatter.write_str(" is missing"),
+            FieldProblem::Invalid => formatter.write_str(" is invalid"),
+            FieldProblem::ValueTypeMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    " expects type {expected:?} but received {actual:?}"
+                )
+            }
+            FieldProblem::WrongUnionTag { expected, actual } => {
+                write!(
+                    formatter,
+                    " expects union tag {expected:?} but received {actual:?}"
+                )
+            }
+            FieldProblem::UnknownUnionTag(tag) => {
+                write!(formatter, " has an unknown union tag {tag:?}")
+            }
+            FieldProblem::MissingUnionPayload(tag) => {
+                write!(formatter, " is missing its {tag:?} payload")
+            }
+            FieldProblem::NonFiniteFloat64 => formatter.write_str(" must be a finite number"),
+            FieldProblem::StringTooLong { actual, maximum } => {
+                write!(formatter, " exceeds {maximum} bytes with {actual} bytes")
+            }
+            FieldProblem::InvalidBounds => formatter.write_str(" has invalid bounds"),
+            FieldProblem::UnknownEnum(value) => {
+                write!(
+                    formatter,
+                    " has unknown {} discriminant {}",
+                    value.enum_name, value.raw
+                )
+            }
+            FieldProblem::UnsupportedProtocolVersion(version) => {
+                write!(formatter, " uses unsupported protocol version {version}")
+            }
+            FieldProblem::UnsupportedSchemaVersion(version) => {
+                write!(formatter, " uses unsupported schema version {version}")
+            }
+        }
+    }
+}
+
+pub const MAX_CAPABILITY_STRING_BYTES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityValueKind {
+    Int16,
+    UInt16,
+    UInt32,
+    UInt64,
+    Int64,
+    Float64,
+    Boolean,
+    Clock,
+    UInt64Vector,
+    RateLimiter,
+    String,
+    Connection,
+}
+
+impl CapabilityValueKind {
+    pub const ALL: [Self; 12] = [
+        Self::Int16,
+        Self::UInt16,
+        Self::UInt32,
+        Self::UInt64,
+        Self::Int64,
+        Self::Float64,
+        Self::Boolean,
+        Self::Clock,
+        Self::UInt64Vector,
+        Self::RateLimiter,
+        Self::String,
+        Self::Connection,
+    ];
+
+    pub const fn wire_type(self) -> wire::AttributeValueType {
+        match self {
+            Self::Int16 => wire::AttributeValueType::Int16,
+            Self::UInt16 => wire::AttributeValueType::UInt16,
+            Self::UInt32 => wire::AttributeValueType::UInt32,
+            Self::UInt64 => wire::AttributeValueType::UInt64,
+            Self::Int64 => wire::AttributeValueType::Int64,
+            Self::Float64 => wire::AttributeValueType::Float64,
+            Self::Boolean => wire::AttributeValueType::Boolean,
+            Self::Clock => wire::AttributeValueType::Clock,
+            Self::UInt64Vector => wire::AttributeValueType::UInt64Vector,
+            Self::RateLimiter => wire::AttributeValueType::RateLimiter,
+            Self::String => wire::AttributeValueType::String,
+            Self::Connection => wire::AttributeValueType::Connection,
+        }
+    }
+
+    pub const fn from_wire_type(value: wire::AttributeValueType) -> Option<Self> {
+        let mut index = 0;
+        while index < Self::ALL.len() {
+            let kind = Self::ALL[index];
+            if kind.wire_type().raw_value() == value.raw_value() {
+                return Some(kind);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    pub const fn union_tag(self) -> wire::AttributeValue {
+        match self {
+            Self::Int16 => wire::AttributeValue::Int16Value,
+            Self::UInt16 => wire::AttributeValue::UInt16Value,
+            Self::UInt32 => wire::AttributeValue::UInt32Value,
+            Self::UInt64 => wire::AttributeValue::UInt64Value,
+            Self::Int64 => wire::AttributeValue::Int64Value,
+            Self::Float64 => wire::AttributeValue::Float64Value,
+            Self::Boolean => wire::AttributeValue::BooleanValue,
+            Self::Clock => wire::AttributeValue::ClockValueData,
+            Self::UInt64Vector => wire::AttributeValue::UInt64VectorValue,
+            Self::RateLimiter => wire::AttributeValue::RateLimiterValue,
+            Self::String => wire::AttributeValue::StringValue,
+            Self::Connection => wire::AttributeValue::ConnectionValue,
+        }
+    }
+
+    pub const fn from_union_tag(value: wire::AttributeValue) -> Option<Self> {
+        let mut index = 0;
+        while index < Self::ALL.len() {
+            let kind = Self::ALL[index];
+            if kind.union_tag().0 == value.0 {
+                return Some(kind);
+            }
+            index += 1;
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigurationError {
     InvalidField(&'static str),
     BoundsViolation(&'static str),
+    Field(FieldError),
     UnsupportedProtocolVersion(u16),
     UnsupportedSchemaVersion(u16),
     UnsupportedModel,
@@ -201,6 +547,11 @@ impl Display for ConfigurationError {
             ConfigurationError::BoundsViolation(field) => write!(
                 formatter,
                 "The value for {field} is outside the range supported by the camera. Choose a value within the reported bounds, then apply again."
+            ),
+            ConfigurationError::Field(error) => write!(
+                formatter,
+                "The camera configuration field {} is invalid. Review the camera settings, then apply again.",
+                error
             ),
             ConfigurationError::UnsupportedProtocolVersion(version) => write!(
                 formatter,
@@ -260,6 +611,43 @@ pub enum CapabilityValue {
     Connection(wire::ConnectionKind),
 }
 
+impl CapabilityValue {
+    pub const fn kind(&self) -> CapabilityValueKind {
+        match self {
+            Self::Int16(_) => CapabilityValueKind::Int16,
+            Self::UInt16(_) => CapabilityValueKind::UInt16,
+            Self::UInt32(_) => CapabilityValueKind::UInt32,
+            Self::UInt64(_) => CapabilityValueKind::UInt64,
+            Self::Int64(_) => CapabilityValueKind::Int64,
+            Self::Float64(_) => CapabilityValueKind::Float64,
+            Self::Boolean(_) => CapabilityValueKind::Boolean,
+            Self::Clock(_) => CapabilityValueKind::Clock,
+            Self::UInt64Vector(_) => CapabilityValueKind::UInt64Vector,
+            Self::RateLimiter(_) => CapabilityValueKind::RateLimiter,
+            Self::String(_) => CapabilityValueKind::String,
+            Self::Connection(_) => CapabilityValueKind::Connection,
+        }
+    }
+
+    pub fn validate(&self, field: FieldIdentity) -> Result<(), ConfigurationError> {
+        match self {
+            Self::Float64(value) if !value.is_finite() => Err(ConfigurationError::Field(
+                FieldError::new(field, FieldProblem::NonFiniteFloat64),
+            )),
+            Self::String(value) if value.len() > MAX_CAPABILITY_STRING_BYTES => {
+                Err(ConfigurationError::Field(FieldError::new(
+                    field,
+                    FieldProblem::StringTooLong {
+                        actual: value.len(),
+                        maximum: MAX_CAPABILITY_STRING_BYTES,
+                    },
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CapabilityBounds {
     pub knowledge: wire::ConstraintKnowledge,
@@ -275,7 +663,7 @@ pub struct CapabilityBounds {
 pub struct AttributeCapabilityDescriptor {
     pub id: wire::AttributeId,
     pub field_path: String,
-    pub value_type: wire::AttributeValueType,
+    value_kind: CapabilityValueKind,
     pub unit: wire::AttributeUnit,
     pub readable: bool,
     pub writable: bool,
@@ -286,6 +674,84 @@ pub struct AttributeCapabilityDescriptor {
     pub change_mode: wire::ChangeMode,
     pub readback_mode: wire::ReadbackMode,
     pub dependency: Option<String>,
+}
+
+impl AttributeCapabilityDescriptor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: wire::AttributeId,
+        field_path: impl Into<String>,
+        value_kind: CapabilityValueKind,
+        unit: wire::AttributeUnit,
+        readable: bool,
+        writable: bool,
+        default_provenance: wire::DefaultProvenance,
+        default_value: Option<CapabilityValue>,
+        default_is_absent: bool,
+        bounds: CapabilityBounds,
+        change_mode: wire::ChangeMode,
+        readback_mode: wire::ReadbackMode,
+        dependency: Option<String>,
+    ) -> Result<Self, ConfigurationError> {
+        let descriptor = Self {
+            id,
+            field_path: field_path.into(),
+            value_kind,
+            unit,
+            readable,
+            writable,
+            default_provenance,
+            default_value,
+            default_is_absent,
+            bounds,
+            change_mode,
+            readback_mode,
+            dependency,
+        };
+        descriptor.validate_values()?;
+        Ok(descriptor)
+    }
+
+    pub const fn value_kind(&self) -> CapabilityValueKind {
+        self.value_kind
+    }
+
+    pub const fn value_type(&self) -> wire::AttributeValueType {
+        self.value_kind.wire_type()
+    }
+
+    pub fn validate_values(&self) -> Result<(), ConfigurationError> {
+        if let Some(value) = self.default_value.as_ref() {
+            if value.kind() != self.value_kind {
+                return Err(ConfigurationError::Field(FieldError::new(
+                    FieldIdentity::DefaultValue,
+                    FieldProblem::ValueTypeMismatch {
+                        expected: self.value_kind.wire_type(),
+                        actual: value.kind().wire_type(),
+                    },
+                )));
+            }
+            value.validate(FieldIdentity::DefaultValue)?;
+        }
+        for (field, value) in [
+            (FieldIdentity::BoundsMinimum, self.bounds.minimum.as_ref()),
+            (FieldIdentity::BoundsMaximum, self.bounds.maximum.as_ref()),
+        ] {
+            if let Some(value) = value {
+                if value.kind() != self.value_kind {
+                    return Err(ConfigurationError::Field(FieldError::new(
+                        field,
+                        FieldProblem::ValueTypeMismatch {
+                            expected: self.value_kind.wire_type(),
+                            actual: value.kind().wire_type(),
+                        },
+                    )));
+                }
+                value.validate(field)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

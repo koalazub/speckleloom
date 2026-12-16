@@ -1,5 +1,8 @@
 use super::*;
-use crate::configuration::capabilities::{build_attribute, capability_value_matches};
+use crate::configuration::capabilities::{
+    build_attribute, decode_capability_value, decode_capability_value_expected,
+    validate_absent_bounds_tags,
+};
 use crate::configuration::validation::bias_attribute_name;
 use crate::pixel_profile::HotPixelProfileState;
 use crate::wire;
@@ -32,8 +35,8 @@ fn encode_capabilities_with_profiles(
             wire::FeatureCapability::create(
                 &mut builder,
                 &wire::FeatureCapabilityArgs {
-                    id: *id,
-                    support: *support,
+                    id: (*id).into(),
+                    support: (*support).into(),
                 },
             )
         })
@@ -43,14 +46,14 @@ fn encode_capabilities_with_profiles(
         wire::PixelMaskProfile::create(
             &mut builder,
             &wire::PixelMaskProfileArgs {
-                support,
+                support: support.into(),
                 width: profile.sensor_width,
                 height: profile.sensor_height,
                 maximum_entries: profile.maximum_entries as u32,
                 code_bits: profile.code_bits,
                 word_count: profile.word_count as u32,
                 word_bits: profile.word_bits,
-                encoding,
+                encoding: encoding.into(),
                 index_offset,
             },
         )
@@ -69,13 +72,13 @@ fn encode_capabilities_with_profiles(
     let payload = wire::DeviceCapabilities::create(
         &mut builder,
         &wire::DeviceCapabilitiesArgs {
-            model: descriptor.model,
+            model: descriptor.model.into(),
             configuration_schema_version: descriptor.configuration_schema_version,
             driver_name: Some(driver_name),
             driver_version: Some(driver_version),
             width: descriptor.width,
             height: descriptor.height,
-            readback_mode: descriptor.readback_mode,
+            readback_mode: descriptor.readback_mode.into(),
             attributes: Some(attributes),
             features: Some(features),
             mask_profile,
@@ -183,7 +186,7 @@ fn capabilities_reject_unpaired_or_inconsistent_profiles() {
 }
 
 #[test]
-fn capability_value_comparison_rejects_wrong_union_tag() {
+fn capability_value_comparison_rejects_wrong_and_unknown_union_tags() {
     let mut builder = FlatBufferBuilder::new();
     let minimum = wire::UInt64Value::create(&mut builder, &wire::UInt64ValueArgs { value: 0 });
     let maximum = wire::UInt64Value::create(
@@ -195,35 +198,749 @@ fn capability_value_comparison_rejects_wrong_union_tag() {
     let bounds = wire::AttributeBounds::create(
         &mut builder,
         &wire::AttributeBoundsArgs {
-            knowledge: wire::ConstraintKnowledge::Known,
-            provenance: wire::ConstraintProvenance::DeviceReadback,
+            knowledge: wire::ConstraintKnowledge::Known.into(),
+            provenance: wire::ConstraintProvenance::DeviceReadback.into(),
             minimum_type: wire::AttributeValue::UInt64Value,
             minimum: Some(minimum.as_union_value()),
             maximum_type: wire::AttributeValue::UInt64Value,
             maximum: Some(maximum.as_union_value()),
             tuple_length: 0,
-            minimum_provenance: wire::ConstraintProvenance::DeviceReadback,
-            maximum_provenance: wire::ConstraintProvenance::DeviceReadback,
+            minimum_provenance: wire::ConstraintProvenance::DeviceReadback.into(),
+            maximum_provenance: wire::ConstraintProvenance::DeviceReadback.into(),
         },
     );
     builder.finish(bounds, None);
     let bounds = flatbuffers::root::<wire::AttributeBounds<'_>>(builder.finished_data()).unwrap();
-    assert_eq!(bounds.minimum_type(), wire::AttributeValue::UInt64Value);
-    assert!(!capability_value_matches(
-        bounds.minimum_type(),
-        bounds.minimum(),
-        &CapabilityValue::Int16(0),
+    assert_eq!(
+        decode_capability_value(
+            FieldIdentity::BoundsMinimum,
+            bounds.minimum_type(),
+            bounds.minimum(),
+        )
+        .unwrap(),
+        CapabilityValue::UInt64(0)
+    );
+    assert_eq!(
+        decode_capability_value(
+            FieldIdentity::BoundsMaximum,
+            bounds.maximum_type(),
+            bounds.maximum(),
+        )
+        .unwrap(),
+        CapabilityValue::UInt64(u64::from(u8::MAX))
+    );
+    assert_eq!(
+        decode_capability_value_expected(
+            FieldIdentity::BoundsMinimum,
+            CapabilityValueKind::Int16,
+            bounds.minimum_type(),
+            bounds.minimum(),
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMinimum,
+            FieldProblem::WrongUnionTag {
+                expected: wire::AttributeValue::Int16Value,
+                actual: wire::AttributeValue::UInt64Value,
+            },
+        )))
+    );
+    assert_eq!(
+        decode_capability_value(
+            FieldIdentity::BoundsMaximum,
+            wire::AttributeValue(250),
+            bounds.maximum(),
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMaximum,
+            FieldProblem::UnknownUnionTag(wire::AttributeValue(250)),
+        )))
+    );
+    assert_eq!(
+        decode_capability_value(
+            FieldIdentity::BoundsMinimum,
+            wire::AttributeValue::Int16Value,
+            None,
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMinimum,
+            FieldProblem::MissingUnionPayload(wire::AttributeValue::Int16Value),
+        )))
+    );
+}
+
+#[test]
+fn capability_values_encode_decode_every_union_kind_and_reject_wrong_or_unknown_tags() {
+    let samples = [
+        CapabilityValue::Int16(-7),
+        CapabilityValue::UInt16(7),
+        CapabilityValue::UInt32(70_000),
+        CapabilityValue::UInt64(70_000_000_000),
+        CapabilityValue::Int64(-70_000_000_000),
+        CapabilityValue::Float64(0.25),
+        CapabilityValue::Boolean(true),
+        CapabilityValue::Clock(wire::ClockValue::External),
+        CapabilityValue::UInt64Vector(vec![1, 2, 3]),
+        CapabilityValue::RateLimiter(RateLimiter {
+            reference_period_us: 200,
+            maximum_events_per_period: 4_000,
+        }),
+        CapabilityValue::String("fixture-value".into()),
+        CapabilityValue::Connection(wire::ConnectionKind::UsbHigh),
+    ];
+    for (index, value) in samples.iter().enumerate() {
+        let kind = value.kind();
+        assert_eq!(
+            CapabilityValueKind::from_wire_type(kind.wire_type()),
+            Some(kind)
+        );
+        assert_eq!(
+            CapabilityValueKind::from_union_tag(kind.union_tag()),
+            Some(kind)
+        );
+        assert_eq!(
+            index + 1,
+            CapabilityValueKind::ALL
+                .iter()
+                .position(|item| *item == kind)
+                .unwrap()
+                + 1
+        );
+        let bounds = CapabilityBounds {
+            knowledge: wire::ConstraintKnowledge::Known,
+            provenance: wire::ConstraintProvenance::DeviceReadback,
+            minimum: Some((*value).clone()),
+            maximum: Some((*value).clone()),
+            tuple_length: 0,
+            minimum_provenance: wire::ConstraintProvenance::DeviceReadback,
+            maximum_provenance: wire::ConstraintProvenance::DeviceReadback,
+        };
+        let descriptor = AttributeCapabilityDescriptor::new(
+            wire::AttributeId::DeviceSerial,
+            "fixture",
+            kind,
+            wire::AttributeUnit::Unspecified,
+            true,
+            false,
+            wire::DefaultProvenance::DriverFactory,
+            Some((*value).clone()),
+            false,
+            bounds,
+            wire::ChangeMode::ReadOnly,
+            wire::ReadbackMode::Unavailable,
+            None,
+        )
+        .unwrap();
+        let mut builder = FlatBufferBuilder::new();
+        let attribute = build_attribute(&mut builder, &descriptor).unwrap();
+        builder.finish(attribute, None);
+        let table =
+            flatbuffers::root::<wire::AttributeCapability<'_>>(builder.finished_data()).unwrap();
+        assert_eq!(table.value_type(), kind.wire_type());
+        assert_eq!(table.default_value_type(), kind.union_tag());
+        assert_eq!(
+            decode_capability_value_expected(
+                FieldIdentity::DefaultValue,
+                kind,
+                table.default_value_type(),
+                table.default_value(),
+            )
+            .unwrap(),
+            *value
+        );
+        let bounds = table.bounds().unwrap();
+        for (field, tag, payload, expected) in [
+            (
+                FieldIdentity::BoundsMinimum,
+                bounds.minimum_type(),
+                bounds.minimum(),
+                value,
+            ),
+            (
+                FieldIdentity::BoundsMaximum,
+                bounds.maximum_type(),
+                bounds.maximum(),
+                value,
+            ),
+        ] {
+            let decoded = decode_capability_value_expected(field, kind, tag, payload).unwrap();
+            assert_eq!(&decoded, expected);
+        }
+        let wrong = CapabilityValueKind::ALL[(index + 1) % CapabilityValueKind::ALL.len()];
+        assert_eq!(
+            decode_capability_value_expected(
+                FieldIdentity::BoundsMinimum,
+                kind,
+                wrong.union_tag(),
+                table.default_value(),
+            ),
+            Err(ConfigurationError::Field(FieldError::new(
+                FieldIdentity::BoundsMinimum,
+                FieldProblem::WrongUnionTag {
+                    expected: kind.union_tag(),
+                    actual: wrong.union_tag(),
+                },
+            )))
+        );
+        assert_eq!(
+            decode_capability_value(
+                FieldIdentity::BoundsMaximum,
+                wire::AttributeValue(250),
+                table.default_value(),
+            ),
+            Err(ConfigurationError::Field(FieldError::new(
+                FieldIdentity::BoundsMaximum,
+                FieldProblem::UnknownUnionTag(wire::AttributeValue(250)),
+            )))
+        );
+    }
+    assert_eq!(
+        decode_capability_value_expected(
+            FieldIdentity::BoundsMinimum,
+            CapabilityValueKind::Int16,
+            wire::AttributeValue::NONE,
+            None,
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMinimum,
+            FieldProblem::WrongUnionTag {
+                expected: wire::AttributeValue::Int16Value,
+                actual: wire::AttributeValue::NONE,
+            },
+        )))
+    );
+}
+
+#[test]
+fn capability_descriptors_reject_nonfinite_floats_oversized_strings_and_wrong_types() {
+    let bounds = CapabilityBounds {
+        knowledge: wire::ConstraintKnowledge::Unknown,
+        provenance: wire::ConstraintProvenance::Unknown,
+        minimum: None,
+        maximum: None,
+        tuple_length: 0,
+        minimum_provenance: wire::ConstraintProvenance::Unknown,
+        maximum_provenance: wire::ConstraintProvenance::Unknown,
+    };
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            AttributeCapabilityDescriptor::new(
+                wire::AttributeId::TemperatureCelsius,
+                "temperature_celsius",
+                CapabilityValueKind::Float64,
+                wire::AttributeUnit::Celsius,
+                true,
+                false,
+                wire::DefaultProvenance::NoDefault,
+                Some(CapabilityValue::Float64(value)),
+                false,
+                bounds.clone(),
+                wire::ChangeMode::ReadOnly,
+                wire::ReadbackMode::Unavailable,
+                None,
+            ),
+            Err(ConfigurationError::Field(FieldError::new(
+                FieldIdentity::DefaultValue,
+                FieldProblem::NonFiniteFloat64,
+            )))
+        );
+    }
+    let oversized = "x".repeat(MAX_CAPABILITY_STRING_BYTES + 1);
+    assert_eq!(
+        AttributeCapabilityDescriptor::new(
+            wire::AttributeId::DeviceSerial,
+            "serial",
+            CapabilityValueKind::String,
+            wire::AttributeUnit::Unspecified,
+            true,
+            false,
+            wire::DefaultProvenance::NoDefault,
+            Some(CapabilityValue::String(oversized.clone())),
+            false,
+            bounds.clone(),
+            wire::ChangeMode::ReadOnly,
+            wire::ReadbackMode::Unavailable,
+            None,
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::DefaultValue,
+            FieldProblem::StringTooLong {
+                actual: oversized.len(),
+                maximum: MAX_CAPABILITY_STRING_BYTES,
+            },
+        )))
+    );
+    assert_eq!(
+        AttributeCapabilityDescriptor::new(
+            wire::AttributeId::TemperatureCelsius,
+            "temperature_celsius",
+            CapabilityValueKind::Float64,
+            wire::AttributeUnit::Celsius,
+            true,
+            false,
+            wire::DefaultProvenance::NoDefault,
+            Some(CapabilityValue::Boolean(true)),
+            false,
+            bounds,
+            wire::ChangeMode::ReadOnly,
+            wire::ReadbackMode::Unavailable,
+            None,
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::DefaultValue,
+            FieldProblem::ValueTypeMismatch {
+                expected: wire::AttributeValueType::Float64,
+                actual: wire::AttributeValueType::Boolean,
+            },
+        )))
+    );
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+    for (value, id, field, problem) in [
+        (
+            CapabilityValue::Float64(f64::NAN),
+            wire::AttributeId::IteratorTimeout,
+            FieldIdentity::DefaultValue,
+            FieldProblem::NonFiniteFloat64,
+        ),
+        (
+            CapabilityValue::String("x".repeat(MAX_CAPABILITY_STRING_BYTES + 1)),
+            wire::AttributeId::DeviceSerial,
+            FieldIdentity::DefaultValue,
+            FieldProblem::StringTooLong {
+                actual: MAX_CAPABILITY_STRING_BYTES + 1,
+                maximum: MAX_CAPABILITY_STRING_BYTES,
+            },
+        ),
+    ] {
+        let mut invalid = descriptor.clone();
+        let attribute = invalid
+            .attributes
+            .iter_mut()
+            .find(|attribute| attribute.id == id)
+            .unwrap();
+        attribute.default_value = Some(value);
+        let expected = ConfigurationError::Field(FieldError::new(field, problem));
+        assert_eq!(
+            validate_device_capabilities(&invalid),
+            Err(expected.clone())
+        );
+        assert_eq!(encode_device_capabilities(&invalid), Err(expected));
+    }
+    let mut invalid = descriptor.clone();
+    let attribute = invalid
+        .attributes
+        .iter_mut()
+        .find(|attribute| attribute.id == wire::AttributeId::DeviceSerial)
+        .unwrap();
+    attribute.default_value = Some(CapabilityValue::Boolean(true));
+    assert_eq!(
+        validate_device_capabilities(&invalid),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::DefaultValue,
+            FieldProblem::ValueTypeMismatch {
+                expected: wire::AttributeValueType::String,
+                actual: wire::AttributeValueType::Boolean,
+            },
+        )))
+    );
+}
+
+#[test]
+fn device_capabilities_decode_rejects_wrong_and_absent_bounds_tags() {
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+    let wrong_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Wrong);
+    assert_eq!(
+        decode_device_capabilities(&wrong_tag),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMinimum,
+            FieldProblem::WrongUnionTag {
+                expected: wire::AttributeValue::Int16Value,
+                actual: wire::AttributeValue::UInt64Value,
+            },
+        )))
+    );
+    let unknown_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Unknown);
+    assert!(matches!(
+        decode_device_capabilities(&unknown_tag),
+        Err(ConfigurationError::InvalidFlatbuffer(_)) | Err(ConfigurationError::Field(_))
     ));
-    assert!(!capability_value_matches(
-        bounds.maximum_type(),
-        bounds.maximum(),
-        &CapabilityValue::Int16(i16::from(u8::MAX)),
+    let absent_tag = encode_capabilities_with_first_bounds(&descriptor, BoundsOverride::Absent);
+    assert!(matches!(
+        decode_device_capabilities(&absent_tag),
+        Err(ConfigurationError::InvalidFlatbuffer(_)) | Err(ConfigurationError::Field(_))
     ));
-    assert!(capability_value_matches(
-        bounds.minimum_type(),
-        bounds.minimum(),
-        &CapabilityValue::UInt64(0),
-    ));
+    assert_eq!(
+        validate_absent_bounds_tags(
+            wire::AttributeValue::Int16Value,
+            false,
+            wire::AttributeValue::NONE,
+            false,
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMinimum,
+            FieldProblem::WrongUnionTag {
+                expected: wire::AttributeValue::NONE,
+                actual: wire::AttributeValue::Int16Value,
+            },
+        )))
+    );
+    assert_eq!(
+        validate_absent_bounds_tags(
+            wire::AttributeValue::NONE,
+            false,
+            wire::AttributeValue::UInt64Value,
+            false,
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMaximum,
+            FieldProblem::WrongUnionTag {
+                expected: wire::AttributeValue::NONE,
+                actual: wire::AttributeValue::UInt64Value,
+            },
+        )))
+    );
+    assert_eq!(
+        validate_absent_bounds_tags(
+            wire::AttributeValue::NONE,
+            true,
+            wire::AttributeValue::NONE,
+            false,
+        ),
+        Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::Bounds,
+            FieldProblem::Invalid,
+        )))
+    );
+}
+
+enum BoundsOverride {
+    Wrong,
+    Unknown,
+    Absent,
+}
+
+fn encode_capabilities_with_first_bounds(
+    descriptor: &DeviceCapabilities,
+    bounds_override: BoundsOverride,
+) -> Vec<u8> {
+    let mut builder = FlatBufferBuilder::new();
+    let driver_name = builder.create_string(&descriptor.driver_name);
+    let driver_version = builder.create_string(&descriptor.driver_version);
+    let custom_bounds = match bounds_override {
+        BoundsOverride::Wrong => {
+            let minimum =
+                wire::UInt64Value::create(&mut builder, &wire::UInt64ValueArgs { value: 0 });
+            let maximum = wire::Int16Value::create(
+                &mut builder,
+                &wire::Int16ValueArgs {
+                    value: i16::from(u8::MAX),
+                },
+            );
+            wire::AttributeBounds::create(
+                &mut builder,
+                &wire::AttributeBoundsArgs {
+                    knowledge: wire::ConstraintKnowledge::Known.into(),
+                    provenance: wire::ConstraintProvenance::DeviceReadback.into(),
+                    minimum_type: wire::AttributeValue::UInt64Value,
+                    minimum: Some(minimum.as_union_value()),
+                    maximum_type: wire::AttributeValue::Int16Value,
+                    maximum: Some(maximum.as_union_value()),
+                    tuple_length: 0,
+                    minimum_provenance: wire::ConstraintProvenance::DeviceReadback.into(),
+                    maximum_provenance: wire::ConstraintProvenance::DeviceReadback.into(),
+                },
+            )
+        }
+        BoundsOverride::Unknown => wire::AttributeBounds::create(
+            &mut builder,
+            &wire::AttributeBoundsArgs {
+                knowledge: wire::ConstraintKnowledge::Known.into(),
+                provenance: wire::ConstraintProvenance::DeviceReadback.into(),
+                minimum_type: wire::AttributeValue(250),
+                minimum: None,
+                maximum_type: wire::AttributeValue::Int16Value,
+                maximum: None,
+                tuple_length: 0,
+                minimum_provenance: wire::ConstraintProvenance::DeviceReadback.into(),
+                maximum_provenance: wire::ConstraintProvenance::DeviceReadback.into(),
+            },
+        ),
+        BoundsOverride::Absent => wire::AttributeBounds::create(
+            &mut builder,
+            &wire::AttributeBoundsArgs {
+                knowledge: wire::ConstraintKnowledge::Unknown.into(),
+                provenance: wire::ConstraintProvenance::Unknown.into(),
+                minimum_type: wire::AttributeValue::Int16Value,
+                minimum: None,
+                maximum_type: wire::AttributeValue::NONE,
+                maximum: None,
+                tuple_length: 0,
+                minimum_provenance: wire::ConstraintProvenance::Unknown.into(),
+                maximum_provenance: wire::ConstraintProvenance::Unknown.into(),
+            },
+        ),
+    };
+    let first = &descriptor.attributes[0];
+    let path = builder.create_string(&first.field_path);
+    let dependency = first
+        .dependency
+        .as_deref()
+        .map(|value| builder.create_string(value));
+    let default = first.default_value.as_ref().map(|value| match value {
+        CapabilityValue::Int16(value) => (
+            wire::AttributeValue::Int16Value,
+            wire::Int16Value::create(&mut builder, &wire::Int16ValueArgs { value: *value })
+                .as_union_value(),
+        ),
+        _ => panic!("fixture first attribute must carry an Int16 default"),
+    });
+    let mut attributes = vec![wire::AttributeCapability::create(
+        &mut builder,
+        &wire::AttributeCapabilityArgs {
+            id: first.id.into(),
+            field_path: Some(path),
+            value_type: first.value_type().into(),
+            unit: first.unit.into(),
+            readable: first.readable,
+            writable: first.writable,
+            default_provenance: first.default_provenance.into(),
+            default_value_type: default
+                .as_ref()
+                .map_or(wire::AttributeValue::NONE, |item| item.0),
+            default_value: default.map(|item| item.1),
+            default_is_absent: first.default_is_absent,
+            bounds: Some(custom_bounds),
+            change_mode: first.change_mode.into(),
+            readback_mode: first.readback_mode.into(),
+            dependency,
+        },
+    )];
+    attributes.extend(
+        descriptor.attributes[1..]
+            .iter()
+            .map(|attribute| build_attribute(&mut builder, attribute).unwrap()),
+    );
+    let attributes = builder.create_vector(&attributes);
+    let features = descriptor
+        .features
+        .iter()
+        .map(|(id, support)| {
+            wire::FeatureCapability::create(
+                &mut builder,
+                &wire::FeatureCapabilityArgs {
+                    id: (*id).into(),
+                    support: (*support).into(),
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    let features = builder.create_vector(&features);
+    let payload = wire::DeviceCapabilities::create(
+        &mut builder,
+        &wire::DeviceCapabilitiesArgs {
+            model: descriptor.model.into(),
+            configuration_schema_version: descriptor.configuration_schema_version,
+            driver_name: Some(driver_name),
+            driver_version: Some(driver_version),
+            width: descriptor.width,
+            height: descriptor.height,
+            readback_mode: descriptor.readback_mode.into(),
+            attributes: Some(attributes),
+            features: Some(features),
+            mask_profile: None,
+            detection_profile: None,
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: PROTOCOL_VERSION,
+            payload_type: wire::Payload::DeviceCapabilities,
+            payload: Some(payload.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    builder.finished_data().to_vec()
+}
+
+fn configuration_fixture() -> ConfigurationState {
+    let requested = DeviceSensorConfiguration::default();
+    ConfigurationState {
+        session_generation: 41,
+        request_id: 9,
+        requested: requested.clone(),
+        current: Some(requested.clone()),
+        current_origin: wire::ValueOrigin::ApplicationShadow,
+        applied: Some(requested),
+        applied_origin: wire::ValueOrigin::ApplicationShadow,
+        apply_status: wire::ApplyStatus::AppliedUnverified,
+        readback_mode: wire::ReadbackMode::ApplicationShadow,
+        acknowledged_request_id: 9,
+        transport: TransportOptions::default(),
+        visualization: VisualizationSettings::default(),
+        recording: RecordingState {
+            session_generation: 41,
+            ..RecordingState::default()
+        },
+        error: None,
+    }
+}
+
+#[test]
+fn configuration_request_and_response_paths_validate_separately() {
+    let mut invalid_sensor = configuration_fixture();
+    invalid_sensor.requested.x_mask.pop();
+    let packet = encode_configuration_state_with_versions(
+        &invalid_sensor,
+        PROTOCOL_VERSION,
+        CONFIGURATION_SCHEMA_VERSION,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_configuration_state_request(&packet).unwrap(),
+        invalid_sensor
+    );
+    assert_eq!(
+        decode_configuration_state(&packet, Some(41), Some(8), None),
+        Err(ConfigurationError::InvalidMaskLength("x_mask"))
+    );
+
+    let mut invalid_transport = configuration_fixture();
+    invalid_transport.transport.ring.ring_length = 0;
+    let packet = encode_configuration_state_with_versions(
+        &invalid_transport,
+        PROTOCOL_VERSION,
+        CONFIGURATION_SCHEMA_VERSION,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_configuration_state_request(&packet),
+        Err(ConfigurationError::InvalidField("ring configuration"))
+    );
+    assert_eq!(
+        decode_configuration_state(&packet, Some(41), Some(8), None),
+        Err(ConfigurationError::InvalidField("ring configuration"))
+    );
+
+    let mut invalid_generation = configuration_fixture();
+    invalid_generation.recording.session_generation = 42;
+    let packet = encode_configuration_state_with_versions(
+        &invalid_generation,
+        PROTOCOL_VERSION,
+        CONFIGURATION_SCHEMA_VERSION,
+    )
+    .unwrap();
+    assert_eq!(
+        decode_configuration_state_request(&packet),
+        Err(ConfigurationError::InvalidGeneration)
+    );
+    assert_eq!(
+        decode_configuration_state(&packet, Some(41), Some(8), None),
+        Err(ConfigurationError::InvalidGeneration)
+    );
+}
+
+#[test]
+fn configuration_decode_requires_mandatory_submessages() {
+    let mut builder = FlatBufferBuilder::new();
+    let biases = wire::Biases::create(&mut builder, &wire::BiasesArgs::default());
+    let sensor = wire::DeviceSensorConfiguration::create(
+        &mut builder,
+        &wire::DeviceSensorConfigurationArgs {
+            biases: Some(biases),
+            x_mask: None,
+            y_mask: None,
+            pixel_mask: None,
+            ..Default::default()
+        },
+    );
+    let state = wire::ConfigurationState::create(
+        &mut builder,
+        &wire::ConfigurationStateArgs {
+            model: wire::DeviceModel::PropheseeEvk4.into(),
+            configuration_schema_version: CONFIGURATION_SCHEMA_VERSION,
+            session_generation: 1,
+            request_id: 1,
+            requested: Some(sensor),
+            ..Default::default()
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: PROTOCOL_VERSION,
+            payload_type: wire::Payload::ConfigurationState,
+            payload: Some(state.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    let packet = builder.finished_data();
+    assert_eq!(
+        decode_configuration_state_request(packet),
+        Err(ConfigurationError::InvalidField("missing x_mask"))
+    );
+    assert_eq!(
+        decode_configuration_state(packet, None, None, None),
+        Err(ConfigurationError::InvalidField("missing x_mask"))
+    );
+}
+
+#[test]
+fn bias_field_mappings_are_table_driven_for_every_variant() {
+    let table = [
+        (BiasField::Pr, 1, "pr"),
+        (BiasField::Fo, 2, "fo"),
+        (BiasField::Hpf, 3, "hpf"),
+        (BiasField::DiffOn, 4, "diff_on"),
+        (BiasField::Diff, 5, "diff"),
+        (BiasField::DiffOff, 6, "diff_off"),
+        (BiasField::Inv, 7, "inv"),
+        (BiasField::Refr, 8, "refr"),
+        (BiasField::Reqpuy, 9, "reqpuy"),
+        (BiasField::Reqpux, 10, "reqpux"),
+        (BiasField::Sendreqpdy, 11, "sendreqpdy"),
+        (BiasField::Unknown1, 12, "unknown_1"),
+        (BiasField::Unknown2, 13, "unknown_2"),
+    ];
+    for (field, number, name) in table {
+        assert_eq!(field.attribute_number(), number);
+        assert_eq!(field.name(), name);
+        assert_eq!(BiasField::from_attribute_number(number), Some(field));
+    }
+    assert_eq!(BiasField::ALL.len(), table.len());
+    for number in 0..=u16::MAX {
+        assert_eq!(
+            BiasField::from_attribute_number(number).is_some(),
+            (1..=13).contains(&number)
+        );
+    }
+}
+
+#[test]
+fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
+    let mut invalid = DeviceSensorConfiguration::default();
+    invalid.y_mask[11] |= 1 << 16;
+    assert_eq!(
+        validate_sensor_configuration(&invalid, None),
+        Err(ConfigurationError::BoundsViolation(
+            "y_mask.sensor_geometry"
+        ))
+    );
+    let mut valid = DeviceSensorConfiguration::default();
+    valid.y_mask[11] = 0xFFFF;
+    assert_eq!(validate_sensor_configuration(&valid, None), Ok(()));
+    let invalid_rate = DeviceSensorConfiguration {
+        rate_limiter: Some(RateLimiter {
+            reference_period_us: 0,
+            maximum_events_per_period: 1,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_sensor_configuration(&invalid_rate, None),
+        Err(ConfigurationError::BoundsViolation(
+            "rate_limiter.reference_period_us"
+        ))
+    );
 }
 
 #[test]

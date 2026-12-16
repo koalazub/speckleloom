@@ -187,15 +187,14 @@ impl ReplayWorker {
     }
 
     pub fn send_command(&mut self, kind: CommandKind) {
-        self.send(&protocol::encode_command(kind));
+        self.send(&protocol::encode_command(kind).expect("command packet"));
     }
 
     pub fn send_command_with_path(&mut self, kind: CommandKind, path: &str, accumulation_ms: u32) {
-        self.send(&protocol::encode_command_with_path(
-            kind,
-            path,
-            accumulation_ms,
-        ));
+        self.send(
+            &protocol::encode_command_with_path(kind, path, accumulation_ms)
+                .expect("command packet"),
+        );
     }
 
     pub fn send_replay_command(
@@ -206,7 +205,7 @@ impl ReplayWorker {
         operation: ReplayOperation,
     ) -> ReplayReply {
         let command = replay_command(generation, request_id, canonical, operation);
-        self.send(&protocol::encode_replay_command(&command));
+        self.send(&protocol::encode_replay_command(&command).expect("replay command packet"));
         let result = self.wait_for(|message| {
             matches!(
                 message,
@@ -325,7 +324,7 @@ impl ReplayWorker {
     }
 
     pub fn shutdown(mut self) -> WorkerShutdown {
-        let packet = protocol::encode_command(CommandKind::Shutdown);
+        let packet = protocol::encode_command(CommandKind::Shutdown).expect("command packet");
         self.send(&packet);
         self.finish_after_finished()
     }
@@ -438,6 +437,7 @@ pub fn encode_export_cancel(generation: u64, request_id: u64) -> Vec<u8> {
         wire::Payload::ReplayExportCancelRequest,
         payload.as_union_value(),
     )
+    .expect("export cancel packet")
 }
 
 fn replay_command_line(path: &Path, fps: f64) -> Command {

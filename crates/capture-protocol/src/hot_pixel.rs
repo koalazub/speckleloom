@@ -75,7 +75,7 @@ pub fn encode_hot_pixel_baseline_report(
     let value = wire::HotPixelBaselineReport::create(
         &mut builder,
         &wire::HotPixelBaselineReportArgs {
-            status: report.status,
+            status: report.status.into(),
             generation: report.generation,
             sensor_width: report.sensor_width,
             sensor_height: report.sensor_height,
@@ -110,10 +110,8 @@ pub fn decode_hot_pixel_baseline_report(
     let value = envelope
         .payload_as_hot_pixel_baseline_report()
         .ok_or(ProtocolError::UnknownUnion)?;
-    let status = value.status();
-    if status.variant_name().is_none() {
-        return Err(ProtocolError::InvalidHotPixelReport);
-    }
+    let status = wire::HotPixelBaselineStatus::try_from(value.status())
+        .map_err(|_| ProtocolError::InvalidHotPixelReport)?;
     let candidates = value
         .candidates()
         .ok_or(ProtocolError::InvalidHotPixelReport)?;
@@ -156,8 +154,7 @@ pub fn decode_hot_pixel_baseline_report(
 }
 
 fn validate_hot_pixel_report(report: &HotPixelBaselineReport) -> Result<(), ProtocolError> {
-    if report.status.variant_name().is_none()
-        || report.sensor_width == 0
+    if report.sensor_width == 0
         || report.sensor_height == 0
         || report.sensor_width > native_stream_types::MAX_NATIVE_PREVIEW_EDGE
         || report.sensor_height > native_stream_types::MAX_NATIVE_PREVIEW_EDGE

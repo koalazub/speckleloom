@@ -11,7 +11,7 @@ fn diagnostics(phase: wire::RecordingPhase, path: Option<&str>, finalized: bool)
     let recording = wire::RecordingDiagnostics::create(
         &mut builder,
         &wire::RecordingDiagnosticsArgs {
-            phase,
+            phase: phase.into(),
             path,
             finalized,
             ..Default::default()

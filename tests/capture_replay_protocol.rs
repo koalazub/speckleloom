@@ -344,15 +344,18 @@ fn seek_step_pause_resume_and_typed_rejections() {
             WorkerMessage::Diagnostics(diagnostics) if !diagnostics.preview_paused
         )
     });
-    process.send(&protocol::encode_display_request(
-        generation,
-        2,
-        VisualizationSettings {
-            target_fps: 60,
-            accumulation_ms: 100,
-            ..VisualizationSettings::default()
-        },
-    ));
+    process.send(
+        &protocol::encode_display_request(
+            generation,
+            2,
+            VisualizationSettings {
+                target_fps: 60,
+                accumulation_ms: 100,
+                ..VisualizationSettings::default()
+            },
+        )
+        .expect("display request"),
+    );
     let display = process
         .wait_for(|message| matches!(message, WorkerMessage::Configuration { request_id: 2, .. }))
         .message;
@@ -470,7 +473,7 @@ fn seek_step_pause_resume_and_typed_rejections() {
         stale.message.as_deref(),
         Some(contracts::REPLAY_SESSION_GENERATION_STALE)
     );
-    process.send(&protocol::encode_command(CommandKind(250)));
+    process.send(&protocol::encode_command(CommandKind(250)).expect("unknown command packet"));
     let unknown = process
         .wait_for(|message| {
             matches!(
@@ -1813,7 +1816,7 @@ mod preview_fault_protocol {
         let mut worker = FaultWorker::spawn(path, "reset", &[]);
         let generation = worker.wait_ready_generation();
         let command = replay_command(generation, 1, canonical, operation);
-        worker.send(&protocol::encode_replay_command(&command));
+        worker.send(&protocol::encode_replay_command(&command).expect("replay command"));
         let messages = worker.collect_until_finished();
         let exit_code = worker.finish();
         assert_terminal_preview_error(&messages, exit_code, "replay preview reset failed:");
@@ -1867,7 +1870,8 @@ mod preview_fault_protocol {
                 accumulation_ms: 80,
                 ..VisualizationSettings::default()
             },
-        );
+        )
+        .expect("display request");
         worker.send(&request);
         let messages = worker.collect_until_finished();
         let exit_code = worker.finish();

@@ -7,8 +7,9 @@ use native_stream_types::{
 };
 
 use crate::configuration::model::{
-    AttributeCapabilityDescriptor, Biases, CapabilityBounds, CapabilityValue, ConfigurationError,
-    DeviceCapabilities, Evk4DeviceCapabilities,
+    AttributeCapabilityDescriptor, Biases, CapabilityBounds, CapabilityValue, CapabilityValueKind,
+    ConfigurationError, DeviceCapabilities, Evk4DeviceCapabilities, FieldError, FieldIdentity,
+    FieldProblem,
 };
 use crate::configuration::validation::BiasField;
 use crate::pixel_profile::{self, HotPixelProfileState};
@@ -43,12 +44,12 @@ struct CapabilityMetadata<'a> {
 fn make_capability(
     id: wire::AttributeId,
     field_path: &str,
-    value_type: wire::AttributeValueType,
+    value_kind: CapabilityValueKind,
     unit: wire::AttributeUnit,
     readable: bool,
     writable: bool,
     metadata: CapabilityMetadata<'_>,
-) -> AttributeCapabilityDescriptor {
+) -> Result<AttributeCapabilityDescriptor, ConfigurationError> {
     let CapabilityMetadata {
         default_provenance,
         default_value,
@@ -58,10 +59,10 @@ fn make_capability(
         readback_mode,
         dependency,
     } = metadata;
-    AttributeCapabilityDescriptor {
+    AttributeCapabilityDescriptor::new(
         id,
-        field_path: field_path.into(),
-        value_type,
+        field_path,
+        value_kind,
         unit,
         readable,
         writable,
@@ -71,8 +72,8 @@ fn make_capability(
         bounds,
         change_mode,
         readback_mode,
-        dependency: dependency.map(str::to_owned),
-    }
+        dependency.map(str::to_owned),
+    )
 }
 
 fn known_tuple_bounds(length: u16) -> CapabilityBounds {
@@ -252,7 +253,7 @@ fn build_evk4_device_capabilities(
         attributes.push(make_capability(
             id,
             path,
-            wire::AttributeValueType::Int16,
+            CapabilityValueKind::Int16,
             wire::AttributeUnit::Unspecified,
             false,
             writable,
@@ -273,7 +274,7 @@ fn build_evk4_device_capabilities(
                 },
                 dependency: Some(dependency),
             },
-        ));
+        )?);
     }
     for (id, path, length) in [
         (wire::AttributeId::XMask, "x_mask", 20usize),
@@ -287,7 +288,7 @@ fn build_evk4_device_capabilities(
         attributes.push(make_capability(
             id,
             path,
-            wire::AttributeValueType::UInt64Vector,
+            CapabilityValueKind::UInt64Vector,
             wire::AttributeUnit::BitWords,
             false,
             true,
@@ -306,7 +307,7 @@ fn build_evk4_device_capabilities(
                     "fixed-width row or column mask; sensor-specific bit geometry is validated"
                 }),
             },
-        ));
+        )?);
     }
     let sensor_flags = [
         (
@@ -325,7 +326,7 @@ fn build_evk4_device_capabilities(
         attributes.push(make_capability(
             id,
             path,
-            wire::AttributeValueType::Boolean,
+            CapabilityValueKind::Boolean,
             wire::AttributeUnit::Unspecified,
             false,
             true,
@@ -352,12 +353,12 @@ fn build_evk4_device_capabilities(
                     "Live-updatable line-mask intersection mode; not a rectangle ROI"
                 }),
             },
-        ));
+        )?);
     }
     attributes.push(make_capability(
         wire::AttributeId::Clock,
         "clock",
-        wire::AttributeValueType::Clock,
+        CapabilityValueKind::Clock,
         wire::AttributeUnit::Unspecified,
         false,
         true,
@@ -378,11 +379,11 @@ fn build_evk4_device_capabilities(
                 "EVK4 timing mode is applied only during device open; InternalWithOutputEnabled enables 1 MHz sync output, not Trigger Out"
             }),
         },
-    ));
+    )?);
     attributes.push(make_capability(
         wire::AttributeId::RateLimiter,
         "rate_limiter",
-        wire::AttributeValueType::RateLimiter,
+        CapabilityValueKind::RateLimiter,
         wire::AttributeUnit::Unspecified,
         false,
         true,
@@ -403,8 +404,8 @@ fn build_evk4_device_capabilities(
                 "EVK4 ERC is applied only during device open; app period is 1..=200 microseconds and count must fit its 22-bit register"
             }),
         },
-    ));
-    for (id, path, default, unit, value_type, change_mode, provenance) in [
+    )?);
+    for (id, path, default, unit, value_kind, change_mode, provenance) in [
         (
             wire::AttributeId::RingBufferLength,
             "ring.buffer_length",
@@ -414,7 +415,7 @@ fn build_evk4_device_capabilities(
                 32768u64
             },
             wire::AttributeUnit::Bytes,
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             wire::ChangeMode::ReopenRequired,
             wire::DefaultProvenance::HostTransport,
         ),
@@ -423,7 +424,7 @@ fn build_evk4_device_capabilities(
             "ring.ring_length",
             4096,
             wire::AttributeUnit::Buffers,
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             wire::ChangeMode::ReopenRequired,
             wire::DefaultProvenance::HostTransport,
         ),
@@ -432,7 +433,7 @@ fn build_evk4_device_capabilities(
             "ring.parallel_submissions",
             32,
             wire::AttributeUnit::Transfers,
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             wire::ChangeMode::ReopenRequired,
             wire::DefaultProvenance::HostTransport,
         ),
@@ -441,7 +442,7 @@ fn build_evk4_device_capabilities(
             "iterator_maximum_raw_packets",
             if python_driver_0_18 { 64 } else { 0 },
             wire::AttributeUnit::Packets,
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             if python_driver_0_18 {
                 wire::ChangeMode::ReopenRequired
             } else {
@@ -460,7 +461,7 @@ fn build_evk4_device_capabilities(
         attributes.push(make_capability(
             id,
             path,
-            value_type,
+            value_kind,
             unit,
             false,
             python_driver_0_18,
@@ -479,12 +480,12 @@ fn build_evk4_device_capabilities(
                     "fixed in this native worker; changing transport requires a new open-time API"
                 }),
             },
-        ));
+        )?);
     }
     attributes.push(make_capability(
         wire::AttributeId::IteratorTimeout,
         "iterator_timeout_seconds",
-        wire::AttributeValueType::Float64,
+        CapabilityValueKind::Float64,
         wire::AttributeUnit::Seconds,
         false,
         python_driver_0_18,
@@ -505,11 +506,11 @@ fn build_evk4_device_capabilities(
                 "fixed 100 ms native EVT3 read timeout; no live setter"
             }),
         },
-    ));
+    )?);
     attributes.push(make_capability(
         wire::AttributeId::RawPackets,
         "raw",
-        wire::AttributeValueType::Boolean,
+        CapabilityValueKind::Boolean,
         wire::AttributeUnit::Unspecified,
         false,
         python_driver_0_18,
@@ -530,7 +531,7 @@ fn build_evk4_device_capabilities(
                 "native worker decodes EVT3; no raw-packet mode setter"
             }),
         },
-    ));
+    )?);
     for (id, path) in [
         (wire::AttributeId::SerialSelector, "serial_selector"),
         (wire::AttributeId::AddressSelector, "address_selector"),
@@ -538,7 +539,7 @@ fn build_evk4_device_capabilities(
         attributes.push(make_capability(
             id,
             path,
-            wire::AttributeValueType::String,
+            CapabilityValueKind::String,
             wire::AttributeUnit::Unspecified,
             false,
             python_driver_0_18,
@@ -561,90 +562,90 @@ fn build_evk4_device_capabilities(
                     "address selector is not mapped by the native adapter"
                 }),
             },
-        ));
+        )?);
     }
     let read_only = wire::ReadbackMode::Unavailable;
     let device_caps = [
         (
             wire::AttributeId::DeviceSerial,
             "serial",
-            wire::AttributeValueType::String,
+            CapabilityValueKind::String,
             wire::AttributeUnit::Unspecified,
         ),
         (
             wire::AttributeId::SensorWidth,
             "width",
-            wire::AttributeValueType::UInt16,
+            CapabilityValueKind::UInt16,
             wire::AttributeUnit::Pixels,
         ),
         (
             wire::AttributeId::SensorHeight,
             "height",
-            wire::AttributeValueType::UInt16,
+            CapabilityValueKind::UInt16,
             wire::AttributeUnit::Pixels,
         ),
         (
             wire::AttributeId::DeviceName,
             "name",
-            wire::AttributeValueType::String,
+            CapabilityValueKind::String,
             wire::AttributeUnit::Unspecified,
         ),
         (
             wire::AttributeId::Connection,
             "connection",
-            wire::AttributeValueType::Connection,
+            CapabilityValueKind::Connection,
             wire::AttributeUnit::Unspecified,
         ),
         (
             wire::AttributeId::TemperatureCelsius,
             "temperature_celsius",
-            wire::AttributeValueType::Float64,
+            CapabilityValueKind::Float64,
             wire::AttributeUnit::Celsius,
         ),
         (
             wire::AttributeId::Illuminance,
             "illuminance",
-            wire::AttributeValueType::Int64,
+            CapabilityValueKind::Int64,
             wire::AttributeUnit::Unspecified,
         ),
         (
             wire::AttributeId::Backlog,
             "backlog",
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             wire::AttributeUnit::Packets,
         ),
         (
             wire::AttributeId::Overflow,
             "overflow",
-            wire::AttributeValueType::Boolean,
+            CapabilityValueKind::Boolean,
             wire::AttributeUnit::Unspecified,
         ),
         (
             wire::AttributeId::SystemTime,
             "system_time",
-            wire::AttributeValueType::Float64,
+            CapabilityValueKind::Float64,
             wire::AttributeUnit::Seconds,
         ),
         (
             wire::AttributeId::RawPacketsReceived,
             "raw_packets",
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             wire::AttributeUnit::Packets,
         ),
         (
             wire::AttributeId::DroppedPackets,
             "dropped_packets",
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             wire::AttributeUnit::Packets,
         ),
         (
             wire::AttributeId::CurrentSensorTime,
             "current_sensor_time",
-            wire::AttributeValueType::UInt64,
+            CapabilityValueKind::UInt64,
             wire::AttributeUnit::Microseconds,
         ),
     ];
-    for (id, path, value_type, unit) in device_caps {
+    for (id, path, value_kind, unit) in device_caps {
         let mut bounds = unknown_bounds();
         if matches!(
             id,
@@ -667,7 +668,7 @@ fn build_evk4_device_capabilities(
         attributes.push(make_capability(
             id,
             path,
-            value_type,
+            value_kind,
             unit,
             readable,
             false,
@@ -696,12 +697,12 @@ fn build_evk4_device_capabilities(
                 },
                 dependency: (!readable).then_some("not surfaced by the pinned native worker"),
             },
-        ));
+        )?);
     }
     attributes.push(make_capability(
         wire::AttributeId::ClearBacklog,
         "clear_backlog.until",
-        wire::AttributeValueType::UInt64,
+        CapabilityValueKind::UInt64,
         wire::AttributeUnit::Unspecified,
         false,
         python_driver_0_18,
@@ -722,7 +723,7 @@ fn build_evk4_device_capabilities(
                 "native camera does not expose a software backlog clear operation"
             }),
         },
-    ));
+    )?);
     let mut descriptor = Evk4DeviceCapabilities {
         model: wire::DeviceModel::PropheseeEvk4,
         configuration_schema_version: crate::configuration::CONFIGURATION_SCHEMA_VERSION,
@@ -752,7 +753,7 @@ fn build_evk4_device_capabilities(
     };
     descriptor
         .attributes
-        .sort_by_key(|attribute| attribute.id.0);
+        .sort_by_key(|attribute| attribute.id.raw_value());
     validate_device_capabilities_structure(&descriptor)?;
     Ok(descriptor)
 }
@@ -898,7 +899,7 @@ pub fn evk4_device_capabilities_with_bias_defaults(
         let attribute = descriptor
             .attributes
             .iter()
-            .find(|attribute| attribute.id.0 == field.attribute_number())
+            .find(|attribute| attribute.id.raw_value() == field.attribute_number())
             .ok_or(ConfigurationError::InvalidField("missing bias default"))?;
         if attribute.default_value != Some(CapabilityValue::Int16(field.value(defaults))) {
             return Err(ConfigurationError::InvalidField(
@@ -908,23 +909,6 @@ pub fn evk4_device_capabilities_with_bias_defaults(
     }
     validate_device_capabilities(&descriptor)?;
     Ok(descriptor)
-}
-
-fn expected_value_type(value: &CapabilityValue) -> wire::AttributeValueType {
-    match value {
-        CapabilityValue::Int16(_) => wire::AttributeValueType::Int16,
-        CapabilityValue::UInt16(_) => wire::AttributeValueType::UInt16,
-        CapabilityValue::UInt32(_) => wire::AttributeValueType::UInt32,
-        CapabilityValue::UInt64(_) => wire::AttributeValueType::UInt64,
-        CapabilityValue::Int64(_) => wire::AttributeValueType::Int64,
-        CapabilityValue::Float64(_) => wire::AttributeValueType::Float64,
-        CapabilityValue::Boolean(_) => wire::AttributeValueType::Boolean,
-        CapabilityValue::Clock(_) => wire::AttributeValueType::Clock,
-        CapabilityValue::UInt64Vector(_) => wire::AttributeValueType::UInt64Vector,
-        CapabilityValue::RateLimiter(_) => wire::AttributeValueType::RateLimiter,
-        CapabilityValue::String(_) => wire::AttributeValueType::String,
-        CapabilityValue::Connection(_) => wire::AttributeValueType::Connection,
-    }
 }
 
 fn validate_device_capabilities_structure(
@@ -963,21 +947,18 @@ fn validate_device_capabilities_structure(
     }
     let mut ids = std::collections::BTreeSet::new();
     for attribute in &descriptor.attributes {
-        if attribute.id == wire::AttributeId::Unknown || !ids.insert(attribute.id.0) {
+        if attribute.id == wire::AttributeId::Unknown || !ids.insert(attribute.id.raw_value()) {
             return Err(ConfigurationError::InvalidField(
                 "duplicate or unknown attribute id",
             ));
         }
+        attribute.validate_values()?;
         if attribute.field_path.is_empty()
             || attribute.field_path.len() > 256
             || attribute
                 .dependency
                 .as_ref()
                 .is_some_and(|value| value.len() > 1024)
-            || attribute
-                .default_value
-                .as_ref()
-                .is_some_and(|value| expected_value_type(value) != attribute.value_type)
         {
             return Err(ConfigurationError::InvalidField("attribute type or length"));
         }
@@ -994,18 +975,6 @@ fn validate_device_capabilities_structure(
                 return Err(ConfigurationError::InvalidField(
                     "incomplete attribute bounds",
                 ));
-            }
-            for value in attribute
-                .bounds
-                .minimum
-                .iter()
-                .chain(attribute.bounds.maximum.iter())
-            {
-                if !matches!(attribute.value_type, wire::AttributeValueType::RateLimiter)
-                    && expected_value_type(value) != attribute.value_type
-                {
-                    return Err(ConfigurationError::InvalidField("attribute bounds type"));
-                }
             }
         } else if (attribute.bounds.minimum.is_some()
             || attribute.bounds.maximum.is_some()
@@ -1048,7 +1017,7 @@ pub fn validate_device_capabilities(
         let attribute = descriptor
             .attributes
             .iter()
-            .find(|attribute| attribute.id.0 == field.attribute_number())
+            .find(|attribute| attribute.id.raw_value() == field.attribute_number())
             .ok_or(ConfigurationError::InvalidField("missing bias capability"))?;
         let bounds = &attribute.bounds;
         if descriptor.model == wire::DeviceModel::PropheseeEvk4
@@ -1105,109 +1074,87 @@ pub fn validate_device_capabilities(
     Ok(())
 }
 
-fn build_capability_value(
-    builder: &mut FlatBufferBuilder<'_>,
+fn encode_capability_value<'a>(
+    builder: &mut FlatBufferBuilder<'a>,
     value: &CapabilityValue,
-) -> Result<
-    (
-        wire::AttributeValue,
-        flatbuffers::WIPOffset<flatbuffers::UnionWIPOffset>,
-    ),
-    ConfigurationError,
-> {
-    let pair = match value {
-        CapabilityValue::Int16(value) => (
-            wire::AttributeValue::Int16Value,
+) -> (
+    wire::AttributeValue,
+    flatbuffers::WIPOffset<flatbuffers::UnionWIPOffset>,
+) {
+    let tag = value.kind().union_tag();
+    let payload = match value {
+        CapabilityValue::Int16(value) => {
             wire::Int16Value::create(builder, &wire::Int16ValueArgs { value: *value })
-                .as_union_value(),
-        ),
-        CapabilityValue::UInt16(value) => (
-            wire::AttributeValue::UInt16Value,
-            wire::UInt16Value::create(builder, &wire::UInt16ValueArgs { value: *value })
-                .as_union_value(),
-        ),
-        CapabilityValue::UInt32(value) => (
-            wire::AttributeValue::UInt32Value,
-            wire::UInt32Value::create(builder, &wire::UInt32ValueArgs { value: *value })
-                .as_union_value(),
-        ),
-        CapabilityValue::UInt64(value) => (
-            wire::AttributeValue::UInt64Value,
-            wire::UInt64Value::create(builder, &wire::UInt64ValueArgs { value: *value })
-                .as_union_value(),
-        ),
-        CapabilityValue::Int64(value) => (
-            wire::AttributeValue::Int64Value,
-            wire::Int64Value::create(builder, &wire::Int64ValueArgs { value: *value })
-                .as_union_value(),
-        ),
-        CapabilityValue::Float64(value) if value.is_finite() => (
-            wire::AttributeValue::Float64Value,
-            wire::Float64Value::create(builder, &wire::Float64ValueArgs { value: *value })
-                .as_union_value(),
-        ),
-        CapabilityValue::Float64(_) => {
-            return Err(ConfigurationError::InvalidField(
-                "nonfinite capability value",
-            ));
+                .as_union_value()
         }
-        CapabilityValue::Boolean(value) => (
-            wire::AttributeValue::BooleanValue,
+        CapabilityValue::UInt16(value) => {
+            wire::UInt16Value::create(builder, &wire::UInt16ValueArgs { value: *value })
+                .as_union_value()
+        }
+        CapabilityValue::UInt32(value) => {
+            wire::UInt32Value::create(builder, &wire::UInt32ValueArgs { value: *value })
+                .as_union_value()
+        }
+        CapabilityValue::UInt64(value) => {
+            wire::UInt64Value::create(builder, &wire::UInt64ValueArgs { value: *value })
+                .as_union_value()
+        }
+        CapabilityValue::Int64(value) => {
+            wire::Int64Value::create(builder, &wire::Int64ValueArgs { value: *value })
+                .as_union_value()
+        }
+        CapabilityValue::Float64(value) => {
+            wire::Float64Value::create(builder, &wire::Float64ValueArgs { value: *value })
+                .as_union_value()
+        }
+        CapabilityValue::Boolean(value) => {
             wire::BooleanValue::create(builder, &wire::BooleanValueArgs { value: *value })
-                .as_union_value(),
-        ),
-        CapabilityValue::Clock(value) => (
-            wire::AttributeValue::ClockValueData,
-            wire::ClockValueData::create(builder, &wire::ClockValueDataArgs { value: *value })
-                .as_union_value(),
-        ),
+                .as_union_value()
+        }
+        CapabilityValue::Clock(value) => wire::ClockValueData::create(
+            builder,
+            &wire::ClockValueDataArgs {
+                value: (*value).into(),
+            },
+        )
+        .as_union_value(),
         CapabilityValue::UInt64Vector(values) => {
             let vector = builder.create_vector(values);
-            (
-                wire::AttributeValue::UInt64VectorValue,
-                wire::UInt64VectorValue::create(
-                    builder,
-                    &wire::UInt64VectorValueArgs {
-                        values: Some(vector),
-                    },
-                )
-                .as_union_value(),
-            )
-        }
-        CapabilityValue::RateLimiter(value) => (
-            wire::AttributeValue::RateLimiterValue,
-            wire::RateLimiterValue::create(
+            wire::UInt64VectorValue::create(
                 builder,
-                &wire::RateLimiterValueArgs {
-                    reference_period_us: value.reference_period_us,
-                    maximum_events_per_period: value.maximum_events_per_period,
+                &wire::UInt64VectorValueArgs {
+                    values: Some(vector),
                 },
             )
-            .as_union_value(),
-        ),
-        CapabilityValue::String(value) => {
-            if value.len() > 1024 {
-                return Err(ConfigurationError::InvalidField("capability string length"));
-            }
-            let string = builder.create_string(value);
-            (
-                wire::AttributeValue::StringValue,
-                wire::StringValue::create(
-                    builder,
-                    &wire::StringValueArgs {
-                        value: Some(string),
-                    },
-                )
-                .as_union_value(),
-            )
+            .as_union_value()
         }
-        CapabilityValue::Connection(value) => (
-            wire::AttributeValue::ConnectionValue,
-            wire::ConnectionValue::create(builder, &wire::ConnectionValueArgs { value: *value })
-                .as_union_value(),
-        ),
+        CapabilityValue::RateLimiter(value) => wire::RateLimiterValue::create(
+            builder,
+            &wire::RateLimiterValueArgs {
+                reference_period_us: value.reference_period_us,
+                maximum_events_per_period: value.maximum_events_per_period,
+            },
+        )
+        .as_union_value(),
+        CapabilityValue::String(value) => {
+            let string = builder.create_string(value);
+            wire::StringValue::create(
+                builder,
+                &wire::StringValueArgs {
+                    value: Some(string),
+                },
+            )
+            .as_union_value()
+        }
+        CapabilityValue::Connection(value) => wire::ConnectionValue::create(
+            builder,
+            &wire::ConnectionValueArgs {
+                value: (*value).into(),
+            },
+        )
+        .as_union_value(),
     };
-    Ok(pair)
+    (tag, payload)
 }
 
 pub(crate) fn build_attribute<'a>(
@@ -1222,143 +1169,232 @@ pub(crate) fn build_attribute<'a>(
     let default = attribute
         .default_value
         .as_ref()
-        .map(|value| build_capability_value(builder, value))
-        .transpose()?;
+        .map(|value| encode_capability_value(builder, value));
     let minimum = attribute
         .bounds
         .minimum
         .as_ref()
-        .map(|value| build_capability_value(builder, value))
-        .transpose()?;
+        .map(|value| encode_capability_value(builder, value));
     let maximum = attribute
         .bounds
         .maximum
         .as_ref()
-        .map(|value| build_capability_value(builder, value))
-        .transpose()?;
+        .map(|value| encode_capability_value(builder, value));
     let bounds = wire::AttributeBounds::create(
         builder,
         &wire::AttributeBoundsArgs {
-            knowledge: attribute.bounds.knowledge,
-            provenance: attribute.bounds.provenance,
+            knowledge: attribute.bounds.knowledge.into(),
+            provenance: attribute.bounds.provenance.into(),
             minimum_type: minimum.map_or(wire::AttributeValue::NONE, |item| item.0),
             minimum: minimum.map(|item| item.1),
             maximum_type: maximum.map_or(wire::AttributeValue::NONE, |item| item.0),
             maximum: maximum.map(|item| item.1),
             tuple_length: attribute.bounds.tuple_length,
-            minimum_provenance: attribute.bounds.minimum_provenance,
-            maximum_provenance: attribute.bounds.maximum_provenance,
+            minimum_provenance: attribute.bounds.minimum_provenance.into(),
+            maximum_provenance: attribute.bounds.maximum_provenance.into(),
         },
     );
     Ok(wire::AttributeCapability::create(
         builder,
         &wire::AttributeCapabilityArgs {
-            id: attribute.id,
+            id: attribute.id.into(),
             field_path: Some(path),
-            value_type: attribute.value_type,
-            unit: attribute.unit,
+            value_type: attribute.value_type().into(),
+            unit: attribute.unit.into(),
             readable: attribute.readable,
             writable: attribute.writable,
-            default_provenance: attribute.default_provenance,
+            default_provenance: attribute.default_provenance.into(),
             default_value_type: default.map_or(wire::AttributeValue::NONE, |item| item.0),
             default_value: default.map(|item| item.1),
             default_is_absent: attribute.default_is_absent,
             bounds: Some(bounds),
-            change_mode: attribute.change_mode,
-            readback_mode: attribute.readback_mode,
+            change_mode: attribute.change_mode.into(),
+            readback_mode: attribute.readback_mode.into(),
             dependency,
         },
     ))
 }
 
-fn capability_union_value(value: &CapabilityValue) -> wire::AttributeValue {
-    match value {
-        CapabilityValue::Int16(_) => wire::AttributeValue::Int16Value,
-        CapabilityValue::UInt16(_) => wire::AttributeValue::UInt16Value,
-        CapabilityValue::UInt32(_) => wire::AttributeValue::UInt32Value,
-        CapabilityValue::UInt64(_) => wire::AttributeValue::UInt64Value,
-        CapabilityValue::Int64(_) => wire::AttributeValue::Int64Value,
-        CapabilityValue::Float64(_) => wire::AttributeValue::Float64Value,
-        CapabilityValue::Boolean(_) => wire::AttributeValue::BooleanValue,
-        CapabilityValue::Clock(_) => wire::AttributeValue::ClockValueData,
-        CapabilityValue::UInt64Vector(_) => wire::AttributeValue::UInt64VectorValue,
-        CapabilityValue::RateLimiter(_) => wire::AttributeValue::RateLimiterValue,
-        CapabilityValue::String(_) => wire::AttributeValue::StringValue,
-        CapabilityValue::Connection(_) => wire::AttributeValue::ConnectionValue,
-    }
+fn capability_value_field_error(field: FieldIdentity, problem: FieldProblem) -> ConfigurationError {
+    ConfigurationError::Field(FieldError::new(field, problem))
 }
 
-pub(crate) fn capability_value_matches(
-    actual_type: wire::AttributeValue,
-    actual: Option<flatbuffers::Table<'_>>,
-    expected: &CapabilityValue,
-) -> bool {
-    if actual_type != capability_union_value(expected) {
-        return false;
-    }
-    let Some(table) = actual else {
-        return false;
+pub(crate) fn decode_capability_value(
+    field: FieldIdentity,
+    tag: wire::AttributeValue,
+    table: Option<flatbuffers::Table<'_>>,
+) -> Result<CapabilityValue, ConfigurationError> {
+    let kind = CapabilityValueKind::from_union_tag(tag)
+        .ok_or_else(|| capability_value_field_error(field, FieldProblem::UnknownUnionTag(tag)))?;
+    let Some(table) = table else {
+        return Err(capability_value_field_error(
+            field,
+            FieldProblem::MissingUnionPayload(tag),
+        ));
     };
-    match expected {
-        CapabilityValue::Int16(value) => {
-            unsafe { wire::Int16Value::init_from_table(table) }.value() == *value
+    let value = match kind {
+        CapabilityValueKind::Int16 => {
+            CapabilityValue::Int16(unsafe { wire::Int16Value::init_from_table(table) }.value())
         }
-        CapabilityValue::UInt16(value) => {
-            unsafe { wire::UInt16Value::init_from_table(table) }.value() == *value
+        CapabilityValueKind::UInt16 => {
+            CapabilityValue::UInt16(unsafe { wire::UInt16Value::init_from_table(table) }.value())
         }
-        CapabilityValue::UInt32(value) => {
-            unsafe { wire::UInt32Value::init_from_table(table) }.value() == *value
+        CapabilityValueKind::UInt32 => {
+            CapabilityValue::UInt32(unsafe { wire::UInt32Value::init_from_table(table) }.value())
         }
-        CapabilityValue::UInt64(value) => {
-            unsafe { wire::UInt64Value::init_from_table(table) }.value() == *value
+        CapabilityValueKind::UInt64 => {
+            CapabilityValue::UInt64(unsafe { wire::UInt64Value::init_from_table(table) }.value())
         }
-        CapabilityValue::Int64(value) => {
-            unsafe { wire::Int64Value::init_from_table(table) }.value() == *value
+        CapabilityValueKind::Int64 => {
+            CapabilityValue::Int64(unsafe { wire::Int64Value::init_from_table(table) }.value())
         }
-        CapabilityValue::Float64(value) => {
-            unsafe { wire::Float64Value::init_from_table(table) }.value() == *value
+        CapabilityValueKind::Float64 => {
+            CapabilityValue::Float64(unsafe { wire::Float64Value::init_from_table(table) }.value())
         }
-        CapabilityValue::Boolean(value) => {
-            unsafe { wire::BooleanValue::init_from_table(table) }.value() == *value
+        CapabilityValueKind::Boolean => {
+            CapabilityValue::Boolean(unsafe { wire::BooleanValue::init_from_table(table) }.value())
         }
-        CapabilityValue::Clock(value) => {
-            unsafe { wire::ClockValueData::init_from_table(table) }.value() == *value
+        CapabilityValueKind::Clock => {
+            let raw = unsafe { wire::ClockValueData::init_from_table(table) }.value();
+            let value = wire::ClockValue::try_from(raw).map_err(|error| {
+                capability_value_field_error(field, FieldProblem::UnknownEnum(error))
+            })?;
+            CapabilityValue::Clock(value)
         }
-        CapabilityValue::UInt64Vector(value) => {
-            unsafe { wire::UInt64VectorValue::init_from_table(table) }
+        CapabilityValueKind::UInt64Vector => {
+            let values = unsafe { wire::UInt64VectorValue::init_from_table(table) }
                 .values()
-                .is_some_and(|items| items.iter().eq(value.iter().copied()))
+                .ok_or_else(|| {
+                    capability_value_field_error(field, FieldProblem::MissingUnionPayload(tag))
+                })?;
+            CapabilityValue::UInt64Vector(values.iter().collect())
         }
-        CapabilityValue::RateLimiter(value) => {
+        CapabilityValueKind::RateLimiter => {
             let item = unsafe { wire::RateLimiterValue::init_from_table(table) };
-            item.reference_period_us() == value.reference_period_us
-                && item.maximum_events_per_period() == value.maximum_events_per_period
+            CapabilityValue::RateLimiter(crate::configuration::RateLimiter {
+                reference_period_us: item.reference_period_us(),
+                maximum_events_per_period: item.maximum_events_per_period(),
+            })
         }
-        CapabilityValue::String(value) => unsafe { wire::StringValue::init_from_table(table) }
-            .value()
-            .is_some_and(|item| item == value),
-        CapabilityValue::Connection(value) => {
-            unsafe { wire::ConnectionValue::init_from_table(table) }.value() == *value
+        CapabilityValueKind::String => {
+            let value = unsafe { wire::StringValue::init_from_table(table) }
+                .value()
+                .ok_or_else(|| {
+                    capability_value_field_error(field, FieldProblem::MissingUnionPayload(tag))
+                })?;
+            CapabilityValue::String(value.to_owned())
         }
+        CapabilityValueKind::Connection => {
+            let raw = unsafe { wire::ConnectionValue::init_from_table(table) }.value();
+            let value = wire::ConnectionKind::try_from(raw).map_err(|error| {
+                capability_value_field_error(field, FieldProblem::UnknownEnum(error))
+            })?;
+            CapabilityValue::Connection(value)
+        }
+    };
+    value.validate(field)?;
+    Ok(value)
+}
+
+pub(crate) fn validate_absent_bounds_tags(
+    minimum_type: wire::AttributeValue,
+    minimum_present: bool,
+    maximum_type: wire::AttributeValue,
+    maximum_present: bool,
+) -> Result<(), ConfigurationError> {
+    if minimum_type != wire::AttributeValue::NONE {
+        return Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMinimum,
+            FieldProblem::WrongUnionTag {
+                expected: wire::AttributeValue::NONE,
+                actual: minimum_type,
+            },
+        )));
     }
+    if maximum_type != wire::AttributeValue::NONE {
+        return Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::BoundsMaximum,
+            FieldProblem::WrongUnionTag {
+                expected: wire::AttributeValue::NONE,
+                actual: maximum_type,
+            },
+        )));
+    }
+    if minimum_present || maximum_present {
+        return Err(ConfigurationError::Field(FieldError::new(
+            FieldIdentity::Bounds,
+            FieldProblem::Invalid,
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_capability_value_expected(
+    field: FieldIdentity,
+    expected: CapabilityValueKind,
+    tag: wire::AttributeValue,
+    table: Option<flatbuffers::Table<'_>>,
+) -> Result<CapabilityValue, ConfigurationError> {
+    if tag == wire::AttributeValue::NONE {
+        return Err(capability_value_field_error(
+            field,
+            FieldProblem::WrongUnionTag {
+                expected: expected.union_tag(),
+                actual: tag,
+            },
+        ));
+    }
+    let actual = CapabilityValueKind::from_union_tag(tag)
+        .ok_or_else(|| capability_value_field_error(field, FieldProblem::UnknownUnionTag(tag)))?;
+    if actual != expected {
+        return Err(capability_value_field_error(
+            field,
+            FieldProblem::WrongUnionTag {
+                expected: expected.union_tag(),
+                actual: tag,
+            },
+        ));
+    }
+    decode_capability_value(field, tag, table)
 }
 
 pub(crate) fn capability_default_matches(
     actual: wire::AttributeCapability<'_>,
     expected: Option<&CapabilityValue>,
-) -> bool {
+) -> Result<bool, ConfigurationError> {
     match expected {
         None => {
-            actual.default_value_type() == wire::AttributeValue::NONE && actual.default_is_absent()
+            let tag = actual.default_value_type();
+            if tag == wire::AttributeValue::NONE
+                && actual.default_value().is_none()
+                && actual.default_is_absent()
+            {
+                return Ok(true);
+            }
+            if tag != wire::AttributeValue::NONE
+                && CapabilityValueKind::from_union_tag(tag).is_none()
+            {
+                return Err(capability_value_field_error(
+                    FieldIdentity::DefaultValue,
+                    FieldProblem::UnknownUnionTag(tag),
+                ));
+            }
+            Err(capability_value_field_error(
+                FieldIdentity::DefaultValue,
+                FieldProblem::WrongUnionTag {
+                    expected: wire::AttributeValue::NONE,
+                    actual: tag,
+                },
+            ))
         }
         Some(value) => {
-            actual.default_value_type() == capability_union_value(value)
-                && !actual.default_is_absent()
-                && capability_value_matches(
-                    actual.default_value_type(),
-                    actual.default_value(),
-                    value,
-                )
+            let decoded = decode_capability_value_expected(
+                FieldIdentity::DefaultValue,
+                value.kind(),
+                actual.default_value_type(),
+                actual.default_value(),
+            )?;
+            Ok(!actual.default_is_absent() && decoded == *value)
         }
     }
 }

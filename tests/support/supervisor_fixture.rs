@@ -97,7 +97,8 @@ fn main() {
         }
     }
     if completed_worker {
-        let finished = capture_protocol_core::encode_session_finished(0, 0.0, None);
+        let finished = capture_protocol_core::encode_session_finished(0, 0.0, None)
+            .expect("fixture finished packet");
         assert!(finished.len() <= FINISHED_PACKET_BYTES);
         unsafe {
             FINISHED_PACKET[..finished.len()].copy_from_slice(&finished);
@@ -216,11 +217,15 @@ fn termination(path: &Path, failed: bool, slow_ms: u64) -> ! {
     let mut stdout = std::io::stdout().lock();
     if let Some(error) = error {
         stdout
-            .write_all(&encode_session_error("recording", error))
+            .write_all(
+                &encode_session_error("recording", error).expect("encode fixture session error"),
+            )
             .expect("write termination fixture session error");
     }
     stdout
-        .write_all(&encode_session_finished(2, 0.65, error))
+        .write_all(
+            &encode_session_finished(2, 0.65, error).expect("encode fixture session finished"),
+        )
         .expect("write termination fixture session finished");
     stdout.flush().expect("flush termination fixture output");
     eprintln!("FLUSH_FINISHED");

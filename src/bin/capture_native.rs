@@ -54,7 +54,6 @@ mod session;
 #[path = "capture_native/state.rs"]
 mod state;
 
-const MAX_ENVELOPE_BYTES: usize = capture_protocol_core::MAX_ENVELOPE_BYTES;
 const MAX_CONTROL_PATH_BYTES: usize = 4096;
 const OUTPUT_CONTROL_LIMIT: usize = 32;
 const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(3);

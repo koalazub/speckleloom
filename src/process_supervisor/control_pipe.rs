@@ -24,10 +24,10 @@ impl<W: Write + AsRawFd> ControlPipe<W> {
     }
 
     pub(super) fn send(&mut self, packet: &[u8]) -> io::Result<()> {
-        if packet.len() > crate::capture_protocol::MAX_ENVELOPE_BYTES + std::mem::size_of::<u32>() {
+        if packet.len() > crate::capture_protocol::MAX_ENVELOPE_PACKET_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "control packet exceeds 4 MiB",
+                "control packet exceeds 4 MiB payload limit",
             ));
         }
         let result = match &mut self.state {
@@ -129,15 +129,9 @@ mod tests {
     fn ready_control_delivery_preserves_bytes_and_rejects_oversized_packets() {
         let (input, mut reader) = UnixStream::pair().unwrap();
         let mut pipe = ControlPipe::new(input).unwrap();
+        let oversized = crate::capture_protocol::MAX_ENVELOPE_PACKET_BYTES + 1;
         assert_eq!(
-            pipe.send(&vec![
-                0;
-                crate::capture_protocol::MAX_ENVELOPE_BYTES
-                    + std::mem::size_of::<u32>()
-                    + 1
-            ])
-            .unwrap_err()
-            .kind(),
+            pipe.send(&vec![0; oversized]).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
         pipe.send(b"complete packet").unwrap();

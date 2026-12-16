@@ -2,11 +2,11 @@
 pub use capture_protocol_core::{
     AcquisitionDiagnostics, CommonMessage, DerivedMcapDiagnostics, DeviceIdentity, DeviceStatus,
     Diagnostics, DisplayAdjustmentDiagnostics, FrameData, HotPixelBaselineReport,
-    HotPixelCandidateReport, HotPixelProfileState, MAX_ENVELOPE_BYTES, PiezoDiagnostics,
-    PreviewDiagnostics, ProtocolError, RawEvidenceDiagnostics, RecordingDiagnostics,
-    RepresentativeEventWindowBucketDiagnostics, RepresentativeEventWindowDiagnostics, Source,
-    VisualizationDiagnostics, configuration, encode_command, encode_hot_pixel_baseline_command,
-    recording_context, wire,
+    HotPixelCandidateReport, HotPixelProfileState, MAX_ENVELOPE_BYTES, MAX_ENVELOPE_PACKET_BYTES,
+    PiezoDiagnostics, PreviewDiagnostics, ProtocolError, RawEvidenceDiagnostics,
+    RecordingDiagnostics, RepresentativeEventWindowBucketDiagnostics,
+    RepresentativeEventWindowDiagnostics, Source, VisualizationDiagnostics, configuration,
+    decode_diagnostics, encode_command, encode_hot_pixel_baseline_command, recording_context, wire,
 };
 
 pub use capture_protocol_core::CommandKind as UiCommand;
@@ -93,7 +93,7 @@ impl From<CommonMessage> for Message {
 
 struct PrefixCapturingReader<'a, R> {
     inner: &'a mut R,
-    prefix: [u8; std::mem::size_of::<u32>()],
+    prefix: [u8; capture_protocol_core::ENVELOPE_PREFIX_BYTES],
     captured: usize,
     truncated_prefix: bool,
 }
@@ -124,7 +124,7 @@ pub fn read_message<R: Read>(
 ) -> io::Result<Option<Result<Message, ProtocolError>>> {
     let mut recording = PrefixCapturingReader {
         inner: reader,
-        prefix: [0_u8; std::mem::size_of::<u32>()],
+        prefix: [0_u8; capture_protocol_core::ENVELOPE_PREFIX_BYTES],
         captured: 0,
         truncated_prefix: false,
     };
@@ -138,14 +138,10 @@ pub fn read_message<R: Read>(
             if recording.captured < recording.prefix.len() {
                 return Err(error);
             }
-            let length = u32::from_le_bytes(recording.prefix) as usize;
-            if length < 8 {
-                return Ok(Some(Err(ProtocolError::InvalidLength)));
+            match capture_protocol_core::declared_packet_length(recording.prefix) {
+                Ok(_) => Ok(Some(Err(ProtocolError::LengthMismatch))),
+                Err(error) => Ok(Some(Err(error))),
             }
-            if length > MAX_ENVELOPE_BYTES {
-                return Ok(Some(Err(ProtocolError::TooLarge)));
-            }
-            Ok(Some(Err(ProtocolError::LengthMismatch)))
         }
     }
 }
@@ -300,7 +296,7 @@ mod hot_pixel_protocol_tests {
             read_message(&mut short_length.as_slice(), &mut 0).unwrap(),
             Some(Err(ProtocolError::InvalidLength))
         );
-        let mut packet = capture_protocol_core::encode_command(UiCommand::Shutdown, "", 0);
+        let mut packet = capture_protocol_core::encode_command(UiCommand::Shutdown, "", 0).unwrap();
         packet.pop();
         assert_eq!(
             read_message(&mut packet.as_slice(), &mut 0).unwrap(),

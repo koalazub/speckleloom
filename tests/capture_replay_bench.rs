@@ -402,6 +402,7 @@ fn command_packet(
     operation: ReplayOperation,
 ) -> Vec<u8> {
     protocol::encode_replay_command(&replay_command(generation, request_id, path, operation))
+        .expect("replay command packet")
 }
 
 fn applied_snapshot(message: &TimedMessage) -> DecodedReplaySnapshot {

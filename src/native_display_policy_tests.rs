@@ -4,7 +4,7 @@ use sha2::Digest;
 #[test]
 fn native_display_diagnostics_stay_absent_until_applied_and_preserve_missing_statistics() {
     let mut stats = crate::StreamStats::default();
-    let absent = crate::output::diagnostics_packet(&stats, 0, 1, 1);
+    let absent = crate::output::diagnostics_packet(&stats, 0, 1, 1).unwrap();
     assert!(
         wire::size_prefixed_root_as_envelope(&absent)
             .unwrap()
@@ -23,7 +23,7 @@ fn native_display_diagnostics_stay_absent_until_applied_and_preserve_missing_sta
         let controller = AutomaticDisplayController::new(settings.clone()).unwrap();
         stats.preview.applied_settings = Some(settings);
         stats.preview.display_policy = Some(controller.applied());
-        let packet = crate::output::diagnostics_packet(&stats, 0, 1, 1);
+        let packet = crate::output::diagnostics_packet(&stats, 0, 1, 1).unwrap();
         let preview = wire::size_prefixed_root_as_envelope(&packet)
             .unwrap()
             .payload_as_diagnostics()
@@ -519,7 +519,7 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
     {
         let stats = harness.stats.lock().unwrap();
         assert_eq!(stats.preview.accumulation_ms, 5);
-        let packet = crate::output::diagnostics_packet(&stats, 0, 1, 1);
+        let packet = crate::output::diagnostics_packet(&stats, 0, 1, 1).unwrap();
         let envelope = wire::size_prefixed_root_as_envelope(&packet).unwrap();
         assert_eq!(
             envelope

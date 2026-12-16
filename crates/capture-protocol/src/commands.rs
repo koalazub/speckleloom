@@ -352,14 +352,19 @@ pub(crate) fn encode_wire_command(
             baseline_generation,
         },
     );
-    Ok(crate::envelope::encode_packet(
+    crate::envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::Command,
         command.as_union_value(),
-    ))
+    )
+    .map_err(|_| RecordingContextCodecError::PacketTooLarge)
 }
 
-pub fn encode_command(kind: CommandKind, path: &str, accumulation_ms: u32) -> Vec<u8> {
+pub fn encode_command(
+    kind: CommandKind,
+    path: &str,
+    accumulation_ms: u32,
+) -> Result<Vec<u8>, ProtocolError> {
     let mut builder = FlatBufferBuilder::new();
     let path = (!path.is_empty()).then(|| builder.create_string(path));
     let command = wire::Command::create(
@@ -372,7 +377,7 @@ pub fn encode_command(kind: CommandKind, path: &str, accumulation_ms: u32) -> Ve
             baseline_generation: 0,
         },
     );
-    crate::envelope::encode_packet(
+    crate::envelope::encode_packet_bounded(
         &mut builder,
         wire::Payload::Command,
         command.as_union_value(),
