@@ -12,7 +12,7 @@ struct CachedPreferences {
 
 struct CachedCaptureSnapshot {
     source: process_supervisor::SnapshotSource,
-    snapshot: std::sync::Arc<Snapshot>,
+    snapshot: std::sync::Weak<Snapshot>,
 }
 
 thread_local! {
@@ -73,7 +73,10 @@ pub(super) fn store_capture_snapshot(supervisor: &Supervisor, snapshot: std::syn
         if cache.len() >= MAX_CACHED_CAPTURE_SNAPSHOTS {
             cache.remove(0);
         }
-        cache.push(CachedCaptureSnapshot { source, snapshot });
+        cache.push(CachedCaptureSnapshot {
+            source,
+            snapshot: std::sync::Arc::downgrade(&snapshot),
+        });
     });
 }
 
@@ -88,11 +91,11 @@ pub(super) fn forget_capture_snapshot(supervisor: &Supervisor) {
 fn cached_capture_snapshot(supervisor: &Supervisor) -> Option<std::sync::Arc<Snapshot>> {
     CAPTURE_SNAPSHOTS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.retain(|entry| entry.source.is_live());
+        cache.retain(|entry| entry.source.is_live() && entry.snapshot.strong_count() > 0);
         cache
             .iter()
             .find(|entry| entry.source.matches(supervisor))
-            .map(|entry| std::sync::Arc::clone(&entry.snapshot))
+            .and_then(|entry| entry.snapshot.upgrade())
     })
 }
 
@@ -233,6 +236,22 @@ mod tests {
         drop(supervisor);
         forget_capture_snapshot(&other);
         assert!(cached_capture_snapshot(&other).is_none());
+    }
+
+    #[test]
+    fn capture_snapshot_cache_does_not_pin_replaced_snapshot_allocations() {
+        let supervisor = Supervisor::new();
+        let snapshot = Arc::new(Snapshot {
+            message: "ephemeral".into(),
+            ..Snapshot::default()
+        });
+        store_capture_snapshot(&supervisor, Arc::clone(&snapshot));
+        assert!(cached_capture_snapshot(&supervisor).is_some());
+        drop(snapshot);
+        assert!(
+            cached_capture_snapshot(&supervisor).is_none(),
+            "the UI snapshot cache must not keep a replaced snapshot alive"
+        );
     }
 
     #[test]
