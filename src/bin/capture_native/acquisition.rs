@@ -235,6 +235,9 @@ pub(super) fn drain_piezo(
     let mut state = stats
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous_phase = state.piezo.phase;
+    let previous_port = state.piezo.port.clone();
+    let previous_message = state.piezo.message.clone();
     state.piezo.samples_received = state.piezo.samples_received.saturating_add(received);
     match reader.phase() {
         PiezoPhase::Absent => {
@@ -257,6 +260,13 @@ pub(super) fn drain_piezo(
             state.piezo.port = Some(port);
             state.piezo.message = Some(message);
         }
+    }
+    let status_changed = state.piezo.phase != previous_phase
+        || state.piezo.port != previous_port
+        || state.piezo.message != previous_message;
+    drop(state);
+    if status_changed {
+        bus.force_diagnostics();
     }
 }
 

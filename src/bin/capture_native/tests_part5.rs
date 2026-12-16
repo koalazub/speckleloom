@@ -604,7 +604,9 @@ fn raw_membership_boundary_skips_prequeued_batches_and_routes_only_matching_epoc
     let mut last_diagnostic_clock_us = 0;
     let mut hot_pixel = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Legacy)
         .unwrap();
-    let mut route = |membership: native_camera::NativeRawMembership, sensor_clock_us: u64| {
+    let mut route = |recording: &mut RecordingRuntime,
+                 membership: native_camera::NativeRawMembership,
+                 sensor_clock_us: u64| {
         let batch = Arc::new(NativeBatch {
             events: vec![native_stream_types::NativeEvent {
                 t_us: sensor_clock_us,
@@ -624,7 +626,7 @@ fn raw_membership_boundary_skips_prequeued_batches_and_routes_only_matching_epoc
             preview_settings: &settings,
             rerun: None,
             recorder_queue: &queue,
-            recording: &mut recording,
+            recording,
             last_diagnostic_clock_us: &mut last_diagnostic_clock_us,
             hot_pixel: &mut hot_pixel,
         };
@@ -638,12 +640,20 @@ fn raw_membership_boundary_skips_prequeued_batches_and_routes_only_matching_epoc
             .unwrap();
     };
 
-    route(native_camera::NativeRawMembership::Unrecorded, 10);
+    route(
+        &mut recording,
+        native_camera::NativeRawMembership::Unrecorded,
+        10,
+    );
     assert_eq!(stats.lock().unwrap().acquisition.sensor_clock_us, 10);
     assert_eq!(stats.lock().unwrap().acquisition.total_events, 1);
     assert_eq!(queue.pending_bytes(), 0);
 
-    route(native_camera::NativeRawMembership::RawRecording { epoch }, 20);
+    route(
+        &mut recording,
+        native_camera::NativeRawMembership::RawRecording { epoch },
+        20,
+    );
     let Some(RecorderItem::Input(RecorderInput::Batch(batch))) = queue.wait_pop() else {
         panic!("matching raw batch must be forwarded to derived recording");
     };
@@ -656,6 +666,7 @@ fn raw_membership_boundary_skips_prequeued_batches_and_routes_only_matching_epoc
     assert_eq!(queue.pending_bytes(), 0);
 
     route(
+        &mut recording,
         native_camera::NativeRawMembership::RawRecording {
             epoch: native_camera::NativeRawRecordingEpoch::from_sequence(9),
         },
@@ -665,7 +676,11 @@ fn raw_membership_boundary_skips_prequeued_batches_and_routes_only_matching_epoc
     assert_eq!(queue.pending_bytes(), 0);
 
     recording.deactivate_request();
-    route(native_camera::NativeRawMembership::RawRecording { epoch }, 40);
+    route(
+        &mut recording,
+        native_camera::NativeRawMembership::RawRecording { epoch },
+        40,
+    );
     assert_eq!(stats.lock().unwrap().acquisition.sensor_clock_us, 40);
     assert_eq!(stats.lock().unwrap().acquisition.total_events, 4);
     assert_eq!(queue.pending_bytes(), 0);

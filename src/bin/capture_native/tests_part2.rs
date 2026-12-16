@@ -927,6 +927,52 @@ fn recorder_queue_raw_fatal_failure_latches_the_first_cause_until_consumed() {
 }
 
 #[test]
+fn recorder_queue_raw_piezo_lane_is_bounded_and_survives_derived_failure() {
+    let queue = RecorderQueue::new();
+    let epoch = native_camera::NativeRawRecordingEpoch::from_sequence(1);
+    let over_budget = Arc::new(PiezoBatch {
+        samples: Vec::with_capacity(
+            RAW_PIEZO_PENDING_BYTES_LIMIT / std::mem::size_of::<PiezoSample>() + 1,
+        ),
+    });
+    let error = queue
+        .push_raw_piezo(epoch, over_budget)
+        .expect_err("raw piezo pending bytes are bounded");
+    assert!(error.contains("raw piezo spool"));
+    assert_eq!(queue.pending_bytes(), 0);
+    let (failure, report) = queue.latch_failure("derived admission failed".into());
+    assert!(report);
+    assert_eq!(failure, "derived admission failed");
+    let batch = Arc::new(PiezoBatch {
+        samples: vec![PiezoSample {
+            device_us: 500,
+            raw: 1_000,
+            host_mono_ns: 1_000_000,
+        }],
+    });
+    queue.push_raw_piezo(epoch, Arc::clone(&batch)).unwrap();
+    let Some(RecorderItem::Input(RecorderInput::RawPiezo {
+        epoch: queued_epoch,
+        batch: queued,
+    })) = queue.wait_pop()
+    else {
+        panic!("raw piezo must remain admissible after derived queue failure");
+    };
+    assert_eq!(queued_epoch, epoch);
+    assert!(Arc::ptr_eq(&queued, &batch));
+    let bytes = queued
+        .retained_bytes()
+        .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
+    drop(queued);
+    queue.complete_raw_piezo_operation(bytes);
+    assert_eq!(queue.pending_bytes(), 0);
+    assert_eq!(
+        queue.admission_failure().as_deref(),
+        Some("derived admission failed")
+    );
+}
+
+#[test]
 fn many_tiny_batches_do_not_consume_terminal_control_capacity() {
     let queue = RecorderQueue::new();
     let mut expected_bytes = 0;

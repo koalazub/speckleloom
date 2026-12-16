@@ -133,6 +133,7 @@ struct CommandContext<'a> {
     piezo_receiver: &'a mut mpsc::Receiver<PiezoBatch>,
     last_diagnostic_clock_us: &'a mut u64,
     recording_capabilities_packet: &'a mut Option<Vec<u8>>,
+    wake: &'a super::SessionWake,
     status: &'a mut SessionStatus,
 }
 
@@ -141,7 +142,8 @@ impl CommandContext<'_> {
         match command {
             WorkerCommand::StartRecording(path, requested_accumulation, context) => {
                 let camera = self.camera_session.camera()?;
-                let requires_reopen = camera.recording_requires_reopen();
+                let requires_reopen =
+                    camera.recording_requires_reopen() || camera.configuration_quarantined();
                 let ConfigurationRuntime {
                     current,
                     pending_sensor,
@@ -275,7 +277,8 @@ impl CommandContext<'_> {
                     return Ok(CommandAction::Continue);
                 }
                 self.piezo_reader.shutdown();
-                let (next_reader, next_receiver) = PiezoReader::start();
+                let (next_reader, next_receiver) =
+                    PiezoReader::start_with_wake(Arc::clone(self.wake));
                 *self.piezo_reader = next_reader;
                 *self.piezo_receiver = next_receiver;
                 drain_piezo(
@@ -658,7 +661,7 @@ pub(super) fn run_camera(
     let mut recording = RecordingRuntime::default();
     let mut status = SessionStatus::Running;
     let mut last_diagnostic_clock_us = 0;
-    let (mut piezo_reader, mut piezo_receiver) = PiezoReader::start();
+    let (mut piezo_reader, mut piezo_receiver) = PiezoReader::start_with_wake(Arc::clone(&wake));
     let mut rerun_lifecycle = NativeRerunLifecycle::with_signal_config(
         ViewerDeployment::OwnedViewer,
         super::LIVE_SIGNAL_CONFIG,
@@ -777,6 +780,7 @@ pub(super) fn run_camera(
                                 piezo_receiver: &mut piezo_receiver,
                                 last_diagnostic_clock_us: &mut last_diagnostic_clock_us,
                                 recording_capabilities_packet: &mut recording_capabilities_packet,
+                                wake: &wake,
                                 status: &mut status,
                             };
                             match context.dispatch(command)? {

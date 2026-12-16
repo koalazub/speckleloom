@@ -369,29 +369,31 @@ fn raw_stop_distinguishes_operator_abort_from_execution_failure() {
 fn raw_stop_rejects_complete_receipts_with_aborts_and_sink_loss_on_operator_abort() {
     let scratch = ScratchDirectory::new();
     let bus = Arc::new(OutputBus::default());
-    let make_report = |path: &Path, abort: Option<RawAbort>, sink_detached: bool| {
-        let (raw_path, spec) = raw_evt3_spec(RawEvidenceInput {
-            recording_path: path,
-            info: &raw_test_info(),
-            model: &CameraModelId::new("prophesee_evk4"),
-            configuration: &raw_test_configuration(),
-            evt3_state: None,
-        })
-        .unwrap();
-        let writer = RawEvt3Writer::create(&raw_path, spec, RawEvt3PoolConfig::default()).unwrap();
-        if matches!(&abort, Some(RawAbort::Operator(_))) {
-            writer.cancel();
-        }
-        let receipt = writer.finish();
-        RawStopReport {
-            path: raw_path,
-            sink_detached,
-            telemetry: NativeRawSinkTelemetry::default(),
-            admission_failure: None,
-            abort,
-            receipt: Some(receipt),
-        }
-    };
+    let make_report =
+        |path: &Path, abort: Option<RawAbort>, sink_detached: bool, cancel: bool| {
+            let (raw_path, spec) = raw_evt3_spec(RawEvidenceInput {
+                recording_path: path,
+                info: &raw_test_info(),
+                model: &CameraModelId::new("prophesee_evk4"),
+                configuration: &raw_test_configuration(),
+                evt3_state: None,
+            })
+            .unwrap();
+            let writer =
+                RawEvt3Writer::create(&raw_path, spec, RawEvt3PoolConfig::default()).unwrap();
+            if cancel {
+                writer.cancel();
+            }
+            let receipt = writer.finish();
+            RawStopReport {
+                path: raw_path,
+                sink_detached,
+                telemetry: NativeRawSinkTelemetry::default(),
+                admission_failure: None,
+                abort,
+                receipt: Some(receipt),
+            }
+        };
 
     for abort in [
         RawAbort::Operator("operator stopped capture".into()),
@@ -404,7 +406,12 @@ fn raw_stop_rejects_complete_receipts_with_aborts_and_sink_loss_on_operator_abor
             )),
             Some(abort),
             true,
+            false,
         );
+        assert!(matches!(
+            report.receipt.as_ref().map(|receipt| &receipt.outcome),
+            Some(RawEvt3Outcome::Complete(_))
+        ));
         let stats = Arc::new(Mutex::new(StreamStats::default()));
         let message = apply_raw_stop(&report, &stats, &bus).expect("abort must be incomplete");
         assert!(!message.is_empty());
@@ -421,7 +428,14 @@ fn raw_stop_rejects_complete_receipts_with_aborts_and_sink_loss_on_operator_abor
         &scratch.path().join("operator-sink-lost.mcap"),
         Some(RawAbort::Operator("operator stopped capture".into())),
         false,
+        true,
     );
+    assert!(matches!(
+        report.receipt.as_ref().map(|receipt| &receipt.outcome),
+        Some(RawEvt3Outcome::Incomplete(
+            IncompleteReason::Cancelled
+        ))
+    ));
     let stats = Arc::new(Mutex::new(StreamStats::default()));
     let message = apply_raw_stop(&report, &stats, &bus).expect("sink loss must be incomplete");
     assert!(message.contains("operator stopped capture"));

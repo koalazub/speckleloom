@@ -99,8 +99,8 @@ pub(super) fn finish_recording(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let raw_phase = stats.recording.raw.phase();
-        let remove = stats.recording.derived.is_complete()
-            || matches!(raw_phase, RawTrialPhase::Absent | RawTrialPhase::Incomplete);
+        let remove =
+            stats.recording.derived.is_complete() || raw_phase == RawTrialPhase::Incomplete;
         stats.recording.path.clone().filter(|_| remove)
     };
     if let Some(path) = completed_path {
@@ -114,9 +114,9 @@ fn cleanup_irrecoverable_piezo_spool(stats: &Arc<Mutex<StreamStats>>) {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let raw_phase = stats.recording.raw.phase();
-        let keep = raw_phase == RawTrialPhase::Active
-            || (raw_phase == RawTrialPhase::Complete && !stats.recording.derived.is_complete());
-        if keep {
+        let remove =
+            stats.recording.derived.is_complete() || raw_phase == RawTrialPhase::Incomplete;
+        if !remove {
             return;
         }
         stats.recording.path.clone()
