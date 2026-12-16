@@ -4,13 +4,26 @@ use serialport::SerialPortType;
 
 use crate::{PIEZO_USB_PID, PIEZO_USB_VID, RP2040_CDC_PID};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PiezoPortKind {
+    KnownUsbId,
+    ExplicitProduct,
+    UnconfirmedGenericRp2040,
+}
+
+impl PiezoPortKind {
+    fn is_confirmed(self) -> bool {
+        !matches!(self, Self::UnconfirmedGenericRp2040)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PiezoPortIdentity {
     Usb { vid: u16, pid: u16, serial: String },
     Node(String),
 }
 
-fn port_priority(info: &serialport::SerialPortInfo) -> Option<u8> {
+fn classify_port(info: &serialport::SerialPortInfo) -> Option<PiezoPortKind> {
     let SerialPortType::UsbPort(usb) = &info.port_type else {
         return None;
     };
@@ -18,24 +31,30 @@ fn port_priority(info: &serialport::SerialPortInfo) -> Option<u8> {
         return None;
     }
     if usb.pid == PIEZO_USB_PID {
-        return Some(0);
+        return Some(PiezoPortKind::KnownUsbId);
     }
     let product = usb.product.as_deref().unwrap_or("").to_ascii_lowercase();
+    let manufacturer = usb
+        .manufacturer
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if product.contains("piezo") {
-        return Some(1);
+        return Some(PiezoPortKind::ExplicitProduct);
     }
-    if usb.pid == RP2040_CDC_PID {
-        return Some(2);
-    }
-    if product.contains("fs mode") || product.contains("micropython") {
-        return Some(3);
+    if usb.pid == RP2040_CDC_PID
+        || product.contains("fs mode")
+        || product.contains("micropython")
+        || manufacturer.contains("micropython")
+    {
+        return Some(PiezoPortKind::UnconfirmedGenericRp2040);
     }
     None
 }
 
 #[cfg(test)]
 pub(crate) fn port_is_piezo(info: &serialport::SerialPortInfo) -> bool {
-    port_priority(info).is_some()
+    classify_port(info).is_some()
 }
 
 fn port_base_name(port_name: &str) -> String {
@@ -77,40 +96,55 @@ fn port_identity(info: &serialport::SerialPortInfo) -> Option<PiezoPortIdentity>
 pub(crate) fn select_piezo_port(
     ports: Vec<serialport::SerialPortInfo>,
 ) -> Result<Option<String>, String> {
-    let mut grouped: BTreeMap<PiezoPortIdentity, (u8, String)> = BTreeMap::new();
+    let mut grouped: BTreeMap<PiezoPortIdentity, (PiezoPortKind, String)> = BTreeMap::new();
     for info in ports {
-        let Some(priority) = port_priority(&info) else {
+        let Some(kind) = classify_port(&info) else {
             continue;
         };
         let Some(identity) = port_identity(&info) else {
             continue;
         };
         match grouped.get(&identity) {
-            Some((existing_priority, existing_port))
-                if (*existing_priority, port_path_preference(existing_port))
-                    <= (priority, port_path_preference(&info.port_name)) => {}
+            Some((existing_kind, existing_port))
+                if (*existing_kind, port_path_preference(existing_port))
+                    <= (kind, port_path_preference(&info.port_name)) => {}
             _ => {
-                grouped.insert(identity, (priority, info.port_name));
+                grouped.insert(identity, (kind, info.port_name));
             }
         }
     }
-    let Some(best_priority) = grouped.values().map(|(priority, _)| *priority).min() else {
-        return Ok(None);
-    };
-    let mut candidates: Vec<String> = grouped
-        .into_values()
-        .filter(|(priority, _)| *priority == best_priority)
-        .map(|(_, port_name)| port_name)
-        .collect();
-    candidates.sort();
-    match candidates.as_slice() {
-        [] => Ok(None),
-        [port] => Ok(Some(port.clone())),
-        _ => Err(format!(
-            "multiple piezo serial port candidates: {}",
-            candidates.join(", ")
-        )),
+    let mut confirmed: Vec<(PiezoPortKind, String)> = Vec::new();
+    let mut unconfirmed: Vec<String> = Vec::new();
+    for (kind, port_name) in grouped.into_values() {
+        if kind.is_confirmed() {
+            confirmed.push((kind, port_name));
+        } else {
+            unconfirmed.push(port_name);
+        }
     }
+    if let Some(best_kind) = confirmed.iter().map(|(kind, _)| *kind).min() {
+        let mut candidates: Vec<String> = confirmed
+            .into_iter()
+            .filter(|(kind, _)| *kind == best_kind)
+            .map(|(_, port_name)| port_name)
+            .collect();
+        candidates.sort();
+        return match candidates.as_slice() {
+            [port] => Ok(Some(port.clone())),
+            _ => Err(format!(
+                "multiple piezo serial port candidates: {}",
+                candidates.join(", ")
+            )),
+        };
+    }
+    if unconfirmed.is_empty() {
+        return Ok(None);
+    }
+    unconfirmed.sort();
+    Err(format!(
+        "unconfirmed piezo serial port candidates (generic RP2040 CDC or MicroPython device requires explicit piezo product identification): {}",
+        unconfirmed.join(", ")
+    ))
 }
 
 pub fn try_discover_piezo_port() -> Result<Option<String>, String> {

@@ -1,5 +1,7 @@
 use std::sync::{Mutex, MutexGuard};
 
+use crate::PiezoWake;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PiezoPhase {
     Absent,
@@ -51,13 +53,20 @@ impl PiezoLifecycle {
 pub(crate) struct PiezoControl {
     lifecycle: Mutex<PiezoLifecycle>,
     last_error: Mutex<Option<String>>,
+    wake: Option<PiezoWake>,
 }
 
 impl PiezoControl {
+    #[cfg(test)]
     pub(crate) fn active(phase: PiezoPhase) -> Self {
+        Self::active_with_wake(phase, None)
+    }
+
+    pub(crate) fn active_with_wake(phase: PiezoPhase, wake: Option<PiezoWake>) -> Self {
         Self {
             lifecycle: Mutex::new(PiezoLifecycle::Active(phase)),
             last_error: Mutex::new(None),
+            wake,
         }
     }
 
@@ -67,13 +76,22 @@ impl PiezoControl {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub(crate) fn notify_wake(&self) {
+        if let Some(wake) = self.wake.as_ref() {
+            wake();
+        }
+    }
+
     pub(crate) fn phase(&self) -> PiezoPhase {
         self.lock().phase().clone()
     }
 
     pub(crate) fn transition(&self, next: PiezoPhase) -> Result<(), String> {
         let mut lifecycle = self.lock();
-        lifecycle.phase_mut().transition(next)
+        lifecycle.phase_mut().transition(next)?;
+        drop(lifecycle);
+        self.notify_wake();
+        Ok(())
     }
 
     pub(crate) fn try_start_transition(&self, next: PiezoPhase) -> Result<(), String> {
