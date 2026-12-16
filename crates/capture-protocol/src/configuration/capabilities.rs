@@ -15,7 +15,9 @@ use crate::configuration::validation::BiasField;
 use crate::pixel_profile::{self, HotPixelProfileState};
 use crate::wire;
 
+pub const NATIVE_DRIVER_NAME: &str = "neuromorphic_drivers";
 pub const NATIVE_DRIVER_VERSION: &str = "0.17.0";
+pub const NATIVE_DECODER_IDENTITY: &str = "neuromorphic-drivers-0.17.0-evt3";
 pub const PYTHON_DRIVER_VERSION: &str = "0.18.2";
 pub const PATCHED_PYTHON_DRIVER_VERSION: &str = "0.18.2+pcap.n51.15.3";
 
@@ -126,7 +128,7 @@ pub(crate) fn capability_profile_supported(
     driver_name: &str,
     driver_version: &str,
 ) -> bool {
-    driver_name == "neuromorphic_drivers"
+    driver_name == NATIVE_DRIVER_NAME
         && match model {
             wire::DeviceModel::PropheseeEvk4 => {
                 matches!(
@@ -727,7 +729,7 @@ fn build_evk4_device_capabilities(
     let mut descriptor = Evk4DeviceCapabilities {
         model: wire::DeviceModel::PropheseeEvk4,
         configuration_schema_version: crate::configuration::CONFIGURATION_SCHEMA_VERSION,
-        driver_name: "neuromorphic_drivers".into(),
+        driver_name: NATIVE_DRIVER_NAME.into(),
         driver_version: driver_version.into(),
         width: u16::try_from(EVK4_PIXEL_MASK_PROFILE.sensor_width)
             .map_err(|_| ConfigurationError::InvalidField("sensor width"))?,
@@ -920,7 +922,7 @@ fn validate_device_capabilities_structure(
             descriptor.configuration_schema_version,
         ));
     }
-    if descriptor.driver_name != "neuromorphic_drivers"
+    if descriptor.driver_name != NATIVE_DRIVER_NAME
         || descriptor.driver_version.is_empty()
         || descriptor.driver_version.len() > 128
         || !matches!(

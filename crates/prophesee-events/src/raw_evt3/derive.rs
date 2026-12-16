@@ -7,6 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use capture_protocol_core::configuration::NATIVE_DECODER_IDENTITY;
 use flatbuffers::FlatBufferBuilder;
 use mcap::{
     Attachment, Compression, WriteOptions, Writer as McapWriter,
@@ -51,7 +52,6 @@ const PIEZO_SCHEMA_DATA: &[u8] = PIEZO_CHANNEL.schema;
 const MAX_PIEZO_SPOOL_RECORD_BYTES: usize = 1024 * 1024;
 const CHUNK_SIZE_BYTES: u64 = 1024 * 1024;
 pub const DERIVATION_VERSION: &str = "raw-evt3-to-mcap-v1";
-const DECODER_IDENTITY: &str = "neuromorphic-drivers-0.17.0-evt3";
 const INCOMPLETE_SUFFIX: &str = ".incomplete";
 const BENCH_PREFIX: &str = "bench.";
 const CONFIGURATION_PREFIX: &str = "recording_configuration.";
@@ -1343,7 +1343,7 @@ fn derivation_metadata(
     let header = &summary.header;
     let mut metadata = BTreeMap::new();
     metadata.insert("derivation_version".into(), DERIVATION_VERSION.into());
-    metadata.insert("decoder".into(), DECODER_IDENTITY.into());
+    metadata.insert("decoder".into(), NATIVE_DECODER_IDENTITY.into());
     metadata.insert(
         "primary_artifact".into(),
         format!("raw_evt3_evidence_v{}", header.version),
@@ -1631,7 +1631,7 @@ pub fn derived_output_is_published(path: &Path) -> bool {
 
 pub fn derivation_cache_fingerprint(options: &DerivationOptions) -> String {
     format!(
-        "{DERIVATION_VERSION}-{DECODER_IDENTITY}-checkpoint-{}",
+        "{DERIVATION_VERSION}-{NATIVE_DECODER_IDENTITY}-checkpoint-{}",
         options.checkpoint_interval_blocks
     )
 }

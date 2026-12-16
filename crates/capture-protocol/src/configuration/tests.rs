@@ -960,3 +960,13 @@ fn unknown_bias_attribute_identifiers_are_rejected() {
         ))
     ));
 }
+
+#[test]
+fn native_driver_profile_constants_preserve_provenance_strings() {
+    assert_eq!(NATIVE_DRIVER_NAME, "neuromorphic_drivers");
+    assert_eq!(NATIVE_DRIVER_VERSION, "0.17.0");
+    assert_eq!(NATIVE_DECODER_IDENTITY, "neuromorphic-drivers-0.17.0-evt3");
+    let descriptor = evk4_device_capabilities(NATIVE_DRIVER_VERSION, None).unwrap();
+    assert_eq!(descriptor.driver_name, NATIVE_DRIVER_NAME);
+    assert_eq!(descriptor.driver_version, NATIVE_DRIVER_VERSION);
+}

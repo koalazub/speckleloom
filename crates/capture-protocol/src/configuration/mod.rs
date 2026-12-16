@@ -8,9 +8,10 @@ mod tests;
 
 pub use crate::envelope::{MAX_ENVELOPE_BYTES, MAX_ENVELOPE_PACKET_BYTES, PROTOCOL_VERSION};
 pub use capabilities::{
-    NATIVE_DRIVER_VERSION, PATCHED_PYTHON_DRIVER_VERSION, PYTHON_DRIVER_VERSION,
-    evk3_hd_device_capabilities, evk4_device_capabilities,
-    evk4_device_capabilities_with_bias_defaults, validate_device_capabilities,
+    NATIVE_DECODER_IDENTITY, NATIVE_DRIVER_NAME, NATIVE_DRIVER_VERSION,
+    PATCHED_PYTHON_DRIVER_VERSION, PYTHON_DRIVER_VERSION, evk3_hd_device_capabilities,
+    evk4_device_capabilities, evk4_device_capabilities_with_bias_defaults,
+    validate_device_capabilities,
 };
 pub use codec::{
     decode_camera_reconnect_request, decode_configuration_state,
