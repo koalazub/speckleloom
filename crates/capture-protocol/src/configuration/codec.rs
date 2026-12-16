@@ -57,7 +57,6 @@ fn decode_configuration_envelope(
     packet: &[u8],
     expected_payload: wire::Payload,
 ) -> Result<wire::Envelope<'_>, ConfigurationError> {
-    envelope::validate_packet_size(packet).map_err(map_envelope_error)?;
     let envelope = envelope::decode_envelope(packet).map_err(map_envelope_error)?;
     if envelope.payload_type() != expected_payload {
         return Err(ConfigurationError::WrongPayloadType);
