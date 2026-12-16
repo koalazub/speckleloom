@@ -1025,6 +1025,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "capture-sim"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "cargo-platform"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

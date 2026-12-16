@@ -1,0 +1,38 @@
+mod clock;
+mod digest;
+mod kernel;
+mod oracles;
+mod plan;
+mod rng;
+mod runner;
+mod scenarios;
+mod trace;
+
+pub use clock::{ClockError, SimClock, SimDuration, SimTime, WakeAt};
+pub use digest::{ConfigHash, HashError, OutputHash, TraceHash};
+pub use kernel::{
+    ActorId, KernelCounters, KernelError, MessageId, ScheduledWake, SimKernel, WakeId, WakeReason,
+};
+pub use oracles::{
+    AccountingViolation, BoundsViolation, LivenessViolation, Oracle, OracleContext, OracleFailure,
+    OracleId, OracleRegistry, OracleRegistryError, OracleViolation, ProtocolViolation,
+    SimulationStatus,
+};
+pub use plan::{
+    FAULT_KIND_NAMES, FaultPlanError, FaultSpec, FaultTarget, MAX_FAULT_DELAY_NS, MAX_FAULT_SPECS,
+    MAX_PENDING_WAKES, MAX_PLAN_CANONICAL_BYTES, MAX_PLAN_INPUT_BYTES, MAX_STEPS, MAX_TRACE_BYTES,
+    MAX_TRACE_RECORDS, MAX_VIRTUAL_TIME_NS, MIN_TRACE_BYTES, PLAN_VERSION, PlanError, PlanField,
+    RunLimits, ScenarioId, ScenarioPlan, TraceLimits,
+};
+pub use rng::{DetRng, RngDomain, RngStream, SimSeed};
+pub use runner::{
+    BoundFailure, MAX_RUN_OUTPUT_BYTES, MAX_SIM_PAYLOAD_BYTES, MESSAGE_LATENCY_NS, RunError,
+    RunFailure, RunOutcome, RunReport, RunnerOptions, ScenarioContext, SimulationError,
+    SimulationEvent, run_scenario, run_scenario_with_options,
+};
+pub use scenarios::Simulation;
+pub use trace::{
+    BUILD_REVISION, BuildRevision, PROTOCOL_SCHEMA_VERSION, RequestRejection, ResponseRejection,
+    TRACE_SCHEMA_VERSION, TraceArtifact, TraceBuffer, TraceError, TraceEventKind, TraceFooter,
+    TraceMetadata, TraceRecord, TraceStats, TraceStatus,
+};

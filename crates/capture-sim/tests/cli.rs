@@ -1,0 +1,329 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use capture_sim::{
+    ActorId, FAULT_KIND_NAMES, FaultSpec, MAX_PLAN_INPUT_BYTES, ScenarioId, ScenarioPlan,
+};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "capture-sim-test-{}-{id}-{label}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_capture-sim")
+}
+
+fn run_cli(arguments: &[&str]) -> Output {
+    Command::new(binary()).args(arguments).output().unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+fn field(output: &str, key: &str) -> String {
+    let prefix = format!("{key}=");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+        .unwrap_or_else(|| panic!("missing field {key} in output:\n{output}"))
+}
+
+fn parse_replay_command(command: &str) -> Vec<String> {
+    let rest = command.strip_prefix("capture-sim replay --seed ").unwrap();
+    let (seed, rest) = rest.split_once(" --plan-json '").unwrap();
+    let (plan_json, rest) = rest.split_once("' --expected-trace-hash ").unwrap();
+    let (trace_hash, output_hash) = rest.split_once(" --expected-output-hash ").unwrap();
+    vec![
+        "replay".to_owned(),
+        "--seed".to_owned(),
+        seed.to_owned(),
+        "--plan-json".to_owned(),
+        plan_json.to_owned(),
+        "--expected-trace-hash".to_owned(),
+        trace_hash.to_owned(),
+        "--expected-output-hash".to_owned(),
+        output_hash.to_owned(),
+    ]
+}
+
+#[test]
+fn cli_run_is_identical_across_plan_paths_working_directories_and_time() {
+    let directory = TestDir::new("host-independence");
+    let first_dir = directory.join("first");
+    let second_dir = directory.join("second");
+    fs::create_dir_all(&first_dir).unwrap();
+    fs::create_dir_all(&second_dir).unwrap();
+    let plan = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
+    let canonical = plan.canonical_json().unwrap();
+    let first_plan = first_dir.join("alpha-plan.json");
+    let second_plan = second_dir.join("unrelated-name-plan.json");
+    fs::write(&first_plan, &canonical).unwrap();
+    fs::write(&second_plan, format!("\n  {canonical}\n")).unwrap();
+    let first_trace_path = directory.join("first-trace.log");
+    let second_trace_path = directory.join("second-trace.log");
+
+    let first = Command::new(binary())
+        .current_dir(&first_dir)
+        .args([
+            "run",
+            "--seed",
+            "7",
+            "--plan",
+            first_plan.to_str().unwrap(),
+            "--trace",
+            first_trace_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let second = Command::new(binary())
+        .current_dir(&second_dir)
+        .args([
+            "run",
+            "--seed",
+            "7",
+            "--plan",
+            second_plan.to_str().unwrap(),
+            "--trace",
+            second_trace_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(second.status.success(), "{}", stderr(&second));
+    let first_stdout = stdout(&first);
+    let second_stdout = stdout(&second);
+    assert_eq!(first_stdout.as_bytes(), second_stdout.as_bytes());
+    assert_eq!(field(&first_stdout, "status"), "passed");
+    assert_eq!(field(&first_stdout, "seed"), "7");
+    assert_eq!(field(&first_stdout, "scenario"), "protocol_pipeline");
+    assert_eq!(
+        fs::read(&first_trace_path).unwrap(),
+        fs::read(&second_trace_path).unwrap()
+    );
+    assert_eq!(
+        field(&first_stdout, "trace_sha256"),
+        field(&second_stdout, "trace_sha256")
+    );
+    assert_eq!(
+        field(&first_stdout, "output_sha256"),
+        field(&second_stdout, "output_sha256")
+    );
+    assert_eq!(
+        field(&first_stdout, "config_sha256"),
+        plan.config_hash().unwrap().to_hex()
+    );
+}
+
+#[test]
+fn cli_failure_prints_replay_command_that_reproduces_identical_trace() {
+    let directory = TestDir::new("failure-replay");
+    let mut plan = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
+    plan.faults.push(FaultSpec::StallWake {
+        actor: ActorId::new(2),
+        ordinal: 1,
+    });
+    let plan_json = plan.canonical_json().unwrap();
+    let plan_path = directory.join("failing-plan.json");
+    fs::write(&plan_path, &plan_json).unwrap();
+    let trace_path = directory.join("failure-trace.log");
+    let first = run_cli(&[
+        "run",
+        "--seed",
+        "42",
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--trace",
+        trace_path.to_str().unwrap(),
+    ]);
+    assert!(!first.status.success());
+    assert_eq!(first.status.code(), Some(1));
+    let first_stdout = stdout(&first);
+    assert!(first_stdout.contains("status=failed"));
+    assert!(first_stdout.contains("seed=42"));
+    assert!(first_stdout.contains("failure=oracle"));
+    assert!(first_stdout.contains("detail=liveness oracle failed"));
+    let trace_hash = field(&first_stdout, "trace_sha256");
+    let output_hash = field(&first_stdout, "output_sha256");
+    let replay_command = field(&first_stdout, "replay_command");
+    assert_eq!(
+        replay_command,
+        format!(
+            "capture-sim replay --seed 42 --plan-json '{}' --expected-trace-hash {} --expected-output-hash {}",
+            plan_json, trace_hash, output_hash
+        )
+    );
+    let first_trace = fs::read(&trace_path).unwrap();
+    let replay_arguments = parse_replay_command(&replay_command);
+    let replay_trace_path = directory.join("replay-trace.log");
+    let mut command = Command::new(binary());
+    command
+        .args(&replay_arguments)
+        .args(["--trace", replay_trace_path.to_str().unwrap()]);
+    let replay = command.output().unwrap();
+    assert_eq!(replay.status.code(), Some(1));
+    let replay_stdout = stdout(&replay);
+    assert!(replay_stdout.contains("status=failed"));
+    assert!(replay_stdout.contains("replay_match=true"));
+    assert_eq!(field(&replay_stdout, "trace_sha256"), trace_hash);
+    assert_eq!(field(&replay_stdout, "output_sha256"), output_hash);
+    assert_eq!(fs::read(&replay_trace_path).unwrap(), first_trace);
+}
+
+#[test]
+fn cli_replay_verifies_expected_hashes_for_passing_seed() {
+    let plan = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
+    let plan_json = plan.canonical_json().unwrap();
+    let run = run_cli(&["run", "--seed", "5", "--plan-json", &plan_json]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    let run_stdout = stdout(&run);
+    let trace_hash = field(&run_stdout, "trace_sha256");
+    let output_hash = field(&run_stdout, "output_sha256");
+    let replay = run_cli(&[
+        "replay",
+        "--seed",
+        "5",
+        "--plan-json",
+        &plan_json,
+        "--expected-trace-hash",
+        &trace_hash,
+        "--expected-output-hash",
+        &output_hash,
+    ]);
+    assert!(replay.status.success(), "{}", stderr(&replay));
+    let replay_stdout = stdout(&replay);
+    assert!(replay_stdout.contains("status=passed"));
+    assert!(replay_stdout.contains("replay_match=true"));
+    assert_eq!(field(&replay_stdout, "trace_sha256"), trace_hash);
+    assert_eq!(field(&replay_stdout, "output_sha256"), output_hash);
+
+    let wrong_hash = "0".repeat(64);
+    let mismatch = run_cli(&[
+        "replay",
+        "--seed",
+        "5",
+        "--plan-json",
+        &plan_json,
+        "--expected-trace-hash",
+        &wrong_hash,
+    ]);
+    assert_eq!(mismatch.status.code(), Some(1));
+    let mismatch_stdout = stdout(&mismatch);
+    assert!(mismatch_stdout.contains("replay_match=false"));
+    assert!(mismatch_stdout.contains(&format!("expected_trace_sha256={wrong_hash}")));
+}
+
+#[test]
+fn cli_rejects_invalid_and_oversized_plans() {
+    let directory = TestDir::new("invalid-plans");
+    let invalid_path = directory.join("invalid.json");
+    fs::write(
+        &invalid_path,
+        r#"{"plan_version":1,"scenario":"protocol_pipeline","limits":{"max_steps":0,"max_virtual_time_ns":1000,"max_pending_wakes":4},"trace":{"max_records":16,"max_bytes":4096},"faults":[]}"#,
+    )
+    .unwrap();
+    let invalid = run_cli(&["validate-plan", "--plan", invalid_path.to_str().unwrap()]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(stderr(&invalid).contains("must be nonzero"));
+
+    let run_invalid = run_cli(&[
+        "run",
+        "--seed",
+        "1",
+        "--plan",
+        invalid_path.to_str().unwrap(),
+    ]);
+    assert_eq!(run_invalid.status.code(), Some(2));
+
+    let oversized_path = directory.join("oversized.json");
+    fs::write(&oversized_path, vec![b' '; MAX_PLAN_INPUT_BYTES + 1]).unwrap();
+    let oversized = run_cli(&["validate-plan", "--plan", oversized_path.to_str().unwrap()]);
+    assert_eq!(oversized.status.code(), Some(2));
+    assert!(stderr(&oversized).contains("exceeds limit"));
+
+    let unknown = run_cli(&["validate-plan", "--scenario", "unknown_scenario"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(stderr(&unknown).contains("unknown scenario"));
+
+    let malformed = run_cli(&["validate-plan", "--plan-json", "{"]);
+    assert_eq!(malformed.status.code(), Some(2));
+    assert!(stderr(&malformed).contains("plan syntax error"));
+
+    let missing_source = run_cli(&["run", "--seed", "1"]);
+    assert_eq!(missing_source.status.code(), Some(2));
+    assert!(stderr(&missing_source).contains("exactly one of"));
+}
+
+#[test]
+fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
+    let scenarios = run_cli(&["list-scenarios"]);
+    assert!(scenarios.status.success());
+    assert_eq!(stdout(&scenarios), "protocol_pipeline\n");
+    let faults = run_cli(&["list-faults"]);
+    assert!(faults.status.success());
+    assert_eq!(
+        stdout(&faults),
+        FAULT_KIND_NAMES
+            .iter()
+            .map(|name| format!("{name}\n"))
+            .collect::<String>()
+    );
+
+    let plan = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
+    let plan_json = plan.canonical_json().unwrap();
+    let config_hash = plan.config_hash().unwrap().to_hex();
+    let validate = run_cli(&["validate-plan", "--plan-json", &plan_json]);
+    assert!(validate.status.success());
+    let validate_stdout = stdout(&validate);
+    assert_eq!(field(&validate_stdout, "status"), "valid");
+    assert_eq!(field(&validate_stdout, "scenario"), "protocol_pipeline");
+    assert_eq!(field(&validate_stdout, "config_sha256"), config_hash);
+    assert_eq!(field(&validate_stdout, "faults"), "");
+
+    let json_run = run_cli(&[
+        "run",
+        "--seed",
+        "3",
+        "--scenario",
+        "protocol_pipeline",
+        "--json",
+    ]);
+    assert!(json_run.status.success(), "{}", stderr(&json_run));
+    let json_stdout = stdout(&json_run);
+    assert!(json_stdout.contains("\"status\":\"passed\""));
+    assert!(json_stdout.contains("\"seed\":3"));
+    assert!(json_stdout.contains("\"scenario\":\"protocol_pipeline\""));
+    assert!(json_stdout.contains("\"replay_command\":\"capture-sim replay --seed 3"));
+    assert!(json_stdout.contains(&format!("\"config_sha256\":\"{config_hash}\"")));
+}

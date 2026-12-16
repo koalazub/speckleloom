@@ -38,6 +38,15 @@ swift-build: swift-application-control-build swift-appkit-build
 
 swift-test: swift-application-control-test swift-appkit-test
 
+sim-test:
+    cargo nextest run -p capture-sim --locked --no-fail-fast
+
+sim-run seed="1" scenario="protocol_pipeline":
+    cargo run -p capture-sim --locked --bin capture-sim -- run --seed {{seed}} --scenario {{scenario}}
+
+sim-replay seed="1" scenario="protocol_pipeline" expected_trace_hash="" expected_output_hash="":
+    let trace = (if ($env.expected_trace_hash | is-empty) { [] } else { [--expected-trace-hash $env.expected_trace_hash] }); let output = (if ($env.expected_output_hash | is-empty) { [] } else { [--expected-output-hash $env.expected_output_hash] }); cargo run -p capture-sim --locked --bin capture-sim -- replay --seed $env.seed --scenario $env.scenario ...$trace ...$output
+
 rust-lock:
     cargo update --offline --package prophesee-gpui --package prophesee-events --package native-piezo --package native-instruments --package neuromorphic-drivers
     cargo update --package anyhow --precise 1.0.104
