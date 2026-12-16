@@ -21,7 +21,6 @@ const MAX_CUBE_TRANSFORM_STEPS: u64 = 2_000;
 const MIN_CURSOR_STEP_US: u64 = 250;
 const MAX_RASTER_PIXELS: usize = 64;
 const MAX_RASTER_EVENTS: usize = (MAX_DISPLAYED_EVENTS_PER_POLARITY as usize) * 2;
-const MAX_CONTEXT_PIXELS: usize = 2_073_600;
 const FLUSH_BATCH_EVENTS: usize = 2048;
 const AUTO_ROI_MIN_SENSOR_DIM: u32 = 64;
 const AUTO_ROI_DEFAULT_SIZE_PX: u16 = 32;
@@ -1337,7 +1336,7 @@ pub(super) struct ContextMinimap {
 impl ContextMinimap {
     fn new(geometry: DeviceGeometry) -> Option<Self> {
         let pixels = (geometry.width as usize).checked_mul(geometry.height as usize)?;
-        if pixels == 0 || pixels > MAX_CONTEXT_PIXELS {
+        if pixels == 0 || pixels as u64 > native_stream_types::RERUN_PROJECTION_MAX_PIXELS {
             return None;
         }
         Some(Self {

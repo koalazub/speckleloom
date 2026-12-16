@@ -10,7 +10,6 @@ use super::super::{DeviceGeometry, NativeEvent, NativeTrigger};
 use super::roi::SpatialRoi;
 use super::{SENSOR_MICROSECONDS, SENSOR_TIMELINE, times};
 
-const MAX_FLOW_PIXELS: usize = 2_073_600;
 const BASE_BIN_US: u64 = 1_000;
 const FALLBACK_SPAN_US: u64 = 5_000_000;
 const MAX_KINEMATIC_BINS: u64 = 60_000;
@@ -299,7 +298,11 @@ impl KinematicsEngine {
         events_total_estimate: Option<u64>,
     ) -> Result<Option<Self>, String> {
         let pixels = (geometry.width as usize).saturating_mul(geometry.height as usize);
-        if geometry.width < 4 || geometry.height < 4 || pixels == 0 || pixels > MAX_FLOW_PIXELS {
+        if geometry.width < 4
+            || geometry.height < 4
+            || pixels == 0
+            || pixels as u64 > native_stream_types::RERUN_PROJECTION_MAX_PIXELS
+        {
             return Ok(None);
         }
         let full_region = SpatialRoi::new(
