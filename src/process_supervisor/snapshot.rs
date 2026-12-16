@@ -469,8 +469,8 @@ pub fn validate_live_sensor_changes(
             let bounds = &descriptor.bounds;
             let native_threshold_representation = capabilities.model
                 == capture_protocol::wire::DeviceModel::PropheseeEvk4
-                && capabilities.driver_name == "neuromorphic_drivers"
-                && capabilities.driver_version == "0.17.0"
+                && capabilities.driver_name == configuration::NATIVE_DRIVER_NAME
+                && capabilities.driver_version == configuration::NATIVE_DRIVER_VERSION
                 && matches!(id, Id::BiasDiffOn | Id::BiasDiffOff);
             if native_threshold_representation {
                 if bounds.knowledge != ConstraintKnowledge::Known
