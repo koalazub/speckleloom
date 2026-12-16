@@ -892,11 +892,15 @@ trait Register {
         if result.len() != buffer.len() {
             return Err(Error::RegisterReadShortResponse(address));
         }
-        if result[0..16] != buffer[0..16] {
+        if result.get(0..16) != Some(&buffer[0..16]) {
             return Err(Error::RegisterReadMismatch(address));
         }
         
-        Ok(u32::from_le_bytes(result[16..20].try_into().unwrap()))
+        result
+            .get(16..20)
+            .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+            .map(u32::from_le_bytes)
+            .ok_or(Error::RegisterReadShortResponse(address))
     }
 
     fn write(&self, handle: &rusb::DeviceHandle<rusb::Context>) -> Result<(), Error> {
@@ -949,7 +953,7 @@ macro_rules! register {
             )+
         }
         $(
-            const _: () = assert!($substart < $subend);
+            const _: [(); 0] = [(); ($substart >= $subend) as usize];
         )+
         impl Register for $name {
             fn address(&self) -> u32 {

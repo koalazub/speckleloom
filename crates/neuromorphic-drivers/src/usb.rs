@@ -50,6 +50,47 @@ pub enum Error {
     #[error("ring size is smaller than or equal to transfer queue size")]
     ConfigurationSizes,
 
+    #[error(
+        "buffer length and transfer queue length must be positive and fit in the transfer API"
+    )]
+    ConfigurationBounds,
+
+    #[error("the device handle and event loop use different USB contexts")]
+    ContextMismatch,
+
+    #[error("the ring context mutex is poisoned")]
+    RingContextPoisoned,
+
+    #[error("ring state index {index} is out of bounds for length {length}")]
+    RingStateOutOfBounds { index: usize, length: usize },
+
+    #[error("buffer length {length} exceeds capacity {capacity}")]
+    BufferLengthExceedsCapacity { length: usize, capacity: usize },
+
+    #[error("transfer index {index} is out of bounds for length {length}")]
+    TransferIndexOutOfBounds { index: usize, length: usize },
+
+    #[error("transfer callback received for a {state:?} transfer")]
+    UnexpectedTransferCallback { state: TransferStatus },
+
+    #[error("unknown libusb transfer status {status}")]
+    UnknownTransferStatus { status: i32 },
+
+    #[error("invalid transfer length {actual_length} for buffer capacity {capacity}")]
+    InvalidTransferLength { actual_length: i32, capacity: usize },
+
+    #[error("a buffer view is already active")]
+    BufferViewAlreadyActive,
+
+    #[error("the USB event loop thread panicked")]
+    EventLoopPanicked,
+
+    #[error("could not spawn the USB event loop thread")]
+    EventLoopSpawn,
+
+    #[error("the USB transfer callback panicked")]
+    TransferCallbackPanicked,
+
     #[error("ring overflow")]
     Overflow,
 
@@ -143,18 +184,29 @@ pub fn assert_string_descriptor_any(
     ];
     let read = handle.read_control(request_type, request, value, index, &mut buffer, timeout)?;
     buffer.truncate(read);
-    for expected_buffer in expected_buffers {
-        if *expected_buffer == &buffer[2..] {
-            return Ok(());
+    let mut matched = false;
+    if let Some(descriptor) = buffer.get(2..) {
+        for expected_buffer in expected_buffers {
+            if *expected_buffer == descriptor {
+                matched = true;
+                break;
+            }
         }
     }
-    buffer.drain(0..2);
+    if matched {
+        return Ok(());
+    }
+    let read = if buffer.len() >= 2 {
+        buffer.split_off(2)
+    } else {
+        buffer
+    };
     Err(Error::MismatchAny {
         expected: expected_buffers
             .iter()
             .map(|expected_buffer| Vec::from(*expected_buffer))
             .collect(),
-        read: buffer,
+        read,
     })
 }
 
@@ -214,16 +266,27 @@ impl EventLoop {
         let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let thread_running = running.clone();
         let thread_context = context.clone();
+        let thread = std::thread::Builder::new()
+            .name("usb-event-loop".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    while thread_running.load(std::sync::atomic::Ordering::Acquire) {
+                        if let Err(handle_events_error) =
+                            thread_context.handle_events(Some(timeout))
+                        {
+                            flag.store_error_if_not_set(Error::from(handle_events_error));
+                        }
+                    }
+                }));
+                if outcome.is_err() {
+                    flag.store_error_if_not_set(Error::EventLoopPanicked);
+                }
+            })
+            .map_err(|_| Error::EventLoopSpawn)?;
         Ok(Self {
             context,
-            thread: Some(std::thread::spawn(move || {
-                while thread_running.load(std::sync::atomic::Ordering::Acquire) {
-                    if let Err(handle_events_error) = thread_context.handle_events(Some(timeout)) {
-                        flag.store_error_if_not_set(Error::from(handle_events_error));
-                    }
-                }
-            })),
             running,
+            thread: Some(thread),
         })
     }
 
@@ -237,16 +300,52 @@ impl Drop for EventLoop {
         self.running
             .store(false, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            thread.join().expect("event loop joined self");
+            let _ = thread.join();
         }
     }
 }
 
-enum TransferStatus {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferStatus {
     Active,
     Complete,
     Cancelling,
     Deallocated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferTransitionError {
+    Invalid,
+}
+
+impl TransferStatus {
+    fn transition_to(&mut self, next: TransferStatus) -> Result<(), TransferTransitionError> {
+        let allowed = matches!(
+            (*self, next),
+            (Self::Active, Self::Complete)
+                | (Self::Active, Self::Cancelling)
+                | (Self::Cancelling, Self::Complete)
+                | (Self::Complete, Self::Deallocated)
+        );
+        if allowed {
+            *self = next;
+            Ok(())
+        } else {
+            Err(TransferTransitionError::Invalid)
+        }
+    }
+
+    fn complete(&mut self) -> Result<(), TransferTransitionError> {
+        self.transition_to(Self::Complete)
+    }
+
+    fn cancel(&mut self) -> Result<(), TransferTransitionError> {
+        self.transition_to(Self::Cancelling)
+    }
+
+    fn deallocate(&mut self) -> Result<(), TransferTransitionError> {
+        self.transition_to(Self::Deallocated)
+    }
 }
 
 #[derive(Clone)]
@@ -256,13 +355,43 @@ pub struct WriteRange {
     pub ring_length: usize,
 }
 
+fn next_ring_index(index: usize, ring_length: usize) -> usize {
+    if ring_length == 0 {
+        return 0;
+    }
+    index.wrapping_add(1) % ring_length
+}
+
+fn previous_ring_index(index: usize, ring_length: usize) -> usize {
+    if ring_length == 0 {
+        return 0;
+    }
+    let normalized = index % ring_length;
+    if normalized == 0 {
+        ring_length - 1
+    } else {
+        normalized - 1
+    }
+}
+
+fn ring_span(start: usize, end: usize, ring_length: usize) -> Option<usize> {
+    if ring_length == 0 || start >= ring_length || end >= ring_length {
+        return None;
+    }
+    let value = end
+        .checked_add(ring_length)?
+        .checked_sub(1)?
+        .checked_sub(start)?;
+    Some(value % ring_length)
+}
+
 impl WriteRange {
     fn increment_start(&mut self) {
-        self.start = (self.start + 1) % self.ring_length;
+        self.start = next_ring_index(self.start, self.ring_length);
     }
 
     fn increment_end(&mut self) {
-        self.end = (self.end + 1) % self.ring_length;
+        self.end = next_ring_index(self.end, self.ring_length);
     }
 }
 
@@ -286,6 +415,15 @@ struct SharedRingContext {
     on_overflow: Box<dyn Fn(Overflow) + Send + Sync + 'static>,
     shared: std::sync::Mutex<RingContext>,
     shared_condvar: std::sync::Condvar,
+}
+
+fn lock_ring_context_recovering(
+    mutex: &std::sync::Mutex<RingContext>,
+) -> (std::sync::MutexGuard<'_, RingContext>, bool) {
+    match mutex.lock() {
+        Ok(guard) => (guard, false),
+        Err(poisoned) => (poisoned.into_inner(), true),
+    }
 }
 
 struct LibusbTransfer(std::ptr::NonNull<libusb1_sys::libusb_transfer>);
@@ -353,177 +491,442 @@ struct TransferContext {
     clutch: TransferClutch,
 }
 
-#[no_mangle]
-extern "system" fn usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_transfer) {
-    let system_time = std::time::SystemTime::now();
-    let now = std::time::Instant::now();
-    let mut resubmit = false;
-    {
-        let transfer = unsafe { &mut *transfer_pointer };
-        let context = transfer.user_data;
-        assert!(!context.is_null(), "context is null");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibusbTransferStatus {
+    Completed,
+    Error,
+    TimedOut,
+    Cancelled,
+    Stall,
+    NoDevice,
+    Overflow,
+    Unknown(i32),
+}
 
-        let context = unsafe { &mut *(context as *mut TransferContext) };
-        let mut error = None;
-        {
-            let mut shared = context
-                .ring
-                .shared
-                .lock()
-                .expect("ring context's lock is not poisoned");
-            match shared.transfer_statuses[context.transfer_index] {
-                TransferStatus::Active => match transfer.status {
-                    libusb1_sys::constants::LIBUSB_TRANSFER_COMPLETED
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_TIMED_OUT => {
-                        if !matches!(context.clutch, TransferClutch::Engaged) {
-                            let active_buffer = shared.write_range.start;
-                            shared.buffers[active_buffer].system_time = system_time;
-                            shared.buffers[active_buffer].instant = now;
-                            shared.buffers[active_buffer].first_after_overflow =
-                                matches!(context.clutch, TransferClutch::DisengagedFirst);
-                            shared.buffers[active_buffer].length = transfer.actual_length as usize;
-                            shared.write_range.increment_start();
-                            context.ring.shared_condvar.notify_one();
-                        }
-                        if shared.write_range.end == shared.read {
-                            if matches!(shared.clutch, Clutch::Disengaged) {
-                                shared.clutch = Clutch::Engaged;
-                                (context.ring.on_overflow)(Overflow(()));
-                            }
-                            context.clutch = TransferClutch::Engaged;
-                            transfer.buffer = shared.freewheel_buffers[context.transfer_index]
-                                .data
-                                .as_ptr();
-                            transfer.length =
-                                shared.freewheel_buffers[context.transfer_index].capacity as i32;
-                        } else {
-                            match shared.clutch {
-                                Clutch::Disengaged => {
-                                    context.clutch = TransferClutch::Disengaged;
-                                }
-                                Clutch::Engaged => {
-                                    shared.clutch = Clutch::Disengaged;
-                                    context.clutch = TransferClutch::DisengagedFirst;
-                                }
-                            }
-                            transfer.buffer = shared.buffers[shared.write_range.end].data.as_ptr();
-                            transfer.length =
-                                shared.buffers[shared.write_range.end].capacity as i32;
-                            shared.write_range.increment_end();
-                        }
-                        resubmit = true;
-                    }
-                    status @ (libusb1_sys::constants::LIBUSB_TRANSFER_ERROR
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_CANCELLED
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_STALL
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_NO_DEVICE
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_OVERFLOW) => {
-                        if !matches!(context.clutch, TransferClutch::Engaged) {
-                            let active_buffer = shared.write_range.start;
-                            shared.buffers[active_buffer].system_time = system_time;
-                            shared.buffers[active_buffer].instant = now;
-                            shared.buffers[active_buffer].length = transfer.actual_length as usize;
-                            shared.write_range.increment_start();
-                            context.ring.shared_condvar.notify_one();
-                        }
-
-                        shared.clutch = Clutch::Engaged;
-                        context.clutch = TransferClutch::Disengaged;
-                        shared.transfer_statuses[context.transfer_index] = TransferStatus::Complete;
-                        error = Some(
-                            match status {
-                                libusb1_sys::constants::LIBUSB_TRANSFER_ERROR
-                                | libusb1_sys::constants::LIBUSB_TRANSFER_CANCELLED => {
-                                    rusb::Error::Io
-                                }
-                                libusb1_sys::constants::LIBUSB_TRANSFER_STALL => rusb::Error::Pipe,
-                                libusb1_sys::constants::LIBUSB_TRANSFER_NO_DEVICE => {
-                                    rusb::Error::NoDevice
-                                }
-                                libusb1_sys::constants::LIBUSB_TRANSFER_OVERFLOW => {
-                                    rusb::Error::Overflow
-                                }
-                                _ => rusb::Error::Other,
-                            }
-                            .into(),
-                        );
-                    }
-                    unknown_transfer_status => {
-                        panic!("unknown transfer status {unknown_transfer_status}")
-                    }
-                },
-                TransferStatus::Cancelling => match transfer.status {
-                    libusb1_sys::constants::LIBUSB_TRANSFER_COMPLETED
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_TIMED_OUT
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_ERROR
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_CANCELLED
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_STALL
-                    | libusb1_sys::constants::LIBUSB_TRANSFER_NO_DEVICE => {
-                        if !matches!(context.clutch, TransferClutch::Engaged) {
-                            let active_buffer = shared.write_range.start;
-                            shared.buffers[active_buffer].system_time = system_time;
-                            shared.buffers[active_buffer].instant = now;
-                            shared.buffers[active_buffer].length = transfer.actual_length as usize;
-                            shared.write_range.increment_start();
-                            context.ring.shared_condvar.notify_one();
-                        }
-
-                        shared.clutch = Clutch::Engaged;
-                        context.clutch = TransferClutch::Disengaged;
-                        shared.transfer_statuses[context.transfer_index] = TransferStatus::Complete;
-                    }
-                    unknown_transfer_status => {
-                        panic!("unknown transfer status {unknown_transfer_status}")
-                    }
-                },
-                TransferStatus::Complete => {
-                    panic!("callback called for a transfer marked as complete")
-                }
-                TransferStatus::Deallocated => {
-                    panic!("callback called for a transfer marked as deallocated")
-                }
-            }
-        }
-        if let Some(error) = error {
-            (context.ring.on_error)(error);
+impl LibusbTransferStatus {
+    fn from_raw(status: i32) -> Self {
+        match status {
+            libusb1_sys::constants::LIBUSB_TRANSFER_COMPLETED => Self::Completed,
+            libusb1_sys::constants::LIBUSB_TRANSFER_ERROR => Self::Error,
+            libusb1_sys::constants::LIBUSB_TRANSFER_TIMED_OUT => Self::TimedOut,
+            libusb1_sys::constants::LIBUSB_TRANSFER_CANCELLED => Self::Cancelled,
+            libusb1_sys::constants::LIBUSB_TRANSFER_STALL => Self::Stall,
+            libusb1_sys::constants::LIBUSB_TRANSFER_NO_DEVICE => Self::NoDevice,
+            libusb1_sys::constants::LIBUSB_TRANSFER_OVERFLOW => Self::Overflow,
+            other => Self::Unknown(other),
         }
     }
-    if resubmit {
-        match unsafe { libusb1_sys::libusb_submit_transfer(transfer_pointer) } {
-            0 => (),
-            submit_transfer_status => {
-                let transfer = unsafe { &mut *transfer_pointer };
-                transfer.flags = 0;
-                let context = transfer.user_data;
-                assert!(!context.is_null(), "context is null");
 
-                let context = unsafe { &mut *(context as *mut TransferContext) };
-                (context.ring.on_error)(
-                    match submit_transfer_status {
-                        libusb1_sys::constants::LIBUSB_ERROR_IO => rusb::Error::Io,
-                        libusb1_sys::constants::LIBUSB_ERROR_INVALID_PARAM => {
-                            rusb::Error::InvalidParam
-                        }
-                        libusb1_sys::constants::LIBUSB_ERROR_ACCESS => rusb::Error::Access,
-                        libusb1_sys::constants::LIBUSB_ERROR_NO_DEVICE => rusb::Error::NoDevice,
-                        libusb1_sys::constants::LIBUSB_ERROR_NOT_FOUND => rusb::Error::NotFound,
-                        libusb1_sys::constants::LIBUSB_ERROR_BUSY => rusb::Error::Busy,
-                        libusb1_sys::constants::LIBUSB_ERROR_TIMEOUT => rusb::Error::Timeout,
-                        libusb1_sys::constants::LIBUSB_ERROR_OVERFLOW => rusb::Error::Overflow,
-                        libusb1_sys::constants::LIBUSB_ERROR_PIPE => rusb::Error::Pipe,
-                        libusb1_sys::constants::LIBUSB_ERROR_INTERRUPTED => {
-                            rusb::Error::Interrupted
-                        }
-                        libusb1_sys::constants::LIBUSB_ERROR_NO_MEM => rusb::Error::NoMem,
-                        libusb1_sys::constants::LIBUSB_ERROR_NOT_SUPPORTED => {
-                            rusb::Error::NotSupported
-                        }
-                        _ => rusb::Error::Other,
-                    }
-                    .into(),
-                );
-            }
+    fn terminating_error(self) -> rusb::Error {
+        match self {
+            Self::Error | Self::Cancelled => rusb::Error::Io,
+            Self::Stall => rusb::Error::Pipe,
+            Self::NoDevice => rusb::Error::NoDevice,
+            Self::Overflow => rusb::Error::Overflow,
+            Self::Completed | Self::TimedOut | Self::Unknown(_) => rusb::Error::Other,
         }
+    }
+}
+
+struct TransferCallbackOutcome {
+    resubmit: bool,
+    error: Option<Error>,
+    overflow: bool,
+}
+
+impl TransferCallbackOutcome {
+    fn completed(resubmit: bool, overflow: bool) -> Self {
+        Self {
+            resubmit,
+            error: None,
+            overflow,
+        }
+    }
+
+    fn aborted(error: Error) -> Self {
+        Self {
+            resubmit: false,
+            error: Some(error),
+            overflow: false,
+        }
+    }
+}
+
+fn validate_transfer_length(actual_length: i32, capacity: usize) -> Result<usize, Error> {
+    if actual_length < 0 {
+        return Err(Error::InvalidTransferLength {
+            actual_length,
+            capacity,
+        });
+    }
+    let length = actual_length as usize;
+    if length > capacity {
+        return Err(Error::InvalidTransferLength {
+            actual_length,
+            capacity,
+        });
+    }
+    Ok(length)
+}
+
+fn mark_transfer_complete(shared: &mut RingContext, index: usize) {
+    if let Some(status) = shared.transfer_statuses.get_mut(index) {
+        let _ = status.complete();
+    }
+}
+
+fn engage_clutch_and_complete(
+    shared: &mut RingContext,
+    transfer_index: usize,
+    clutch: &mut TransferClutch,
+) {
+    shared.clutch = Clutch::Engaged;
+    *clutch = TransferClutch::Disengaged;
+    mark_transfer_complete(shared, transfer_index);
+}
+
+fn record_active_buffer(
+    shared: &mut RingContext,
+    transfer: &libusb1_sys::libusb_transfer,
+    system_time: std::time::SystemTime,
+    now: std::time::Instant,
+    first_after_overflow: bool,
+) -> Result<(), Error> {
+    let active_buffer = shared.write_range.start;
+    let Some(buffer) = shared.buffers.get_mut(active_buffer) else {
+        return Err(Error::RingStateOutOfBounds {
+            index: active_buffer,
+            length: shared.buffers.len(),
+        });
+    };
+    let length = validate_transfer_length(transfer.actual_length, buffer.capacity)?;
+    buffer.system_time = system_time;
+    buffer.instant = now;
+    buffer.first_after_overflow = first_after_overflow;
+    buffer.length = length;
+    shared.write_range.increment_start();
+    Ok(())
+}
+
+fn process_transfer_callback(
+    transfer: &mut libusb1_sys::libusb_transfer,
+    context: &mut TransferContext,
+    system_time: std::time::SystemTime,
+    now: std::time::Instant,
+) -> TransferCallbackOutcome {
+    let transfer_index = context.transfer_index;
+    let (mut shared, poisoned) = lock_ring_context_recovering(&context.ring.shared);
+    if poisoned {
+        mark_transfer_complete(&mut shared, transfer_index);
+        return TransferCallbackOutcome::aborted(Error::RingContextPoisoned);
+    }
+    let Some(current_status) = shared.transfer_statuses.get(transfer_index).copied() else {
+        return TransferCallbackOutcome::aborted(Error::TransferIndexOutOfBounds {
+            index: transfer_index,
+            length: shared.transfer_statuses.len(),
+        });
+    };
+    let transfer_status = LibusbTransferStatus::from_raw(transfer.status);
+    match current_status {
+        TransferStatus::Active => match transfer_status {
+            LibusbTransferStatus::Completed | LibusbTransferStatus::TimedOut => {
+                let mut record_error = None;
+                if !matches!(context.clutch, TransferClutch::Engaged) {
+                    let first_after_overflow =
+                        matches!(context.clutch, TransferClutch::DisengagedFirst);
+                    match record_active_buffer(
+                        &mut shared,
+                        transfer,
+                        system_time,
+                        now,
+                        first_after_overflow,
+                    ) {
+                        Ok(()) => context.ring.shared_condvar.notify_one(),
+                        Err(error) => record_error = Some(error),
+                    }
+                }
+                if let Some(error) = record_error {
+                    engage_clutch_and_complete(&mut shared, transfer_index, &mut context.clutch);
+                    return TransferCallbackOutcome::aborted(error);
+                }
+                let mut overflow = false;
+                if shared.write_range.end == shared.read {
+                    if matches!(shared.clutch, Clutch::Disengaged) {
+                        shared.clutch = Clutch::Engaged;
+                        overflow = true;
+                    }
+                    context.clutch = TransferClutch::Engaged;
+                    let Some(freewheel_buffer) = shared.freewheel_buffers.get(transfer_index)
+                    else {
+                        let length = shared.freewheel_buffers.len();
+                        engage_clutch_and_complete(
+                            &mut shared,
+                            transfer_index,
+                            &mut context.clutch,
+                        );
+                        return TransferCallbackOutcome::aborted(Error::RingStateOutOfBounds {
+                            index: transfer_index,
+                            length,
+                        });
+                    };
+                    let Ok(length) = i32::try_from(freewheel_buffer.capacity) else {
+                        engage_clutch_and_complete(
+                            &mut shared,
+                            transfer_index,
+                            &mut context.clutch,
+                        );
+                        return TransferCallbackOutcome::aborted(Error::ConfigurationBounds);
+                    };
+                    transfer.buffer = freewheel_buffer.data.as_ptr();
+                    transfer.length = length;
+                } else {
+                    match shared.clutch {
+                        Clutch::Disengaged => {
+                            context.clutch = TransferClutch::Disengaged;
+                        }
+                        Clutch::Engaged => {
+                            shared.clutch = Clutch::Disengaged;
+                            context.clutch = TransferClutch::DisengagedFirst;
+                        }
+                    }
+                    let write_index = shared.write_range.end;
+                    let Some(buffer) = shared.buffers.get(write_index) else {
+                        let length = shared.buffers.len();
+                        engage_clutch_and_complete(
+                            &mut shared,
+                            transfer_index,
+                            &mut context.clutch,
+                        );
+                        return TransferCallbackOutcome::aborted(Error::RingStateOutOfBounds {
+                            index: write_index,
+                            length,
+                        });
+                    };
+                    let Ok(length) = i32::try_from(buffer.capacity) else {
+                        engage_clutch_and_complete(
+                            &mut shared,
+                            transfer_index,
+                            &mut context.clutch,
+                        );
+                        return TransferCallbackOutcome::aborted(Error::ConfigurationBounds);
+                    };
+                    transfer.buffer = buffer.data.as_ptr();
+                    transfer.length = length;
+                    shared.write_range.increment_end();
+                }
+                TransferCallbackOutcome::completed(true, overflow)
+            }
+            LibusbTransferStatus::Error
+            | LibusbTransferStatus::Cancelled
+            | LibusbTransferStatus::Stall
+            | LibusbTransferStatus::NoDevice
+            | LibusbTransferStatus::Overflow => {
+                let mut record_error = None;
+                if !matches!(context.clutch, TransferClutch::Engaged) {
+                    let first_after_overflow = shared
+                        .buffers
+                        .get(shared.write_range.start)
+                        .map(|buffer| buffer.first_after_overflow)
+                        .unwrap_or(false);
+                    match record_active_buffer(
+                        &mut shared,
+                        transfer,
+                        system_time,
+                        now,
+                        first_after_overflow,
+                    ) {
+                        Ok(()) => context.ring.shared_condvar.notify_one(),
+                        Err(error) => record_error = Some(error),
+                    }
+                }
+                engage_clutch_and_complete(&mut shared, transfer_index, &mut context.clutch);
+                match record_error {
+                    Some(error) => TransferCallbackOutcome::aborted(error),
+                    None => TransferCallbackOutcome::aborted(Error::from(
+                        transfer_status.terminating_error(),
+                    )),
+                }
+            }
+            LibusbTransferStatus::Unknown(status) => {
+                engage_clutch_and_complete(&mut shared, transfer_index, &mut context.clutch);
+                TransferCallbackOutcome::aborted(Error::UnknownTransferStatus { status })
+            }
+        },
+        TransferStatus::Cancelling => match transfer_status {
+            LibusbTransferStatus::Completed
+            | LibusbTransferStatus::TimedOut
+            | LibusbTransferStatus::Error
+            | LibusbTransferStatus::Cancelled
+            | LibusbTransferStatus::Stall
+            | LibusbTransferStatus::NoDevice
+            | LibusbTransferStatus::Overflow => {
+                let mut record_error = None;
+                if !matches!(context.clutch, TransferClutch::Engaged) {
+                    let first_after_overflow = shared
+                        .buffers
+                        .get(shared.write_range.start)
+                        .map(|buffer| buffer.first_after_overflow)
+                        .unwrap_or(false);
+                    match record_active_buffer(
+                        &mut shared,
+                        transfer,
+                        system_time,
+                        now,
+                        first_after_overflow,
+                    ) {
+                        Ok(()) => context.ring.shared_condvar.notify_one(),
+                        Err(error) => record_error = Some(error),
+                    }
+                }
+                engage_clutch_and_complete(&mut shared, transfer_index, &mut context.clutch);
+                match record_error {
+                    Some(error) => TransferCallbackOutcome::aborted(error),
+                    None => TransferCallbackOutcome::completed(false, false),
+                }
+            }
+            LibusbTransferStatus::Unknown(status) => {
+                engage_clutch_and_complete(&mut shared, transfer_index, &mut context.clutch);
+                TransferCallbackOutcome::aborted(Error::UnknownTransferStatus { status })
+            }
+        },
+        TransferStatus::Complete | TransferStatus::Deallocated => {
+            TransferCallbackOutcome::aborted(Error::UnexpectedTransferCallback {
+                state: current_status,
+            })
+        }
+    }
+}
+
+fn mark_transfer_complete_after_submit_failure(context: &TransferContext) {
+    let (mut shared, _) = lock_ring_context_recovering(&context.ring.shared);
+    mark_transfer_complete(&mut shared, context.transfer_index);
+}
+
+fn rusb_error_from_libusb_status(status: i32) -> rusb::Error {
+    match status {
+        libusb1_sys::constants::LIBUSB_ERROR_IO => rusb::Error::Io,
+        libusb1_sys::constants::LIBUSB_ERROR_INVALID_PARAM => rusb::Error::InvalidParam,
+        libusb1_sys::constants::LIBUSB_ERROR_ACCESS => rusb::Error::Access,
+        libusb1_sys::constants::LIBUSB_ERROR_NO_DEVICE => rusb::Error::NoDevice,
+        libusb1_sys::constants::LIBUSB_ERROR_NOT_FOUND => rusb::Error::NotFound,
+        libusb1_sys::constants::LIBUSB_ERROR_BUSY => rusb::Error::Busy,
+        libusb1_sys::constants::LIBUSB_ERROR_TIMEOUT => rusb::Error::Timeout,
+        libusb1_sys::constants::LIBUSB_ERROR_OVERFLOW => rusb::Error::Overflow,
+        libusb1_sys::constants::LIBUSB_ERROR_PIPE => rusb::Error::Pipe,
+        libusb1_sys::constants::LIBUSB_ERROR_INTERRUPTED => rusb::Error::Interrupted,
+        libusb1_sys::constants::LIBUSB_ERROR_NO_MEM => rusb::Error::NoMem,
+        libusb1_sys::constants::LIBUSB_ERROR_NOT_SUPPORTED => rusb::Error::NotSupported,
+        _ => rusb::Error::Other,
+    }
+}
+
+fn handle_usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_transfer) {
+    if transfer_pointer.is_null() {
+        return;
+    }
+    let context_pointer = unsafe { (*transfer_pointer).user_data } as *mut TransferContext;
+    if context_pointer.is_null() {
+        return;
+    }
+    let context = unsafe { &mut *context_pointer };
+    let system_time = std::time::SystemTime::now();
+    let now = std::time::Instant::now();
+    let outcome = {
+        let transfer = unsafe { &mut *transfer_pointer };
+        process_transfer_callback(transfer, context, system_time, now)
+    };
+    let TransferCallbackOutcome {
+        resubmit,
+        error,
+        overflow,
+    } = outcome;
+    if overflow {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (context.ring.on_overflow)(Overflow(()));
+        }));
+    }
+    if let Some(error) = error {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (context.ring.on_error)(error);
+        }));
+    }
+    if resubmit {
+        let submit_status = unsafe { libusb1_sys::libusb_submit_transfer(transfer_pointer) };
+        if submit_status != 0 {
+            unsafe {
+                (*transfer_pointer).flags = 0;
+            }
+            mark_transfer_complete_after_submit_failure(context);
+            let error = Error::from(rusb_error_from_libusb_status(submit_status));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (context.ring.on_error)(error);
+            }));
+        }
+    }
+}
+
+fn handle_usb_transfer_callback_panic(transfer_pointer: *mut libusb1_sys::libusb_transfer) {
+    if transfer_pointer.is_null() {
+        return;
+    }
+    let transfer = unsafe { &*transfer_pointer };
+    let context_pointer = transfer.user_data as *mut TransferContext;
+    if context_pointer.is_null() {
+        return;
+    }
+    let context = unsafe { &*context_pointer };
+    mark_transfer_complete_after_submit_failure(context);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (context.ring.on_error)(Error::TransferCallbackPanicked);
+    }));
+}
+
+#[no_mangle]
+extern "system" fn usb_transfer_callback(transfer_pointer: *mut libusb1_sys::libusb_transfer) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_usb_transfer_callback(transfer_pointer);
+    }));
+    if outcome.is_err() {
+        handle_usb_transfer_callback_panic(transfer_pointer);
+    }
+}
+
+fn free_buffer_data(handle_raw: *mut libusb1_sys::libusb_device_handle, buffer: &Buffer) {
+    if buffer.dma {
+        unsafe {
+            libusb_dev_mem_free(
+                handle_raw,
+                buffer.data.as_ptr() as *mut libc::c_uchar,
+                buffer.capacity as libc::ssize_t,
+            );
+        }
+    } else if let Ok(layout) = std::alloc::Layout::from_size_align(buffer.capacity, 1) {
+        unsafe {
+            std::alloc::dealloc(buffer.data.as_ptr(), layout);
+        }
+    }
+}
+
+fn free_buffers(
+    handle_raw: *mut libusb1_sys::libusb_device_handle,
+    buffers: &[Buffer],
+    freewheel_buffers: &[Buffer],
+) {
+    for buffer in buffers {
+        free_buffer_data(handle_raw, buffer);
+    }
+    for buffer in freewheel_buffers {
+        free_buffer_data(handle_raw, buffer);
+    }
+}
+
+fn free_libusb_transfer(transfer: &mut LibusbTransfer) {
+    unsafe {
+        let context = transfer.as_mut().user_data as *mut TransferContext;
+        if !context.is_null() {
+            drop(Box::from_raw(context));
+        }
+        libusb1_sys::libusb_free_transfer(transfer.as_ptr());
     }
 }
 
@@ -540,18 +943,30 @@ impl Ring {
         OnError: Fn(Error) + Send + Sync + 'static,
         OnOverflow: Fn(Overflow) + Send + Sync + 'static,
     {
-        assert!(
-            handle.context() == event_loop.context(),
-            "handle and event_loop must have the same context"
-        );
+        if handle.context() != event_loop.context() {
+            return Err(Error::ContextMismatch);
+        }
         if configuration.ring_length <= configuration.transfer_queue_length {
             return Err(Error::ConfigurationSizes);
         }
+        if configuration.transfer_queue_length == 0
+            || configuration.buffer_length == 0
+            || configuration.buffer_length > i32::MAX as usize
+            || configuration
+                .ring_length
+                .checked_add(configuration.transfer_queue_length)
+                .is_none()
+        {
+            return Err(Error::ConfigurationBounds);
+        }
+        let total_buffers = configuration.ring_length + configuration.transfer_queue_length;
+        let layout = std::alloc::Layout::from_size_align(configuration.buffer_length, 1)
+            .map_err(|_| Error::ConfigurationBounds)?;
         let mut buffers = Vec::new();
         buffers.reserve_exact(configuration.ring_length);
         let mut freewheel_buffers = Vec::new();
         freewheel_buffers.reserve_exact(configuration.transfer_queue_length);
-        for index in 0..configuration.ring_length + configuration.transfer_queue_length {
+        for index in 0..total_buffers {
             let dma_buffer = if configuration.allow_dma {
                 unsafe {
                     libusb_dev_mem_alloc(
@@ -562,45 +977,29 @@ impl Ring {
             } else {
                 std::ptr::null_mut()
             };
-            if dma_buffer.is_null() {
-                (if index < configuration.ring_length {
-                    &mut buffers
-                } else {
-                    &mut freewheel_buffers
-                })
-                .push(Buffer {
-                    system_time: std::time::SystemTime::now(),
-                    instant: std::time::Instant::now(),
-                    first_after_overflow: false,
-                    data: BufferData(
-                        std::ptr::NonNull::new(unsafe {
-                            std::alloc::alloc(std::alloc::Layout::from_size_align_unchecked(
-                                configuration.buffer_length,
-                                1,
-                            ))
-                        })
-                        .ok_or(rusb::Error::NoMem)?,
-                    ),
-                    length: 0,
-                    capacity: configuration.buffer_length,
-                    dma: false,
-                });
+            let (data, dma) = if let Some(data) = std::ptr::NonNull::new(dma_buffer) {
+                (data, true)
             } else {
-                (if index < configuration.ring_length {
-                    &mut buffers
-                } else {
-                    &mut freewheel_buffers
-                })
-                .push(Buffer {
-                    system_time: std::time::SystemTime::now(),
-                    instant: std::time::Instant::now(),
-                    first_after_overflow: false,
-
-                    data: BufferData(unsafe { std::ptr::NonNull::new_unchecked(dma_buffer) }),
-                    length: 0,
-                    capacity: configuration.buffer_length,
-                    dma: true,
-                });
+                let allocation = unsafe { std::alloc::alloc(layout) };
+                let Some(data) = std::ptr::NonNull::new(allocation) else {
+                    free_buffers(handle.as_raw(), &buffers, &freewheel_buffers);
+                    return Err(rusb::Error::NoMem.into());
+                };
+                (data, false)
+            };
+            let buffer = Buffer {
+                system_time: std::time::SystemTime::now(),
+                instant: std::time::Instant::now(),
+                first_after_overflow: false,
+                data: BufferData(data),
+                length: 0,
+                capacity: configuration.buffer_length,
+                dma,
+            };
+            if index < configuration.ring_length {
+                buffers.push(buffer);
+            } else {
+                freewheel_buffers.push(buffer);
             }
         }
         let mut transfer_statuses = Vec::new();
@@ -627,116 +1026,119 @@ impl Ring {
         });
         let mut transfers: Vec<LibusbTransfer> = Vec::new();
         transfers.reserve_exact(configuration.transfer_queue_length);
-        {
-            let shared = context
-                .shared
-                .lock()
-                .expect("ring context's lock is not poisoned");
-            for index in 0..configuration.transfer_queue_length {
-                let mut transfer = match std::ptr::NonNull::new(unsafe {
-                    libusb1_sys::libusb_alloc_transfer(0)
-                }) {
+        let (shared, _) = lock_ring_context_recovering(&context.shared);
+        for index in 0..configuration.transfer_queue_length {
+            let mut transfer =
+                match std::ptr::NonNull::new(unsafe { libusb1_sys::libusb_alloc_transfer(0) }) {
                     Some(transfer) => LibusbTransfer(transfer),
                     None => {
-                        for transfer in transfers.iter_mut().take(index) {
-                            unsafe {
-                                let _ = Box::from_raw(
-                                    (transfer.as_mut()).user_data as *mut TransferContext,
-                                );
-                            };
-
-                            unsafe { libusb1_sys::libusb_free_transfer(transfer.as_ptr()) };
+                        for transfer in transfers.iter_mut() {
+                            free_libusb_transfer(transfer);
                         }
+                        free_buffers(handle.as_raw(), &shared.buffers, &shared.freewheel_buffers);
                         return Err(rusb::Error::NoMem.into());
                     }
                 };
-                let transfer_context = Box::new(TransferContext {
-                    ring: context.clone(),
-                    transfer_index: index,
-                    clutch: TransferClutch::Disengaged,
+            let transfer_context = Box::new(TransferContext {
+                ring: context.clone(),
+                transfer_index: index,
+                clutch: TransferClutch::Disengaged,
+            });
+            let transfer_context_pointer = Box::into_raw(transfer_context);
+            let Some(buffer) = shared.buffers.get(index) else {
+                unsafe {
+                    drop(Box::from_raw(transfer_context_pointer));
+                }
+                free_libusb_transfer(&mut transfer);
+                for transfer in transfers.iter_mut() {
+                    free_libusb_transfer(transfer);
+                }
+                free_buffers(handle.as_raw(), &shared.buffers, &shared.freewheel_buffers);
+                return Err(Error::RingStateOutOfBounds {
+                    index,
+                    length: shared.buffers.len(),
                 });
-                let transfer_context_pointer = Box::into_raw(transfer_context);
-                match transfer_type {
-                    TransferType::Control(timeout) => unsafe {
-                        libusb1_sys::libusb_fill_control_transfer(
-                            transfer.as_ptr(),
-                            handle.as_raw(),
-                            shared.buffers[index].data.as_ptr(),
-                            usb_transfer_callback,
-                            transfer_context_pointer as *mut libc::c_void,
-                            timeout.as_millis() as libc::c_uint,
-                        )
-                    },
+            };
+            match transfer_type {
+                TransferType::Control(timeout) => unsafe {
+                    libusb1_sys::libusb_fill_control_transfer(
+                        transfer.as_ptr(),
+                        handle.as_raw(),
+                        buffer.data.as_ptr(),
+                        usb_transfer_callback,
+                        transfer_context_pointer as *mut libc::c_void,
+                        timeout.as_millis() as libc::c_uint,
+                    )
+                },
 
-                    TransferType::Isochronous {
+                TransferType::Isochronous {
+                    endpoint,
+                    packets,
+                    timeout,
+                } => unsafe {
+                    libusb1_sys::libusb_fill_iso_transfer(
+                        transfer.as_ptr(),
+                        handle.as_raw(),
                         endpoint,
-                        packets,
-                        timeout,
-                    } => unsafe {
-                        libusb1_sys::libusb_fill_iso_transfer(
-                            transfer.as_ptr(),
-                            handle.as_raw(),
-                            endpoint,
-                            shared.buffers[index].data.as_ptr(),
-                            shared.buffers[index].capacity as libc::c_int,
-                            packets as libc::c_int,
-                            usb_transfer_callback,
-                            transfer_context_pointer as *mut libc::c_void,
-                            timeout.as_millis() as libc::c_uint,
-                        )
-                    },
+                        buffer.data.as_ptr(),
+                        buffer.capacity as libc::c_int,
+                        packets as libc::c_int,
+                        usb_transfer_callback,
+                        transfer_context_pointer as *mut libc::c_void,
+                        timeout.as_millis() as libc::c_uint,
+                    )
+                },
 
-                    TransferType::Bulk { endpoint, timeout } => unsafe {
-                        libusb1_sys::libusb_fill_bulk_transfer(
-                            transfer.as_ptr(),
-                            handle.as_raw(),
-                            endpoint,
-                            shared.buffers[index].data.as_ptr(),
-                            shared.buffers[index].capacity as libc::c_int,
-                            usb_transfer_callback,
-                            transfer_context_pointer as *mut libc::c_void,
-                            timeout.as_millis() as libc::c_uint,
-                        )
-                    },
+                TransferType::Bulk { endpoint, timeout } => unsafe {
+                    libusb1_sys::libusb_fill_bulk_transfer(
+                        transfer.as_ptr(),
+                        handle.as_raw(),
+                        endpoint,
+                        buffer.data.as_ptr(),
+                        buffer.capacity as libc::c_int,
+                        usb_transfer_callback,
+                        transfer_context_pointer as *mut libc::c_void,
+                        timeout.as_millis() as libc::c_uint,
+                    )
+                },
 
-                    TransferType::Interrupt { endpoint, timeout } => unsafe {
-                        libusb1_sys::libusb_fill_interrupt_transfer(
-                            transfer.as_ptr(),
-                            handle.as_raw(),
-                            endpoint,
-                            shared.buffers[index].data.as_ptr(),
-                            shared.buffers[index].capacity as libc::c_int,
-                            usb_transfer_callback,
-                            transfer_context_pointer as *mut libc::c_void,
-                            timeout.as_millis() as libc::c_uint,
-                        )
-                    },
+                TransferType::Interrupt { endpoint, timeout } => unsafe {
+                    libusb1_sys::libusb_fill_interrupt_transfer(
+                        transfer.as_ptr(),
+                        handle.as_raw(),
+                        endpoint,
+                        buffer.data.as_ptr(),
+                        buffer.capacity as libc::c_int,
+                        usb_transfer_callback,
+                        transfer_context_pointer as *mut libc::c_void,
+                        timeout.as_millis() as libc::c_uint,
+                    )
+                },
 
-                    TransferType::BulkStream {
+                TransferType::BulkStream {
+                    endpoint,
+                    stream_id,
+                    timeout,
+                } => unsafe {
+                    libusb1_sys::libusb_fill_bulk_stream_transfer(
+                        transfer.as_ptr(),
+                        handle.as_raw(),
                         endpoint,
                         stream_id,
-                        timeout,
-                    } => unsafe {
-                        libusb1_sys::libusb_fill_bulk_stream_transfer(
-                            transfer.as_ptr(),
-                            handle.as_raw(),
-                            endpoint,
-                            stream_id,
-                            shared.buffers[index].data.as_ptr(),
-                            shared.buffers[index].capacity as libc::c_int,
-                            usb_transfer_callback,
-                            transfer_context_pointer as *mut libc::c_void,
-                            timeout.as_millis() as libc::c_uint,
-                        )
-                    },
-                }
-
-                unsafe {
-                    transfer.as_mut().flags = 0;
-                }
-                transfers.push(transfer);
+                        buffer.data.as_ptr(),
+                        buffer.capacity as libc::c_int,
+                        usb_transfer_callback,
+                        transfer_context_pointer as *mut libc::c_void,
+                        timeout.as_millis() as libc::c_uint,
+                    )
+                },
             }
+            unsafe {
+                transfer.as_mut().flags = 0;
+            }
+            transfers.push(transfer);
         }
+        drop(shared);
         let result = Self {
             transfers,
             handle,
@@ -749,37 +1151,14 @@ impl Ring {
                 0 => (),
                 submit_transfer_status => {
                     {
-                        let mut shared = result
-                            .context
-                            .shared
-                            .lock()
-                            .expect("ring context's lock is not poisoned");
+                        let (mut shared, _) = lock_ring_context_recovering(&result.context.shared);
                         for rest_index in index..result.transfers.len() {
-                            shared.transfer_statuses[rest_index] = TransferStatus::Complete;
+                            if let Some(status) = shared.transfer_statuses.get_mut(rest_index) {
+                                let _ = status.complete();
+                            }
                         }
                     }
-                    return Err(match submit_transfer_status {
-                        libusb1_sys::constants::LIBUSB_ERROR_IO => rusb::Error::Io,
-                        libusb1_sys::constants::LIBUSB_ERROR_INVALID_PARAM => {
-                            rusb::Error::InvalidParam
-                        }
-                        libusb1_sys::constants::LIBUSB_ERROR_ACCESS => rusb::Error::Access,
-                        libusb1_sys::constants::LIBUSB_ERROR_NO_DEVICE => rusb::Error::NoDevice,
-                        libusb1_sys::constants::LIBUSB_ERROR_NOT_FOUND => rusb::Error::NotFound,
-                        libusb1_sys::constants::LIBUSB_ERROR_BUSY => rusb::Error::Busy,
-                        libusb1_sys::constants::LIBUSB_ERROR_TIMEOUT => rusb::Error::Timeout,
-                        libusb1_sys::constants::LIBUSB_ERROR_OVERFLOW => rusb::Error::Overflow,
-                        libusb1_sys::constants::LIBUSB_ERROR_PIPE => rusb::Error::Pipe,
-                        libusb1_sys::constants::LIBUSB_ERROR_INTERRUPTED => {
-                            rusb::Error::Interrupted
-                        }
-                        libusb1_sys::constants::LIBUSB_ERROR_NO_MEM => rusb::Error::NoMem,
-                        libusb1_sys::constants::LIBUSB_ERROR_NOT_SUPPORTED => {
-                            rusb::Error::NotSupported
-                        }
-                        _ => rusb::Error::Other,
-                    }
-                    .into());
+                    return Err(rusb_error_from_libusb_status(submit_transfer_status).into());
                 }
             }
         }
@@ -800,8 +1179,12 @@ pub struct BufferView<'a> {
 
 impl BufferView<'_> {
     pub fn backlog(&self) -> usize {
-        let result = (self.write_range.start + self.write_range.ring_length - 1 - self.read)
-            % self.write_range.ring_length;
+        let result = ring_span(
+            self.read,
+            self.write_range.start,
+            self.write_range.ring_length,
+        )
+        .unwrap_or(0);
         if matches!(self.clutch, Clutch::Engaged) && result == 0 {
             self.write_range.ring_length
         } else {
@@ -821,89 +1204,154 @@ impl Drop for BufferView<'_> {
     }
 }
 
+struct NextBuffer {
+    system_time: std::time::SystemTime,
+    instant: std::time::Instant,
+    first_after_overflow: bool,
+    data: *mut u8,
+    length: usize,
+    read: usize,
+    write_range: WriteRange,
+    clutch: Clutch,
+}
+
+fn next_buffer(
+    context: &SharedRingContext,
+    start: std::time::Instant,
+    duration: &std::time::Duration,
+) -> Result<Option<NextBuffer>, Error> {
+    let (mut shared, poisoned) = lock_ring_context_recovering(&context.shared);
+    if poisoned {
+        return Err(Error::RingContextPoisoned);
+    }
+    loop {
+        let ring_length = shared.buffers.len();
+        if ring_length == 0 || shared.transfer_statuses.is_empty() {
+            return Err(Error::RingStateOutOfBounds {
+                index: 0,
+                length: ring_length,
+            });
+        }
+        shared.read = next_ring_index(shared.read, ring_length);
+        loop {
+            let backlog = ring_span(shared.read, shared.write_range.end, ring_length).ok_or(
+                Error::RingStateOutOfBounds {
+                    index: shared.read,
+                    length: ring_length,
+                },
+            )?;
+            if backlog >= shared.transfer_statuses.len() {
+                break;
+            }
+            let elapsed = start.elapsed();
+            if &elapsed >= duration {
+                shared.read = previous_ring_index(shared.read, ring_length);
+                return Ok(None);
+            }
+            let remaining = duration.saturating_sub(elapsed);
+            shared = match context.shared_condvar.wait_timeout(shared, remaining) {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => {
+                    let (guard, _) = poisoned.into_inner();
+                    drop(guard);
+                    return Err(Error::RingContextPoisoned);
+                }
+            };
+        }
+        let Some(buffer) = shared.buffers.get(shared.read) else {
+            return Err(Error::RingStateOutOfBounds {
+                index: shared.read,
+                length: ring_length,
+            });
+        };
+        if buffer.length > buffer.capacity {
+            return Err(Error::BufferLengthExceedsCapacity {
+                length: buffer.length,
+                capacity: buffer.capacity,
+            });
+        }
+        if buffer.length == 0 {
+            continue;
+        }
+        return Ok(Some(NextBuffer {
+            system_time: buffer.system_time,
+            instant: buffer.instant,
+            first_after_overflow: buffer.first_after_overflow,
+            data: buffer.data.as_ptr(),
+            length: buffer.length,
+            read: shared.read,
+            write_range: shared.write_range.clone(),
+            clutch: shared.clutch,
+        }));
+    }
+}
+
 impl Ring {
+    fn report_error(&self, error: Error) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (self.context.on_error)(error);
+        }));
+    }
+
     pub fn backlog(&self) -> usize {
-        let shared = self
-            .context
-            .shared
-            .lock()
-            .expect("ring context's lock is not poisoned");
-        (shared.write_range.start + shared.buffers.len() - 1 - shared.read) % shared.buffers.len()
+        let (shared, poisoned) = lock_ring_context_recovering(&self.context.shared);
+        let backlog =
+            ring_span(shared.read, shared.write_range.start, shared.buffers.len()).unwrap_or(0);
+        drop(shared);
+        if poisoned {
+            self.report_error(Error::RingContextPoisoned);
+        }
+        backlog
     }
 
     pub fn clutch(&self) -> Clutch {
-        let shared = self
-            .context
-            .shared
-            .lock()
-            .expect("ring context's lock is not poisoned");
-        shared.clutch
+        let (shared, poisoned) = lock_ring_context_recovering(&self.context.shared);
+        let clutch = shared.clutch;
+        drop(shared);
+        if poisoned {
+            self.report_error(Error::RingContextPoisoned);
+        }
+        clutch
     }
 
     pub fn next_with_timeout(&self, duration: &std::time::Duration) -> Option<BufferView<'_>> {
         if self
             .active_buffer_view
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            panic!("the buffer returned by a previous call of next_with_timeout must be dropped before calling next_with_timeout again");
-        }
-        let (system_time, instant, first_after_overflow, slice, read, write_range, clutch) = {
-            let start = std::time::Instant::now();
-            let mut shared = self
-                .context
-                .shared
-                .lock()
-                .expect("ring context's lock is not poisoned");
-            loop {
-                shared.read = (shared.read + 1) % shared.buffers.len();
-                while (shared.write_range.end + shared.buffers.len() - 1 - shared.read)
-                    % shared.buffers.len()
-                    < shared.transfer_statuses.len()
-                {
-                    let ellapsed = std::time::Instant::now() - start;
-                    if ellapsed >= *duration {
-                        self.active_buffer_view
-                            .store(false, std::sync::atomic::Ordering::Release);
-                        shared.read =
-                            (shared.read + shared.buffers.len() - 1) % shared.buffers.len();
-                        return None;
-                    }
-                    shared = self
-                        .context
-                        .shared_condvar
-                        .wait_timeout(shared, *duration - ellapsed)
-                        .expect("shared_condvar used with two different mutexes")
-                        .0;
-                }
-                if shared.buffers[shared.read].length > 0 {
-                    break;
-                }
-            }
-            (
-                shared.buffers[shared.read].system_time,
-                shared.buffers[shared.read].instant,
-                shared.buffers[shared.read].first_after_overflow,
-                unsafe {
-                    std::slice::from_raw_parts(
-                        shared.buffers[shared.read].data.as_ptr(),
-                        shared.buffers[shared.read].length,
-                    )
-                },
-                shared.read,
-                shared.write_range.clone(),
-                shared.clutch,
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
             )
-        };
-        Some(BufferView {
-            system_time,
-            instant,
-            first_after_overflow,
-            slice,
-            read,
-            write_range,
-            clutch,
-            active: self.active_buffer_view.clone(),
-        })
+            .is_err()
+        {
+            self.report_error(Error::BufferViewAlreadyActive);
+            return None;
+        }
+        let start = std::time::Instant::now();
+        match next_buffer(&self.context, start, duration) {
+            Ok(Some(next)) => Some(BufferView {
+                system_time: next.system_time,
+                instant: next.instant,
+                first_after_overflow: next.first_after_overflow,
+                slice: unsafe { std::slice::from_raw_parts(next.data, next.length) },
+                read: next.read,
+                write_range: next.write_range,
+                clutch: next.clutch,
+                active: self.active_buffer_view.clone(),
+            }),
+            Ok(None) => {
+                self.active_buffer_view
+                    .store(false, std::sync::atomic::Ordering::Release);
+                None
+            }
+            Err(error) => {
+                self.active_buffer_view
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.report_error(error);
+                None
+            }
+        }
     }
 }
 
@@ -913,55 +1361,64 @@ impl Drop for Ring {
         let before_dealloc_transfers = std::time::Instant::now();
         #[cfg(target_os = "macos")]
         {
-            let mut shared = self
-                .context
-                .shared
-                .lock()
-                .expect("ring context's lock is not poisoned");
-
-            let _ = unsafe { libusb1_sys::libusb_cancel_transfer(self.transfers[0].as_ptr()) };
-            for index in 0..self.transfers.len() {
-                shared.transfer_statuses[index] = TransferStatus::Cancelling;
+            let (mut shared, _) = lock_ring_context_recovering(&self.context.shared);
+            if let Some(transfer) = self.transfers.first() {
+                let _ = unsafe { libusb1_sys::libusb_cancel_transfer(transfer.as_ptr()) };
+            }
+            for status in shared.transfer_statuses.iter_mut() {
+                if matches!(status, TransferStatus::Active) {
+                    let _ = status.cancel();
+                }
             }
         }
         loop {
             let mut deallocated_transfers: usize = 0;
             {
-                let mut shared = self
-                    .context
-                    .shared
-                    .lock()
-                    .expect("ring context's lock is not poisoned");
+                let (mut shared, _) = lock_ring_context_recovering(&self.context.shared);
                 for index in 0..self.transfers.len() {
-                    match shared.transfer_statuses[index] {
-                        TransferStatus::Active => {
-                            let status = unsafe {
-                                libusb1_sys::libusb_cancel_transfer(self.transfers[index].as_ptr())
+                    let status = shared.transfer_statuses.get(index).copied();
+                    match status {
+                        Some(TransferStatus::Active) => {
+                            let cancel_status = match self.transfers.get(index) {
+                                Some(transfer) => unsafe {
+                                    libusb1_sys::libusb_cancel_transfer(transfer.as_ptr())
+                                },
+                                None => return,
                             };
-                            if status == 0 {
-                                shared.transfer_statuses[index] = TransferStatus::Cancelling;
-                            } else {
-                                shared.transfer_statuses[index] = TransferStatus::Complete;
+                            if let Some(slot) = shared.transfer_statuses.get_mut(index) {
+                                let next = if cancel_status == 0 {
+                                    TransferStatus::Cancelling
+                                } else {
+                                    TransferStatus::Complete
+                                };
+                                let _ = slot.transition_to(next);
                             }
                         }
-                        TransferStatus::Complete => {
-                            let _transfer_context = unsafe {
-                                Box::from_raw(
-                                    (self.transfers[index].as_mut()).user_data
-                                        as *mut TransferContext,
-                                )
-                            };
-
-                            unsafe {
-                                libusb1_sys::libusb_free_transfer(self.transfers[index].as_ptr())
-                            };
-                            shared.transfer_statuses[index] = TransferStatus::Deallocated;
+                        Some(TransferStatus::Complete) => {
+                            let transitioned = shared
+                                .transfer_statuses
+                                .get_mut(index)
+                                .map(|slot| slot.deallocate().is_ok())
+                                .unwrap_or(false);
+                            if transitioned {
+                                if let Some(transfer) = self.transfers.get_mut(index) {
+                                    unsafe {
+                                        let user_data =
+                                            transfer.as_mut().user_data as *mut TransferContext;
+                                        if !user_data.is_null() {
+                                            drop(Box::from_raw(user_data));
+                                        }
+                                        libusb1_sys::libusb_free_transfer(transfer.as_ptr());
+                                    }
+                                    deallocated_transfers += 1;
+                                }
+                            }
+                        }
+                        Some(TransferStatus::Cancelling) => (),
+                        Some(TransferStatus::Deallocated) => {
                             deallocated_transfers += 1;
                         }
-                        TransferStatus::Cancelling => (),
-                        TransferStatus::Deallocated => {
-                            deallocated_transfers += 1;
-                        }
+                        None => continue,
                     }
                 }
             }
@@ -969,38 +1426,254 @@ impl Drop for Ring {
                 break;
             }
 
-            if std::time::Instant::now() - before_dealloc_transfers
-                > std::time::Duration::from_secs(1)
-            {
+            if before_dealloc_transfers.elapsed() > std::time::Duration::from_secs(1) {
                 dealloc_buffers = false;
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if dealloc_buffers {
-            let shared = self
-                .context
-                .shared
-                .lock()
-                .expect("ring context's lock is not poisoned");
-            for buffer in shared.buffers.iter() {
-                if buffer.dma {
-                    unsafe {
-                        libusb_dev_mem_free(
-                            self.handle.as_raw(),
-                            buffer.data.as_ptr() as *mut libc::c_uchar,
-                            buffer.capacity as libc::ssize_t,
-                        );
-                    };
-                } else {
-                    unsafe {
-                        std::alloc::dealloc(
-                            buffer.data.as_ptr(),
-                            std::alloc::Layout::from_size_align_unchecked(buffer.capacity, 1),
-                        );
-                    }
-                }
-            }
+            let (shared, _) = lock_ring_context_recovering(&self.context.shared);
+            free_buffers(
+                self.handle.as_raw(),
+                &shared.buffers,
+                &shared.freewheel_buffers,
+            );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn test_transfer(status: i32, user_data: *mut libc::c_void) -> libusb1_sys::libusb_transfer {
+        libusb1_sys::libusb_transfer {
+            dev_handle: std::ptr::null_mut(),
+            flags: 0,
+            endpoint: 0,
+            transfer_type: 0,
+            timeout: 0,
+            status,
+            length: 0,
+            actual_length: 0,
+            callback: usb_transfer_callback,
+            user_data,
+            buffer: std::ptr::null_mut(),
+            num_iso_packets: 0,
+            iso_packet_desc: [],
+        }
+    }
+
+    struct TestRing {
+        _storage: Vec<Box<[u8]>>,
+        context: Arc<SharedRingContext>,
+        flag: flag::Flag<Error, Overflow>,
+    }
+
+    fn test_ring(
+        ring_length: usize,
+        transfer_queue_length: usize,
+        buffer_length: usize,
+    ) -> TestRing {
+        let flag = flag::Flag::<Error, Overflow>::new();
+        let error_flag = flag.clone();
+        let warning_flag = flag.clone();
+        let mut storage = Vec::new();
+        let mut buffers = Vec::new();
+        for _ in 0..ring_length + transfer_queue_length {
+            let mut block = vec![0u8; buffer_length].into_boxed_slice();
+            let pointer = block.as_mut_ptr();
+            storage.push(block);
+            buffers.push(Buffer {
+                system_time: SystemTime::UNIX_EPOCH,
+                instant: Instant::now(),
+                first_after_overflow: false,
+                data: BufferData(std::ptr::NonNull::new(pointer).unwrap()),
+                length: 0,
+                capacity: buffer_length,
+                dma: false,
+            });
+        }
+        let freewheel_buffers = buffers.split_off(ring_length);
+        let context = Arc::new(SharedRingContext {
+            on_error: Box::new(move |error| error_flag.store_error_if_not_set(error)),
+            on_overflow: Box::new(move |overflow| warning_flag.store_warning_if_not_set(overflow)),
+            shared: Mutex::new(RingContext {
+                read: ring_length - 1,
+                write_range: WriteRange {
+                    start: 0,
+                    end: transfer_queue_length,
+                    ring_length,
+                },
+                transfer_statuses: vec![TransferStatus::Active; transfer_queue_length],
+                buffers,
+                freewheel_buffers,
+                clutch: Clutch::Disengaged,
+            }),
+            shared_condvar: std::sync::Condvar::new(),
+        });
+        TestRing {
+            _storage: storage,
+            context,
+            flag,
+        }
+    }
+
+    #[test]
+    fn callback_ignores_null_transfer_and_missing_context() {
+        usb_transfer_callback(std::ptr::null_mut());
+        let mut transfer = test_transfer(0, std::ptr::null_mut());
+        usb_transfer_callback(&mut transfer as *mut libusb1_sys::libusb_transfer);
+    }
+
+    #[test]
+    fn transfer_status_rejects_invalid_transitions() {
+        let mut status = TransferStatus::Active;
+        assert!(status.cancel().is_ok());
+        assert_eq!(status, TransferStatus::Cancelling);
+        assert!(status.deallocate().is_err());
+        assert!(status.complete().is_ok());
+        assert_eq!(status, TransferStatus::Complete);
+        assert!(status.cancel().is_err());
+        assert!(status.deallocate().is_ok());
+        assert_eq!(status, TransferStatus::Deallocated);
+        assert!(status.complete().is_err());
+    }
+
+    #[test]
+    fn callback_aborts_on_unknown_transfer_status_without_resubmitting() {
+        let ring = test_ring(4, 1, 8);
+        let mut context = TransferContext {
+            ring: ring.context.clone(),
+            transfer_index: 0,
+            clutch: TransferClutch::Disengaged,
+        };
+        let mut transfer = test_transfer(
+            12345,
+            &mut context as *mut TransferContext as *mut libc::c_void,
+        );
+        usb_transfer_callback(&mut transfer as *mut libusb1_sys::libusb_transfer);
+        assert!(matches!(
+            ring.flag.load_error(),
+            Err(Error::UnknownTransferStatus { status: 12345 })
+        ));
+        let (shared, _) = lock_ring_context_recovering(&ring.context.shared);
+        assert_eq!(shared.transfer_statuses[0], TransferStatus::Complete);
+    }
+
+    #[test]
+    fn callback_rejects_callback_for_completed_transfer_state() {
+        let ring = test_ring(4, 1, 8);
+        {
+            let (mut shared, _) = lock_ring_context_recovering(&ring.context.shared);
+            shared.transfer_statuses[0] = TransferStatus::Complete;
+        }
+        let mut context = TransferContext {
+            ring: ring.context.clone(),
+            transfer_index: 0,
+            clutch: TransferClutch::Disengaged,
+        };
+        let mut transfer = test_transfer(
+            libusb1_sys::constants::LIBUSB_TRANSFER_COMPLETED,
+            &mut context as *mut TransferContext as *mut libc::c_void,
+        );
+        usb_transfer_callback(&mut transfer as *mut libusb1_sys::libusb_transfer);
+        assert!(matches!(
+            ring.flag.load_error(),
+            Err(Error::UnexpectedTransferCallback {
+                state: TransferStatus::Complete
+            })
+        ));
+    }
+
+    #[test]
+    fn callback_rejects_out_of_bounds_transfer_index() {
+        let ring = test_ring(4, 1, 8);
+        let mut context = TransferContext {
+            ring: ring.context.clone(),
+            transfer_index: 7,
+            clutch: TransferClutch::Disengaged,
+        };
+        let mut transfer = test_transfer(
+            libusb1_sys::constants::LIBUSB_TRANSFER_COMPLETED,
+            &mut context as *mut TransferContext as *mut libc::c_void,
+        );
+        usb_transfer_callback(&mut transfer as *mut libusb1_sys::libusb_transfer);
+        assert!(matches!(
+            ring.flag.load_error(),
+            Err(Error::TransferIndexOutOfBounds { index: 7, .. })
+        ));
+        let (shared, _) = lock_ring_context_recovering(&ring.context.shared);
+        assert_eq!(shared.transfer_statuses[0], TransferStatus::Active);
+    }
+
+    #[test]
+    fn callback_rejects_invalid_actual_length_and_marks_transfer_complete() {
+        let ring = test_ring(4, 1, 8);
+        let mut context = TransferContext {
+            ring: ring.context.clone(),
+            transfer_index: 0,
+            clutch: TransferClutch::Disengaged,
+        };
+        let mut transfer = test_transfer(
+            libusb1_sys::constants::LIBUSB_TRANSFER_COMPLETED,
+            &mut context as *mut TransferContext as *mut libc::c_void,
+        );
+        transfer.actual_length = 9;
+        usb_transfer_callback(&mut transfer as *mut libusb1_sys::libusb_transfer);
+        assert!(matches!(
+            ring.flag.load_error(),
+            Err(Error::InvalidTransferLength {
+                actual_length: 9,
+                capacity: 8
+            })
+        ));
+        let (shared, _) = lock_ring_context_recovering(&ring.context.shared);
+        assert_eq!(shared.transfer_statuses[0], TransferStatus::Complete);
+        assert!(matches!(shared.clutch, Clutch::Engaged));
+    }
+
+    #[test]
+    fn callback_recovers_poisoned_ring_mutex_and_latches_error() {
+        let ring = test_ring(4, 1, 8);
+        let poison_context = ring.context.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = lock_ring_context_recovering(&poison_context.shared).0;
+            panic!("poison ring context");
+        })
+        .join();
+        let mut context = TransferContext {
+            ring: ring.context.clone(),
+            transfer_index: 0,
+            clutch: TransferClutch::Disengaged,
+        };
+        let mut transfer = test_transfer(
+            libusb1_sys::constants::LIBUSB_TRANSFER_COMPLETED,
+            &mut context as *mut TransferContext as *mut libc::c_void,
+        );
+        usb_transfer_callback(&mut transfer as *mut libusb1_sys::libusb_transfer);
+        assert!(matches!(
+            ring.flag.load_error(),
+            Err(Error::RingContextPoisoned)
+        ));
+        let (shared, poisoned) = lock_ring_context_recovering(&ring.context.shared);
+        assert!(poisoned);
+        assert_eq!(shared.transfer_statuses[0], TransferStatus::Complete);
+    }
+
+    #[test]
+    fn next_buffer_aborts_on_poisoned_ring_mutex() {
+        let ring = test_ring(4, 1, 8);
+        let poison_context = ring.context.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = lock_ring_context_recovering(&poison_context.shared).0;
+            panic!("poison ring context");
+        })
+        .join();
+        let result = next_buffer(&ring.context, Instant::now(), &Duration::from_millis(1));
+        assert!(matches!(result, Err(Error::RingContextPoisoned)));
     }
 }

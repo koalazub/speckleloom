@@ -603,8 +603,7 @@ impl Adapter {
                                                 0 => AccelerometerScale::TwoG,
                                                 1 => AccelerometerScale::FourG,
                                                 2 => AccelerometerScale::HeightG,
-                                                3 => AccelerometerScale::SixteenG,
-                                                _ => unreachable!(),
+                                                _ => AccelerometerScale::SixteenG,
                                             })
                                         } else {
                                             None
@@ -614,8 +613,7 @@ impl Adapter {
                                                 0 => GyroscopeScale::TwoHundredAndFifty,
                                                 1 => GyroscopeScale::FiveHundred,
                                                 2 => GyroscopeScale::OneThousand,
-                                                3 => GyroscopeScale::TwoThousand,
-                                                _ => unreachable!(),
+                                                _ => GyroscopeScale::TwoThousand,
                                             })
                                         } else {
                                             None
@@ -649,7 +647,7 @@ impl Adapter {
                         self.state.t_offset += 0x8000;
                         self.state.t = self.state.t.max(self.state.t_offset);
                     }
-                    _ => unreachable!(),
+                    _ => {}
                 }
             }
         }

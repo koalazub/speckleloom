@@ -1,5 +1,16 @@
 #![allow(dead_code, unused_variables)]
 #![allow(clippy::all)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
 
 pub mod adapters;
 pub mod configuration;
