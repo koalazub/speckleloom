@@ -300,6 +300,15 @@ fn exercise(scenario: &str) {
     fixture.await_line("owned children reaped;", started + EVENT_DEADLINE, &mut log);
     let status = fixture.finish();
     let elapsed = started.elapsed();
+    let viewer_reaped = log
+        .iter()
+        .find(|line| line.contains("owned viewer reaped;"))
+        .expect("owned viewer reaped diagnostic");
+    if scenario == "graceful" {
+        assert!(viewer_reaped.contains("forced=false"), "{viewer_reaped}");
+    } else {
+        assert!(viewer_reaped.contains("forced=true"), "{viewer_reaped}");
+    }
     assert!(elapsed < EVENT_DEADLINE, "elapsed={elapsed:?}; log={log:?}");
     let marker = recording_completion::marker_path(&fixture.path);
     if scenario == "graceful" {
@@ -460,40 +469,6 @@ fn forced_cleanup_without_shutdown_keeps_its_failure_when_a_stop_arrives() {
     phase.stop(start);
     assert!(phase.failed());
     assert_eq!(phase.started_at(), Some(start));
-}
-
-#[test]
-fn process_state_escalates_from_running_to_killed_to_forced_exit() {
-    let mut state = ProcessState::Running;
-    assert!(state.alive());
-    assert!(!state.killed());
-    assert_eq!(state.deadline(), None);
-    assert!(state.exit_status().is_none());
-    state = ProcessState::Signalled {
-        deadline: Some(Instant::now()),
-    };
-    assert!(state.alive());
-    assert!(state.deadline().is_some());
-    state = ProcessState::Killed;
-    assert!(!state.alive());
-    assert!(state.killed());
-    assert_eq!(state.deadline(), None);
-    let status = Command::new("/usr/bin/true").status().unwrap();
-    state = ProcessState::Exited {
-        status,
-        forced: true,
-    };
-    assert!(!state.alive());
-    assert!(state.exited());
-    assert!(state.killed());
-    assert_eq!(state.deadline(), None);
-    assert!(state.exit_status().is_some());
-    state = ProcessState::Exited {
-        status,
-        forced: false,
-    };
-    assert!(state.exited());
-    assert!(!state.killed());
 }
 
 #[test]

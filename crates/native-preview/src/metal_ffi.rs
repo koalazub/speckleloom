@@ -153,11 +153,6 @@ fn context_cache() -> &'static Mutex<Vec<MetalCacheEntry>> {
     CONTEXTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-#[cfg(test)]
-pub(crate) fn available() -> bool {
-    context().is_ok()
-}
-
 pub(crate) fn context() -> Result<Arc<MetalContext>, MetalError> {
     let device = Device::system_default().ok_or_else(|| MetalError::Unavailable {
         detail: "no Metal device is available".to_owned(),

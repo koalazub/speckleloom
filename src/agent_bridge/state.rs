@@ -205,7 +205,50 @@ impl BridgeState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        BridgeAppSnapshot, BridgeHotPixelCalibrationStatus,
+        BridgeHotPixelCalibrationUnavailableReason, BridgeHotPixelLifecycle,
+        BridgeHotPixelSnapshot, BridgePhase,
+    };
     use super::*;
+
+    fn bridge_snapshot(
+        discovery: Option<CachedDiscovery>,
+        paint: Option<PaintEvidence>,
+    ) -> BridgeSnapshot {
+        BridgeSnapshot {
+            app: BridgeAppSnapshot {
+                phase: BridgePhase::Idle,
+                source: None,
+                camera_ready: false,
+                message: String::new(),
+                elapsed_s: 0.0,
+                total_events: 0,
+                output_bytes: 0,
+                event_rate_hz: None,
+                completion_reason: None,
+            },
+            acquisition: Default::default(),
+            recording: Default::default(),
+            preview: Default::default(),
+            visualization: Default::default(),
+            piezo: Default::default(),
+            configuration: Default::default(),
+            recent_diagnostics: Default::default(),
+            replay: Default::default(),
+            hot_pixel: BridgeHotPixelSnapshot {
+                lifecycle: BridgeHotPixelLifecycle::Idle,
+                next_generation: 1,
+                latest_report: None,
+                calibration_status: BridgeHotPixelCalibrationStatus::Unavailable {
+                    reason: BridgeHotPixelCalibrationUnavailableReason::NoBaseline,
+                },
+            },
+            bench: Default::default(),
+            discovery,
+            paint,
+        }
+    }
 
     #[test]
     fn stale_tracker_combines_age_and_diagnostic_sequence_repetition() {
@@ -230,12 +273,62 @@ mod tests {
     fn bridge_state_holds_one_harvest_and_materializes_envelopes() {
         let mut state = BridgeState::with_first_sequence_one();
         assert!(state.latest_envelope(10).is_none());
+        let previous = CachedDiscovery::new(
+            super::super::BridgeDiscoveryState::Searching,
+            None,
+            Vec::new(),
+        );
+        let discovery = CachedDiscovery::new(
+            super::super::BridgeDiscoveryState::Detected,
+            Some("bridge-ready".to_owned()),
+            Vec::new(),
+        );
+        let paint = PaintEvidence::new(7, 700, 3, 1);
+        assert!(state.set_harvest(Some(previous), None));
+        assert!(state.set_harvest(Some(discovery.clone()), Some(paint)));
+        assert!(state.harvest_dirty());
         let input = state.begin_publish();
         assert_eq!(input.bridge_sequence, 1);
-        assert!(input.discovery.is_none());
-        assert!(input.paint.is_none());
+        assert_eq!(input.discovery, Some(discovery));
+        assert_eq!(input.paint, Some(paint));
+        assert!(!state.harvest_dirty());
+        assert!(state.latest_envelope(10).is_none());
+        let snapshot = bridge_snapshot(input.discovery, input.paint);
+        state.publish(HarvestedSnapshot {
+            bridge_sequence: input.bridge_sequence,
+            harvested_wall_clock_unix_ms: 2_000,
+            diagnostic_sequence: Some(17),
+            session_generation: Some(23),
+            sensor_clock_us: Some(41),
+            snapshot: snapshot.clone(),
+        });
+        let envelope = state.latest_envelope(2_500).expect("published envelope");
+        assert_eq!(envelope.bridge_sequence, 1);
+        assert_eq!(envelope.harvested_wall_clock_unix_ms, 2_000);
+        assert_eq!(envelope.snapshot_age_ms, 500);
+        assert!(!envelope.stale);
+        assert_eq!(envelope.diagnostic_sequence, Some(17));
+        assert_eq!(envelope.session_generation, Some(23));
+        assert_eq!(envelope.sensor_clock_us, Some(41));
+        assert_eq!(envelope.snapshot, snapshot);
         let selection = state.begin_publish();
         assert_eq!(selection.bridge_sequence, 2);
+        assert_eq!(selection.discovery, snapshot.discovery);
+        assert_eq!(selection.paint, snapshot.paint);
+        let replacement = bridge_snapshot(None, None);
+        state.publish(HarvestedSnapshot {
+            bridge_sequence: selection.bridge_sequence,
+            harvested_wall_clock_unix_ms: 3_000,
+            diagnostic_sequence: Some(18),
+            session_generation: None,
+            sensor_clock_us: None,
+            snapshot: replacement.clone(),
+        });
+        let stale = state.latest_envelope(5_500).expect("updated envelope");
+        assert_eq!(stale.bridge_sequence, 2);
+        assert_eq!(stale.snapshot_age_ms, 2_500);
+        assert!(stale.stale);
+        assert_eq!(stale.snapshot, replacement);
     }
 
     #[test]

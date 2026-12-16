@@ -8,11 +8,6 @@ use crate::metal_ffi::{
 };
 use crate::model::{AccumulationWindow, BucketAdvance};
 
-#[cfg(test)]
-pub(crate) fn available() -> bool {
-    metal_ffi::available()
-}
-
 pub(crate) fn estimated_allocated_bytes(
     sensor_width: u32,
     sensor_height: u32,

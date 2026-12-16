@@ -2109,7 +2109,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn permission_denied_preferences_are_preserved_when_platform_enforces_permissions() {
+    fn permission_denied_preferences_are_reported_and_preserved() {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = TestDirectory::new();
@@ -2122,29 +2122,29 @@ mod tests {
         permissions.set_mode(0o0);
         fs::set_permissions(&path, permissions).expect("remove fixture read permissions");
         let outcome = Settings::load_outcome_from(&path);
-        let save_result = if matches!(&outcome, Err(SettingsLoadError::Read { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
-        {
-            Some(Settings::default().save_to(&path))
-        } else {
-            None
-        };
+        let save_result = Settings::default().save_to(&path);
         let mut restored = fs::metadata(&path)
             .expect("read unreadable fixture metadata")
             .permissions();
         restored.set_mode(0o600);
         fs::set_permissions(&path, restored).expect("restore fixture permissions");
-        if let Some(save_result) = save_result {
-            eprintln!("Filesystem enforced unreadable settings permissions.");
-            assert!(save_result.is_err());
-            assert_eq!(
-                fs::read(&path).expect("read preserved preferences"),
-                original
-            );
-        } else {
-            eprintln!(
-                "Filesystem did not enforce unreadable settings permissions, skipping permission-only assertions."
-            );
-        }
+        assert!(
+            matches!(
+                &outcome,
+                Err(SettingsLoadError::Read { source, .. })
+                    if source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "filesystem did not enforce unreadable settings permissions: {outcome:?}"
+        );
+        let save_error = save_result.expect_err("unreadable preferences must not be overwritten");
+        assert!(
+            save_error.contains("existing file needs explicit recovery"),
+            "{save_error}"
+        );
+        assert_eq!(
+            fs::read(&path).expect("read preserved preferences"),
+            original
+        );
     }
 
     #[test]

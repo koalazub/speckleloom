@@ -6,7 +6,6 @@ use std::time::Instant;
 use native_stream_types::{NativeBatch, NativeEvent, NativeTrigger};
 
 use super::*;
-use crate::metal_accumulator;
 
 fn event(t_us: u64, x: u16, y: u16, on: bool) -> NativeEvent {
     NativeEvent { t_us, x, y, on }
@@ -65,24 +64,14 @@ fn full_preview_with(
     .unwrap()
 }
 
-fn assert_metal_or_fallback(preview: &NativePreview) {
-    let expected = if metal_accumulator::available() {
-        PreviewAccumulator::Metal
-    } else {
-        PreviewAccumulator::Cpu
-    };
-    assert_eq!(preview.accumulator(), expected);
-    if expected == PreviewAccumulator::Metal {
-        assert_eq!(
-            preview.accumulator_state(),
-            PreviewAccumulatorState::MetalActive
-        );
-    } else {
-        assert!(matches!(
-            preview.accumulator_state(),
-            PreviewAccumulatorState::CpuFallback(_)
-        ));
-    }
+fn assert_metal_active(preview: &NativePreview) {
+    assert_eq!(
+        preview.accumulator_state(),
+        PreviewAccumulatorState::MetalActive,
+        "Metal preview test requires an active Metal backend"
+    );
+    assert_eq!(preview.accumulator(), PreviewAccumulator::Metal);
+    assert!(preview.metal_accumulator().is_some());
 }
 
 fn assert_accumulators_match(
@@ -91,6 +80,7 @@ fn assert_accumulators_match(
     events: Vec<NativeEvent>,
     sensor_clock_us: u64,
 ) {
+    assert_metal_active(metal);
     let input = batch(events, sensor_clock_us);
     cpu.update(&input).unwrap();
     metal.update(&input).unwrap();
@@ -122,12 +112,13 @@ fn assert_accumulators_match(
     );
     assert_eq!(cpu_stats.accumulation_ms, metal_stats.accumulation_ms);
     assert_eq!(cpu_stats.sensor_clock_us, metal_stats.sensor_clock_us);
-    if let Some(accumulator) = metal.metal_accumulator() {
-        let (positive, negative) = accumulator.read_counts().unwrap();
-        let (cpu_positive, cpu_negative) = cpu.cpu_counts().unwrap();
-        assert_eq!(cpu_positive, positive.as_slice());
-        assert_eq!(cpu_negative, negative.as_slice());
-    }
+    let accumulator = metal
+        .metal_accumulator()
+        .expect("Metal accumulator must remain active");
+    let (positive, negative) = accumulator.read_counts().unwrap();
+    let (cpu_positive, cpu_negative) = cpu.cpu_counts().unwrap();
+    assert_eq!(cpu_positive, positive.as_slice());
+    assert_eq!(cpu_negative, negative.as_slice());
 }
 
 #[test]
@@ -493,7 +484,7 @@ fn rejected_batches_are_transactional_for_cpu_and_metal_backends() {
     for accumulator in [PreviewAccumulator::Cpu, PreviewAccumulator::Metal] {
         let mut preview = preview_with(accumulator, 4, 4, 10);
         if accumulator == PreviewAccumulator::Metal {
-            assert_metal_or_fallback(&preview);
+            assert_metal_active(&preview);
         }
         preview
             .update(&batch(vec![event(100, 1, 1, true)], 100))
@@ -789,7 +780,7 @@ fn close_wakes_a_consumer_waiting_on_the_sticky_predicate() {
 fn metal_accumulation_matches_cpu_for_empty_and_mixed_polarity_batches() {
     let mut cpu = preview_with(PreviewAccumulator::Cpu, 8, 4, 10);
     let mut metal = preview_with(PreviewAccumulator::Metal, 8, 4, 10);
-    assert_metal_or_fallback(&metal);
+    assert_metal_active(&metal);
     assert_accumulators_match(&mut cpu, &mut metal, Vec::new(), 0);
     let mixed = vec![
         event(100, 0, 0, true),
@@ -813,7 +804,7 @@ fn metal_accumulation_matches_cpu_for_empty_and_mixed_polarity_batches() {
 fn metal_accumulation_matches_cpu_at_full_1280x720_resolution() {
     let mut cpu = full_preview_with(PreviewAccumulator::Cpu, 1_280, 720, 10);
     let mut metal = full_preview_with(PreviewAccumulator::Metal, 1_280, 720, 10);
-    assert_metal_or_fallback(&metal);
+    assert_metal_active(&metal);
     let events = (0..60_000_u64)
         .map(|index| {
             event(
@@ -833,9 +824,7 @@ fn metal_accumulation_matches_cpu_at_full_1280x720_resolution() {
 #[test]
 fn metal_full_resolution_preview_accounts_gpu_and_cpu_memory() {
     let mut preview = full_preview_with(PreviewAccumulator::Metal, 1_280, 720, 10);
-    if preview.accumulator() != PreviewAccumulator::Metal {
-        return;
-    }
+    assert_metal_active(&preview);
     preview
         .update(&batch(
             vec![event(0, 0, 0, true), event(1, 1_279, 719, false)],
@@ -862,7 +851,7 @@ fn metal_full_resolution_preview_accounts_gpu_and_cpu_memory() {
 fn metal_accumulation_matches_cpu_at_the_uint64_timestamp_boundary() {
     let mut cpu = preview_with(PreviewAccumulator::Cpu, 2, 1, 10);
     let mut metal = preview_with(PreviewAccumulator::Metal, 2, 1, 10);
-    assert_metal_or_fallback(&metal);
+    assert_metal_active(&metal);
     assert_accumulators_match(
         &mut cpu,
         &mut metal,
@@ -878,7 +867,7 @@ fn metal_accumulation_matches_cpu_at_the_uint64_timestamp_boundary() {
 fn metal_accumulation_matches_cpu_across_bucket_and_ring_advances() {
     let mut cpu = preview_with(PreviewAccumulator::Cpu, 4, 4, 10);
     let mut metal = preview_with(PreviewAccumulator::Metal, 4, 4, 10);
-    assert_metal_or_fallback(&metal);
+    assert_metal_active(&metal);
     assert_accumulators_match(&mut cpu, &mut metal, vec![event(999, 0, 0, true)], 999);
     assert_accumulators_match(&mut cpu, &mut metal, vec![event(1_000, 0, 0, false)], 1_000);
     assert_accumulators_match(
@@ -911,7 +900,7 @@ fn metal_accumulation_matches_cpu_across_bucket_and_ring_advances() {
 fn metal_accumulation_matches_cpu_when_accumulation_window_changes() {
     let mut cpu = preview_with(PreviewAccumulator::Cpu, 6, 4, 10);
     let mut metal = preview_with(PreviewAccumulator::Metal, 6, 4, 10);
-    assert_metal_or_fallback(&metal);
+    assert_metal_active(&metal);
     assert_accumulators_match(
         &mut cpu,
         &mut metal,
@@ -950,9 +939,7 @@ fn metal_update_failure_transitions_backend_to_failed_without_committing_model()
     use crate::model::{AccumulationWindow, BucketAdvance, PreparedBatch};
 
     let mut preview = preview_with(PreviewAccumulator::Metal, 4, 4, 10);
-    if preview.accumulator() != PreviewAccumulator::Metal {
-        return;
-    }
+    assert_metal_active(&preview);
     let input = batch(vec![event(100, 1, 1, true)], 100);
     let prepared = PreparedBatch {
         window: AccumulationWindow {
@@ -992,7 +979,7 @@ fn metal_update_failure_transitions_backend_to_failed_without_committing_model()
 fn metal_accumulation_matches_cpu_for_sensor_coordinate_downscaling() {
     let mut cpu = preview_with(PreviewAccumulator::Cpu, 1_281, 721, 10);
     let mut metal = preview_with(PreviewAccumulator::Metal, 1_281, 721, 10);
-    assert_metal_or_fallback(&metal);
+    assert_metal_active(&metal);
     for split in 0..3_u64 {
         let events = (0..50_000_u64)
             .map(|index| {
@@ -1091,7 +1078,7 @@ fn reusable_frame_buffer_matches_one_shot_frames_for_cpu_and_metal() {
         let mut reused = full_preview_with(accumulator, 32, 18, 10);
         let mut buffer = PreviewFrameBuffer::new();
         if accumulator == PreviewAccumulator::Metal {
-            assert_metal_or_fallback(&reused);
+            assert_metal_active(&reused);
         }
         for round in 0..4_u64 {
             let input = batch(
