@@ -103,6 +103,12 @@ fn capture_snapshot(supervisor: &Supervisor) -> std::sync::Arc<Snapshot> {
     cached_capture_snapshot(supervisor).unwrap_or_else(|| supervisor.snapshot_shared())
 }
 
+impl CaptureWindow {
+    pub(crate) fn applied_snapshot(&self) -> std::sync::Arc<Snapshot> {
+        capture_snapshot(&self.supervisor)
+    }
+}
+
 pub(crate) struct CaptureViewModel {
     pub(crate) palette: ui_design::Palette,
     pub(crate) layout: ui_design::ShellLayout,

@@ -96,26 +96,31 @@ impl Render for CaptureWindow {
         let preview_frame = if !active || !self.show_event_view {
             None
         } else if self.command_state.preview_paused() == Some(true) {
-            self.frozen_frame.clone()
+            s.frame.clone()
         } else if local_frozen_frame.is_some() {
             local_frozen_frame
         } else {
             s.frame.clone()
         };
-        let action_source = if active {
-            self.source
+        let action_source = self.source_mode.action_source(active);
+        let context = if action_source == Source::Replay {
+            ui_design::ShellContext::Replay {
+                stage: ui_design::ReplayStage::from_phase(&s.phase),
+                loaded: self.replay_selection.is_loaded(),
+                looping: self.replay_selection.looping(),
+                closing: self.close_state.borrow().blocks_actions(),
+                has_image: preview_frame.is_some(),
+            }
         } else {
-            self.selected_source
+            ui_design::ShellContext::Live {
+                source: action_source,
+                phase: s.phase.clone(),
+                has_image: preview_frame.is_some(),
+                closing: self.close_state.borrow().blocks_actions(),
+                recording_active: self.command_state.recording_active() == Some(true),
+            }
         };
-        let actions = ui_design::ShellActions::new_with_recording(
-            action_source,
-            &s.phase,
-            preview_frame.is_some(),
-            self.close_state.borrow().blocks_actions(),
-            self.replay_selection.is_loaded(),
-            self.replay_selection.looping(),
-            self.command_state.recording_active() == Some(true),
-        );
+        let actions = ui_design::ShellActions::from_context(&context);
         let preview_toggle =
             if matches!(s.phase, Phase::Running) && self.command_state.preview_action_available() {
                 if self.command_state.preview_paused() == Some(true) {
@@ -149,7 +154,7 @@ impl Render for CaptureWindow {
             },
         );
         install_menus_if_changed(cx, view_id, &menu_state);
-        let phase = ui_design::phase_label(self.source, &s.phase);
+        let phase = ui_design::phase_label(self.source_mode.session_source(), &s.phase);
         let discovery = self.camera_discovery.state();
         let hardware_state = discovery.hardware_state();
         let hardware_label = discovery.hardware_label();
@@ -179,9 +184,9 @@ impl Render for CaptureWindow {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         });
-        let replay_mode = self.source == Source::Replay || self.selected_source == Source::Replay;
+        let replay_mode = self.source_mode.is_replay_related();
         let focus_mode = self.preview_focus_mode && actions.focus.is_visible();
-        let mode_detail = if self.selected_source == Source::Replay {
+        let mode_detail = if self.source_mode.selected_source() == Source::Replay {
             match replay_file_name.as_deref() {
                 Some(_) => format!("Replay: {phase}"),
                 None => format!("Replay: {phase}, no recording open"),
@@ -189,7 +194,7 @@ impl Render for CaptureWindow {
         } else {
             phase.to_owned()
         };
-        let can_rename = self.selected_source == Source::Replay
+        let can_rename = self.source_mode.selected_source() == Source::Replay
             && self.replay_selection.display_path().is_some();
         let replay_name_editing = self
             .inline_name_edit
@@ -206,7 +211,7 @@ impl Render for CaptureWindow {
         } else {
             None
         };
-        let title_text = if self.selected_source == Source::Replay {
+        let title_text = if self.source_mode.selected_source() == Source::Replay {
             replay_file_name.unwrap_or_else(|| "Prophesee Capture".into())
         } else {
             "Prophesee Capture".into()
@@ -320,7 +325,7 @@ impl Render for CaptureWindow {
                     self.layout_observations.clone(),
                 ))
             });
-        let open_another_replay_visible = self.source == Source::Replay
+        let open_another_replay_visible = self.source_mode.session_source() == Source::Replay
             && s.replay_analysis_ready.is_none()
             && matches!(s.phase, Phase::Starting | Phase::Running);
         status_row = status_row.when(open_another_replay_visible, |row| {
@@ -346,7 +351,7 @@ impl Render for CaptureWindow {
                 "Camera",
                 ui_design::source_description(Source::Camera),
                 p,
-                self.selected_source == Source::Camera,
+                self.source_mode.selected_source() == Source::Camera,
                 !self.close_state.borrow().blocks_actions(),
                 cx.listener(|this, _, _, cx| this.select_source(Source::Camera, cx)),
             ),
@@ -359,7 +364,7 @@ impl Render for CaptureWindow {
                 "Synthetic",
                 ui_design::source_description(Source::Synthetic),
                 p,
-                self.selected_source == Source::Synthetic,
+                self.source_mode.selected_source() == Source::Synthetic,
                 !self.close_state.borrow().blocks_actions(),
                 cx.listener(|this, _, _, cx| this.select_source(Source::Synthetic, cx)),
             ),
@@ -372,7 +377,7 @@ impl Render for CaptureWindow {
                 "Replay recording",
                 ui_design::source_description(Source::Replay),
                 p,
-                self.selected_source == Source::Replay,
+                self.source_mode.selected_source() == Source::Replay,
                 !self.close_state.borrow().blocks_actions(),
                 cx.listener(|this, _, _, cx| this.select_source(Source::Replay, cx)),
             ),
@@ -485,7 +490,7 @@ impl Render for CaptureWindow {
             self.command_state.recording_label()
         };
         let record_enabled = matches!(s.phase, Phase::Running)
-            && self.source != Source::Replay
+            && self.source_mode.session_source() != Source::Replay
             && !calibrated_active
             && !preparation_active
             && (self.command_state.recording_can_start()
@@ -539,7 +544,7 @@ impl Render for CaptureWindow {
             .w_full()
             .aria_description("Cancel bench preparation without recording.")
         });
-        let calibrate_enabled = self.source == Source::Camera
+        let calibrate_enabled = self.source_mode.session_source() == Source::Camera
             && matches!(s.phase, Phase::Running)
             && !self.close_state.borrow().blocks_actions()
             && !preparation_active
@@ -577,7 +582,7 @@ impl Render for CaptureWindow {
                 false,
                 cx.listener(|this, _, _, cx| this.toggle_rerun(cx)),
                 matches!(s.phase, Phase::Running)
-                    && self.source == Source::Camera
+                    && self.source_mode.session_source() == Source::Camera
                     && self.command_state.rerun_action_available(),
             )
             .aria_description("Open live events in Rerun."),
@@ -948,7 +953,7 @@ impl Render for CaptureWindow {
         let bridge_wake = self.bridge_command_queue.clone();
         let telemetry = self.telemetry.clone();
         let replay_analysis = self.replay_analysis.clone();
-        let preview_source = self.source;
+        let preview_source = self.source_mode.session_source();
         let preview_textures = self.preview_textures.clone();
         let preview_errors = self.preview_errors.clone();
         let preview_view = self.preview_view.clone();
@@ -1829,7 +1834,8 @@ impl Render for CaptureWindow {
                                                 this.preview_view.borrow_mut().begin_pointer(
                                                     pos,
                                                     event.modifiers.shift,
-                                                    this.source == Source::Replay,
+                                                    this.source_mode.session_source()
+                                                        == Source::Replay,
                                                 );
                                             if drafting {
                                                 cx.notify();
@@ -1880,7 +1886,7 @@ impl Render for CaptureWindow {
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &KeyDownEvent, _, cx| {
-                                            if this.source == Source::Replay
+                                            if this.source_mode.session_source() == Source::Replay
                                                 && !event.is_held
                                                 && let Some(action) = this
                                                     .playback_shortcuts()
@@ -2296,9 +2302,10 @@ impl Render for CaptureWindow {
                         )
                     }),
             )
-            .when(!focus_mode && self.source != Source::Replay, |preview| {
-                preview.child(preview_footer)
-            })
+            .when(
+                !focus_mode && self.source_mode.session_source() != Source::Replay,
+                |preview| preview.child(preview_footer),
+            )
             .when_some(self.layout_observations.clone(), |preview, observations| {
                 preview.child(layout_marker("preview-card", observations))
             });
@@ -2454,7 +2461,7 @@ impl Render for CaptureWindow {
                     }))
             });
         let calibration_status = self.calibrated_recording_status();
-        let calibration_warning = (self.source == Source::Camera
+        let calibration_warning = (self.source_mode.session_source() == Source::Camera
             && !calibrated_active
             && !s.hot_pixel_calibration.is_current())
         .then_some("Hot pixels not calibrated.");
@@ -2694,7 +2701,7 @@ impl Render for CaptureWindow {
                 p,
                 false,
                 cx.listener(|this, _, _, cx| {
-                    this.open_settings_group("settings-group-bench", "Bench instruments", cx)
+                    this.open_settings_group(settings::SettingsGroup::BenchInstruments, cx)
                 }),
                 true,
             )
@@ -3031,11 +3038,15 @@ impl Render for CaptureWindow {
         } else {
             detail_parts.join("\n")
         };
-        let technical_detail_text =
-            technical_diagnostics_text(&s, self.source, &bench_state, effective_bench_targets);
+        let technical_detail_text = technical_diagnostics_text(
+            &s,
+            self.source_mode.session_source(),
+            &bench_state,
+            effective_bench_targets,
+        );
         let session_details_available = !session_detail_text.is_empty() || s.diagnostics.is_some();
         let status_text = if (s.phase == Phase::Idle
-            || (self.source == Source::Replay && s.phase == Phase::Completed))
+            || (self.source_mode.session_source() == Source::Replay && s.phase == Phase::Completed))
             && !self.status.is_empty()
         {
             self.status.clone()
@@ -3762,9 +3773,10 @@ impl Render for CaptureWindow {
                     ),
                 )
             })
-            .when(self.source != Source::Replay, |rail| {
-                rail.child(setup).child(bench_piezo)
-            })
+            .when(
+                self.source_mode.session_source() != Source::Replay,
+                |rail| rail.child(setup).child(bench_piezo),
+            )
             .when(replay_mode, |rail| {
                 rail.child(section_label("CLIP & FILTERS", p))
                     .when_some(replay_selection_controls, |rail, section| {
@@ -3838,9 +3850,10 @@ impl Render for CaptureWindow {
             right_rail = right_rail.w_full();
         }
         let right_rail = right_rail
-            .when(self.source != Source::Replay, |rail| {
-                rail.child(recording_controls)
-            })
+            .when(
+                self.source_mode.session_source() != Source::Replay,
+                |rail| rail.child(recording_controls),
+            )
             .child(
                 design_controls::pane("shell-rerun-pane", "Rerun", p)
                     .child(rail_section_header("RERUN", p))
@@ -3855,9 +3868,10 @@ impl Render for CaptureWindow {
                                     self.layout_observations.clone(),
                                 ))
                             })
-                            .when(self.source != Source::Replay, |body| {
-                                body.child(rerun_toggle.w_full())
-                            }),
+                            .when(
+                                self.source_mode.session_source() != Source::Replay,
+                                |body| body.child(rerun_toggle.w_full()),
+                            ),
                     ),
             )
             .when(show_event_details, |rail| rail.child(event_metrics))
@@ -4073,7 +4087,7 @@ impl Render for CaptureWindow {
                     return;
                 }
                 if Self::command_palette_slash_shortcut(event) && this.command_palette.is_none() {
-                    let playback_collision = this.source == Source::Replay
+                    let playback_collision = this.source_mode.session_source() == Source::Replay
                         && this
                             .playback_shortcuts()
                             .action_for(&event.keystroke)
@@ -4084,7 +4098,7 @@ impl Render for CaptureWindow {
                         return;
                     }
                 }
-                if this.source != Source::Replay || event.is_held {
+                if this.source_mode.session_source() != Source::Replay || event.is_held {
                     return;
                 }
                 if let Some(action) = this.playback_shortcuts().action_for(&event.keystroke) {

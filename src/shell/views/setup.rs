@@ -76,7 +76,7 @@ pub(crate) fn setup_card(
                         .text_color(rgb(p.secondary))
                         .child(
                             if connection == ui_design::CameraConnectionState::Connected {
-                                capture.device.clone()
+                                "Native camera connected".to_owned()
                             } else {
                                 connection.description().to_owned()
                             },

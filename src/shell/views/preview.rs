@@ -199,16 +199,19 @@ impl CaptureWindow {
             .gap_2()
             .px_3()
             .py_2()
-            .when(self.source != Source::Replay, |footer| {
-                footer.child(button(
-                    "toggle-preview",
-                    self.command_state.preview_label(),
-                    p,
-                    false,
-                    cx.listener(|this, _, _, cx| this.toggle_preview(cx)),
-                    matches!(s.phase, Phase::Running)
-                        && self.command_state.preview_action_available(),
-                ))
-            })
+            .when(
+                self.source_mode.session_source() != Source::Replay,
+                |footer| {
+                    footer.child(button(
+                        "toggle-preview",
+                        self.command_state.preview_label(),
+                        p,
+                        false,
+                        cx.listener(|this, _, _, cx| this.toggle_preview(cx)),
+                        matches!(s.phase, Phase::Running)
+                            && self.command_state.preview_action_available(),
+                    ))
+                },
+            )
     }
 }

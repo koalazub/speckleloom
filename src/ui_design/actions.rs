@@ -94,40 +94,6 @@ pub enum ShellContext {
     },
 }
 
-impl ShellContext {
-    pub fn live(
-        source: Source,
-        phase: &Phase,
-        has_image: bool,
-        closing: bool,
-        recording_active: bool,
-    ) -> Self {
-        Self::Live {
-            source,
-            phase: phase.clone(),
-            has_image,
-            closing,
-            recording_active,
-        }
-    }
-
-    pub fn replay(
-        stage: ReplayStage,
-        loaded: bool,
-        looping: bool,
-        closing: bool,
-        has_image: bool,
-    ) -> Self {
-        Self::Replay {
-            stage,
-            loaded,
-            looping,
-            closing,
-            has_image,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShellActions {
     pub primary_action: PrimaryAction,
@@ -142,52 +108,6 @@ pub struct ShellActions {
 }
 
 impl ShellActions {
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(
-        selected_source: Source,
-        phase: &Phase,
-        has_image: bool,
-        closing: bool,
-        replay_loaded: bool,
-        replay_looping: bool,
-    ) -> Self {
-        let context = if selected_source == Source::Replay {
-            ShellContext::replay(
-                ReplayStage::from_phase(phase),
-                replay_loaded,
-                replay_looping,
-                closing,
-                has_image,
-            )
-        } else {
-            ShellContext::live(selected_source, phase, has_image, closing, false)
-        };
-        Self::from_context(&context)
-    }
-
-    pub fn new_with_recording(
-        selected_source: Source,
-        phase: &Phase,
-        has_image: bool,
-        closing: bool,
-        replay_loaded: bool,
-        replay_looping: bool,
-        recording_active: bool,
-    ) -> Self {
-        let context = if selected_source == Source::Replay {
-            ShellContext::replay(
-                ReplayStage::from_phase(phase),
-                replay_loaded,
-                replay_looping,
-                closing,
-                has_image,
-            )
-        } else {
-            ShellContext::live(selected_source, phase, has_image, closing, recording_active)
-        };
-        Self::from_context(&context)
-    }
-
     pub fn from_context(context: &ShellContext) -> Self {
         match context {
             ShellContext::Replay {
@@ -335,7 +255,24 @@ pub fn primary_action_label(source: Source, active: bool, stopping: bool) -> &'s
     } else {
         Phase::Idle
     };
-    ShellActions::new(source, &phase, false, false, false, false).primary_label
+    let context = if source == Source::Replay {
+        ShellContext::Replay {
+            stage: ReplayStage::from_phase(&phase),
+            loaded: false,
+            looping: false,
+            closing: false,
+            has_image: false,
+        }
+    } else {
+        ShellContext::Live {
+            source,
+            phase,
+            has_image: false,
+            closing: false,
+            recording_active: false,
+        }
+    };
+    ShellActions::from_context(&context).primary_label
 }
 
 pub fn source_description(source: Source) -> &'static str {
@@ -365,6 +302,38 @@ pub fn phase_label(source: Source, phase: &Phase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn live_context(
+        source: Source,
+        phase: &Phase,
+        has_image: bool,
+        closing: bool,
+        recording_active: bool,
+    ) -> ShellContext {
+        ShellContext::Live {
+            source,
+            phase: phase.clone(),
+            has_image,
+            closing,
+            recording_active,
+        }
+    }
+
+    fn replay_context(
+        stage: ReplayStage,
+        loaded: bool,
+        looping: bool,
+        closing: bool,
+        has_image: bool,
+    ) -> ShellContext {
+        ShellContext::Replay {
+            stage,
+            loaded,
+            looping,
+            closing,
+            has_image,
+        }
+    }
 
     #[test]
     fn primary_action_tracks_source_and_capture_phase() {
@@ -401,7 +370,9 @@ mod tests {
     #[test]
     fn replay_without_a_recording_offers_open_from_idle_failed_and_completed() {
         for phase in [Phase::Idle, Phase::Error, Phase::Completed] {
-            let actions = ShellActions::new(Source::Replay, &phase, false, false, false, false);
+            let context =
+                replay_context(ReplayStage::from_phase(&phase), false, false, false, false);
+            let actions = ShellActions::from_context(&context);
             assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
             assert_eq!(actions.primary_label, OPEN_RECORDING_LABEL);
             assert!(actions.primary.is_enabled());
@@ -414,8 +385,8 @@ mod tests {
 
     #[test]
     fn completed_replay_keeps_the_recording_and_offers_replay_from_start() {
-        let actions =
-            ShellActions::new(Source::Replay, &Phase::Completed, false, false, true, false);
+        let context = replay_context(ReplayStage::Completed, true, false, false, false);
+        let actions = ShellActions::from_context(&context);
         assert_eq!(actions.primary_action, PrimaryAction::ReplayRecording);
         assert_eq!(actions.primary_label, REPLAY_FROM_START_LABEL);
         assert!(actions.primary.is_enabled());
@@ -430,7 +401,8 @@ mod tests {
 
     #[test]
     fn failed_replay_opens_another_recording_and_disables_loop() {
-        let actions = ShellActions::new(Source::Replay, &Phase::Error, false, false, true, false);
+        let context = replay_context(ReplayStage::Failed, true, false, false, false);
+        let actions = ShellActions::from_context(&context);
         assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
         assert_eq!(actions.primary_label, OPEN_RECORDING_LABEL);
         assert!(actions.primary.is_enabled());
@@ -448,7 +420,8 @@ mod tests {
     #[test]
     fn replay_running_keeps_stop_primary_and_loops_until_the_worker_ends() {
         for phase in [Phase::Starting, Phase::Running] {
-            let actions = ShellActions::new(Source::Replay, &phase, true, false, true, true);
+            let context = replay_context(ReplayStage::from_phase(&phase), true, true, false, true);
+            let actions = ShellActions::from_context(&context);
             assert_eq!(actions.replay_stage, Some(ReplayStage::from_phase(&phase)));
             assert_eq!(actions.primary_action, PrimaryAction::StopReplay);
             assert_eq!(actions.primary_label, STOP_REPLAY_LABEL);
@@ -466,7 +439,8 @@ mod tests {
 
     #[test]
     fn replay_stopping_disables_every_secondary_action_until_the_worker_exits() {
-        let actions = ShellActions::new(Source::Replay, &Phase::Stopping, true, false, true, false);
+        let context = replay_context(ReplayStage::Stopping, true, false, false, true);
+        let actions = ShellActions::from_context(&context);
         assert_eq!(actions.primary_action, PrimaryAction::StoppingReplay);
         assert_eq!(actions.primary_label, STOPPING_REPLAY_LABEL);
         assert!(!actions.primary.is_enabled());
@@ -484,7 +458,8 @@ mod tests {
 
     #[test]
     fn closing_disables_the_primary_but_keeps_loop_visible_and_disabled() {
-        let actions = ShellActions::new(Source::Replay, &Phase::Running, true, true, true, false);
+        let context = replay_context(ReplayStage::Running, true, false, true, true);
+        let actions = ShellActions::from_context(&context);
         assert!(!actions.primary.is_enabled());
         assert_eq!(
             actions.primary.blocked_reason(),
@@ -499,14 +474,15 @@ mod tests {
             Some(SESSION_CLOSING_REASON)
         );
         assert!(!actions.focus.is_visible());
-        let completed =
-            ShellActions::new(Source::Replay, &Phase::Completed, false, true, true, true);
+        let completed_context = replay_context(ReplayStage::Completed, true, true, true, false);
+        let completed = ShellActions::from_context(&completed_context);
         assert_eq!(completed.primary_action, PrimaryAction::ReplayRecording);
         assert!(!completed.primary.is_enabled());
         assert!(!completed.open_recording.is_visible());
         assert!(completed.replay_loop.is_visible());
         assert!(!completed.replay_loop.is_enabled());
-        let camera = ShellActions::new(Source::Camera, &Phase::Idle, false, true, false, false);
+        let camera_context = live_context(Source::Camera, &Phase::Idle, false, true, false);
+        let camera = ShellActions::from_context(&camera_context);
         assert!(!camera.primary.is_enabled());
         assert_eq!(camera.primary_label, "Start Camera Preview");
         assert!(!camera.open_recording.is_visible());
@@ -517,7 +493,8 @@ mod tests {
     fn open_recording_is_available_from_every_source_without_an_active_session() {
         for source in [Source::Camera, Source::Synthetic] {
             for phase in [Phase::Idle, Phase::Completed, Phase::Error] {
-                let actions = ShellActions::new(source, &phase, false, false, false, false);
+                let context = live_context(source, &phase, false, false, false);
+                let actions = ShellActions::from_context(&context);
                 assert!(actions.open_recording.is_visible(), "{source:?} {phase:?}");
                 assert!(actions.open_recording.is_enabled(), "{source:?} {phase:?}");
                 assert_eq!(actions.replay_stage, None);
@@ -526,19 +503,13 @@ mod tests {
                 assert!(!actions.focus.is_visible());
             }
             for phase in [Phase::Starting, Phase::Running, Phase::Stopping] {
-                let actions = ShellActions::new(source, &phase, true, false, false, false);
+                let context = live_context(source, &phase, true, false, false);
+                let actions = ShellActions::from_context(&context);
                 assert!(actions.open_recording.is_visible(), "{source:?} {phase:?}");
                 assert!(actions.open_recording.is_enabled(), "{source:?} {phase:?}");
             }
-            let recording = ShellActions::new_with_recording(
-                source,
-                &Phase::Running,
-                true,
-                false,
-                false,
-                false,
-                true,
-            );
+            let context = live_context(source, &Phase::Running, true, false, true);
+            let recording = ShellActions::from_context(&context);
             assert!(recording.open_recording.is_visible());
             assert!(!recording.open_recording.is_enabled());
             assert_eq!(
@@ -547,42 +518,43 @@ mod tests {
             );
         }
         for phase in [Phase::Idle, Phase::Completed, Phase::Error] {
-            let actions = ShellActions::new(Source::Replay, &phase, false, false, false, false);
+            let context =
+                replay_context(ReplayStage::from_phase(&phase), false, false, false, false);
+            let actions = ShellActions::from_context(&context);
             assert_eq!(actions.primary_action, PrimaryAction::OpenRecording);
             assert!(actions.primary.is_enabled());
         }
     }
 
     #[test]
-    fn typed_shell_contexts_match_the_legacy_boolean_constructors() {
-        let contexts = [
-            (
-                ShellContext::live(Source::Camera, &Phase::Running, true, false, true),
-                ShellActions::new_with_recording(
-                    Source::Camera,
-                    &Phase::Running,
-                    true,
-                    false,
-                    false,
-                    false,
-                    true,
-                ),
-            ),
-            (
-                ShellContext::replay(ReplayStage::Running, true, true, false, false),
-                ShellActions::new(Source::Replay, &Phase::Running, false, false, true, true),
-            ),
-            (
-                ShellContext::replay(ReplayStage::Completed, true, false, true, true),
-                ShellActions::new(Source::Replay, &Phase::Completed, true, true, true, false),
-            ),
-        ];
-        for (context, legacy) in contexts {
-            assert_eq!(ShellActions::from_context(&context), legacy);
-        }
-        let live = ShellContext::live(Source::Camera, &Phase::Idle, false, false, false);
-        let actions = ShellActions::from_context(&live);
+    fn typed_contexts_expose_stage_and_live_recording_state() {
+        let running_live = live_context(Source::Camera, &Phase::Running, true, false, true);
+        let actions = ShellActions::from_context(&running_live);
+        assert_eq!(actions.primary_action, PrimaryAction::StopPreview);
+        assert_eq!(actions.primary_label, "Stop Preview");
+        assert!(!actions.open_recording.is_enabled());
+        assert_eq!(
+            actions.open_recording.blocked_reason(),
+            Some(OPEN_RECORDING_RECORDING_REASON)
+        );
+
+        let running_replay = replay_context(ReplayStage::Running, true, true, false, true);
+        let actions = ShellActions::from_context(&running_replay);
+        assert_eq!(actions.primary_action, PrimaryAction::StopReplay);
+        assert_eq!(actions.replay_stage, Some(ReplayStage::Running));
+        assert!(actions.replay_loop_checked);
+        assert!(actions.focus.is_visible());
+
+        let completed_replay = replay_context(ReplayStage::Completed, true, false, true, true);
+        let actions = ShellActions::from_context(&completed_replay);
+        assert_eq!(actions.primary_action, PrimaryAction::ReplayRecording);
+        assert_eq!(actions.primary_label, REPLAY_FROM_START_LABEL);
+        assert!(!actions.primary.is_enabled());
+
+        let idle_live = live_context(Source::Camera, &Phase::Idle, false, false, false);
+        let actions = ShellActions::from_context(&idle_live);
         assert_eq!(actions.replay_stage, None);
+        assert_eq!(actions.primary_action, PrimaryAction::StartCamera);
         assert!(!actions.focus.is_visible());
     }
 }

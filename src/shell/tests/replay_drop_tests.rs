@@ -1,6 +1,7 @@
 use super::{
-    CaptureWindow, Launch, LayoutState, Phase, PiezoViewState, ShutdownCoordinator, ShutdownIntent,
-    Source, Supervisor, agent_bridge, settings, wait_for_supervisor_terminal,
+    CaptureSourceMode, CaptureWindow, Launch, LayoutState, Phase, PiezoViewState,
+    ShutdownCoordinator, ShutdownIntent, Source, Supervisor, agent_bridge, settings,
+    wait_for_supervisor_terminal,
 };
 use crate::shell::NotificationDismissals;
 use gpui::{
@@ -105,8 +106,6 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
                         CaptureWindow {
                             status: "Ready".into(),
                             focus_handle,
-                            device: "Not checked".into(),
-                            device_available: false,
                             preferences,
                             preferences_path: settings::Settings::file_path(),
                             settings_load_warning: None,
@@ -122,15 +121,13 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
                             close_state: std::rc::Rc::new(std::cell::RefCell::new(
                                 ShutdownCoordinator::default(),
                             )),
-                            source: Source::Camera,
+                            source_mode: CaptureSourceMode::selection(Source::Camera),
                             replay_analysis: view_cx
                                 .new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
                             telemetry: view_cx
                                 .new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
-                            selected_source: Source::Camera,
                             replay_selection_generation: 0,
                             command_state: super::command_state::CommandState::default(),
-                            frozen_frame: None,
                             show_event_view: true,
                             preview_focus_mode: false,
                             centre_view: super::CentreView::Events,
@@ -163,7 +160,6 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
                             full_screen: false,
                             output_path: PathBuf::new(),
                             replay_selection: crate::replay_selection::ReplaySelection::Empty,
-                            replay_completion_handled: false,
                             pending_launch: None,
                             paint_evidence: Default::default(),
                             preview_textures: Default::default(),
@@ -411,7 +407,8 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         );
     }
     assert_eq!(
-        root.read_with(cx, |view, _| view.source).unwrap(),
+        root.read_with(cx, |view, _| view.source_mode.session_source())
+            .unwrap(),
         Source::Replay
     );
     let first_generation = supervisor
@@ -475,7 +472,8 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
         Some(second_replay)
     );
     assert_eq!(
-        root.read_with(cx, |view, _| view.source).unwrap(),
+        root.read_with(cx, |view, _| view.source_mode.session_source())
+            .unwrap(),
         Source::Replay
     );
     supervisor.stop();
@@ -504,8 +502,6 @@ async fn open_recording_prompt_validates_the_selected_file_off_the_ui_thread(
         CaptureWindow {
             status: "Ready".into(),
             focus_handle,
-            device: "Not checked".into(),
-            device_available: false,
             preferences,
             preferences_path: settings::Settings::file_path(),
             settings_load_warning: None,
@@ -519,13 +515,11 @@ async fn open_recording_prompt_validates_the_selected_file_off_the_ui_thread(
             _snapshot_subscription: subscription,
             _snapshot_task: task,
             close_state: std::rc::Rc::new(std::cell::RefCell::new(ShutdownCoordinator::default())),
-            source: Source::Replay,
+            source_mode: CaptureSourceMode::selection(Source::Replay),
             replay_analysis: view_cx.new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
             telemetry: view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
-            selected_source: Source::Replay,
             replay_selection_generation: 0,
             command_state: super::command_state::CommandState::default(),
-            frozen_frame: None,
             show_event_view: true,
             preview_focus_mode: false,
             centre_view: super::CentreView::Events,
@@ -558,7 +552,6 @@ async fn open_recording_prompt_validates_the_selected_file_off_the_ui_thread(
             full_screen: false,
             output_path: PathBuf::new(),
             replay_selection: crate::replay_selection::ReplaySelection::Empty,
-            replay_completion_handled: false,
             pending_launch: None,
             paint_evidence: Default::default(),
             preview_textures: Default::default(),
@@ -618,8 +611,6 @@ async fn opening_a_recording_from_the_camera_tab_selects_and_starts_replay(
         CaptureWindow {
             status: "Ready".into(),
             focus_handle,
-            device: "Not checked".into(),
-            device_available: false,
             preferences,
             preferences_path: settings::Settings::file_path(),
             settings_load_warning: None,
@@ -633,13 +624,11 @@ async fn opening_a_recording_from_the_camera_tab_selects_and_starts_replay(
             _snapshot_subscription: subscription,
             _snapshot_task: task,
             close_state: std::rc::Rc::new(std::cell::RefCell::new(ShutdownCoordinator::default())),
-            source: Source::Camera,
+            source_mode: CaptureSourceMode::selection(Source::Camera),
             replay_analysis: view_cx.new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
             telemetry: view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
-            selected_source: Source::Camera,
             replay_selection_generation: 0,
             command_state: super::command_state::CommandState::default(),
-            frozen_frame: None,
             show_event_view: true,
             preview_focus_mode: false,
             centre_view: super::CentreView::Events,
@@ -672,7 +661,6 @@ async fn opening_a_recording_from_the_camera_tab_selects_and_starts_replay(
             full_screen: false,
             output_path: PathBuf::new(),
             replay_selection: crate::replay_selection::ReplaySelection::Empty,
-            replay_completion_handled: false,
             pending_launch: None,
             paint_evidence: Default::default(),
             preview_textures: Default::default(),
@@ -711,8 +699,8 @@ async fn opening_a_recording_from_the_camera_tab_selects_and_starts_replay(
         assert!(subscription.changed().await);
     }
     view.read_with(cx, |view, _| {
-        assert_eq!(view.source, Source::Replay);
-        assert_eq!(view.selected_source, Source::Replay);
+        assert_eq!(view.source_mode.session_source(), Source::Replay);
+        assert_eq!(view.source_mode.selected_source(), Source::Replay);
         assert_eq!(view.replay_selection.path(), Some(recording.as_path()));
     });
     supervisor.stop();

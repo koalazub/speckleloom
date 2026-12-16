@@ -2,7 +2,7 @@ use crate::settings::{CentreView, SettingsGroup};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteAction {
-    OpenSettingsGroup(&'static str, &'static str),
+    OpenSettingsGroup(SettingsGroup),
     ToggleBenchDisplays,
     ToggleAutoSetupBench,
     ToggleRecording,
@@ -28,33 +28,23 @@ pub(crate) enum CommandRecordingState {
     Recording,
 }
 
+impl CommandRecordingState {
+    pub(crate) fn resolve(preparation_active: bool, recording_active: bool) -> Self {
+        if preparation_active {
+            Self::Preparing
+        } else if recording_active {
+            Self::Recording
+        } else {
+            Self::Idle
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PaletteContext {
     pub(crate) bench_darkening: bool,
     pub(crate) auto_setup_bench: bool,
     pub(crate) recording: CommandRecordingState,
-}
-
-impl PaletteContext {
-    pub(crate) fn from_flags(
-        bench_darkening: bool,
-        auto_setup_bench: bool,
-        recording_active: bool,
-        preparation_active: bool,
-    ) -> Self {
-        let recording = if preparation_active {
-            CommandRecordingState::Preparing
-        } else if recording_active {
-            CommandRecordingState::Recording
-        } else {
-            CommandRecordingState::Idle
-        };
-        Self {
-            bench_darkening,
-            auto_setup_bench,
-            recording,
-        }
-    }
 }
 
 fn settings_group_entry(group: SettingsGroup) -> PaletteEntry {
@@ -90,12 +80,11 @@ fn settings_group_entry(group: SettingsGroup) -> PaletteEntry {
             "settings developer telemetry metrics diagnostics counters",
         ),
     };
-    let (id, group_title) = group.palette_target();
     PaletteEntry {
         title,
         detail: detail.to_owned(),
         keywords,
-        action: PaletteAction::OpenSettingsGroup(id, group_title),
+        action: PaletteAction::OpenSettingsGroup(group),
     }
 }
 

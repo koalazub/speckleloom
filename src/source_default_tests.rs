@@ -3,6 +3,56 @@ use ::core::prelude::v1::test;
 use gpui::AppContext;
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn source_mode_tracks_selection_and_session_launch_transitions() {
+    let mut mode = CaptureSourceMode::selection(Source::Replay);
+    assert_eq!(mode.session_source(), Source::Replay);
+    assert_eq!(mode.selected_source(), Source::Replay);
+
+    mode.select(Source::Camera);
+    assert_eq!(mode, CaptureSourceMode::Selection(Source::Camera));
+
+    mode.begin_session(Source::Camera);
+    assert_eq!(
+        mode,
+        CaptureSourceMode::Live {
+            source: Source::Camera,
+            selected: Source::Camera,
+        }
+    );
+
+    mode.select(Source::Replay);
+    assert_eq!(mode.session_source(), Source::Camera);
+    assert_eq!(mode.selected_source(), Source::Replay);
+    assert!(mode.is_replay_related());
+    assert_eq!(mode.action_source(true), Source::Camera);
+    assert_eq!(mode.action_source(false), Source::Replay);
+
+    mode.begin_session(Source::Replay);
+    assert_eq!(
+        mode,
+        CaptureSourceMode::Replay {
+            selected: Source::Replay,
+            completion: ReplayCompletionNotice::Pending,
+        }
+    );
+    mode.select(Source::Camera);
+    assert_eq!(mode.session_source(), Source::Replay);
+    assert_eq!(mode.selected_source(), Source::Camera);
+
+    if let CaptureSourceMode::Replay { completion, .. } = &mut mode {
+        *completion = ReplayCompletionNotice::Announced;
+    }
+    mode.arm_replay_completion();
+    assert_eq!(
+        mode,
+        CaptureSourceMode::Replay {
+            selected: Source::Camera,
+            completion: ReplayCompletionNotice::Pending,
+        }
+    );
+}
+
 #[::core::prelude::v1::test]
 fn persisted_defaults_select_idle_actions_and_active_sessions_reject_overrides() {
     for (preference, source, label) in [
@@ -57,8 +107,6 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
         CaptureWindow {
             status: "Default source fixture".into(),
             focus_handle,
-            device: "Not checked".into(),
-            device_available: false,
             preferences: window_preferences.clone(),
             preferences_path: std::env::temp_dir().join(format!(
                 "prophesee-source-default-{}.conf",
@@ -75,13 +123,11 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             _snapshot_subscription: window_supervisor.subscribe(),
             _snapshot_task: cx.spawn(async move |_, _| {}),
             close_state: std::rc::Rc::new(std::cell::RefCell::new(CloseWaitState::default())),
-            source: Source::Camera,
+            source_mode: CaptureSourceMode::selection(selected_source),
             replay_analysis,
             telemetry,
-            selected_source,
             replay_selection_generation: 0,
             command_state: command_state::CommandState::default(),
-            frozen_frame: None,
             show_event_view: true,
             preview_focus_mode: false,
             centre_view: super::CentreView::Events,
@@ -114,7 +160,6 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             full_screen: false,
             output_path: PathBuf::new(),
             replay_selection: crate::replay_selection::ReplaySelection::Empty,
-            replay_completion_handled: false,
             pending_launch: None,
             paint_evidence: Default::default(),
             preview_textures: Default::default(),
@@ -141,7 +186,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     window_cx.update(|window, app| window.draw(app).clear(app));
     assert_eq!(supervisor.snapshot().phase, Phase::Idle);
     assert_eq!(
-        capture.read_with(window_cx, |view, _| view.selected_source),
+        capture.read_with(window_cx, |view, _| view.source_mode.selected_source()),
         Source::Replay
     );
     assert_eq!(
@@ -153,7 +198,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     window_cx.update(|window, app| window.draw(app).clear(app));
     assert_eq!(supervisor.snapshot().phase, Phase::Idle);
     assert_eq!(
-        capture.read_with(window_cx, |view, _| view.selected_source),
+        capture.read_with(window_cx, |view, _| view.source_mode.selected_source()),
         Source::Replay
     );
     assert_eq!(
@@ -168,7 +213,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
     window_cx.update(|window, app| window.draw(app).clear(app));
     assert_eq!(supervisor.snapshot().phase, Phase::Idle);
     assert_eq!(
-        capture.read_with(window_cx, |view, _| view.selected_source),
+        capture.read_with(window_cx, |view, _| view.source_mode.selected_source()),
         Source::Synthetic
     );
     assert_eq!(

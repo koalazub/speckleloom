@@ -350,17 +350,11 @@ pub(crate) fn run() {
                         supervisor.clone(),
                         snapshot_subscription.clone(),
                         |this, snapshot, cx| {
-                            if this.source == Source::Camera {
-                                this.device_available = snapshot.camera_ready;
-                                this.device = if snapshot.camera_ready {
-                                    "Native camera connected".into()
-                                } else {
-                                    "Camera is not open".into()
-                                };
-                            }
+                            let session_source = this.source_mode.session_source();
+                            let replay_session = session_source == Source::Replay;
                             let previous_generation = this.command_state.source_generation();
                             let source_changed =
-                                snapshot.source.is_some_and(|source| source != this.source);
+                                snapshot.source.is_some_and(|source| source != session_source);
                             let previous_paused = this.command_state.preview_paused();
                             let delivery_failure = snapshot.control_delivery_failure.as_ref();
                             this.command_state
@@ -377,7 +371,7 @@ pub(crate) fn run() {
                                 if this.supervisor.is_recording_preparation_active() {
                                     this.advance_recording_preparation(cx)
                                 } else {
-                                    if this.source == Source::Camera {
+                                    if session_source == Source::Camera {
                                         this.advance_calibrated_recording(cx);
                                     }
                                     false
@@ -392,26 +386,12 @@ pub(crate) fn run() {
                                 this.show_session_details = false;
                             }
                             if previous_paused != this.command_state.preview_paused() {
-                                this.frozen_frame =
-                                    if this.command_state.preview_paused() == Some(true) {
-                                        snapshot.frame.clone()
-                                    } else {
-                                        None
-                                    };
                                 this.piezo_view.borrow_mut().paused_frame =
                                     if this.command_state.preview_paused() == Some(true) {
                                         snapshot.piezo_frame.clone()
                                     } else {
                                         None
                                     };
-                            }
-                            if matches!(
-                                snapshot.phase,
-                                Phase::Starting | Phase::Running | Phase::Stopping
-                            ) && this.command_state.preview_paused() != Some(true)
-                                && snapshot.frame.is_some()
-                            {
-                                this.frozen_frame = snapshot.frame.clone();
                             }
                             if this.command_state.message().is_none()
                                 && snapshot.phase != Phase::Idle
@@ -422,7 +402,7 @@ pub(crate) fn run() {
                             {
                                 this.status = snapshot.message.clone();
                             }
-                            if this.source == Source::Replay && !snapshot.phase.is_active() {
+                            if replay_session && !snapshot.phase.is_active() {
                                 this.preview_focus_mode = false;
                             }
                             this.handle_replay_completion(snapshot);
@@ -441,8 +421,6 @@ pub(crate) fn run() {
                             || "Ready. Choose a source.".into(),
                             |_| "Settings need attention. Defaults are active.".into(),
                         ),
-                        device: "Not checked".into(),
-                        device_available: false,
                         preferences: settings.clone(),
                         preferences_path: settings::Settings::file_path(),
                         settings_load_warning,
@@ -456,13 +434,11 @@ pub(crate) fn run() {
                         _snapshot_subscription: snapshot_subscription,
                         _snapshot_task: snapshot_task,
                         close_state,
-                        source: Source::Camera,
+                        source_mode: CaptureSourceMode::selection(selected_source),
                         replay_analysis,
                         telemetry,
-                        selected_source,
                         replay_selection_generation: 0,
                         command_state: command_state::CommandState::default(),
-                        frozen_frame: None,
                         show_event_view: true,
                         preview_focus_mode: false,
                         centre_view: initial_centre_view,
@@ -495,7 +471,6 @@ pub(crate) fn run() {
                         full_screen: false,
                         output_path: PathBuf::new(),
                         replay_selection: crate::replay_selection::ReplaySelection::Empty,
-                        replay_completion_handled: false,
                         pending_launch: None,
                         paint_evidence: Default::default(),
                         preview_textures: Default::default(),

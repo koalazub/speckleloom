@@ -441,8 +441,10 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                         .and_then(|inner| inner),
                     ProbeCommand::ReleaseSynthetic => this
                         .update(cx, |view, cx| -> Result<(), String> {
-                            let command =
-                                synthetic_release_command(view.source, view.preview_is_paused())?;
+                            let command = synthetic_release_command(
+                                view.source_mode.session_source(),
+                                view.preview_is_paused(),
+                            )?;
                             let accumulation_ms = view
                                 .preferences
                                 .lock()
@@ -550,7 +552,7 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     request_id: last_id,
                     pid: std::process::id(),
                     phase: format!("{:?}", s.phase),
-                    source_label: view.source.label().to_owned(),
+                    source_label: view.source_mode.session_source().label().to_owned(),
                     total_events: s.total_events,
                     output_bytes: s.output_bytes,
                     frame_sequence: s.frame.as_ref().map(|frame| frame.sequence),
@@ -564,10 +566,14 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                     output_directory: prefs.output_dir().display().to_string(),
                     recording_output_path: view.output_path.display().to_string(),
                     error: error.clone(),
-                    selected_source_label: view.selected_source.label().to_owned(),
-                    phase_label: crate::ui_design::phase_label(view.source, &s.phase).to_owned(),
+                    selected_source_label: view.source_mode.selected_source().label().to_owned(),
+                    phase_label: crate::ui_design::phase_label(
+                        view.source_mode.session_source(),
+                        &s.phase,
+                    )
+                    .to_owned(),
                     primary_label: crate::ui_design::primary_action_label(
-                        view.selected_source,
+                        view.source_mode.selected_source(),
                         matches!(
                             s.phase,
                             crate::process_supervisor::Phase::Starting

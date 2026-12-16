@@ -216,7 +216,7 @@ pub(crate) struct SettingsWindow {
     status: SettingsStatus,
     operation_generation: u64,
     focus_handle: gpui::FocusHandle,
-    highlighted_group: Option<&'static str>,
+    highlighted_group: Option<SettingsGroup>,
     scroll_handle: ScrollHandle,
     shortcut_capture: ShortcutCapture,
     open_popup: SettingsPopup,
@@ -398,18 +398,10 @@ impl SettingsWindow {
         }
     }
 
-    pub(crate) fn highlight_group(
-        &mut self,
-        id: &'static str,
-        title: &'static str,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.highlighted_group = Some(id);
-        self.note(format!("Showing {title} settings."));
-        let group_index = SettingsGroup::from_id(id)
-            .unwrap_or(SettingsGroup::Startup)
-            .index();
-        let mut index = group_index + 1;
+    pub(crate) fn highlight_group(&mut self, group: SettingsGroup, cx: &mut Context<'_, Self>) {
+        self.highlighted_group = Some(group);
+        self.note(format!("Showing {} settings.", group.title()));
+        let mut index = group.index() + 1;
         if self.recovery.has_warning() {
             index += 1;
         }
@@ -1213,9 +1205,10 @@ impl Render for SettingsWindow {
             })
             .child(
                 group_card(startup_id, startup_title, "◎", p.accent, p)
-                    .when(self.highlighted_group == Some(startup_id), |card| {
-                        card.border_color(rgb(p.accent))
-                    })
+                    .when(
+                        self.highlighted_group == Some(SettingsGroup::Startup),
+                        |card| card.border_color(rgb(p.accent)),
+                    )
                     .child(labelled_row(
                         "▶",
                         p.accent,
@@ -1294,9 +1287,10 @@ impl Render for SettingsWindow {
             )
             .child(
                 group_card(recordings_id, recordings_title, "▭", p.success, p)
-                    .when(self.highlighted_group == Some(recordings_id), |card| {
-                        card.border_color(rgb(p.accent))
-                    })
+                    .when(
+                        self.highlighted_group == Some(SettingsGroup::Recordings),
+                        |card| card.border_color(rgb(p.accent)),
+                    )
                     .child(labelled_row(
                         "▭",
                         p.success,
@@ -1349,9 +1343,10 @@ impl Render for SettingsWindow {
             )
             .child(
                 group_card(preview_id, preview_title, "◐", p.warning, p)
-                    .when(self.highlighted_group == Some(preview_id), |card| {
-                        card.border_color(rgb(p.accent))
-                    })
+                    .when(
+                        self.highlighted_group == Some(SettingsGroup::Preview),
+                        |card| card.border_color(rgb(p.accent)),
+                    )
                     .child(labelled_row(
                         "◐",
                         p.warning,
@@ -1492,9 +1487,10 @@ impl Render for SettingsWindow {
             )
             .child(
                 group_card(playback_id, playback_title, "⌘", p.accent, p)
-                    .when(self.highlighted_group == Some(playback_id), |card| {
-                        card.border_color(rgb(p.accent))
-                    })
+                    .when(
+                        self.highlighted_group == Some(SettingsGroup::PlaybackShortcuts),
+                        |card| card.border_color(rgb(p.accent)),
+                    )
                     .child(div().px_4().pb_2().child(helper_text(
                         "Click a shortcut, then press keys. Esc cancels.",
                         p,
@@ -1575,9 +1571,10 @@ impl Render for SettingsWindow {
             )
             .child({
                 let mut bench_card = group_card(bench_id, bench_title, "◐", p.secondary, p)
-                    .when(self.highlighted_group == Some(bench_id), |card| {
-                        card.border_color(rgb(p.accent))
-                    })
+                    .when(
+                        self.highlighted_group == Some(SettingsGroup::BenchInstruments),
+                        |card| card.border_color(rgb(p.accent)),
+                    )
                     .child(labelled_row(
                         "◈",
                         p.accent,
@@ -1831,9 +1828,10 @@ impl Render for SettingsWindow {
             })
             .child(
                 group_card(developer_id, developer_title, "⌥", p.danger, p)
-                    .when(self.highlighted_group == Some(developer_id), |card| {
-                        card.border_color(rgb(p.accent))
-                    })
+                    .when(
+                        self.highlighted_group == Some(SettingsGroup::Developer),
+                        |card| card.border_color(rgb(p.accent)),
+                    )
                     .child(labelled_row(
                         "⌥",
                         p.danger,

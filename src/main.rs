@@ -131,6 +131,89 @@ enum VoiceListenerLifecycle {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayCompletionNotice {
+    Pending,
+    Announced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureSourceMode {
+    Selection(Source),
+    Live {
+        source: Source,
+        selected: Source,
+    },
+    Replay {
+        selected: Source,
+        completion: ReplayCompletionNotice,
+    },
+}
+
+impl CaptureSourceMode {
+    fn selection(selected: Source) -> Self {
+        Self::Selection(selected)
+    }
+
+    fn session_source(self) -> Source {
+        match self {
+            Self::Selection(selected) => selected,
+            Self::Live { source, .. } => source,
+            Self::Replay { .. } => Source::Replay,
+        }
+    }
+
+    fn selected_source(self) -> Source {
+        match self {
+            Self::Selection(selected)
+            | Self::Live { selected, .. }
+            | Self::Replay { selected, .. } => selected,
+        }
+    }
+
+    fn select(&mut self, selected: Source) {
+        *self = match *self {
+            Self::Selection(_) => Self::Selection(selected),
+            Self::Live { source, .. } => Self::Live { source, selected },
+            Self::Replay { completion, .. } => Self::Replay {
+                selected,
+                completion,
+            },
+        };
+    }
+
+    fn begin_session(&mut self, source: Source) {
+        *self = match source {
+            Source::Camera | Source::Synthetic => Self::Live {
+                source,
+                selected: source,
+            },
+            Source::Replay => Self::Replay {
+                selected: Source::Replay,
+                completion: ReplayCompletionNotice::Pending,
+            },
+        };
+    }
+
+    fn arm_replay_completion(&mut self) {
+        if let Self::Replay { completion, .. } = self {
+            *completion = ReplayCompletionNotice::Pending;
+        }
+    }
+
+    fn action_source(self, active: bool) -> Source {
+        if active {
+            self.session_source()
+        } else {
+            self.selected_source()
+        }
+    }
+
+    fn is_replay_related(self) -> bool {
+        self.session_source() == Source::Replay || self.selected_source() == Source::Replay
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VoiceListenerTrigger {
     Explicit,
     Reconcile,
@@ -144,8 +227,6 @@ struct RecordingPreparationDeadline {
 struct CaptureWindow {
     status: String,
     focus_handle: FocusHandle,
-    device: String,
-    device_available: bool,
     preferences: std::sync::Arc<std::sync::Mutex<settings::Settings>>,
     preferences_path: PathBuf,
     settings_load_warning: Option<String>,
@@ -159,13 +240,11 @@ struct CaptureWindow {
     _snapshot_subscription: SnapshotSubscription,
     _snapshot_task: Task<()>,
     close_state: std::rc::Rc<std::cell::RefCell<ShutdownCoordinator>>,
-    source: Source,
+    source_mode: CaptureSourceMode,
     replay_analysis: Entity<replay_analysis_ui::ReplayAnalysisPanel>,
     telemetry: Entity<telemetry_ui::TelemetryPanel>,
-    selected_source: Source,
     replay_selection_generation: u64,
     command_state: command_state::CommandState,
-    frozen_frame: Option<std::sync::Arc<process_supervisor::PreviewFrame>>,
     show_event_view: bool,
     preview_focus_mode: bool,
     centre_view: CentreView,
@@ -198,7 +277,6 @@ struct CaptureWindow {
     full_screen: bool,
     output_path: PathBuf,
     replay_selection: replay_selection::ReplaySelection,
-    replay_completion_handled: bool,
     pending_launch: Option<PendingLaunch>,
     paint_evidence: std::rc::Rc<std::cell::Cell<(u64, u64, u64)>>,
     preview_textures: std::rc::Rc<std::cell::RefCell<preview_texture::PreviewTextureKeeper>>,
@@ -209,7 +287,7 @@ struct CaptureWindow {
     piezo_view: std::rc::Rc<std::cell::RefCell<PiezoViewState>>,
     command_palette: Option<command_palette::CommandPaletteState>,
     command_palette_focus: FocusHandle,
-    pending_settings_highlight: Option<(&'static str, &'static str)>,
+    pending_settings_highlight: Option<settings::SettingsGroup>,
     agent_bridge: Option<agent_bridge::AgentBridge>,
     bridge_command_queue: agent_bridge::BridgeCommandQueue,
     voice_listener: VoiceListenerLifecycle,

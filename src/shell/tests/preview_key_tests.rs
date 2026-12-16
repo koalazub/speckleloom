@@ -1,7 +1,7 @@
 use super::{
-    CaptureWindow, LayoutState, Phase, PiezoViewState, ProvenanceWindowState, ShutdownCoordinator,
-    Snapshot, Source, Supervisor, agent_bridge, app_menu, command_state, inline_name_edit,
-    replay_analysis_ui, replay_selection, settings, telemetry_ui,
+    CaptureSourceMode, CaptureWindow, LayoutState, Phase, PiezoViewState, ProvenanceWindowState,
+    ShutdownCoordinator, Snapshot, Source, Supervisor, agent_bridge, app_menu, command_state,
+    inline_name_edit, replay_analysis_ui, replay_selection, settings, telemetry_ui,
 };
 use crate::capture_protocol::{self, UiCommand};
 use crate::process_supervisor::Control;
@@ -86,8 +86,6 @@ fn mount_capture(
         CaptureWindow {
             status: "Preview key fixture".into(),
             focus_handle,
-            device: "Not checked".into(),
-            device_available: false,
             preferences,
             preferences_path: settings::Settings::file_path(),
             settings_load_warning: None,
@@ -101,13 +99,11 @@ fn mount_capture(
             _snapshot_subscription: subscription,
             _snapshot_task: task,
             close_state: Rc::new(RefCell::new(ShutdownCoordinator::default())),
-            source: Source::Synthetic,
+            source_mode: CaptureSourceMode::selection(Source::Synthetic),
             replay_analysis,
             telemetry,
-            selected_source: Source::Synthetic,
             replay_selection_generation: 0,
             command_state: command_state::CommandState::default(),
-            frozen_frame: None,
             show_event_view: true,
             preview_focus_mode: false,
             centre_view: super::CentreView::Events,
@@ -140,7 +136,6 @@ fn mount_capture(
             full_screen: false,
             output_path: std::path::PathBuf::new(),
             replay_selection: replay_selection::ReplaySelection::Empty,
-            replay_completion_handled: false,
             pending_launch: None,
             paint_evidence: Default::default(),
             preview_textures: Default::default(),
@@ -221,6 +216,49 @@ fn space_on_focused_preview_toggles_pause_and_resume(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn replay_completion_notice_is_applied_once_per_completed_session(cx: &mut TestAppContext) {
+    let (capture, window_cx) = mount_capture(cx, Supervisor::new());
+    capture.update(window_cx, |view, _| {
+        view.source_mode.begin_session(Source::Replay);
+    });
+    let completed = Snapshot {
+        phase: Phase::Completed,
+        source: Some(Source::Replay),
+        completion_reason: Some(crate::process_supervisor::CompletionReason::NaturalEnd),
+        ..Snapshot::default()
+    };
+    capture.update(window_cx, |view, _| {
+        view.handle_replay_completion(&completed);
+    });
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.status.clone()),
+        "Replay finished. Replay from Start to watch it again."
+    );
+    capture.update(window_cx, |view, _| {
+        view.status = "operator status".into();
+        view.handle_replay_completion(&completed);
+    });
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.status.clone()),
+        "operator status"
+    );
+    let failed = Snapshot {
+        phase: Phase::Error,
+        source: Some(Source::Replay),
+        completion_reason: Some(crate::process_supervisor::CompletionReason::Failed),
+        ..Snapshot::default()
+    };
+    capture.update(window_cx, |view, _| {
+        view.handle_replay_completion(&failed);
+        view.handle_replay_completion(&completed);
+    });
+    assert_eq!(
+        capture.read_with(window_cx, |view, _| view.status.clone()),
+        "Replay finished. Replay from Start to watch it again."
+    );
+}
+
+#[gpui::test]
 async fn slash_opens_empty_command_palette_from_main_views_and_skips_inline_text_entry(
     cx: &mut TestAppContext,
 ) {
@@ -230,8 +268,7 @@ async fn slash_opens_empty_command_palette_from_main_views_and_skips_inline_text
     window_cx.simulate_window_resize(window_handle, size(px(1100.), px(800.)));
     for source in [Source::Camera, Source::Synthetic, Source::Replay] {
         capture.update(window_cx, |view, cx| {
-            view.source = source;
-            view.selected_source = source;
+            view.source_mode = CaptureSourceMode::selection(source);
             view.command_palette = None;
             cx.notify();
         });
@@ -371,8 +408,7 @@ async fn loaded_recording_name_renames_inline_and_rejects_collisions(cx: &mut Te
     let request =
         replay_selection::ReplayRequest::validate(current.clone()).expect("valid recording");
     capture.update(window_cx, |view, _| {
-        view.source = Source::Replay;
-        view.selected_source = Source::Replay;
+        view.source_mode = CaptureSourceMode::selection(Source::Replay);
         view.replay_selection.load(request);
     });
 
@@ -443,8 +479,7 @@ fn loop_toggle_switches_selection_without_flashing_transport_errors_when_idle(
     let (capture, window_cx) = mount_capture(cx, Supervisor::new());
     capture.update(window_cx, |view, cx| {
         let request = replay_selection::ReplayRequest::validate(recording.clone()).expect("valid");
-        view.selected_source = Source::Replay;
-        view.source = Source::Replay;
+        view.source_mode = CaptureSourceMode::selection(Source::Replay);
         view.replay_selection.load(request);
         cx.notify();
     });

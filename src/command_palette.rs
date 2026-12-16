@@ -1,62 +1,56 @@
 mod catalog;
 mod state;
 
-#[cfg(test)]
-pub(crate) use catalog::CommandRecordingState;
-pub(crate) use catalog::{PaletteAction, PaletteContext, PaletteEntry};
+pub(crate) use catalog::{CommandRecordingState, PaletteAction, PaletteContext, PaletteEntry};
 pub(crate) use state::CommandPaletteState;
 
-pub(crate) fn entries(
-    query: &str,
-    bench_darkening: bool,
-    auto_setup_bench: bool,
-    recording_active: bool,
-    preparation_active: bool,
-) -> Vec<PaletteEntry> {
-    catalog::entries(
-        query,
-        PaletteContext::from_flags(
-            bench_darkening,
-            auto_setup_bench,
-            recording_active,
-            preparation_active,
-        ),
-    )
+pub(crate) fn entries(query: &str, context: PaletteContext) -> Vec<PaletteEntry> {
+    catalog::entries(query, context)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::CentreView;
+    use crate::settings::{CentreView, SettingsGroup};
+
+    fn context(
+        bench_darkening: bool,
+        auto_setup_bench: bool,
+        recording: CommandRecordingState,
+    ) -> PaletteContext {
+        PaletteContext {
+            bench_darkening,
+            auto_setup_bench,
+            recording,
+        }
+    }
+
+    fn idle_context() -> PaletteContext {
+        context(false, false, CommandRecordingState::Idle)
+    }
 
     #[test]
     fn empty_query_returns_the_full_catalogue_with_darken_first() {
-        let found = entries("", false, false, false, false);
+        let found = entries("", idle_context());
         assert_eq!(found.len(), 16);
         assert_eq!(found[0].title, "Darken bench displays");
         assert_eq!(found[0].action, PaletteAction::ToggleBenchDisplays);
         assert_eq!(found[1].title, "Auto-setup bench");
         assert_eq!(found[1].action, PaletteAction::ToggleAutoSetupBench);
-        for (id, title) in [
-            ("settings-group-startup", "Startup"),
-            ("settings-group-recordings", "Recordings"),
-            ("settings-group-preview", "Preview"),
-            ("settings-group-playback", "Playback shortcuts"),
-            ("settings-group-bench", "Bench instruments"),
-            ("settings-group-developer", "Developer"),
-        ] {
+        for group in SettingsGroup::ALL {
             assert!(
                 found
                     .iter()
-                    .any(|entry| entry.action == PaletteAction::OpenSettingsGroup(id, title)),
-                "missing settings group {id}"
+                    .any(|entry| entry.action == PaletteAction::OpenSettingsGroup(group)),
+                "missing settings group {}",
+                group.id()
             );
         }
     }
 
     #[test]
     fn bench_query_ranks_darken_ahead_of_the_bench_settings_group() {
-        let on = entries("bench", true, true, false, false);
+        let on = entries("bench", context(true, true, CommandRecordingState::Idle));
         assert_eq!(on.len(), 3);
         assert_eq!(on[0].title, "Darken bench displays");
         assert_eq!(on[0].action, PaletteAction::ToggleBenchDisplays);
@@ -67,10 +61,10 @@ mod tests {
         assert_eq!(on[2].title, "Settings: Bench instruments");
         assert_eq!(
             on[2].action,
-            PaletteAction::OpenSettingsGroup("settings-group-bench", "Bench instruments")
+            PaletteAction::OpenSettingsGroup(SettingsGroup::BenchInstruments)
         );
 
-        let off = entries("BENCH", false, false, false, false);
+        let off = entries("BENCH", idle_context());
         assert_eq!(off[0].action, PaletteAction::ToggleBenchDisplays);
         assert!(off[0].detail.contains("Currently off"));
         assert_eq!(off[1].action, PaletteAction::ToggleAutoSetupBench);
@@ -79,12 +73,15 @@ mod tests {
 
     #[test]
     fn auto_setup_bench_entry_reflects_state_and_matches_auto_setup_queries() {
-        let off = entries("auto-setup", false, false, false, false);
+        let off = entries("auto-setup", idle_context());
         assert_eq!(off.len(), 1);
         assert_eq!(off[0].action, PaletteAction::ToggleAutoSetupBench);
         assert!(off[0].detail.contains("Currently off"));
 
-        let on = entries("AUTO-SETUP", false, true, false, false);
+        let on = entries(
+            "AUTO-SETUP",
+            context(false, true, CommandRecordingState::Idle),
+        );
         assert_eq!(on.len(), 1);
         assert_eq!(on[0].action, PaletteAction::ToggleAutoSetupBench);
         assert!(on[0].detail.contains("Currently on"));
@@ -93,7 +90,7 @@ mod tests {
     #[test]
     fn filtering_is_case_insensitive_over_title_detail_and_keywords() {
         for query in ["wavegen", "WAVEGEN", "oscilloscope", "USB"] {
-            let found = entries(query, false, false, false, false);
+            let found = entries(query, idle_context());
             assert_eq!(found.len(), 3, "{query}");
             assert_eq!(
                 found[0].action,
@@ -107,11 +104,11 @@ mod tests {
             );
             assert_eq!(
                 found[2].action,
-                PaletteAction::OpenSettingsGroup("settings-group-bench", "Bench instruments"),
+                PaletteAction::OpenSettingsGroup(SettingsGroup::BenchInstruments),
                 "{query}"
             );
         }
-        let darkening = entries("darken", false, false, false, false);
+        let darkening = entries("darken", idle_context());
         assert!(
             darkening
                 .iter()
@@ -121,7 +118,7 @@ mod tests {
 
     #[test]
     fn settings_query_keeps_the_six_groups_in_catalogue_order() {
-        let found = entries("settings", false, false, false, false);
+        let found = entries("settings", idle_context());
         let titles: Vec<&str> = found.iter().map(|entry| entry.title).collect();
         assert_eq!(
             &titles[..6],
@@ -138,7 +135,7 @@ mod tests {
 
     #[test]
     fn centre_view_query_returns_events_split_and_contact_in_order() {
-        let found = entries("centre view", false, false, false, false);
+        let found = entries("centre view", idle_context());
         let actions: Vec<PaletteAction> = found.iter().map(|entry| entry.action).collect();
         assert_eq!(
             actions,
@@ -152,7 +149,7 @@ mod tests {
 
     #[test]
     fn recording_entry_follows_preparation_and_recording_active() {
-        let start = entries("recording", false, false, false, false);
+        let start = entries("recording", idle_context());
         let start = start
             .iter()
             .find(|entry| entry.action == PaletteAction::ToggleRecording)
@@ -160,7 +157,10 @@ mod tests {
         assert_eq!(start.title, "Start recording");
         assert!(start.detail.contains("MCAP"));
 
-        let stop = entries("recording", false, false, true, false);
+        let stop = entries(
+            "recording",
+            context(false, false, CommandRecordingState::Recording),
+        );
         let stop = stop
             .iter()
             .find(|entry| entry.action == PaletteAction::ToggleRecording)
@@ -168,7 +168,10 @@ mod tests {
         assert_eq!(stop.title, "Stop recording");
         assert!(stop.detail.contains("Finalize"));
 
-        let preparing = entries("recording", false, false, false, true);
+        let preparing = entries(
+            "recording",
+            context(false, false, CommandRecordingState::Preparing),
+        );
         let preparing = preparing
             .iter()
             .find(|entry| entry.action == PaletteAction::ToggleRecording)
@@ -179,13 +182,23 @@ mod tests {
             "Stop recording preparation without starting."
         );
 
-        let cancel_query = entries("cancel", false, false, false, true);
+        let cancel_query = entries(
+            "cancel",
+            context(false, false, CommandRecordingState::Preparing),
+        );
         assert_eq!(cancel_query.len(), 1);
         assert_eq!(cancel_query[0].title, "Cancel bench setup");
         assert_eq!(cancel_query[0].action, PaletteAction::ToggleRecording);
-        assert!(entries("cancel", false, false, false, false).is_empty());
+        assert!(entries("cancel", idle_context()).is_empty());
 
-        let preparing_overrides_recording = entries("recording", false, false, true, true);
+        assert_eq!(
+            CommandRecordingState::resolve(true, true),
+            CommandRecordingState::Preparing
+        );
+        let preparing_overrides_recording = entries(
+            "recording",
+            context(false, false, CommandRecordingState::resolve(true, true)),
+        );
         let preparing_overrides_recording = preparing_overrides_recording
             .iter()
             .find(|entry| entry.action == PaletteAction::ToggleRecording)
@@ -195,7 +208,7 @@ mod tests {
 
     #[test]
     fn unmatched_query_returns_no_entries_and_no_selection() {
-        let found = entries("zzzz-no-match", false, false, false, false);
+        let found = entries("zzzz-no-match", idle_context());
         assert!(found.is_empty());
         let state = CommandPaletteState::new();
         assert!(state.selected_entry(&found).is_none());
@@ -223,7 +236,7 @@ mod tests {
 
     #[test]
     fn palette_commands_mutate_query_and_keep_selection_in_range() {
-        let found = entries("bench", false, false, false, false);
+        let found = entries("bench", idle_context());
         let mut state = CommandPaletteState::new();
         state.set_query("bench".to_owned());
         assert_eq!(state.query, "bench");
@@ -240,7 +253,7 @@ mod tests {
 
     #[test]
     fn selected_entry_returns_none_when_selection_is_out_of_range() {
-        let found = entries("bench", false, false, false, false);
+        let found = entries("bench", idle_context());
         let mut state = CommandPaletteState::new();
         state.selected = 99;
         assert!(state.selected_entry(&found).is_none());
@@ -253,18 +266,18 @@ mod tests {
 
     #[test]
     fn palette_context_models_recording_preparation_priority() {
-        let context = PaletteContext::from_flags(false, true, true, true);
+        let context = context(false, true, CommandRecordingState::resolve(true, true));
         assert_eq!(context.recording, CommandRecordingState::Preparing);
         assert!(context.auto_setup_bench);
         let found = catalog::entries("cancel", context);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].action, PaletteAction::ToggleRecording);
         assert_eq!(
-            PaletteContext::from_flags(false, false, true, false).recording,
+            CommandRecordingState::resolve(false, true),
             CommandRecordingState::Recording
         );
         assert_eq!(
-            PaletteContext::from_flags(false, false, false, false).recording,
+            CommandRecordingState::resolve(false, false),
             CommandRecordingState::Idle
         );
     }

@@ -170,6 +170,7 @@ pub(crate) fn key_bindings() -> Vec<KeyBinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui_design::{ReplayStage, ShellContext};
     use gpui::{Action, KeyContext, Keymap, Keystroke, OperatingSystem};
     use std::collections::HashSet;
 
@@ -182,14 +183,24 @@ mod tests {
         replay_looping: bool,
         view: MenuViewState,
     ) -> MenuState {
-        let shell = ShellActions::new(
-            source,
-            &phase,
-            has_image,
-            closing,
-            replay_loaded,
-            replay_looping,
-        );
+        let context = if source == Source::Replay {
+            ShellContext::Replay {
+                stage: ReplayStage::from_phase(&phase),
+                loaded: replay_loaded,
+                looping: replay_looping,
+                closing,
+                has_image,
+            }
+        } else {
+            ShellContext::Live {
+                source,
+                phase: phase.clone(),
+                has_image,
+                closing,
+                recording_active: false,
+            }
+        };
+        let shell = ShellActions::from_context(&context);
         let snapshot = Snapshot {
             phase,
             source: Some(source),

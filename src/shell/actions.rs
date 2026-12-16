@@ -434,7 +434,8 @@ impl CaptureWindow {
         if supervisor_is_active(&self.supervisor) {
             return;
         }
-        self.status = if self.device_available {
+        let camera_ready = self.applied_snapshot().camera_ready;
+        self.status = if camera_ready {
             "Camera was connected before. Start the camera preview to use it again.".into()
         } else {
             "Check the camera's USB connection, then start the camera preview.".into()
@@ -454,7 +455,8 @@ impl CaptureWindow {
         let session_active = snapshot.phase.is_active();
         let recording_active = self.command_state.recording_active() == Some(true);
         let replay_active = session_active
-            && (self.source == Source::Replay || snapshot.source == Some(Source::Replay));
+            && (self.source_mode.session_source() == Source::Replay
+                || snapshot.source == Some(Source::Replay));
         camera_discovery::CameraAvailability::resolve(
             self.close_state.borrow().blocks_actions(),
             recording_active,
@@ -553,7 +555,7 @@ impl CaptureWindow {
         );
         match decision {
             camera_discovery::ManualConnectDecision::Connect(camera) => {
-                self.selected_source = Source::Camera;
+                self.source_mode.select(Source::Camera);
                 self.start_camera(cx);
                 self.status = format!(
                     "{} detected. Starting the camera preview…",
@@ -637,7 +639,7 @@ impl CaptureWindow {
         {
             camera_discovery::AutoConnectDecision::Connect(camera) => {
                 let generation = self.camera_discovery.connecting_auto_connect_generation();
-                self.selected_source = Source::Camera;
+                self.source_mode.select(Source::Camera);
                 self.launch_camera(cx);
                 if supervisor_is_active(&self.supervisor) {
                     self.status = format!(
@@ -1179,11 +1181,11 @@ impl CaptureWindow {
             let settings = shell.settings.clone();
             self.observe_settings(&settings, cx);
         }
-        if let Some((id, title)) = self.pending_settings_highlight.take() {
+        if let Some(group) = self.pending_settings_highlight.take() {
             let _ = handle.update(cx, |shell, _, cx| {
                 shell
                     .settings
-                    .update(cx, |settings, cx| settings.highlight_group(id, title, cx));
+                    .update(cx, |settings, cx| settings.highlight_group(group, cx));
             });
         }
         if runtime_probe::enabled() {
@@ -1292,31 +1294,35 @@ impl CaptureWindow {
             .unwrap_or_else(|poisoned| poisoned.into_inner().auto_setup_bench())
     }
 
+    pub(crate) fn palette_context(&self) -> command_palette::PaletteContext {
+        command_palette::PaletteContext {
+            bench_darkening: self.palette_bench_darkening(),
+            auto_setup_bench: self.palette_auto_setup_bench(),
+            recording: command_palette::CommandRecordingState::resolve(
+                self.supervisor.is_recording_preparation_active(),
+                self.command_state.recording_active() == Some(true),
+            ),
+        }
+    }
+
     pub(crate) fn palette_entries_for(
         &self,
         state: &command_palette::CommandPaletteState,
     ) -> Vec<command_palette::PaletteEntry> {
-        command_palette::entries(
-            &state.query,
-            self.palette_bench_darkening(),
-            self.palette_auto_setup_bench(),
-            self.command_state.recording_active() == Some(true),
-            self.supervisor.is_recording_preparation_active(),
-        )
+        command_palette::entries(&state.query, self.palette_context())
     }
 
     pub(crate) fn open_settings_group(
         &mut self,
-        id: &'static str,
-        title: &'static str,
+        group: settings::SettingsGroup,
         cx: &mut Context<'_, Self>,
     ) {
-        self.pending_settings_highlight = Some((id, title));
+        self.pending_settings_highlight = Some(group);
         self.show_settings(cx);
         if let Some(handle) = self.settings_handle.live_handle(cx) {
             let _ = handle.update(cx, |shell, _, cx| {
                 shell.settings.update(cx, |settings, cx| {
-                    settings.highlight_group(id, title, cx);
+                    settings.highlight_group(group, cx);
                 });
             });
             self.pending_settings_highlight = None;
@@ -1363,8 +1369,8 @@ impl CaptureWindow {
     ) {
         use crate::command_palette::PaletteAction;
         match action {
-            PaletteAction::OpenSettingsGroup(id, title) => {
-                self.open_settings_group(id, title, cx);
+            PaletteAction::OpenSettingsGroup(group) => {
+                self.open_settings_group(group, cx);
             }
             PaletteAction::ToggleBenchDisplays => self.toggle_bench_displays(cx),
             PaletteAction::ToggleAutoSetupBench => {
@@ -1599,7 +1605,8 @@ impl CaptureWindow {
         let bench = self.supervisor.bench_state();
         let targets = self.effective_bench_targets();
         let guidance = self.user_guidance_text(&s);
-        let technical = technical_diagnostics_text(&s, self.source, &bench, targets);
+        let technical =
+            technical_diagnostics_text(&s, self.source_mode.session_source(), &bench, targets);
         let text = format!(
             "Prophesee Capture diagnostics\n\nUser guidance\n{guidance}\n\nTechnical details\n{technical}"
         );
@@ -1983,7 +1990,7 @@ impl CaptureWindow {
             .configuration_state
             .as_ref()
             .map_or(0, |state| state.session_generation);
-        let camera_running = self.source == Source::Camera
+        let camera_running = self.source_mode.session_source() == Source::Camera
             && snapshot.source == Some(Source::Camera)
             && snapshot.phase == Phase::Running;
         if !should_calibrate || !camera_running {
@@ -2379,7 +2386,7 @@ impl CaptureWindow {
                 None => (false, "rerun stream is unavailable".into()),
             },
             BridgeCommand::StartRecording => {
-                if self.source == Source::Replay
+                if self.source_mode.session_source() == Source::Replay
                     || !matches!(self.supervisor.snapshot().phase, Phase::Running)
                     || !self.command_state.recording_can_start()
                     || self.supervisor.is_recording_preparation_active()
@@ -2729,13 +2736,13 @@ impl CaptureWindow {
             return Err(message);
         }
         let output_path = output.display().to_string();
-        let outcome = match self.source {
+        let outcome = match self.source_mode.session_source() {
             Source::Camera | Source::Synthetic => {
                 self.sync_bench_setup();
                 let requirements = prefs.hardware_requirements();
                 let bench = self.supervisor.bench_requirements();
                 let plan = RecordingPreparationPlan {
-                    calibrate_hot_pixels: self.source == Source::Camera
+                    calibrate_hot_pixels: self.source_mode.session_source() == Source::Camera
                         && requirements.calibrate_hot_pixels,
                     darken_displays: bench.darken_displays,
                     instrument_targets: bench.targets,
@@ -2866,7 +2873,7 @@ impl CaptureWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.source != Source::Replay {
+        if self.source_mode.session_source() != Source::Replay {
             self.status = "Open a recording before renaming it.".into();
             cx.notify();
             return;
@@ -3542,7 +3549,8 @@ impl CaptureWindow {
             cx.notify();
             return;
         }
-        self.selected_source = source;
+        let previous_session_source = self.source_mode.session_source();
+        self.source_mode.select(source);
         if source != Source::Replay
             && self
                 .inline_name_edit
@@ -3552,7 +3560,7 @@ impl CaptureWindow {
         }
         self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
         self.reset_preview_view();
-        if supervisor_is_active(&self.supervisor) && source != self.source {
+        if supervisor_is_active(&self.supervisor) && source != previous_session_source {
             self.status = if source == Source::Replay {
                 "Stopping the active session to choose a recording…".into()
             } else {
@@ -3566,20 +3574,25 @@ impl CaptureWindow {
 
     pub(crate) fn activate_primary(&mut self, cx: &mut Context<'_, Self>) {
         let snapshot = self.supervisor.snapshot_shared();
-        let source = if snapshot.phase.is_active() {
-            self.source
+        let source = self.source_mode.action_source(snapshot.phase.is_active());
+        let context = if source == Source::Replay {
+            ui_design::ShellContext::Replay {
+                stage: ui_design::ReplayStage::from_phase(&snapshot.phase),
+                loaded: self.replay_selection.is_loaded(),
+                looping: self.replay_selection.looping(),
+                closing: self.close_state.borrow().blocks_actions(),
+                has_image: false,
+            }
         } else {
-            self.selected_source
+            ui_design::ShellContext::Live {
+                source,
+                phase: snapshot.phase.clone(),
+                has_image: false,
+                closing: self.close_state.borrow().blocks_actions(),
+                recording_active: self.command_state.recording_active() == Some(true),
+            }
         };
-        let actions = ui_design::ShellActions::new_with_recording(
-            source,
-            &snapshot.phase,
-            false,
-            self.close_state.borrow().blocks_actions(),
-            self.replay_selection.is_loaded(),
-            self.replay_selection.looping(),
-            self.command_state.recording_active() == Some(true),
-        );
+        let actions = ui_design::ShellActions::from_context(&context);
         match actions.primary_action {
             ui_design::PrimaryAction::StopReplay | ui_design::PrimaryAction::StopPreview => {
                 self.stop(cx)
@@ -3804,23 +3817,25 @@ impl CaptureWindow {
                 return;
             }
         };
+        let session_source = self.source_mode.session_source();
         let host = replay_analysis_ui::ReplayHostContext {
-            source: self.source,
-            live_session_active: self.source != Source::Replay
+            source: session_source,
+            live_session_active: session_source != Source::Replay
                 && matches!(
                     snapshot.phase,
                     Phase::Starting | Phase::Running | Phase::Stopping
                 ),
             live_recording_active: self.command_state.recording_active() == Some(true),
             recording_active: self.command_state.recording_active() != Some(false),
-            replay_session_active: self.source == Source::Replay
+            replay_session_active: session_source == Source::Replay
                 && matches!(snapshot.phase, Phase::Starting | Phase::Running),
-            replay_completed: self.source == Source::Replay && snapshot.phase == Phase::Completed,
+            replay_completed: session_source == Source::Replay
+                && snapshot.phase == Phase::Completed,
             source_generation: snapshot
                 .replay_analysis_ready
                 .as_ref()
                 .map(|ready| ready.generation.0),
-            replay_analysis_error: replay_analysis_failure(self.source, snapshot),
+            replay_analysis_error: replay_analysis_failure(session_source, snapshot),
             export_directory,
         };
         let panel = self.replay_analysis.clone();
@@ -3898,17 +3913,17 @@ impl CaptureWindow {
     }
 
     pub(crate) fn handle_replay_completion(&mut self, snapshot: &Snapshot) {
-        if self.source != Source::Replay {
+        let CaptureSourceMode::Replay { completion, .. } = &mut self.source_mode else {
             return;
-        }
+        };
         if snapshot.phase == Phase::Error {
-            self.replay_completion_handled = false;
+            *completion = ReplayCompletionNotice::Pending;
             return;
         }
-        if snapshot.phase != Phase::Completed || self.replay_completion_handled {
+        if snapshot.phase != Phase::Completed || *completion == ReplayCompletionNotice::Announced {
             return;
         }
-        self.replay_completion_handled = true;
+        *completion = ReplayCompletionNotice::Announced;
         if self.close_state.borrow().blocks_actions() {
             return;
         }
@@ -3977,14 +3992,13 @@ impl CaptureWindow {
             return;
         }
         self.replay_selection_generation = self.replay_selection_generation.wrapping_add(1);
-        self.replay_completion_handled = false;
+        self.source_mode.arm_replay_completion();
         self.dismissed_notifications.clear();
         let replay_path = match (source, replay) {
             (Source::Replay, Some(request)) => {
                 let path = request.path().to_path_buf();
                 self.replay_selection.load(request);
-                self.source = Source::Replay;
-                self.selected_source = Source::Replay;
+                self.source_mode.begin_session(Source::Replay);
                 Some(path)
             }
             (Source::Replay, None) => {
@@ -4074,9 +4088,7 @@ impl CaptureWindow {
                 }
                 self.command_state.begin_source(source);
                 self.output_path = output;
-                self.source = source;
-                self.selected_source = source;
-                self.frozen_frame = None;
+                self.source_mode.begin_session(source);
                 self.status = if source == Source::Replay {
                     format!(
                         "Replaying {}",
@@ -4102,7 +4114,7 @@ impl CaptureWindow {
             Phase::Starting | Phase::Running
         ) {
             self.supervisor.stop();
-            self.status = if self.source == Source::Replay {
+            self.status = if self.source_mode.session_source() == Source::Replay {
                 "Stopping replay…".into()
             } else {
                 "Stopping and flushing output…".into()

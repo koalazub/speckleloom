@@ -54,6 +54,13 @@ pub struct Utf16Selection {
     pub reversed: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MarkedSelection {
+    NoMark,
+    MarkedWithoutSelection,
+    MarkedWithSelection(Range<usize>),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TextBuffer {
     text: String,
@@ -236,7 +243,7 @@ impl TextBuffer {
     }
 
     pub fn replace_text_utf16(&mut self, range: Option<Range<usize>>, text: &str) {
-        self.replace(range, text, None);
+        self.replace(range, text, MarkedSelection::NoMark);
     }
 
     pub fn replace_and_mark_text_utf16(
@@ -245,15 +252,14 @@ impl TextBuffer {
         text: &str,
         selection: Option<Range<usize>>,
     ) {
-        self.replace(range, text, Some(selection));
+        let marked = match selection {
+            Some(selection) => MarkedSelection::MarkedWithSelection(selection),
+            None => MarkedSelection::MarkedWithoutSelection,
+        };
+        self.replace(range, text, marked);
     }
 
-    fn replace(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        marked_selection: Option<Option<Range<usize>>>,
-    ) {
+    fn replace(&mut self, range: Option<Range<usize>>, text: &str, marked: MarkedSelection) {
         let range = range
             .map(|range| self.byte_range_from_utf16(range))
             .or_else(|| self.marked.clone())
@@ -264,9 +270,13 @@ impl TextBuffer {
         let end = start + sanitized.len();
         self.selection = Selection::collapsed(end);
         self.marked = None;
-        if let Some(selection) = marked_selection {
-            self.marked = (!sanitized.is_empty()).then_some(start..end);
-            if let Some(selection) = selection {
+        match marked {
+            MarkedSelection::NoMark => {}
+            MarkedSelection::MarkedWithoutSelection => {
+                self.marked = (!sanitized.is_empty()).then_some(start..end);
+            }
+            MarkedSelection::MarkedWithSelection(selection) => {
+                self.marked = (!sanitized.is_empty()).then_some(start..end);
                 let selection_start = Self::byte_offset_from_utf16(&sanitized, selection.start);
                 let selection_end =
                     Self::byte_offset_from_utf16(&sanitized, selection.end).max(selection_start);
@@ -338,7 +348,7 @@ impl TextBuffer {
     }
 
     fn clear_active_range(&mut self) {
-        self.replace(None, "", None);
+        self.replace(None, "", MarkedSelection::NoMark);
     }
 
     pub fn backspace(&mut self) {
@@ -495,6 +505,28 @@ mod tests {
         assert_eq!(buffer.text(), "aX界  b");
         assert_eq!(buffer.marked_range(), Some(2..7));
         assert_eq!(buffer.selection_range(), 2..5);
+    }
+
+    #[test]
+    fn replacement_mode_selects_no_mark_mark_only_or_mark_and_selection() {
+        let mut buffer = TextBuffer::new("ab".into());
+        buffer.select_range(0..1);
+        buffer.replace(None, "X", MarkedSelection::NoMark);
+        assert_eq!(buffer.text(), "Xb");
+        assert_eq!(buffer.marked_range(), None);
+        assert_eq!(buffer.selection_range(), 1..1);
+
+        buffer.select_range(0..1);
+        buffer.replace(None, "🧪", MarkedSelection::MarkedWithoutSelection);
+        assert_eq!(buffer.text(), "🧪b");
+        assert_eq!(buffer.marked_range(), Some(0..4));
+        assert_eq!(buffer.selection_range(), 4..4);
+
+        buffer.select_range(0..4);
+        buffer.replace(None, "Y", MarkedSelection::MarkedWithSelection(0..0));
+        assert_eq!(buffer.text(), "Yb");
+        assert_eq!(buffer.marked_range(), Some(0..1));
+        assert_eq!(buffer.selection_range(), 0..0);
     }
 
     #[test]

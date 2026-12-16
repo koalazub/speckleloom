@@ -66,10 +66,6 @@ impl SettingsGroup {
         }
     }
 
-    pub(crate) fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|group| group.id() == id)
-    }
-
     pub(crate) fn index(self) -> usize {
         match self {
             Self::Startup => 0,
@@ -79,10 +75,6 @@ impl SettingsGroup {
             Self::BenchInstruments => 4,
             Self::Developer => 5,
         }
-    }
-
-    pub(crate) fn palette_target(self) -> (&'static str, &'static str) {
-        (self.id(), self.title())
     }
 }
 
@@ -746,10 +738,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_groups_have_stable_ids_titles_and_parsing() {
+    fn settings_groups_have_stable_ids_and_titles_in_catalogue_order() {
         let ids: Vec<(&str, &str)> = SettingsGroup::ALL
             .into_iter()
-            .map(SettingsGroup::palette_target)
+            .map(|group| (group.id(), group.title()))
             .collect();
         assert_eq!(
             ids,
@@ -762,10 +754,11 @@ mod tests {
                 ("settings-group-developer", "Developer"),
             ]
         );
-        for group in SettingsGroup::ALL {
-            assert_eq!(SettingsGroup::from_id(group.id()), Some(group));
-        }
-        assert_eq!(SettingsGroup::from_id("missing"), None);
+        let indices: Vec<usize> = SettingsGroup::ALL
+            .into_iter()
+            .map(SettingsGroup::index)
+            .collect();
+        assert_eq!(indices, [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
