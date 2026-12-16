@@ -697,6 +697,7 @@ fn shared_snapshot_read_does_not_flush_pending_bench_setup_or_clone() {
         } if pending_targets == targets
     ));
     assert_eq!(supervisor.snapshot().message, "locked");
+    assert_eq!(supervisor.bench_state().updated_unix_ms, 0);
     assert_eq!(supervisor.bench_state_snapshot().updated_unix_ms, 0);
     assert!(matches!(
         *supervisor.bench.pending_setup.lock().unwrap(),
@@ -712,6 +713,7 @@ fn shared_snapshot_read_does_not_flush_pending_bench_setup_or_clone() {
     assert!(!Arc::ptr_eq(&first, &updated));
     assert_eq!(first.message, "locked");
     assert_eq!(updated.message, "updated");
+    assert_eq!(supervisor.bench_state().updated_unix_ms, 0);
     assert!(matches!(
         *supervisor.bench.pending_setup.lock().unwrap(),
         PendingBenchSetup::Desired {

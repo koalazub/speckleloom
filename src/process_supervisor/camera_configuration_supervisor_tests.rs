@@ -5064,7 +5064,7 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
     );
     assert!(harness.supervisor.bench_auto_setup_enabled());
     let deadline = Instant::now() + Duration::from_secs(5);
-    while harness.supervisor.bench_state().setup_generation < 1 {
+    while harness.supervisor.pump_bench_state().setup_generation < 1 {
         assert!(Instant::now() < deadline, "stage setup timed out");
         thread::sleep(Duration::from_millis(5));
     }
@@ -5336,12 +5336,198 @@ fn sync_bench_requirements_defers_targets_and_darkening_together_during_recordin
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .recording_context_locked = false;
-    let _ = supervisor.bench_state();
+    assert!(supervisor.pending_bench_setup_present_for_test());
+    let before_pump = supervisor.bench_state();
+    assert!(matches!(
+        &*supervisor.bench.lifecycle.lock().unwrap(),
+        BenchLifecycle::Starting { .. }
+    ));
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    assert!(supervisor.bench_displays_required());
+    assert!(supervisor.pending_bench_setup_present_for_test());
+    assert!(matches!(
+        &*supervisor.bench.lifecycle.lock().unwrap(),
+        BenchLifecycle::Starting { .. }
+    ));
+    assert_eq!(
+        supervisor.bench_state().updated_unix_ms,
+        before_pump.updated_unix_ms
+    );
+    assert_eq!(
+        supervisor.bench_state_snapshot().updated_unix_ms,
+        before_pump.updated_unix_ms
+    );
+    let _ = supervisor.snapshot_shared();
+    let _ = supervisor.snapshot();
+    assert!(supervisor.pending_bench_setup_present_for_test());
+    assert_eq!(
+        supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    assert!(supervisor.bench_displays_required());
+    let _ = supervisor.pump_bench_state();
+    assert!(!supervisor.pending_bench_setup_present_for_test());
     assert_eq!(
         supervisor.bench_setup_targets(),
         native_instruments::BenchInstrumentTargets::None
     );
     assert!(!supervisor.bench_displays_required());
+}
+
+#[test]
+fn pure_bench_reads_leave_pending_setup_and_instrument_writes_unchanged() {
+    let harness = CalibratedRecordingHarness::new();
+    let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+    let scope_writes = Arc::new(Mutex::new(Vec::new()));
+    let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+        Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+            &wavegen_writes,
+        )))),
+        Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+    );
+    install_test_bench_standby(&harness.supervisor, instruments, updates);
+    let subscription = harness.supervisor.subscribe();
+    assert!(subscription.wait_timeout(Duration::ZERO));
+    let preset = native_instruments::BenchPreset::default();
+    harness
+        .supervisor
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording_context_locked = true;
+    harness.supervisor.sync_bench_requirements(
+        crate::hardware_requirements::BenchRequirements::new(
+            native_instruments::BenchInstrumentTargets::Both,
+            preset,
+            true,
+        ),
+    );
+    assert!(harness.supervisor.pending_bench_setup_present_for_test());
+    let before = harness.supervisor.bench_state();
+    let wavegen_before = wavegen_writes.lock().unwrap().len();
+    let scope_before = scope_writes.lock().unwrap().len();
+    let _ = harness.supervisor.bench_state();
+    let _ = harness.supervisor.bench_state_snapshot();
+    let _ = harness.supervisor.snapshot_shared();
+    let _ = harness.supervisor.snapshot();
+    let _ = harness.supervisor.bench_requirements();
+    assert!(!subscription.wait_timeout(Duration::ZERO));
+    assert!(harness.supervisor.pending_bench_setup_present_for_test());
+    assert_eq!(
+        harness.supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::None
+    );
+    assert!(!harness.supervisor.bench_displays_required());
+    assert_eq!(harness.supervisor.bench_state(), before);
+    assert_eq!(wavegen_writes.lock().unwrap().len(), wavegen_before);
+    assert_eq!(scope_writes.lock().unwrap().len(), scope_before);
+    assert!(harness.receiver.try_recv().is_err());
+}
+
+#[test]
+fn pump_bench_state_drains_queued_updates_without_advancing_unchanged_timestamp() {
+    let supervisor = Supervisor::new();
+    let (instruments, _updates) =
+        native_instruments::BenchInstruments::start_with_links(None, None);
+    let (sender, receiver) = mpsc::channel();
+    install_test_bench_standby(&supervisor, instruments, receiver);
+    let subscription = supervisor.subscribe();
+    assert!(subscription.wait_timeout(Duration::ZERO));
+    let before = supervisor.bench_state();
+    assert_eq!(before.updated_unix_ms, 0);
+    sender
+        .send(native_instruments::BenchInstrumentsUpdate::default())
+        .unwrap();
+    sender
+        .send(native_instruments::BenchInstrumentsUpdate::default())
+        .unwrap();
+    assert_eq!(supervisor.bench_state(), before);
+    assert_eq!(supervisor.bench_state_snapshot(), before);
+    assert!(!subscription.wait_timeout(Duration::ZERO));
+    let pumped = supervisor.pump_bench_state();
+    assert_eq!(pumped.updated_unix_ms, before.updated_unix_ms);
+    assert!(subscription.wait_timeout(Duration::ZERO));
+    assert!(!subscription.wait_timeout(Duration::ZERO));
+    let _ = supervisor.pump_bench_state();
+    assert!(!subscription.wait_timeout(Duration::ZERO));
+}
+
+#[test]
+fn pump_bench_state_advances_timestamp_after_worker_state_changes() {
+    let harness = CalibratedRecordingHarness::new();
+    let wavegen_writes = Arc::new(Mutex::new(Vec::new()));
+    let scope_writes = Arc::new(Mutex::new(Vec::new()));
+    let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(
+        Some(Box::new(StatefulWavegenLink::new(Arc::clone(
+            &wavegen_writes,
+        )))),
+        Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
+    );
+    install_test_bench_standby(&harness.supervisor, instruments, updates);
+    let preset = native_instruments::BenchPreset::default();
+    let before = harness.supervisor.bench_state();
+    assert_eq!(before.updated_unix_ms, 0);
+    harness
+        .supervisor
+        .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
+    assert_eq!(harness.supervisor.bench_state().updated_unix_ms, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let state = harness.supervisor.pump_bench_state();
+        if state.setup_generation >= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "stage setup was not observed");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let changed = harness.supervisor.bench_state();
+    assert_ne!(changed.updated_unix_ms, before.updated_unix_ms);
+    assert!(!wavegen_writes.lock().unwrap().is_empty() || !scope_writes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn recording_start_flushes_pending_bench_setup_before_verification_gates() {
+    let harness = CalibratedRecordingHarness::new();
+    let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(None, None);
+    install_test_bench_standby(&harness.supervisor, instruments, updates);
+    let preset = native_instruments::BenchPreset::default();
+    harness
+        .supervisor
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording_context_locked = true;
+    harness.supervisor.sync_bench_requirements(
+        crate::hardware_requirements::BenchRequirements::new(
+            native_instruments::BenchInstrumentTargets::Both,
+            preset,
+            true,
+        ),
+    );
+    assert!(harness.supervisor.pending_bench_setup_present_for_test());
+    harness
+        .supervisor
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .recording_context_locked = false;
+    let result = harness
+        .supervisor
+        .start_recording("pending-start.mcap".to_owned(), 50);
+    assert!(
+        result.is_err(),
+        "freshly applied darkening must still wait for verification"
+    );
+    assert!(!harness.supervisor.pending_bench_setup_present_for_test());
+    assert_eq!(
+        harness.supervisor.bench_setup_targets(),
+        native_instruments::BenchInstrumentTargets::Both
+    );
+    assert!(harness.supervisor.bench_displays_required());
+    assert!(harness.receiver.try_recv().is_err());
 }
 
 #[test]
@@ -5836,7 +6022,7 @@ fn retry_bench_setup_healthy_after_stop_queries_without_disarming_output() {
         .lock()
         .unwrap()
         .recording_context_locked = false;
-    let _ = harness.supervisor.bench_state();
+    let _ = harness.supervisor.pump_bench_state();
     let writes_before = wavegen_writes.lock().unwrap().len();
     harness.supervisor.retry_bench_setup();
     let queried = wait_for_next_bench_update(&harness.supervisor);
@@ -6230,6 +6416,7 @@ fn usb_topology_reconcile_defers_during_recording_and_restages_after_stop() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .recording_context_locked = false;
+    let _ = harness.supervisor.pump_bench_state();
     let restaged =
         wait_for_bench_setup_generation(&harness.supervisor, staged.setup_generation + 1);
     assert!(

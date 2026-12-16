@@ -185,7 +185,7 @@ fn pump_bridge_tick(
         state.last_voice_status = Some(voice_status);
         changed = true;
     }
-    let bench_state = this.supervisor.bench_state();
+    let bench_state = this.supervisor.pump_bench_state();
     if store_cached_bench_state(&this.supervisor, bench_state.clone()) {
         changed = true;
     }
@@ -808,7 +808,7 @@ impl CaptureWindow {
                 native_instruments::BenchInstrumentTargets::Both
             }
         };
-        let stamp = self.supervisor.bench_state().updated_unix_ms;
+        let stamp = self.supervisor.pump_bench_state().updated_unix_ms;
         self.supervisor.set_bench_auto_setup(targets, preset);
         self.pending_bench_apply = Some((targets, stamp, Instant::now()));
         self.wake_event_loop();
@@ -4354,10 +4354,28 @@ mod tests {
     fn cached_bench_state_read_does_not_flush_or_notify_supervisor() {
         let supervisor = Supervisor::new();
         supervisor.suppress_bench_spawn_for_test();
+        let _control = supervisor.install_test_control_channel(Snapshot {
+            recording_context_locked: true,
+            ..Snapshot::default()
+        });
+        let targets = BenchInstrumentTargets::Both;
+        let preset = native_instruments::BenchPreset::default();
+        supervisor.sync_bench_requirements(crate::hardware_requirements::BenchRequirements::new(
+            targets, preset, true,
+        ));
+        assert!(supervisor.pending_bench_setup_present_for_test());
         let subscription = supervisor.subscribe();
         assert!(subscription.wait_timeout(Duration::ZERO));
+        let before = supervisor.bench_state();
         let _ = cached_bench_state(&supervisor);
         assert!(!subscription.wait_timeout(Duration::ZERO));
+        assert!(supervisor.pending_bench_setup_present_for_test());
+        assert_eq!(
+            supervisor.bench_setup_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(!supervisor.bench_displays_required());
+        assert_eq!(supervisor.bench_state(), before);
         let bench = BenchInstrumentsUpdate {
             updated_unix_ms: 77,
             ..Default::default()
@@ -4366,5 +4384,11 @@ mod tests {
         assert_eq!(cached_bench_state(&supervisor), bench);
         assert!(!store_cached_bench_state(&supervisor, bench.clone()));
         assert!(!subscription.wait_timeout(Duration::ZERO));
+        assert!(supervisor.pending_bench_setup_present_for_test());
+        assert_eq!(
+            supervisor.bench_setup_targets(),
+            BenchInstrumentTargets::None
+        );
+        assert!(!supervisor.bench_displays_required());
     }
 }

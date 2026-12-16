@@ -2753,6 +2753,55 @@ impl Supervisor {
     }
 
     pub fn bench_state(&self) -> native_instruments::BenchInstrumentsUpdate {
+        let lifecycle = self
+            .bench
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &*lifecycle {
+            BenchLifecycle::Active {
+                handle,
+                last_failure,
+                ..
+            } => {
+                let mut state = handle.state();
+                state.updated_unix_ms = self.bench.state_timestamp_unix_ms();
+                if let Some(message) = last_failure {
+                    state.wavegen_display = native_instruments::InstrumentDisplayState::Failed {
+                        message: message.clone(),
+                    };
+                    state.scope_display = native_instruments::InstrumentDisplayState::Failed {
+                        message: message.clone(),
+                    };
+                }
+                state
+            }
+            BenchLifecycle::Starting { persisted, .. } => Self::bench_starting_update(
+                persisted.captures(),
+                self.bench.state_timestamp_unix_ms(),
+            ),
+            BenchLifecycle::Failed {
+                message,
+                setup,
+                persisted,
+                ..
+            } => Self::bench_failed_update(
+                message,
+                persisted.captures(),
+                setup.targets(),
+                self.bench.state_timestamp_unix_ms(),
+            ),
+            BenchLifecycle::Stopped { persisted, .. } => {
+                native_instruments::BenchInstrumentsUpdate {
+                    captured: persisted.captures(),
+                    updated_unix_ms: self.bench.state_timestamp_unix_ms(),
+                    ..native_instruments::BenchInstrumentsUpdate::default()
+                }
+            }
+        }
+    }
+
+    pub fn pump_bench_state(&self) -> native_instruments::BenchInstrumentsUpdate {
         let mut received_updates = 0_u64;
         if let Ok(mut receiver) = self.bench.updates.try_lock()
             && let Some(receiver) = receiver.as_mut()
@@ -2765,55 +2814,7 @@ impl Supervisor {
             self.bench_record_event(BenchEvent::UpdateObserved);
         }
         self.flush_pending_bench_setup();
-        let state = {
-            let lifecycle = self
-                .bench
-                .lifecycle
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &*lifecycle {
-                BenchLifecycle::Active {
-                    handle,
-                    last_failure,
-                    ..
-                } => {
-                    let mut state = handle.state();
-                    state.updated_unix_ms = self.bench.state_timestamp_unix_ms();
-                    if let Some(message) = last_failure {
-                        state.wavegen_display =
-                            native_instruments::InstrumentDisplayState::Failed {
-                                message: message.clone(),
-                            };
-                        state.scope_display = native_instruments::InstrumentDisplayState::Failed {
-                            message: message.clone(),
-                        };
-                    }
-                    state
-                }
-                BenchLifecycle::Starting { persisted, .. } => Self::bench_starting_update(
-                    persisted.captures(),
-                    self.bench.state_timestamp_unix_ms(),
-                ),
-                BenchLifecycle::Failed {
-                    message,
-                    setup,
-                    persisted,
-                    ..
-                } => Self::bench_failed_update(
-                    message,
-                    persisted.captures(),
-                    setup.targets(),
-                    self.bench.state_timestamp_unix_ms(),
-                ),
-                BenchLifecycle::Stopped { persisted, .. } => {
-                    native_instruments::BenchInstrumentsUpdate {
-                        captured: persisted.captures(),
-                        updated_unix_ms: self.bench.state_timestamp_unix_ms(),
-                        ..native_instruments::BenchInstrumentsUpdate::default()
-                    }
-                }
-            }
-        };
+        let state = self.bench_state();
         if received_updates > 0 {
             self.notifications.notify();
         }
