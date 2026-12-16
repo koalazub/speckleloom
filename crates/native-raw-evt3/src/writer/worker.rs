@@ -6,10 +6,10 @@ use std::{
 
 use crate::RawEvt3Error;
 use crate::format::{
-    ContainerHeader, EvidenceManifest, RawEvt3Attachment, RawEvt3Spec, encode_attachment_record,
+    EvidenceManifest, RawEvt3Attachment, RawEvt3Spec, encode_attachment_record,
     encode_block_record, encode_completion_record, encode_header,
 };
-use crate::writer::state::{CompletionOutcome, Slot, WriterShared, lock_state};
+use crate::writer::state::{CompletionOutcome, Slot, StartupState, WriterShared, lock_state};
 use crate::writer::{HostReceipt, IncompleteReason, RawEvt3PoolConfig, RawEvt3WriterPhase};
 
 pub(crate) trait EvidenceSink: Send {
@@ -43,50 +43,46 @@ impl EvidenceSink for FileSink {
     }
 }
 
-pub(super) fn encode_preamble(
-    header: &ContainerHeader,
-    manifest: &EvidenceManifest,
-    spec: &RawEvt3Spec,
-) -> Result<Vec<u8>, RawEvt3Error> {
-    let mut preamble = encode_header(header, manifest)?;
-    if spec.version.supports_attachments() {
-        let ordered = ordered_attachments(&spec.attachments);
-        let mut record = Vec::new();
-        encode_attachment_record(&mut record, &ordered);
-        preamble.extend_from_slice(&record);
-    }
-    Ok(preamble)
-}
-
-fn ordered_attachments(attachments: &[RawEvt3Attachment]) -> Vec<&RawEvt3Attachment> {
-    let mut ordered: Vec<&RawEvt3Attachment> = attachments.iter().collect();
-    ordered.sort_by_key(|attachment| attachment.kind.code());
-    ordered
-}
-
-pub(super) fn prepare(
+pub(super) fn prepare_container(
     spec: &RawEvt3Spec,
     pool: &RawEvt3PoolConfig,
-) -> Result<(ContainerHeader, EvidenceManifest, Vec<Slot>), RawEvt3Error> {
+) -> Result<(Vec<u8>, Vec<Slot>), RawEvt3Error> {
     spec.validate()?;
     pool.validate()?;
-    let manifest = EvidenceManifest::assemble(spec)?;
-    let header = spec.header();
+    let _ = EvidenceManifest::assemble(spec)?;
+    let attachment_record = encode_attachment_record_bytes(spec);
     let slots = (0..pool.slots)
-        .map(|_| {
-            let mut buffer = vec![0u8; pool.block_capacity_bytes];
-            buffer.clear();
-            Slot {
-                buffer,
-                sequence: 0,
-                receipt: HostReceipt {
-                    unix_ns: 0,
-                    monotonic_ns: 0,
-                },
-            }
+        .map(|_| Slot {
+            buffer: Vec::with_capacity(pool.block_capacity_bytes),
+            sequence: 0,
+            receipt: HostReceipt {
+                unix_ns: 0,
+                monotonic_ns: 0,
+            },
         })
         .collect();
-    Ok((header, manifest, slots))
+    Ok((attachment_record, slots))
+}
+
+fn encode_attachment_record_bytes(spec: &RawEvt3Spec) -> Vec<u8> {
+    let mut record = Vec::new();
+    if spec.version.supports_attachments() {
+        let mut ordered: Vec<&RawEvt3Attachment> = spec.attachments.iter().collect();
+        ordered.sort_by_key(|attachment| attachment.kind.code());
+        encode_attachment_record(&mut record, &ordered);
+    }
+    record
+}
+
+pub(super) fn encode_preamble(
+    spec: &RawEvt3Spec,
+    attachment_record: &[u8],
+) -> Result<Vec<u8>, RawEvt3Error> {
+    let manifest = EvidenceManifest::assemble(spec)?;
+    let header = spec.header();
+    let mut preamble = encode_header(&header, &manifest)?;
+    preamble.extend_from_slice(attachment_record);
+    Ok(preamble)
 }
 
 pub(super) fn run_writer(
@@ -95,6 +91,40 @@ pub(super) fn run_writer(
     scratch_capacity: usize,
 ) {
     let mut scratch = Vec::with_capacity(scratch_capacity);
+    let preamble = {
+        let mut state = lock_state(&shared);
+        while state.phase == RawEvt3WriterPhase::Preparing && state.preamble.is_none() {
+            state = shared
+                .wake
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.phase == RawEvt3WriterPhase::Preparing || state.preamble.is_none() {
+            return;
+        }
+        state.preamble.take()
+    };
+    let Some(preamble) = preamble else {
+        return;
+    };
+    let preamble_bytes = preamble.len() as u64;
+    let startup_result = match sink.write_record(&preamble) {
+        Ok(()) => sink.sync_all().map_err(|error| ("sync_preamble", error)),
+        Err(error) => Err(("write_preamble", error)),
+    };
+    if let Err((operation, error)) = startup_result {
+        let mut state = lock_state(&shared);
+        state.fail_startup(operation, &error);
+        drop(state);
+        shared.wake.notify_all();
+        return;
+    }
+    {
+        let mut state = lock_state(&shared);
+        state.preamble_bytes = preamble_bytes;
+        state.startup = StartupState::Ready;
+    }
+    shared.wake.notify_all();
     loop {
         let job = {
             let mut state = lock_state(&shared);

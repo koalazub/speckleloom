@@ -316,6 +316,8 @@ pub trait CameraDecoder: Send {
 pub struct Evt3Decoder {
     adapter: evt3::Adapter,
     maximum_block_bytes: usize,
+    scratch_events: Vec<NativeEvent>,
+    scratch_triggers: Vec<NativeTrigger>,
 }
 
 pub const EVT3_MAXIMUM_EVENTS_PER_BLOCK: usize =
@@ -324,11 +326,31 @@ pub const EVT3_MAXIMUM_TRIGGERS_PER_BLOCK: usize = crate::NATIVE_TRANSPORT_BUDGE
 const _: () = assert!(EVT3_MAXIMUM_EVENTS_PER_BLOCK <= MAX_NATIVE_BATCH_EVENTS);
 const _: () = assert!(EVT3_MAXIMUM_TRIGGERS_PER_BLOCK <= MAX_NATIVE_BATCH_EVENTS);
 
+fn push_bounded<T>(scratch: &mut Vec<T>, value: T, limit: usize) -> bool {
+    if scratch.len() >= limit {
+        return false;
+    }
+    if scratch.len() == scratch.capacity() {
+        let next_capacity = if scratch.capacity() == 0 {
+            64.min(limit)
+        } else {
+            scratch.capacity().saturating_mul(2).min(limit)
+        };
+        if next_capacity > scratch.capacity() {
+            scratch.reserve_exact(next_capacity - scratch.len());
+        }
+    }
+    scratch.push(value);
+    true
+}
+
 impl Evt3Decoder {
     pub fn new(width: u16, height: u16, maximum_block_bytes: usize) -> Self {
         Self {
             adapter: evt3::Adapter::from_dimensions(width, height),
             maximum_block_bytes,
+            scratch_events: Vec::new(),
+            scratch_triggers: Vec::new(),
         }
     }
 }
@@ -340,11 +362,10 @@ impl CameraDecoder for Evt3Decoder {
         received_at: Instant,
         health: Option<NativeDriverHealth>,
     ) -> Result<Option<NativeBatch>, NativeAcquisitionError> {
-        let maximum_block_bytes = self.maximum_block_bytes;
-        if bytes.len() > maximum_block_bytes {
+        if bytes.len() > self.maximum_block_bytes {
             return Err(NativeAcquisitionError::PacketExceedsDriverBuffer {
                 length: bytes.len(),
-                limit: maximum_block_bytes,
+                limit: self.maximum_block_bytes,
             });
         }
         if bytes.len() % 2 != 0 {
@@ -352,56 +373,64 @@ impl CameraDecoder for Evt3Decoder {
                 length: bytes.len(),
             });
         }
-        let block_words = bytes.len() / 2;
-        let maximum_events = block_words
-            .saturating_mul(12)
-            .min(EVT3_MAXIMUM_EVENTS_PER_BLOCK)
-            .min(MAX_NATIVE_BATCH_EVENTS);
-        let maximum_triggers = block_words
-            .min(EVT3_MAXIMUM_TRIGGERS_PER_BLOCK)
-            .min(MAX_NATIVE_BATCH_EVENTS);
-        let mut events = Vec::with_capacity(maximum_events);
-        let mut triggers = Vec::with_capacity(maximum_triggers);
+        let Self {
+            adapter,
+            scratch_events,
+            scratch_triggers,
+            ..
+        } = self;
+        scratch_events.clear();
+        scratch_triggers.clear();
         let mut event_limit_exceeded = false;
         let mut trigger_limit_exceeded = false;
-        self.adapter.convert(
+        adapter.convert(
             bytes,
             |event| {
-                if events.len() >= MAX_NATIVE_BATCH_EVENTS {
-                    event_limit_exceeded = true;
-                } else {
-                    events.push(NativeEvent {
+                if !push_bounded(
+                    scratch_events,
+                    NativeEvent {
                         t_us: event.t,
                         x: event.x,
                         y: event.y,
                         on: event.polarity == Polarity::On,
-                    });
+                    },
+                    MAX_NATIVE_BATCH_EVENTS,
+                ) {
+                    event_limit_exceeded = true;
                 }
             },
             |trigger| {
-                if triggers.len() >= MAX_NATIVE_BATCH_EVENTS {
-                    trigger_limit_exceeded = true;
-                } else {
-                    triggers.push(NativeTrigger {
+                if !push_bounded(
+                    scratch_triggers,
+                    NativeTrigger {
                         t_us: trigger.t,
                         id: trigger.id,
                         rising: trigger.polarity == TriggerPolarity::Rising,
-                    });
+                    },
+                    MAX_NATIVE_BATCH_EVENTS,
+                ) {
+                    trigger_limit_exceeded = true;
                 }
             },
         );
         if event_limit_exceeded || trigger_limit_exceeded {
+            scratch_events.clear();
+            scratch_triggers.clear();
             return Err(NativeAcquisitionError::ConversionExceededBatchLimit);
         }
-        if events.is_empty() && triggers.is_empty() {
+        if scratch_events.is_empty() && scratch_triggers.is_empty() {
             return Ok(None);
         }
-        events.shrink_to_fit();
-        triggers.shrink_to_fit();
+        let mut events = Vec::with_capacity(scratch_events.len());
+        events.extend_from_slice(scratch_events);
+        let mut triggers = Vec::with_capacity(scratch_triggers.len());
+        triggers.extend_from_slice(scratch_triggers);
+        scratch_events.clear();
+        scratch_triggers.clear();
         Ok(Some(NativeBatch {
             events,
             triggers,
-            sensor_clock_us: self.adapter.current_t(),
+            sensor_clock_us: adapter.current_t(),
             received_at,
             health,
         }))
@@ -1343,5 +1372,59 @@ mod tests {
                 )
             })
         ));
+    }
+
+    fn encode_words(words: &[u16]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn evt3_decoder_reuses_scratch_and_returns_exact_capacity_owned_batches() {
+        let mut decoder = Evt3Decoder::new(1280, 720, crate::NATIVE_TRANSPORT_BUDGET.buffer_bytes);
+        let bytes = encode_words(&[0x6005, 0x0009, 0x2811, 0x2012, 0xA301, 0xA500]);
+        let first = decoder
+            .decode(&bytes, Instant::now(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.events.len(), 2);
+        assert_eq!(first.triggers.len(), 2);
+        assert_eq!(first.events.capacity(), first.events.len());
+        assert_eq!(first.triggers.capacity(), first.triggers.len());
+        assert!(decoder.scratch_events.capacity() >= first.events.len());
+        assert!(decoder.scratch_triggers.capacity() >= first.triggers.len());
+        assert!(decoder.scratch_events.capacity() <= MAX_NATIVE_BATCH_EVENTS);
+        assert!(decoder.scratch_triggers.capacity() <= MAX_NATIVE_BATCH_EVENTS);
+        let event_capacity = decoder.scratch_events.capacity();
+        let trigger_capacity = decoder.scratch_triggers.capacity();
+        let event_pointer = decoder.scratch_events.as_ptr();
+        let trigger_pointer = decoder.scratch_triggers.as_ptr();
+        let second = decoder
+            .decode(&bytes, Instant::now(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoder.scratch_events.capacity(), event_capacity);
+        assert_eq!(decoder.scratch_triggers.capacity(), trigger_capacity);
+        assert_eq!(decoder.scratch_events.as_ptr(), event_pointer);
+        assert_eq!(decoder.scratch_triggers.as_ptr(), trigger_pointer);
+        assert_eq!(second.events, first.events);
+        assert_eq!(second.triggers, first.triggers);
+        assert_eq!(second.events.capacity(), second.events.len());
+        assert_eq!(second.triggers.capacity(), second.triggers.len());
+        assert_ne!(second.events.as_ptr(), first.events.as_ptr());
+        assert_ne!(second.triggers.as_ptr(), first.triggers.as_ptr());
+        let many_triggers = encode_words(
+            &[0x6005, 0x0009]
+                .into_iter()
+                .chain(std::iter::repeat_n(0xA301, 300))
+                .collect::<Vec<_>>(),
+        );
+        let batch = decoder
+            .decode(&many_triggers, Instant::now(), None)
+            .unwrap()
+            .unwrap();
+        assert!(batch.triggers.len() >= 300);
+        assert_eq!(batch.triggers.capacity(), batch.triggers.len());
+        assert!(decoder.scratch_triggers.capacity() >= batch.triggers.len());
+        assert!(decoder.scratch_triggers.capacity() <= MAX_NATIVE_BATCH_EVENTS);
     }
 }

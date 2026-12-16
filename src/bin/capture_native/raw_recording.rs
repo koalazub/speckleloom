@@ -285,6 +285,15 @@ fn raw_evt3_initial_state(
     )
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct RawRecordingRequest<'a> {
+    pub(super) recording_path: &'a Path,
+    pub(super) info: &'a NativeDeviceInfo,
+    pub(super) model: &'a CameraModelId,
+    pub(super) configuration: &'a NativeRecordingConfiguration,
+}
+
+#[cfg(test)]
 pub(super) struct RawEvidenceInput<'a> {
     pub(super) recording_path: &'a Path,
     pub(super) info: &'a NativeDeviceInfo,
@@ -293,30 +302,53 @@ pub(super) struct RawEvidenceInput<'a> {
     pub(super) evt3_state: Option<NativeEvt3State>,
 }
 
-pub(super) fn raw_evt3_spec(input: RawEvidenceInput<'_>) -> Result<(PathBuf, RawEvt3Spec), String> {
-    let raw_path = raw_evidence_path(input.recording_path)?;
+fn raw_evt3_spec_for(
+    request: RawRecordingRequest<'_>,
+    evt3_state: Option<NativeEvt3State>,
+) -> Result<(PathBuf, RawEvt3Spec), String> {
+    let raw_path = raw_evidence_path(request.recording_path)?;
     let created_unix_ns = unix_time_ns()?;
     let source = SourceIdentity::new(
         SourceKind::Camera,
-        raw_source_model(input.model),
-        input.info.name.clone(),
-        input.info.serial.clone(),
+        raw_source_model(request.model),
+        request.info.name.clone(),
+        request.info.serial.clone(),
     )
     .map_err(|error| error.to_string())?;
-    let geometry = SensorGeometry::new(input.info.width, input.info.height)
+    let geometry = SensorGeometry::new(request.info.width, request.info.height)
         .map_err(|error| error.to_string())?;
-    let (sensor_clock_start, evt3_initial_state) = raw_evt3_initial_state(input.evt3_state);
+    let (sensor_clock_start, evt3_initial_state) = raw_evt3_initial_state(evt3_state);
     let spec = RawEvt3Spec::new(
         source,
         geometry,
         created_unix_ns,
-        raw_session_id(&raw_path, created_unix_ns, input.info),
+        raw_session_id(&raw_path, created_unix_ns, request.info),
     )
     .with_sensor_clock_start(sensor_clock_start)
     .with_evt3_initial_state(evt3_initial_state)
-    .with_manifest_entries(raw_manifest_entries(input.configuration)?)
-    .with_attachments(raw_attachments(input.configuration)?);
+    .with_manifest_entries(raw_manifest_entries(request.configuration)?)
+    .with_attachments(raw_attachments(request.configuration)?);
     Ok((raw_path, spec))
+}
+
+#[cfg(test)]
+pub(super) fn raw_evt3_spec(input: RawEvidenceInput<'_>) -> Result<(PathBuf, RawEvt3Spec), String> {
+    let RawEvidenceInput {
+        recording_path,
+        info,
+        model,
+        configuration,
+        evt3_state,
+    } = input;
+    raw_evt3_spec_for(
+        RawRecordingRequest {
+            recording_path,
+            info,
+            model,
+            configuration,
+        },
+        evt3_state,
+    )
 }
 
 pub(super) fn native_raw_admission_failure(error: AdmissionError) -> NativeRawAdmissionFailure {
@@ -378,12 +410,91 @@ impl NativeRawBlockSink for RawEvt3BlockSink {
     }
 }
 
+pub(super) struct RawRecordingPreparation {
+    raw_path: PathBuf,
+    spool_path: Option<PathBuf>,
+    writer: Option<RawEvt3Writer>,
+}
+
+impl RawRecordingPreparation {
+    pub(super) fn prepare(request: RawRecordingRequest<'_>) -> Result<Self, String> {
+        Self::prepare_with_pool(request, RawEvt3PoolConfig::default())
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare_with_pool_for_test(
+        request: RawRecordingRequest<'_>,
+        pool: RawEvt3PoolConfig,
+    ) -> Result<Self, String> {
+        Self::prepare_with_pool(request, pool)
+    }
+
+    fn prepare_with_pool(
+        request: RawRecordingRequest<'_>,
+        pool: RawEvt3PoolConfig,
+    ) -> Result<Self, String> {
+        let (raw_path, base_spec) = raw_evt3_spec_for(request, None)?;
+        raw_destination_available(&raw_path)?;
+        let spool_path = piezo_spool_path(request.recording_path);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&spool_path)
+            .map_err(|error| {
+                format!(
+                    "cannot create piezo spool {}: {error}",
+                    spool_path.display()
+                )
+            })?;
+        let writer = match RawEvt3Writer::prepare(&raw_path, base_spec, pool) {
+            Ok(writer) => writer,
+            Err(error) => {
+                let _ = std::fs::remove_file(&spool_path);
+                return Err(error.to_string());
+            }
+        };
+        Ok(Self {
+            raw_path,
+            spool_path: Some(spool_path),
+            writer: Some(writer),
+        })
+    }
+
+    pub(super) fn start(
+        mut self,
+        evt3_state: Option<NativeEvt3State>,
+    ) -> Result<RawRecordingSession, String> {
+        let (sensor_clock_start, evt3_initial_state) = raw_evt3_initial_state(evt3_state);
+        let writer = self
+            .writer
+            .take()
+            .ok_or_else(|| "raw EVT3 writer preparation was already consumed".to_owned())?;
+        let writer = writer
+            .start(sensor_clock_start, evt3_initial_state)
+            .map_err(|error| error.to_string())?;
+        self.spool_path = None;
+        Ok(RawRecordingSession {
+            path: self.raw_path.clone(),
+            writer: Arc::new(Mutex::new(Some(writer))),
+        })
+    }
+}
+
+impl Drop for RawRecordingPreparation {
+    fn drop(&mut self) {
+        if let Some(path) = self.spool_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(super) struct RawRecordingSession {
     path: PathBuf,
     pub(super) writer: Arc<Mutex<Option<RawEvt3Writer>>>,
 }
 
 impl RawRecordingSession {
+    #[cfg(test)]
     pub(super) fn create(input: RawEvidenceInput<'_>) -> Result<Self, String> {
         let recording_path = input.recording_path;
         let (raw_path, spec) = raw_evt3_spec(input)?;
@@ -410,6 +521,20 @@ impl RawRecordingSession {
             path: raw_path,
             writer: Arc::new(Mutex::new(Some(writer))),
         })
+    }
+
+    pub(super) fn wait_ready(&self) -> Result<(), String> {
+        let waiter = {
+            let writer = self
+                .writer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let writer = writer
+                .as_ref()
+                .ok_or_else(|| "raw EVT3 writer handle is unavailable".to_owned())?;
+            writer.ready_waiter()
+        };
+        waiter().map_err(|error| error.to_string())
     }
 
     pub(super) fn path(&self) -> &Path {

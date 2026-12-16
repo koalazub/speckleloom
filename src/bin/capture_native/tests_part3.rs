@@ -166,6 +166,174 @@ fn raw_destination_refuses_existing_evidence_and_evt3_destinations() {
 }
 
 #[test]
+fn raw_preparation_failure_removes_partial_spool_and_container() {
+    let scratch = ScratchDirectory::new();
+    let path = scratch.path().join("pool-failure.mcap");
+    let raw_path = raw_evidence_path(&path).unwrap();
+    let spool_path = piezo_spool_path(&path);
+    let error = RawRecordingPreparation::prepare_with_pool_for_test(
+        RawRecordingRequest {
+            recording_path: &path,
+            info: &raw_test_info(),
+            model: &CameraModelId::new("prophesee_evk4"),
+            configuration: &raw_test_configuration(),
+        },
+        RawEvt3PoolConfig {
+            slots: 0,
+            block_capacity_bytes: 64,
+        },
+    )
+    .err()
+    .expect("invalid pool must fail preparation");
+    assert!(error.contains("pool slot count"));
+    assert!(!raw_path.exists());
+    assert!(!spool_path.exists());
+    assert!(!path.exists());
+
+    let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
+        recording_path: &path,
+        info: &raw_test_info(),
+        model: &CameraModelId::new("prophesee_evk4"),
+        configuration: &raw_test_configuration(),
+    })
+    .unwrap();
+    assert!(raw_path.exists());
+    assert!(spool_path.exists());
+    let invalid = NativeEvt3State {
+        sensor_time_us: 1,
+        overflows: 0,
+        previous_msb_t: 5_000,
+        previous_lsb_t: 0,
+        x: 0,
+        y: 0,
+        polarity_on: false,
+    };
+    let error = prepared
+        .start(Some(invalid))
+        .err()
+        .expect("invalid initial EVT3 state must fail start");
+    assert!(error.contains("EVT3 timestamp fields"));
+    assert!(!raw_path.exists());
+    assert!(!spool_path.exists());
+    assert!(!path.exists());
+    let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
+        recording_path: &path,
+        info: &raw_test_info(),
+        model: &CameraModelId::new("prophesee_evk4"),
+        configuration: &raw_test_configuration(),
+    })
+    .unwrap();
+    assert!(raw_path.exists());
+    assert!(spool_path.exists());
+    drop(prepared);
+    assert!(!raw_path.exists());
+    assert!(!spool_path.exists());
+}
+
+#[test]
+fn raw_preparation_performs_file_work_before_start_and_start_is_metadata_only() {
+    let scratch = ScratchDirectory::new();
+    let path = scratch.path().join("prepared.mcap");
+    let raw_path = raw_evidence_path(&path).unwrap();
+    let spool_path = piezo_spool_path(&path);
+    let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
+        recording_path: &path,
+        info: &raw_test_info(),
+        model: &CameraModelId::new("prophesee_evk4"),
+        configuration: &raw_test_configuration(),
+    })
+    .unwrap();
+    assert!(raw_path.exists());
+    assert!(spool_path.exists());
+    let started = Instant::now();
+    let session = prepared.start(Some(raw_test_evt3_state())).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "raw start held the reservation while preparing container state"
+    );
+    session.wait_ready().unwrap();
+    let stop = session.stop(
+        || true,
+        || (NativeRawSinkTelemetry::default(), None),
+        None,
+    );
+    let report = stop.finish();
+    let recovered = native_raw_evt3::RecoveredRecording::read(&report.path).unwrap();
+    assert_eq!(
+        recovered.manifest.evt3_initial_state().unwrap(),
+        Some(native_raw_evt3::Evt3InitialState {
+            sensor_time_us: 43_444_008,
+            overflows: 2,
+            previous_msb_t: 0x96E,
+            previous_lsb_t: 0x62,
+            x: 17,
+            y: 9,
+            polarity_on: true,
+        })
+    );
+    assert!(spool_path.exists());
+}
+
+#[test]
+fn raw_session_preserves_blocks_admitted_while_preamble_is_pending() {
+    let scratch = ScratchDirectory::new();
+    let path = scratch.path().join("pending-preamble.mcap");
+    let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
+        recording_path: &path,
+        info: &raw_test_info(),
+        model: &CameraModelId::new("prophesee_evk4"),
+        configuration: &raw_test_configuration(),
+    })
+    .unwrap();
+    let session = prepared.start(Some(raw_test_evt3_state())).unwrap();
+    let sink = session.sink();
+    let first = vec![0x11, 0x22, 0x33, 0x44];
+    let second = vec![0x55, 0x66];
+    sink.try_admit_block(
+        NativeRawBlockReceipt {
+            unix_ns: 1_000,
+            monotonic_ns: 10,
+        },
+        &first,
+    )
+    .unwrap();
+    session.wait_ready().unwrap();
+    sink.try_admit_block(
+        NativeRawBlockReceipt {
+            unix_ns: 1_100,
+            monotonic_ns: 20,
+        },
+        &second,
+    )
+    .unwrap();
+    let stop = session.stop(
+        || true,
+        || {
+            (
+                NativeRawSinkTelemetry {
+                    raw_blocks_admitted: 2,
+                    raw_bytes_admitted: (first.len() + second.len()) as u64,
+                    raw_admission_failures: 0,
+                },
+                None,
+            )
+        },
+        None,
+    );
+    let report = stop.finish();
+    assert!(matches!(
+        report.receipt.as_ref().map(|receipt| &receipt.outcome),
+        Some(RawEvt3Outcome::Complete(_))
+    ));
+    let recovered = native_raw_evt3::RecoveredRecording::read(&report.path).unwrap();
+    assert_eq!(recovered.blocks.len(), 2);
+    assert_eq!(recovered.blocks[0].sequence, 0);
+    assert_eq!(recovered.blocks[0].payload, first);
+    assert_eq!(recovered.blocks[1].sequence, 1);
+    assert_eq!(recovered.blocks[1].payload, second);
+}
+
+#[test]
 fn raw_sink_admits_exact_driver_blocks_and_stop_detaches_before_writer_take() {
     let scratch = ScratchDirectory::new();
     let path = scratch.path().join("trial.mcap");

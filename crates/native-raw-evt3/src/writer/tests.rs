@@ -2,13 +2,21 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::format::{RawEvt3Spec, SensorGeometry, SourceIdentity, SourceKind, SourceModel};
+use crate::format::{
+    Evt3InitialState, RawEvt3Spec, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+};
 
-use super::{RawEvt3PoolConfig, create_with_sink_factory, worker::EvidenceSink};
+use super::{
+    RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Writer, create_with_sink_factory,
+    worker::EvidenceSink,
+};
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
@@ -99,7 +107,7 @@ fn create_removes_partial_container_when_preamble_write_or_sync_fails() {
         let path = directory.path().join(format!("{name}.evt3"));
         let error = match create_with_sink_factory(
             &path,
-            &spec(),
+            spec(),
             RawEvt3PoolConfig::default(),
             move |file| {
                 Box::new(FailingPreambleSink {
@@ -125,7 +133,7 @@ fn create_preserves_pre_existing_container_when_open_is_refused() {
     let directory = TestDirectory::new();
     let path = directory.path().join("existing.evt3");
     fs::write(&path, b"existing evidence").unwrap();
-    let error = create_with_sink_factory(&path, &spec(), RawEvt3PoolConfig::default(), |_| {
+    let error = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), |_| {
         panic!("existing path must never reach the sink factory")
     })
     .err()
@@ -133,4 +141,160 @@ fn create_preserves_pre_existing_container_when_open_is_refused() {
     assert!(matches!(error, crate::RawEvt3Error::AlreadyExists(_)));
     assert_eq!(fs::read(&path).unwrap(), b"existing evidence");
     assert!(OpenOptions::new().write(true).open(&path).is_ok());
+}
+
+struct GatedPreambleSink {
+    file: File,
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    records: Arc<AtomicU64>,
+}
+
+impl GatedPreambleSink {
+    fn new(
+        file: File,
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+        records: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            file,
+            entered,
+            release,
+            records,
+        }
+    }
+}
+
+impl EvidenceSink for GatedPreambleSink {
+    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if self.records.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (entered_lock, entered_signal) = &*self.entered;
+            *entered_lock.lock().unwrap() = true;
+            entered_signal.notify_all();
+            let (release_lock, release_signal) = &*self.release;
+            let mut released = release_lock.lock().unwrap();
+            while !*released {
+                released = release_signal.wait(released).unwrap();
+            }
+        }
+        self.file.write_all(bytes)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    fn truncate_tail(&mut self, bytes: u64) -> io::Result<()> {
+        let length = self.file.metadata()?.len().saturating_sub(bytes);
+        self.file.set_len(length)
+    }
+}
+
+fn wait_for_flag(flag: &Arc<(Mutex<bool>, Condvar)>) {
+    let (lock, signal) = &**flag;
+    let guard = lock.lock().unwrap();
+    let (guard, _) = signal
+        .wait_timeout_while(guard, Duration::from_secs(5), |entered| !*entered)
+        .unwrap();
+    assert!(*guard, "expected sink operation to start");
+}
+
+#[test]
+fn prepared_writer_start_returns_before_preamble_io_and_accepts_blocks() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("deferred-preamble.evt3");
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let records = Arc::new(AtomicU64::new(0));
+    let sink = GatedPreambleSink::new(
+        file,
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&records),
+    );
+    let prepared = RawEvt3Writer::prepare_with_sink_for_test(
+        spec(),
+        RawEvt3PoolConfig::default(),
+        Box::new(sink),
+    )
+    .unwrap();
+    let started = Instant::now();
+    let writer = prepared.start(None, None).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "start blocked on preamble I/O"
+    );
+    wait_for_flag(&entered);
+    writer
+        .admit_block(
+            super::HostReceipt {
+                unix_ns: 1_700_000_001_000_000_000,
+                monotonic_ns: 1_000_000,
+            },
+            &[0x11, 0x22, 0x33, 0x44],
+        )
+        .unwrap();
+    writer
+        .admit_block(
+            super::HostReceipt {
+                unix_ns: 1_700_000_001_000_100_000,
+                monotonic_ns: 2_000_000,
+            },
+            &[0x55, 0x66],
+        )
+        .unwrap();
+    assert_eq!(writer.stats().ready_blocks, 2);
+    {
+        let (lock, signal) = &*release;
+        *lock.lock().unwrap() = true;
+        signal.notify_all();
+    }
+    writer.wait_ready().unwrap();
+    let receipt = writer.finish();
+    assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
+    assert_eq!(receipt.blocks_accepted, 2);
+    assert_eq!(receipt.blocks_written, 2);
+    assert_eq!(records.load(Ordering::SeqCst), 4);
+    let recovered = crate::RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 2);
+    assert_eq!(recovered.blocks[0].payload, vec![0x11, 0x22, 0x33, 0x44]);
+    assert_eq!(recovered.blocks[1].payload, vec![0x55, 0x66]);
+}
+
+#[test]
+fn prepared_writer_failure_and_unstarted_drop_remove_partial_container() {
+    let directory = TestDirectory::new();
+    let unstarted = directory.path().join("unstarted.evt3");
+    let prepared =
+        RawEvt3Writer::prepare(&unstarted, spec(), RawEvt3PoolConfig::default()).unwrap();
+    assert!(unstarted.exists());
+    drop(prepared);
+    assert!(!unstarted.exists());
+
+    let invalid = directory.path().join("invalid-start.evt3");
+    let prepared = RawEvt3Writer::prepare(&invalid, spec(), RawEvt3PoolConfig::default()).unwrap();
+    let state = Evt3InitialState {
+        sensor_time_us: 1,
+        overflows: 0,
+        previous_msb_t: 5_000,
+        previous_lsb_t: 0,
+        x: 0,
+        y: 0,
+        polarity_on: false,
+    };
+    let error = prepared
+        .start(None, Some(state))
+        .err()
+        .expect("invalid initial state must be refused");
+    assert!(matches!(
+        error,
+        crate::RawEvt3Error::InvalidConfiguration(_)
+    ));
+    assert!(!invalid.exists());
 }

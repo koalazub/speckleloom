@@ -15,7 +15,7 @@ use super::{
     output::OutputBus,
     preview::{PreviewInput, PreviewSettings, update_preview_slot},
     raw_recording::{
-        PiezoSpoolWriter, RawAbort, RawEvidenceInput, RawRecordingSession, apply_raw_stop,
+        PiezoSpoolWriter, RawAbort, RawRecordingPreparation, RawRecordingRequest, apply_raw_stop,
         complete_derived_recovery, recording_destination_available, remove_piezo_spool,
         stop_raw_recording,
     },
@@ -804,18 +804,25 @@ impl RecordingStart<'_> {
                 }
             };
             recording_destination_available(path)?;
-            let reservation = camera
-                .reserve_raw_recording()
-                .map_err(|error| format!("could not reserve the raw EVT3 block sink: {error}"))?;
-            let evt3_state = reservation.evt3_state();
-            let session = RawRecordingSession::create(RawEvidenceInput {
+            let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
                 recording_path: path,
                 info: self.info,
                 model: camera.model(),
                 configuration: &snapshot,
-                evt3_state,
             })
-            .map_err(|error| format!("could not create raw EVT3 evidence: {error}"))?;
+            .map_err(|error| format!("could not prepare raw EVT3 evidence: {error}"))?;
+            let reservation = camera
+                .reserve_raw_recording()
+                .map_err(|error| format!("could not reserve the raw EVT3 block sink: {error}"))?;
+            let evt3_state = reservation.evt3_state();
+            let session = match prepared.start(evt3_state) {
+                Ok(session) => session,
+                Err(error) => {
+                    drop(reservation);
+                    remove_piezo_spool(path);
+                    return Err(format!("could not create raw EVT3 evidence: {error}"));
+                }
+            };
             let raw_path = session.path().to_path_buf();
             let epoch = match reservation.install(session.sink()) {
                 Ok(epoch) => epoch,
@@ -835,6 +842,19 @@ impl RecordingStart<'_> {
                     ));
                 }
             };
+            if let Err(error) = session.wait_ready() {
+                let stop = stop_raw_recording(
+                    camera,
+                    session,
+                    Some(RawAbort::Failure(format!(
+                        "raw EVT3 container preamble failed: {error}"
+                    ))),
+                );
+                let report = stop.finish();
+                apply_raw_stop(&report, self.stats, self.bus);
+                remove_piezo_spool(path);
+                return Err(format!("could not create raw EVT3 evidence: {error}"));
+            }
             update_recording_stats(self.stats, self.bus, |recording| {
                 recording.raw = RawTrialState::active(raw_path.to_string_lossy().into_owned());
                 recording.path = Some(path.to_string_lossy().into_owned());

@@ -6,7 +6,7 @@ mod worker;
 use std::{
     fs::OpenOptions,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
@@ -15,10 +15,11 @@ use std::{
 use crate::RawEvt3Error;
 use crate::format::{
     BLOCK_RECORD_OVERHEAD_BYTES, CompletionMarker, DEFAULT_BLOCK_CAPACITY_BYTES,
-    DEFAULT_POOL_SLOTS, MAX_BLOCK_PAYLOAD_BYTES, MAX_POOL_BYTES, MAX_POOL_SLOTS, RawEvt3Spec,
+    DEFAULT_POOL_SLOTS, Evt3InitialState, MAX_BLOCK_PAYLOAD_BYTES, MAX_POOL_BYTES, MAX_POOL_SLOTS,
+    RawEvt3Spec, SensorClockStartMicros,
 };
 
-use state::{Slot, State, WriterShared, lock_state};
+use state::{Slot, StartupState, State, WriterShared, lock_state};
 pub(crate) use worker::EvidenceSink;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +128,7 @@ pub enum AdmissionError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawEvt3WriterPhase {
+    Preparing,
     Accepting,
     Finishing,
     Finished,
@@ -169,53 +171,177 @@ pub enum RawEvt3Outcome {
 pub struct RawEvt3Writer {
     shared: Arc<WriterShared>,
     thread: Option<JoinHandle<()>>,
+    prepared: Option<Box<PreparedWriter>>,
+    cleanup_path: Option<PathBuf>,
     pool: RawEvt3PoolConfig,
 }
 
+struct PreparedWriter {
+    spec: RawEvt3Spec,
+    attachment_record: Vec<u8>,
+}
+
+struct CleanupGuard(Option<PathBuf>);
+
+impl CleanupGuard {
+    fn disarm(mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 impl RawEvt3Writer {
+    pub fn prepare(
+        path: impl AsRef<Path>,
+        spec: RawEvt3Spec,
+        pool: RawEvt3PoolConfig,
+    ) -> Result<Self, RawEvt3Error> {
+        let path = path.as_ref();
+        let (attachment_record, slots) = worker::prepare_container(&spec, &pool)?;
+        let file = match OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(RawEvt3Error::AlreadyExists(path.to_owned()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let sink: Box<dyn EvidenceSink> = Box::new(worker::FileSink::new(file));
+        Self::prepare_with_sink(
+            spec,
+            attachment_record,
+            slots,
+            pool,
+            sink,
+            Some(path.to_path_buf()),
+        )
+    }
+
     pub fn create(
         path: impl AsRef<Path>,
         spec: RawEvt3Spec,
         pool: RawEvt3PoolConfig,
     ) -> Result<Self, RawEvt3Error> {
-        create_with_sink_factory(path.as_ref(), &spec, pool, |file| {
+        create_with_sink_factory(path.as_ref(), spec, pool, |file| {
             Box::new(worker::FileSink::new(file))
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepare_with_sink_for_test(
+        spec: RawEvt3Spec,
+        pool: RawEvt3PoolConfig,
+        sink: Box<dyn EvidenceSink>,
+    ) -> Result<Self, RawEvt3Error> {
+        let (attachment_record, slots) = worker::prepare_container(&spec, &pool)?;
+        Self::prepare_with_sink(spec, attachment_record, slots, pool, sink, None)
     }
 
     #[cfg(test)]
     pub(crate) fn create_with_sink(
         spec: RawEvt3Spec,
         pool: RawEvt3PoolConfig,
-        mut sink: Box<dyn EvidenceSink>,
-    ) -> Result<Self, RawEvt3Error> {
-        let (header, manifest, slots) = worker::prepare(&spec, &pool)?;
-        let preamble = worker::encode_preamble(&header, &manifest, &spec)?;
-        sink.write_record(&preamble)?;
-        sink.sync_all()?;
-        Self::start(pool, slots, preamble.len() as u64, sink)
-    }
-
-    fn start(
-        pool: RawEvt3PoolConfig,
-        slots: Vec<Slot>,
-        preamble_bytes: u64,
         sink: Box<dyn EvidenceSink>,
     ) -> Result<Self, RawEvt3Error> {
+        let sensor_clock_start = spec.sensor_clock_start;
+        let evt3_initial_state = spec.evt3_initial_state;
+        let (attachment_record, slots) = worker::prepare_container(&spec, &pool)?;
+        let writer = Self::prepare_with_sink(spec, attachment_record, slots, pool, sink, None)?;
+        let writer = writer.start(sensor_clock_start, evt3_initial_state)?;
+        writer.wait_ready()?;
+        Ok(writer)
+    }
+
+    fn prepare_with_sink(
+        spec: RawEvt3Spec,
+        attachment_record: Vec<u8>,
+        slots: Vec<Slot>,
+        pool: RawEvt3PoolConfig,
+        sink: Box<dyn EvidenceSink>,
+        cleanup_path: Option<PathBuf>,
+    ) -> Result<Self, RawEvt3Error> {
         let shared = Arc::new(WriterShared {
-            state: std::sync::Mutex::new(State::new(&pool, slots, preamble_bytes)),
+            state: std::sync::Mutex::new(State::new_prepared(&pool, slots)),
             wake: std::sync::Condvar::new(),
         });
         let thread_shared = Arc::clone(&shared);
         let scratch_capacity = BLOCK_RECORD_OVERHEAD_BYTES + pool.block_capacity_bytes;
+        let cleanup = CleanupGuard(cleanup_path);
         let thread = thread::Builder::new()
             .name("native-raw-evt3-writer".to_owned())
             .spawn(move || worker::run_writer(sink, thread_shared, scratch_capacity))?;
+        let cleanup_path = cleanup.disarm();
         Ok(Self {
             shared,
             thread: Some(thread),
+            prepared: Some(Box::new(PreparedWriter {
+                spec,
+                attachment_record,
+            })),
+            cleanup_path,
             pool,
         })
+    }
+
+    pub fn start(
+        mut self,
+        sensor_clock_start: Option<SensorClockStartMicros>,
+        evt3_initial_state: Option<Evt3InitialState>,
+    ) -> Result<Self, RawEvt3Error> {
+        let Some(prepared) = self.prepared.as_mut() else {
+            return Err(RawEvt3Error::InvalidConfiguration(
+                "raw EVT3 writer is already started".into(),
+            ));
+        };
+        validate_evt3_start(sensor_clock_start, evt3_initial_state)?;
+        prepared.spec.sensor_clock_start = sensor_clock_start;
+        prepared.spec.evt3_initial_state = evt3_initial_state;
+        let preamble = worker::encode_preamble(&prepared.spec, &prepared.attachment_record)?;
+        {
+            let mut state = lock_state(&self.shared);
+            state.preamble = Some(preamble);
+            state.phase = RawEvt3WriterPhase::Accepting;
+        }
+        self.prepared = None;
+        self.cleanup_path = None;
+        self.shared.wake.notify_all();
+        Ok(self)
+    }
+
+    pub fn ready_waiter(&self) -> Box<dyn FnOnce() -> Result<(), RawEvt3Error> + Send + 'static> {
+        let shared = Arc::clone(&self.shared);
+        Box::new(move || {
+            let mut state = lock_state(&shared);
+            if state.phase == RawEvt3WriterPhase::Preparing {
+                return Err(RawEvt3Error::InvalidConfiguration(
+                    "raw EVT3 writer has not been started".into(),
+                ));
+            }
+            loop {
+                match &state.startup {
+                    StartupState::Ready => return Ok(()),
+                    StartupState::Failed { kind, message } => {
+                        return Err(RawEvt3Error::Io(io::Error::new(*kind, message.clone())));
+                    }
+                    StartupState::Pending => {
+                        state = shared
+                            .wake
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                }
+            }
+        })
+    }
+
+    pub fn wait_ready(&self) -> Result<(), RawEvt3Error> {
+        self.ready_waiter()()
     }
 
     pub fn admit_block(&self, receipt: HostReceipt, bytes: &[u8]) -> Result<u64, AdmissionError> {
@@ -303,6 +429,30 @@ impl RawEvt3Writer {
     }
 
     fn shutdown(&mut self) -> RawEvt3Receipt {
+        if self.prepared.is_some() {
+            {
+                let mut state = lock_state(&self.shared);
+                if state.phase == RawEvt3WriterPhase::Preparing {
+                    state.phase = RawEvt3WriterPhase::Finished;
+                    state.latch(IncompleteReason::Cancelled);
+                    let receipt = state.receipt_from_state();
+                    state.receipt = Some(receipt);
+                }
+            }
+            self.shared.wake.notify_all();
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+            if let Some(path) = self.cleanup_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+            self.prepared = None;
+            let state = lock_state(&self.shared);
+            return state
+                .receipt
+                .clone()
+                .unwrap_or_else(|| state.receipt_from_state());
+        }
         let Some(thread) = self.thread.take() else {
             let mut state = lock_state(&self.shared);
             state.latch(IncompleteReason::WriterPanicked);
@@ -341,6 +491,10 @@ impl RawEvt3Writer {
 
 impl Drop for RawEvt3Writer {
     fn drop(&mut self) {
+        if self.prepared.is_some() {
+            let _ = self.shutdown();
+            return;
+        }
         if self.thread.is_some() {
             self.cancel();
             let _ = self.shutdown();
@@ -350,12 +504,13 @@ impl Drop for RawEvt3Writer {
 
 fn create_with_sink_factory(
     path: &Path,
-    spec: &RawEvt3Spec,
+    spec: RawEvt3Spec,
     pool: RawEvt3PoolConfig,
     make_sink: impl FnOnce(std::fs::File) -> Box<dyn EvidenceSink>,
 ) -> Result<RawEvt3Writer, RawEvt3Error> {
-    let (header, manifest, slots) = worker::prepare(spec, &pool)?;
-    let preamble = worker::encode_preamble(&header, &manifest, spec)?;
+    let sensor_clock_start = spec.sensor_clock_start;
+    let evt3_initial_state = spec.evt3_initial_state;
+    let (attachment_record, slots) = worker::prepare_container(&spec, &pool)?;
     let file = match OpenOptions::new().write(true).create_new(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -363,16 +518,52 @@ fn create_with_sink_factory(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut sink = make_sink(file);
-    if let Err(error) = sink.write_record(&preamble).and_then(|()| sink.sync_all()) {
-        drop(sink);
-        return Err(cleanup_created_container(path, RawEvt3Error::Io(error)));
+    let sink = make_sink(file);
+    let writer = RawEvt3Writer::prepare_with_sink(
+        spec,
+        attachment_record,
+        slots,
+        pool,
+        sink,
+        Some(path.to_path_buf()),
+    )?;
+    let writer = match writer.start(sensor_clock_start, evt3_initial_state) {
+        Ok(writer) => writer,
+        Err(error) => return Err(cleanup_created_container(path, error)),
+    };
+    match writer.wait_ready() {
+        Ok(()) => Ok(writer),
+        Err(error) => {
+            drop(writer);
+            Err(cleanup_created_container(path, error))
+        }
     }
-    let preamble_bytes = preamble.len() as u64;
-    match RawEvt3Writer::start(pool, slots, preamble_bytes, sink) {
-        Ok(writer) => Ok(writer),
-        Err(error) => Err(cleanup_created_container(path, error)),
+}
+
+fn validate_evt3_start(
+    sensor_clock_start: Option<SensorClockStartMicros>,
+    evt3_initial_state: Option<Evt3InitialState>,
+) -> Result<(), RawEvt3Error> {
+    if let Some(start) = sensor_clock_start
+        && start.get() > crate::format::MAX_EVT3_SENSOR_TIME_US
+    {
+        return Err(RawEvt3Error::InvalidConfiguration(format!(
+            "sensor clock start {} exceeds the 56-bit EVT3 timestamp domain",
+            start.get()
+        )));
     }
+    if let Some(state) = evt3_initial_state {
+        state.validate()?;
+        if let Some(start) = sensor_clock_start
+            && state.sensor_time_us != start.get()
+        {
+            return Err(RawEvt3Error::InvalidConfiguration(
+                "EVT3 initial state sensor time disagrees with the configured sensor clock start"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn cleanup_created_container(path: &Path, error: RawEvt3Error) -> RawEvt3Error {

@@ -22,8 +22,20 @@ pub(super) enum CompletionOutcome {
     Acknowledged { completed_unix_ns: u64 },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StartupState {
+    Pending,
+    Ready,
+    Failed {
+        kind: io::ErrorKind,
+        message: String,
+    },
+}
+
 pub(super) struct State {
     pub(super) phase: RawEvt3WriterPhase,
+    pub(super) startup: StartupState,
+    pub(super) preamble: Option<Vec<u8>>,
     pub(super) outcome: CompletionOutcome,
     pub(super) slot_capacity_bytes: usize,
     pub(super) free: VecDeque<usize>,
@@ -50,10 +62,12 @@ pub(super) struct WriterShared {
 }
 
 impl State {
-    pub(super) fn new(pool: &PoolConfig, slots: Vec<Slot>, preamble_bytes: u64) -> Self {
+    pub(super) fn new_prepared(pool: &PoolConfig, slots: Vec<Slot>) -> Self {
         let free = (0..slots.len()).collect();
         Self {
-            phase: RawEvt3WriterPhase::Accepting,
+            phase: RawEvt3WriterPhase::Preparing,
+            startup: StartupState::Pending,
+            preamble: None,
             outcome: CompletionOutcome::Undecided,
             slot_capacity_bytes: pool.block_capacity_bytes,
             free,
@@ -64,7 +78,7 @@ impl State {
             written_blocks: 0,
             in_flight_blocks: 0,
             payload_bytes_written: 0,
-            preamble_bytes,
+            preamble_bytes: 0,
             record_bytes: 0,
             completion_bytes: 0,
             payload_crc: Crc32::new(),
@@ -73,6 +87,23 @@ impl State {
             queue_high_water_blocks: 0,
             receipt: None,
         }
+    }
+
+    pub(super) fn fail_startup(&mut self, operation: &str, error: &io::Error) {
+        self.startup = StartupState::Failed {
+            kind: error.kind(),
+            message: error.to_string(),
+        };
+        self.latch(IncompleteReason::SinkFailure {
+            operation: operation.to_owned(),
+            message: error.to_string(),
+        });
+        while let Some(index) = self.ready.pop_front() {
+            self.free.push_back(index);
+        }
+        self.phase = RawEvt3WriterPhase::Finished;
+        let receipt = self.receipt_from_state();
+        self.receipt = Some(receipt);
     }
 
     pub(super) fn incomplete_reason(&self) -> Option<&IncompleteReason> {
