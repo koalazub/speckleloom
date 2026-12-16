@@ -704,6 +704,15 @@ fn shared_snapshot_read_does_not_flush_pending_bench_setup_or_clone() {
             ..
         } if pending_targets == targets
     ));
+    assert_eq!(supervisor.snapshot().message, "locked");
+    assert_eq!(supervisor.bench_state_snapshot().updated_unix_ms, 0);
+    assert!(matches!(
+        *supervisor.bench.pending_setup.lock().unwrap(),
+        PendingBenchSetup::Desired {
+            targets: pending_targets,
+            ..
+        } if pending_targets == targets
+    ));
     set(&supervisor.inner, &supervisor.notifications, |snapshot| {
         snapshot.message = "updated".into();
     });
@@ -718,6 +727,45 @@ fn shared_snapshot_read_does_not_flush_pending_bench_setup_or_clone() {
             ..
         } if pending_targets == targets
     ));
+}
+
+#[test]
+fn bench_state_timestamp_stays_stable_through_starting_and_changes_on_failure() {
+    let supervisor = Supervisor::new();
+    supervisor.suppress_bench_spawn_for_test();
+    let targets = native_instruments::BenchInstrumentTargets::WavegenOnly;
+    let preset = native_instruments::BenchPreset::default();
+
+    let stopped_stamp = supervisor.bench_state().updated_unix_ms;
+    supervisor.set_bench_auto_setup(targets, preset);
+    assert_eq!(supervisor.bench_state().updated_unix_ms, stopped_stamp);
+    assert_eq!(
+        supervisor.bench_state_snapshot().updated_unix_ms,
+        stopped_stamp
+    );
+    supervisor.bench_record_event(BenchEvent::StartFailed("wavegen missing".into()));
+    let failed_stamp = supervisor.bench_state().updated_unix_ms;
+    assert_ne!(failed_stamp, stopped_stamp);
+    assert_eq!(
+        supervisor.bench_state_snapshot().updated_unix_ms,
+        failed_stamp
+    );
+
+    supervisor.set_bench_auto_setup(targets, preset);
+    assert_eq!(supervisor.bench_state().updated_unix_ms, failed_stamp);
+    supervisor.bench_record_event(BenchEvent::StartFailed("wavegen still missing".into()));
+    let second_failed_stamp = supervisor.bench_state().updated_unix_ms;
+    assert_ne!(second_failed_stamp, failed_stamp);
+
+    assert!(supervisor.reconcile_bench(BenchReconcileTrigger::OperatorRecheck));
+    assert_eq!(
+        supervisor.bench_state().updated_unix_ms,
+        second_failed_stamp
+    );
+    assert_eq!(
+        supervisor.bench_state_snapshot().updated_unix_ms,
+        second_failed_stamp
+    );
 }
 
 #[test]

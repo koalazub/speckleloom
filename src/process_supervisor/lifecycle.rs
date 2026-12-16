@@ -142,7 +142,6 @@ impl Supervisor {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.flush_pending_bench_setup();
         self.snapshot_shared().as_ref().clone()
     }
 
@@ -163,6 +162,7 @@ impl Supervisor {
                 ..
             } => {
                 let mut state = handle.state();
+                state.updated_unix_ms = self.bench.state_timestamp_unix_ms();
                 if let Some(message) = last_failure {
                     state.wavegen_display = native_instruments::InstrumentDisplayState::Failed {
                         message: message.clone(),
@@ -176,7 +176,7 @@ impl Supervisor {
             BenchLifecycle::Starting { persisted, .. } => {
                 native_instruments::BenchInstrumentsUpdate {
                     captured: persisted.captures(),
-                    updated_unix_ms: native_instruments::now_unix_ms(),
+                    updated_unix_ms: self.bench.state_timestamp_unix_ms(),
                     ..native_instruments::BenchInstrumentsUpdate::default()
                 }
             }
@@ -210,7 +210,7 @@ impl Supervisor {
                     } else {
                         native_instruments::InstrumentSetupState::Idle
                     },
-                    updated_unix_ms: native_instruments::now_unix_ms(),
+                    updated_unix_ms: self.bench.state_timestamp_unix_ms(),
                     captured: persisted.captures(),
                     ..native_instruments::BenchInstrumentsUpdate::default()
                 }
@@ -218,6 +218,7 @@ impl Supervisor {
             BenchLifecycle::Stopped { persisted, .. } => {
                 native_instruments::BenchInstrumentsUpdate {
                     captured: persisted.captures(),
+                    updated_unix_ms: self.bench.state_timestamp_unix_ms(),
                     ..native_instruments::BenchInstrumentsUpdate::default()
                 }
             }

@@ -102,8 +102,13 @@ impl Render for CaptureWindow {
         } else {
             s.frame.clone()
         };
+        let action_source = if active {
+            self.source
+        } else {
+            self.selected_source
+        };
         let actions = ui_design::ShellActions::new_with_recording(
-            self.shell_action_source(),
+            action_source,
             &s.phase,
             preview_frame.is_some(),
             self.close_state.borrow().blocks_actions(),

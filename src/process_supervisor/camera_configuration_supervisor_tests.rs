@@ -5343,6 +5343,20 @@ fn sync_bench_requirements_defers_targets_and_darkening_together_during_recordin
 }
 
 #[test]
+fn active_bench_state_uses_supervisor_update_timestamp() {
+    let supervisor = Supervisor::new();
+    let (instruments, updates) = native_instruments::BenchInstruments::start_with_links(None, None);
+    install_test_bench_standby(&supervisor, instruments, updates);
+    let initial = supervisor.bench_state().updated_unix_ms;
+    assert_eq!(initial, 0);
+    assert_eq!(supervisor.bench_state_snapshot().updated_unix_ms, 0);
+    supervisor.bench_record_event(BenchEvent::UpdateObserved);
+    let updated = supervisor.bench_state().updated_unix_ms;
+    assert_ne!(updated, initial);
+    assert_eq!(supervisor.bench_state_snapshot().updated_unix_ms, updated);
+}
+
+#[test]
 fn topology_reconcile_retries_darken_only_failed_bench_controls() {
     let supervisor = Supervisor::new();
     supervisor.suppress_bench_spawn_for_test();

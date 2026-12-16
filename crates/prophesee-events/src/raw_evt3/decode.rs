@@ -893,6 +893,13 @@ mod tests {
                 sensor_time_us: MAX_EVT3_SENSOR_TIME_US + 1,
                 ..base
             },
+            native_raw_evt3::Evt3InitialState {
+                sensor_time_us: 1_u64 << 32,
+                overflows: 0,
+                previous_msb_t: 0,
+                previous_lsb_t: 0,
+                ..base
+            },
         ];
         for (index, state) in cases.into_iter().enumerate() {
             if index == 0 {

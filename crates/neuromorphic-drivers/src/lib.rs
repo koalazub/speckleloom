@@ -50,9 +50,6 @@ pub use rusb;
 pub fn flag_and_event_loop(
 ) -> Result<(Flag<Error, UsbOverflow>, std::sync::Arc<UsbEventLoop>), usb::Error> {
     let flag = Flag::new();
-    let event_loop = std::sync::Arc::new(UsbEventLoop::new(
-        std::time::Duration::from_millis(100),
-        flag.clone(),
-    )?);
+    let event_loop = std::sync::Arc::new(UsbEventLoop::new(flag.clone())?);
     Ok((flag, event_loop))
 }

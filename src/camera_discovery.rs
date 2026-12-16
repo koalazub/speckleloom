@@ -20,6 +20,7 @@ impl CameraDiscoveryOrigin {
 
 const AUTO_CONNECT_RETRY_BASE_MS: u64 = 500;
 const AUTO_CONNECT_RETRY_MAX_MS: u64 = 8_000;
+const AUTO_CONNECT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn auto_connect_retry_delay(failures: u32) -> Duration {
     let exponent = failures.saturating_sub(1).min(4);
@@ -457,6 +458,7 @@ enum AutoConnectState {
     Connecting {
         attempt: AutoConnectAttempt,
         failures: u32,
+        deadline: Instant,
     },
     Backoff {
         attempt: AutoConnectAttempt,
@@ -567,6 +569,24 @@ impl CameraAutoConnect {
         {
             self.reset();
         }
+        if let AutoConnectState::Connecting {
+            attempt,
+            failures,
+            deadline,
+        } = &self.state
+            && attempt.identity == identity
+            && now >= *deadline
+        {
+            let attempt = attempt.clone();
+            let failures = failures.saturating_add(1);
+            self.state = AutoConnectState::Backoff {
+                attempt,
+                failures,
+                failure_class: AutoConnectFailureClass::Transient,
+                retry_at: Some(now + auto_connect_retry_delay(failures)),
+            };
+            self.retry_wake_scheduled_for = None;
+        }
         let step = match &self.state {
             AutoConnectState::Connecting { attempt, .. } if attempt.identity == identity => {
                 AutoConnectStep::Idle
@@ -633,7 +653,11 @@ impl CameraAutoConnect {
             AutoConnectStep::Connect { identity, failures } => {
                 let attempt = self.next_attempt(identity);
                 self.retry_wake_scheduled_for = None;
-                self.state = AutoConnectState::Connecting { attempt, failures };
+                self.state = AutoConnectState::Connecting {
+                    attempt,
+                    failures,
+                    deadline: now + AUTO_CONNECT_CONNECT_TIMEOUT,
+                };
                 AutoConnectDecision::Connect(camera)
             }
         }
@@ -667,7 +691,9 @@ impl CameraAutoConnect {
         now: Instant,
     ) -> bool {
         let update = match &self.state {
-            AutoConnectState::Connecting { attempt, failures }
+            AutoConnectState::Connecting {
+                attempt, failures, ..
+            }
             | AutoConnectState::Settled { attempt, failures }
                 if attempt.generation == generation =>
             {
@@ -720,6 +746,9 @@ impl CameraAutoConnect {
 
     pub fn retry_deadline(&self) -> Option<(u64, Instant)> {
         match &self.state {
+            AutoConnectState::Connecting {
+                attempt, deadline, ..
+            } => Some((attempt.generation, *deadline)),
             AutoConnectState::Backoff {
                 attempt,
                 retry_at: Some(retry_at),
@@ -727,7 +756,6 @@ impl CameraAutoConnect {
             } => Some((attempt.generation, *retry_at)),
             AutoConnectState::Idle
             | AutoConnectState::Prompted(_)
-            | AutoConnectState::Connecting { .. }
             | AutoConnectState::Backoff { retry_at: None, .. }
             | AutoConnectState::Settled { .. } => None,
         }
@@ -768,11 +796,14 @@ impl CameraAutoConnect {
         self.retry_wake_scheduled_for = None;
     }
 
-    fn reset_for_topology_change(&mut self) {
-        if matches!(
-            self.state,
-            AutoConnectState::Connecting { .. } | AutoConnectState::Settled { .. }
-        ) {
+    fn reset_for_topology_change(&mut self, now: Instant) {
+        if let AutoConnectState::Connecting { deadline, .. } = &self.state {
+            if now >= *deadline {
+                self.reset();
+            }
+            return;
+        }
+        if matches!(self.state, AutoConnectState::Settled { .. }) {
             return;
         }
         self.reset();
@@ -987,8 +1018,8 @@ impl CameraDiscovery {
         self.auto_connect.reset();
     }
 
-    pub fn reset_auto_connect_for_topology_change(&mut self) {
-        self.auto_connect.reset_for_topology_change();
+    pub fn reset_auto_connect_for_topology_change(&mut self, now: Instant) {
+        self.auto_connect.reset_for_topology_change(now);
     }
 
     pub fn connecting_auto_connect_generation(&self) -> Option<u64> {
@@ -1551,6 +1582,101 @@ mod tests {
                 retry_at
             ),
             "stale failure from the prior generation must be rejected"
+        );
+    }
+
+    #[test]
+    fn auto_connect_connecting_attempt_times_out_into_transient_backoff() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(attached.clone())
+        );
+        let generation = auto_connect.connecting_generation().unwrap();
+        let (scheduled_generation, deadline) = auto_connect
+            .retry_deadline()
+            .expect("connecting attempt schedules its timeout wake");
+        assert_eq!(scheduled_generation, generation);
+        assert_eq!(deadline, start + AUTO_CONNECT_CONNECT_TIMEOUT);
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                deadline - Duration::from_millis(1)
+            ),
+            AutoConnectDecision::Idle
+        );
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                deadline
+            ),
+            AutoConnectDecision::Idle
+        );
+        let (retry_generation, retry_at) = auto_connect
+            .retry_deadline()
+            .expect("timed-out connection backs off for retry");
+        assert_eq!(retry_generation, generation);
+        assert!(retry_at > deadline);
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                retry_at
+            ),
+            AutoConnectDecision::Connect(attached)
+        );
+        assert!(auto_connect.connecting_generation().unwrap() > generation);
+    }
+
+    #[test]
+    fn topology_change_clears_expired_connecting_attempt_but_preserves_live_attempt() {
+        let attached = camera("Imaging Camera", Some("SN-1"), true);
+        let mut auto_connect = CameraAutoConnect::default();
+        let start = Instant::now();
+        assert!(matches!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start
+            ),
+            AutoConnectDecision::Connect(_)
+        ));
+        let first_generation = auto_connect.connecting_generation().unwrap();
+        auto_connect.reset_for_topology_change(start + Duration::from_secs(1));
+        assert_eq!(auto_connect.connecting_generation(), Some(first_generation));
+        auto_connect.reset_for_topology_change(start + AUTO_CONNECT_CONNECT_TIMEOUT);
+        assert_eq!(auto_connect.connecting_generation(), None);
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached.clone()]),
+                CameraAvailability::default(),
+                start + AUTO_CONNECT_CONNECT_TIMEOUT
+            ),
+            AutoConnectDecision::Connect(attached.clone())
+        );
+        let second_generation = auto_connect.connecting_generation().unwrap();
+        assert!(second_generation > first_generation);
+        assert!(auto_connect.record_connected(second_generation));
+        auto_connect.reset_for_topology_change(start + Duration::from_secs(60));
+        assert_eq!(
+            auto_connect.failure_tracking_generation(),
+            Some(second_generation)
+        );
+        assert_eq!(
+            auto_connect.update_at(
+                &detected(vec![attached]),
+                CameraAvailability::default(),
+                start + Duration::from_secs(60)
+            ),
+            AutoConnectDecision::Idle
         );
     }
 

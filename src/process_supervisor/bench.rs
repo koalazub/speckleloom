@@ -1399,6 +1399,7 @@ impl Drop for BenchForwarderMonitor {
 struct BenchForwarderContext {
     lifecycle: Weak<Mutex<BenchLifecycle>>,
     state_path: PathBuf,
+    state_timestamp_unix_ms: Arc<std::sync::atomic::AtomicU64>,
     forwarder: Arc<BenchForwarderMonitor>,
     #[cfg(test)]
     spawn_suppressed: Arc<AtomicBool>,
@@ -1412,6 +1413,7 @@ impl BenchForwarderContext {
         Some(BenchSharedArcs {
             lifecycle,
             state_path: self.state_path.clone(),
+            state_timestamp_unix_ms: Arc::clone(&self.state_timestamp_unix_ms),
             #[cfg(test)]
             spawn_suppressed: Arc::clone(&self.spawn_suppressed),
             #[cfg(test)]
@@ -1428,6 +1430,7 @@ pub struct BenchSupervisor {
     pub(super) state_path: PathBuf,
     pub(super) pending_setup: Arc<Mutex<PendingBenchSetup>>,
     pub(super) pending_reconcile: Arc<Mutex<Option<BenchReconcileTrigger>>>,
+    pub(super) state_timestamp_unix_ms: Arc<std::sync::atomic::AtomicU64>,
     pub(super) next_arm_request_id: Arc<AtomicU64>,
     #[cfg(test)]
     pub(super) spawn_suppressed: Arc<AtomicBool>,
@@ -1437,6 +1440,10 @@ pub struct BenchSupervisor {
 }
 
 impl BenchSupervisor {
+    pub(super) fn state_timestamp_unix_ms(&self) -> u64 {
+        self.state_timestamp_unix_ms.load(Ordering::SeqCst)
+    }
+
     pub fn new(state_path: PathBuf, persisted: PersistedCapture) -> Self {
         Self {
             lifecycle: Arc::new(Mutex::new(BenchLifecycle::stopped(persisted))),
@@ -1444,6 +1451,7 @@ impl BenchSupervisor {
             state_path,
             pending_setup: Arc::new(Mutex::new(PendingBenchSetup::None)),
             pending_reconcile: Arc::new(Mutex::new(None)),
+            state_timestamp_unix_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             next_arm_request_id: Arc::new(AtomicU64::new(1)),
             #[cfg(test)]
             spawn_suppressed: Arc::new(AtomicBool::new(false)),
@@ -1458,6 +1466,7 @@ impl BenchSupervisor {
 pub struct BenchSharedArcs {
     lifecycle: Arc<Mutex<BenchLifecycle>>,
     state_path: PathBuf,
+    state_timestamp_unix_ms: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     spawn_suppressed: Arc<AtomicBool>,
     #[cfg(test)]
@@ -1488,7 +1497,29 @@ impl BenchSharedArcs {
             .lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lifecycle.transition(event)
+        let previous_state = lifecycle.state_name();
+        let worker_update = matches!(&event, BenchEvent::UpdateObserved);
+        let active_failure = matches!(
+            &event,
+            BenchEvent::CommandFailed(_)
+                | BenchEvent::PersistWriteFailed(_)
+                | BenchEvent::ArmFailed { .. }
+        );
+        let result = lifecycle.transition(event);
+        if result.is_ok() {
+            let after_state = lifecycle.state_name();
+            let advances_timestamp = (previous_state != "failed" && after_state == "failed")
+                || (previous_state == "active"
+                    && after_state == "active"
+                    && (worker_update || active_failure));
+            if advances_timestamp {
+                let now = native_instruments::now_unix_ms();
+                let previous = self.state_timestamp_unix_ms.load(Ordering::SeqCst);
+                self.state_timestamp_unix_ms
+                    .store(now.max(previous.saturating_add(1)), Ordering::SeqCst);
+            }
+        }
+        result
     }
 
     fn apply_and_execute(
@@ -1742,6 +1773,7 @@ impl BenchSharedArcs {
         BenchForwarderContext {
             lifecycle: Arc::downgrade(&self.lifecycle),
             state_path: self.state_path.clone(),
+            state_timestamp_unix_ms: Arc::clone(&self.state_timestamp_unix_ms),
             forwarder: Arc::new(BenchForwarderMonitor::default()),
             #[cfg(test)]
             spawn_suppressed: Arc::clone(&self.spawn_suppressed),
@@ -2602,6 +2634,7 @@ impl Supervisor {
         BenchSharedArcs {
             lifecycle: Arc::clone(&self.bench.lifecycle),
             state_path: self.bench.state_path.clone(),
+            state_timestamp_unix_ms: Arc::clone(&self.bench.state_timestamp_unix_ms),
             #[cfg(test)]
             spawn_suppressed: Arc::clone(&self.bench.spawn_suppressed),
             #[cfg(test)]
@@ -2680,6 +2713,7 @@ impl Supervisor {
                     ..
                 } => {
                     let mut state = handle.state();
+                    state.updated_unix_ms = self.bench.state_timestamp_unix_ms();
                     if let Some(message) = last_failure {
                         state.wavegen_display =
                             native_instruments::InstrumentDisplayState::Failed {
@@ -2691,18 +2725,25 @@ impl Supervisor {
                     }
                     state
                 }
-                BenchLifecycle::Starting { persisted, .. } => {
-                    Self::bench_starting_update(persisted.captures())
-                }
+                BenchLifecycle::Starting { persisted, .. } => Self::bench_starting_update(
+                    persisted.captures(),
+                    self.bench.state_timestamp_unix_ms(),
+                ),
                 BenchLifecycle::Failed {
                     message,
                     setup,
                     persisted,
                     ..
-                } => Self::bench_failed_update(message, persisted.captures(), setup.targets()),
+                } => Self::bench_failed_update(
+                    message,
+                    persisted.captures(),
+                    setup.targets(),
+                    self.bench.state_timestamp_unix_ms(),
+                ),
                 BenchLifecycle::Stopped { persisted, .. } => {
                     native_instruments::BenchInstrumentsUpdate {
                         captured: persisted.captures(),
+                        updated_unix_ms: self.bench.state_timestamp_unix_ms(),
                         ..native_instruments::BenchInstrumentsUpdate::default()
                     }
                 }
@@ -2738,10 +2779,11 @@ impl Supervisor {
 
     fn bench_starting_update(
         captured: native_instruments::CapturedDisplaySettings,
+        updated_unix_ms: u64,
     ) -> native_instruments::BenchInstrumentsUpdate {
         native_instruments::BenchInstrumentsUpdate {
             captured,
-            updated_unix_ms: native_instruments::now_unix_ms(),
+            updated_unix_ms,
             ..native_instruments::BenchInstrumentsUpdate::default()
         }
     }
@@ -2750,6 +2792,7 @@ impl Supervisor {
         message: &str,
         captured: native_instruments::CapturedDisplaySettings,
         setup_targets: native_instruments::BenchInstrumentTargets,
+        updated_unix_ms: u64,
     ) -> native_instruments::BenchInstrumentsUpdate {
         native_instruments::BenchInstrumentsUpdate {
             wavegen_display: native_instruments::InstrumentDisplayState::Failed {
@@ -2774,7 +2817,7 @@ impl Supervisor {
             } else {
                 native_instruments::InstrumentSetupState::Idle
             },
-            updated_unix_ms: native_instruments::now_unix_ms(),
+            updated_unix_ms,
             captured,
             ..native_instruments::BenchInstrumentsUpdate::default()
         }

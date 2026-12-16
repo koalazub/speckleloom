@@ -219,6 +219,24 @@ fn initial_evt3_state_validation_rejects_impossible_timestamp_states() {
             y: 0,
             polarity_on: false,
         },
+        Evt3InitialState {
+            sensor_time_us: 1_u64 << 32,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
+        Evt3InitialState {
+            sensor_time_us: (1_u64 << 56) - 1,
+            overflows: 0,
+            previous_msb_t: 0,
+            previous_lsb_t: 0,
+            x: 0,
+            y: 0,
+            polarity_on: false,
+        },
     ];
     let directory = TestDirectory::new();
     for (index, state) in inconsistent.into_iter().enumerate() {

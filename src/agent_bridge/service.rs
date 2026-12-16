@@ -210,7 +210,7 @@ fn now_wall_clock_unix_ms() -> u64 {
 }
 
 fn publish_snapshot(supervisor: &Supervisor, state: &Arc<Mutex<BridgeState>>) {
-    let snapshot = supervisor.snapshot();
+    let snapshot = supervisor.snapshot_shared();
     let PublishInput {
         bridge_sequence,
         discovery,
@@ -238,7 +238,12 @@ fn publish_snapshot(supervisor: &Supervisor, state: &Arc<Mutex<BridgeState>>) {
         .diagnostics
         .as_ref()
         .and_then(|diagnostics| diagnostics.acquisition.sensor_clock_us);
-    let dto = BridgeSnapshot::from_snapshot(&snapshot, discovery, paint, bridge_bench(supervisor));
+    let dto = BridgeSnapshot::from_snapshot(
+        snapshot.as_ref(),
+        discovery,
+        paint,
+        bridge_bench(supervisor),
+    );
     let mut guard = lock_state(state);
     guard.publish(HarvestedSnapshot {
         bridge_sequence,

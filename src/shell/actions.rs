@@ -465,16 +465,8 @@ impl CaptureWindow {
     }
 
     pub(crate) fn camera_worker_active(&self) -> bool {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         snapshot.phase.is_active() && snapshot.source == Some(Source::Camera)
-    }
-
-    pub(crate) fn shell_action_source(&self) -> Source {
-        if supervisor_is_active(&self.supervisor) {
-            self.source
-        } else {
-            self.selected_source
-        }
     }
 
     pub(crate) fn wake_event_loop(&self) {
@@ -603,6 +595,23 @@ impl CaptureWindow {
                 let failure_class = classify_camera_connect_failure(snapshot);
                 self.camera_discovery
                     .record_auto_connect_failure(generation, failure_class, now);
+            } else if let Some(connecting) =
+                self.camera_discovery.connecting_auto_connect_generation()
+            {
+                if snapshot
+                    .source
+                    .is_some_and(|source| source != Source::Camera)
+                {
+                    self.camera_discovery.reset_auto_connect_attempt();
+                } else if snapshot.source == Some(Source::Camera)
+                    && matches!(snapshot.phase, Phase::Idle | Phase::Completed)
+                {
+                    self.camera_discovery.record_auto_connect_failure(
+                        connecting,
+                        camera_discovery::AutoConnectFailureClass::Transient,
+                        now,
+                    );
+                }
             }
         }
         if self
@@ -708,7 +717,7 @@ impl CaptureWindow {
         match event {
             native_usb::UsbEvent::Attached | native_usb::UsbEvent::Detached => {
                 self.camera_discovery
-                    .reset_auto_connect_for_topology_change();
+                    .reset_auto_connect_for_topology_change(Instant::now());
                 self.camera_usb_reconcile_generation =
                     self.camera_usb_reconcile_generation.wrapping_add(1);
                 let generation = self.camera_usb_reconcile_generation;
@@ -2581,11 +2590,12 @@ impl CaptureWindow {
         };
         let (sequence, positive, negative) = self.paint_evidence.get();
         let paint = (sequence > 0).then(|| {
-            let frame = self
-                .supervisor
-                .snapshot()
+            let snapshot = self.supervisor.snapshot_shared();
+            let frame = snapshot
                 .frame
-                .filter(|frame| frame.sequence == sequence);
+                .as_ref()
+                .filter(|frame| frame.sequence == sequence)
+                .cloned();
             match &frame {
                 Some(frame) => agent_bridge::PaintEvidence::from_preview_frame(frame),
                 None => agent_bridge::PaintEvidence::new(sequence, 0, positive, negative),
@@ -3562,9 +3572,14 @@ impl CaptureWindow {
     }
 
     pub(crate) fn activate_primary(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
+        let source = if snapshot.phase.is_active() {
+            self.source
+        } else {
+            self.selected_source
+        };
         let actions = ui_design::ShellActions::new_with_recording(
-            self.shell_action_source(),
+            source,
             &snapshot.phase,
             false,
             self.close_state.borrow().blocks_actions(),

@@ -1763,6 +1763,69 @@ async fn camera_auto_connect_section_toggle_gates_startup_auto_connect(cx: &mut 
 }
 
 #[gpui::test]
+async fn mounted_auto_connect_attempt_resolves_when_snapshot_switches_source_or_ends(
+    cx: &mut TestAppContext,
+) {
+    let supervisor = Supervisor::new();
+    let discovery = fake_discovery(vec![fixture_camera("Workshop Camera", Some("SN-42"), true)]);
+    let (capture, window_cx) = mount(cx, Source::Camera, supervisor, discovery);
+    capture.update(window_cx, |view, cx| {
+        let generation = view.camera_discovery.begin_search();
+        assert!(view.camera_discovery.finish(
+            generation,
+            Ok(vec![
+                fixture_camera("Workshop Camera", Some("SN-42"), true,)
+            ])
+        ));
+        let decision = view.camera_discovery.update_auto_connect_at(
+            crate::camera_discovery::CameraAvailability::Available,
+            std::time::Instant::now(),
+        );
+        assert!(matches!(
+            decision,
+            crate::camera_discovery::AutoConnectDecision::Connect(_)
+        ));
+        assert!(
+            view.camera_discovery
+                .connecting_auto_connect_generation()
+                .is_some()
+        );
+
+        let synthetic = active_snapshot(Source::Synthetic, 1);
+        view.reconcile_camera_auto_connect_with_snapshot(&synthetic, cx);
+        assert_eq!(
+            view.camera_discovery.connecting_auto_connect_generation(),
+            None
+        );
+
+        view.camera_discovery.reset_auto_connect_attempt();
+        let decision = view.camera_discovery.update_auto_connect_at(
+            crate::camera_discovery::CameraAvailability::Available,
+            std::time::Instant::now(),
+        );
+        assert!(matches!(
+            decision,
+            crate::camera_discovery::AutoConnectDecision::Connect(_)
+        ));
+        let completed_camera = Snapshot {
+            phase: Phase::Completed,
+            source: Some(Source::Camera),
+            ..Snapshot::default()
+        };
+        view.reconcile_camera_auto_connect_with_snapshot(&completed_camera, cx);
+        assert_eq!(
+            view.camera_discovery.connecting_auto_connect_generation(),
+            None
+        );
+        assert_eq!(
+            view.camera_discovery
+                .auto_connect_failure_tracking_generation(),
+            None
+        );
+    });
+}
+
+#[gpui::test]
 async fn command_palette_auto_setup_bench_toggles_master_setting(cx: &mut TestAppContext) {
     cx.update(|app| app.bind_keys(crate::app_menu::key_bindings()));
     let supervisor = Supervisor::new();

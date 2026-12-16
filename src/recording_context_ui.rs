@@ -178,8 +178,8 @@ pub struct RecordingContextWindow {
 
 impl RecordingContextWindow {
     pub fn new(supervisor: Supervisor, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
-        let snapshot = supervisor.snapshot();
-        let context = snapshot.recording_context;
+        let snapshot = supervisor.snapshot_shared();
+        let context = snapshot.recording_context.clone();
         let initial_locked = snapshot.recording_context_locked;
         let subscription = supervisor.subscribe();
         let update_supervisor = supervisor.clone();
@@ -193,7 +193,7 @@ impl RecordingContextWindow {
         let task = cx.spawn_in(window, async move |this, cx| {
             let mut locked = initial_locked;
             while update_subscription.changed().await {
-                let snapshot = update_supervisor.snapshot();
+                let snapshot = update_supervisor.snapshot_shared();
                 let next_locked = snapshot.recording_context_locked;
                 let lock_changed = next_locked != locked;
                 locked = next_locked;
@@ -458,7 +458,7 @@ impl RecordingContextWindow {
 
     fn locked(&self) -> bool {
         match &self.mode {
-            WindowMode::Editor(supervisor) => supervisor.snapshot().recording_context_locked,
+            WindowMode::Editor(supervisor) => supervisor.snapshot_shared().recording_context_locked,
             WindowMode::Inspector(_) => true,
         }
     }
@@ -567,7 +567,7 @@ impl RecordingContextWindow {
         let WindowMode::Editor(supervisor) = &self.mode else {
             return;
         };
-        let snapshot = supervisor.snapshot();
+        let snapshot = supervisor.snapshot_shared();
         if snapshot.recording_context_locked {
             self.message =
                 "Context is frozen for this recording. Stop recording before saving edits.".into();
@@ -1067,7 +1067,7 @@ impl RecordingContextWindow {
         match &self.mode {
             WindowMode::Inspector(provenance) => inspection_sections(provenance, bounded),
             WindowMode::Editor(supervisor) => {
-                let snapshot = supervisor.snapshot();
+                let snapshot = supervisor.snapshot_shared();
                 admitted_sections(
                     snapshot.recorded_context_path.as_deref(),
                     snapshot.recorded_context.as_ref(),
@@ -1093,7 +1093,9 @@ impl RecordingContextWindow {
     fn recording_path(&self) -> Option<String> {
         match &self.mode {
             WindowMode::Inspector(provenance) => Some(provenance.path.display().to_string()),
-            WindowMode::Editor(supervisor) => supervisor.snapshot().recorded_context_path,
+            WindowMode::Editor(supervisor) => {
+                supervisor.snapshot_shared().recorded_context_path.clone()
+            }
         }
     }
 

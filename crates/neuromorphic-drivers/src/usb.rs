@@ -255,7 +255,6 @@ pub struct Overflow(());
 
 impl EventLoop {
     pub fn new<IntoError, IntoWarning>(
-        timeout: std::time::Duration,
         flag: flag::Flag<IntoError, IntoWarning>,
     ) -> Result<Self, Error>
     where
@@ -271,9 +270,10 @@ impl EventLoop {
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     while thread_running.load(std::sync::atomic::Ordering::Acquire) {
-                        if let Err(handle_events_error) =
-                            thread_context.handle_events(Some(timeout))
-                        {
+                        if let Err(handle_events_error) = thread_context.handle_events(None) {
+                            if !thread_running.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
                             flag.store_error_if_not_set(Error::from(handle_events_error));
                         }
                     }
@@ -299,6 +299,7 @@ impl Drop for EventLoop {
     fn drop(&mut self) {
         self.running
             .store(false, std::sync::atomic::Ordering::Release);
+        self.context.interrupt_handle_events();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

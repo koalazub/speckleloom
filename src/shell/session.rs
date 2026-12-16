@@ -1,7 +1,7 @@
 use crate::*;
 
 pub(crate) fn supervisor_is_active(supervisor: &Supervisor) -> bool {
-    supervisor.snapshot().phase.is_active()
+    supervisor.snapshot_shared().phase.is_active()
 }
 
 pub(crate) fn source_from_default(default_source: settings::DefaultSource) -> Source {

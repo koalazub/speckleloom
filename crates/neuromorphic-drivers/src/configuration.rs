@@ -125,8 +125,8 @@ impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
                                     }
                                     State::Stopped { .. } | State::Failed { .. } => break None,
                                 }
-                                let (next, _) = condvar
-                                    .wait_timeout(state, std::time::Duration::from_millis(100))
+                                let next = condvar
+                                    .wait(state)
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 state = next;
                             }
@@ -240,11 +240,17 @@ impl<Configuration: Clone + Send + 'static> Updater<Configuration> {
 
 impl<Configuration> Updater<Configuration> {
     pub fn stop(&self) {
-        if self
-            .running
-            .swap(false, std::sync::atomic::Ordering::Release)
         {
-            self.flagged_configuration_and_condition.1.notify_all();
+            let (lock, condvar) = &*self.flagged_configuration_and_condition;
+            let _state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if self
+                .running
+                .swap(false, std::sync::atomic::Ordering::Release)
+            {
+                condvar.notify_all();
+            }
         }
         let thread = self
             .thread

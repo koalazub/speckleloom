@@ -19,6 +19,8 @@ pub enum Evt3TimestampStateError {
         sensor_time_us: u64,
         minimum_us: u64,
     },
+    #[error("EVT3 sensor time {sensor_time_us} disagrees with overflow count {overflows}")]
+    SensorTimeOverflowMismatch { sensor_time_us: u64, overflows: u32 },
 }
 
 pub fn validate_evt3_timestamp_state(
@@ -32,6 +34,12 @@ pub fn validate_evt3_timestamp_state(
     }
     if sensor_time_us > MAX_EVT3_SENSOR_TIME_US {
         return Err(Evt3TimestampStateError::SensorTimeOutOfRange { sensor_time_us });
+    }
+    if sensor_time_us >> 24 != u64::from(overflows) {
+        return Err(Evt3TimestampStateError::SensorTimeOverflowMismatch {
+            sensor_time_us,
+            overflows,
+        });
     }
     let minimum_us = (u64::from(overflows) << 24)
         | (u64::from(previous_msb_t) << 12)
