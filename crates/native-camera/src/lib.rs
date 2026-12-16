@@ -1620,6 +1620,17 @@ impl NativeCamera {
         self.configuration.recording_requires_reopen()
     }
 
+    pub fn configuration_quarantined(&self) -> bool {
+        self.configuration.is_quarantined()
+    }
+
+    pub fn reopen_configuration(
+        &mut self,
+        configuration: Option<NativeSensorConfiguration>,
+    ) -> Result<(), NativeConfigurationError> {
+        self.configuration.reopen_with_configuration(configuration)
+    }
+
     pub fn configuration_call(&self) -> NativeConfigurationCall {
         self.configuration.call()
     }
@@ -2992,14 +3003,15 @@ mod tests {
     }
 
     #[test]
-    fn lost_configuration_completion_expires_to_failed_and_allows_a_new_call() {
+    fn lost_configuration_completion_quarantines_without_commit_until_reopen_reset() {
         let (mut camera, receiver, _sender) = configuration_test_camera();
         let start = Instant::now();
+        let initial = camera.initial_sensor_configuration().unwrap();
         let ticket = NativeConfigurationTicket {
             session_generation: 73,
             request_id: 2,
         };
-        let mut configuration = camera.initial_sensor_configuration().unwrap();
+        let mut configuration = initial.clone();
         configuration.biases.fo = configuration.biases.fo.saturating_add(1);
         camera
             .submit_sensor_configuration_at(ticket, &configuration, start)
@@ -3025,7 +3037,9 @@ mod tests {
             camera.configuration_call(),
             NativeConfigurationCall::Failed { ticket }
         );
-        assert!(camera.recording_requires_reopen());
+        assert!(!camera.recording_requires_reopen());
+        assert!(camera.configuration_quarantined());
+        assert_eq!(camera.initial_sensor_configuration(), Some(initial.clone()));
 
         let retry = NativeConfigurationTicket {
             session_generation: 73,
@@ -3033,6 +3047,22 @@ mod tests {
         };
         let mut retry_configuration = configuration;
         retry_configuration.biases.fo = retry_configuration.biases.fo.saturating_add(1);
+        assert_eq!(
+            camera.submit_sensor_configuration_at(retry, &retry_configuration, start),
+            Err(NativeConfigurationError::CallOutstanding)
+        );
+        assert!(receiver.receiver.try_recv().is_err());
+        assert!(camera.configuration_quarantined());
+        assert!(!camera.recording_requires_reopen());
+
+        camera
+            .reopen_configuration(Some(initial.clone()))
+            .expect("explicit reopen resets quarantine");
+        assert!(!camera.configuration_quarantined());
+        assert_eq!(camera.configuration_call(), NativeConfigurationCall::Idle);
+        assert_eq!(camera.initial_sensor_configuration(), Some(initial));
+        assert!(!camera.recording_requires_reopen());
+
         camera
             .submit_sensor_configuration_at(retry, &retry_configuration, start)
             .unwrap();
@@ -3091,7 +3121,8 @@ mod tests {
     fn returned_live_setter_does_not_establish_a_recording_boundary() {
         let (mut camera, receiver, sender) = configuration_test_camera();
         assert!(!camera.recording_requires_reopen());
-        let mut configuration = camera.initial_sensor_configuration().unwrap();
+        let initial = camera.initial_sensor_configuration().unwrap();
+        let mut configuration = initial.clone();
         configuration.biases.fo = configuration.biases.fo.saturating_add(1);
         let ticket = NativeConfigurationTicket {
             session_generation: 73,
@@ -3100,7 +3131,8 @@ mod tests {
         camera
             .submit_sensor_configuration(ticket, &configuration)
             .unwrap();
-        assert!(camera.recording_requires_reopen());
+        assert!(!camera.recording_requires_reopen());
+        assert_eq!(camera.initial_sensor_configuration(), Some(initial.clone()));
         let command = receiver.receiver.try_recv().unwrap();
         publish_configuration_submission(&sender, command.ticket, &camera.queue).unwrap();
         assert_eq!(
@@ -3116,6 +3148,10 @@ mod tests {
             NativeConfigurationCall::Returned { ticket }
         );
         assert!(camera.recording_requires_reopen());
+        assert_eq!(
+            camera.initial_sensor_configuration(),
+            Some(configuration.clone())
+        );
     }
 
     fn hot_pixel_batch(sensor_clock_us: u64, events: Vec<NativeEvent>) -> NativeBatch {
@@ -4783,7 +4819,7 @@ mod tests {
         let (returned_sender, returned_receiver) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
-                updater.update(7);
+                let _ = updater.update(7);
                 returned_sender.send(()).unwrap();
             });
             assert_eq!(
