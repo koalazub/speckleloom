@@ -1,61 +1,10 @@
+pub(crate) use app_service_core::VoiceIntent;
+
 use crate::agent_bridge::BridgeCommand;
 
 impl From<app_service_core::ServiceCommand> for BridgeCommand {
     fn from(command: app_service_core::ServiceCommand) -> Self {
-        match command {
-            app_service_core::ServiceCommand::PausePreview => Self::PausePreview,
-            app_service_core::ServiceCommand::ResumePreview => Self::ResumePreview,
-            app_service_core::ServiceCommand::StartRerunStream => Self::StartRerunStream,
-            app_service_core::ServiceCommand::StopRerunStream => Self::StopRerunStream,
-            app_service_core::ServiceCommand::StartRecording => Self::StartRecording,
-            app_service_core::ServiceCommand::StopRecording => Self::StopRecording,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VoiceIntent {
-    StartRecording,
-    StopRecording,
-    PausePreview,
-    ResumePreview,
-    StartRerunStream,
-    StopRerunStream,
-}
-
-impl VoiceIntent {
-    pub(crate) fn bridge_command(self) -> BridgeCommand {
-        BridgeCommand::from(self.to_core().bridge_command())
-    }
-
-    fn to_core(self) -> app_service_core::VoiceIntent {
-        match self {
-            Self::StartRecording => app_service_core::VoiceIntent::StartRecording,
-            Self::StopRecording => app_service_core::VoiceIntent::StopRecording,
-            Self::PausePreview => app_service_core::VoiceIntent::PausePreview,
-            Self::ResumePreview => app_service_core::VoiceIntent::ResumePreview,
-            Self::StartRerunStream => app_service_core::VoiceIntent::StartRerunStream,
-            Self::StopRerunStream => app_service_core::VoiceIntent::StopRerunStream,
-        }
-    }
-
-    fn from_core(intent: app_service_core::VoiceIntent) -> Self {
-        match intent {
-            app_service_core::VoiceIntent::StartRecording => Self::StartRecording,
-            app_service_core::VoiceIntent::StopRecording => Self::StopRecording,
-            app_service_core::VoiceIntent::PausePreview => Self::PausePreview,
-            app_service_core::VoiceIntent::ResumePreview => Self::ResumePreview,
-            app_service_core::VoiceIntent::StartRerunStream => Self::StartRerunStream,
-            app_service_core::VoiceIntent::StopRerunStream => Self::StopRerunStream,
-        }
-    }
-
-    pub(crate) fn tool_name(self) -> &'static str {
-        self.to_core().tool_name()
-    }
-
-    pub(crate) fn from_transcript(transcript: &str) -> Option<Self> {
-        app_service_core::VoiceIntent::from_transcript(transcript).map(Self::from_core)
+        Self::from_core(command)
     }
 }
 
@@ -71,6 +20,7 @@ pub(super) fn bounded_display_transcript(transcript: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_bridge::BridgeCommand;
 
     #[test]
     fn tool_name_mapping_for_every_variant() {
@@ -92,31 +42,23 @@ mod tests {
         let expected = [
             (
                 VoiceIntent::StartRecording,
-                crate::agent_bridge::BridgeCommand::StartRecording,
+                BridgeCommand::StartRecording,
             ),
-            (
-                VoiceIntent::StopRecording,
-                crate::agent_bridge::BridgeCommand::StopRecording,
-            ),
-            (
-                VoiceIntent::PausePreview,
-                crate::agent_bridge::BridgeCommand::PausePreview,
-            ),
-            (
-                VoiceIntent::ResumePreview,
-                crate::agent_bridge::BridgeCommand::ResumePreview,
-            ),
+            (VoiceIntent::StopRecording, BridgeCommand::StopRecording),
+            (VoiceIntent::PausePreview, BridgeCommand::PausePreview),
+            (VoiceIntent::ResumePreview, BridgeCommand::ResumePreview),
             (
                 VoiceIntent::StartRerunStream,
-                crate::agent_bridge::BridgeCommand::StartRerunStream,
+                BridgeCommand::StartRerunStream,
             ),
-            (
-                VoiceIntent::StopRerunStream,
-                crate::agent_bridge::BridgeCommand::StopRerunStream,
-            ),
+            (VoiceIntent::StopRerunStream, BridgeCommand::StopRerunStream),
         ];
         for (intent, command) in expected {
-            assert_eq!(intent.bridge_command(), command, "{intent:?}");
+            assert_eq!(
+                BridgeCommand::from_core(intent.bridge_command()),
+                command,
+                "{intent:?}"
+            );
         }
     }
 
@@ -213,6 +155,10 @@ mod tests {
         assert_eq!(VoiceIntent::from_transcript("start"), None);
         assert_eq!(VoiceIntent::from_transcript("recording"), None);
         assert_eq!(VoiceIntent::from_transcript("begin playback"), None);
+        assert_eq!(
+            VoiceIntent::from_transcript("start recording stop recording"),
+            None
+        );
     }
 
     #[test]
@@ -249,5 +195,23 @@ mod tests {
             bounded_display_transcript("start recording"),
             "start recording"
         );
+    }
+
+    #[test]
+    fn adapter_intent_type_is_the_shared_service_core_type() {
+        assert_eq!(
+            std::any::TypeId::of::<VoiceIntent>(),
+            std::any::TypeId::of::<app_service_core::VoiceIntent>()
+        );
+        for intent in VoiceIntent::ALL {
+            let phrase = intent.tool_name().replace('_', " ");
+            assert_eq!(VoiceIntent::from_transcript(&phrase), Some(intent));
+            assert_eq!(
+                app_service_core::ServiceCommand::from(BridgeCommand::from_core(
+                    intent.bridge_command()
+                )),
+                intent.bridge_command()
+            );
+        }
     }
 }

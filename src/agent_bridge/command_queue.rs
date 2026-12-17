@@ -1,4 +1,5 @@
 use super::{BridgeCommand, BridgeCommandOutcome};
+use app_service_core::ServiceCommand;
 use app_service_core::bridge::{BridgeQueuePolicy, QueueDecision};
 use std::{
     collections::{HashMap, VecDeque},
@@ -11,35 +12,29 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-const MAX_QUEUED_BRIDGE_COMMANDS: usize = app_service_core::bridge::MAX_BRIDGE_QUEUE_COMMANDS;
-
-struct BoundedQueue<T> {
-    entries: VecDeque<T>,
-    capacity: usize,
+impl From<BridgeCommand> for ServiceCommand {
+    fn from(command: BridgeCommand) -> Self {
+        match command {
+            BridgeCommand::PausePreview => Self::PausePreview,
+            BridgeCommand::ResumePreview => Self::ResumePreview,
+            BridgeCommand::StartRerunStream => Self::StartRerunStream,
+            BridgeCommand::StopRerunStream => Self::StopRerunStream,
+            BridgeCommand::StartRecording => Self::StartRecording,
+            BridgeCommand::StopRecording => Self::StopRecording,
+        }
+    }
 }
 
-impl<T> BoundedQueue<T> {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: VecDeque::with_capacity(capacity),
-            capacity,
+impl BridgeCommand {
+    pub(crate) fn from_core(command: ServiceCommand) -> Self {
+        match command {
+            ServiceCommand::PausePreview => Self::PausePreview,
+            ServiceCommand::ResumePreview => Self::ResumePreview,
+            ServiceCommand::StartRerunStream => Self::StartRerunStream,
+            ServiceCommand::StopRerunStream => Self::StopRerunStream,
+            ServiceCommand::StartRecording => Self::StartRecording,
+            ServiceCommand::StopRecording => Self::StopRecording,
         }
-    }
-
-    fn push(&mut self, entry: T) -> Result<(), T> {
-        if self.entries.len() >= self.capacity {
-            return Err(entry);
-        }
-        self.entries.push_back(entry);
-        Ok(())
-    }
-
-    fn pop(&mut self) -> Option<T> {
-        self.entries.pop_front()
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -49,7 +44,8 @@ struct PendingBridgeCommand {
 }
 
 struct CommandQueueState {
-    entries: BoundedQueue<PendingBridgeCommand>,
+    entries: VecDeque<PendingBridgeCommand>,
+    policy: BridgeQueuePolicy,
     generation: u64,
     next_waiter: u64,
     wakers: HashMap<u64, Waker>,
@@ -58,8 +54,10 @@ struct CommandQueueState {
 
 impl Default for CommandQueueState {
     fn default() -> Self {
+        let policy = BridgeQueuePolicy::default();
         Self {
-            entries: BoundedQueue::new(MAX_QUEUED_BRIDGE_COMMANDS),
+            entries: VecDeque::with_capacity(policy.capacity()),
+            policy,
             generation: 0,
             next_waiter: 0,
             wakers: HashMap::new(),
@@ -107,25 +105,23 @@ impl BridgeCommandQueue {
 
     pub(crate) fn enqueue(&self, command: BridgeCommand) -> Receiver<BridgeCommandOutcome> {
         let (responder, receiver) = mpsc::channel();
-        let policy = BridgeQueuePolicy::new(MAX_QUEUED_BRIDGE_COMMANDS);
-        let (rejected, message, wakers) = {
+        let (rejected, wakers) = {
             let mut state = lock_command_queue(&self.inner);
-            match policy.admission(state.entries.len(), state.closed) {
+            match state.policy.admission(state.entries.len(), state.closed) {
                 QueueDecision::Reject(rejection) => (
-                    Some(PendingBridgeCommand { command, responder }),
-                    rejection.message(),
+                    Some((
+                        PendingBridgeCommand { command, responder },
+                        rejection.message(),
+                    )),
                     Vec::new(),
                 ),
                 QueueDecision::Accept => {
-                    let entry = PendingBridgeCommand { command, responder };
-                    match state.entries.push(entry) {
-                        Ok(()) => (None, "command queue full", state.signal_waiters()),
-                        Err(rejected) => (Some(rejected), "command queue full", Vec::new()),
-                    }
+                    state.entries.push_back(PendingBridgeCommand { command, responder });
+                    (None, state.signal_waiters())
                 }
             }
         };
-        if let Some(rejected) = rejected {
+        if let Some((rejected, message)) = rejected {
             let _ = rejected.responder.send(BridgeCommandOutcome {
                 command: rejected.command,
                 accepted: false,
@@ -140,7 +136,7 @@ impl BridgeCommandQueue {
 
     pub(crate) fn take_next(&self) -> Option<BridgeQueuedCommand> {
         let mut state = lock_command_queue(&self.inner);
-        state.entries.pop().map(|entry| BridgeQueuedCommand {
+        state.entries.pop_front().map(|entry| BridgeQueuedCommand {
             command: entry.command,
             responder: entry.responder,
         })
@@ -157,24 +153,25 @@ impl BridgeCommandQueue {
     }
 
     pub(crate) fn close(&self) {
-        let (drained, wakers) = {
+        let (drained, wakers, message) = {
             let mut state = lock_command_queue(&self.inner);
             if state.closed {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), "")
             } else {
                 state.closed = true;
                 let mut drained = Vec::new();
-                while let Some(entry) = state.entries.pop() {
+                while let Some(entry) = state.entries.pop_front() {
                     drained.push(entry);
                 }
-                (drained, state.signal_waiters())
+                let message = state.policy.close_message();
+                (drained, state.signal_waiters(), message)
             }
         };
         for entry in drained {
             let _ = entry.responder.send(BridgeCommandOutcome {
                 command: entry.command,
                 accepted: false,
-                message: "bridge stopped".to_owned(),
+                message: message.to_owned(),
             });
         }
         for waker in wakers {
@@ -318,28 +315,88 @@ mod tests {
     }
 
     #[test]
-    fn bounded_queue_reports_full_without_dropping_existing_entries() {
-        let mut queue = BoundedQueue::new(2);
-        assert!(queue.push(1).is_ok());
-        assert!(queue.push(2).is_ok());
-        assert_eq!(queue.push(3), Err(3));
-        assert_eq!(queue.pop(), Some(1));
-        assert_eq!(queue.pop(), Some(2));
-        assert_eq!(queue.pop(), None);
-    }
-
-    #[test]
-    fn command_queue_rejects_entries_over_capacity() {
-        let queue = BridgeCommandQueue::new();
-        let mut receivers = Vec::new();
-        for _ in 0..MAX_QUEUED_BRIDGE_COMMANDS {
-            receivers.push(queue.enqueue(BridgeCommand::PausePreview));
+    fn command_queue_parity_with_shared_bounded_command_queue() {
+        use app_service_core::bridge::{
+            BoundedCommandQueue, BridgeQueuePolicy, QueueRejection,
+        };
+        use app_service_core::{CommandSource, ServiceCommand};
+        let policy = BridgeQueuePolicy::default();
+        assert_eq!(
+            policy.capacity(),
+            app_service_core::bridge::MAX_BRIDGE_QUEUE_COMMANDS
+        );
+        let mut core_queue = BoundedCommandQueue::new(policy);
+        let production = BridgeCommandQueue::new();
+        let order = [
+            ServiceCommand::PausePreview,
+            ServiceCommand::ResumePreview,
+            ServiceCommand::StartRerunStream,
+            ServiceCommand::StopRerunStream,
+            ServiceCommand::StartRecording,
+            ServiceCommand::StopRecording,
+        ];
+        for command in order {
+            core_queue
+                .enqueue(command, CommandSource::Mcp, None)
+                .unwrap();
         }
-        let rejected = queue.enqueue(BridgeCommand::StopRecording);
+        let mut receivers = Vec::new();
+        for command in order {
+            let parsed = app_service_core::ServiceCommand::from_tool_name(command.tool_name())
+                .expect("tool name round trip");
+            assert_eq!(parsed, command);
+            assert_eq!(
+                app_service_core::BridgeIntent::parse_tool_call(command.tool_name(), None),
+                Ok(app_service_core::BridgeIntent::Command {
+                    command,
+                    destination: None,
+                })
+            );
+            receivers.push(production.enqueue(match command {
+                ServiceCommand::PausePreview => BridgeCommand::PausePreview,
+                ServiceCommand::ResumePreview => BridgeCommand::ResumePreview,
+                ServiceCommand::StartRerunStream => BridgeCommand::StartRerunStream,
+                ServiceCommand::StopRerunStream => BridgeCommand::StopRerunStream,
+                ServiceCommand::StartRecording => BridgeCommand::StartRecording,
+                ServiceCommand::StopRecording => BridgeCommand::StopRecording,
+            }));
+        }
+        for _ in 0..(policy.capacity() - order.len()) {
+            core_queue
+                .enqueue(ServiceCommand::PausePreview, CommandSource::Mcp, None)
+                .unwrap();
+            receivers.push(production.enqueue(BridgeCommand::PausePreview));
+        }
+        assert_eq!(
+            core_queue
+                .enqueue(ServiceCommand::StopRecording, CommandSource::Mcp, None)
+                .unwrap_err(),
+            QueueRejection::Full
+        );
+        let rejected = production.enqueue(BridgeCommand::StopRecording);
         let outcome = rejected.recv().expect("rejected outcome");
-        assert_eq!(outcome.command, BridgeCommand::StopRecording);
         assert!(!outcome.accepted);
-        assert_eq!(outcome.message, "command queue full");
-        assert!(queue.take_next().is_some());
+        assert_eq!(outcome.message, QueueRejection::Full.message());
+        assert_ne!(outcome.message, QueueRejection::Closed.message());
+        for command in order {
+            let core_next = core_queue.pop().expect("core queued command");
+            let next = production.take_next().expect("production queued command");
+            assert_eq!(ServiceCommand::from(next.command), core_next.command);
+            assert_eq!(
+                BridgeCommand::from_core(core_next.command),
+                next.command
+            );
+        }
+        let core_drained = core_queue.close();
+        let expected_close = BridgeQueuePolicy::default().close_message();
+        let pending = production.enqueue(BridgeCommand::PausePreview);
+        production.close();
+        assert_eq!(core_drained.len(), policy.capacity() - order.len());
+        let outcome = pending.recv().expect("closed queue rejects pending command");
+        assert!(!outcome.accepted);
+        assert_eq!(outcome.message, expected_close);
+        let closed_rejected = production.enqueue(BridgeCommand::PausePreview);
+        let outcome = closed_rejected.recv().expect("closed queue reject");
+        assert_eq!(outcome.message, QueueRejection::Closed.message());
     }
 }

@@ -689,4 +689,96 @@ mod tests {
             "{invalid}"
         );
     }
+
+    fn transcript_fixture(name: &str, transcript: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let hex = directory.path().join(name);
+        std::fs::write(
+            &hex,
+            format!("#!/bin/sh\nprintf '%s\\n' '{transcript}'\n"),
+        )
+        .expect("voice fixture script");
+        let mut permissions = std::fs::metadata(&hex)
+            .expect("voice fixture metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&hex, permissions).expect("voice fixture permissions");
+        (directory, hex)
+    }
+
+    #[test]
+    fn listener_matches_whole_utterances_through_shared_core() {
+        let (_directory, hex) = transcript_fixture("voice-hex-exact", "Capture, start recording!");
+        let stop = AtomicBool::new(false);
+        let status = Mutex::new(VoiceListenerStatus::Stopped);
+        let gate = new_voice_window_gate(true);
+        let child_pid = Mutex::new(None);
+        let matched = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&matched);
+        let result = listen_loop(
+            VoiceListenerContext {
+                hex_bin: &hex,
+                stop: &stop,
+                status: &status,
+                window_gate: &gate,
+                child_pid: &child_pid,
+                wake: None,
+            },
+            |intent| {
+                observed.lock().expect("matched intents").push(intent);
+                stop.store(true, Ordering::SeqCst);
+                Ok("queued".to_owned())
+            },
+            |_| panic!("exact command must not be reported unmatched"),
+        );
+        assert_eq!(result, 0);
+        assert_eq!(
+            *matched.lock().expect("matched intents"),
+            vec![VoiceIntent::StartRecording]
+        );
+    }
+
+    #[test]
+    fn listener_rejects_extra_speech_without_executing_a_command() {
+        let (_directory, hex) = transcript_fixture(
+            "voice-hex-extra-speech",
+            "please start recording when the sensor is ready",
+        );
+        let stop = AtomicBool::new(false);
+        let status = Mutex::new(VoiceListenerStatus::Stopped);
+        let gate = new_voice_window_gate(true);
+        let child_pid = Mutex::new(None);
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let observed_executed = Arc::clone(&executed);
+        let unmatched = Arc::new(Mutex::new(Vec::new()));
+        let observed_unmatched = Arc::clone(&unmatched);
+        let result = listen_loop(
+            VoiceListenerContext {
+                hex_bin: &hex,
+                stop: &stop,
+                status: &status,
+                window_gate: &gate,
+                child_pid: &child_pid,
+                wake: None,
+            },
+            |intent| {
+                observed_executed.lock().expect("executed intents").push(intent);
+                Ok("queued".to_owned())
+            },
+            |transcript| {
+                observed_unmatched
+                    .lock()
+                    .expect("unmatched transcripts")
+                    .push(transcript.to_owned());
+                stop.store(true, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(result, 0);
+        assert!(executed.lock().expect("executed intents").is_empty());
+        assert_eq!(
+            *unmatched.lock().expect("unmatched transcripts"),
+            vec!["please start recording when the sensor is ready".to_owned()]
+        );
+    }
 }

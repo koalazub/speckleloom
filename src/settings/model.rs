@@ -20,9 +20,9 @@ fn bump_preferences_revision() {
     PREFERENCES_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) const MIN_ACCUMULATION_MS: u32 = 1;
-pub(crate) const MAX_ACCUMULATION_MS: u32 = 2_000;
-pub(crate) const DEFAULT_ACCUMULATION_MS: u32 = 50;
+pub(crate) use app_service_core::{
+    DEFAULT_ACCUMULATION_MS, MAX_ACCUMULATION_MS, MIN_ACCUMULATION_MS,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SettingsGroup {
@@ -88,23 +88,30 @@ pub(crate) enum WindowSize {
 }
 
 impl WindowSize {
-    pub(super) fn config_value(self) -> &'static str {
+    fn to_core(self) -> app_service_core::WindowSize {
         match self {
-            Self::MatchDisplay => "match_display",
-            Self::Large => "large",
-            Self::Medium => "medium",
-            Self::Compact => "compact",
+            Self::MatchDisplay => app_service_core::WindowSize::MatchDisplay,
+            Self::Large => app_service_core::WindowSize::Large,
+            Self::Medium => app_service_core::WindowSize::Medium,
+            Self::Compact => app_service_core::WindowSize::Compact,
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    fn from_core(value: app_service_core::WindowSize) -> Self {
         match value {
-            "match_display" => Some(Self::MatchDisplay),
-            "large" => Some(Self::Large),
-            "medium" => Some(Self::Medium),
-            "compact" => Some(Self::Compact),
-            _ => None,
+            app_service_core::WindowSize::MatchDisplay => Self::MatchDisplay,
+            app_service_core::WindowSize::Large => Self::Large,
+            app_service_core::WindowSize::Medium => Self::Medium,
+            app_service_core::WindowSize::Compact => Self::Compact,
         }
+    }
+
+    pub(super) fn config_value(self) -> &'static str {
+        self.to_core().config_value()
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        app_service_core::WindowSize::parse(value).map(Self::from_core)
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -159,18 +166,22 @@ pub(crate) enum DefaultSource {
 }
 
 impl DefaultSource {
-    pub(super) fn config_value(self) -> &'static str {
+    fn to_core(self) -> app_service_core::DefaultSource {
         match self {
-            Self::Camera => "camera",
-            Self::Replay => "replay",
+            Self::Camera => app_service_core::DefaultSource::Camera,
+            Self::Replay => app_service_core::DefaultSource::Replay,
         }
     }
 
+    pub(super) fn config_value(self) -> &'static str {
+        self.to_core().config_value()
+    }
+
     pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "camera" => Some(Self::Camera),
-            "replay" => Some(Self::Replay),
-            _ => None,
+        match app_service_core::DefaultSource::parse(value)? {
+            app_service_core::DefaultSource::Camera => Some(Self::Camera),
+            app_service_core::DefaultSource::Replay => Some(Self::Replay),
+            app_service_core::DefaultSource::Synthetic => None,
         }
     }
 
@@ -191,21 +202,28 @@ pub(crate) enum ThemeMode {
 }
 
 impl ThemeMode {
-    pub(super) fn config_value(self) -> &'static str {
+    fn to_core(self) -> app_service_core::ThemeMode {
         match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-            Self::System => "system",
+            Self::Dark => app_service_core::ThemeMode::Dark,
+            Self::Light => app_service_core::ThemeMode::Light,
+            Self::System => app_service_core::ThemeMode::System,
         }
     }
 
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    fn from_core(value: app_service_core::ThemeMode) -> Self {
         match value {
-            "dark" => Some(Self::Dark),
-            "light" => Some(Self::Light),
-            "system" => Some(Self::System),
-            _ => None,
+            app_service_core::ThemeMode::Dark => Self::Dark,
+            app_service_core::ThemeMode::Light => Self::Light,
+            app_service_core::ThemeMode::System => Self::System,
         }
+    }
+
+    pub(super) fn config_value(self) -> &'static str {
+        self.to_core().config_value()
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        app_service_core::ThemeMode::parse(value).map(Self::from_core)
     }
 
     pub(crate) fn label(self) -> &'static str {
@@ -581,21 +599,45 @@ impl Settings {
         self.needle_soft_limits
     }
 
+    pub(crate) fn core_settings(&self) -> app_service_core::Settings {
+        app_service_core::Settings {
+            output_dir: self.output_dir.to_string_lossy().into_owned(),
+            accumulation_ms: self.accumulation_ms,
+            theme: self.theme.to_core(),
+            default_source: self.default_source.to_core(),
+            window_size: self.window_size.to_core(),
+            voice_commands: self.voice_commands,
+            developer_mode: self.developer_mode,
+            darken_bench_displays: self.darken_bench_displays,
+            auto_setup_bench: self.auto_setup_bench,
+            auto_setup_camera_connect: self.auto_setup_camera_connect,
+            auto_setup_hot_pixel_calibration: self.auto_setup_hot_pixel_calibration,
+            auto_setup_wavegen: self.auto_setup_wavegen,
+            auto_setup_scope: self.auto_setup_scope,
+            playback_shortcuts: self.playback_shortcuts.to_core(),
+        }
+    }
+
+    pub(crate) fn core_hardware_requirements(&self) -> app_service_core::HardwareRequirements {
+        self.core_settings().hardware_requirements()
+    }
+
     pub(crate) fn hardware_requirements(
         &self,
     ) -> crate::hardware_requirements::HardwareRequirements {
-        let targets = if !self.auto_setup_bench {
-            BenchInstrumentTargets::None
+        let core = self.core_hardware_requirements();
+        let targets = if core.bench_enabled {
+            BenchInstrumentTargets::from_sections(core.wavegen, core.scope)
         } else {
-            BenchInstrumentTargets::from_sections(self.auto_setup_wavegen, self.auto_setup_scope)
+            BenchInstrumentTargets::None
         };
         crate::hardware_requirements::HardwareRequirements::new(
-            self.auto_setup_camera_connect,
-            self.auto_setup_bench && self.auto_setup_hot_pixel_calibration,
+            core.auto_connect_camera,
+            core.calibrate_hot_pixels,
             crate::hardware_requirements::BenchRequirements::new(
                 targets,
                 self.bench_preset,
-                self.darken_bench_displays,
+                core.darken_displays,
             ),
         )
     }
@@ -611,11 +653,12 @@ impl Settings {
     }
 
     pub(crate) fn should_auto_calibrate_hot_pixels(&self) -> bool {
-        self.hardware_requirements().calibrate_hot_pixels
+        self.core_hardware_requirements().calibrate_hot_pixels
     }
 
     pub(crate) fn recording_preparation_enabled(&self) -> bool {
-        self.hardware_requirements().recording_preparation_enabled()
+        self.core_hardware_requirements()
+            .recording_preparation_enabled()
     }
 
     fn apply_in_place(&mut self, command: &SettingsCommand) {
@@ -698,9 +741,12 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{
-        CentreView, DefaultSource, Settings, SettingsCommand, SettingsGroup,
-        SettingsValidationError, ThemeMode, WindowSize,
+        CentreView, DefaultSource, Settings, SettingsChanges, SettingsCommand, SettingsGroup,
+        SettingsValidationError, ThemeMode, WindowSize, DEFAULT_ACCUMULATION_MS,
+        MAX_ACCUMULATION_MS, MIN_ACCUMULATION_MS,
     };
+    use crate::playback_shortcuts::PlaybackAction;
+    use std::path::PathBuf;
     use crate::settings::bench::BenchToggle;
 
     #[test]
@@ -764,9 +810,157 @@ mod tests {
     fn size_and_view_enums_keep_config_parsing() {
         assert_eq!(WindowSize::parse("compact"), Some(WindowSize::Compact));
         assert_eq!(DefaultSource::parse("replay"), Some(DefaultSource::Replay));
+        assert_eq!(DefaultSource::parse("synthetic"), None);
         assert_eq!(ThemeMode::parse("system"), Some(ThemeMode::System));
         assert_eq!(CentreView::parse("needle"), Some(CentreView::Needle));
         assert_eq!(CentreView::Piezo.toggled(), CentreView::Needle);
         assert_eq!(CentreView::Needle.toggled(), CentreView::Events);
+        for size in [
+            WindowSize::MatchDisplay,
+            WindowSize::Large,
+            WindowSize::Medium,
+            WindowSize::Compact,
+        ] {
+            let core = size.to_core();
+            assert_eq!(size.config_value(), core.config_value());
+            assert_eq!(WindowSize::parse(core.config_value()), Some(size));
+        }
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
+            let core = theme.to_core();
+            assert_eq!(theme.config_value(), core.config_value());
+            assert_eq!(ThemeMode::parse(core.config_value()), Some(theme));
+        }
+        for source in [DefaultSource::Camera, DefaultSource::Replay] {
+            let core = source.to_core();
+            assert_eq!(source.config_value(), core.config_value());
+            assert_eq!(DefaultSource::parse(core.config_value()), Some(source));
+        }
+        assert_eq!(MIN_ACCUMULATION_MS, app_service_core::MIN_ACCUMULATION_MS);
+        assert_eq!(MAX_ACCUMULATION_MS, app_service_core::MAX_ACCUMULATION_MS);
+        assert_eq!(
+            DEFAULT_ACCUMULATION_MS,
+            app_service_core::DEFAULT_ACCUMULATION_MS
+        );
+    }
+
+    #[test]
+    fn core_settings_projection_delegates_hardware_requirements_and_reconciliation() {
+        use native_instruments::BenchInstrumentTargets;
+        use app_service_core::{
+            DomainDisposition, HardwareBlockReason, HardwareDomain, HardwareObservation,
+            HardwarePresence, HardwareReconcileCommand, HardwareRequirements, reconcile,
+        };
+        let mut settings = Settings::default();
+        settings.output_dir = PathBuf::from("/tmp/events");
+        settings.accumulation_ms = 120;
+        settings.default_source = DefaultSource::Replay;
+        settings.window_size = WindowSize::Compact;
+        settings.theme = ThemeMode::Light;
+        settings.developer_mode = true;
+        settings.voice_commands = false;
+        settings.darken_bench_displays = true;
+        settings.auto_setup_bench = true;
+        settings.auto_setup_camera_connect = false;
+        settings.auto_setup_hot_pixel_calibration = true;
+        settings.auto_setup_wavegen = true;
+        settings.auto_setup_scope = false;
+        settings
+            .playback_shortcuts
+            .replace(PlaybackAction::TogglePlayback, "shift-space")
+            .unwrap();
+        let core = settings.core_settings();
+        assert_eq!(core.output_dir, "/tmp/events");
+        assert_eq!(core.accumulation_ms, 120);
+        assert_eq!(core.theme, app_service_core::ThemeMode::Light);
+        assert_eq!(core.default_source, app_service_core::DefaultSource::Replay);
+        assert_eq!(core.window_size, app_service_core::WindowSize::Compact);
+        assert!(core.developer_mode);
+        assert!(!core.voice_commands);
+        assert!(core.darken_bench_displays);
+        assert!(core.auto_setup_bench);
+        assert!(!core.auto_setup_camera_connect);
+        assert!(core.auto_setup_hot_pixel_calibration);
+        assert!(core.auto_setup_wavegen);
+        assert!(!core.auto_setup_scope);
+        assert_eq!(core.playback_shortcuts, settings.playback_shortcuts.to_core());
+        assert_eq!(
+            core.hardware_requirements(),
+            settings.core_hardware_requirements()
+        );
+        let requirements = settings.core_hardware_requirements();
+        assert_eq!(
+            requirements,
+            HardwareRequirements::new(false, true, true, true, true, false)
+        );
+        let root = settings.hardware_requirements();
+        assert_eq!(root.auto_connect_camera, requirements.auto_connect_camera);
+        assert_eq!(root.calibrate_hot_pixels, requirements.calibrate_hot_pixels);
+        assert_eq!(root.bench.darken_displays, requirements.darken_displays);
+        assert_eq!(
+            root.bench.targets,
+            BenchInstrumentTargets::WavegenOnly
+        );
+        assert_eq!(root.bench.preset, settings.bench_preset);
+        assert_eq!(
+            settings.recording_preparation_enabled(),
+            requirements.recording_preparation_enabled()
+        );
+        assert_eq!(
+            settings.should_auto_calibrate_hot_pixels(),
+            requirements.calibrate_hot_pixels
+        );
+        let observation = HardwareObservation {
+            camera: HardwarePresence::Available,
+            piezo: HardwarePresence::Absent,
+            oscilloscope: HardwarePresence::Available,
+            waveform_generator: HardwarePresence::Available,
+            display: HardwarePresence::Available,
+        };
+        let plan = reconcile(requirements, observation, 1);
+        assert!(plan.recording_ready());
+        assert!(plan.has_command(HardwareReconcileCommand::StartHotPixelCalibration));
+        assert!(plan.has_command(HardwareReconcileCommand::DarkenDisplays));
+        assert!(plan.has_command(HardwareReconcileCommand::ConfigureWavegen));
+        assert!(!plan.has_command(HardwareReconcileCommand::ConfigureScope));
+        assert!(plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(
+            HardwareDomain::Piezo
+        )));
+        let darken_only = Settings::default()
+            .changed(SettingsChanges {
+                darken_bench_displays: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(darken_only.recording_preparation_enabled());
+        assert_eq!(
+            darken_only.core_hardware_requirements().required_domains(),
+            vec![HardwareDomain::Camera, HardwareDomain::Display]
+        );
+        let absent_display = reconcile(
+            darken_only.core_hardware_requirements(),
+            HardwareObservation {
+                camera: HardwarePresence::Available,
+                display: HardwarePresence::Absent,
+                piezo: HardwarePresence::Available,
+                oscilloscope: HardwarePresence::Available,
+                waveform_generator: HardwarePresence::Available,
+            },
+            2,
+        );
+        assert!(!absent_display.recording_ready());
+        assert_eq!(
+            absent_display.blocking,
+            Some(HardwareBlockReason::Missing(HardwareDomain::Display))
+        );
+        assert_eq!(
+            absent_display
+                .status(HardwareDomain::Display)
+                .expect("display status")
+                .disposition,
+            DomainDisposition::Blocked(HardwareBlockReason::Missing(
+                HardwareDomain::Display
+            ))
+        );
+        assert!(!absent_display.has_command(HardwareReconcileCommand::ConnectCamera));
     }
 }

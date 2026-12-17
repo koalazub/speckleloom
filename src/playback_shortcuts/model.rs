@@ -1,4 +1,5 @@
-use super::binding::{ShortcutKey, binding_label, normalize_binding};
+use super::binding::ShortcutKey;
+use app_service_core::PlaybackShortcuts as CorePlaybackShortcuts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PlaybackAction {
@@ -38,24 +39,48 @@ pub(crate) const PLAYBACK_ACTIONS: [PlaybackAction; 15] = [
 ];
 
 impl PlaybackAction {
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn to_core(self) -> app_service_core::PlaybackAction {
         match self {
-            Self::TogglePlayback => "Play / pause",
-            Self::SeekBackward => "Seek back 5 s",
-            Self::SeekForward => "Seek forward 5 s",
-            Self::SeekBackwardLong => "Seek back 10 s",
-            Self::SeekForwardLong => "Seek forward 10 s",
-            Self::StepBackward => "Step back one event",
-            Self::StepForward => "Step forward one event",
-            Self::JumpStart => "Jump to start",
-            Self::JumpEnd => "Jump to end",
-            Self::SpeedDown => "Slower playback",
-            Self::SpeedUp => "Faster playback",
-            Self::ToggleLoop => "Toggle loop playback",
-            Self::SetInPoint => "Set loop In point",
-            Self::SetOutPoint => "Set loop Out point",
-            Self::ClearRange => "Clear loop range",
+            Self::TogglePlayback => app_service_core::PlaybackAction::TogglePlayback,
+            Self::SeekBackward => app_service_core::PlaybackAction::SeekBackward,
+            Self::SeekForward => app_service_core::PlaybackAction::SeekForward,
+            Self::SeekBackwardLong => app_service_core::PlaybackAction::SeekBackwardLong,
+            Self::SeekForwardLong => app_service_core::PlaybackAction::SeekForwardLong,
+            Self::StepBackward => app_service_core::PlaybackAction::StepBackward,
+            Self::StepForward => app_service_core::PlaybackAction::StepForward,
+            Self::JumpStart => app_service_core::PlaybackAction::JumpStart,
+            Self::JumpEnd => app_service_core::PlaybackAction::JumpEnd,
+            Self::SpeedDown => app_service_core::PlaybackAction::SpeedDown,
+            Self::SpeedUp => app_service_core::PlaybackAction::SpeedUp,
+            Self::ToggleLoop => app_service_core::PlaybackAction::ToggleLoop,
+            Self::SetInPoint => app_service_core::PlaybackAction::SetInPoint,
+            Self::SetOutPoint => app_service_core::PlaybackAction::SetOutPoint,
+            Self::ClearRange => app_service_core::PlaybackAction::ClearRange,
         }
+    }
+
+    fn from_core(action: app_service_core::PlaybackAction) -> Self {
+        match action {
+            app_service_core::PlaybackAction::TogglePlayback => Self::TogglePlayback,
+            app_service_core::PlaybackAction::SeekBackward => Self::SeekBackward,
+            app_service_core::PlaybackAction::SeekForward => Self::SeekForward,
+            app_service_core::PlaybackAction::SeekBackwardLong => Self::SeekBackwardLong,
+            app_service_core::PlaybackAction::SeekForwardLong => Self::SeekForwardLong,
+            app_service_core::PlaybackAction::StepBackward => Self::StepBackward,
+            app_service_core::PlaybackAction::StepForward => Self::StepForward,
+            app_service_core::PlaybackAction::JumpStart => Self::JumpStart,
+            app_service_core::PlaybackAction::JumpEnd => Self::JumpEnd,
+            app_service_core::PlaybackAction::SpeedDown => Self::SpeedDown,
+            app_service_core::PlaybackAction::SpeedUp => Self::SpeedUp,
+            app_service_core::PlaybackAction::ToggleLoop => Self::ToggleLoop,
+            app_service_core::PlaybackAction::SetInPoint => Self::SetInPoint,
+            app_service_core::PlaybackAction::SetOutPoint => Self::SetOutPoint,
+            app_service_core::PlaybackAction::ClearRange => Self::ClearRange,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        self.to_core().label()
     }
 
     pub(crate) fn description(self) -> &'static str {
@@ -82,82 +107,44 @@ impl PlaybackAction {
     }
 
     pub(crate) fn config_key(self) -> &'static str {
-        match self {
-            Self::TogglePlayback => "toggle_playback",
-            Self::SeekBackward => "seek_backward",
-            Self::SeekForward => "seek_forward",
-            Self::SeekBackwardLong => "seek_backward_long",
-            Self::SeekForwardLong => "seek_forward_long",
-            Self::StepBackward => "step_backward",
-            Self::StepForward => "step_forward",
-            Self::JumpStart => "jump_start",
-            Self::JumpEnd => "jump_end",
-            Self::SpeedDown => "speed_down",
-            Self::SpeedUp => "speed_up",
-            Self::ToggleLoop => "toggle_loop",
-            Self::SetInPoint => "set_in_point",
-            Self::SetOutPoint => "set_out_point",
-            Self::ClearRange => "clear_range",
-        }
+        self.to_core().config_key()
     }
 
     pub(crate) fn from_config_key(value: &str) -> Option<Self> {
-        PLAYBACK_ACTIONS
-            .into_iter()
-            .find(|action| action.config_key() == value)
+        app_service_core::PlaybackAction::from_config_key(value).map(Self::from_core)
     }
 
     pub(crate) fn index(self) -> usize {
-        match self {
-            Self::TogglePlayback => 0,
-            Self::SeekBackward => 1,
-            Self::SeekForward => 2,
-            Self::SeekBackwardLong => 3,
-            Self::SeekForwardLong => 4,
-            Self::StepBackward => 5,
-            Self::StepForward => 6,
-            Self::JumpStart => 7,
-            Self::JumpEnd => 8,
-            Self::SpeedDown => 9,
-            Self::SpeedUp => 10,
-            Self::ToggleLoop => 11,
-            Self::SetInPoint => 12,
-            Self::SetOutPoint => 13,
-            Self::ClearRange => 14,
-        }
+        self.to_core().index()
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlaybackShortcuts {
-    bindings: [Vec<String>; PLAYBACK_ACTIONS.len()],
+    core: CorePlaybackShortcuts,
 }
 
 impl Default for PlaybackShortcuts {
     fn default() -> Self {
-        let mut bindings = std::array::from_fn(|_| Vec::new());
-        bindings[PlaybackAction::TogglePlayback.index()] = vec!["space".into(), "k".into()];
-        bindings[PlaybackAction::SeekBackward.index()] = vec!["left".into()];
-        bindings[PlaybackAction::SeekForward.index()] = vec!["right".into()];
-        bindings[PlaybackAction::SeekBackwardLong.index()] = vec!["j".into()];
-        bindings[PlaybackAction::SeekForwardLong.index()] = vec!["l".into()];
-        bindings[PlaybackAction::StepBackward.index()] = vec![",".into()];
-        bindings[PlaybackAction::StepForward.index()] = vec![".".into()];
-        bindings[PlaybackAction::JumpStart.index()] = vec!["home".into()];
-        bindings[PlaybackAction::JumpEnd.index()] = vec!["end".into()];
-        bindings[PlaybackAction::SpeedDown.index()] = vec!["<".into()];
-        bindings[PlaybackAction::SpeedUp.index()] = vec![">".into()];
-        bindings[PlaybackAction::ToggleLoop.index()] = vec!["shift-l".into()];
-        bindings[PlaybackAction::SetInPoint.index()] = vec!["i".into()];
-        bindings[PlaybackAction::SetOutPoint.index()] = vec!["o".into()];
-        bindings[PlaybackAction::ClearRange.index()] = vec!["shift-o".into()];
-        Self { bindings }
+        Self {
+            core: CorePlaybackShortcuts::default(),
+        }
+    }
+}
+
+impl From<CorePlaybackShortcuts> for PlaybackShortcuts {
+    fn from(core: CorePlaybackShortcuts) -> Self {
+        Self { core }
     }
 }
 
 impl PlaybackShortcuts {
+    pub(crate) fn to_core(&self) -> CorePlaybackShortcuts {
+        self.core.clone()
+    }
+
     pub(crate) fn bindings(&self, action: PlaybackAction) -> &[String] {
-        &self.bindings[action.index()]
+        self.core.bindings(action.to_core())
     }
 
     pub(crate) fn set_bindings(
@@ -165,11 +152,7 @@ impl PlaybackShortcuts {
         action: PlaybackAction,
         bindings: Vec<String>,
     ) -> Result<(), String> {
-        let mut candidate = self.clone();
-        candidate.set_bindings_for_load(action, bindings)?;
-        candidate.validate()?;
-        *self = candidate;
-        Ok(())
+        self.core.set_bindings(action.to_core(), bindings)
     }
 
     pub(crate) fn set_bindings_for_load(
@@ -177,53 +160,25 @@ impl PlaybackShortcuts {
         action: PlaybackAction,
         bindings: Vec<String>,
     ) -> Result<(), String> {
-        let normalized = bindings
-            .into_iter()
-            .map(|binding| normalize_binding(&binding))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.bindings[action.index()] = normalized;
-        Ok(())
+        self.core.set_bindings_for_load(action.to_core(), bindings)
     }
 
     pub(crate) fn replace(&mut self, action: PlaybackAction, binding: &str) -> Result<(), String> {
-        self.set_bindings(action, vec![binding.to_owned()])
+        self.core.replace(action.to_core(), binding)
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        let mut seen: Vec<(String, PlaybackAction)> = Vec::new();
-        for action in PLAYBACK_ACTIONS {
-            let bindings = self.bindings(action);
-            if bindings.is_empty() {
-                return Err(format!("{} needs a shortcut.", action.label()));
-            }
-            for binding in bindings {
-                let normalized = normalize_binding(binding)?;
-                if seen.iter().any(|(existing, _)| existing == &normalized) {
-                    return Err(format!(
-                        "{} is assigned more than once.",
-                        binding_label(&normalized)
-                    ));
-                }
-                seen.push((normalized, action));
-            }
-        }
-        Ok(())
+        self.core.validate()
     }
 
     pub(crate) fn action_for_key(&self, typed: &ShortcutKey) -> Option<PlaybackAction> {
-        PLAYBACK_ACTIONS.into_iter().find(|action| {
-            self.bindings(*action).iter().any(|binding| {
-                ShortcutKey::parse(binding).is_ok_and(|parsed| parsed.matches(typed))
-            })
-        })
+        self.core
+            .action_for_key(typed)
+            .map(PlaybackAction::from_core)
     }
 
     pub(crate) fn display_bindings(&self, action: PlaybackAction) -> String {
-        self.bindings(action)
-            .iter()
-            .map(|binding| binding_label(binding))
-            .collect::<Vec<_>>()
-            .join(" or ")
+        self.core.display_bindings(action.to_core())
     }
 
     pub(crate) fn describe(&self) -> String {
@@ -251,7 +206,7 @@ impl PlaybackShortcuts {
             .map(|action| {
                 (
                     action.config_key().to_owned(),
-                    self.bindings(action).join(";"),
+                    self.core.bindings(action.to_core()).join(";"),
                 )
             })
             .collect()
@@ -302,5 +257,60 @@ mod tests {
                 .replace(PlaybackAction::TogglePlayback, "left")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn action_and_shortcut_policy_match_the_shared_service_core() {
+        assert_eq!(PLAYBACK_ACTIONS.len(), app_service_core::PLAYBACK_ACTIONS.len());
+        for (action, core_action) in PLAYBACK_ACTIONS
+            .into_iter()
+            .zip(app_service_core::PLAYBACK_ACTIONS)
+        {
+            assert_eq!(action.to_core(), core_action);
+            assert_eq!(action.label(), core_action.label());
+            assert_eq!(action.config_key(), core_action.config_key());
+            assert_eq!(action.index(), core_action.index());
+            assert_eq!(
+                PlaybackAction::from_config_key(core_action.config_key()),
+                Some(action)
+            );
+            let core_shortcuts = app_service_core::PlaybackShortcuts::default();
+            assert_eq!(
+                shortcuts().display_bindings(action),
+                core_shortcuts.display_bindings(core_action)
+            );
+            assert_eq!(
+                shortcuts().bindings(action),
+                core_shortcuts.bindings(core_action)
+            );
+        }
+        let mut local = shortcuts();
+        let mut core = app_service_core::PlaybackShortcuts::default();
+        local
+            .replace(PlaybackAction::TogglePlayback, "shift-space")
+            .unwrap();
+        core.replace(app_service_core::PlaybackAction::TogglePlayback, "shift-space")
+            .unwrap();
+        assert_eq!(local.to_core(), core);
+        assert_eq!(PlaybackShortcuts::from(core.clone()), local);
+        assert!(local.describe().contains(&core.display_bindings(
+            app_service_core::PlaybackAction::TogglePlayback
+        )));
+        assert_eq!(local.config_pairs().len(), core.config_pairs().len());
+        let typed = ShortcutKey::new(
+            "space",
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::NONE
+            },
+        );
+        assert_eq!(
+            local.action_for_key(&typed).map(PlaybackAction::to_core),
+            core.action_for_key(&typed)
+        );
+    }
+
+    fn shortcuts() -> PlaybackShortcuts {
+        PlaybackShortcuts::default()
     }
 }

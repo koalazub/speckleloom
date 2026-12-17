@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use app_service_core::{SettingsStorage, SettingsStorageError};
 use native_instruments::{ScopeChannel, WaveformFunction};
 
 use crate::needle_model::NeedleCalibration;
@@ -119,6 +120,31 @@ impl std::fmt::Display for SettingsStorageFailure {
         }
         Ok(())
     }
+}
+
+struct SettingsFileStorage<'a> {
+    path: &'a Path,
+}
+
+impl SettingsStorage for SettingsFileStorage<'_> {
+    fn read(&self) -> Result<Option<String>, SettingsStorageError> {
+        match fs::read_to_string(self.path) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(SettingsStorageError::Read(error.to_string())),
+        }
+    }
+
+    fn write_atomic(&self, content: &str) -> Result<(), SettingsStorageError> {
+        SettingsStorageFailure::write_atomic(self.path, content.as_bytes())
+            .map_err(|failure| SettingsStorageError::Write(failure.to_string()))
+    }
+}
+
+fn write_rendered_settings<S: SettingsStorage>(storage: &S, body: &str) -> Result<(), String> {
+    storage.write_atomic(body).map_err(|error| match error {
+        SettingsStorageError::Read(reason) | SettingsStorageError::Write(reason) => reason,
+    })
 }
 
 #[derive(Clone)]
@@ -1088,13 +1114,7 @@ impl Settings {
         Ok(backup)
     }
 
-    fn write_to_unlocked(&self, path: &Path) -> Result<(), String> {
-        self.validate().map_err(|error| error.to_string())?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| "The settings file has no parent folder.".to_string())?;
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create settings directory: {e}"))?;
+    fn render_config(&self) -> String {
         let mut body = String::new();
         for descriptor in SETTINGS_CONFIG_KEYS {
             if let Some(value) = (descriptor.write)(self) {
@@ -1107,6 +1127,17 @@ impl Settings {
         for (action, bindings) in self.playback_shortcuts.config_pairs() {
             body.push_str(&format!("{CONFIG_SHORTCUT_PREFIX}{action}={bindings}\n"));
         }
+        body
+    }
+
+    fn write_to_unlocked(&self, path: &Path) -> Result<(), String> {
+        self.validate().map_err(|error| error.to_string())?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| "The settings file has no parent folder.".to_string())?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create settings directory: {e}"))?;
+        let body = self.render_config();
         match fs::symlink_metadata(path) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(
@@ -1120,8 +1151,7 @@ impl Settings {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("Could not inspect settings destination: {error}")),
         }
-        SettingsStorageFailure::write_atomic(path, body.as_bytes())
-            .map_err(|error| error.to_string())
+        write_rendered_settings(&SettingsFileStorage { path }, &body)
     }
 }
 
@@ -1394,5 +1424,139 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         assert_eq!(names, vec![std::ffi::OsString::from("not-a-directory")]);
+    }
+
+    struct MemorySettingsStorage {
+        contents: std::cell::RefCell<Option<String>>,
+        fail_read: bool,
+        fail_write: bool,
+    }
+
+    impl app_service_core::SettingsStorage for MemorySettingsStorage {
+        fn read(&self) -> Result<Option<String>, app_service_core::SettingsStorageError> {
+            if self.fail_read {
+                return Err(app_service_core::SettingsStorageError::Read(
+                    "unreadable".into(),
+                ));
+            }
+            Ok(self.contents.borrow().clone())
+        }
+
+        fn write_atomic(&self, content: &str) -> Result<(), app_service_core::SettingsStorageError> {
+            if self.fail_write {
+                return Err(app_service_core::SettingsStorageError::Write(
+                    "disk full".into(),
+                ));
+            }
+            *self.contents.borrow_mut() = Some(content.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn core_storage_seam_round_trip_and_failures_are_injectable() {
+        let mut settings = Settings::default();
+        settings.accumulation_ms = 80;
+        settings.output_dir = PathBuf::from("/tmp/events%\nfixture");
+        let storage = MemorySettingsStorage {
+            contents: std::cell::RefCell::new(None),
+            fail_read: false,
+            fail_write: false,
+        };
+        write_rendered_settings(&storage, &settings.render_config()).unwrap();
+        let written = storage
+            .contents
+            .borrow()
+            .clone()
+            .expect("rendered settings body");
+        assert!(written.contains("output_dir=/tmp/events%25%0Afixture\n"));
+        assert!(written.contains("shortcut.toggle_playback=space;k\n"));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("seam.conf");
+        fs::write(&path, &written).unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.accumulation_ms, 80);
+        assert_eq!(loaded.output_dir, settings.output_dir);
+        assert_eq!(loaded.playback_shortcuts, settings.playback_shortcuts);
+        assert_eq!(storage.read().unwrap(), Some(written));
+
+        let failing = MemorySettingsStorage {
+            contents: std::cell::RefCell::new(Some("theme=dark\n".into())),
+            fail_read: true,
+            fail_write: true,
+        };
+        assert_eq!(
+            failing.read(),
+            Err(app_service_core::SettingsStorageError::Read(
+                "unreadable".into()
+            ))
+        );
+        assert_eq!(
+            write_rendered_settings(&failing, &settings.render_config()),
+            Err("disk full".to_owned())
+        );
+        let contents = failing.contents.borrow().clone();
+        assert_eq!(contents.as_deref(), Some("theme=dark\n"));
+    }
+
+    #[test]
+    fn file_storage_seam_distinguishes_missing_unreadable_and_invalid_utf8() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.conf");
+        let missing_storage = SettingsFileStorage {
+            path: missing.as_path(),
+        };
+        assert_eq!(missing_storage.read().unwrap(), None);
+        write_rendered_settings(
+            &missing_storage,
+            &Settings::default().render_config(),
+        )
+        .unwrap();
+        assert!(
+            missing_storage
+                .read()
+                .unwrap()
+                .unwrap()
+                .contains("accumulation_ms=50\n")
+        );
+        let invalid = directory.path().join("invalid-utf8.conf");
+        fs::write(&invalid, [0xff, 0xfe]).unwrap();
+        let invalid_storage = SettingsFileStorage {
+            path: invalid.as_path(),
+        };
+        assert!(matches!(
+            invalid_storage.read(),
+            Err(app_service_core::SettingsStorageError::Read(_))
+        ));
+        assert!(matches!(
+            Settings::load_outcome_from(&invalid),
+            Err(SettingsLoadError::Read { .. })
+        ));
+        assert_eq!(fs::read(&invalid).unwrap(), vec![0xff, 0xfe]);
+    }
+
+    #[test]
+    fn legacy_preferences_without_newer_keys_load_without_rewriting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy.conf");
+        let original = b"output_dir=/captures\naccumulation_ms=80\nfit_to_window=false\n";
+        fs::write(&path, original).unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.default_source, DefaultSource::Camera);
+        assert_eq!(loaded.accumulation_ms, 80);
+        assert_eq!(loaded.playback_shortcuts, PlaybackShortcuts::default());
+        assert!(loaded.needle_calibration().is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let legacy_core = app_service_core::parse_settings(
+            "auto_connect_camera=false\ncalibrate_hot_pixels=true\ndarken_displays=true\n",
+        );
+        assert!(legacy_core.issues.iter().any(|issue| matches!(
+            issue,
+            app_service_core::SettingsIssue::LegacyKey { from, to, .. }
+                if from == "auto_connect_camera" && to == "auto_setup_camera_connect"
+        )));
+        assert!(!legacy_core.settings.auto_setup_camera_connect);
+        assert!(legacy_core.settings.auto_setup_hot_pixel_calibration);
+        assert!(legacy_core.settings.darken_bench_displays);
     }
 }

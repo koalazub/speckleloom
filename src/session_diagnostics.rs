@@ -1,3 +1,4 @@
+use app_service_core::NoticeSeverity;
 use crate::capture_protocol::Source;
 
 #[path = "diagnostic_category.rs"]
@@ -11,6 +12,15 @@ pub const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 4096;
 pub enum DiagnosticSeverity {
     Recoverable,
     DataIntegrity,
+}
+
+impl DiagnosticSeverity {
+    pub(crate) const fn from_notice_severity(severity: NoticeSeverity) -> Self {
+        match severity {
+            NoticeSeverity::Failure => Self::DataIntegrity,
+            NoticeSeverity::Progress | NoticeSeverity::Warning => Self::Recoverable,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,11 +120,12 @@ impl DiagnosticKind {
     }
 
     pub fn severity(self) -> DiagnosticSeverity {
-        if matches!(self, Self::RecordingFailure) {
-            DiagnosticSeverity::DataIntegrity
+        let severity = if matches!(self, Self::RecordingFailure) {
+            NoticeSeverity::Failure
         } else {
-            DiagnosticSeverity::Recoverable
-        }
+            NoticeSeverity::Warning
+        };
+        DiagnosticSeverity::from_notice_severity(severity)
     }
 
     pub fn can_retry_camera(self) -> bool {
@@ -660,6 +671,34 @@ mod tests {
         );
         assert!(first.is_duplicate_of(&same));
         assert!(!first.is_duplicate_of(&other_category));
+    }
+
+    #[test]
+    fn data_integrity_severity_uses_shared_failure_placement_without_layout_shift() {
+        let recording = SessionDiagnostic::from_category(
+            DiagnosticCategory::RecordingFinish,
+            "disk write failed",
+        );
+        let failure = app_service_core::NoticeSeverity::Failure;
+        assert_eq!(
+            recording.severity(),
+            DiagnosticSeverity::from_notice_severity(failure)
+        );
+        assert_eq!(failure.placement(), app_service_core::NoticePlacement::SideTray);
+        assert!(!failure.placement().layout_shift());
+        let camera = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraUnavailable,
+            "no supported device",
+        );
+        assert_eq!(
+            camera.severity(),
+            DiagnosticSeverity::from_notice_severity(app_service_core::NoticeSeverity::Warning)
+        );
+        assert!(
+            !app_service_core::NoticeSeverity::Warning
+                .placement()
+                .layout_shift()
+        );
     }
 
     #[test]

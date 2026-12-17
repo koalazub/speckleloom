@@ -1,4 +1,5 @@
 use crate::capture_protocol::{Diagnostics, Source};
+use app_service_core::SessionLifecycle as CoreSessionLifecycle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SessionLifecycle {
@@ -11,8 +12,23 @@ pub(super) enum SessionLifecycle {
 }
 
 impl SessionLifecycle {
+    const fn to_core(self) -> CoreSessionLifecycle {
+        match self {
+            Self::Idle => CoreSessionLifecycle::Detached,
+            Self::Starting => CoreSessionLifecycle::Starting,
+            Self::Running => CoreSessionLifecycle::Running,
+            Self::Stopping => CoreSessionLifecycle::Stopping,
+            Self::Completed => CoreSessionLifecycle::Completed,
+            Self::Error => CoreSessionLifecycle::Failed,
+        }
+    }
+
     pub(super) fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Error)
+        self.to_core().is_terminal()
+    }
+
+    pub(super) fn is_running(self) -> bool {
+        self.to_core().is_running()
     }
 }
 
