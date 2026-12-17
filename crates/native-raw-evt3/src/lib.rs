@@ -40,4 +40,10 @@ pub enum RawEvt3Error {
     Incomplete(#[source] RecoveryIssue),
     #[error("raw EVT3 container changed while it was being read")]
     ChangedDuringRead,
+    #[error("raw EVT3 container cleanup failed: {source}; primary error: {primary}")]
+    CleanupFailed {
+        primary: Box<RawEvt3Error>,
+        #[source]
+        source: io::Error,
+    },
 }

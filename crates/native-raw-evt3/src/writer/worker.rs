@@ -1,6 +1,7 @@
 use std::{
     fs::File,
     io::{self, Write},
+    path::{Path, PathBuf},
     sync::{Arc, PoisonError},
 };
 
@@ -15,16 +16,25 @@ use crate::writer::{HostReceipt, IncompleteReason, RawEvt3PoolConfig, RawEvt3Wri
 pub trait EvidenceSink: Send {
     fn write_record(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn sync_all(&mut self) -> io::Result<()>;
+    fn sync_directory(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     fn truncate_tail(&mut self, bytes: u64) -> io::Result<()>;
 }
 
 pub(super) struct FileSink {
     file: File,
+    directory: PathBuf,
 }
 
 impl FileSink {
-    pub(super) fn new(file: File) -> Self {
-        Self { file }
+    pub(super) fn new(file: File, path: &Path) -> Self {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        Self { file, directory }
     }
 }
 
@@ -35,6 +45,10 @@ impl EvidenceSink for FileSink {
 
     fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn sync_directory(&mut self) -> io::Result<()> {
+        File::open(&self.directory)?.sync_all()
     }
 
     fn truncate_tail(&mut self, bytes: u64) -> io::Result<()> {
@@ -109,7 +123,10 @@ pub(super) fn run_writer(
     };
     let preamble_bytes = preamble.len() as u64;
     let startup_result = match sink.write_record(&preamble) {
-        Ok(()) => sink.sync_all().map_err(|error| ("sync_preamble", error)),
+        Ok(()) => match sink.sync_all() {
+            Ok(()) => sink.sync_directory().map_err(|error| ("sync_directory", error)),
+            Err(error) => Err(("sync_preamble", error)),
+        },
         Err(error) => Err(("write_preamble", error)),
     };
     if let Err((operation, error)) = startup_result {
@@ -190,6 +207,7 @@ fn finalize(sink: &mut dyn EvidenceSink, shared: &Arc<WriterShared>, scratch: &m
     };
     let mut sink_failure = None;
     let mut completion_bytes = 0u64;
+    let mut directory_sync_needed = false;
     if should_complete {
         if let Err(error) = sink.sync_all() {
             sink_failure = Some(("sync_container_data".to_owned(), error));
@@ -208,10 +226,44 @@ fn finalize(sink: &mut dyn EvidenceSink, shared: &Arc<WriterShared>, scratch: &m
         } else {
             "sync_container_data"
         };
-        if let Err(error) = sink.sync_all() {
+        match sink.sync_all() {
+            Ok(()) => directory_sync_needed = should_complete && completion_bytes != 0,
+            Err(error) => {
+                if completion_bytes != 0 {
+                    match sink.truncate_tail(completion_bytes) {
+                        Ok(()) => {
+                            completion_bytes = 0;
+                            let _ = sink.sync_all();
+                        }
+                        Err(truncate_error) => {
+                            sink_failure = Some((
+                                "truncate_completion".to_owned(),
+                                io::Error::new(
+                                    truncate_error.kind(),
+                                    format!(
+                                        "{error}; cannot remove unacknowledged completion marker: {truncate_error}"
+                                    ),
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if sink_failure.is_none() {
+                    sink_failure = Some((operation.to_owned(), error));
+                }
+            }
+        }
+    } else {
+        let _ = sink.sync_all();
+    }
+    if sink_failure.is_none() && directory_sync_needed {
+        if let Err(error) = sink.sync_directory() {
             if completion_bytes != 0 {
                 match sink.truncate_tail(completion_bytes) {
-                    Ok(()) => completion_bytes = 0,
+                    Ok(()) => {
+                        completion_bytes = 0;
+                        let _ = sink.sync_all();
+                    }
                     Err(truncate_error) => {
                         sink_failure = Some((
                             "truncate_completion".to_owned(),
@@ -226,11 +278,9 @@ fn finalize(sink: &mut dyn EvidenceSink, shared: &Arc<WriterShared>, scratch: &m
                 }
             }
             if sink_failure.is_none() {
-                sink_failure = Some((operation.to_owned(), error));
+                sink_failure = Some(("sync_directory".to_owned(), error));
             }
         }
-    } else {
-        let _ = sink.sync_all();
     }
     let mut state = lock_state(shared);
     if let Some((operation, error)) = sink_failure {

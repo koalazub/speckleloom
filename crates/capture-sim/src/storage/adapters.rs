@@ -42,6 +42,21 @@ fn remove_file_if_exists(vfs: &mut Vfs, path: &VfsPath) -> Result<(), StorageErr
     }
 }
 
+fn cleanup_file_with_parent_sync(
+    vfs: &mut Vfs,
+    path: &VfsPath,
+    mut primary: FinalizationError,
+) -> FinalizationError {
+    if let Err(cleanup_error) = remove_file_if_exists(vfs, path) {
+        primary.record_cleanup(cleanup_error);
+    }
+    let parent = parent_directory(path);
+    if let Err(cleanup_error) = vfs.sync_dir(&parent) {
+        primary.record_cleanup(cleanup_error);
+    }
+    primary
+}
+
 fn destination_error(
     stage: FinalizationStage,
     source: StorageError,
@@ -392,18 +407,18 @@ impl RawEvt3Recording {
                 .with_destination(&raw_path)),
             }
         };
+        let startup_result = startup_result.and_then(|()| {
+            let parent = parent_directory(&raw_path);
+            vfs.sync_dir(&parent).map_err(|error| {
+                FinalizationError::storage(FinalizationStage::SyncDirectory, error)
+                    .with_destination(&raw_path)
+            })
+        });
         if let Err(mut error) = startup_result {
             if let Err(close_error) = vfs.close(handle) {
                 error.record_cleanup(close_error);
             }
-            if let Err(cleanup_error) = remove_file_if_exists(vfs, &raw_path) {
-                error.record_cleanup(cleanup_error);
-            }
-            let parent = parent_directory(&raw_path);
-            if let Err(cleanup_error) = vfs.sync_dir(&parent) {
-                error.record_cleanup(cleanup_error);
-            }
-            return Err(error);
+            return Err(cleanup_file_with_parent_sync(vfs, &raw_path, error));
         }
         Ok(Self {
             path: raw_path,
@@ -645,44 +660,48 @@ impl RawEvt3Recording {
                         outcome = Err(final_error);
                     }
                 }
-                let close_error = vfs.close(handle).err();
-                match outcome {
-                    Err(mut error) => {
-                        if let Some(close_error) = close_error {
-                            error.record_cleanup(close_error);
-                        }
-                        Err(error)
+                if let Err(mut error) = outcome {
+                    if let Err(close_error) = vfs.close(handle) {
+                        error.record_cleanup(close_error);
                     }
-                    Ok(()) => match close_error {
-                        None => {
-                            let parent = parent_directory(&self.path);
-                            if let Err(storage_error) = vfs.sync_dir(&parent) {
-                                return Err(FinalizationError::storage(
-                                    FinalizationStage::SyncDirectory,
-                                    storage_error,
-                                )
-                                .with_destination(&self.path));
-                            }
-                            let receipt = RawEvidenceReceipt {
-                                path: self.path.clone(),
-                                marker,
-                                blocks_written: blocks,
-                                payload_bytes,
-                                file_bytes: file_bytes
-                                    .saturating_add(completion_record.len() as u64),
-                            };
-                            self.state = RawEvidenceState::Complete {
-                                receipt: receipt.clone(),
-                            };
-                            Ok(receipt)
-                        }
-                        Some(close_error) => Err(FinalizationError::storage(
-                            FinalizationStage::CloseArtifact,
-                            close_error,
-                        )
-                        .with_destination(&self.path)),
-                    },
+                    return Err(error);
                 }
+                let parent = parent_directory(&self.path);
+                if let Err(storage_error) = vfs.sync_dir(&parent) {
+                    let mut error =
+                        FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
+                            .with_destination(&self.path);
+                    let cleanup_result = {
+                        let mut sink = VirtualEvidenceSink::new(vfs, handle);
+                        sink.truncate_tail(completion_record.len() as u64)
+                            .and_then(|()| sink.sync_all())
+                    };
+                    if let Err(cleanup_error) = cleanup_result {
+                        error.record_cleanup(cleanup_error);
+                    }
+                    if let Err(close_error) = vfs.close(handle) {
+                        error.record_cleanup(close_error);
+                    }
+                    return Err(error);
+                }
+                if let Err(close_error) = vfs.close(handle) {
+                    return Err(FinalizationError::storage(
+                        FinalizationStage::CloseArtifact,
+                        close_error,
+                    )
+                    .with_destination(&self.path));
+                }
+                let receipt = RawEvidenceReceipt {
+                    path: self.path.clone(),
+                    marker,
+                    blocks_written: blocks,
+                    payload_bytes,
+                    file_bytes: file_bytes.saturating_add(completion_record.len() as u64),
+                };
+                self.state = RawEvidenceState::Complete {
+                    receipt: receipt.clone(),
+                };
+                Ok(receipt)
             }
         }
     }
@@ -1323,6 +1342,12 @@ impl RrdArtifactWriter {
         {
             first_error = Some(error);
         }
+        let parent = parent_directory(&self.path);
+        if let Err(error) = vfs.sync_dir(&parent)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
         match first_error {
             Some(error) => Err(
                 FinalizationError::storage(FinalizationStage::Cleanup, error)
@@ -1625,10 +1650,47 @@ impl PiezoSpoolWriter {
         let state = std::mem::replace(&mut self.state, PiezoSpoolState::Preserved);
         match state {
             PiezoSpoolState::Open { handle, .. } | PiezoSpoolState::Failed { handle, .. } => {
-                vfs.close(handle).map_err(|error| {
-                    FinalizationError::storage(FinalizationStage::CloseArtifact, error)
-                        .with_destination(&self.path)
-                })?;
+                let flush_result = vfs.flush(handle);
+                let sync_result = if flush_result.is_ok() {
+                    vfs.sync_file(handle)
+                } else {
+                    Ok(())
+                };
+                let close_error = vfs.close(handle).err();
+                let mut error = if let Err(storage_error) = flush_result {
+                    Some(
+                        FinalizationError::storage(FinalizationStage::FlushArtifact, storage_error)
+                            .with_destination(&self.path),
+                    )
+                } else if let Err(storage_error) = sync_result {
+                    Some(
+                        FinalizationError::storage(FinalizationStage::SyncArtifact, storage_error)
+                            .with_destination(&self.path),
+                    )
+                } else {
+                    None
+                };
+                if let Some(mut primary) = error.take() {
+                    if let Some(close_error) = close_error {
+                        primary.record_cleanup(close_error);
+                    }
+                    return Err(primary);
+                }
+                if let Some(close_error) = close_error {
+                    return Err(FinalizationError::storage(
+                        FinalizationStage::CloseArtifact,
+                        close_error,
+                    )
+                    .with_destination(&self.path));
+                }
+                let parent = parent_directory(&self.path);
+                if let Err(storage_error) = vfs.sync_dir(&parent) {
+                    return Err(FinalizationError::storage(
+                        FinalizationStage::SyncDirectory,
+                        storage_error,
+                    )
+                    .with_destination(&self.path));
+                }
             }
             PiezoSpoolState::Preserved | PiezoSpoolState::Discarded => {}
         }
@@ -1648,6 +1710,12 @@ impl PiezoSpoolWriter {
             PiezoSpoolState::Preserved | PiezoSpoolState::Discarded => {}
         }
         if let Err(error) = remove_file_if_exists(vfs, &self.path)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+        let parent = parent_directory(&self.path);
+        if let Err(error) = vfs.sync_dir(&parent)
             && first_error.is_none()
         {
             first_error = Some(error);
@@ -1730,9 +1798,22 @@ pub fn remove_piezo_spool(
     recording_path: &VfsPath,
 ) -> Result<(), FinalizationError> {
     let path = piezo_spool_path(recording_path)?;
-    remove_file_if_exists(vfs, &path).map_err(|error| {
-        FinalizationError::storage(FinalizationStage::Cleanup, error).with_destination(&path)
-    })
+    let mut first_error = None;
+    if let Err(error) = remove_file_if_exists(vfs, &path) {
+        first_error = Some(error);
+    }
+    let parent = parent_directory(&path);
+    if let Err(error) = vfs.sync_dir(&parent)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
+    }
+    match first_error {
+        Some(error) => Err(
+            FinalizationError::storage(FinalizationStage::Cleanup, error).with_destination(&path),
+        ),
+        None => Ok(()),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1837,16 +1918,13 @@ impl SettingsStore {
         write_new_file_durable(vfs, &temporary, bytes)
             .map_err(|error| error.with_destination(&self.path).with_retained(&temporary))?;
         if let Err(error) = vfs.rename(&temporary, &self.path) {
-            let mut primary = destination_error(
+            let primary = destination_error(
                 FinalizationStage::Publish,
                 error,
                 &self.path,
                 Some(&temporary),
             );
-            if let Err(cleanup_error) = remove_file_if_exists(vfs, &temporary) {
-                primary.record_cleanup(cleanup_error);
-            }
-            return Err(primary);
+            return Err(cleanup_file_with_parent_sync(vfs, &temporary, primary));
         }
         if let Err(storage_error) = vfs.sync_dir(&parent) {
             let mut error =
@@ -2006,8 +2084,6 @@ pub fn write_replay_index(
         .with_destination(output));
     }
     let (identity, _) = read_mcap_source(vfs, source)?;
-    after_validation(vfs)?;
-    validate_source_identity(vfs, source, &identity)?;
     let bytes = encode_replay_index(
         identity.size_bytes,
         &identity.digest,
@@ -2054,38 +2130,24 @@ pub fn write_replay_index(
         if let Some(close_error) = close_error {
             primary.record_cleanup(close_error);
         }
-        if let Err(cleanup_error) = remove_file_if_exists(vfs, output) {
-            primary.record_cleanup(cleanup_error);
-        }
-        let parent = parent_directory(output);
-        if let Err(cleanup_error) = vfs.sync_dir(&parent) {
-            primary.record_cleanup(cleanup_error);
-        }
-        return Err(primary);
+        return Err(cleanup_file_with_parent_sync(vfs, output, primary));
     }
     if let Some(error) = close_error {
-        let mut primary = FinalizationError::storage(FinalizationStage::CloseArtifact, error)
+        let primary = FinalizationError::storage(FinalizationStage::CloseArtifact, error)
             .with_destination(output);
-        if let Err(cleanup_error) = remove_file_if_exists(vfs, output) {
-            primary.record_cleanup(cleanup_error);
-        }
-        let parent = parent_directory(output);
-        if let Err(cleanup_error) = vfs.sync_dir(&parent) {
-            primary.record_cleanup(cleanup_error);
-        }
-        return Err(primary);
+        return Err(cleanup_file_with_parent_sync(vfs, output, primary));
+    }
+    if let Err(error) = after_validation(vfs) {
+        return Err(cleanup_file_with_parent_sync(vfs, output, error));
+    }
+    if let Err(error) = validate_source_identity(vfs, source, &identity) {
+        return Err(cleanup_file_with_parent_sync(vfs, output, error));
     }
     let parent = parent_directory(output);
     if let Err(storage_error) = vfs.sync_dir(&parent) {
-        let mut error = FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
+        let error = FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
             .with_destination(output);
-        if let Err(cleanup_error) = remove_file_if_exists(vfs, output) {
-            error.record_cleanup(cleanup_error);
-        }
-        if let Err(cleanup_error) = vfs.sync_dir(&parent) {
-            error.record_cleanup(cleanup_error);
-        }
-        return Err(error);
+        return Err(cleanup_file_with_parent_sync(vfs, output, error));
     }
     Ok(ReplayIndexReceipt {
         source: source.clone(),
@@ -2269,24 +2331,19 @@ pub fn export_clip(
         ));
     }
     let (identity, _) = read_mcap_source(vfs, input)?;
-    after_validation(vfs)?;
-    validate_source_identity(vfs, input, &identity)?;
     if let Err(error) = write_new_file_durable(vfs, temporary, clip_payload_bytes) {
         return Err(error.with_destination(output).with_retained(temporary));
     }
+    if let Err(error) = after_validation(vfs) {
+        let final_error = error.with_destination(output).with_retained(temporary);
+        return Err(cleanup_file_with_parent_sync(vfs, temporary, final_error));
+    }
     if let Err(error) = validate_source_identity(vfs, input, &identity) {
-        let mut final_error = error.with_destination(output).with_retained(temporary);
-        if let Err(cleanup_error) = remove_file_if_exists(vfs, temporary) {
-            final_error.record_cleanup(cleanup_error);
-        }
-        let parent = parent_directory(temporary);
-        if let Err(cleanup_error) = vfs.sync_dir(&parent) {
-            final_error.record_cleanup(cleanup_error);
-        }
-        return Err(final_error);
+        let final_error = error.with_destination(output).with_retained(temporary);
+        return Err(cleanup_file_with_parent_sync(vfs, temporary, final_error));
     }
     if let Err(storage_error) = vfs.hard_link(temporary, output) {
-        let mut primary = if matches!(&storage_error, StorageError::AlreadyExists { .. }) {
+        let primary = if matches!(&storage_error, StorageError::AlreadyExists { .. }) {
             destination_error(
                 FinalizationStage::Publish,
                 storage_error,
@@ -2298,10 +2355,7 @@ pub fn export_clip(
                 .with_destination(output)
                 .with_retained(temporary)
         };
-        if let Err(cleanup_error) = remove_file_if_exists(vfs, temporary) {
-            primary.record_cleanup(cleanup_error);
-        }
-        return Err(primary);
+        return Err(cleanup_file_with_parent_sync(vfs, temporary, primary));
     }
     let parent = parent_directory(output);
     if let Err(storage_error) = vfs.sync_dir(&parent) {

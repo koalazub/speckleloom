@@ -333,6 +333,9 @@ impl Drop for RrdOutput {
         let _ = fs::remove_file(&self.recovery);
         let _ = fs::remove_file(&self.path);
         let _ = fs::remove_dir(&self.staging);
+        if let Some(parent) = self.staging.parent() {
+            let _ = File::open(parent).and_then(|directory| directory.sync_all());
+        }
     }
 }
 

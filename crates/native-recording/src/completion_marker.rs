@@ -97,6 +97,41 @@ pub fn begin_after_exclusive_create(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn restore_incomplete_markers(marker: &Path, recovery: &Path) -> io::Result<()> {
+    let recovery_missing = match fs::symlink_metadata(recovery) {
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => return Err(error),
+    };
+    if recovery_missing {
+        let marker_exists = match fs::symlink_metadata(marker) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if marker_exists {
+            fs::hard_link(marker, recovery)?;
+        } else {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(recovery)?;
+            file.write_all(INCOMPLETE_MARKER_CONTENT)?;
+            file.sync_all()?;
+        }
+    }
+    match fs::hard_link(recovery, marker) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !same_file(marker, recovery)? {
+                return Err(io::Error::other("recording recovery marker collision"));
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 pub fn finish_after_file_and_directory_sync(path: &Path) -> Result<(), String> {
     finish_with_sync(path, sync_directory)
 }
@@ -122,7 +157,8 @@ fn finish_with_sync(
         sync(path)?;
         fs::remove_file(&marker)?;
         sync(path)?;
-        fs::remove_file(&recovery)
+        fs::remove_file(&recovery)?;
+        sync(path)
     })();
     if let Err(error) = result {
         let mut message = format!(
@@ -130,13 +166,12 @@ fn finish_with_sync(
             marker.display()
         );
         if recovery_owned {
-            match fs::hard_link(&recovery, &marker) {
+            match restore_incomplete_markers(&marker, &recovery) {
                 Ok(()) => {
                     if let Err(error) = sync_directory(path) {
                         message.push_str(&format!("; restored marker sync failed: {error}"));
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => message.push_str(&format!("; marker restore failed: {error}")),
             }
             message.push_str(&format!(
@@ -155,7 +190,7 @@ mod tests {
 
     #[test]
     fn marker_removal_sync_failures_remain_incomplete_and_can_retry() {
-        for fail_at in [1, 2] {
+        for fail_at in [1, 2, 3] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("synthetic.mcap");
             fs::write(&path, b"synthetic already-synced primary fixture").unwrap();

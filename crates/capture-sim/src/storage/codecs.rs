@@ -48,7 +48,17 @@ pub const PIEZO_MAX_RECORD_BYTES: usize = 1024 * 1024;
 
 pub const REPLAY_INDEX_MAGIC: [u8; 8] = *b"PCAPRIDX";
 pub const REPLAY_INDEX_VERSION: u32 = 3;
-pub const REPLAY_INDEX_HEADER_BYTES: usize = 72;
+pub const REPLAY_INDEX_HEADER_BYTES: usize = 140;
+pub const REPLAY_INDEX_ENTRY_BYTES: usize = 51;
+pub const REPLAY_INDEX_CHANNEL_BYTES: usize = 10;
+pub const REPLAY_INDEX_ACTIVITY_BINS: usize = 256;
+pub const REPLAY_INDEX_ACTIVITY_BYTES: usize = REPLAY_INDEX_ACTIVITY_BINS * 2 * 8;
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let field: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(field))
+}
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
     let end = offset.checked_add(8)?;
@@ -543,82 +553,238 @@ pub fn validate_settings_bytes(bytes: &[u8]) -> Result<(), ArtifactViolation> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplayIndexHeader {
+    pub version: u32,
+    pub header_bytes: u32,
+    pub source_size: u64,
+    pub source_mtime_ns: u64,
+    pub source_ctime_ns: u64,
+    pub source_device: u64,
+    pub source_inode: u64,
+    pub data_end_offset: u64,
+    pub declared_crc: u32,
+    pub calculated_crc: u32,
+    pub declared_crc_present: bool,
+    pub chunk_count: u32,
+    pub entry_count: u64,
+    pub message_count: u64,
+    pub event_count: u64,
+    pub trigger_count: u64,
+    pub sensor_start_us: u64,
+    pub sensor_end_us: u64,
+    pub channel_count: u32,
+    pub entries_crc: u32,
+    pub activity_crc: u32,
+}
+
+impl ReplayIndexHeader {
+    pub fn encode(&self) -> [u8; REPLAY_INDEX_HEADER_BYTES] {
+        let mut bytes = Vec::with_capacity(REPLAY_INDEX_HEADER_BYTES);
+        bytes.extend_from_slice(&REPLAY_INDEX_MAGIC);
+        bytes.extend_from_slice(&self.version.to_le_bytes());
+        bytes.extend_from_slice(&self.header_bytes.to_le_bytes());
+        bytes.extend_from_slice(&self.source_size.to_le_bytes());
+        bytes.extend_from_slice(&self.source_mtime_ns.to_le_bytes());
+        bytes.extend_from_slice(&self.source_ctime_ns.to_le_bytes());
+        bytes.extend_from_slice(&self.source_device.to_le_bytes());
+        bytes.extend_from_slice(&self.source_inode.to_le_bytes());
+        bytes.extend_from_slice(&self.data_end_offset.to_le_bytes());
+        bytes.extend_from_slice(&self.declared_crc.to_le_bytes());
+        bytes.extend_from_slice(&self.calculated_crc.to_le_bytes());
+        bytes.extend_from_slice(&u32::from(self.declared_crc_present).to_le_bytes());
+        bytes.extend_from_slice(&self.chunk_count.to_le_bytes());
+        bytes.extend_from_slice(&self.entry_count.to_le_bytes());
+        bytes.extend_from_slice(&self.message_count.to_le_bytes());
+        bytes.extend_from_slice(&self.event_count.to_le_bytes());
+        bytes.extend_from_slice(&self.trigger_count.to_le_bytes());
+        bytes.extend_from_slice(&self.sensor_start_us.to_le_bytes());
+        bytes.extend_from_slice(&self.sensor_end_us.to_le_bytes());
+        bytes.extend_from_slice(&self.channel_count.to_le_bytes());
+        bytes.extend_from_slice(&self.entries_crc.to_le_bytes());
+        bytes.extend_from_slice(&self.activity_crc.to_le_bytes());
+        let mut header = [0_u8; REPLAY_INDEX_HEADER_BYTES];
+        header.copy_from_slice(&bytes);
+        header
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ArtifactViolation> {
+        if bytes.len() < 8 {
+            return Err(ArtifactViolation::ReplayIndexTruncated);
+        }
+        if bytes[..8] != REPLAY_INDEX_MAGIC {
+            return Err(ArtifactViolation::ReplayIndexMagicMismatch);
+        }
+        if bytes.len() < REPLAY_INDEX_HEADER_BYTES {
+            return Err(ArtifactViolation::ReplayIndexTruncated);
+        }
+        let version = read_u32_le(bytes, 8).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
+        if version != REPLAY_INDEX_VERSION {
+            return Err(ArtifactViolation::ReplayIndexVersionMismatch {
+                expected: REPLAY_INDEX_VERSION,
+                actual: version,
+            });
+        }
+        let header_bytes =
+            read_u32_le(bytes, 12).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
+        if header_bytes as usize != REPLAY_INDEX_HEADER_BYTES {
+            return Err(ArtifactViolation::ReplayIndexHeaderLengthMismatch {
+                expected: REPLAY_INDEX_HEADER_BYTES,
+                actual: header_bytes,
+            });
+        }
+        let header = Self {
+            version,
+            header_bytes,
+            source_size: read_u64_le(bytes, 16)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            source_mtime_ns: read_u64_le(bytes, 24)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            source_ctime_ns: read_u64_le(bytes, 32)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            source_device: read_u64_le(bytes, 40)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            source_inode: read_u64_le(bytes, 48)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            data_end_offset: read_u64_le(bytes, 56)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            declared_crc: read_u32_le(bytes, 64).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            calculated_crc: read_u32_le(bytes, 68)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            declared_crc_present: read_u32_le(bytes, 72)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?
+                != 0,
+            chunk_count: read_u32_le(bytes, 76).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            entry_count: read_u64_le(bytes, 80)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            message_count: read_u64_le(bytes, 88)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            event_count: read_u64_le(bytes, 96)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            trigger_count: read_u64_le(bytes, 104)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            sensor_start_us: read_u64_le(bytes, 112)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            sensor_end_us: read_u64_le(bytes, 120)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            channel_count: read_u32_le(bytes, 128)
+                .ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            entries_crc: read_u32_le(bytes, 132).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+            activity_crc: read_u32_le(bytes, 136).ok_or(ArtifactViolation::ReplayIndexTruncated)?,
+        };
+        Ok(header)
+    }
+}
+
 pub fn encode_replay_index(
     source_size: u64,
-    source_digest: &OutputHash,
+    _source_digest: &OutputHash,
     source_revision: u64,
     payload: &[u8],
 ) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(REPLAY_INDEX_HEADER_BYTES + payload.len());
-    bytes.extend_from_slice(&REPLAY_INDEX_MAGIC);
-    bytes.extend_from_slice(&REPLAY_INDEX_VERSION.to_le_bytes());
-    bytes.extend_from_slice(&source_size.to_le_bytes());
-    bytes.extend_from_slice(source_digest.as_bytes());
-    bytes.extend_from_slice(&source_revision.to_le_bytes());
-    bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    bytes.extend_from_slice(&crc32(payload).to_le_bytes());
-    bytes.extend_from_slice(payload);
+    let entry_count = payload.len().div_ceil(REPLAY_INDEX_ENTRY_BYTES);
+    let entries_len = entry_count * REPLAY_INDEX_ENTRY_BYTES;
+    let mut entries = vec![0_u8; entries_len];
+    entries[..payload.len()].copy_from_slice(payload);
+    let entries_crc = crc32(&entries);
+    let activity = vec![0_u8; REPLAY_INDEX_ACTIVITY_BYTES];
+    let activity_crc = crc32(&activity);
+    let header = ReplayIndexHeader {
+        version: REPLAY_INDEX_VERSION,
+        header_bytes: REPLAY_INDEX_HEADER_BYTES as u32,
+        source_size,
+        source_mtime_ns: 0,
+        source_ctime_ns: 0,
+        source_device: 0,
+        source_inode: source_revision,
+        data_end_offset: 0,
+        declared_crc: 0,
+        calculated_crc: 0,
+        declared_crc_present: false,
+        chunk_count: 0,
+        entry_count: entry_count as u64,
+        message_count: 0,
+        event_count: 0,
+        trigger_count: 0,
+        sensor_start_us: 0,
+        sensor_end_us: 0,
+        channel_count: 0,
+        entries_crc,
+        activity_crc,
+    }
+    .encode();
+    let mut bytes =
+        Vec::with_capacity(REPLAY_INDEX_HEADER_BYTES + entries_len + REPLAY_INDEX_ACTIVITY_BYTES);
+    bytes.extend_from_slice(&header);
+    bytes.extend_from_slice(&entries);
+    bytes.extend_from_slice(&activity);
     bytes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReplayIndexSummary {
-    pub version: u32,
-    pub source_size: u64,
-    pub source_digest: OutputHash,
-    pub source_revision: u64,
-    pub payload_len: u64,
-    pub payload_crc32: u32,
+    pub header: ReplayIndexHeader,
     pub file_bytes: u64,
 }
 
 pub fn validate_replay_index(bytes: &[u8]) -> Result<ReplayIndexSummary, ArtifactViolation> {
-    if bytes.len() < 8 {
-        return Err(ArtifactViolation::ReplayIndexTruncated);
-    }
-    if bytes[..8] != REPLAY_INDEX_MAGIC {
-        return Err(ArtifactViolation::ReplayIndexMagicMismatch);
-    }
-    if bytes.len() < REPLAY_INDEX_HEADER_BYTES {
-        return Err(ArtifactViolation::ReplayIndexTruncated);
-    }
-    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if version != REPLAY_INDEX_VERSION {
-        return Err(ArtifactViolation::ReplayIndexVersionMismatch {
-            expected: REPLAY_INDEX_VERSION,
-            actual: version,
+    let header = ReplayIndexHeader::decode(bytes)?;
+    let entry_count = usize::try_from(header.entry_count)
+        .ok()
+        .ok_or(ArtifactViolation::ReplayIndexTruncated)?;
+    let entries_len = entry_count
+        .checked_mul(REPLAY_INDEX_ENTRY_BYTES)
+        .ok_or(ArtifactViolation::ReplayIndexSectionLengthOverflow)?;
+    let channel_count = usize::try_from(header.channel_count)
+        .ok()
+        .ok_or(ArtifactViolation::ReplayIndexTruncated)?;
+    let channels_len = channel_count
+        .checked_mul(REPLAY_INDEX_CHANNEL_BYTES)
+        .ok_or(ArtifactViolation::ReplayIndexSectionLengthOverflow)?;
+    let entries_start = REPLAY_INDEX_HEADER_BYTES;
+    let entries_end = entries_start
+        .checked_add(entries_len)
+        .ok_or(ArtifactViolation::ReplayIndexSectionLengthOverflow)?;
+    let channels_end = entries_end
+        .checked_add(channels_len)
+        .ok_or(ArtifactViolation::ReplayIndexSectionLengthOverflow)?;
+    let activity_end = channels_end
+        .checked_add(REPLAY_INDEX_ACTIVITY_BYTES)
+        .ok_or(ArtifactViolation::ReplayIndexSectionLengthOverflow)?;
+    if bytes.len() < entries_end {
+        return Err(ArtifactViolation::ReplayIndexEntriesLengthMismatch {
+            expected: entries_len,
+            actual: bytes.len().saturating_sub(entries_start),
         });
     }
-    let source_size = read_u64_le(bytes, 12).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
-    let mut digest = [0_u8; 32];
-    digest.copy_from_slice(&bytes[20..52]);
-    let source_revision = read_u64_le(bytes, 52).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
-    let payload_len = read_u64_le(bytes, 60).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
-    let declared_crc = u32::from_le_bytes([bytes[68], bytes[69], bytes[70], bytes[71]]);
-    let Some(payload_len_usize) = usize::try_from(payload_len).ok() else {
-        return Err(ArtifactViolation::ReplayIndexTruncated);
-    };
-    let expected_len = REPLAY_INDEX_HEADER_BYTES
-        .checked_add(payload_len_usize)
-        .ok_or(ArtifactViolation::ReplayIndexTruncated)?;
-    if bytes.len() != expected_len {
-        return Err(ArtifactViolation::ReplayIndexTruncated);
+    if bytes.len() < channels_end {
+        return Err(ArtifactViolation::ReplayIndexChannelsLengthMismatch {
+            expected: channels_len,
+            actual: bytes.len().saturating_sub(entries_end),
+        });
     }
-    let payload = &bytes[REPLAY_INDEX_HEADER_BYTES..];
-    let calculated_crc = crc32(payload);
-    if declared_crc != calculated_crc {
-        return Err(ArtifactViolation::ReplayIndexCrcMismatch {
-            declared: declared_crc,
-            calculated: calculated_crc,
+    if bytes.len() != activity_end {
+        return Err(ArtifactViolation::ReplayIndexActivityLengthMismatch {
+            expected: REPLAY_INDEX_ACTIVITY_BYTES,
+            actual: bytes.len().saturating_sub(channels_end),
+        });
+    }
+    let entries_crc = crc32(&bytes[entries_start..entries_end]);
+    if entries_crc != header.entries_crc {
+        return Err(ArtifactViolation::ReplayIndexEntriesCrcMismatch {
+            declared: header.entries_crc,
+            calculated: entries_crc,
+        });
+    }
+    let activity_crc = crc32(&bytes[channels_end..activity_end]);
+    if activity_crc != header.activity_crc {
+        return Err(ArtifactViolation::ReplayIndexActivityCrcMismatch {
+            declared: header.activity_crc,
+            calculated: activity_crc,
         });
     }
     Ok(ReplayIndexSummary {
-        version,
-        source_size,
-        source_digest: OutputHash::from_bytes(digest),
-        source_revision,
-        payload_len,
-        payload_crc32: calculated_crc,
+        header,
         file_bytes: bytes.len() as u64,
     })
 }

@@ -118,6 +118,31 @@ pub enum ArtifactViolation {
         actual: u32,
     },
     ReplayIndexTruncated,
+    ReplayIndexHeaderLengthMismatch {
+        expected: usize,
+        actual: u32,
+    },
+    ReplayIndexSectionLengthOverflow,
+    ReplayIndexEntriesLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    ReplayIndexChannelsLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    ReplayIndexActivityLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    ReplayIndexEntriesCrcMismatch {
+        declared: u32,
+        calculated: u32,
+    },
+    ReplayIndexActivityCrcMismatch {
+        declared: u32,
+        calculated: u32,
+    },
     ReplayIndexCrcMismatch {
         declared: u32,
         calculated: u32,
@@ -282,6 +307,39 @@ impl fmt::Display for ArtifactViolation {
                 "replay index version {actual} does not match expected {expected}"
             ),
             Self::ReplayIndexTruncated => formatter.write_str("replay index is truncated"),
+            Self::ReplayIndexHeaderLengthMismatch { expected, actual } => write!(
+                formatter,
+                "replay index declares {actual} header bytes; expected {expected}"
+            ),
+            Self::ReplayIndexSectionLengthOverflow => {
+                formatter.write_str("replay index section length overflows usize")
+            }
+            Self::ReplayIndexEntriesLengthMismatch { expected, actual } => write!(
+                formatter,
+                "replay index entries section has {actual} bytes; expected {expected}"
+            ),
+            Self::ReplayIndexChannelsLengthMismatch { expected, actual } => write!(
+                formatter,
+                "replay index channels section has {actual} bytes; expected {expected}"
+            ),
+            Self::ReplayIndexActivityLengthMismatch { expected, actual } => write!(
+                formatter,
+                "replay index activity section has {actual} bytes; expected {expected}"
+            ),
+            Self::ReplayIndexEntriesCrcMismatch {
+                declared,
+                calculated,
+            } => write!(
+                formatter,
+                "replay index entries CRC is 0x{declared:08x}, expected 0x{calculated:08x}"
+            ),
+            Self::ReplayIndexActivityCrcMismatch {
+                declared,
+                calculated,
+            } => write!(
+                formatter,
+                "replay index activity CRC is 0x{declared:08x}, expected 0x{calculated:08x}"
+            ),
             Self::ReplayIndexCrcMismatch {
                 declared,
                 calculated,
@@ -712,6 +770,32 @@ fn remove_dir_all_ignoring_missing(vfs: &mut Vfs, path: &VfsPath) -> Result<(), 
     }
 }
 
+fn create_marker_copy(vfs: &mut Vfs, path: &VfsPath) -> Result<(), StorageError> {
+    let handle = vfs.create_new_file(path)?;
+    let write_result = vfs.write_all(handle, RECORDING_MARKER_CONTENT);
+    let flush_result = if write_result.is_ok() {
+        vfs.flush(handle)
+    } else {
+        Ok(())
+    };
+    let sync_result = if write_result.is_ok() && flush_result.is_ok() {
+        vfs.sync_file(handle)
+    } else {
+        Ok(())
+    };
+    let close_result = vfs.close(handle);
+    if let Err(error) = write_result {
+        return Err(error);
+    }
+    if let Err(error) = flush_result {
+        return Err(error);
+    }
+    if let Err(error) = sync_result {
+        return Err(error);
+    }
+    close_result
+}
+
 fn cleanup_marker_paths(vfs: &mut Vfs, paths: &RecordingMarkerPaths) -> Result<(), StorageError> {
     let mut first_error = None;
     if let Err(error) = remove_file_ignoring_missing(vfs, &paths.marker) {
@@ -976,6 +1060,15 @@ impl RecordingMarker {
                 .with_recovery(&recovery);
             if recovery_owned {
                 error.recovery_retained = true;
+                if !path_exists(vfs, &recovery) {
+                    if path_exists(vfs, &marker) {
+                        if let Err(restore_error) = vfs.hard_link(&marker, &recovery) {
+                            error.record_cleanup(restore_error);
+                        }
+                    } else if let Err(restore_error) = create_marker_copy(vfs, &recovery) {
+                        error.record_cleanup(restore_error);
+                    }
+                }
                 if !path_exists(vfs, &marker) {
                     match vfs.hard_link(&recovery, &marker) {
                         Ok(()) => {
@@ -987,6 +1080,12 @@ impl RecordingMarker {
                         Err(StorageError::AlreadyExists { .. }) => {}
                         Err(restore_error) => error.record_cleanup(restore_error),
                     }
+                }
+                if path_exists(vfs, &marker)
+                    && path_exists(vfs, &recovery)
+                    && let Err(sync_error) = vfs.sync_dir(&parent)
+                {
+                    error.record_cleanup(sync_error);
                 }
                 self.state = RecordingMarkerState::RecoveryRetained {
                     marker_present: path_exists(vfs, &marker),

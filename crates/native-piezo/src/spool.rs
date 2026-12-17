@@ -276,7 +276,9 @@ impl PiezoSpoolWriter {
         file.sync_all().map_err(|source| PiezoSpoolError::Io {
             operation: "sync preserved piezo spool",
             source,
-        })
+        })?;
+        drop(file);
+        sync_directory(&self.path)
     }
 
     pub fn discard(mut self) -> Result<(), PiezoSpoolError> {

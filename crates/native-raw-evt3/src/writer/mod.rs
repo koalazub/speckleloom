@@ -4,7 +4,7 @@ mod tests;
 mod worker;
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -192,9 +192,28 @@ impl CleanupGuard {
 impl Drop for CleanupGuard {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+            let _ = remove_and_sync_container(&path);
         }
     }
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(parent_directory(path))?.sync_all()
+}
+
+fn remove_and_sync_container(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    sync_directory(path)
 }
 
 impl RawEvt3Writer {
@@ -212,7 +231,12 @@ impl RawEvt3Writer {
             }
             Err(error) => return Err(error.into()),
         };
-        let sink: Box<dyn EvidenceSink> = Box::new(worker::FileSink::new(file));
+        let mut sink = worker::FileSink::new(file, path);
+        if let Err(error) = worker::EvidenceSink::sync_directory(&mut sink) {
+            drop(sink);
+            return Err(cleanup_created_container(path, RawEvt3Error::Io(error)));
+        }
+        let sink: Box<dyn EvidenceSink> = Box::new(sink);
         Self::prepare_with_sink(
             spec,
             attachment_record,
@@ -228,8 +252,9 @@ impl RawEvt3Writer {
         spec: RawEvt3Spec,
         pool: RawEvt3PoolConfig,
     ) -> Result<Self, RawEvt3Error> {
-        create_with_sink_factory(path.as_ref(), spec, pool, |file| {
-            Box::new(worker::FileSink::new(file))
+        let path = path.as_ref();
+        create_with_sink_factory(path, spec, pool, |file| {
+            Box::new(worker::FileSink::new(file, path))
         })
     }
 
@@ -442,8 +467,19 @@ impl RawEvt3Writer {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
-            if let Some(path) = self.cleanup_path.take() {
-                let _ = std::fs::remove_file(path);
+            if let Some(path) = self.cleanup_path.take()
+                && let Err(error) = remove_and_sync_container(&path)
+            {
+                let mut state = lock_state(&self.shared);
+                let mut receipt = state
+                    .receipt
+                    .clone()
+                    .unwrap_or_else(|| state.receipt_from_state());
+                receipt.outcome = RawEvt3Outcome::Incomplete(IncompleteReason::SinkFailure {
+                    operation: "cleanup".to_owned(),
+                    message: error.to_string(),
+                });
+                state.receipt = Some(receipt);
             }
             self.prepared = None;
             let state = lock_state(&self.shared);
@@ -566,16 +602,12 @@ fn validate_evt3_start(
 }
 
 fn cleanup_created_container(path: &Path, error: RawEvt3Error) -> RawEvt3Error {
-    match std::fs::remove_file(path) {
+    match remove_and_sync_container(path) {
         Ok(()) => error,
-        Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => error,
-        Err(cleanup) => RawEvt3Error::Io(io::Error::new(
-            cleanup.kind(),
-            format!(
-                "{error}; cannot remove newly created raw container {}: {cleanup}",
-                path.display()
-            ),
-        )),
+        Err(source) => RawEvt3Error::CleanupFailed {
+            primary: Box::new(error),
+            source,
+        },
     }
 }
 

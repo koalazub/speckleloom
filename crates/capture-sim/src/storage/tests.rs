@@ -580,6 +580,54 @@ fn recording_marker_sync_removal_failure_restores_marker_and_retries() {
 }
 
 #[test]
+fn recording_marker_recovery_removal_sync_failure_restores_both_markers_and_retries() {
+    let artifact = p("rec/final-sync.mcap");
+    let parent = p("rec");
+    let plan = FaultPlan::new(vec![FaultRule {
+        trigger: FaultTrigger::Operation {
+            operation: VfsOperation::SyncDir,
+            path: Some(parent.clone()),
+            occurrence: 5,
+        },
+        outcome: FaultOutcome::IoError {
+            class: IoErrorClass::Uncategorized,
+        },
+    }])
+    .unwrap();
+    let mut vfs = Vfs::with_faults(big_limits(), plan).unwrap();
+    vfs.create_dir(&parent).unwrap();
+    vfs.sync_dir(&VfsPath::root()).unwrap();
+    let handle = vfs.create_new_file(&artifact).unwrap();
+    let mut marker = RecordingMarker::begin(&mut vfs, &artifact).unwrap();
+    let marker_path = marker.paths.marker.clone();
+    let recovery_path = marker.paths.recovery.clone();
+    vfs.write_all(handle, b"payload").unwrap();
+    vfs.flush(handle).unwrap();
+    vfs.sync_file(handle).unwrap();
+    vfs.close(handle).unwrap();
+    vfs.sync_dir(&parent).unwrap();
+    let error = marker.finish(&mut vfs).unwrap_err();
+    assert_eq!(error.stage, FinalizationStage::SyncDirectory);
+    assert!(error.recovery_retained);
+    assert!(error.marker_restored);
+    assert!(vfs.same_file(&marker_path, &recovery_path).unwrap());
+    assert_eq!(
+        marker.state(),
+        RecordingMarkerState::RecoveryRetained {
+            marker_present: true
+        }
+    );
+    assert_eq!(
+        vfs.file_bytes(&marker_path).unwrap(),
+        RECORDING_MARKER_CONTENT
+    );
+    marker.finish(&mut vfs).unwrap();
+    assert!(vfs.symlink_metadata(&marker_path).is_err());
+    assert!(vfs.symlink_metadata(&recovery_path).is_err());
+    vfs.verify_invariants().unwrap();
+}
+
+#[test]
 fn recording_marker_collision_never_overwrites_existing_recovery() {
     let mut vfs = Vfs::new(big_limits()).unwrap();
     let artifact = p("rec.mcap");
@@ -1020,6 +1068,29 @@ fn settings_atomic_save_recovery_and_failure_preserve_known_good() {
     assert_eq!(error.stage, FinalizationStage::Publish);
     assert_eq!(vfs.file_bytes(&path).unwrap(), first.bytes());
     assert!(vfs.symlink_metadata(&fault_temp_rename).is_err());
+    let history = vfs.operation_history();
+    let removed = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::RemoveFile
+                && record.path == fault_temp_rename
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("failed rename cleanup removes the temporary settings file");
+    let synced = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::SyncDir
+                && record.path == VfsPath::root()
+                && record.sequence > removed
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("failed rename cleanup syncs the settings directory");
+    assert!(synced > removed);
     vfs.verify_invariants().unwrap();
 }
 
@@ -1032,16 +1103,22 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
     let receipt =
         write_replay_index(&mut vfs, &source, &output, b"index-payload", |_| Ok(())).unwrap();
     assert_eq!(
-        receipt.summary.source_size,
+        receipt.summary.header.source_size,
         vfs.metadata(&source).unwrap().size_bytes
     );
-    assert_eq!(receipt.summary.source_digest, receipt.identity.digest);
+    assert_eq!(receipt.summary.header.version, REPLAY_INDEX_VERSION);
+    assert_eq!(
+        receipt.summary.header.header_bytes as usize,
+        REPLAY_INDEX_HEADER_BYTES
+    );
     assert_eq!(
         validate_replay_index_path(&vfs, &output)
             .unwrap()
-            .payload_len,
-        13
+            .header
+            .entry_count,
+        1
     );
+    assert_eq!(receipt.summary.file_bytes, vfs.file_bytes(&output).unwrap().len() as u64);
     FinalizationOracle::verify(
         &vfs,
         &FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &output),
@@ -1051,8 +1128,9 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
     assert_eq!(
         validate_replay_index_path(&vfs, &output)
             .unwrap()
-            .payload_len,
-        13
+            .header
+            .entry_count,
+        1
     );
 
     let fault_output = p("fault.idx");
@@ -1097,6 +1175,29 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
         FinalizationErrorKind::SourceChanged { .. }
     ));
     assert!(vfs.symlink_metadata(&mutated).is_err());
+    let records = vfs.operation_history();
+    let mutated_remove = records
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::RemoveFile
+                && record.path == mutated
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("source mutation cleanup removes the partial index");
+    let cleanup_sync = records
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::SyncDir
+                && record.path == VfsPath::root()
+                && record.sequence > mutated_remove
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("source mutation cleanup syncs the parent directory");
+    assert!(cleanup_sync > mutated_remove);
 
     let corrupt = p("corrupt.idx");
     let corrupt_bytes = b"not-an-index";
@@ -1395,6 +1496,209 @@ fn finalization_oracle_detects_unflushed_unsynced_and_marker_violations() {
     ));
 }
 
+#[test]
+fn cleanup_paths_remove_partial_outputs_before_parent_directory_syncs() {
+    let mut vfs = Vfs::new(big_limits()).unwrap();
+    vfs.create_dir(&p("rec")).unwrap();
+    vfs.create_dir(&p("clips")).unwrap();
+    vfs.sync_dir(&VfsPath::root()).unwrap();
+
+    let raw_path = p("rec/failed-create.evt3");
+    let plan = FaultPlan::new(vec![rule(
+        VfsOperation::SyncDir,
+        Some(p("rec")),
+        FaultOutcome::IoError {
+            class: IoErrorClass::Uncategorized,
+        },
+    )])
+    .unwrap();
+    vfs.set_fault_plan(plan);
+    let error = RawEvt3Recording::create(&mut vfs, &p("rec/failed-create.mcap"), 1_000, 1_280, 720)
+        .err()
+        .expect("create directory sync failure must fail");
+    assert_eq!(error.stage, FinalizationStage::SyncDirectory);
+    assert!(vfs.symlink_metadata(&raw_path).is_err());
+    let history = vfs.operation_history();
+    let removed = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::RemoveFile
+                && record.path == raw_path
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("failed raw creation removes the partial container");
+    let synced = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::SyncDir
+                && record.path == p("rec")
+                && record.sequence > removed
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("failed raw creation cleanup syncs the parent directory");
+    assert!(synced > removed);
+    vfs.set_fault_plan(FaultPlan::empty());
+
+    let source = p("clips/source.mcap");
+    let source_bytes = encode_mcap_artifact(&[(McapChannel::Events, 100, b"source")]);
+    write_durable_file(&mut vfs, &source, &source_bytes);
+    vfs.sync_dir(&p("clips")).unwrap();
+    let existing = p("clips/existing.mcap");
+    write_durable_file(&mut vfs, &existing, b"known-good");
+    vfs.sync_dir(&p("clips")).unwrap();
+    let temporary = clip_temporary_path(&existing, 42, 7).unwrap();
+    let request = ClipRequest {
+        start_us: 0,
+        end_us_exclusive: 100,
+        mode: ClipMode::OriginalEvents,
+        filter_count: 0,
+        decoded_sensor_bytes: source_bytes.len() as u64,
+        output_payload_bytes: 64,
+        limits: ClipLimits::default(),
+    };
+    let error = export_clip(
+        &mut vfs,
+        &source,
+        &existing,
+        &temporary,
+        &request,
+        b"clip-payload",
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, FinalizationErrorKind::DestinationExists);
+    assert_eq!(vfs.file_bytes(&existing).unwrap(), b"known-good");
+    assert!(vfs.symlink_metadata(&temporary).is_err());
+    let history = vfs.operation_history();
+    let removed = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::RemoveFile
+                && record.path == temporary
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("clip publish collision cleanup removes the temporary file");
+    let synced = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::SyncDir
+                && record.path == p("clips")
+                && record.sequence > removed
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("clip publish collision cleanup syncs the parent directory");
+    assert!(synced > removed);
+
+    let mutated_source = p("clips/mutated.mcap");
+    write_durable_file(&mut vfs, &mutated_source, &source_bytes);
+    vfs.sync_dir(&p("clips")).unwrap();
+    let mutated_output = p("clips/mutated-out.mcap");
+    let mutated_temp = clip_temporary_path(&mutated_output, 42, 8).unwrap();
+    let error = export_clip(
+        &mut vfs,
+        &mutated_source,
+        &mutated_output,
+        &mutated_temp,
+        &request,
+        b"clip-payload",
+        |vfs| {
+            let handle = vfs
+                .open_append_file(&mutated_source, AppendOpen::Existing)
+                .unwrap();
+            vfs.write_all(handle, b"mutation").unwrap();
+            vfs.flush(handle).unwrap();
+            vfs.sync_file(handle).unwrap();
+            vfs.close(handle).unwrap();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.kind,
+        FinalizationErrorKind::SourceChanged { .. }
+    ));
+    assert!(vfs.symlink_metadata(&mutated_output).is_err());
+    assert!(vfs.symlink_metadata(&mutated_temp).is_err());
+    let history = vfs.operation_history();
+    let removed = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::RemoveFile
+                && record.path == mutated_temp
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("clip source mutation cleanup removes the temporary file");
+    let synced = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::SyncDir
+                && record.path == p("clips")
+                && record.sequence > removed
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("clip source mutation cleanup syncs the parent directory");
+    assert!(synced > removed);
+
+    let recording = p("rec/trial.mcap");
+    let spool = piezo_spool_path(&recording).unwrap();
+    let mut writer = PiezoSpoolWriter::create_new(&mut vfs, &recording).unwrap();
+    writer
+        .append_batch(
+            &mut vfs,
+            &[PiezoSample {
+                device_us: 100,
+                raw: 7,
+                host_mono_ns: 1_000_000,
+            }],
+        )
+        .unwrap();
+    writer.discard(&mut vfs).unwrap();
+    assert!(vfs.symlink_metadata(&spool).is_err());
+    let history = vfs.operation_history();
+    let removed = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::RemoveFile
+                && record.path == spool
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("spool discard removes the spool file");
+    let synced = history
+        .iter()
+        .rev()
+        .find(|record| {
+            record.operation == VfsOperation::SyncDir
+                && record.path == p("rec")
+                && record.sequence > removed
+                && record.result == StorageOperationResult::Succeeded
+        })
+        .map(|record| record.sequence)
+        .expect("spool discard syncs the parent directory");
+    assert!(synced > removed);
+
+    let raw_recording = p("rec/durable.mcap");
+    let durable_raw =
+        RawEvt3Recording::create(&mut vfs, &raw_recording, 1_000, 1_280, 720).unwrap();
+    let raw_path = durable_raw.path().clone();
+    vfs.crash();
+    assert!(vfs.symlink_metadata(&raw_path).is_ok());
+    vfs.verify_invariants().unwrap();
+}
+
 fn seeded_run(seed: SimSeed) -> (String, StorageAccounting) {
     let mut rng = RngStream::new(seed, RngDomain::Storage, ActorId::new(1), 0).generator();
     let choice = rng.below(6);
@@ -1595,6 +1899,8 @@ fn directory_sync_failures_fail_finalization_and_crash_discards_unaccepted_artif
 
     let recording_path = p("rec/failed.mcap");
     let raw_path = p("rec/failed.evt3");
+    let mut raw = RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720).unwrap();
+    raw.admit_block(&mut vfs, 2_000, 500, &[1, 2]).unwrap();
     let plan = FaultPlan::new(vec![rule(
         VfsOperation::SyncDir,
         Some(p("rec")),
@@ -1604,12 +1910,14 @@ fn directory_sync_failures_fail_finalization_and_crash_discards_unaccepted_artif
     )])
     .unwrap();
     vfs.set_fault_plan(plan);
-    let mut raw = RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720).unwrap();
-    raw.admit_block(&mut vfs, 2_000, 500, &[1, 2]).unwrap();
     let error = raw.finish(&mut vfs, 3_000).unwrap_err();
     assert_eq!(error.stage, FinalizationStage::SyncDirectory);
     vfs.crash();
-    assert!(vfs.symlink_metadata(&raw_path).is_err());
+    assert!(vfs.symlink_metadata(&raw_path).is_ok());
+    assert!(matches!(
+        validate_raw_path(&vfs, &raw_path).unwrap_err().kind,
+        FinalizationErrorKind::Validation(ArtifactViolation::RawCompletionMissing)
+    ));
 
     let spool_path = piezo_spool_path(&recording_path).unwrap();
     let plan = FaultPlan::new(vec![rule(

@@ -1092,24 +1092,44 @@ impl Settings {
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut original = fs::File::open(path)
-            .map_err(|error| format!("Could not preserve damaged preferences: {error}"))?;
-        let mut preserved = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&backup)
-            .map_err(|error| format!("Could not create damaged-preferences backup: {error}"))?;
-        io::copy(&mut original, &mut preserved)
-            .map_err(|error| format!("Could not preserve damaged preferences: {error}"))?;
-        preserved
-            .flush()
-            .map_err(|error| format!("Could not flush damaged-preferences backup: {error}"))?;
-        preserved
-            .sync_all()
-            .map_err(|error| format!("Could not sync damaged-preferences backup: {error}"))?;
-        drop(preserved);
-        SettingsStorageFailure::directory(&backup)
-            .map_err(|error| format!("Could not sync damaged-preferences backup: {error}"))?;
+        let mut created = false;
+        let backup_result = (|| -> Result<(), SettingsStorageFailure> {
+            let mut original = fs::File::open(path).map_err(|error| {
+                SettingsStorageFailure::new("preserve damaged preferences", error)
+            })?;
+            let mut preserved = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&backup)
+                .map_err(|error| {
+                    SettingsStorageFailure::new("create damaged-preferences backup", error)
+                })?;
+            created = true;
+            io::copy(&mut original, &mut preserved).map_err(|error| {
+                SettingsStorageFailure::new("preserve damaged preferences", error)
+            })?;
+            preserved.flush().map_err(|error| {
+                SettingsStorageFailure::new("flush damaged-preferences backup", error)
+            })?;
+            preserved.sync_all().map_err(|error| {
+                SettingsStorageFailure::new("sync damaged-preferences backup", error)
+            })?;
+            drop(preserved);
+            SettingsStorageFailure::directory(&backup).map_err(|error| {
+                SettingsStorageFailure::new("sync damaged-preferences backup", error)
+            })?;
+            Ok(())
+        })();
+        if let Err(failure) = backup_result {
+            let failure = if created {
+                failure
+                    .with_cleanup(SettingsStorageFailure::remove_temporary(&backup))
+                    .with_cleanup(SettingsStorageFailure::directory(&backup))
+            } else {
+                failure
+            };
+            return Err(failure.to_string());
+        }
         self.write_to_unlocked(path)?;
         Ok(backup)
     }
@@ -1409,6 +1429,59 @@ mod tests {
             directory.path().join("missing")
         );
         assert!(!directory.path().join("missing").exists());
+    }
+
+    #[test]
+    fn settings_recovery_backups_are_exclusive_and_refuse_valid_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recovery.conf");
+        let first_corrupt = b"output_dir=/captures\naccumulation_ms=50\nfit_to_window=true\n\xff\n";
+        fs::write(&path, first_corrupt).unwrap();
+        let first_backup = Settings::default().recover_to(&path).unwrap();
+        assert_eq!(fs::read(&first_backup).unwrap(), first_corrupt);
+        let valid_bytes = fs::read(&path).unwrap();
+        assert!(Settings::default().recover_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), valid_bytes);
+        let second_corrupt = b"malformed-preferences-without-separator\n";
+        fs::write(&path, second_corrupt).unwrap();
+        let second_backup = Settings::default().recover_to(&path).unwrap();
+        assert_ne!(first_backup, second_backup);
+        assert_eq!(fs::read(&first_backup).unwrap(), first_corrupt);
+        assert_eq!(fs::read(&second_backup).unwrap(), second_corrupt);
+        assert_eq!(
+            Settings::load_outcome_from(&path).unwrap(),
+            Some(Settings::default())
+        );
+        let mut names = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.ends_with(".tmp") && !name.ends_with(".partial")),
+            "{names:?}"
+        );
+        assert_eq!(names.len(), 3);
+    }
+
+    #[test]
+    fn settings_atomic_write_rename_failure_removes_temporary_and_preserves_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("destination.conf");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), b"known-good").unwrap();
+        let error = SettingsStorageFailure::write_atomic(&path, b"output_dir=/tmp/events\n")
+            .unwrap_err();
+        assert!(error.to_string().contains("Could not replace settings"));
+        assert!(path.is_dir());
+        assert_eq!(fs::read(path.join("keep")).unwrap(), b"known-good");
+        let names = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["destination.conf".to_owned()]);
     }
 
     #[test]

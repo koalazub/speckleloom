@@ -29,6 +29,73 @@ use std::{
     },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceStamp {
+    device: u64,
+    inode: u64,
+    size_bytes: u64,
+    modified_ns: u64,
+    changed_ns: u64,
+}
+
+fn unix_ns(seconds: i64, nanos: i64) -> Result<u64, ClipError> {
+    let seconds = u64::try_from(seconds).map_err(|error| {
+        ClipError::Rejected(format!(
+            "MCAP input timestamp is outside the supported range: {error}"
+        ))
+    })?;
+    let nanos = u64::try_from(nanos).map_err(|error| {
+        ClipError::Rejected(format!(
+            "MCAP input timestamp is outside the supported range: {error}"
+        ))
+    })?;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|base| base.checked_add(nanos))
+        .ok_or_else(|| {
+            ClipError::Rejected("MCAP input timestamp is outside the supported range".into())
+        })
+}
+
+fn source_stamp(metadata: &fs::Metadata) -> Result<SourceStamp, ClipError> {
+    Ok(SourceStamp {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        size_bytes: metadata.size(),
+        modified_ns: unix_ns(metadata.mtime(), metadata.mtime_nsec())?,
+        changed_ns: unix_ns(metadata.ctime(), metadata.ctime_nsec())?,
+    })
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_directory(path: &Path) -> std::io::Result<()> {
+    File::open(parent_directory(path))?.sync_all()
+}
+
+fn cleanup_temporary(temporary: &Path, primary: ClipError) -> ClipError {
+    let removal = fs::remove_file(temporary);
+    match removal {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(cleanup) => {
+            return ClipError::Rejected(format!(
+                "{primary}; cannot remove clip temporary file: {cleanup}"
+            ));
+        }
+    }
+    match sync_directory(temporary) {
+        Ok(()) => primary,
+        Err(cleanup) => ClipError::Rejected(format!(
+            "{primary}; cannot sync clip temporary cleanup directory: {cleanup}"
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn export_clip(
     input: &Path,
@@ -48,25 +115,13 @@ pub fn export_clip(
     let input = fs::canonicalize(input).map_err(rejected)?;
     let file = File::open(&input).map_err(rejected)?;
     let metadata = file.metadata().map_err(rejected)?;
-    let modified_ns = u64::try_from(metadata.mtime())
-        .ok()
-        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
-        .and_then(|seconds| {
-            u64::try_from(metadata.mtime_nsec())
-                .ok()
-                .and_then(|nanos| seconds.checked_add(nanos))
-        })
-        .ok_or_else(|| {
-            ClipError::Rejected(
-                "MCAP input modification time is outside the supported range".into(),
-            )
-        })?;
+    let stamp = source_stamp(&metadata)?;
     let identity = ClipInputIdentity {
         path: input.to_string_lossy().into_owned(),
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        size_bytes: metadata.size(),
-        modified_ns,
+        device: stamp.device,
+        inode: stamp.inode,
+        size_bytes: stamp.size_bytes,
+        modified_ns: stamp.modified_ns,
         capture_id: None,
     };
     let mmap = unsafe { Mmap::map(&file) }.map_err(rejected)?;
@@ -128,6 +183,7 @@ pub fn export_clip(
         source_generation,
         cancel,
         &identity,
+        &stamp,
         &preserved,
         &attachments,
         device,
@@ -136,35 +192,18 @@ pub fn export_clip(
     );
     match result {
         Ok(receipt) => Ok(receipt),
-        Err(error) => match fs::remove_file(&temporary) {
-            Ok(()) => Err(error),
-            Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(error),
-            Err(cleanup) => Err(ClipError::Rejected(format!(
-                "{error}; cannot remove clip temporary file: {cleanup}"
-            ))),
-        },
+        Err(error) => Err(cleanup_temporary(&temporary, error)),
     }
 }
 
-fn verify_source_identity(input: &Path, expected: &ClipInputIdentity) -> Result<(), ClipError> {
+fn verify_source_identity(input: &Path, expected: &SourceStamp) -> Result<(), ClipError> {
     let metadata = fs::metadata(input).map_err(rejected)?;
-    let modified_ns = u64::try_from(metadata.mtime())
-        .ok()
-        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
-        .and_then(|seconds| {
-            u64::try_from(metadata.mtime_nsec())
-                .ok()
-                .and_then(|nanos| seconds.checked_add(nanos))
-        })
-        .ok_or_else(|| {
-            ClipError::Rejected(
-                "MCAP input modification time is outside the supported range".into(),
-            )
-        })?;
-    if metadata.dev() != expected.device
-        || metadata.ino() != expected.inode
-        || metadata.size() != expected.size_bytes
-        || modified_ns != expected.modified_ns
+    let actual = source_stamp(&metadata)?;
+    if actual.device != expected.device
+        || actual.inode != expected.inode
+        || actual.size_bytes != expected.size_bytes
+        || actual.modified_ns != expected.modified_ns
+        || actual.changed_ns != expected.changed_ns
     {
         return Err(ClipError::Rejected(
             "MCAP input changed during clip export; refusing to publish the clip".into(),
@@ -185,6 +224,7 @@ fn write_clip(
     source_generation: u64,
     cancel: &Arc<AtomicBool>,
     identity: &ClipInputIdentity,
+    stamp: &SourceStamp,
     metadata_records: &[Metadata],
     attachments: &[Attachment<'_>],
     device: (u32, u32),
@@ -362,18 +402,12 @@ fn write_clip(
     if cancel.load(Ordering::Acquire) {
         return Err(ClipError::Cancelled);
     }
-    verify_source_identity(input, identity)?;
+    verify_source_identity(input, stamp)?;
     fs::hard_link(temporary, output).map_err(rejected)?;
     let output_file_bytes = fs::metadata(output).map_err(rejected)?.len();
-    let parent = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    File::open(parent)
-        .and_then(|directory| directory.sync_all())
-        .map_err(rejected)?;
+    sync_directory(output).map_err(rejected)?;
     fs::remove_file(temporary).map_err(rejected)?;
-    if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
+    if let Err(error) = sync_directory(output) {
         return Err(rejected(error));
     }
     Ok(ClipReceipt {

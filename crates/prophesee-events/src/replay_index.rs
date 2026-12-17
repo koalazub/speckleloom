@@ -148,6 +148,28 @@ pub enum ReplayIndexError {
         #[source]
         source: std::io::Error,
     },
+    #[error("cannot sync replay index output directory: {source}")]
+    SyncDirectory {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot remove incomplete replay index {destination}: {source}")]
+    CleanupOutput {
+        destination: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("cannot sync replay index directory after cleanup: {source}")]
+    CleanupDirectory {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{primary}; cleanup failed: {cleanup}")]
+    CleanupFailed {
+        #[source]
+        primary: Box<ReplayIndexError>,
+        cleanup: Box<ReplayIndexError>,
+    },
     #[error("replay index is too short for its {minimum}-byte header ({bytes} bytes)")]
     TruncatedHeader { bytes: usize, minimum: usize },
     #[error("replay index magic does not match PCAPRIDX")]
@@ -345,6 +367,13 @@ pub fn build_replay_index(
             event_count: decoded.totals.event_count,
             trigger_count: decoded.totals.trigger_count,
             activity: &decoded.totals.activity,
+        },
+        || {
+            if source_identity(input)? != identity {
+                Err(ReplayIndexError::SourceChanged)
+            } else {
+                Ok(())
+            }
         },
     )?;
     Ok(ReplayIndexReport {
@@ -961,7 +990,48 @@ struct IndexFile<'a> {
     activity: &'a BTreeMap<u64, (u64, u64)>,
 }
 
-fn write_index_file(output: &Path, index: IndexFile<'_>) -> Result<(), ReplayIndexError> {
+fn replay_index_parent(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn sync_replay_index_directory(output: &Path) -> Result<(), ReplayIndexError> {
+    File::open(replay_index_parent(output))
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| ReplayIndexError::SyncDirectory { source })
+}
+
+fn cleanup_failed_output(output: &Path, primary: ReplayIndexError) -> ReplayIndexError {
+    let mut cleanup_error = match fs::remove_file(output) {
+        Ok(()) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(source) => Some(ReplayIndexError::CleanupOutput {
+            destination: output.to_path_buf(),
+            source,
+        }),
+    };
+    if cleanup_error.is_none()
+        && let Err(source) = File::open(replay_index_parent(output))
+            .and_then(|directory| directory.sync_all())
+    {
+        cleanup_error = Some(ReplayIndexError::CleanupDirectory { source });
+    }
+    match cleanup_error {
+        Some(cleanup) => ReplayIndexError::CleanupFailed {
+            primary: Box::new(primary),
+            cleanup: Box::new(cleanup),
+        },
+        None => primary,
+    }
+}
+
+fn write_index_file(
+    output: &Path,
+    index: IndexFile<'_>,
+    validate_source: impl FnOnce() -> Result<(), ReplayIndexError>,
+) -> Result<(), ReplayIndexError> {
     let entry_count = index
         .chunks
         .iter()
@@ -1039,13 +1109,6 @@ fn write_index_file(output: &Path, index: IndexFile<'_>) -> Result<(), ReplayInd
                 ReplayIndexError::CreateOutput { source }
             }
         })?;
-    let cleanup = |primary: ReplayIndexError| match fs::remove_file(output) {
-        Ok(()) => primary,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => primary,
-        Err(error) => ReplayIndexError::Detail {
-            message: format!("{primary}; cannot remove incomplete replay index: {error}"),
-        },
-    };
     let write_result = file
         .write_all(&header)
         .and_then(|()| file.write_all(&entries))
@@ -1060,17 +1123,16 @@ fn write_index_file(output: &Path, index: IndexFile<'_>) -> Result<(), ReplayInd
     };
     drop(file);
     if let Err(error) = write_result {
-        return Err(cleanup(error));
+        return Err(cleanup_failed_output(output, error));
     }
     if let Err(error) = sync_result {
-        return Err(cleanup(error));
+        return Err(cleanup_failed_output(output, error));
     }
-    let parent = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if let Err(source) = File::open(parent).and_then(|directory| directory.sync_all()) {
-        return Err(cleanup(ReplayIndexError::SyncOutput { source }));
+    if let Err(error) = validate_source() {
+        return Err(cleanup_failed_output(output, error));
+    }
+    if let Err(error) = sync_replay_index_directory(output) {
+        return Err(cleanup_failed_output(output, error));
     }
     Ok(())
 }
@@ -1679,8 +1741,35 @@ fn buffered_crc(
 
 #[cfg(test)]
 mod tests {
-    use super::{ACTIVITY_BIN_COUNT, activity_bins};
+    use super::{
+        ACTIVITY_BIN_COUNT, IndexFile, ReplayIndexError, activity_bins, cleanup_failed_output,
+        inspect_replay_index, source_identity, write_index_file,
+    };
     use std::collections::BTreeMap;
+    use std::fs;
+
+    fn empty_index<'a>(
+        source: super::SourceIdentity,
+        chunks: &'a [super::ChunkSummary],
+        channel_messages: &'a BTreeMap<u16, u64>,
+        activity: &'a BTreeMap<u64, (u64, u64)>,
+    ) -> IndexFile<'a> {
+        IndexFile {
+            source,
+            chunks,
+            channel_messages,
+            data_end_offset: 0,
+            declared_crc: 0,
+            calculated_crc: 0,
+            declared_crc_present: false,
+            sensor_start_us: 0,
+            sensor_end_us: 0,
+            message_count: 0,
+            event_count: 0,
+            trigger_count: 0,
+            activity,
+        }
+    }
 
     #[test]
     fn activity_bins_preserve_exact_counts_and_time_edges() {
@@ -1692,5 +1781,88 @@ mod tests {
         assert_eq!(off.iter().sum::<u64>(), 10);
         assert!(on[0] > 0);
         assert!(on[ACTIVITY_BIN_COUNT - 1] > 0);
+    }
+
+    #[test]
+    fn post_write_source_mutation_removes_index_and_syncs_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let source = scratch.path().join("source.mcap");
+        fs::write(&source, b"source-prefix").unwrap();
+        let identity = source_identity(&source).unwrap();
+        let output = scratch.path().join("source.idx");
+        let chunks = Vec::new();
+        let channel_messages = BTreeMap::new();
+        let activity = BTreeMap::new();
+        let index = empty_index(identity, &chunks, &channel_messages, &activity);
+        let error = write_index_file(&output, index, || {
+            let mut file = fs::OpenOptions::new().append(true).open(&source).unwrap();
+            std::io::Write::write_all(&mut file, b"-mutated").unwrap();
+            file.sync_all().unwrap();
+            if source_identity(&source)? != identity {
+                Err(ReplayIndexError::SourceChanged)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err();
+        assert!(matches!(error, ReplayIndexError::SourceChanged));
+        assert!(!output.exists());
+        let names = fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![std::ffi::OsString::from("source.mcap")]);
+
+        let valid_output = scratch.path().join("valid.idx");
+        let index = empty_index(identity, &chunks, &channel_messages, &activity);
+        write_index_file(&valid_output, index, || Ok(())).unwrap();
+        let bytes = fs::read(&valid_output).unwrap();
+        let summary = inspect_replay_index(&bytes).unwrap();
+        assert_eq!(summary.file_bytes, bytes.len() as u64);
+        assert_eq!(&bytes[..8], b"PCAPRIDX");
+    }
+
+    #[test]
+    fn replay_index_cleanup_failures_are_typed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory_output = scratch.path().join("occupied");
+        fs::create_dir(&directory_output).unwrap();
+        let primary = ReplayIndexError::WriteOutput {
+            source: std::io::Error::other("injected write failure"),
+        };
+        let error = cleanup_failed_output(&directory_output, primary);
+        match &error {
+            ReplayIndexError::CleanupFailed { primary, cleanup } => {
+                assert!(matches!(
+                    primary.as_ref(),
+                    ReplayIndexError::WriteOutput { .. }
+                ));
+                assert!(matches!(
+                    cleanup.as_ref(),
+                    ReplayIndexError::CleanupOutput { destination, .. }
+                        if destination == &directory_output
+                ));
+            }
+            other => panic!("unexpected cleanup error: {other}"),
+        }
+
+        let missing_parent = scratch.path().join("missing").join("source.idx");
+        let primary = ReplayIndexError::SyncDirectory {
+            source: std::io::Error::other("injected directory sync failure"),
+        };
+        let error = cleanup_failed_output(&missing_parent, primary);
+        match &error {
+            ReplayIndexError::CleanupFailed { primary, cleanup } => {
+                assert!(matches!(
+                    primary.as_ref(),
+                    ReplayIndexError::SyncDirectory { .. }
+                ));
+                assert!(matches!(
+                    cleanup.as_ref(),
+                    ReplayIndexError::CleanupDirectory { .. }
+                ));
+            }
+            other => panic!("unexpected cleanup error: {other}"),
+        }
     }
 }

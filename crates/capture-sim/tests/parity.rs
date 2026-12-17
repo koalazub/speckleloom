@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 use std::env;
-use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::MetadataExt;
@@ -16,8 +15,9 @@ use app_service_core::{
 use capture_sim::{
     AppendOpen, ArtifactViolation, ClipLimits, ClipMode, ClipRequest, FinalizationErrorKind,
     FinalizationExpectation, FinalizationOracle, FinalizationProtocol,
-    MCAP_COMPLETION_ATTACHMENT_NAME, MCAP_MAGIC, McapChannel, McapRecording, OutputHash,
-    PiezoSample, PiezoSpoolWriter, RECORDING_MARKER_CONTENT, REPLAY_INDEX_MAGIC,
+    MCAP_COMPLETION_ATTACHMENT_NAME, MCAP_MAGIC, McapChannel, McapRecording, PiezoSample,
+    PiezoSpoolWriter, RECORDING_MARKER_CONTENT,
+    REPLAY_INDEX_HEADER_BYTES as SIM_REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC,
     REPLAY_INDEX_VERSION, RawEvt3Recording, RrdArtifactWriter, RrdOpen, STAGED_RRD_OUTPUT_NAME,
     STAGED_RRD_RECOVERY_NAME, ScenarioId, ScenarioPlan, SettingsDocument, SettingsStore, SimSeed,
     StagedRrdPublication, StagedRrdState, StorageError, StorageLimits, Vfs, VfsPath,
@@ -44,7 +44,7 @@ use prophesee_events::replay_index::{
     REPLAY_INDEX_VERSION as PRODUCTION_INDEX_VERSION, ReplayIndexError, RrdOutput, RrdOutputError,
     build_replay_index, inspect_replay_index,
 };
-use sha2::{Digest, Sha256};
+
 
 mod protocol {
     pub use native_replay::replay_protocol::*;
@@ -162,15 +162,6 @@ fn real_write_new_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> 
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut output = String::with_capacity(64);
-    for byte in digest {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
 }
 
 fn production_device() -> NativeDeviceInfo {
@@ -1279,6 +1270,37 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem() {
     assert!(!mutated_output.exists());
     assert_no_partial_entries(tree.root());
 
+    let preserved_source = tree.resolve(&p("preserved-source.mcap"));
+    fs::copy(&source_path, &preserved_source).unwrap();
+    let preserved_output = tree.resolve(&p("preserved-output.mcap"));
+    fs::write(&preserved_output, b"known-good").unwrap();
+    let preserved_mutation = preserved_source.clone();
+    let preserved_flag = Arc::new(AtomicBool::new(false));
+    let error = replay_clip::export_clip(
+        &preserved_source,
+        &preserved_output,
+        0,
+        100,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        move |_| {
+            if !preserved_flag.swap(true, Ordering::AcqRel) {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(&preserved_mutation)
+                    .unwrap();
+                file.write_all(b"x").unwrap();
+                file.sync_all().unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    assert_eq!(fs::read(&preserved_output).unwrap(), b"known-good");
+    assert_no_partial_entries(tree.root());
+
     let source_bytes = encode_mcap_artifact(&[(McapChannel::Events, 100, b"source-events")]);
     let clip_bytes_sim = b"clip-payload-bytes";
     let mut vfs = fresh_vfs();
@@ -1389,6 +1411,7 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     assert_eq!(PRODUCTION_INDEX_MAGIC, REPLAY_INDEX_MAGIC);
     assert_eq!(PRODUCTION_INDEX_VERSION, REPLAY_INDEX_VERSION);
     assert_eq!(REPLAY_INDEX_HEADER_BYTES, 140);
+    assert_eq!(SIM_REPLAY_INDEX_HEADER_BYTES, 140);
     assert_eq!(production_summary.header.version, 3);
     assert_eq!(production_summary.header.header_bytes as usize, 140);
     assert_eq!(
@@ -1476,7 +1499,7 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     assert_eq!(
         check_parity_u64(
             "replay_index.version",
-            u64::from(simulated_summary.version),
+            u64::from(simulated_summary.header.version),
             u64::from(PRODUCTION_INDEX_VERSION)
         ),
         Ok(())
@@ -1491,16 +1514,35 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     );
     assert_eq!(
         check_parity_u64(
+            "replay_index.header_bytes",
+            u64::from(simulated_summary.header.header_bytes),
+            SIM_REPLAY_INDEX_HEADER_BYTES as u64
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
             "replay_index.source_size",
-            simulated_summary.source_size,
+            simulated_summary.header.source_size,
             source_bytes.len() as u64
         ),
         Ok(())
     );
-    assert_eq!(simulated_summary.payload_len, payload.len() as u64);
-    assert_eq!(simulated_summary.source_digest, receipt.identity.digest);
-    let digest = OutputHash::from_hex(&sha256_hex(&source_bytes)).unwrap();
-    assert_eq!(simulated_summary.source_digest, digest);
+    assert_eq!(
+        simulated_summary.header.entry_count,
+        payload.len().div_ceil(capture_sim::REPLAY_INDEX_ENTRY_BYTES) as u64
+    );
+    assert_eq!(
+        simulated_summary.header.entry_count,
+        receipt.summary.header.entry_count
+    );
+    assert_eq!(receipt.summary.file_bytes, virtual_index.len() as u64);
+    let production_from_sim = inspect_replay_index(&virtual_index).unwrap();
+    assert_eq!(production_from_sim.header.source_size, simulated_summary.header.source_size);
+    assert_eq!(production_from_sim.header.entry_count, simulated_summary.header.entry_count);
+    assert_eq!(production_from_sim.header.entries_crc, simulated_summary.header.entries_crc);
+    assert_eq!(production_from_sim.header.activity_crc, simulated_summary.header.activity_crc);
+    assert_eq!(production_from_sim.file_bytes, simulated_summary.file_bytes);
 
     let mutated_source = p("idx/mutated.mcap");
     vfs_write_durable(&mut vfs, &mutated_source, &source_bytes);

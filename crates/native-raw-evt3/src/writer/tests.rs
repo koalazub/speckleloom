@@ -301,3 +301,183 @@ fn prepared_writer_failure_and_unstarted_drop_remove_partial_container() {
     ));
     assert!(!invalid.exists());
 }
+
+struct RecordingSink {
+    file: File,
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RecordingSink {
+    fn record(&self, event: &'static str) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+impl EvidenceSink for RecordingSink {
+    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.record("write");
+        self.file.write_all(bytes)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.record("sync_all");
+        self.file.sync_all()
+    }
+
+    fn sync_directory(&mut self) -> io::Result<()> {
+        self.record("sync_directory");
+        Ok(())
+    }
+
+    fn truncate_tail(&mut self, bytes: u64) -> io::Result<()> {
+        self.record("truncate_tail");
+        let length = self.file.metadata()?.len().saturating_sub(bytes);
+        self.file.set_len(length)
+    }
+}
+
+#[test]
+fn create_and_finish_sync_file_content_before_parent_directory() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("ordered.evt3");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&events);
+    let writer = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), move |file| {
+        Box::new(RecordingSink {
+            file,
+            events: sink_events,
+        })
+    })
+    .unwrap();
+    writer
+        .admit_block(
+            super::HostReceipt {
+                unix_ns: 1_700_000_001_000_000_000,
+                monotonic_ns: 1_000_000,
+            },
+            &[0x11, 0x22],
+        )
+        .unwrap();
+    let receipt = writer.finish();
+    assert!(matches!(receipt.outcome, RawEvt3Outcome::Complete(_)));
+    assert_eq!(
+        events.lock().unwrap().clone(),
+        vec![
+            "write",
+            "sync_all",
+            "sync_directory",
+            "write",
+            "sync_all",
+            "write",
+            "sync_all",
+            "sync_directory",
+        ]
+    );
+    assert!(path.is_file());
+    assert!(crate::RecoveredRecording::read(&path).is_ok());
+}
+
+struct FailingDirectorySink {
+    file: File,
+    directory_calls: usize,
+    fail_on_directory_call: usize,
+}
+
+impl EvidenceSink for FailingDirectorySink {
+    fn write_record(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.file.write_all(bytes)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+
+    fn sync_directory(&mut self) -> io::Result<()> {
+        self.directory_calls += 1;
+        if self.directory_calls == self.fail_on_directory_call {
+            return Err(io::Error::other(
+                "injected directory sync failure for the raw container sink",
+            ));
+        }
+        Ok(())
+    }
+
+    fn truncate_tail(&mut self, bytes: u64) -> io::Result<()> {
+        let length = self.file.metadata()?.len().saturating_sub(bytes);
+        self.file.set_len(length)
+    }
+}
+
+#[test]
+fn startup_directory_sync_failure_removes_partial_container() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("startup-directory-failure.evt3");
+    let error = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), |file| {
+        Box::new(FailingDirectorySink {
+            file,
+            directory_calls: 0,
+            fail_on_directory_call: 1,
+        })
+    })
+    .err()
+    .expect("startup directory sync failure must fail create");
+    assert!(
+        matches!(
+            &error,
+            crate::RawEvt3Error::Io(source)
+                if source.to_string().contains("injected directory sync failure")
+        ),
+        "{error}"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn finalization_directory_sync_failure_latches_incomplete_without_completion_marker() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("final-directory-failure.evt3");
+    let writer = create_with_sink_factory(&path, spec(), RawEvt3PoolConfig::default(), |file| {
+        Box::new(FailingDirectorySink {
+            file,
+            directory_calls: 0,
+            fail_on_directory_call: 2,
+        })
+    })
+    .unwrap();
+    writer
+        .admit_block(
+            super::HostReceipt {
+                unix_ns: 1_700_000_001_000_000_000,
+                monotonic_ns: 1_000_000,
+            },
+            &[0x11, 0x22],
+        )
+        .unwrap();
+    let receipt = writer.finish();
+    match receipt.outcome {
+        RawEvt3Outcome::Incomplete(crate::IncompleteReason::SinkFailure {
+            operation,
+            message,
+        }) => {
+            assert_eq!(operation, "sync_directory");
+            assert!(message.contains("injected directory sync failure"));
+        }
+        other => panic!("unexpected finalization outcome: {other:?}"),
+    }
+    let recovered = crate::RecoveredRecording::read(&path).unwrap();
+    assert_eq!(recovered.blocks.len(), 1);
+    assert!(matches!(
+        recovered.outcome,
+        crate::RecoveryOutcome::Incomplete(crate::RecoveryIssue::MissingCompletion)
+    ));
+}
+
+#[test]
+fn prepare_syncs_parent_directory_and_drop_cleanup_removes_container() {
+    let directory = TestDirectory::new();
+    let path = directory.path().join("prepared-sync.evt3");
+    let prepared = RawEvt3Writer::prepare(&path, spec(), RawEvt3PoolConfig::default()).unwrap();
+    assert!(path.is_file());
+    drop(prepared);
+    assert!(!path.exists());
+}
