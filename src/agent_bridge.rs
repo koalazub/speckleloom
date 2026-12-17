@@ -8,6 +8,7 @@ pub(crate) use service::{AgentBridge, BridgeWorkerFault, socket_path_from_env};
 use crate::capture_protocol::{
     HotPixelBaselineReport, HotPixelProfileState, configuration::Evk4DeviceCapabilities, wire,
 };
+use app_service_core::bridge::BridgeReadTool;
 use crate::process_supervisor::{
     CompletionReason, HotPixelBaselineCancellationReason, HotPixelBaselineLifecycle,
     HotPixelCalibrationInvalidationReason, HotPixelCalibrationStatus,
@@ -1021,6 +1022,39 @@ pub enum BridgeTool {
     RecentDiagnostics,
     Replay,
     HotPixel,
+}
+
+impl BridgeTool {
+    pub(crate) const fn from_core(tool: BridgeReadTool) -> Self {
+        match tool {
+            BridgeReadTool::Snapshot => Self::Snapshot,
+            BridgeReadTool::Acquisition => Self::Acquisition,
+            BridgeReadTool::Recording => Self::Recording,
+            BridgeReadTool::Preview => Self::Preview,
+            BridgeReadTool::Piezo => Self::Piezo,
+            BridgeReadTool::Discovery => Self::Discovery,
+            BridgeReadTool::Configuration => Self::Configuration,
+            BridgeReadTool::RecentDiagnostics => Self::RecentDiagnostics,
+            BridgeReadTool::Replay => Self::Replay,
+            BridgeReadTool::HotPixel => Self::HotPixel,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn to_core(self) -> BridgeReadTool {
+        match self {
+            Self::Snapshot => BridgeReadTool::Snapshot,
+            Self::Acquisition => BridgeReadTool::Acquisition,
+            Self::Recording => BridgeReadTool::Recording,
+            Self::Preview => BridgeReadTool::Preview,
+            Self::Piezo => BridgeReadTool::Piezo,
+            Self::Discovery => BridgeReadTool::Discovery,
+            Self::Configuration => BridgeReadTool::Configuration,
+            Self::RecentDiagnostics => BridgeReadTool::RecentDiagnostics,
+            Self::Replay => BridgeReadTool::Replay,
+            Self::HotPixel => BridgeReadTool::HotPixel,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2251,6 +2285,34 @@ mod tests {
                 reason: BridgeHotPixelCalibrationUnavailableReason::NoBaseline
             }
         ));
+    }
+
+    #[test]
+    fn bridge_tool_mapping_covers_every_core_read_tool() {
+        let expected = [
+            (BridgeReadTool::Snapshot, "Snapshot"),
+            (BridgeReadTool::Acquisition, "Acquisition"),
+            (BridgeReadTool::Recording, "Recording"),
+            (BridgeReadTool::Preview, "Preview"),
+            (BridgeReadTool::Piezo, "Piezo"),
+            (BridgeReadTool::Discovery, "Discovery"),
+            (BridgeReadTool::Configuration, "Configuration"),
+            (BridgeReadTool::RecentDiagnostics, "RecentDiagnostics"),
+            (BridgeReadTool::Replay, "Replay"),
+            (BridgeReadTool::HotPixel, "HotPixel"),
+        ];
+        for (core, encoded) in expected {
+            let wire = BridgeTool::from_core(core);
+            assert_eq!(wire.to_core(), core);
+            assert_eq!(
+                serde_json::to_value(wire).expect("wire tool value"),
+                serde_json::json!(encoded)
+            );
+        }
+        assert_eq!(
+            expected.len(),
+            app_service_core::bridge::BridgeReadTool::ALL.len()
+        );
     }
 
     #[test]

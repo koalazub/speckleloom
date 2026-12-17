@@ -1,6 +1,6 @@
 use super::{BridgeCommand, BridgeCommandOutcome};
-use app_service_core::ServiceCommand;
 use app_service_core::bridge::{BoundedCommandQueue, BridgeQueuePolicy};
+use app_service_core::{CommandSource, ServiceCommand};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -101,17 +101,22 @@ impl BridgeCommandQueue {
     }
 
     pub(crate) fn enqueue(&self, command: BridgeCommand) -> Receiver<BridgeCommandOutcome> {
+        self.enqueue_with_source(ServiceCommand::from(command), CommandSource::Voice)
+    }
+
+    pub(crate) fn enqueue_with_source(
+        &self,
+        command: ServiceCommand,
+        source: CommandSource,
+    ) -> Receiver<BridgeCommandOutcome> {
         let (responder, receiver) = mpsc::channel();
         let (rejected, wakers) = {
             let mut state = lock_command_queue(&self.inner);
-            match state
-                .queue
-                .enqueue(command.into(), app_service_core::CommandSource::Mcp, None)
-            {
+            match state.queue.enqueue(command, source, None) {
                 Err(rejection) => (
                     Some((
                         PendingBridgeCommand { responder },
-                        command,
+                        BridgeCommand::from_core(command),
                         rejection.message().to_owned(),
                     )),
                     Vec::new(),
@@ -355,14 +360,7 @@ mod tests {
                     destination: None,
                 })
             );
-            receivers.push(production.enqueue(match command {
-                ServiceCommand::PausePreview => BridgeCommand::PausePreview,
-                ServiceCommand::ResumePreview => BridgeCommand::ResumePreview,
-                ServiceCommand::StartRerunStream => BridgeCommand::StartRerunStream,
-                ServiceCommand::StopRerunStream => BridgeCommand::StopRerunStream,
-                ServiceCommand::StartRecording => BridgeCommand::StartRecording,
-                ServiceCommand::StopRecording => BridgeCommand::StopRecording,
-            }));
+            receivers.push(production.enqueue_with_source(command, CommandSource::Mcp));
         }
         for _ in 0..(policy.capacity() - order.len()) {
             core_queue
@@ -400,5 +398,40 @@ mod tests {
         let closed_rejected = production.enqueue(BridgeCommand::PausePreview);
         let outcome = closed_rejected.recv().expect("closed queue reject");
         assert_eq!(outcome.message, QueueRejection::Closed.message());
+    }
+
+    #[test]
+    fn voice_and_mcp_enqueue_shared_core_commands_and_closed_queue_rejects() {
+        use app_service_core::bridge::VoiceIntent;
+        let queue = BridgeCommandQueue::new();
+        let voice = queue.enqueue(BridgeCommand::from_core(
+            VoiceIntent::StartRecording.bridge_command(),
+        ));
+        let mcp = queue.enqueue_with_source(
+            VoiceIntent::PausePreview.bridge_command(),
+            CommandSource::Mcp,
+        );
+        let first = queue.take_next().expect("voice command");
+        assert_eq!(first.command, BridgeCommand::StartRecording);
+        first.complete(true, "started".to_owned());
+        let voice_outcome = voice.recv().expect("voice outcome");
+        assert!(voice_outcome.accepted);
+        assert_eq!(voice_outcome.command, BridgeCommand::StartRecording);
+        let second = queue.take_next().expect("mcp command");
+        assert_eq!(second.command, BridgeCommand::PausePreview);
+        second.complete(false, "denied".to_owned());
+        let mcp_outcome = mcp.recv().expect("mcp outcome");
+        assert!(!mcp_outcome.accepted);
+        assert_eq!(mcp_outcome.command, BridgeCommand::PausePreview);
+        assert_eq!(mcp_outcome.message, "denied");
+        queue.close();
+        let rejected = queue.enqueue(BridgeCommand::StopRecording);
+        let closed_outcome = rejected.recv().expect("closed queue rejection");
+        assert!(!closed_outcome.accepted);
+        assert_eq!(
+            closed_outcome.message,
+            app_service_core::bridge::QueueRejection::Closed.message()
+        );
+        assert_eq!(closed_outcome.command, BridgeCommand::StopRecording);
     }
 }

@@ -5,6 +5,7 @@ use super::{
     PaintEvidence, bridge_bench,
 };
 use crate::process_supervisor::Supervisor;
+use app_service_core::{CommandSource, ServiceCommand};
 use std::{
     fmt,
     io::{self, Read, Write},
@@ -886,7 +887,8 @@ fn handle_connection(
                 }
             }
             BridgeMessage::Command { id, command } => {
-                let receiver = commands.enqueue(command);
+                let receiver = commands
+                    .enqueue_with_source(ServiceCommand::from(command), CommandSource::Mcp);
                 let outcome = match receiver.recv_timeout(BRIDGE_COMMAND_TIMEOUT) {
                     Ok(outcome) => outcome,
                     Err(mpsc::RecvTimeoutError::Timeout) => BridgeCommandOutcome {

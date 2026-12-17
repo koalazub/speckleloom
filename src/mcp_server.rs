@@ -1,20 +1,22 @@
 mod bridge_protocol;
-mod catalog;
 
 use crate::agent_bridge::{BridgeCommand, BridgeMessage, BridgeTool, socket_path_from_env};
+use app_service_core::ServiceCommand;
+use app_service_core::bridge::{
+    BridgeIntentError, BridgeReadTool, BridgeToolCall, BridgeToolKind,
+};
 use bridge_protocol::{
     BridgeCommandReply, BridgeError, command_reply, decode_command_response, decode_response,
     decode_tool_response, encode_request, frame_header, response_payload_len, section_value,
 };
-use catalog::{McpPromptKind, McpResourceKind, McpToolKind, SERVER_INSTRUCTIONS, tool_definition};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, GetPromptRequestParams,
-        GetPromptResponse, GetPromptResult, Implementation, ListPromptsResult, ListResourcesResult,
-        ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage, ReadResourceRequestParams,
-        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, Role,
-        ServerCapabilities, ServerConfig, Tool,
+        GetPromptResponse, GetPromptResult, Implementation, JsonObject, ListPromptsResult,
+        ListResourcesResult, ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage,
+        ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+        ResourceContents, Role, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -32,6 +34,149 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(crate) const MCP_SERVER_FLAG: &str = "--mcp-server";
 const BRIDGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_INSTRUCTIONS: &str = "Prophesee Capture MCP server backed by the running app supervisor state. Always check the stale flag and generation timestamps first and treat stale values as last-known. Piezo values are uncalibrated pin millivolts on the piezo device clock, not sensor aligned, and never calibrated force or contact timing. Configuration may be shadow state, which is not hardware readback. A recording stop is finalized only after flush, MCAP finalization, sync and close complete. Hardware-affecting operations go through supervisor gates in the app; this server never opens hardware and never writes files. Null means unknown and is never a fabricated zero.";
+
+fn empty_input_schema() -> Arc<JsonObject> {
+    let mut schema = JsonObject::new();
+    schema.insert("type".to_string(), Value::String("object".to_string()));
+    schema.insert("properties".to_string(), Value::Object(JsonObject::new()));
+    schema.insert("additionalProperties".to_string(), Value::Bool(false));
+    Arc::new(schema)
+}
+
+fn tool_definition(kind: BridgeToolKind) -> Tool {
+    let mut annotations = ToolAnnotations::new()
+        .read_only(kind.read_only())
+        .open_world(false);
+    if kind.read_only() {
+        annotations = annotations.destructive(false).idempotent(true);
+    }
+    Tool::new(kind.name(), kind.description(), empty_input_schema()).with_annotations(annotations)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpResourceKind {
+    Snapshot,
+    AcquisitionDiagnostics,
+    RecordingDiagnostics,
+    PiezoLatest,
+    Preview,
+}
+
+impl McpResourceKind {
+    const ALL: [Self; 5] = [
+        Self::Snapshot,
+        Self::AcquisitionDiagnostics,
+        Self::RecordingDiagnostics,
+        Self::PiezoLatest,
+        Self::Preview,
+    ];
+
+    fn from_uri(uri: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.uri() == uri)
+    }
+
+    fn uri(self) -> &'static str {
+        match self {
+            Self::Snapshot => "prophesee://snapshot",
+            Self::AcquisitionDiagnostics => "prophesee://diagnostics/acquisition",
+            Self::RecordingDiagnostics => "prophesee://diagnostics/recording",
+            Self::PiezoLatest => "prophesee://piezo/latest",
+            Self::Preview => "prophesee://preview",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::AcquisitionDiagnostics => "acquisition_diagnostics",
+            Self::RecordingDiagnostics => "recording_diagnostics",
+            Self::PiezoLatest => "piezo_latest",
+            Self::Preview => "preview",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Snapshot => {
+                "Full snapshot envelope with staleness metadata; check the stale flag before trusting any value."
+            }
+            Self::AcquisitionDiagnostics => "Acquisition diagnostics by device and health.",
+            Self::RecordingDiagnostics => {
+                "Recording diagnostics; finalized only after flush, MCAP finalization, sync and close complete."
+            }
+            Self::PiezoLatest => {
+                "Latest piezo sample: uncalibrated pin millivolts on the piezo device clock, not sensor aligned, not calibrated force or contact timing; null when absent."
+            }
+            Self::Preview => "Preview status including pause state and frame sequence.",
+        }
+    }
+
+    fn read_tool(self) -> BridgeReadTool {
+        match self {
+            Self::Snapshot => BridgeReadTool::Snapshot,
+            Self::AcquisitionDiagnostics => BridgeReadTool::Acquisition,
+            Self::RecordingDiagnostics => BridgeReadTool::Recording,
+            Self::PiezoLatest => BridgeReadTool::Piezo,
+            Self::Preview => BridgeReadTool::Preview,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpPromptKind {
+    TroubleshootNoEvents,
+    VerifyRecordingFinalized,
+    CheckPiezoStreaming,
+}
+
+impl McpPromptKind {
+    const ALL: [Self; 3] = [
+        Self::TroubleshootNoEvents,
+        Self::VerifyRecordingFinalized,
+        Self::CheckPiezoStreaming,
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::TroubleshootNoEvents => "troubleshoot_no_events",
+            Self::VerifyRecordingFinalized => "verify_recording_finalized",
+            Self::CheckPiezoStreaming => "check_piezo_streaming",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::TroubleshootNoEvents => {
+                "Diagnose why no camera events are arriving, starting with a staleness check."
+            }
+            Self::VerifyRecordingFinalized => {
+                "Verify that a stopped recording reached finalized semantics, starting with a staleness check."
+            }
+            Self::CheckPiezoStreaming => {
+                "Check whether the piezo stream is producing samples, starting with a staleness check."
+            }
+        }
+    }
+
+    fn body(self) -> &'static str {
+        match self {
+            Self::TroubleshootNoEvents => {
+                "Troubleshoot a possible no-events condition. First call get_app_snapshot and check its stale flag and generation timestamps against the current time; if stale is true, treat every value as last-known and say so before drawing conclusions. Then inspect get_acquisition_diagnostics and get_camera_discovery, preserving nulls as unknown rather than zero. Never treat MCP values as calibrated force or contact timing."
+            }
+            Self::VerifyRecordingFinalized => {
+                "Verify whether a recording actually finalized. First call get_app_snapshot and check its stale flag and generation timestamps against the current time; if stale is true, treat every value as last-known and re-check before concluding. Then call get_recording_status and only report finalized when the recording state says finalization completed after flush, MCAP finalization, sync and close; an accepted stop request alone is not finalized. Never treat MCP values as calibrated force or contact timing."
+            }
+            Self::CheckPiezoStreaming => {
+                "Check whether the piezo stream is producing samples. First call get_app_snapshot and check its stale flag and generation timestamps against the current time; if stale is true, treat every value as last-known and re-check before concluding. Then call get_piezo_latest repeatedly and compare piezo device-clock timestamps; null fields mean no sample is available, not zero. Piezo values are uncalibrated pin millivolts on the piezo device clock, not sensor aligned. Never treat MCP values as calibrated force or contact timing."
+            }
+        }
+    }
+}
 
 pub(crate) fn invocation_requests_server(args: &[OsString]) -> bool {
     args.iter().any(|arg| arg.to_str() == Some(MCP_SERVER_FLAG))
@@ -114,25 +259,33 @@ impl BridgeClient {
         decode(response, id)
     }
 
-    async fn request_tool(&self, tool: BridgeTool) -> Result<Value, BridgeError> {
+    async fn request_tool(&self, tool: BridgeReadTool) -> Result<Value, BridgeError> {
+        let wire_tool = BridgeTool::from_core(tool);
         let id = self.next_request_id();
-        let message = BridgeMessage::Request { id, tool };
+        let message = BridgeMessage::Request {
+            id,
+            tool: wire_tool,
+        };
         self.request(id, message, |response, request_id| {
             let envelope = decode_tool_response(response, request_id)?;
-            section_value(&envelope, tool)
+            section_value(&envelope, wire_tool)
         })
         .await
     }
 
     async fn request_command(
         &self,
-        command: BridgeCommand,
+        command: ServiceCommand,
     ) -> Result<BridgeCommandReply, BridgeError> {
+        let wire_command = BridgeCommand::from_core(command);
         let id = self.next_request_id();
-        let message = BridgeMessage::Command { id, command };
+        let message = BridgeMessage::Command {
+            id,
+            command: wire_command,
+        };
         let outcome = self
             .request(id, message, |response, request_id| {
-                decode_command_response(response, request_id, command)
+                decode_command_response(response, request_id, wire_command)
             })
             .await?;
         command_reply(outcome)
@@ -215,12 +368,12 @@ impl ServerHandler for PropheseeMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult::with_all_items(
-            McpToolKind::ALL.map(tool_definition).to_vec(),
+            BridgeToolKind::ALL.map(tool_definition).to_vec(),
         ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        McpToolKind::from_name(name).map(tool_definition)
+        BridgeToolKind::from_name(name).map(tool_definition)
     }
 
     async fn call_tool(
@@ -228,32 +381,40 @@ impl ServerHandler for PropheseeMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let kind = McpToolKind::from_name(&request.name).ok_or_else(|| {
-            McpError::new(
-                ErrorCode::METHOD_NOT_FOUND,
-                format!("unknown tool: {}", request.name),
-                None,
-            )
+        let call = BridgeToolCall::parse(&request.name, None).map_err(|error| {
+            let (code, message) = match error {
+                BridgeIntentError::UnknownTool => (
+                    ErrorCode::METHOD_NOT_FOUND,
+                    format!("unknown tool: {}", request.name),
+                ),
+                BridgeIntentError::UnexpectedDestination
+                | BridgeIntentError::InvalidDestination => {
+                    (ErrorCode::INVALID_PARAMS, error.to_string())
+                }
+            };
+            McpError::new(code, message, None)
         })?;
-        let result = match kind {
-            McpToolKind::Read(tool) => match self.bridge.request_tool(tool).await {
+        let result = match call {
+            BridgeToolCall::Read(tool) => match self.bridge.request_tool(tool).await {
                 Ok(section) => CallToolResult::structured(section),
                 Err(error) => CallToolResult::structured_error(
                     error.tool_error_value(self.bridge.socket_path()),
                 ),
             },
-            McpToolKind::Write(command) => match self.bridge.request_command(command).await {
-                Ok(reply) => {
-                    if reply.accepted {
-                        CallToolResult::structured(reply.structured)
-                    } else {
-                        CallToolResult::structured_error(reply.structured)
+            BridgeToolCall::Command { command, .. } => {
+                match self.bridge.request_command(command).await {
+                    Ok(reply) => {
+                        if reply.accepted {
+                            CallToolResult::structured(reply.structured)
+                        } else {
+                            CallToolResult::structured_error(reply.structured)
+                        }
                     }
+                    Err(error) => CallToolResult::structured_error(
+                        error.tool_error_value(self.bridge.socket_path()),
+                    ),
                 }
-                Err(error) => CallToolResult::structured_error(
-                    error.tool_error_value(self.bridge.socket_path()),
-                ),
-            },
+            }
         };
         Ok(result.into())
     }
@@ -286,7 +447,7 @@ impl ServerHandler for PropheseeMcpServer {
                 Some(json!({ "uri": uri })),
             )
         })?;
-        match self.bridge.request_tool(kind.bridge_tool()).await {
+        match self.bridge.request_tool(kind.read_tool()).await {
             Ok(section) => {
                 let text = serde_json::to_string(&section).map_err(|error| {
                     McpError::internal_error(format!("encode resource contents: {error}"), None)
@@ -338,8 +499,9 @@ impl ServerHandler for PropheseeMcpServer {
 #[cfg(test)]
 mod tests {
     use super::bridge_protocol::{frame_header, section_value};
-    use super::catalog::{McpPromptKind, McpResourceKind, McpToolKind};
     use super::*;
+    use app_service_core::ServiceCommand;
+    use app_service_core::bridge::{BridgeReadTool, BridgeToolKind};
     use crate::agent_bridge::{
         BridgeAcquisitionSnapshot, BridgeAppSnapshot, BridgeBenchSnapshot, BridgeCommandOutcome,
         BridgeConfigurationSnapshot, BridgeHotPixelCalibrationStatus,
@@ -467,6 +629,78 @@ mod tests {
         });
     }
 
+    fn spawn_closed_bridge(socket_path: PathBuf) {
+        let listener = UnixListener::bind(&socket_path).expect("bind closed fake bridge");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                std::thread::spawn(move || {
+                    handle_closed_connection(&mut stream);
+                });
+            }
+        });
+    }
+
+    fn handle_closed_connection(stream: &mut UnixStream) {
+        let mut header = [0_u8; 4];
+        if stream.read_exact(&mut header).is_err() {
+            return;
+        }
+        let len = u32::from_le_bytes(header) as usize;
+        let mut payload = vec![0_u8; len];
+        if stream.read_exact(&mut payload).is_err() {
+            return;
+        }
+        let Ok(message): Result<BridgeMessage, _> = serde_json::from_slice(&payload) else {
+            return;
+        };
+        let response = match message {
+            BridgeMessage::Request { id, .. } => BridgeMessage::Response {
+                id,
+                result: Box::new(Err("bridge closed".to_string())),
+            },
+            BridgeMessage::Command { id, command } => BridgeMessage::CommandResult {
+                id,
+                outcome: BridgeCommandOutcome {
+                    command,
+                    accepted: false,
+                    message: app_service_core::bridge::QueueRejection::Closed
+                        .message()
+                        .to_string(),
+                },
+            },
+            BridgeMessage::Response { id, .. } | BridgeMessage::CommandResult { id, .. } => {
+                BridgeMessage::Response {
+                    id,
+                    result: Box::new(Err("unexpected message direction".to_string())),
+                }
+            }
+        };
+        let Ok(bytes) = serde_json::to_vec(&response) else {
+            return;
+        };
+        let Ok(header) = frame_header(bytes.len()) else {
+            return;
+        };
+        let _ = stream.write_all(&header);
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+    }
+
+    fn tool_result_value(result: &rmcp::model::CallToolResult) -> Value {
+        if let Some(value) = &result.structured_content {
+            return value.clone();
+        }
+        let text = result.content[0]
+            .as_text()
+            .expect("tool result text content")
+            .text
+            .clone();
+        serde_json::from_str(&text).expect("tool result text is JSON")
+    }
+
     fn handle_fake_connection(stream: &mut UnixStream, envelope: &BridgeSnapshotEnvelope) {
         let mut header = [0_u8; 4];
         if stream.read_exact(&mut header).is_err() {
@@ -528,34 +762,48 @@ mod tests {
     }
 
     #[test]
-    fn tool_kinds_round_trip_unique_names_and_classify_read_versus_write() {
-        let mut names = BTreeSet::new();
-        for kind in McpToolKind::ALL {
-            let name = kind.name();
-            assert!(names.insert(name), "duplicate tool name {name}");
-            assert_eq!(McpToolKind::from_name(name), Some(kind));
+    fn tool_definitions_preserve_schema_annotations_and_core_descriptions() {
+        let expected_schema = json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false,
+        });
+        assert_eq!(
+            serde_json::to_value(empty_input_schema().as_ref()).expect("schema value"),
+            expected_schema
+        );
+        assert_eq!(BridgeToolKind::ALL.len(), 16);
+        for kind in BridgeToolKind::ALL {
+            let tool = tool_definition(kind);
+            assert_eq!(tool.name.to_string(), kind.name());
             let description = kind.description();
-            assert!(!description.is_empty());
-            assert_eq!(kind.read_only(), matches!(kind, McpToolKind::Read(_)));
-            if !kind.read_only() {
-                assert!(description.contains("supervisor gates"));
-                assert!(description.contains("never opens hardware"));
+            assert_eq!(tool.description.as_deref(), Some(description.as_str()));
+            assert_eq!(
+                serde_json::to_value(tool.input_schema.as_ref()).expect("tool schema value"),
+                expected_schema
+            );
+            let annotations = tool.annotations.as_ref().expect("tool annotations");
+            assert_eq!(annotations.read_only_hint, Some(kind.read_only()));
+            assert_eq!(annotations.open_world_hint, Some(false));
+            if kind.read_only() {
+                assert_eq!(annotations.destructive_hint, Some(false));
+                assert_eq!(annotations.idempotent_hint, Some(true));
+            } else {
+                assert_eq!(annotations.destructive_hint, None);
+                assert_eq!(annotations.idempotent_hint, None);
             }
         }
-        let piezo = McpToolKind::Read(BridgeTool::Piezo).description();
-        assert!(piezo.contains("uncalibrated pin millivolts"));
-        assert!(piezo.contains("not calibrated force or contact timing"));
-        let configuration = McpToolKind::Read(BridgeTool::Configuration).description();
-        assert!(configuration.contains("shadow values"));
-        assert!(configuration.contains("not hardware readback"));
-        let recording = McpToolKind::Read(BridgeTool::Recording).description();
-        assert!(recording.contains("finalized only after"));
-        assert!(recording.contains("flush"));
-        let stop_recording = McpToolKind::Write(BridgeCommand::StopRecording).description();
-        assert!(stop_recording.contains("finalized only after"));
-        assert!(stop_recording.contains("get_recording_status"));
-        assert_eq!(McpToolKind::ALL.len(), 16);
-        assert_eq!(McpToolKind::from_name("unknown"), None);
+        let handler = PropheseeMcpServer::new(BridgeClient::new(None));
+        for kind in BridgeToolKind::ALL {
+            assert_eq!(
+                rmcp::ServerHandler::get_tool(&handler, kind.name())
+                    .expect("known tool definition")
+                    .name
+                    .to_string(),
+                kind.name()
+            );
+        }
+        assert!(rmcp::ServerHandler::get_tool(&handler, "unknown").is_none());
     }
 
     #[test]
@@ -645,9 +893,9 @@ mod tests {
         let (client, server_handle) = serve_test_pair(handler).await;
 
         let tools = client.list_all_tools().await.expect("list tools");
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), BridgeToolKind::ALL.len());
         let tool_names: BTreeSet<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        for kind in McpToolKind::ALL {
+        for kind in BridgeToolKind::ALL {
             assert!(
                 tool_names.contains(kind.name()),
                 "missing tool {}",
@@ -655,25 +903,24 @@ mod tests {
             );
         }
 
-        let snapshot = client
-            .call_tool(CallToolRequestParams::new("get_app_snapshot"))
-            .await
-            .expect("call snapshot");
-        assert_eq!(snapshot.is_error, Some(false));
-        assert_eq!(
-            snapshot.structured_content,
-            Some(serde_json::to_value(&envelope).expect("envelope value"))
-        );
-
-        let piezo = client
-            .call_tool(CallToolRequestParams::new("get_piezo_latest"))
-            .await
-            .expect("call piezo");
-        assert_eq!(piezo.is_error, Some(false));
-        let piezo_value = piezo.structured_content.expect("piezo structured content");
-        assert_eq!(piezo_value["phase"], json!("Absent"));
-        assert_eq!(piezo_value["latest"], Value::Null);
-
+        for read_tool in BridgeReadTool::ALL {
+            let result = client
+                .call_tool(CallToolRequestParams::new(read_tool.name()))
+                .await
+                .expect("read tool call");
+            assert_eq!(result.is_error, Some(false), "{}", read_tool.name());
+            let expected = section_value(&envelope, BridgeTool::from_core(read_tool))
+                .expect("expected read tool section");
+            assert_eq!(
+                tool_result_value(&result),
+                expected,
+                "{}",
+                read_tool.name()
+            );
+            if read_tool == BridgeReadTool::Snapshot {
+                assert_eq!(tool_result_value(&result)["stale"], json!(true));
+            }
+        }
         let discovery = client
             .call_tool(CallToolRequestParams::new("get_camera_discovery"))
             .await
@@ -689,33 +936,24 @@ mod tests {
             serde_json::from_str(&discovery_text).expect("discovery text is JSON");
         assert_eq!(discovery_parsed, Value::Null);
 
-        let configuration = client
-            .call_tool(CallToolRequestParams::new("get_device_configuration"))
-            .await
-            .expect("call configuration");
-        assert_eq!(configuration.is_error, Some(false));
-        let configuration_value = configuration
-            .structured_content
-            .expect("configuration structured content");
-        assert_eq!(
-            configuration_value["current_origin"],
-            json!("ApplicationShadow")
-        );
-
-        let expected_outcome = BridgeCommandOutcome {
-            command: BridgeCommand::StopRecording,
-            accepted: true,
-            message: OUTCOME_MESSAGE.to_string(),
-        };
-        let stop = client
-            .call_tool(CallToolRequestParams::new("stop_recording"))
-            .await
-            .expect("call stop recording");
-        assert_eq!(stop.is_error, Some(false));
-        assert_eq!(
-            stop.structured_content,
-            Some(serde_json::to_value(&expected_outcome).expect("outcome value"))
-        );
+        for command in ServiceCommand::ALL {
+            let result = client
+                .call_tool(CallToolRequestParams::new(command.tool_name()))
+                .await
+                .expect("write tool call");
+            assert_eq!(result.is_error, Some(false), "{}", command.tool_name());
+            let expected = BridgeCommandOutcome {
+                command: BridgeCommand::from_core(command),
+                accepted: true,
+                message: OUTCOME_MESSAGE.to_string(),
+            };
+            assert_eq!(
+                result.structured_content,
+                Some(serde_json::to_value(&expected).expect("outcome value")),
+                "{}",
+                command.tool_name()
+            );
+        }
 
         let resources = client.list_all_resources().await.expect("list resources");
         assert_eq!(resources.len(), 5);
@@ -770,9 +1008,10 @@ mod tests {
         let (client, server_handle) = serve_test_pair(handler).await;
 
         let tools = client.list_all_tools().await.expect("list tools");
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), BridgeToolKind::ALL.len());
 
-        for name in ["get_app_snapshot", "get_piezo_latest", "pause_preview"] {
+        for kind in BridgeToolKind::ALL {
+            let name = kind.name();
             let result = client
                 .call_tool(CallToolRequestParams::new(name))
                 .await
@@ -788,6 +1027,134 @@ mod tests {
                 structured["socket_path"],
                 json!(missing_path.display().to_string()),
                 "{name}"
+            );
+        }
+
+        shutdown_test_pair(client, server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_and_malformed_arguments_keep_protocol_errors_and_routing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("bridge.sock");
+        let envelope = canned_envelope();
+        spawn_fake_bridge(socket_path.clone(), envelope.clone());
+        let handler = PropheseeMcpServer::new(BridgeClient::new(Some(socket_path)));
+        let (client, server_handle) = serve_test_pair(handler).await;
+
+        for name in ["unknown_tool", "get_app_snapshot ", "start", ""] {
+            let error = client
+                .call_tool(CallToolRequestParams::new(name))
+                .await
+                .expect_err("unknown tool rejected");
+            match error {
+                rmcp::service::ServiceError::McpError(error) => {
+                    assert_eq!(error.code, ErrorCode::METHOD_NOT_FOUND);
+                    assert_eq!(error.message.to_string(), format!("unknown tool: {name}"));
+                    assert_eq!(error.data, None);
+                }
+                other => panic!("expected MCP error, got {other:?}"),
+            }
+        }
+
+        let malformed_arguments_value = json!({
+            "destination": "trial",
+            "unexpected": [1, 2],
+        });
+        let malformed_arguments = malformed_arguments_value
+            .as_object()
+            .expect("argument object")
+            .clone();
+        let read_result = client
+            .call_tool(
+                CallToolRequestParams::new("get_app_snapshot")
+                    .with_arguments(malformed_arguments.clone()),
+            )
+            .await
+            .expect("read tool call");
+        assert_eq!(read_result.is_error, Some(false));
+        assert_eq!(
+            tool_result_value(&read_result),
+            serde_json::to_value(&envelope).expect("envelope value")
+        );
+
+        let write_result = client
+            .call_tool(
+                CallToolRequestParams::new("stop_recording").with_arguments(malformed_arguments),
+            )
+            .await
+            .expect("write tool call");
+        assert_eq!(write_result.is_error, Some(false));
+        let outcome = write_result
+            .structured_content
+            .expect("structured command outcome");
+        assert_eq!(outcome["command"], json!("StopRecording"));
+        assert_eq!(outcome["accepted"], json!(true));
+
+        shutdown_test_pair(client, server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn stale_bridge_envelope_preserves_stale_flag_and_generation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("bridge.sock");
+        let envelope = canned_envelope();
+        assert!(envelope.stale);
+        spawn_fake_bridge(socket_path.clone(), envelope);
+        let handler = PropheseeMcpServer::new(BridgeClient::new(Some(socket_path)));
+        let (client, server_handle) = serve_test_pair(handler).await;
+
+        let snapshot = client
+            .call_tool(CallToolRequestParams::new("get_app_snapshot"))
+            .await
+            .expect("snapshot tool call");
+        assert_eq!(snapshot.is_error, Some(false));
+        let value = tool_result_value(&snapshot);
+        assert_eq!(value["stale"], json!(true));
+        assert_eq!(value["bridge_sequence"], json!(1));
+        assert_eq!(value["session_generation"], json!(11));
+
+        shutdown_test_pair(client, server_handle).await;
+    }
+
+    #[tokio::test]
+    async fn closed_bridge_preserves_typed_error_shapes_for_every_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("bridge.sock");
+        spawn_closed_bridge(socket_path.clone());
+        let handler = PropheseeMcpServer::new(BridgeClient::new(Some(socket_path.clone())));
+        let (client, server_handle) = serve_test_pair(handler).await;
+
+        for read_tool in BridgeReadTool::ALL {
+            let result = client
+                .call_tool(CallToolRequestParams::new(read_tool.name()))
+                .await
+                .expect("read tool call");
+            assert_eq!(result.is_error, Some(true), "{}", read_tool.name());
+            let structured = result.structured_content.expect("structured error");
+            assert_eq!(structured["error_kind"], json!("bridge_reported_error"));
+            assert_eq!(structured["message"], json!("bridge closed"));
+            assert_eq!(
+                structured["socket_path"],
+                json!(socket_path.display().to_string())
+            );
+        }
+        for command in ServiceCommand::ALL {
+            let result = client
+                .call_tool(CallToolRequestParams::new(command.tool_name()))
+                .await
+                .expect("write tool call");
+            assert_eq!(result.is_error, Some(true), "{}", command.tool_name());
+            let expected = BridgeCommandOutcome {
+                command: BridgeCommand::from_core(command),
+                accepted: false,
+                message: app_service_core::bridge::QueueRejection::Closed
+                    .message()
+                    .to_string(),
+            };
+            assert_eq!(
+                result.structured_content,
+                Some(serde_json::to_value(&expected).expect("closed outcome value"))
             );
         }
 

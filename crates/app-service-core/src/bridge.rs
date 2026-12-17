@@ -108,6 +108,238 @@ pub fn bounded_display_transcript(transcript: &str) -> String {
         .collect()
 }
 
+const WRITE_TOOL_SUFFIX: &str = " Routes through the in-app supervisor gates; this server never opens hardware, writes files, or bypasses interlocks, and returns the supervisor outcome verbatim.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BridgeReadTool {
+    Snapshot,
+    Acquisition,
+    Recording,
+    Preview,
+    Piezo,
+    Discovery,
+    Configuration,
+    RecentDiagnostics,
+    Replay,
+    HotPixel,
+}
+
+impl BridgeReadTool {
+    pub const ALL: [Self; 10] = [
+        Self::Snapshot,
+        Self::Acquisition,
+        Self::Recording,
+        Self::Preview,
+        Self::Piezo,
+        Self::Discovery,
+        Self::Configuration,
+        Self::RecentDiagnostics,
+        Self::Replay,
+        Self::HotPixel,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Snapshot => "get_app_snapshot",
+            Self::Acquisition => "get_acquisition_diagnostics",
+            Self::Recording => "get_recording_status",
+            Self::Preview => "get_preview_status",
+            Self::Piezo => "get_piezo_latest",
+            Self::Discovery => "get_camera_discovery",
+            Self::Configuration => "get_device_configuration",
+            Self::RecentDiagnostics => "get_recent_diagnostics",
+            Self::Replay => "get_replay_status",
+            Self::HotPixel => "get_hot_pixel_status",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.name() == name)
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Snapshot => {
+                "Full application snapshot envelope including generation and staleness metadata and every section; nulls are preserved and unknown values are never fabricated as zero."
+            }
+            Self::Acquisition => {
+                "Acquisition diagnostics grouped by device identity and health, with units in field names; null means unknown."
+            }
+            Self::Recording => {
+                "Recording state and health. A recording is finalized only after flush, MCAP finalization, sync and close complete; an accepted stop request is not yet finalized."
+            }
+            Self::Preview => {
+                "Preview state including pause state and latest frame sequence."
+            }
+            Self::Piezo => {
+                "Latest piezo/contact sample as uncalibrated pin millivolts on the piezo device clock, not sensor aligned and not calibrated force or contact timing; null when no sample is available."
+            }
+            Self::Discovery => {
+                "Cached camera discovery results only; this tool never opens hardware to search for cameras."
+            }
+            Self::Configuration => {
+                "Device configuration with its origin; shadow values are locally retained state and are not hardware readback, and nulls mean unknown."
+            }
+            Self::RecentDiagnostics => {
+                "Most recent typed diagnostics grouped by device, acquisition health, recording, preview and visualization."
+            }
+            Self::Replay => {
+                "Replay and Rerun stream state for derived views; the MCAP event record remains authoritative."
+            }
+            Self::HotPixel => "Hot-pixel detection and mask status.",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BridgeToolKind {
+    Read(BridgeReadTool),
+    Write(ServiceCommand),
+}
+
+impl BridgeToolKind {
+    pub const ALL: [Self; 16] = [
+        Self::Read(BridgeReadTool::Snapshot),
+        Self::Read(BridgeReadTool::Acquisition),
+        Self::Read(BridgeReadTool::Recording),
+        Self::Read(BridgeReadTool::Preview),
+        Self::Read(BridgeReadTool::Piezo),
+        Self::Read(BridgeReadTool::Discovery),
+        Self::Read(BridgeReadTool::Configuration),
+        Self::Read(BridgeReadTool::RecentDiagnostics),
+        Self::Read(BridgeReadTool::Replay),
+        Self::Read(BridgeReadTool::HotPixel),
+        Self::Write(ServiceCommand::PausePreview),
+        Self::Write(ServiceCommand::ResumePreview),
+        Self::Write(ServiceCommand::StartRerunStream),
+        Self::Write(ServiceCommand::StopRerunStream),
+        Self::Write(ServiceCommand::StartRecording),
+        Self::Write(ServiceCommand::StopRecording),
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read(tool) => tool.name(),
+            Self::Write(command) => command.tool_name(),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        if let Some(command) = ServiceCommand::from_tool_name(name) {
+            return Some(Self::Write(command));
+        }
+        BridgeReadTool::from_name(name).map(Self::Read)
+    }
+
+    pub const fn read_only(self) -> bool {
+        matches!(self, Self::Read(_))
+    }
+
+    pub const fn read_tool(self) -> Option<BridgeReadTool> {
+        match self {
+            Self::Read(tool) => Some(tool),
+            Self::Write(_) => None,
+        }
+    }
+
+    pub const fn command(self) -> Option<ServiceCommand> {
+        match self {
+            Self::Read(_) => None,
+            Self::Write(command) => Some(command),
+        }
+    }
+
+    const fn base_description(self) -> &'static str {
+        match self {
+            Self::Read(tool) => tool.description(),
+            Self::Write(ServiceCommand::PausePreview) => {
+                "Pause live preview rendering without stopping acquisition or recording."
+            }
+            Self::Write(ServiceCommand::ResumePreview) => {
+                "Resume live preview rendering after pause_preview."
+            }
+            Self::Write(ServiceCommand::StartRerunStream) => {
+                "Start the derived Rerun stream view."
+            }
+            Self::Write(ServiceCommand::StopRerunStream) => {
+                "Stop the derived Rerun stream view."
+            }
+            Self::Write(ServiceCommand::StartRecording) => {
+                "Start recording through the supervisor recording gate."
+            }
+            Self::Write(ServiceCommand::StopRecording) => {
+                "Request recording stop; the recording is finalized only after flush, MCAP finalization, sync and close complete, as reported by get_recording_status."
+            }
+        }
+    }
+
+    pub fn description(self) -> String {
+        let base = self.base_description();
+        if self.read_only() {
+            base.to_string()
+        } else {
+            format!("{base}{WRITE_TOOL_SUFFIX}")
+        }
+    }
+
+    pub fn parse_call(
+        self,
+        destination: Option<&str>,
+    ) -> Result<BridgeToolCall, BridgeIntentError> {
+        match self {
+            Self::Read(tool) => {
+                if destination.is_some() {
+                    return Err(BridgeIntentError::UnexpectedDestination);
+                }
+                Ok(BridgeToolCall::Read(tool))
+            }
+            Self::Write(ServiceCommand::StartRecording) => {
+                let parsed_destination = match destination {
+                    Some(value) => match RecordingDestination::new(value) {
+                        Ok(valid_destination) => Some(valid_destination),
+                        Err(_) => return Err(BridgeIntentError::InvalidDestination),
+                    },
+                    None => None,
+                };
+                Ok(BridgeToolCall::Command {
+                    command: ServiceCommand::StartRecording,
+                    destination: parsed_destination,
+                })
+            }
+            Self::Write(command) => {
+                if destination.is_some() {
+                    return Err(BridgeIntentError::UnexpectedDestination);
+                }
+                Ok(BridgeToolCall::Command {
+                    command,
+                    destination: None,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BridgeToolCall {
+    Read(BridgeReadTool),
+    Command {
+        command: ServiceCommand,
+        destination: Option<RecordingDestination>,
+    },
+}
+
+impl BridgeToolCall {
+    pub fn parse(tool: &str, destination: Option<&str>) -> Result<Self, BridgeIntentError> {
+        let kind = match tool {
+            "snapshot" | "get_snapshot" | "capture_snapshot" => {
+                BridgeToolKind::Read(BridgeReadTool::Snapshot)
+            }
+            name => BridgeToolKind::from_name(name).ok_or(BridgeIntentError::UnknownTool)?,
+        };
+        kind.parse_call(destination)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeIntentError {
     UnknownTool,
@@ -161,39 +393,15 @@ impl BridgeIntent {
         tool: &str,
         destination: Option<&str>,
     ) -> Result<Self, BridgeIntentError> {
-        match tool {
-            "snapshot" | "get_snapshot" | "capture_snapshot" => {
-                if destination.is_some() {
-                    return Err(BridgeIntentError::UnexpectedDestination);
-                }
-                Ok(Self::Snapshot)
-            }
-            name => {
-                let Some(command) = ServiceCommand::from_tool_name(name) else {
-                    return Err(BridgeIntentError::UnknownTool);
-                };
-                if command == ServiceCommand::StartRecording {
-                    let destination = match destination {
-                        Some(value) => match RecordingDestination::new(value) {
-                            Ok(destination) => Some(destination),
-                            Err(_) => return Err(BridgeIntentError::InvalidDestination),
-                        },
-                        None => None,
-                    };
-                    Ok(Self::Command {
-                        command,
-                        destination,
-                    })
-                } else {
-                    if destination.is_some() {
-                        return Err(BridgeIntentError::UnexpectedDestination);
-                    }
-                    Ok(Self::Command {
-                        command,
-                        destination: None,
-                    })
-                }
-            }
+        match BridgeToolCall::parse(tool, destination)? {
+            BridgeToolCall::Read(_) => Ok(Self::Snapshot),
+            BridgeToolCall::Command {
+                command,
+                destination: parsed_destination,
+            } => Ok(Self::Command {
+                command,
+                destination: parsed_destination,
+            }),
         }
     }
 }
@@ -337,8 +545,9 @@ impl BoundedCommandQueue {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundedCommandQueue, BridgeIntent, BridgeIntentError, BridgeQueuePolicy, QueueDecision,
-        QueueRejection, VoiceIntent, bounded_display_transcript, normalize_transcript,
+        BoundedCommandQueue, BridgeIntent, BridgeIntentError, BridgeQueuePolicy, BridgeReadTool,
+        BridgeToolCall, BridgeToolKind, QueueDecision, QueueRejection, VoiceIntent,
+        bounded_display_transcript, normalize_transcript,
     };
     use crate::command::{CommandSource, ServiceCommand};
 
@@ -472,6 +681,206 @@ mod tests {
             BridgeIntentError::UnknownTool.code(),
             BridgeIntentError::UnexpectedDestination.code()
         );
+    }
+
+    #[test]
+    fn bridge_tool_catalog_round_trips_every_tool_and_preserves_description_policy() {
+        let expected_names = [
+            "get_app_snapshot",
+            "get_acquisition_diagnostics",
+            "get_recording_status",
+            "get_preview_status",
+            "get_piezo_latest",
+            "get_camera_discovery",
+            "get_device_configuration",
+            "get_recent_diagnostics",
+            "get_replay_status",
+            "get_hot_pixel_status",
+            "pause_preview",
+            "resume_preview",
+            "start_rerun_stream",
+            "stop_rerun_stream",
+            "start_recording",
+            "stop_recording",
+        ];
+        assert_eq!(
+            BridgeToolKind::ALL.map(|kind| kind.name()),
+            expected_names
+        );
+        let mut names = std::collections::BTreeSet::new();
+        for kind in BridgeToolKind::ALL {
+            let name = kind.name();
+            assert!(names.insert(name), "duplicate tool name {name}");
+            assert_eq!(BridgeToolKind::from_name(name), Some(kind));
+            assert_eq!(kind.read_only(), matches!(kind, BridgeToolKind::Read(_)));
+            let description = kind.description();
+            assert!(!description.is_empty());
+            if kind.read_only() {
+                assert!(kind.read_tool().is_some());
+                assert_eq!(kind.command(), None);
+            } else {
+                assert_eq!(kind.read_tool(), None);
+                assert!(kind.command().is_some());
+                assert!(description.contains("supervisor gates"));
+                assert!(description.contains("never opens hardware"));
+            }
+        }
+        assert_eq!(BridgeToolKind::ALL.len(), 16);
+        assert_eq!(BridgeReadTool::ALL.len(), 10);
+        for read_tool in BridgeReadTool::ALL {
+            assert_eq!(BridgeReadTool::from_name(read_tool.name()), Some(read_tool));
+            assert_eq!(
+                BridgeToolKind::from_name(read_tool.name()),
+                Some(BridgeToolKind::Read(read_tool))
+            );
+        }
+        for command in ServiceCommand::ALL {
+            assert_eq!(
+                BridgeToolKind::from_name(command.tool_name()),
+                Some(BridgeToolKind::Write(command))
+            );
+        }
+        assert_eq!(BridgeToolKind::from_name("unknown"), None);
+        assert_eq!(BridgeReadTool::from_name("unknown"), None);
+        let piezo = BridgeReadTool::Piezo.description();
+        assert!(piezo.contains("uncalibrated pin millivolts"));
+        assert!(piezo.contains("not calibrated force or contact timing"));
+        let configuration = BridgeReadTool::Configuration.description();
+        assert!(configuration.contains("shadow values"));
+        assert!(configuration.contains("not hardware readback"));
+        let recording = BridgeReadTool::Recording.description();
+        assert!(recording.contains("finalized only after"));
+        assert!(recording.contains("flush"));
+        let stop_recording = BridgeToolKind::Write(ServiceCommand::StopRecording).description();
+        assert!(stop_recording.contains("finalized only after"));
+        assert!(stop_recording.contains("get_recording_status"));
+    }
+
+    #[test]
+    fn bridge_tool_call_parsing_covers_every_tool_and_malformed_arguments() {
+        for read_tool in BridgeReadTool::ALL {
+            assert_eq!(
+                BridgeToolCall::parse(read_tool.name(), None),
+                Ok(BridgeToolCall::Read(read_tool))
+            );
+            assert_eq!(
+                BridgeToolCall::parse(read_tool.name(), Some("trial")),
+                Err(BridgeIntentError::UnexpectedDestination)
+            );
+            assert_eq!(
+                BridgeIntent::parse_tool_call(read_tool.name(), None),
+                Ok(BridgeIntent::Snapshot)
+            );
+            assert_eq!(
+                BridgeIntent::parse_tool_call(read_tool.name(), Some("trial")),
+                Err(BridgeIntentError::UnexpectedDestination)
+            );
+        }
+        for alias in ["snapshot", "get_snapshot", "capture_snapshot"] {
+            assert_eq!(
+                BridgeToolCall::parse(alias, None),
+                Ok(BridgeToolCall::Read(BridgeReadTool::Snapshot))
+            );
+            assert_eq!(
+                BridgeToolCall::parse(alias, Some("trial")),
+                Err(BridgeIntentError::UnexpectedDestination)
+            );
+        }
+        for command in ServiceCommand::ALL {
+            assert_eq!(
+                BridgeToolCall::parse(command.tool_name(), None),
+                Ok(BridgeToolCall::Command {
+                    command,
+                    destination: None,
+                })
+            );
+            assert_eq!(
+                BridgeIntent::parse_tool_call(command.tool_name(), None),
+                Ok(BridgeIntent::Command {
+                    command,
+                    destination: None,
+                })
+            );
+            if command == ServiceCommand::StartRecording {
+                assert_eq!(
+                    BridgeToolCall::parse(command.tool_name(), Some(" trial/a ")),
+                    Ok(BridgeToolCall::Command {
+                        command,
+                        destination: Some(
+                            crate::recording::RecordingDestination::new("trial/a").unwrap()
+                        ),
+                    })
+                );
+                assert_eq!(
+                    BridgeToolCall::parse(command.tool_name(), Some(" ")),
+                    Err(BridgeIntentError::InvalidDestination)
+                );
+                assert_eq!(
+                    BridgeToolCall::parse(command.tool_name(), Some("a\nb")),
+                    Err(BridgeIntentError::InvalidDestination)
+                );
+                assert_eq!(
+                    BridgeIntent::parse_tool_call(command.tool_name(), Some("a\nb")),
+                    Err(BridgeIntentError::InvalidDestination)
+                );
+            } else {
+                assert_eq!(
+                    BridgeToolCall::parse(command.tool_name(), Some("trial")),
+                    Err(BridgeIntentError::UnexpectedDestination)
+                );
+                assert_eq!(
+                    BridgeIntent::parse_tool_call(command.tool_name(), Some("trial")),
+                    Err(BridgeIntentError::UnexpectedDestination)
+                );
+            }
+        }
+        for tool in [
+            "",
+            "unknown_tool",
+            "restart_recording",
+            "start",
+            "get_app_snapshot ",
+        ] {
+            assert_eq!(
+                BridgeToolCall::parse(tool, None),
+                Err(BridgeIntentError::UnknownTool),
+                "{tool}"
+            );
+            assert_eq!(
+                BridgeIntent::parse_tool_call(tool, None),
+                Err(BridgeIntentError::UnknownTool),
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn voice_agent_and_bridge_catalog_share_commands() {
+        assert_eq!(
+            VoiceIntent::ALL.map(|intent| intent.bridge_command()),
+            ServiceCommand::ALL
+        );
+        for intent in VoiceIntent::ALL {
+            let command = intent.bridge_command();
+            assert_eq!(
+                BridgeToolKind::from_name(intent.tool_name()),
+                Some(BridgeToolKind::Write(command))
+            );
+            assert_eq!(
+                BridgeToolCall::parse(intent.tool_name(), None),
+                Ok(BridgeToolCall::Command {
+                    command,
+                    destination: None,
+                })
+            );
+            assert_eq!(
+                BridgeIntent::parse_tool_call(intent.tool_name(), None),
+                Ok(BridgeIntent::Command {
+                    command,
+                    destination: None,
+                })
+            );
+        }
     }
 
     #[test]
