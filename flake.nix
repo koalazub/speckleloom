@@ -50,6 +50,7 @@
           );
       };
       cargoProject = (builtins.fromTOML (builtins.readFile (source + "/Cargo.toml"))).package;
+      runePin = builtins.fromTOML (builtins.readFile ./tools/rune-pin.toml);
       rerunArchive = pkgs.fetchurl {
         name = "rerun-cli-0.43.2-aarch64-apple-darwin";
         url = "https://github.com/rerun-io/rerun/releases/download/0.43.2/rerun-cli-0.43.2-aarch64-apple-darwin";
@@ -108,6 +109,18 @@
       };
       cargoLockPackages = (builtins.fromTOML (builtins.readFile (rustSource + "/Cargo.lock"))).package;
       cargoVendorPackages = builtins.filter (package: package ? source) cargoLockPackages;
+      runePackages = builtins.filter (
+        package: (package ? source) && lib.hasPrefix "git+${runePin.url}" package.source
+      ) cargoLockPackages;
+      runeVersions = lib.listToAttrs (
+        map (package: {
+          name = package.name;
+          value = package.version;
+        }) runePackages
+      );
+      runeVendorFor =
+        package:
+        if lib.hasPrefix "git+${runePin.url}" package.source then runeVendor else cargoVendor;
       gpuiPackage = lib.findFirst (
         package: package.name == "gpui" && package ? source
       ) null cargoLockPackages;
@@ -115,10 +128,23 @@
         lockFile = rustSource + "/Cargo.lock";
         allowBuiltinFetchGit = true;
       };
+      runeVendor =
+        pkgs.runCommand "prophesee-rune-vendor"
+          {
+            nativeBuildInputs = [ pkgs.nushell ];
+          }
+          ''
+            mkdir -p "$out"
+            ${lib.concatMapStringsSep "\n" (package: ''
+              cp -a ${cargoVendor}/${package.name}-${package.version} "$out/${package.name}-${package.version}"
+              chmod -R u+w "$out/${package.name}-${package.version}"
+            '') runePackages}
+            nu --no-config-file ${./tools/rune-vendor-patch.nu} "$out" ${lib.escapeShellArg (builtins.toJSON runeVersions)}
+          '';
       cargoDeps = pkgs.linkFarm "cargo-vendor-dir" (
         map (package: {
           name = "${package.name}-${package.version}";
-          path = "${cargoVendor}/${package.name}-${package.version}";
+          path = "${runeVendorFor package}/${package.name}-${package.version}";
         }) cargoVendorPackages
         ++ [
           {
@@ -215,6 +241,25 @@
           '';
         }
       );
+      runePinCheck = pkgs.runCommand "prophesee-rune-pin-check"
+        {
+          nativeBuildInputs = [ pkgs.nushell ];
+        }
+        ''
+          nu --no-config-file ${source}/tools/rune-pin-check.nu
+          touch $out
+        '';
+      runeSmokeCheck = pkgs.runCommand "prophesee-rune-smoke-check"
+        {
+          nativeBuildInputs = [ pkgs.nushell ];
+        }
+        ''
+          test -x ${nativeBinaries}/bin/rune-smoke
+          test -x ${nativeBinaries}/bin/rune-gpu-smoke
+          RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-smoke
+          RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-gpu-smoke
+          touch $out
+        '';
       delivery = import ./nix/application.nix {
         inherit
           pkgs
@@ -268,6 +313,8 @@
         installer = delivery.installerCheck;
         appkit = delivery.applicationControl;
         appkit-bridge = appkitBridge;
+        rune-pin = runePinCheck;
+        rune-smoke = runeSmokeCheck;
       };
     };
 }

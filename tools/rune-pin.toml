@@ -1,0 +1,10 @@
+url = "https://github.com/anomalyco/rune"
+rev = "adbf9107d950adb48d37ef40153ec8e918a2b6fa"
+tree = "03a793a9be46eb69a0f55cfa518b706beb259fd4"
+version = "0.0.1"
+commit_date = "2026-12-17T14:53:31Z"
+resolved_at = "2026-12-17T15:03:31Z"
+license = "MIT"
+patches = []
+snapshot_package = "rune-ui"
+snapshot_version = ""

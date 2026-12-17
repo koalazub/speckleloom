@@ -94,7 +94,30 @@ error-guardrails:
     ast-grep test --config sgconfig.yml --skip-snapshot-tests
     nu --no-config-file tools/error-guardrails.nu check
 
-check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus
+rune-pin-check:
+    nu --no-config-file tools/rune-pin-check.nu
+
+rune-smoke-headless: rune-pin-check
+    cargo run -p migration-smoke --locked --bin rune-smoke -- --snap target/rune-smoke-hello.png --scene on --settle
+    cargo run -p migration-smoke --locked --bin rune-smoke -- --tree target/rune-smoke-hello.json --scene on --settle
+    cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- --snap target/rune-smoke-gpu.png --scene on --settle
+    cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- --tree target/rune-smoke-gpu.json --scene on --settle
+
+rune-smoke-window: rune-pin-check
+    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "2000" } { cargo run -p migration-smoke --locked --bin rune-smoke -- }
+    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "2000" } { cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- }
+
+rune-smoke-self-check: rune-pin-check
+    with-env { RUNE_SMOKE_SELF_CHECK: "1" } { cargo run -p migration-smoke --locked --bin rune-smoke -- }
+    with-env { RUNE_SMOKE_SELF_CHECK: "1" } { cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- }
+
+rune-lock:
+    cargo update --workspace
+
+rune-nix-check:
+    nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-pin' 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-smoke'
+
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus rune-pin-check
 
 style-guardrail: (rust-test-target "prophesee-gpui" "style_guardrail")
 
