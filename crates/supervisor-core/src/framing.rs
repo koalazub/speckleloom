@@ -103,6 +103,17 @@ impl FrameDecoder {
         chunk: &[u8],
         output: &mut Vec<CommonMessage>,
     ) -> Result<(), FramingFault> {
+        self.feed_with(chunk, output, |packet, last_sequence| {
+            capture_protocol_core::decode_size_prefixed(packet, last_sequence)
+        })
+    }
+
+    pub fn feed_with<T>(
+        &mut self,
+        chunk: &[u8],
+        output: &mut Vec<T>,
+        mut decode: impl FnMut(&[u8], &mut u64) -> Result<T, ProtocolError>,
+    ) -> Result<(), FramingFault> {
         if chunk.len() > self.max_chunk_bytes {
             return Err(FramingFault::ChunkTooLarge {
                 bytes: chunk.len(),
@@ -122,9 +133,8 @@ impl FrameDecoder {
                 && self.buffer.len() == total
             {
                 let packet = std::mem::take(&mut self.buffer);
-                let message =
-                    capture_protocol_core::decode_size_prefixed(&packet, &mut self.last_sequence)
-                        .map_err(FramingFault::Protocol)?;
+                let message = decode(&packet, &mut self.last_sequence)
+                    .map_err(FramingFault::Protocol)?;
                 self.decoded = self.decoded.saturating_add(1);
                 output.push(message);
             }

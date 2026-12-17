@@ -1,11 +1,48 @@
 use super::*;
 
+use supervisor_core::{
+    CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage,
+    ExitStatus as CoreExitStatus, FrameDecoder, FramingFault, Pid, ProcessEvent, ProcessTable,
+    Signal,
+};
+
 pub const STDERR_LIMIT: usize = 4096;
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn cleanup_policy() -> CleanupPolicy {
+    CleanupPolicy::new(duration_ns(STOP_TIMEOUT), 0, 0)
+}
+
+fn cleanup_requested(cleanup: &CleanupOwner) -> bool {
+    !matches!(cleanup.stage(), CleanupStage::Idle)
+}
+
+fn core_exit_status(status: &std::process::ExitStatus) -> CoreExitStatus {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        return CoreExitStatus::Code(code);
+    }
+    match status.signal() {
+        Some(number) if number == Signal::Interrupt.number() => {
+            CoreExitStatus::Signal(Signal::Interrupt)
+        }
+        Some(number) if number == Signal::User1.number() => {
+            CoreExitStatus::Signal(Signal::User1)
+        }
+        _ => CoreExitStatus::Signal(Signal::Kill),
+    }
+}
+
+fn framing_fault_message(fault: &FramingFault) -> String {
+    match fault {
+        FramingFault::Protocol(error) => error.to_string(),
+        other => other.to_string(),
+    }
+}
+
 #[derive(Default)]
 pub struct EventLatch {
-    state: Mutex<WakeState>,
+    state: Mutex<WakeSet>,
     changed: Condvar,
 }
 
@@ -274,7 +311,10 @@ pub struct StopRequest<'a> {
     latch: &'a Arc<EventLatch>,
     watchdog_cancel: &'a mut Option<mpsc::Receiver<()>>,
     stop_watchdog: &'a mut Option<thread::JoinHandle<()>>,
-    stopping: &'a mut bool,
+    cleanup: &'a mut CleanupOwner,
+    processes: &'a mut ProcessTable,
+    process_id: u32,
+    origin: Instant,
     stderr_text: &'a mut String,
     message: &'a str,
 }
@@ -288,23 +328,47 @@ pub fn request_stop(request: StopRequest<'_>) {
         latch,
         watchdog_cancel,
         stop_watchdog,
-        stopping,
+        cleanup,
+        processes,
+        process_id,
+        origin,
         stderr_text,
         message,
     } = request;
-    if *stopping {
+    if !matches!(cleanup.stage(), CleanupStage::Idle) {
         return;
     }
-    *stopping = true;
+    let now_ns = elapsed_ns(origin, Instant::now());
+    match cleanup.apply(CleanupEvent::Request { now_ns }, now_ns) {
+        Ok(CleanupEffect::SendShutdown) => {}
+        Ok(effect) => {
+            append_limited(
+                stderr_text,
+                &format!("unexpected cleanup request effect: {effect:?}\n"),
+            );
+            return;
+        }
+        Err(error) => {
+            append_limited(stderr_text, &format!("cleanup request rejected: {error}\n"));
+            return;
+        }
+    }
     set(inner, notifications, |snapshot| {
         snapshot.phase = Phase::Stopping;
         snapshot.message = message.to_owned();
     });
     if let Some(cancelled) = watchdog_cancel.take() {
         let watchdog_latch = Arc::clone(latch);
+        let timeout = cleanup
+            .stage()
+            .deadline_ns()
+            .map(|deadline_ns| {
+                Duration::from_nanos(deadline_ns.saturating_sub(elapsed_ns(origin, Instant::now())))
+            })
+            .unwrap_or(STOP_TIMEOUT);
         *stop_watchdog = Some(thread::spawn(move || {
             if matches!(
-                cancelled.recv_timeout(STOP_TIMEOUT),
+                cancelled.recv_timeout(timeout),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
                 watchdog_latch.signal(WakeReason::StopWatchdog);
@@ -312,6 +376,7 @@ pub fn request_stop(request: StopRequest<'_>) {
         }));
     }
     if !shutdown_input.is_some_and(|input| send_shutdown_command(input, stderr_text)) {
+        let _ = processes.deliver_signal_to_group(Pid(process_id), Signal::Interrupt);
         let process_group = format!("-{child_pid}");
         if let Err(error) = Command::new("/bin/kill")
             .args(["-s", "INT", &process_group])
@@ -323,6 +388,201 @@ pub fn request_stop(request: StopRequest<'_>) {
             stderr_text.push_str(&format!("interrupt signal failed: {error}\n"));
         }
     }
+}
+
+fn accept_stdout_message(
+    message: capture_protocol::Message,
+    stdout_state: &Arc<Mutex<ReaderState>>,
+    stdout_latch: &Arc<EventLatch>,
+    stdout_replay: &Arc<ReplaySubsystem>,
+) {
+    match message {
+        capture_protocol::Message::Frame(frame) => {
+            match PreviewFrame::make_image(&frame.pixels, frame.width, frame.height) {
+                Some((image, positive_count, negative_count)) => {
+                    let mut state = stdout_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.frame = Some(PreviewFrame {
+                        sequence: frame.sequence,
+                        sensor_clock_us: frame.sensor_clock_us,
+                        positive_count,
+                        negative_count,
+                        image,
+                        sensor_width: frame.sensor_width,
+                        sensor_height: frame.sensor_height,
+                    });
+                }
+                None => {
+                    let mut state = stdout_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.error = Some(format!(
+                        "preview frame {} pixels do not match {}x{}",
+                        frame.sequence, frame.width, frame.height
+                    ));
+                }
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::Ready {
+            source: ready_source,
+            device,
+            ..
+        } => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.camera = MessageReceived::from_received(
+                    ready_source == capture_protocol::Source::Camera && device.is_some(),
+                );
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::DeviceCapabilities(capabilities) => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.device_capabilities = Some(capabilities);
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::ConfigurationState(configuration) => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.configuration_state = Some(*configuration);
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::ReplayAnalysisReady(ready) => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.replay_analysis_ready = Some(ready);
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::ReplayAnalysisProgressEvent(progress) => {
+            stdout_replay.queue_event(ReplayAnalysisEvent::Progress(progress));
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::ReplayAnalysisResult(result) => {
+            if let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied { snapshot, .. } =
+                &result.outcome
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match state.replay_analysis_ready.as_mut() {
+                    Some(ready) if ready.generation == result.generation => {
+                        ready.snapshot = snapshot.clone();
+                    }
+                    Some(_) => {}
+                    None => {
+                        state.replay_analysis_ready = Some(ReplayAnalysisReady {
+                            generation: result.generation,
+                            snapshot: snapshot.clone(),
+                        });
+                    }
+                }
+            }
+            stdout_replay.queue_event(ReplayAnalysisEvent::Result(Box::new(result)));
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::HotPixelBaselineReport(report) => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.hot_pixel_reports.len() >= 8 {
+                    state.hot_pixel_reports.pop_front();
+                }
+                state.hot_pixel_reports.push_back(report);
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::Piezo(batch) => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for sample in &batch.samples {
+                    state.piezo_builder.push(sample);
+                }
+                state.piezo_dirty = true;
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::Diagnostics(diagnostics) => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(total) = diagnostics.acquisition.total_events {
+                    state.total_events = state.total_events.max(total);
+                }
+                accept_worker_diagnostics(&mut state, *diagnostics);
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::Error { category, message } => {
+            let category = crate::session_diagnostics::DiagnosticCategory::from_wire(&category);
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.push_session_error(category, &message);
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::Finished {
+            total_events,
+            error,
+            ..
+        } => {
+            {
+                let mut state = stdout_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.finished = MessageReceived::Received;
+                state.total_events = state.total_events.max(total_events);
+                if let Some(error) = error {
+                    state.push_session_error(
+                        crate::session_diagnostics::DiagnosticCategory::WorkerExit,
+                        &error,
+                    );
+                }
+            }
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+        capture_protocol::Message::Devices(_) | capture_protocol::Message::Command => {
+            stdout_latch.signal(WakeReason::StdoutState);
+        }
+    }
+}
+
+fn fail_stdout_stream(
+    stdout_state: &Arc<Mutex<ReaderState>>,
+    stdout_latch: &Arc<EventLatch>,
+    message: String,
+) {
+    {
+        let mut state = stdout_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.error = Some(message.clone());
+        state.push_session_error(
+            crate::session_diagnostics::DiagnosticCategory::Protocol,
+            &message,
+        );
+        state.stdout = PipeState::Closed;
+    }
+    stdout_latch.signal(WakeReason::StdoutEof);
 }
 
 pub fn run_worker(
@@ -365,6 +625,20 @@ pub fn run_worker(
     };
     let process_id = child.id();
     let process_id_text = process_id.to_string();
+    let process_pid = Pid(process_id);
+    let cleanup_origin = Instant::now();
+    let mut processes = ProcessTable::new();
+    if let Err(error) = processes.track(process_pid, 1) {
+        let _ = child.kill();
+        let _ = child.wait();
+        set(&inner, &notifications, |snapshot| {
+            snapshot.phase = Phase::Error;
+            snapshot.message = format!("Could not track capture process: {error}");
+        });
+        return;
+    }
+    let _ = processes.transition(process_pid, ProcessEvent::Exec);
+    let mut cleanup = CleanupOwner::new(cleanup_policy());
     let mut child_stdin = match child.stdin.take() {
         Some(stdin) => match ControlPipe::new(stdin) {
             Ok(input) => input,
@@ -411,217 +685,70 @@ pub fn run_worker(
     let stdout_latch = Arc::clone(&latch);
     let stdout_replay = Arc::clone(&replay);
     let stdout_thread = thread::spawn(move || {
+        use std::io::Read;
         let mut reader = BufReader::new(stdout);
-        let mut sequence = 0;
+        let mut decoder = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let mut messages = Vec::new();
+        let mut buffer = [0u8; 8192];
         loop {
-            match capture_protocol::read_message(&mut reader, &mut sequence) {
-                Ok(Some(Ok(capture_protocol::Message::Frame(frame)))) => {
-                    match PreviewFrame::make_image(&frame.pixels, frame.width, frame.height) {
-                        Some((image, positive_count, negative_count)) => {
-                            let mut state = stdout_state
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            state.frame = Some(PreviewFrame {
-                                sequence: frame.sequence,
-                                sensor_clock_us: frame.sensor_clock_us,
-                                positive_count,
-                                negative_count,
-                                image,
-                                sensor_width: frame.sensor_width,
-                                sensor_height: frame.sensor_height,
-                            });
-                        }
-                        None => {
-                            let mut state = stdout_state
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            state.error = Some(format!(
-                                "preview frame {} pixels do not match {}x{}",
-                                frame.sequence, frame.width, frame.height
-                            ));
-                        }
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::Ready {
-                    source: ready_source,
-                    device,
-                    ..
-                }))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.camera = MessageReceived::from_received(
-                            ready_source == capture_protocol::Source::Camera && device.is_some(),
-                        );
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::DeviceCapabilities(capabilities)))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.device_capabilities = Some(capabilities);
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::ConfigurationState(configuration)))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.configuration_state = Some(*configuration);
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::ReplayAnalysisReady(ready)))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.replay_analysis_ready = Some(ready);
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::ReplayAnalysisProgressEvent(progress)))) => {
-                    stdout_replay.queue_event(ReplayAnalysisEvent::Progress(progress));
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::ReplayAnalysisResult(result)))) => {
-                    if let crate::replay_analysis_ui::ReplayAnalysisOutcome::Applied {
-                        snapshot,
-                        ..
-                    } = &result.outcome
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        match state.replay_analysis_ready.as_mut() {
-                            Some(ready) if ready.generation == result.generation => {
-                                ready.snapshot = snapshot.clone();
+            match reader.read(&mut buffer) {
+                Ok(0) => {
+                    match decoder.finish() {
+                        Ok(()) => {
+                            {
+                                let mut state = stdout_state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                state.stdout = PipeState::Closed;
                             }
-                            Some(_) => {}
-                            None => {
-                                state.replay_analysis_ready = Some(ReplayAnalysisReady {
-                                    generation: result.generation,
-                                    snapshot: snapshot.clone(),
-                                });
-                            }
+                            stdout_latch.signal(WakeReason::StdoutEof);
                         }
-                    }
-                    stdout_replay.queue_event(ReplayAnalysisEvent::Result(Box::new(result)));
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::HotPixelBaselineReport(report)))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if state.hot_pixel_reports.len() >= 8 {
-                            state.hot_pixel_reports.pop_front();
-                        }
-                        state.hot_pixel_reports.push_back(report);
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::Piezo(batch)))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        for sample in &batch.samples {
-                            state.piezo_builder.push(sample);
-                        }
-                        state.piezo_dirty = true;
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::Diagnostics(diagnostics)))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if let Some(total) = diagnostics.acquisition.total_events {
-                            state.total_events = state.total_events.max(total);
-                        }
-                        accept_worker_diagnostics(&mut state, *diagnostics);
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::Error { category, message }))) => {
-                    let category =
-                        crate::session_diagnostics::DiagnosticCategory::from_wire(&category);
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.push_session_error(category, &message);
-                    }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(capture_protocol::Message::Finished {
-                    total_events,
-                    error,
-                    ..
-                }))) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.finished = MessageReceived::Received;
-                        state.total_events = state.total_events.max(total_events);
-                        if let Some(error) = error {
-                            state.push_session_error(
-                                crate::session_diagnostics::DiagnosticCategory::WorkerExit,
-                                &error,
+                        Err(fault) => {
+                            fail_stdout_stream(
+                                &stdout_state,
+                                &stdout_latch,
+                                framing_fault_message(&fault),
                             );
                         }
                     }
-                    stdout_latch.signal(WakeReason::StdoutState);
-                }
-                Ok(Some(Ok(_))) => stdout_latch.signal(WakeReason::StdoutState),
-                Ok(Some(Err(error))) => {
-                    let message = error.to_string();
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.error = Some(message.clone());
-                        state.push_session_error(
-                            crate::session_diagnostics::DiagnosticCategory::Protocol,
-                            &message,
-                        );
-                        state.stdout = PipeState::Closed;
-                    }
-                    stdout_latch.signal(WakeReason::StdoutEof);
                     break;
                 }
-                Ok(None) => {
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.stdout = PipeState::Closed;
+                Ok(read) => {
+                    messages.clear();
+                    match decoder.feed_with(
+                        &buffer[..read],
+                        &mut messages,
+                        |packet, last_sequence| {
+                            crate::capture_protocol::decode_size_prefixed(packet, last_sequence)
+                        },
+                    ) {
+                        Ok(()) => {
+                            for message in messages.drain(..) {
+                                accept_stdout_message(
+                                    message,
+                                    &stdout_state,
+                                    &stdout_latch,
+                                    &stdout_replay,
+                                );
+                            }
+                        }
+                        Err(fault) => {
+                            fail_stdout_stream(
+                                &stdout_state,
+                                &stdout_latch,
+                                framing_fault_message(&fault),
+                            );
+                            break;
+                        }
                     }
-                    stdout_latch.signal(WakeReason::StdoutEof);
-                    break;
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
-                    let message = format!("capture protocol read failed: {error}");
-                    {
-                        let mut state = stdout_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.error = Some(message.clone());
-                        state.push_session_error(
-                            crate::session_diagnostics::DiagnosticCategory::Protocol,
-                            &message,
-                        );
-                        state.stdout = PipeState::Closed;
-                    }
-                    stdout_latch.signal(WakeReason::StdoutEof);
+                    fail_stdout_stream(
+                        &stdout_state,
+                        &stdout_latch,
+                        format!("capture protocol read failed: {error}"),
+                    );
                     break;
                 }
             }
@@ -681,9 +808,7 @@ pub fn run_worker(
     let mut watchdog_cancel_rx = Some(watchdog_cancel_rx);
     let mut stop_watchdog = None;
     let start = Instant::now();
-    let mut stopping = false;
     let mut operator_stop_requested = false;
-    let mut stop_timed_out = false;
     let mut exit = None;
     let mut stdout_eof = false;
     let mut stderr_eof = false;
@@ -721,7 +846,10 @@ pub fn run_worker(
                             latch: &latch,
                             watchdog_cancel: &mut watchdog_cancel_rx,
                             stop_watchdog: &mut stop_watchdog,
-                            stopping: &mut stopping,
+                            cleanup: &mut cleanup,
+                            processes: &mut processes,
+                            process_id,
+                            origin: cleanup_origin,
                             stderr_text: &mut stderr_text,
                             message: "Stopping and flushing…",
                         });
@@ -875,7 +1003,7 @@ pub fn run_worker(
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         operator_stop_requested = true;
-                        if !stopping {
+                        if !cleanup_requested(&cleanup) {
                             request_stop(StopRequest {
                                 child_pid: &process_id_text,
                                 shutdown_input: (native_shutdown && exit.is_none())
@@ -885,7 +1013,10 @@ pub fn run_worker(
                                 latch: &latch,
                                 watchdog_cancel: &mut watchdog_cancel_rx,
                                 stop_watchdog: &mut stop_watchdog,
-                                stopping: &mut stopping,
+                                cleanup: &mut cleanup,
+                                processes: &mut processes,
+                                process_id,
+                                origin: cleanup_origin,
                                 stderr_text: &mut stderr_text,
                                 message: "Closing session…",
                             });
@@ -895,7 +1026,7 @@ pub fn run_worker(
                 }
             }
         }
-        if WakeReason::Shutdown.present(reasons) && !stopping {
+        if WakeReason::Shutdown.present(reasons) && !cleanup_requested(&cleanup) {
             operator_stop_requested = true;
             request_stop(StopRequest {
                 child_pid: &process_id_text,
@@ -905,40 +1036,78 @@ pub fn run_worker(
                 latch: &latch,
                 watchdog_cancel: &mut watchdog_cancel_rx,
                 stop_watchdog: &mut stop_watchdog,
-                stopping: &mut stopping,
+                cleanup: &mut cleanup,
+                processes: &mut processes,
+                process_id,
+                origin: cleanup_origin,
                 stderr_text: &mut stderr_text,
                 message: "Closing session…",
             });
         }
-        if WakeReason::StopWatchdog.present(reasons) && stopping && !stop_timed_out {
-            let group = if native_shutdown {
-                process_id.to_string()
-            } else {
-                format!("-{process_id}")
-            };
-            let signal = if native_shutdown { "USR1" } else { "KILL" };
-            match Command::new("/bin/kill")
-                .args(["-s", signal, &group])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-            {
-                Ok(status) if status.success() => {}
-                Ok(status) => set(&inner, &notifications, |snapshot| {
-                    snapshot.stderr = format!(
-                        "{}\ncapture stop watchdog signal {signal} exited with {status}",
-                        snapshot.stderr
-                    );
-                }),
-                Err(error) => set(&inner, &notifications, |snapshot| {
-                    snapshot.stderr = format!(
-                        "{}\ncapture stop watchdog signal {signal} failed: {error}",
-                        snapshot.stderr
-                    );
-                }),
+        if WakeReason::StopWatchdog.present(reasons)
+            && matches!(cleanup.stage(), CleanupStage::Graceful { .. })
+        {
+            let now_ns = elapsed_ns(cleanup_origin, Instant::now());
+            let event_now_ns = cleanup
+                .stage()
+                .deadline_ns()
+                .map(|deadline_ns| now_ns.max(deadline_ns))
+                .unwrap_or(now_ns);
+            match cleanup.apply(
+                CleanupEvent::GracefulDeadline {
+                    now_ns: event_now_ns,
+                },
+                event_now_ns,
+            ) {
+                Ok(CleanupEffect::SignalProcessGroup(_)) => {
+                    let group = if native_shutdown {
+                        process_id.to_string()
+                    } else {
+                        format!("-{process_id}")
+                    };
+                    let signal = if native_shutdown { "USR1" } else { "KILL" };
+                    if native_shutdown
+                        && processes
+                            .record(process_pid)
+                            .is_some_and(|record| record.phase.is_live())
+                    {
+                        let _ = processes
+                            .transition(process_pid, ProcessEvent::Signal(Signal::User1));
+                    } else if !native_shutdown {
+                        let _ =
+                            processes.deliver_signal_to_group(Pid(process_id), Signal::Kill);
+                    }
+                    match Command::new("/bin/kill")
+                        .args(["-s", signal, &group])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                    {
+                        Ok(status) if status.success() => {}
+                        Ok(status) => set(&inner, &notifications, |snapshot| {
+                            snapshot.stderr = format!(
+                                "{}\ncapture stop watchdog signal {signal} exited with {status}",
+                                snapshot.stderr
+                            );
+                        }),
+                        Err(error) => set(&inner, &notifications, |snapshot| {
+                            snapshot.stderr = format!(
+                                "{}\ncapture stop watchdog signal {signal} failed: {error}",
+                                snapshot.stderr
+                            );
+                        }),
+                    }
+                }
+                Ok(effect) => append_limited(
+                    &mut stderr_text,
+                    &format!("unexpected cleanup escalation effect: {effect:?}\n"),
+                ),
+                Err(error) => append_limited(
+                    &mut stderr_text,
+                    &format!("cleanup escalation rejected: {error}\n"),
+                ),
             }
-            stop_timed_out = true;
         }
         if WakeReason::ChildExit.present(reasons)
             && let Some(status) = child_status
@@ -946,20 +1115,54 @@ pub fn run_worker(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
         {
+            if let Ok(raw_status) = &status
+                && processes
+                    .record(process_pid)
+                    .is_some_and(|record| record.phase.is_live())
+            {
+                let _ = processes.transition(
+                    process_pid,
+                    ProcessEvent::Exit(core_exit_status(raw_status)),
+                );
+            }
             exit = Some(status);
-            if !stopping {
+            if !cleanup_requested(&cleanup) {
                 request_stop(StopRequest {
                     child_pid: &process_id_text,
-                    shutdown_input: (native_shutdown && exit.is_none()).then_some(&mut child_stdin),
+                    shutdown_input: None,
                     inner: &inner,
                     notifications: &notifications,
                     latch: &latch,
                     watchdog_cancel: &mut watchdog_cancel_rx,
                     stop_watchdog: &mut stop_watchdog,
-                    stopping: &mut stopping,
+                    cleanup: &mut cleanup,
+                    processes: &mut processes,
+                    process_id,
+                    origin: cleanup_origin,
                     stderr_text: &mut stderr_text,
                     message: "Closing child processes…",
                 });
+            }
+            if matches!(&exit, Some(Ok(_))) {
+                let now_ns = elapsed_ns(cleanup_origin, Instant::now());
+                match cleanup.apply(CleanupEvent::WorkerExited, now_ns) {
+                    Ok(CleanupEffect::ReapProcesses) => {
+                        if let Err(error) = cleanup.reap_available(&mut processes, now_ns) {
+                            append_limited(
+                                &mut stderr_text,
+                                &format!("process reap rejected: {error}\n"),
+                            );
+                        }
+                    }
+                    Ok(effect) => append_limited(
+                        &mut stderr_text,
+                        &format!("unexpected cleanup exit effect: {effect:?}\n"),
+                    ),
+                    Err(error) => append_limited(
+                        &mut stderr_text,
+                        &format!("cleanup exit rejected: {error}\n"),
+                    ),
+                }
             }
         }
 
@@ -1100,7 +1303,7 @@ pub fn run_worker(
             }
         }
         if let Some(error) = protocol_failure
-            && !stopping
+            && !cleanup_requested(&cleanup)
         {
             request_stop(StopRequest {
                 child_pid: &process_id_text,
@@ -1110,7 +1313,10 @@ pub fn run_worker(
                 latch: &latch,
                 watchdog_cancel: &mut watchdog_cancel_rx,
                 stop_watchdog: &mut stop_watchdog,
-                stopping: &mut stopping,
+                cleanup: &mut cleanup,
+                processes: &mut processes,
+                process_id,
+                origin: cleanup_origin,
                 stderr_text: &mut stderr_text,
                 message: &format!("stdout protocol error: {error}"),
             });
@@ -1138,7 +1344,7 @@ pub fn run_worker(
                 snapshot.message = "Running".into();
             }
         });
-        let pending_hot_pixel_stop = if stopping {
+        let pending_hot_pixel_stop = if cleanup_requested(&cleanup) {
             None
         } else {
             inner
@@ -1223,6 +1429,7 @@ pub fn run_worker(
         .session_errors
         .is_empty();
     let completion_missing = !finished_received;
+    let stop_timed_out = cleanup.escalations() > 0;
     match final_status {
         Ok(status) => {
             let phase = if protocol_error.is_some()
@@ -1249,7 +1456,7 @@ pub fn run_worker(
                 format!(
                     "Capture ended with reported errors; process exited with {status}; child processes stopped"
                 )
-            } else if stopping && status.success() {
+            } else if cleanup_requested(&cleanup) && status.success() {
                 "Completed; output flushed and process stopped".into()
             } else if status.success() {
                 "Completed".into()

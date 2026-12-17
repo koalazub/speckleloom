@@ -1,8 +1,14 @@
 use std::{
     io::{self, Write},
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, RawFd},
     time::{Duration, Instant},
 };
+
+use supervisor_core::{ControlPipeCore, ControlWriteFault, WriteProgress};
+
+use super::{duration_ns, elapsed_ns};
+
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(250);
 
 enum ControlPipeState<W> {
     Open(W),
@@ -11,7 +17,9 @@ enum ControlPipeState<W> {
 
 pub(super) struct ControlPipe<W> {
     state: ControlPipeState<W>,
+    core: ControlPipeCore,
     timeout: Duration,
+    origin: Instant,
 }
 
 impl<W: Write + AsRawFd> ControlPipe<W> {
@@ -22,7 +30,13 @@ impl<W: Write + AsRawFd> ControlPipe<W> {
         )?;
         Ok(Self {
             state: ControlPipeState::Open(input),
-            timeout: Duration::from_millis(250),
+            core: ControlPipeCore::new(
+                duration_ns(CONTROL_TIMEOUT),
+                crate::capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
+                crate::capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
+            ),
+            timeout: CONTROL_TIMEOUT,
+            origin: Instant::now(),
         })
     }
 
@@ -33,68 +47,128 @@ impl<W: Write + AsRawFd> ControlPipe<W> {
                 "control packet exceeds 4 MiB payload limit",
             ));
         }
+        self.core.set_timeout_ns(duration_ns(self.timeout));
+        let origin = self.origin;
         let result = match &mut self.state {
             ControlPipeState::Open(input) => {
-                write_until(input, packet, Instant::now() + self.timeout)
+                write_until(input, &mut self.core, origin, packet)
             }
-            ControlPipeState::Closed => {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "control pipe is closed",
-                ));
-            }
+            ControlPipeState::Closed => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "control pipe is closed",
+            )),
         };
         if result.is_err() {
+            self.core.close();
             self.state = ControlPipeState::Closed;
         }
         result
     }
 }
 
+fn control_fault_error(fault: ControlWriteFault) -> io::Error {
+    match fault {
+        ControlWriteFault::Oversized { .. } => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "control packet exceeds 4 MiB payload limit",
+        ),
+        ControlWriteFault::Busy { .. } => {
+            io::Error::new(io::ErrorKind::WouldBlock, fault.to_string())
+        }
+        ControlWriteFault::Closed => io::Error::new(io::ErrorKind::BrokenPipe, "control pipe is closed"),
+        ControlWriteFault::BrokenPipe => {
+            io::Error::new(io::ErrorKind::BrokenPipe, "control reader disconnected")
+        }
+        ControlWriteFault::TimedOut => {
+            io::Error::new(io::ErrorKind::TimedOut, "control packet delivery timed out")
+        }
+        ControlWriteFault::WriteZero => io::Error::new(
+            io::ErrorKind::WriteZero,
+            "control pipe stopped accepting bytes",
+        ),
+        ControlWriteFault::QueueFull { .. } => io::Error::new(
+            io::ErrorKind::InvalidInput,
+            fault.to_string(),
+        ),
+    }
+}
+
+fn wait_writable(
+    fd: RawFd,
+    core: &mut ControlPipeCore,
+    origin: Instant,
+) -> io::Result<()> {
+    let now = elapsed_ns(origin, Instant::now());
+    let timeout_ms = core
+        .deadline_ns()
+        .map(|deadline| {
+            i32::try_from(deadline.saturating_sub(now).div_ceil(1_000_000))
+                .unwrap_or(i32::MAX)
+        })
+        .unwrap_or(-1);
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    let result = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+        return Ok(());
+    }
+    if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        core.peer_closed();
+        let now = elapsed_ns(origin, Instant::now());
+        if let Err(fault) = core.poll_write(0, now) {
+            return Err(control_fault_error(fault));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "control reader disconnected",
+        ));
+    }
+    Ok(())
+}
+
 fn write_until(
     input: &mut (impl Write + AsRawFd),
-    mut packet: &[u8],
-    deadline: Instant,
+    core: &mut ControlPipeCore,
+    origin: Instant,
+    packet: &[u8],
 ) -> io::Result<()> {
-    while !packet.is_empty() {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "control packet delivery timed out",
-            ));
+    let now = elapsed_ns(origin, Instant::now());
+    if let Err(fault) = core.enqueue(packet, now) {
+        return Err(control_fault_error(fault));
+    }
+    while core.queued_bytes() > 0 {
+        let now = elapsed_ns(origin, Instant::now());
+        match core.poll_write(0, now) {
+            Ok(WriteProgress::WouldBlock { .. }) => {}
+            Ok(WriteProgress::Complete { written: 0 }) => return Ok(()),
+            Ok(WriteProgress::Complete { .. } | WriteProgress::Partial { .. }) => {}
+            Err(fault) => return Err(control_fault_error(fault)),
         }
-        match input.write(packet) {
+        let written = {
+            let remaining = core.remaining_bytes();
+            input.write(remaining)
+        };
+        match written {
             Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "control pipe stopped accepting bytes",
-                ));
+                let fault = core.fail_write_zero();
+                return Err(control_fault_error(fault));
             }
-            Ok(written) => packet = &packet[written..],
+            Ok(written) => {
+                let now = elapsed_ns(origin, Instant::now());
+                if let Err(fault) = core.poll_write(written, now) {
+                    return Err(control_fault_error(fault));
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let timeout_ms = remaining
-                    .as_nanos()
-                    .div_ceil(1_000_000)
-                    .min(i32::MAX as u128) as i32;
-                let mut poll = libc::pollfd {
-                    fd: input.as_raw_fd(),
-                    events: libc::POLLOUT,
-                    revents: 0,
-                };
-                let result = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
-                if result < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(error);
-                    }
-                } else if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "control reader disconnected",
-                    ));
-                }
+                wait_writable(input.as_raw_fd(), core, origin)?;
             }
             Err(error) => return Err(error),
         }
@@ -141,5 +215,39 @@ mod tests {
         let mut received = [0; 15];
         reader.read_exact(&mut received).unwrap();
         assert_eq!(&received, b"complete packet");
+    }
+
+    #[test]
+    fn partial_nonblocking_delivery_completes_in_order_with_a_concurrent_reader() {
+        let (input, mut reader) = UnixStream::pair().unwrap();
+        let mut pipe = ControlPipe::new(input).unwrap();
+        let packet = (0..(1024 * 1024))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let expected = packet.clone();
+        let reader_thread = std::thread::spawn(move || {
+            let mut received = vec![0; expected.len()];
+            reader.read_exact(&mut received).unwrap();
+            received
+        });
+        pipe.send(&packet).unwrap();
+        let received = reader_thread.join().unwrap();
+        assert_eq!(received, packet);
+    }
+
+    #[test]
+    fn disconnected_reader_closes_the_control_pipe_typed() {
+        let (input, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let mut pipe = ControlPipe::new(input).unwrap();
+        let error = pipe.send(b"packet").unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ));
+        assert_eq!(
+            pipe.send(b"again").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 }

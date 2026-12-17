@@ -112,6 +112,7 @@ impl ProcessEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProcessError {
     UnknownProcess(Pid),
+    InvalidProcess(Pid),
     InvalidTransition {
         pid: Pid,
         phase: ProcessPhase,
@@ -123,6 +124,7 @@ impl fmt::Display for ProcessError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownProcess(pid) => write!(formatter, "unknown process {pid}"),
+            Self::InvalidProcess(pid) => write!(formatter, "process {pid} cannot be tracked"),
             Self::InvalidTransition { pid, phase, event } => write!(
                 formatter,
                 "process {pid} cannot apply {event} while {}",
@@ -166,12 +168,16 @@ impl ProcessTable {
     }
 
     fn allocate(&mut self) -> Result<Pid, ProcessError> {
-        let pid = Pid(self.next_pid);
-        self.next_pid = self
-            .next_pid
-            .checked_add(1)
-            .ok_or(ProcessError::UnknownProcess(pid))?;
-        Ok(pid)
+        loop {
+            let pid = Pid(self.next_pid);
+            self.next_pid = self
+                .next_pid
+                .checked_add(1)
+                .ok_or(ProcessError::UnknownProcess(pid))?;
+            if !self.records.contains_key(&pid) {
+                return Ok(pid);
+            }
+        }
     }
 
     pub fn spawn(&mut self, generation: u64) -> Result<Pid, ProcessError> {
@@ -188,6 +194,24 @@ impl ProcessTable {
             },
         );
         Ok(pid)
+    }
+
+    pub fn track(&mut self, pid: Pid, generation: u64) -> Result<(), ProcessError> {
+        if pid.0 == 0 || self.records.contains_key(&pid) {
+            return Err(ProcessError::InvalidProcess(pid));
+        }
+        self.records.insert(
+            pid,
+            ProcessRecord {
+                pid,
+                pgid: pid,
+                parent: None,
+                generation,
+                phase: ProcessPhase::Spawning,
+                last_signal: None,
+            },
+        );
+        Ok(())
     }
 
     pub fn spawn_descendant(&mut self, parent: Pid, generation: u64) -> Result<Pid, ProcessError> {

@@ -2230,7 +2230,12 @@ fn malformed_and_truncated_binary_messages_are_protocol_errors() {
     malformed[8..12].copy_from_slice(b"NOPE");
     let mut truncated = valid;
     truncated.pop();
-    for (name, encoded) in [("bad-identifier", malformed), ("short-payload", truncated)] {
+    for (name, encoded) in [
+        ("bad-identifier", malformed),
+        ("short-payload", truncated),
+        ("oversized-frame", vec![0xff; 4]),
+        ("truncated-prefix", vec![0x0a, 0x00, 0x00]),
+    ] {
         let s = Supervisor::new();
         s.start(child_for_bytes(&encoded, "", 0)).unwrap();
         let result = wait(&s, Phase::Error);
@@ -2238,6 +2243,13 @@ fn malformed_and_truncated_binary_messages_are_protocol_errors() {
             result.message.contains("stdout protocol error"),
             "{name}: {}",
             result.message
+        );
+        assert!(
+            result.session_errors.iter().any(|diagnostic| {
+                diagnostic.category == crate::session_diagnostics::DiagnosticCategory::Protocol
+            }),
+            "{name}: {:?}",
+            result.session_errors
         );
     }
 }
@@ -2503,4 +2515,17 @@ fn lifecycle_failure_categories_are_distinct_through_supervisor_and_diagnostics(
     assert_eq!(snapshot.recording_error_category(), None);
     assert!(seen.insert(DiagnosticCategory::Protocol));
     assert_eq!(seen.len(), 7);
+}
+
+#[test]
+fn event_latch_coalesces_and_drains_shared_wake_reasons() {
+    let latch = EventLatch::default();
+    latch.signal(WakeReason::Control);
+    latch.signal(WakeReason::StdoutState);
+    latch.signal(WakeReason::Control);
+    let reasons = latch.wait(None).expect("coalesced wake reasons");
+    assert!(WakeReason::Control.present(reasons));
+    assert!(WakeReason::StdoutState.present(reasons));
+    assert!(!WakeReason::Stderr.present(reasons));
+    assert_eq!(latch.wait(Some(Duration::ZERO)), None);
 }

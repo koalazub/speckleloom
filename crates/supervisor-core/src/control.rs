@@ -105,6 +105,21 @@ impl ControlPipeCore {
         self.pending.len().saturating_sub(self.offset)
     }
 
+    pub fn remaining_bytes(&self) -> &[u8] {
+        &self.pending[self.offset..]
+    }
+
+    pub fn set_timeout_ns(&mut self, timeout_ns: u64) {
+        self.timeout_ns = timeout_ns;
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.pending.clear();
+        self.offset = 0;
+        self.deadline_ns = None;
+    }
+
     pub const fn total_written(&self) -> u64 {
         self.total_written
     }

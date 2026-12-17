@@ -48,10 +48,18 @@ pub use notifications::*;
 pub use recording_preparation::*;
 pub use replay::*;
 pub use snapshot::*;
-pub use supervisor_core::{SupervisorWake as WakeReason, WakeSet as WakeState};
+pub use supervisor_core::{SupervisorWake as WakeReason, WakeSet};
 pub use worker::*;
 
 use control_pipe::ControlPipe;
+
+pub(super) fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+pub(super) fn elapsed_ns(origin: Instant, now: Instant) -> u64 {
+    duration_ns(now.saturating_duration_since(origin))
+}
 
 #[cfg(test)]
 #[path = "process_supervisor/cleanup_tests.rs"]
