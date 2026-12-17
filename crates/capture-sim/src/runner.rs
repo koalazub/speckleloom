@@ -6,7 +6,9 @@ use crate::digest::{ConfigHash, OutputHash, sha256};
 use crate::kernel::{
     ActorId, KernelCounters, KernelError, MessageId, SimKernel, WakeId, WakeReason,
 };
-use crate::oracles::{OracleContext, OracleFailure, OracleRegistry, SimulationStatus};
+use crate::oracles::{
+    OracleContext, OracleExecution, OracleFailure, OracleRegistry, SimulationStatus,
+};
 use crate::plan::{FaultSpec, FaultTarget, PlanError, RunLimits, ScenarioPlan, TraceLimits};
 use crate::rng::SimSeed;
 use crate::scenarios::create_simulation;
@@ -91,6 +93,24 @@ pub enum SimulationError {
     Invariant {
         code: u32,
     },
+    StorageFailure {
+        failure: crate::StorageError,
+    },
+    FinalizationFailure {
+        failure: crate::FinalizationError,
+    },
+    FinalizationViolation {
+        violation: crate::FinalizationViolation,
+    },
+    StorageInvariant {
+        violation: crate::StorageInvariantViolation,
+    },
+    StorageLimits {
+        failure: crate::StorageLimitsError,
+    },
+    SupervisorOracle {
+        error: crate::supervisor::SupervisorOracleError,
+    },
 }
 
 impl fmt::Display for SimulationError {
@@ -142,6 +162,24 @@ impl fmt::Display for SimulationError {
             }
             Self::Invariant { code } => {
                 write!(formatter, "simulation invariant {code} was violated")
+            }
+            Self::StorageFailure { failure } => {
+                write!(formatter, "storage failure: {failure}")
+            }
+            Self::FinalizationFailure { failure } => {
+                write!(formatter, "finalization failure: {failure}")
+            }
+            Self::FinalizationViolation { violation } => {
+                write!(formatter, "finalization invariant violation: {violation}")
+            }
+            Self::StorageInvariant { violation } => {
+                write!(formatter, "storage invariant violation: {violation}")
+            }
+            Self::StorageLimits { failure } => {
+                write!(formatter, "storage limits error: {failure}")
+            }
+            Self::SupervisorOracle { error } => {
+                write!(formatter, "supervisor oracle error: {error}")
             }
         }
     }
@@ -272,6 +310,7 @@ pub struct RunReport {
     pub trace: crate::trace::TraceArtifact,
     pub output: Vec<u8>,
     pub output_hash: OutputHash,
+    pub oracle_execution: OracleExecution,
     pub replay_command: String,
 }
 
@@ -496,7 +535,8 @@ impl<'a> ScenarioContext<'a> {
                 | FaultSpec::CorruptSequence { .. }
                 | FaultSpec::Replay { .. }
                 | FaultSpec::Acquisition { .. }
-                | FaultSpec::Supervisor { .. } => {
+                | FaultSpec::Supervisor { .. }
+                | FaultSpec::Storage { .. } => {
                     return Err(SimulationError::InvalidFault { index });
                 }
             }
@@ -716,7 +756,8 @@ impl<'a> ScenarioContext<'a> {
                 | FaultSpec::StallWake { .. }
                 | FaultSpec::Replay { .. }
                 | FaultSpec::Acquisition { .. }
-                | FaultSpec::Supervisor { .. } => {
+                | FaultSpec::Supervisor { .. }
+                | FaultSpec::Storage { .. } => {
                     return Err(SimulationError::InvalidFault { index });
                 }
             },
@@ -742,6 +783,10 @@ impl<'a> ScenarioContext<'a> {
 
     pub fn replay_fault(&mut self, ordinal: u32) -> Result<Option<FaultSpec>, SimulationError> {
         self.take_fault(FaultTarget::Replay { ordinal })
+    }
+
+    pub fn storage_fault(&mut self, ordinal: u32) -> Result<Option<FaultSpec>, SimulationError> {
+        self.take_fault(FaultTarget::Storage { ordinal })
     }
 }
 
@@ -987,6 +1032,7 @@ pub fn run_scenario_with_options(
     let final_time = runtime.now;
     let simulation_status = runtime.status;
     let kernel = runtime.kernel.counters();
+    let oracle_execution = runtime.oracles.execution().clone();
     let trace = runtime.trace.finalize(TraceFooter {
         steps,
         final_time,
@@ -1003,6 +1049,7 @@ pub fn run_scenario_with_options(
         trace,
         output,
         output_hash,
+        oracle_execution,
         replay_command,
     })
 }
@@ -1132,7 +1179,8 @@ mod tests {
                 FaultSpec::StallWake { .. }
                 | FaultSpec::Replay { .. }
                 | FaultSpec::Acquisition { .. }
-                | FaultSpec::Supervisor { .. } => {}
+                | FaultSpec::Supervisor { .. }
+                | FaultSpec::Storage { .. } => {}
             }
         }
     }

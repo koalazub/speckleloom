@@ -42,7 +42,10 @@ sim-test:
     cargo nextest run -p capture-sim --locked --no-fail-fast
 
 sim-corpus:
-    cargo nextest run -p capture-sim --locked --no-fail-fast --test seed_corpus --test fault_matrix --test parity
+    cargo nextest run -p capture-sim --locked --no-fail-fast
+
+sim-sweep seeds="16":
+    with-env { CAPTURE_SIM_SWEEP_COUNT: "{{seeds}}" } { cargo nextest run -p capture-sim --locked --no-fail-fast --test seed_corpus -E 'test(bounded_seed_sweep_replays_all_scenarios_within_bounds)' }
 
 sim-run seed="1" scenario="protocol_pipeline":
     cargo run -p capture-sim --locked --bin capture-sim -- run --seed {{seed}} --scenario {{scenario}}
@@ -117,7 +120,7 @@ rune-lock:
 rune-nix-check:
     nix build --no-link 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-pin' 'path:{{justfile_directory()}}#checks.aarch64-darwin.rune-smoke'
 
-check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus rune-pin-check
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus sim-sweep rune-pin-check
 
 style-guardrail: (rust-test-target "prophesee-gpui" "style_guardrail")
 

@@ -20,14 +20,15 @@ pub use kernel::{
 };
 pub use oracles::{
     AccountingViolation, AcquisitionViolation, BoundsViolation, LivenessViolation, Oracle,
-    OracleContext, OracleFailure, OracleId, OracleRegistry, OracleRegistryError, OracleViolation,
-    ProtocolViolation, ReplayViolation, SimulationStatus,
+    OracleContext, OracleExecution, OracleFailure, OracleId, OracleRegistry, OracleRegistryError,
+    OracleViolation, ProtocolViolation, ReplayViolation, SimulationStatus, StorageViolation,
 };
 pub use plan::{
     AcquisitionFault, FAULT_KIND_NAMES, FaultPlanError, FaultSpec, FaultTarget, MAX_FAULT_DELAY_NS,
     MAX_FAULT_SPECS, MAX_PENDING_WAKES, MAX_PLAN_CANONICAL_BYTES, MAX_PLAN_INPUT_BYTES, MAX_STEPS,
     MAX_TRACE_BYTES, MAX_TRACE_RECORDS, MAX_VIRTUAL_TIME_NS, MIN_TRACE_BYTES, PLAN_VERSION,
-    PlanError, PlanField, ReplayFault, RunLimits, ScenarioId, ScenarioPlan, TraceLimits,
+    PlanError, PlanField, ReplayFault, RunLimits, ScenarioId, ScenarioPlan, StorageFault,
+    TraceLimits,
 };
 pub use rng::{DetRng, RngDomain, RngStream, SimSeed};
 pub use runner::{
@@ -45,7 +46,8 @@ pub use trace::{
     PROTOCOL_SCHEMA_VERSION, ReplayCommandOutcome, ReplayDecodeFaultKind, ReplayExportTracePhase,
     ReplayFinalizationOutcome, ReplayLifecycleState, ReplayOperationTrace, ReplayOutputFailureKind,
     ReplayOutputTraceEvent, ReplayOutputTraceKind, ReplayTraceEvent, RequestRejection,
-    ResponseRejection, ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome,
-    SupervisorTraceEvent, TRACE_SCHEMA_VERSION, TraceArtifact, TraceBuffer, TraceError,
-    TraceEventKind, TraceFooter, TraceMetadata, TraceRecord, TraceStats, TraceStatus,
+    ResponseRejection, ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, StorageTraceEvent,
+    StorageTraceOutcome, StorageTracePhase, SupervisorTraceEvent, TRACE_SCHEMA_VERSION,
+    TraceArtifact, TraceBuffer, TraceError, TraceEventKind, TraceFooter, TraceMetadata,
+    TraceRecord, TraceStats, TraceStatus,
 };

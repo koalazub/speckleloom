@@ -6,7 +6,7 @@ use crate::kernel::{ActorId, MessageId, WakeId, WakeReason};
 use crate::oracles::{OracleId, OracleViolation};
 use crate::plan::{
     AcquisitionFault, FaultSpec, MAX_TRACE_BYTES, MAX_TRACE_RECORDS, ReplayFault, ScenarioId,
-    TraceLimits,
+    StorageFault, TraceLimits,
 };
 use crate::rng::SimSeed;
 use crate::supervisor::{SupervisorFault, SupervisorOutcome};
@@ -897,6 +897,109 @@ pub enum SupervisorTraceEvent {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StorageTracePhase {
+    Prepare,
+    RawEvt3,
+    McapRecording,
+    DerivedMcap,
+    NativeRrd,
+    StagedRrd,
+    ExportDirectory,
+    PiezoSpool,
+    Settings,
+    ReplayIndex,
+    ClipExport,
+    Quarantine,
+    CrashRecovery,
+    StorageFault,
+    Accounting,
+    Finalize,
+}
+
+impl StorageTracePhase {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Prepare => "prepare",
+            Self::RawEvt3 => "raw_evt3",
+            Self::McapRecording => "mcap_recording",
+            Self::DerivedMcap => "derived_mcap",
+            Self::NativeRrd => "native_rrd",
+            Self::StagedRrd => "staged_rrd",
+            Self::ExportDirectory => "export_directory",
+            Self::PiezoSpool => "piezo_spool",
+            Self::Settings => "settings",
+            Self::ReplayIndex => "replay_index",
+            Self::ClipExport => "clip_export",
+            Self::Quarantine => "quarantine",
+            Self::CrashRecovery => "crash_recovery",
+            Self::StorageFault => "storage_fault",
+            Self::Accounting => "accounting",
+            Self::Finalize => "finalize",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageTraceOutcome {
+    Completed,
+    Recovered,
+    Quarantined,
+    NotRequested,
+}
+
+impl StorageTraceOutcome {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Recovered => "recovered",
+            Self::Quarantined => "quarantined",
+            Self::NotRequested => "not_requested",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageTraceEvent {
+    Phase {
+        phase: StorageTracePhase,
+        outcome: StorageTraceOutcome,
+        bytes: u64,
+        entries: u64,
+    },
+    Crash {
+        discarded_handles: u64,
+        discarded_files: u64,
+        discarded_bytes: u64,
+        truncated_files: u64,
+        lost_volatile_bytes: u64,
+        durable_artifacts: u64,
+        verified: bool,
+    },
+    Fault {
+        fault: StorageFault,
+        injected: bool,
+        recovered: bool,
+        durable_after: bool,
+    },
+    Accounting {
+        total_file_bytes: u64,
+        durable_file_bytes: u64,
+        peak_file_bytes: u64,
+        capacity_bytes: u64,
+        open_handles: u64,
+        handle_limit: u64,
+        nodes: u64,
+        node_limit: u64,
+        history_dropped: u64,
+    },
+    Finalize {
+        artifacts: u64,
+        faults_recovered: u64,
+        verified: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceEventKind {
     WakeScheduled {
@@ -1006,6 +1109,10 @@ pub enum TraceEventKind {
     Supervisor {
         actor: ActorId,
         event: SupervisorTraceEvent,
+    },
+    Storage {
+        actor: ActorId,
+        event: StorageTraceEvent,
     },
 }
 
@@ -1145,6 +1252,11 @@ fn encode_fault(output: &mut Vec<u8>, fault: FaultSpec) {
         }
         FaultSpec::Supervisor { fault } => {
             output.extend_from_slice(b" kind=supervisor_fault");
+            push_key_token(output, "fault", fault.name());
+        }
+        FaultSpec::Storage { ordinal, fault } => {
+            output.extend_from_slice(b" kind=storage_fault");
+            push_key_u64(output, "ordinal", ordinal as u64);
             push_key_token(output, "fault", fault.name());
         }
     }
@@ -1601,6 +1713,85 @@ fn encode_supervisor_event(output: &mut Vec<u8>, event: SupervisorTraceEvent) {
     }
 }
 
+fn encode_storage_event(output: &mut Vec<u8>, event: StorageTraceEvent) {
+    match event {
+        StorageTraceEvent::Phase {
+            phase,
+            outcome,
+            bytes,
+            entries,
+        } => {
+            push_key_token(output, "event", "phase");
+            push_key_token(output, "phase", phase.name());
+            push_key_token(output, "outcome", outcome.name());
+            push_key_u64(output, "bytes", bytes);
+            push_key_u64(output, "entries", entries);
+        }
+        StorageTraceEvent::Crash {
+            discarded_handles,
+            discarded_files,
+            discarded_bytes,
+            truncated_files,
+            lost_volatile_bytes,
+            durable_artifacts,
+            verified,
+        } => {
+            push_key_token(output, "event", "crash");
+            push_key_u64(output, "discarded_handles", discarded_handles);
+            push_key_u64(output, "discarded_files", discarded_files);
+            push_key_u64(output, "discarded_bytes", discarded_bytes);
+            push_key_u64(output, "truncated_files", truncated_files);
+            push_key_u64(output, "lost_volatile_bytes", lost_volatile_bytes);
+            push_key_u64(output, "durable_artifacts", durable_artifacts);
+            push_key_u64(output, "verified", u64::from(verified));
+        }
+        StorageTraceEvent::Fault {
+            fault,
+            injected,
+            recovered,
+            durable_after,
+        } => {
+            push_key_token(output, "event", "fault");
+            push_key_token(output, "fault", fault.name());
+            push_key_u64(output, "injected", u64::from(injected));
+            push_key_u64(output, "recovered", u64::from(recovered));
+            push_key_u64(output, "durable_after", u64::from(durable_after));
+        }
+        StorageTraceEvent::Accounting {
+            total_file_bytes,
+            durable_file_bytes,
+            peak_file_bytes,
+            capacity_bytes,
+            open_handles,
+            handle_limit,
+            nodes,
+            node_limit,
+            history_dropped,
+        } => {
+            push_key_token(output, "event", "accounting");
+            push_key_u64(output, "total_file_bytes", total_file_bytes);
+            push_key_u64(output, "durable_file_bytes", durable_file_bytes);
+            push_key_u64(output, "peak_file_bytes", peak_file_bytes);
+            push_key_u64(output, "capacity_bytes", capacity_bytes);
+            push_key_u64(output, "open_handles", open_handles);
+            push_key_u64(output, "handle_limit", handle_limit);
+            push_key_u64(output, "nodes", nodes);
+            push_key_u64(output, "node_limit", node_limit);
+            push_key_u64(output, "history_dropped", history_dropped);
+        }
+        StorageTraceEvent::Finalize {
+            artifacts,
+            faults_recovered,
+            verified,
+        } => {
+            push_key_token(output, "event", "finalize");
+            push_key_u64(output, "artifacts", artifacts);
+            push_key_u64(output, "faults_recovered", faults_recovered);
+            push_key_u64(output, "verified", u64::from(verified));
+        }
+    }
+}
+
 fn encode_event(event: TraceEventKind, output: &mut Vec<u8>) {
     match event {
         TraceEventKind::WakeScheduled {
@@ -1800,6 +1991,11 @@ fn encode_event(event: TraceEventKind, output: &mut Vec<u8>) {
             output.extend_from_slice(b"supervisor");
             push_key_u64(output, "actor", actor.raw() as u64);
             encode_supervisor_event(output, event);
+        }
+        TraceEventKind::Storage { actor, event } => {
+            output.extend_from_slice(b"storage");
+            push_key_u64(output, "actor", actor.raw() as u64);
+            encode_storage_event(output, event);
         }
     }
 }

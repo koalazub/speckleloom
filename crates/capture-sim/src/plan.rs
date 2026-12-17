@@ -19,7 +19,7 @@ pub const MIN_TRACE_BYTES: u64 = 512;
 pub const MAX_FAULT_SPECS: usize = 256;
 pub const MAX_FAULT_DELAY_NS: u64 = 86_400_000_000_000;
 
-pub const FAULT_KIND_NAMES: [&str; 8] = [
+pub const FAULT_KIND_NAMES: [&str; 9] = [
     "delay_wake",
     "stall_wake",
     "drop_message",
@@ -28,6 +28,7 @@ pub const FAULT_KIND_NAMES: [&str; 8] = [
     "replay_fault",
     "acquisition_fault",
     "supervisor_fault",
+    "storage_fault",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -38,6 +39,7 @@ pub enum ScenarioId {
     ReplayWorker,
     AcquisitionRecording,
     SupervisorProcess,
+    StorageLifecycle,
 }
 
 impl ScenarioId {
@@ -47,6 +49,7 @@ impl ScenarioId {
         Self::ReplayWorker,
         Self::AcquisitionRecording,
         Self::SupervisorProcess,
+        Self::StorageLifecycle,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -56,6 +59,7 @@ impl ScenarioId {
             Self::ReplayWorker => "replay_worker",
             Self::AcquisitionRecording => "acquisition_recording",
             Self::SupervisorProcess => "supervisor_process",
+            Self::StorageLifecycle => "storage_lifecycle",
         }
     }
 
@@ -66,6 +70,7 @@ impl ScenarioId {
             "replay_worker" => Ok(Self::ReplayWorker),
             "acquisition_recording" => Ok(Self::AcquisitionRecording),
             "supervisor_process" => Ok(Self::SupervisorProcess),
+            "storage_lifecycle" => Ok(Self::StorageLifecycle),
             _ => Err(PlanError::UnknownScenario {
                 name: input.to_owned(),
             }),
@@ -161,6 +166,7 @@ pub enum FaultTarget {
     Replay { ordinal: u32 },
     Acquisition { ordinal: u32 },
     Supervisor,
+    Storage { ordinal: u32 },
 }
 
 impl fmt::Display for FaultTarget {
@@ -173,6 +179,59 @@ impl fmt::Display for FaultTarget {
             Self::Replay { ordinal } => write!(formatter, "replay ordinal={ordinal}"),
             Self::Acquisition { ordinal } => write!(formatter, "acquisition ordinal={ordinal}"),
             Self::Supervisor => formatter.write_str("supervisor"),
+            Self::Storage { ordinal } => write!(formatter, "storage ordinal={ordinal}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageFault {
+    NoSpace,
+    IoError,
+    ShortWrite,
+    CrashBeforeSync,
+    CrashAfterSync,
+    MarkerCleanupFailure,
+    StaleCorruptArtifact,
+    SourceMutation,
+}
+
+impl StorageFault {
+    pub const ALL: [Self; 8] = [
+        Self::NoSpace,
+        Self::IoError,
+        Self::ShortWrite,
+        Self::CrashBeforeSync,
+        Self::CrashAfterSync,
+        Self::MarkerCleanupFailure,
+        Self::StaleCorruptArtifact,
+        Self::SourceMutation,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NoSpace => "no_space",
+            Self::IoError => "io_error",
+            Self::ShortWrite => "short_write",
+            Self::CrashBeforeSync => "crash_before_sync",
+            Self::CrashAfterSync => "crash_after_sync",
+            Self::MarkerCleanupFailure => "marker_cleanup_failure",
+            Self::StaleCorruptArtifact => "stale_corrupt_artifact",
+            Self::SourceMutation => "source_mutation",
+        }
+    }
+
+    pub const fn ordinal(self) -> u32 {
+        match self {
+            Self::NoSpace => 1,
+            Self::IoError => 2,
+            Self::ShortWrite => 3,
+            Self::CrashBeforeSync => 4,
+            Self::CrashAfterSync => 5,
+            Self::MarkerCleanupFailure => 6,
+            Self::StaleCorruptArtifact => 7,
+            Self::SourceMutation => 8,
         }
     }
 }
@@ -201,6 +260,27 @@ pub enum ReplayFault {
 }
 
 impl ReplayFault {
+    pub const ALL: [Self; 18] = [
+        Self::MalformedFrame,
+        Self::TruncatedFrame,
+        Self::OversizedFrame,
+        Self::UnknownEnum,
+        Self::StaleGeneration,
+        Self::DuplicateCommand,
+        Self::OutputQueueFull,
+        Self::OutputStall,
+        Self::OutputEpipe,
+        Self::OutputDrainTimeout,
+        Self::DiskFailure,
+        Self::SourceMutation,
+        Self::SourceCorruption,
+        Self::LateCompletion,
+        Self::ExportTimeout,
+        Self::RelocateFailure,
+        Self::IndexFailure,
+        Self::PreviewError,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::MalformedFrame => "malformed_frame",
@@ -258,6 +338,10 @@ pub enum FaultSpec {
     Supervisor {
         fault: SupervisorFault,
     },
+    Storage {
+        ordinal: u32,
+        fault: StorageFault,
+    },
 }
 
 impl FaultSpec {
@@ -272,6 +356,7 @@ impl FaultSpec {
             Self::Replay { ordinal, .. } => FaultTarget::Replay { ordinal },
             Self::Acquisition { ordinal, .. } => FaultTarget::Acquisition { ordinal },
             Self::Supervisor { .. } => FaultTarget::Supervisor,
+            Self::Storage { ordinal, .. } => FaultTarget::Storage { ordinal },
         }
     }
 
@@ -285,6 +370,7 @@ impl FaultSpec {
             Self::Replay { .. } => "replay_fault",
             Self::Acquisition { .. } => "acquisition_fault",
             Self::Supervisor { .. } => "supervisor_fault",
+            Self::Storage { .. } => "storage_fault",
         }
     }
 }
@@ -533,6 +619,11 @@ fn validate_fault(index: usize, fault: FaultSpec) -> Result<(), PlanError> {
             }
         }
         FaultSpec::Supervisor { .. } => {}
+        FaultSpec::Storage { ordinal, .. } => {
+            if ordinal == 0 {
+                return Err(invalid(FaultPlanError::ZeroOrdinal));
+            }
+        }
     }
     Ok(())
 }
@@ -600,13 +691,27 @@ impl ScenarioPlan {
                 plan_version: PLAN_VERSION,
                 scenario,
                 limits: RunLimits {
-                    max_steps: 64,
+                    max_steps: 4_096,
                     max_virtual_time_ns: 10_000_000_000,
                     max_pending_wakes: 16,
                 },
                 trace: TraceLimits {
-                    max_records: 4_096,
-                    max_bytes: 262_144,
+                    max_records: 8_192,
+                    max_bytes: 1_048_576,
+                },
+                faults: Vec::new(),
+            },
+            ScenarioId::StorageLifecycle => Self {
+                plan_version: PLAN_VERSION,
+                scenario,
+                limits: RunLimits {
+                    max_steps: 512,
+                    max_virtual_time_ns: 5_000_000_000,
+                    max_pending_wakes: 16,
+                },
+                trace: TraceLimits {
+                    max_records: 8_192,
+                    max_bytes: 1_048_576,
                 },
                 faults: Vec::new(),
             },
@@ -735,6 +840,14 @@ mod tests {
             ScenarioId::parse("missing"),
             Err(PlanError::UnknownScenario { .. })
         ));
+        for scenario in ScenarioId::ALL {
+            assert_eq!(ScenarioId::parse(scenario.name()).unwrap(), *scenario);
+            let default = ScenarioPlan::default_for(*scenario);
+            default.validate().unwrap();
+            let canonical = default.canonical_json().unwrap();
+            let parsed = ScenarioPlan::from_json_str(&canonical).unwrap();
+            assert_eq!(parsed, default);
+        }
     }
 
     #[test]

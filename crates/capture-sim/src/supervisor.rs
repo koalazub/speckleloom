@@ -12,7 +12,7 @@ use supervisor_core::{
 
 use crate::clock::{SimClock, SimTime, WakeAt};
 use crate::kernel::{ActorId, SimKernel, WakeId};
-use crate::rng::SimSeed;
+use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
 
 const SUPERVISOR: ActorId = ActorId::new(1);
 const WORKER: ActorId = ActorId::new(2);
@@ -300,8 +300,9 @@ impl BoundedByteQueue {
     }
 }
 
-struct SupervisorMachine {
+pub(crate) struct SupervisorMachine {
     spec: SupervisorSpec,
+    rng: DetRng,
     kernel: SimKernel<SupervisorEvent>,
     table: ProcessTable,
     cleanup: CleanupOwner,
@@ -325,6 +326,9 @@ struct SupervisorMachine {
     worker_output_scheduled: bool,
     worker_expected_exit: Option<ExitStatus>,
     worker_ignores_interrupt: bool,
+    worker_signaled: bool,
+    worker_crashed: bool,
+    control_failure: bool,
     exit_notified: bool,
     finished_received: bool,
     ready_received: bool,
@@ -362,8 +366,10 @@ impl SupervisorMachine {
         };
         let cleanup = CleanupOwner::new(spec.policy);
         let stale_prefix = matches!(spec.fault, SupervisorFault::StaleReply);
+        let rng = RngStream::new(spec.seed, RngDomain::Supervisor, WORKER, 0).generator();
         Ok(Self {
             spec,
+            rng,
             kernel,
             table: ProcessTable::new(),
             cleanup,
@@ -397,6 +403,9 @@ impl SupervisorMachine {
             worker_output_scheduled: false,
             worker_expected_exit: None,
             worker_ignores_interrupt: false,
+            worker_signaled: false,
+            worker_crashed: false,
+            control_failure: false,
             exit_notified: false,
             finished_received: false,
             ready_received: false,
@@ -439,7 +448,9 @@ impl SupervisorMachine {
     }
 
     fn schedule(&mut self, actor: ActorId, delay_ns: u64, event: SupervisorEvent) {
-        let deadline = SimTime::from_nanoseconds(self.now_ns().saturating_add(delay_ns));
+        let jitter = self.rng.below(2);
+        let deadline =
+            SimTime::from_nanoseconds(self.now_ns().saturating_add(delay_ns.saturating_add(jitter)));
         if let Ok(id) = self.kernel.schedule(actor, WakeAt::new(deadline), event) {
             self.scheduled_wakes.push(id);
         }
@@ -588,6 +599,7 @@ impl SupervisorMachine {
                 }
             }
             Err(error) => {
+                self.control_failure = true;
                 self.resolve_command(kind, Err(error));
                 self.submit_next_command();
             }
@@ -640,6 +652,7 @@ impl SupervisorMachine {
                 self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
             }
             Err(error) => {
+                self.control_failure = true;
                 let kind = self
                     .commands
                     .iter()
@@ -749,7 +762,8 @@ impl SupervisorMachine {
             return;
         }
         let remaining = self.worker_pending_output.len() - self.worker_output_offset;
-        let take = remaining.min(5);
+        let max_chunk = 3 + usize::try_from(self.rng.below(3)).unwrap_or(0);
+        let take = remaining.min(max_chunk);
         let chunk = self.worker_pending_output
             [self.worker_output_offset..self.worker_output_offset + take]
             .to_vec();
@@ -909,6 +923,7 @@ impl SupervisorMachine {
                     self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
                 }
                 Err(error) => {
+                    self.control_failure = true;
                     self.resolve_command(kind, Err(error));
                     self.trace("shutdown_delivery_failed", error.name());
                 }
@@ -1035,6 +1050,11 @@ impl SupervisorMachine {
             .is_some_and(|record| record.phase.is_live())
         {
             let _ = self.table.transition(pid, ProcessEvent::Exit(status));
+            match status {
+                ExitStatus::Signal(_) => self.worker_signaled = true,
+                ExitStatus::Code(code) if code != 0 => self.worker_crashed = true,
+                ExitStatus::Code(_) => {}
+            }
             self.trace("worker_exit", exit_label(status));
             if !self.exit_notified {
                 self.schedule(SUPERVISOR, 1, SupervisorEvent::ChildExitNotification);
@@ -1164,8 +1184,13 @@ impl SupervisorMachine {
 
     fn after_ready_commands(&mut self) {
         self.command_kinds.clear();
-        self.command_kinds.push_back(CommandKind::PausePreview);
-        self.command_kinds.push_back(CommandKind::ResumePreview);
+        if self.spec.seed.value() % 2 == 0 {
+            self.command_kinds.push_back(CommandKind::PausePreview);
+            self.command_kinds.push_back(CommandKind::ResumePreview);
+        } else {
+            self.command_kinds.push_back(CommandKind::ResumePreview);
+            self.command_kinds.push_back(CommandKind::PausePreview);
+        }
         self.submit_next_command();
     }
 
@@ -1206,6 +1231,7 @@ impl SupervisorMachine {
             .is_some_and(|deadline| now >= deadline)
             && let Err(error) = self.control.poll_write(0, now)
         {
+            self.control_failure = true;
             let kind = self
                 .commands
                 .iter()
@@ -1225,35 +1251,67 @@ impl SupervisorMachine {
         }
     }
 
-    fn run(mut self) -> SupervisorReport {
-        self.trace(
+    pub(crate) fn prepare(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
+        let mut machine = Self::new(spec)?;
+        machine.trace(
             "spec",
-            format!("{}:{}", self.spec.seed.value(), self.spec.fault.name()),
+            format!(
+                "{}:{}",
+                machine.spec.seed.value(),
+                machine.spec.fault.name()
+            ),
         );
-        self.start_worker();
-        while let Ok(Some(wake)) = self.kernel.pop_next() {
-            self.steps = self.steps.saturating_add(1);
-            if self.steps > MAX_STEPS {
-                self.trace("step_limit", "exceeded");
-                break;
-            }
-            let event = *wake.payload();
-            self.trace("event", event_name(event));
-            match event {
-                SupervisorEvent::Exec => self.handle_exec(),
-                SupervisorEvent::WorkerCrash => self.handle_worker_crash(),
-                SupervisorEvent::WorkerOutput => self.handle_worker_output(),
-                SupervisorEvent::ControlWrite => self.poll_control_write(),
-                SupervisorEvent::ControlDeadline => self.handle_control_deadline(),
-                SupervisorEvent::ChildExitNotification => self.handle_child_exit(),
-                SupervisorEvent::CleanupGracefulDeadline
-                | SupervisorEvent::CleanupInterruptDeadline
-                | SupervisorEvent::CleanupKillDeadline => self.handle_cleanup_deadline(event),
-            }
-            if self.complete {
-                break;
-            }
+        machine.start_worker();
+        Ok(machine)
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(crate) fn next_wake_deadline_ns(&self) -> Option<u64> {
+        self.kernel
+            .next_deadline()
+            .map(|deadline| deadline.nanoseconds())
+    }
+
+    pub(crate) fn step_one(&mut self) -> Result<bool, SupervisorOracleError> {
+        if self.complete {
+            return Ok(false);
         }
+        let wake = match self.kernel.pop_next() {
+            Ok(Some(wake)) => wake,
+            Ok(None) => return Ok(false),
+            Err(_) => return Ok(false),
+        };
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > MAX_STEPS {
+            self.trace("step_limit", "exceeded");
+            return Ok(false);
+        }
+        let event = *wake.payload();
+        self.trace("event", event_name(event));
+        match event {
+            SupervisorEvent::Exec => self.handle_exec(),
+            SupervisorEvent::WorkerCrash => self.handle_worker_crash(),
+            SupervisorEvent::WorkerOutput => self.handle_worker_output(),
+            SupervisorEvent::ControlWrite => self.poll_control_write(),
+            SupervisorEvent::ControlDeadline => self.handle_control_deadline(),
+            SupervisorEvent::ChildExitNotification => self.handle_child_exit(),
+            SupervisorEvent::CleanupGracefulDeadline
+            | SupervisorEvent::CleanupInterruptDeadline
+            | SupervisorEvent::CleanupKillDeadline => self.handle_cleanup_deadline(event),
+        }
+        if !self.complete && self.cleanup_finished {
+            self.complete = true;
+        }
+        if !self.cleanup_finished && self.poisoned {
+            self.complete = true;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn finish(mut self) -> SupervisorReport {
         if !self.complete && self.cleanup_finished {
             self.complete = true;
         }
@@ -1270,18 +1328,19 @@ impl SupervisorMachine {
         if self.protocol_error.is_some() {
             return SupervisorOutcome::ProtocolFailed;
         }
-        match self.spec.fault {
-            SupervisorFault::ChildCrash => SupervisorOutcome::Crashed,
-            SupervisorFault::ChildSignal => SupervisorOutcome::Signaled,
-            SupervisorFault::BrokenPipe | SupervisorFault::StalledControl => {
-                SupervisorOutcome::ControlFailed
-            }
-            SupervisorFault::ChildHang | SupervisorFault::CleanupEscalation => {
-                SupervisorOutcome::Escalated
-            }
-            _ if self.cleanup.escalations() > 0 => SupervisorOutcome::Escalated,
-            _ => SupervisorOutcome::Completed,
+        if self.control_failure {
+            return SupervisorOutcome::ControlFailed;
         }
+        if self.worker_signaled {
+            return SupervisorOutcome::Signaled;
+        }
+        if self.worker_crashed {
+            return SupervisorOutcome::Crashed;
+        }
+        if self.cleanup.escalations() > 0 {
+            return SupervisorOutcome::Escalated;
+        }
+        SupervisorOutcome::Completed
     }
 
     fn finish_report(mut self) -> SupervisorReport {
@@ -1403,7 +1462,13 @@ impl SupervisorReport {
 pub fn run_supervisor_simulation(
     spec: &SupervisorSpec,
 ) -> Result<SupervisorReport, SupervisorOracleError> {
-    let report = SupervisorMachine::new(spec.clone())?.run();
+    let mut machine = SupervisorMachine::prepare(spec.clone())?;
+    while !machine.is_complete() {
+        if !machine.step_one()? {
+            break;
+        }
+    }
+    let report = machine.finish();
     report.verify()?;
     Ok(report)
 }
@@ -1480,6 +1545,47 @@ mod tests {
                 assert!(first.steps > 0);
             }
         }
+    }
+
+    #[test]
+    fn seeded_schedule_state_and_stepping_are_deterministic() {
+        let first =
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::Baseline)).unwrap();
+        let second =
+            run_supervisor_simulation(&SupervisorSpec::new(2, SupervisorFault::Baseline)).unwrap();
+        assert_eq!(first.outcome, SupervisorOutcome::Completed);
+        assert_eq!(second.outcome, SupervisorOutcome::Completed);
+        assert_ne!(first.commands, second.commands);
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1..=8 {
+            let report = run_supervisor_simulation(&SupervisorSpec::new(
+                seed,
+                SupervisorFault::Baseline,
+            ))
+            .unwrap();
+            let command_order = report
+                .commands
+                .iter()
+                .map(|command| command.kind.label())
+                .collect::<Vec<_>>()
+                .join(",");
+            seen.insert((report.virtual_time_ns, report.steps, command_order));
+        }
+        assert!(seen.len() > 1);
+
+        let spec = SupervisorSpec::new(7, SupervisorFault::StaleReply);
+        let mut machine = SupervisorMachine::prepare(spec).unwrap();
+        let mut stepped = 0_u32;
+        while !machine.is_complete() {
+            assert!(machine.next_wake_deadline_ns().is_some());
+            if !machine.step_one().unwrap() {
+                break;
+            }
+            stepped = stepped.saturating_add(1);
+        }
+        let report = machine.finish();
+        report.verify().unwrap();
+        assert_eq!(report.steps, stepped);
     }
 
     #[test]

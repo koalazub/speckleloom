@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use capture_sim::{
     ActorId, FAULT_KIND_NAMES, FaultSpec, MAX_PLAN_INPUT_BYTES, ScenarioId, ScenarioPlan,
+    StorageFault,
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -291,7 +292,7 @@ fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
     assert!(scenarios.status.success());
     assert_eq!(
         stdout(&scenarios),
-        "protocol_pipeline\napp_service\nreplay_worker\nacquisition_recording\nsupervisor_process\n"
+        "protocol_pipeline\napp_service\nreplay_worker\nacquisition_recording\nsupervisor_process\nstorage_lifecycle\n"
     );
     let faults = run_cli(&["list-faults"]);
     assert!(faults.status.success());
@@ -333,6 +334,7 @@ fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
     for scenario in [
         ScenarioId::AcquisitionRecording,
         ScenarioId::SupervisorProcess,
+        ScenarioId::StorageLifecycle,
     ] {
         let name = scenario.name();
         let validate = run_cli(&["validate-plan", "--scenario", name]);
@@ -344,4 +346,32 @@ fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
         assert!(run_stdout.contains("\"status\":\"passed\""));
         assert!(run_stdout.contains(&format!("\"scenario\":\"{name}\"")));
     }
+
+    let mut storage_fault_plan = ScenarioPlan::default_for(ScenarioId::StorageLifecycle);
+    storage_fault_plan.faults.push(FaultSpec::Storage {
+        ordinal: StorageFault::MarkerCleanupFailure.ordinal(),
+        fault: StorageFault::MarkerCleanupFailure,
+    });
+    let storage_fault_json = storage_fault_plan.canonical_json().unwrap();
+    let validate_fault = run_cli(&[
+        "validate-plan",
+        "--plan-json",
+        &storage_fault_json,
+    ]);
+    assert!(validate_fault.status.success(), "{}", stderr(&validate_fault));
+    let validate_stdout = stdout(&validate_fault);
+    assert_eq!(field(&validate_stdout, "scenario"), "storage_lifecycle");
+    assert_eq!(field(&validate_stdout, "faults"), "storage_fault");
+    let run_fault = run_cli(&[
+        "run",
+        "--seed",
+        "3",
+        "--plan-json",
+        &storage_fault_json,
+        "--json",
+    ]);
+    assert!(run_fault.status.success(), "{}", stderr(&run_fault));
+    let run_fault_stdout = stdout(&run_fault);
+    assert!(run_fault_stdout.contains("\"status\":\"passed\""));
+    assert!(run_fault_stdout.contains("\"scenario\":\"storage_lifecycle\""));
 }

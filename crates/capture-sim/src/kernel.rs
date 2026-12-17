@@ -56,6 +56,7 @@ pub enum WakeReason {
     PreviewCadence,
     SupervisorStep,
     SupervisorDeadline,
+    StorageStep,
 }
 
 impl WakeReason {
@@ -74,6 +75,7 @@ impl WakeReason {
             Self::PreviewCadence => "preview_cadence",
             Self::SupervisorStep => "supervisor_step",
             Self::SupervisorDeadline => "supervisor_deadline",
+            Self::StorageStep => "storage_step",
         }
     }
 }

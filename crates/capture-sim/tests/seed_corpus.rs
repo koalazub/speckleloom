@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use capture_sim::supervisor::SupervisorFault;
 use capture_sim::{
     AcquisitionFault, ActorId, BoundFailure, BuildRevision, FaultSpec, MAX_RUN_OUTPUT_BYTES,
-    MIN_TRACE_BYTES, PlanError, PlanField, ReplayFault, RunError, RunFailure, RunOutcome,
-    RunReport, ScenarioId, ScenarioPlan, SimSeed, TraceLimits, run_scenario,
+    MIN_TRACE_BYTES, OracleId, PlanError, PlanField, ReplayFault, RunError, RunFailure, RunOutcome,
+    RunReport, ScenarioId, ScenarioPlan, SimSeed, StorageFault, TraceLimits, run_scenario,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -248,6 +248,13 @@ fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
                 fault: SupervisorFault::ChildHang,
             },
         ),
+        (
+            ScenarioId::StorageLifecycle,
+            FaultSpec::Storage {
+                ordinal: StorageFault::ShortWrite.ordinal(),
+                fault: StorageFault::ShortWrite,
+            },
+        ),
     ];
     for (scenario, fault) in cases {
         for seed in [1_u64, 2, 3, 9, 42] {
@@ -280,6 +287,7 @@ fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
                 ScenarioId::ReplayWorker
                     | ScenarioId::AcquisitionRecording
                     | ScenarioId::SupervisorProcess
+                    | ScenarioId::StorageLifecycle
             ) {
                 let output_text = String::from_utf8(first.output.clone()).unwrap();
                 assert!(output_text.contains("faults_applied=1"));
@@ -504,7 +512,10 @@ fn trace_output_step_and_time_limits_are_bounded_and_typed() {
             ..base.clone()
         };
         let pending_report = run_scenario(SimSeed::new(5), &pending_plan).unwrap();
-        if scenario == ScenarioId::AppService {
+        if matches!(
+            scenario,
+            ScenarioId::AppService | ScenarioId::SupervisorProcess | ScenarioId::StorageLifecycle
+        ) {
             assert_eq!(pending_report.outcome, RunOutcome::Passed);
         } else {
             assert!(
@@ -663,4 +674,261 @@ fn failure_seed_minimization_labels_and_replays_exact_trace() {
         fs::read(&replay_trace_path).unwrap()
     );
     assert_eq!(fs::read(&replay_trace_path).unwrap(), first.trace.bytes);
+}
+
+const DEFAULT_SWEEP_SEEDS: u64 = 8;
+const MAX_SWEEP_SEEDS: u64 = 256;
+
+#[test]
+fn storage_lifecycle_default_executes_finalization_recovery_and_accounting() {
+    let plan = ScenarioPlan::default_for(ScenarioId::StorageLifecycle);
+    for seed in [1_u64, 2, 9, 17, 65_535] {
+        let report = run_scenario(SimSeed::new(seed), &plan).unwrap();
+        assert_eq!(
+            report.outcome,
+            RunOutcome::Passed,
+            "seed {seed}: {}",
+            report.render_report()
+        );
+        assert_report_invariants(&report, &plan, SimSeed::new(seed));
+        let output = String::from_utf8(report.output.clone()).unwrap();
+        assert_eq!(field(&output, "seed"), seed.to_string());
+        assert_eq!(field(&output, "faults_applied"), "0");
+        assert_eq!(field(&output, "faults_verified"), "0");
+        assert_eq!(field(&output, "artifacts"), "10");
+        assert_eq!(field(&output, "crash_verified"), "true");
+        assert_eq!(field(&output, "finalization_verified"), "true");
+        assert_eq!(field(&output, "open_handles"), "0");
+        assert_eq!(field(&output, "history_dropped"), "0");
+        assert_eq!(field(&output, "state_sha256").len(), 64);
+        assert!(field(&output, "total_file_bytes").parse::<u64>().unwrap() > 0);
+        assert_eq!(
+            field(&output, "total_file_bytes"),
+            field(&output, "durable_file_bytes")
+        );
+        assert_eq!(field(&output, "volatile_file_bytes"), "0");
+        assert!(
+            field(&output, "peak_file_bytes")
+                .parse::<u64>()
+                .unwrap()
+                >= field(&output, "total_file_bytes").parse::<u64>().unwrap()
+        );
+        assert!(field(&output, "crashes").parse::<u64>().unwrap() >= 1);
+        let trace = String::from_utf8(report.trace.bytes.clone()).unwrap();
+        for phase in [
+            "prepare",
+            "raw_evt3",
+            "mcap_recording",
+            "derived_mcap",
+            "native_rrd",
+            "staged_rrd",
+            "export_directory",
+            "piezo_spool",
+            "settings",
+            "replay_index",
+            "clip_export",
+            "quarantine",
+            "crash_recovery",
+            "storage_fault",
+            "accounting",
+            "finalize",
+        ] {
+            assert!(
+                trace.contains(&format!("storage actor=701 event=phase phase={phase}")),
+                "trace missing phase {phase}:\n{trace}"
+            );
+        }
+        assert!(trace.contains("storage actor=701 event=crash"));
+        assert!(trace.contains("durable_artifacts=10 verified=1"));
+        assert!(trace.contains("storage actor=701 event=accounting"));
+        assert!(trace.contains("storage actor=701 event=finalize artifacts=10"));
+        assert!(trace.contains("faults_recovered=0 verified=1"));
+        for &id in OracleId::ALL {
+            assert!(
+                report.oracle_execution.observe_calls(id) > 0,
+                "oracle {} did not observe",
+                id.name()
+            );
+            assert_eq!(report.oracle_execution.finish_calls(id), 1);
+        }
+    }
+}
+
+#[test]
+fn storage_bound_failure_minimizes_and_replays_exact_cli_trace() {
+    let mut plan = ScenarioPlan::default_for(ScenarioId::StorageLifecycle);
+    plan.limits.max_steps = 2;
+    let original_seed = 42_u64;
+    let (minimized, label) = minimize_seed(&plan, original_seed).expect("failing storage seed");
+    assert_eq!(label, "bound:steps");
+    assert!(minimized < original_seed);
+    assert_eq!(
+        minimize_seed(&plan, original_seed),
+        Some((minimized, label.clone()))
+    );
+    let first = run_scenario(SimSeed::new(minimized), &plan).unwrap();
+    let second = run_scenario(SimSeed::new(minimized), &plan).unwrap();
+    match &first.outcome {
+        RunOutcome::Failed(RunFailure::Bound(BoundFailure::Steps { steps, limit })) => {
+            assert_eq!(*steps, 2);
+            assert_eq!(*limit, 2);
+        }
+        other => panic!("expected step bound, got {other:?}"),
+    }
+    assert_eq!(first.trace.bytes, second.trace.bytes);
+    assert_eq!(first.output, second.output);
+    assert_report_invariants(&first, &plan, SimSeed::new(minimized));
+    let directory = TestDir::new("storage-bound-minimized");
+    let plan_path = directory.join("storage-bound-plan.json");
+    fs::write(&plan_path, plan.canonical_json().unwrap()).unwrap();
+    let trace_path = directory.join("first.trace");
+    let seed_text = minimized.to_string();
+    let run = run_cli(&[
+        "run",
+        "--seed",
+        &seed_text,
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--trace",
+        trace_path.to_str().unwrap(),
+    ]);
+    assert_eq!(run.status.code(), Some(1));
+    let run_stdout = stdout(&run);
+    assert!(run_stdout.contains("status=failed"));
+    assert!(run_stdout.contains("failure=bound"));
+    assert_eq!(
+        field(&run_stdout, "trace_sha256"),
+        first.trace.hash.to_hex()
+    );
+    assert_eq!(
+        field(&run_stdout, "output_sha256"),
+        first.output_hash.to_hex()
+    );
+    assert_eq!(field(&run_stdout, "replay_command"), first.replay_command);
+    let replay_trace_path = directory.join("replay.trace");
+    let replay = run_cli(&[
+        "replay",
+        "--seed",
+        &seed_text,
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--expected-trace-hash",
+        &first.trace.hash.to_hex(),
+        "--expected-output-hash",
+        &first.output_hash.to_hex(),
+        "--trace",
+        replay_trace_path.to_str().unwrap(),
+    ]);
+    assert_eq!(replay.status.code(), Some(1));
+    let replay_stdout = stdout(&replay);
+    assert!(replay_stdout.contains("replay_match=true"));
+    assert_eq!(fs::read(&trace_path).unwrap(), first.trace.bytes);
+    assert_eq!(fs::read(&replay_trace_path).unwrap(), first.trace.bytes);
+}
+
+#[test]
+fn supervisor_process_outer_plan_bounds_inner_actor_steps() {
+    let plan = ScenarioPlan::default_for(ScenarioId::SupervisorProcess);
+    let first = run_scenario(SimSeed::new(1), &plan).unwrap();
+    let second = run_scenario(SimSeed::new(2), &plan).unwrap();
+    assert_eq!(first.outcome, RunOutcome::Passed);
+    assert_eq!(second.outcome, RunOutcome::Passed);
+    let first_output = String::from_utf8(first.output.clone()).unwrap();
+    let second_output = String::from_utf8(second.output.clone()).unwrap();
+    assert_eq!(
+        field(&first_output, "report_steps"),
+        first.steps.to_string()
+    );
+    assert_eq!(
+        field(&second_output, "report_steps"),
+        second.steps.to_string()
+    );
+    assert_eq!(first.kernel.fired, first.steps);
+    assert_eq!(first.kernel.scheduled, first.steps);
+    assert_eq!(first.kernel.canceled, 0);
+    assert_eq!(first.kernel.pending, 0);
+    let first_command = first_output
+        .lines()
+        .find(|line| line.starts_with("command sequence=1 "))
+        .unwrap();
+    let second_command = second_output
+        .lines()
+        .find(|line| line.starts_with("command sequence=1 "))
+        .unwrap();
+    assert_ne!(first_command, second_command);
+
+    let mut step_plan = plan.clone();
+    step_plan.limits.max_steps = 1;
+    let limited = run_scenario(SimSeed::new(5), &step_plan).unwrap();
+    assert!(matches!(
+        limited.outcome,
+        RunOutcome::Failed(RunFailure::Bound(BoundFailure::Steps {
+            steps: 1,
+            limit: 1
+        }))
+    ));
+    let mut time_plan = plan;
+    time_plan.limits.max_virtual_time_ns = 10;
+    let timed = run_scenario(SimSeed::new(5), &time_plan).unwrap();
+    assert!(matches!(
+        timed.outcome,
+        RunOutcome::Failed(RunFailure::Bound(BoundFailure::VirtualTime {
+            limit_ns: 10,
+            ..
+        }))
+    ));
+}
+
+#[test]
+fn bounded_seed_sweep_replays_all_scenarios_within_bounds() {
+    let start = env::var("CAPTURE_SIM_SWEEP_START")
+        .map(|raw| raw.parse::<u64>().expect("sweep start must be a u64"))
+        .unwrap_or(0);
+    let count = env::var("CAPTURE_SIM_SWEEP_COUNT")
+        .map(|raw| raw.parse::<u64>().expect("sweep count must be a u64"))
+        .unwrap_or(DEFAULT_SWEEP_SEEDS);
+    assert!(
+        count > 0 && count <= MAX_SWEEP_SEEDS,
+        "sweep count {count} outside 1..={MAX_SWEEP_SEEDS}"
+    );
+    assert!(
+        start.checked_add(count).is_some(),
+        "sweep range starting at {start} with count {count} overflows"
+    );
+    for &scenario in ScenarioId::ALL {
+        let plan = ScenarioPlan::default_for(scenario);
+        for offset in 0..count {
+            let seed_value = start.checked_add(offset).unwrap();
+            let seed = SimSeed::new(seed_value);
+            let first = run_scenario(seed, &plan).unwrap();
+            let second = run_scenario(seed, &plan).unwrap();
+            assert_eq!(
+                first.outcome,
+                RunOutcome::Passed,
+                "scenario {} seed {seed_value}: {}",
+                scenario.name(),
+                first.render_report()
+            );
+            assert_eq!(second.outcome, RunOutcome::Passed);
+            assert_eq!(first.trace.bytes, second.trace.bytes);
+            assert_eq!(first.trace.hash, second.trace.hash);
+            assert_eq!(first.output, second.output);
+            assert_eq!(first.output_hash, second.output_hash);
+            assert_eq!(first.steps, second.steps);
+            assert_eq!(first.final_time, second.final_time);
+            assert_eq!(first.replay_command, second.replay_command);
+            assert!(first.steps <= plan.limits.max_steps);
+            assert!(first.final_time.nanoseconds() <= plan.limits.max_virtual_time_ns);
+            assert_eq!(first.kernel.pending, 0);
+            assert_eq!(
+                first.oracle_execution.total_finish_calls(),
+                OracleId::ALL.len() as u64
+            );
+            assert_eq!(
+                second.oracle_execution.total_finish_calls(),
+                OracleId::ALL.len() as u64
+            );
+            assert_report_invariants(&first, &plan, seed);
+        }
+    }
 }

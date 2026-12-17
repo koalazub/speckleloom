@@ -3,11 +3,11 @@ use std::fmt;
 
 use crate::clock::SimTime;
 use crate::kernel::{ActorId, KernelCounters};
-use crate::plan::{RunLimits, TraceLimits};
+use crate::plan::{RunLimits, StorageFault, TraceLimits};
 use crate::trace::{
     AcquisitionChannel, AcquisitionPreviewState, AcquisitionRecordingState, AcquisitionTraceEvent,
-    ReplayLifecycleState, ReplayOutputTraceEvent, ReplayTraceEvent, TraceEventKind, TraceMetadata,
-    TraceRecord, TraceStats,
+    ReplayLifecycleState, ReplayOutputTraceEvent, ReplayTraceEvent, StorageTraceEvent, TraceEventKind,
+    TraceMetadata, TraceRecord, TraceStats,
 };
 use native_acquisition::{
     RecordingLifecycle, RecordingOutcome, recording_lifecycle_transition_legal,
@@ -29,6 +29,7 @@ pub enum OracleId {
     Bounds,
     Replay,
     Acquisition,
+    Storage,
 }
 
 impl OracleId {
@@ -39,6 +40,7 @@ impl OracleId {
         Self::Bounds,
         Self::Replay,
         Self::Acquisition,
+        Self::Storage,
     ];
 
     pub const fn code(self) -> u32 {
@@ -49,6 +51,7 @@ impl OracleId {
             Self::Bounds => 4,
             Self::Replay => 5,
             Self::Acquisition => 6,
+            Self::Storage => 7,
         }
     }
 
@@ -60,6 +63,7 @@ impl OracleId {
             Self::Bounds => "bounds",
             Self::Replay => "replay",
             Self::Acquisition => "acquisition",
+            Self::Storage => "storage",
         }
     }
 }
@@ -325,6 +329,55 @@ pub enum AcquisitionViolation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageViolation {
+    ActivityAfterFinalize,
+    DuplicateFinalize,
+    UnverifiedFinalize {
+        verified: bool,
+    },
+    MissingFinalize,
+    MissingAccounting,
+    MissingCrashObservation,
+    CrashUnverified {
+        verified: bool,
+        durable_artifacts: u64,
+    },
+    AccountCapacityExceeded {
+        bytes: u64,
+        limit: u64,
+    },
+    AccountDurableExceedsTotal {
+        durable: u64,
+        total: u64,
+    },
+    AccountPeakBelowTotal {
+        peak: u64,
+        total: u64,
+    },
+    AccountHandlesExceeded {
+        handles: u64,
+        limit: u64,
+    },
+    AccountNodesExceeded {
+        nodes: u64,
+        limit: u64,
+    },
+    HistoryTruncated {
+        dropped: u64,
+    },
+    FaultNotVerified {
+        fault: StorageFault,
+        injected: bool,
+        recovered: bool,
+        durable_after: bool,
+    },
+    FaultCountMismatch {
+        expected: u64,
+        actual: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OracleViolation {
     Protocol(ProtocolViolation),
     Liveness(LivenessViolation),
@@ -332,6 +385,7 @@ pub enum OracleViolation {
     Bounds(BoundsViolation),
     Replay(ReplayViolation),
     Acquisition(AcquisitionViolation),
+    Storage(StorageViolation),
 }
 
 impl OracleViolation {
@@ -343,6 +397,7 @@ impl OracleViolation {
             Self::Bounds(_) => "bounds",
             Self::Replay(_) => "replay",
             Self::Acquisition(_) => "acquisition",
+            Self::Storage(_) => "storage",
         }
     }
 
@@ -444,6 +499,31 @@ impl OracleViolation {
                 }
                 AcquisitionViolation::MissingFinalization => "acquisition.missing_finalization",
                 AcquisitionViolation::MissingShutdown => "acquisition.missing_shutdown",
+            },
+            Self::Storage(violation) => match violation {
+                StorageViolation::ActivityAfterFinalize => "storage.activity_after_finalize",
+                StorageViolation::DuplicateFinalize => "storage.duplicate_finalize",
+                StorageViolation::UnverifiedFinalize { .. } => "storage.unverified_finalize",
+                StorageViolation::MissingFinalize => "storage.missing_finalize",
+                StorageViolation::MissingAccounting => "storage.missing_accounting",
+                StorageViolation::MissingCrashObservation => "storage.missing_crash_observation",
+                StorageViolation::CrashUnverified { .. } => "storage.crash_unverified",
+                StorageViolation::AccountCapacityExceeded { .. } => {
+                    "storage.account_capacity_exceeded"
+                }
+                StorageViolation::AccountDurableExceedsTotal { .. } => {
+                    "storage.account_durable_exceeds_total"
+                }
+                StorageViolation::AccountPeakBelowTotal { .. } => {
+                    "storage.account_peak_below_total"
+                }
+                StorageViolation::AccountHandlesExceeded { .. } => {
+                    "storage.account_handles_exceeded"
+                }
+                StorageViolation::AccountNodesExceeded { .. } => "storage.account_nodes_exceeded",
+                StorageViolation::HistoryTruncated { .. } => "storage.history_truncated",
+                StorageViolation::FaultNotVerified { .. } => "storage.fault_not_verified",
+                StorageViolation::FaultCountMismatch { .. } => "storage.fault_count_mismatch",
             },
         }
     }
@@ -838,6 +918,71 @@ impl fmt::Display for OracleViolation {
                     formatter.write_str("acquisition scenario completed without shutdown")
                 }
             },
+            Self::Storage(violation) => match violation {
+                StorageViolation::ActivityAfterFinalize => {
+                    formatter.write_str("storage activity occurred after finalization")
+                }
+                StorageViolation::DuplicateFinalize => {
+                    formatter.write_str("storage scenario finalized more than once")
+                }
+                StorageViolation::UnverifiedFinalize { verified } => write!(
+                    formatter,
+                    "storage finalization was not verified (verified={verified})"
+                ),
+                StorageViolation::MissingFinalize => {
+                    formatter.write_str("storage scenario completed without finalization")
+                }
+                StorageViolation::MissingAccounting => {
+                    formatter.write_str("storage finalization occurred without accounting")
+                }
+                StorageViolation::MissingCrashObservation => {
+                    formatter.write_str("storage finalization occurred without crash verification")
+                }
+                StorageViolation::CrashUnverified {
+                    verified,
+                    durable_artifacts,
+                } => write!(
+                    formatter,
+                    "storage crash verification failed (verified={verified}, durable_artifacts={durable_artifacts})"
+                ),
+                StorageViolation::AccountCapacityExceeded { bytes, limit } => write!(
+                    formatter,
+                    "storage owned bytes {bytes} exceed capacity {limit}"
+                ),
+                StorageViolation::AccountDurableExceedsTotal { durable, total } => write!(
+                    formatter,
+                    "storage durable bytes {durable} exceed total bytes {total}"
+                ),
+                StorageViolation::AccountPeakBelowTotal { peak, total } => write!(
+                    formatter,
+                    "storage peak bytes {peak} are below total bytes {total}"
+                ),
+                StorageViolation::AccountHandlesExceeded { handles, limit } => write!(
+                    formatter,
+                    "storage open handles {handles} exceed limit {limit}"
+                ),
+                StorageViolation::AccountNodesExceeded { nodes, limit } => write!(
+                    formatter,
+                    "storage nodes {nodes} exceed limit {limit}"
+                ),
+                StorageViolation::HistoryTruncated { dropped } => {
+                    write!(formatter, "storage history dropped {dropped} records")
+                }
+                StorageViolation::FaultNotVerified {
+                    fault,
+                    injected,
+                    recovered,
+                    durable_after,
+                } => write!(
+                    formatter,
+                    "storage fault {} was not verified (injected={injected}, recovered={recovered}, durable_after={durable_after})",
+                    fault.name()
+                ),
+                StorageViolation::FaultCountMismatch { expected, actual } => write!(
+                    formatter,
+                    "storage finalized {actual} recovered faults after {expected} verified faults"
+                ),
+            },
         }
     }
 }
@@ -904,6 +1049,30 @@ pub trait Oracle {
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure>;
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OracleExecution {
+    observe_calls: BTreeMap<OracleId, u64>,
+    finish_calls: BTreeMap<OracleId, u64>,
+}
+
+impl OracleExecution {
+    pub fn observe_calls(&self, id: OracleId) -> u64 {
+        self.observe_calls.get(&id).copied().unwrap_or(0)
+    }
+
+    pub fn finish_calls(&self, id: OracleId) -> u64 {
+        self.finish_calls.get(&id).copied().unwrap_or(0)
+    }
+
+    pub fn total_observe_calls(&self) -> u64 {
+        self.observe_calls.values().copied().sum()
+    }
+
+    pub fn total_finish_calls(&self) -> u64 {
+        self.finish_calls.values().copied().sum()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OracleRegistryError {
     DuplicateId { id: OracleId },
@@ -923,12 +1092,14 @@ impl std::error::Error for OracleRegistryError {}
 
 pub struct OracleRegistry {
     oracles: BTreeMap<OracleId, Box<dyn Oracle>>,
+    execution: OracleExecution,
 }
 
 impl OracleRegistry {
     pub fn new() -> Self {
         Self {
             oracles: BTreeMap::new(),
+            execution: OracleExecution::default(),
         }
     }
 
@@ -953,6 +1124,9 @@ impl OracleRegistry {
             .oracles
             .insert(OracleId::Acquisition, Box::new(AcquisitionOracle::new()));
         registry
+            .oracles
+            .insert(OracleId::Storage, Box::new(StorageOracle::new()));
+        registry
     }
 
     pub fn register(&mut self, oracle: Box<dyn Oracle>) -> Result<(), OracleRegistryError> {
@@ -969,17 +1143,35 @@ impl OracleRegistry {
         record: &TraceRecord,
         context: &OracleContext<'_>,
     ) -> Result<(), OracleFailure> {
-        for oracle in self.oracles.values_mut() {
+        let Self {
+            oracles,
+            execution,
+        } = self;
+        for oracle in oracles.values_mut() {
+            let id = oracle.id();
+            let entry = execution.observe_calls.entry(id).or_insert(0);
+            *entry = entry.saturating_add(1);
             oracle.observe(record, context)?;
         }
         Ok(())
     }
 
     pub fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
-        for oracle in self.oracles.values_mut() {
+        let Self {
+            oracles,
+            execution,
+        } = self;
+        for oracle in oracles.values_mut() {
+            let id = oracle.id();
+            let entry = execution.finish_calls.entry(id).or_insert(0);
+            *entry = entry.saturating_add(1);
             oracle.finish(context)?;
         }
         Ok(())
+    }
+
+    pub fn execution(&self) -> &OracleExecution {
+        &self.execution
     }
 
     pub fn ids(&self) -> impl Iterator<Item = OracleId> + '_ {
@@ -1151,7 +1343,8 @@ impl Oracle for ProtocolOracle {
             | TraceEventKind::Replay { .. }
             | TraceEventKind::Service { .. }
             | TraceEventKind::Acquisition { .. }
-            | TraceEventKind::Supervisor { .. } => {}
+            | TraceEventKind::Supervisor { .. }
+            | TraceEventKind::Storage { .. } => {}
         }
         Ok(())
     }
@@ -2514,6 +2707,210 @@ impl Oracle for AcquisitionOracle {
     }
 }
 
+fn storage_failure(violation: StorageViolation, context: &OracleContext<'_>) -> OracleFailure {
+    OracleFailure::new(
+        OracleId::Storage,
+        OracleViolation::Storage(violation),
+        context.now,
+        context.steps,
+    )
+}
+
+#[derive(Debug, Default)]
+struct StorageOracle {
+    saw_activity: bool,
+    accounting_seen: bool,
+    crash_seen: bool,
+    fault_count: u64,
+    finalized: bool,
+}
+
+impl StorageOracle {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Oracle for StorageOracle {
+    fn id(&self) -> OracleId {
+        OracleId::Storage
+    }
+
+    fn observe(
+        &mut self,
+        record: &TraceRecord,
+        context: &OracleContext<'_>,
+    ) -> Result<(), OracleFailure> {
+        let TraceEventKind::Storage { event, .. } = record.event else {
+            return Ok(());
+        };
+        self.saw_activity = true;
+        if self.finalized {
+            let violation = if matches!(event, StorageTraceEvent::Finalize { .. }) {
+                StorageViolation::DuplicateFinalize
+            } else {
+                StorageViolation::ActivityAfterFinalize
+            };
+            return Err(storage_failure(violation, context));
+        }
+        match event {
+            StorageTraceEvent::Phase { .. } => {}
+            StorageTraceEvent::Crash {
+                verified,
+                durable_artifacts,
+                ..
+            } => {
+                if !verified || durable_artifacts == 0 {
+                    return Err(storage_failure(
+                        StorageViolation::CrashUnverified {
+                            verified,
+                            durable_artifacts,
+                        },
+                        context,
+                    ));
+                }
+                self.crash_seen = true;
+            }
+            StorageTraceEvent::Fault {
+                fault,
+                injected,
+                recovered,
+                durable_after,
+            } => {
+                if !injected || !recovered || !durable_after {
+                    return Err(storage_failure(
+                        StorageViolation::FaultNotVerified {
+                            fault,
+                            injected,
+                            recovered,
+                            durable_after,
+                        },
+                        context,
+                    ));
+                }
+                self.fault_count = self.fault_count.saturating_add(1);
+            }
+            StorageTraceEvent::Accounting {
+                total_file_bytes,
+                durable_file_bytes,
+                peak_file_bytes,
+                capacity_bytes,
+                open_handles,
+                handle_limit,
+                nodes,
+                node_limit,
+                history_dropped,
+            } => {
+                if total_file_bytes > capacity_bytes {
+                    return Err(storage_failure(
+                        StorageViolation::AccountCapacityExceeded {
+                            bytes: total_file_bytes,
+                            limit: capacity_bytes,
+                        },
+                        context,
+                    ));
+                }
+                if durable_file_bytes > total_file_bytes {
+                    return Err(storage_failure(
+                        StorageViolation::AccountDurableExceedsTotal {
+                            durable: durable_file_bytes,
+                            total: total_file_bytes,
+                        },
+                        context,
+                    ));
+                }
+                if peak_file_bytes < total_file_bytes {
+                    return Err(storage_failure(
+                        StorageViolation::AccountPeakBelowTotal {
+                            peak: peak_file_bytes,
+                            total: total_file_bytes,
+                        },
+                        context,
+                    ));
+                }
+                if open_handles > handle_limit {
+                    return Err(storage_failure(
+                        StorageViolation::AccountHandlesExceeded {
+                            handles: open_handles,
+                            limit: handle_limit,
+                        },
+                        context,
+                    ));
+                }
+                if nodes > node_limit {
+                    return Err(storage_failure(
+                        StorageViolation::AccountNodesExceeded {
+                            nodes,
+                            limit: node_limit,
+                        },
+                        context,
+                    ));
+                }
+                if history_dropped > 0 {
+                    return Err(storage_failure(
+                        StorageViolation::HistoryTruncated {
+                            dropped: history_dropped,
+                        },
+                        context,
+                    ));
+                }
+                self.accounting_seen = true;
+            }
+            StorageTraceEvent::Finalize {
+                faults_recovered,
+                verified,
+                ..
+            } => {
+                if self.finalized {
+                    return Err(storage_failure(
+                        StorageViolation::DuplicateFinalize,
+                        context,
+                    ));
+                }
+                self.finalized = true;
+                if !verified {
+                    return Err(storage_failure(
+                        StorageViolation::UnverifiedFinalize { verified },
+                        context,
+                    ));
+                }
+                if !self.accounting_seen {
+                    return Err(storage_failure(
+                        StorageViolation::MissingAccounting,
+                        context,
+                    ));
+                }
+                if !self.crash_seen {
+                    return Err(storage_failure(
+                        StorageViolation::MissingCrashObservation,
+                        context,
+                    ));
+                }
+                if faults_recovered != self.fault_count {
+                    return Err(storage_failure(
+                        StorageViolation::FaultCountMismatch {
+                            expected: self.fault_count,
+                            actual: faults_recovered,
+                        },
+                        context,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        if self.saw_activity && !self.finalized {
+            return Err(storage_failure(
+                StorageViolation::MissingFinalize,
+                context,
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3182,13 +3579,15 @@ mod tests {
                 OracleId::Accounting,
                 OracleId::Bounds,
                 OracleId::Replay,
-                OracleId::Acquisition
+                OracleId::Acquisition,
+                OracleId::Storage
             ]
         );
         assert_eq!(OracleId::Protocol.code(), 1);
         assert_eq!(OracleId::Bounds.code(), 4);
         assert_eq!(OracleId::Replay.code(), 5);
         assert_eq!(OracleId::Acquisition.code(), 6);
+        assert_eq!(OracleId::Storage.code(), 7);
         let mut registry = registry;
         assert_eq!(
             registry.register(Box::new(BoundsOracle::new())),
@@ -3229,6 +3628,205 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(failure.code(), "protocol.duplicate_issue");
+    }
+
+    #[test]
+    fn storage_oracle_detects_accounting_fault_and_finalization_violations() {
+        use super::{StorageOracle, StorageViolation};
+        use crate::plan::StorageFault;
+        use crate::trace::{
+            StorageTraceEvent, StorageTraceOutcome, StorageTracePhase,
+        };
+        let metadata = metadata();
+        let limits = RunLimits {
+            max_steps: 100,
+            max_virtual_time_ns: 1_000_000,
+            max_pending_wakes: 10,
+        };
+        let trace_limits = TraceLimits {
+            max_records: 100,
+            max_bytes: 100_000,
+        };
+        let context = base_context(
+            &metadata,
+            &limits,
+            &trace_limits,
+            SimulationStatus::Completed,
+        );
+        let actor = ActorId::new(701);
+        let event = |sequence: u64, event: StorageTraceEvent| TraceRecord {
+            sequence,
+            time: SimTime::from_nanoseconds(sequence),
+            event: TraceEventKind::Storage { actor, event },
+        };
+        let capacity_error = StorageOracle::new()
+            .observe(
+                &event(
+                    1,
+                    StorageTraceEvent::Accounting {
+                        total_file_bytes: 9,
+                        durable_file_bytes: 9,
+                        peak_file_bytes: 9,
+                        capacity_bytes: 8,
+                        open_handles: 0,
+                        handle_limit: 8,
+                        nodes: 1,
+                        node_limit: 8,
+                        history_dropped: 0,
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(
+            capacity_error.violation,
+            OracleViolation::Storage(StorageViolation::AccountCapacityExceeded {
+                bytes: 9,
+                limit: 8
+            })
+        );
+
+        let fault_error = StorageOracle::new()
+            .observe(
+                &event(
+                    1,
+                    StorageTraceEvent::Fault {
+                        fault: StorageFault::ShortWrite,
+                        injected: true,
+                        recovered: false,
+                        durable_after: true,
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(
+            fault_error.violation,
+            OracleViolation::Storage(StorageViolation::FaultNotVerified {
+                fault: StorageFault::ShortWrite,
+                injected: true,
+                recovered: false,
+                durable_after: true,
+            })
+        );
+
+        let mut oracle = StorageOracle::new();
+        oracle
+            .observe(
+                &event(
+                    1,
+                    StorageTraceEvent::Phase {
+                        phase: StorageTracePhase::Prepare,
+                        outcome: StorageTraceOutcome::Completed,
+                        bytes: 1,
+                        entries: 1,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        oracle
+            .observe(
+                &event(
+                    2,
+                    StorageTraceEvent::Crash {
+                        discarded_handles: 0,
+                        discarded_files: 0,
+                        discarded_bytes: 0,
+                        truncated_files: 0,
+                        lost_volatile_bytes: 0,
+                        durable_artifacts: 1,
+                        verified: true,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        oracle
+            .observe(
+                &event(
+                    3,
+                    StorageTraceEvent::Fault {
+                        fault: StorageFault::NoSpace,
+                        injected: true,
+                        recovered: true,
+                        durable_after: true,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        oracle
+            .observe(
+                &event(
+                    4,
+                    StorageTraceEvent::Accounting {
+                        total_file_bytes: 1,
+                        durable_file_bytes: 1,
+                        peak_file_bytes: 1,
+                        capacity_bytes: 8,
+                        open_handles: 0,
+                        handle_limit: 8,
+                        nodes: 1,
+                        node_limit: 8,
+                        history_dropped: 0,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        oracle
+            .observe(
+                &event(
+                    5,
+                    StorageTraceEvent::Finalize {
+                        artifacts: 1,
+                        faults_recovered: 1,
+                        verified: true,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        oracle.finish(&context).unwrap();
+        let duplicate = oracle
+            .observe(
+                &event(
+                    6,
+                    StorageTraceEvent::Finalize {
+                        artifacts: 1,
+                        faults_recovered: 1,
+                        verified: true,
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(
+            duplicate.violation,
+            OracleViolation::Storage(StorageViolation::DuplicateFinalize)
+        );
+
+        let mut missing = StorageOracle::new();
+        missing
+            .observe(
+                &event(
+                    1,
+                    StorageTraceEvent::Phase {
+                        phase: StorageTracePhase::Finalize,
+                        outcome: StorageTraceOutcome::Completed,
+                        bytes: 0,
+                        entries: 0,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        let missing_error = missing.finish(&context).unwrap_err();
+        assert_eq!(
+            missing_error.violation,
+            OracleViolation::Storage(StorageViolation::MissingFinalize)
+        );
     }
 
     #[test]

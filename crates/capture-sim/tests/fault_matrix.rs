@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use capture_sim::supervisor::SupervisorFault;
 use capture_sim::{
     AcquisitionFault, ActorId, FAULT_KIND_NAMES, FaultSpec, OracleId, OracleRegistry, ReplayFault,
-    RunFailure, RunOutcome, RunReport, ScenarioId, ScenarioPlan, SimSeed, run_scenario,
+    RunFailure, RunOutcome, RunReport, ScenarioId, ScenarioPlan, SimSeed, StorageFault,
+    run_scenario,
 };
 
 const REPLAY_FAULT_CASES: &[(u32, ReplayFault)] = &[
@@ -31,26 +32,7 @@ const REPLAY_FAULT_CASES: &[(u32, ReplayFault)] = &[
     (101, ReplayFault::OutputEpipe),
 ];
 
-const ALL_REPLAY_FAULTS: [ReplayFault; 18] = [
-    ReplayFault::MalformedFrame,
-    ReplayFault::TruncatedFrame,
-    ReplayFault::OversizedFrame,
-    ReplayFault::UnknownEnum,
-    ReplayFault::StaleGeneration,
-    ReplayFault::DuplicateCommand,
-    ReplayFault::OutputQueueFull,
-    ReplayFault::OutputStall,
-    ReplayFault::OutputEpipe,
-    ReplayFault::OutputDrainTimeout,
-    ReplayFault::DiskFailure,
-    ReplayFault::SourceMutation,
-    ReplayFault::SourceCorruption,
-    ReplayFault::LateCompletion,
-    ReplayFault::ExportTimeout,
-    ReplayFault::RelocateFailure,
-    ReplayFault::IndexFailure,
-    ReplayFault::PreviewError,
-];
+const ALL_REPLAY_FAULTS: [ReplayFault; 18] = ReplayFault::ALL;
 
 fn application_fault_kind(fault: FaultSpec) -> &'static str {
     match fault {
@@ -62,6 +44,7 @@ fn application_fault_kind(fault: FaultSpec) -> &'static str {
         FaultSpec::Replay { .. } => "replay_fault",
         FaultSpec::Acquisition { .. } => "acquisition_fault",
         FaultSpec::Supervisor { .. } => "supervisor_fault",
+        FaultSpec::Storage { .. } => "storage_fault",
     }
 }
 
@@ -268,6 +251,45 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
     }
     covered_kinds.insert("supervisor_fault");
 
+    for fault in StorageFault::ALL {
+        let spec = FaultSpec::Storage {
+            ordinal: fault.ordinal(),
+            fault,
+        };
+        assert_eq!(application_fault_kind(spec), "storage_fault");
+        assert_eq!(spec.kind_name(), "storage_fault");
+        let plan = plan_with_fault(ScenarioId::StorageLifecycle, spec);
+        for seed in [3_u64, 9, 42] {
+            let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let case = format!("storage fault {} seed {seed}", fault.name());
+            assert_deterministic(&first, &second, &case);
+            assert_eq!(
+                first.outcome,
+                RunOutcome::Passed,
+                "{case}: {}",
+                first.render_report()
+            );
+            assert_eq!(
+                first.replay_command,
+                expected_replay_command(SimSeed::new(seed), &plan, &first)
+            );
+            let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
+            assert!(trace.contains("fault_injected kind=storage_fault"));
+            assert!(trace.contains(&format!("fault={}", fault.name())));
+            assert!(trace.contains("storage actor=701 event=fault"));
+            let output = String::from_utf8(first.output.clone()).unwrap();
+            assert!(output.contains("faults_applied=1"), "{case}: {output}");
+            assert!(output.contains("faults_verified=1"), "{case}: {output}");
+            assert!(
+                output.contains(&format!("fault={} recovered=1 durable_after=1", fault.name())),
+                "{case}: {output}"
+            );
+            assert!(output.contains("finalization_verified=true"));
+        }
+        covered_kinds.insert("storage_fault");
+    }
+
     let expected_kinds = FAULT_KIND_NAMES.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(covered_kinds, expected_kinds);
     assert_eq!(
@@ -381,6 +403,13 @@ fn fault_plan_json_round_trips_every_fault_kind() {
                 fault: SupervisorFault::StaleReply,
             },
         ),
+        (
+            ScenarioId::StorageLifecycle,
+            FaultSpec::Storage {
+                ordinal: StorageFault::SourceMutation.ordinal(),
+                fault: StorageFault::SourceMutation,
+            },
+        ),
     ];
     let mut kinds = BTreeSet::new();
     for (scenario, fault) in specs {
@@ -418,4 +447,78 @@ fn standard_oracle_registry_exposes_every_typed_invariant() {
     }
     assert_eq!(names.len(), OracleId::ALL.len());
     assert_eq!(codes.len(), OracleId::ALL.len());
+}
+
+#[test]
+fn every_scenario_default_plan_validates_runs_and_executes_every_oracle() {
+    let registry = OracleRegistry::standard();
+    let mut scenario_names = BTreeSet::new();
+    for &scenario in ScenarioId::ALL {
+        assert!(scenario_names.insert(scenario.name()));
+        let plan = ScenarioPlan::default_for(scenario);
+        plan.validate().unwrap();
+        assert!(plan.faults.is_empty());
+        let canonical = plan.canonical_json().unwrap();
+        let parsed = ScenarioPlan::from_json_str(&canonical).unwrap();
+        assert_eq!(parsed, plan);
+        assert_eq!(parsed.config_hash().unwrap(), plan.config_hash().unwrap());
+        let first = run_scenario(SimSeed::new(9), &plan).unwrap();
+        let second = run_scenario(SimSeed::new(9), &plan).unwrap();
+        assert_eq!(
+            first.outcome,
+            RunOutcome::Passed,
+            "scenario {}: {}",
+            scenario.name(),
+            first.render_report()
+        );
+        assert_eq!(second.outcome, RunOutcome::Passed);
+        assert_eq!(first.trace.bytes, second.trace.bytes);
+        assert_eq!(first.output, second.output);
+        assert!(first.steps > 0);
+        assert!(first.trace.stats.stored_records > 0);
+        assert!(first.output.len() <= capture_sim::MAX_RUN_OUTPUT_BYTES);
+        for &id in OracleId::ALL {
+            assert!(registry.contains(id));
+            assert!(
+                first.oracle_execution.observe_calls(id) > 0,
+                "scenario {} oracle {} did not observe",
+                scenario.name(),
+                id.name()
+            );
+            assert_eq!(
+                first.oracle_execution.finish_calls(id),
+                1,
+                "scenario {} oracle {} did not finish",
+                scenario.name(),
+                id.name()
+            );
+            assert_eq!(
+                first.oracle_execution.observe_calls(id),
+                second.oracle_execution.observe_calls(id)
+            );
+            assert_eq!(
+                first.oracle_execution.finish_calls(id),
+                second.oracle_execution.finish_calls(id)
+            );
+        }
+        let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
+        assert!(trace.contains(&format!("scenario={}", scenario.name())));
+        match scenario {
+            ScenarioId::ProtocolPipeline => {
+                assert!(trace.contains("request_issued"));
+                assert!(trace.contains("response_accepted"));
+            }
+            ScenarioId::AppService => assert!(trace.contains("service actor=301")),
+            ScenarioId::ReplayWorker => assert!(trace.contains("replay actor=102")),
+            ScenarioId::AcquisitionRecording => assert!(trace.contains("acquisition actor=501")),
+            ScenarioId::SupervisorProcess => assert!(trace.contains("supervisor actor=601")),
+            ScenarioId::StorageLifecycle => {
+                assert!(trace.contains("storage actor=701 event=phase"));
+                assert!(trace.contains("storage actor=701 event=crash"));
+                assert!(trace.contains("storage actor=701 event=accounting"));
+                assert!(trace.contains("storage actor=701 event=finalize"));
+            }
+        }
+    }
+    assert_eq!(scenario_names.len(), ScenarioId::ALL.len());
 }
