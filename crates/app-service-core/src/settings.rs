@@ -663,7 +663,7 @@ impl Settings {
             SettingsCommand::SetAutoSetupScope(value) => self.auto_setup_scope = *value,
             SettingsCommand::SetPlaybackShortcuts(value) => {
                 value.validate().map_err(SettingsError::PlaybackShortcuts)?;
-                self.playback_shortcuts = value.clone();
+                self.playback_shortcuts = (**value).clone();
             }
             SettingsCommand::ReplaceShortcut { action, binding } => {
                 self.playback_shortcuts
@@ -690,7 +690,7 @@ pub enum SettingsCommand {
     SetAutoSetupHotPixelCalibration(bool),
     SetAutoSetupWavegen(bool),
     SetAutoSetupScope(bool),
-    SetPlaybackShortcuts(PlaybackShortcuts),
+    SetPlaybackShortcuts(Box<PlaybackShortcuts>),
     ReplaceShortcut {
         action: PlaybackAction,
         binding: String,
@@ -1322,16 +1322,18 @@ mod tests {
 
     #[test]
     fn settings_round_trip_is_exact_and_clean() {
-        let mut settings = Settings::default();
-        settings.output_dir = "Recordings\\tactile trial".to_owned();
-        settings.theme = ThemeMode::Light;
-        settings.default_source = DefaultSource::Synthetic;
-        settings.window_size = WindowSize::Medium;
-        settings.voice_commands = false;
-        settings.developer_mode = true;
-        settings.darken_bench_displays = true;
-        settings.auto_setup_bench = true;
-        settings.auto_setup_hot_pixel_calibration = true;
+        let mut settings = Settings {
+            output_dir: "Recordings\\tactile trial".to_owned(),
+            theme: ThemeMode::Light,
+            default_source: DefaultSource::Synthetic,
+            window_size: WindowSize::Medium,
+            voice_commands: false,
+            developer_mode: true,
+            darken_bench_displays: true,
+            auto_setup_bench: true,
+            auto_setup_hot_pixel_calibration: true,
+            ..Settings::default()
+        };
         settings
             .playback_shortcuts
             .replace(PlaybackAction::TogglePlayback, "k")
@@ -1401,8 +1403,10 @@ mod tests {
         let outcome = load_settings(&storage).unwrap();
         assert!(outcome.clean());
         assert_eq!(outcome.settings, Settings::default());
-        let mut settings = Settings::default();
-        settings.voice_commands = false;
+        let settings = Settings {
+            voice_commands: false,
+            ..Settings::default()
+        };
         save_settings(&storage, &settings).unwrap();
         assert_eq!(storage.writes.borrow().len(), 1);
         let loaded = load_settings(&storage).unwrap();

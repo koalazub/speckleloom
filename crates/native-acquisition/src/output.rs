@@ -527,7 +527,7 @@ mod tests {
         let mut bus = OutputBusCore::default();
         bus.publish_frame(vec![2]);
         bus.publish_terminal(vec![3], MonoTime::ZERO).unwrap();
-        assert!(bus.publish_frame(vec![4]) == false);
+        assert!(!bus.publish_frame(vec![4]));
         assert_eq!(bus.output_error(), None);
     }
 }

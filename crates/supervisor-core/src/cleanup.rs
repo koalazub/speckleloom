@@ -160,7 +160,7 @@ impl CleanupOwner {
     pub fn apply(
         &mut self,
         event: CleanupEvent,
-        now_ns: u64,
+        _now_ns: u64,
     ) -> Result<CleanupEffect, CleanupError> {
         if matches!(self.stage, CleanupStage::Poisoned) {
             return Err(CleanupError::LockPoisoned);

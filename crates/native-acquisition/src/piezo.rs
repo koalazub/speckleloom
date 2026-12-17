@@ -430,14 +430,13 @@ impl PiezoMachine {
             Stage::Streaming => {
                 if !self.buffers.is_empty()
                     && now.saturating_duration_since(self.batch_started) >= BATCH_MAX_AGE
+                    && let Some(batch) = self.buffers.take_batch()
                 {
-                    if let Some(batch) = self.buffers.take_batch() {
-                        self.batch_started = now;
-                        return PiezoStep {
-                            output: PiezoStepOutput::Batch(batch),
-                            wait: None,
-                        };
-                    }
+                    self.batch_started = now;
+                    return PiezoStep {
+                        output: PiezoStepOutput::Batch(batch),
+                        wait: None,
+                    };
                 }
                 let poll_timeout = if self.buffers.is_empty() {
                     READ_TIMEOUT

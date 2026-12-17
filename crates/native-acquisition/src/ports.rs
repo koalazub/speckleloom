@@ -12,7 +12,7 @@ use crate::time::HostTime;
 
 pub const DEFAULT_CAMERA_READ_TIMEOUT: Duration = Duration::from_millis(100);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CameraModelId(String);
 
 impl CameraModelId {
@@ -603,5 +603,8 @@ pub struct CameraConfigurationSubmission {
 }
 
 pub fn io_timeout(duration: Duration) -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, duration.to_string())
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("operation timed out after {} ns", duration.as_nanos()),
+    )
 }

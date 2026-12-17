@@ -283,7 +283,7 @@ impl ReconcilePlan {
     }
 
     pub fn has_command(&self, command: HardwareReconcileCommand) -> bool {
-        self.commands.iter().any(|existing| *existing == command)
+        self.commands.contains(&command)
     }
 }
 
@@ -331,10 +331,7 @@ pub fn reconcile(
                         HardwareDomain::Oscilloscope => {
                             Some(HardwareReconcileCommand::ConfigureScope)
                         }
-                        HardwareDomain::Camera
-                        | HardwareDomain::WaveformGenerator
-                        | HardwareDomain::Oscilloscope
-                        | HardwareDomain::Piezo => None,
+                        HardwareDomain::Camera | HardwareDomain::Piezo => None,
                     };
                     match command {
                         Some(step) => (DomainDisposition::Reconcile(step), Some(step)),

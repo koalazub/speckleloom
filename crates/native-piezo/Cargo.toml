@@ -5,5 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
-native-stream-types = { path = "../native-stream-types" }
+native-stream-types = { workspace = true }
 serialport = "=4.6.0"

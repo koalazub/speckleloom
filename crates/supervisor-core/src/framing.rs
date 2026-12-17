@@ -1,6 +1,6 @@
 use std::fmt;
 
-use capture_protocol::{CommonMessage, ProtocolError};
+use capture_protocol_core::{CommonMessage, ProtocolError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FramingFault {
@@ -81,10 +81,10 @@ impl FrameDecoder {
         let Some(prefix) = self.prefix() else {
             return Ok(None);
         };
-        let declared =
-            capture_protocol::declared_packet_length(prefix).map_err(FramingFault::Protocol)?;
+        let declared = capture_protocol_core::declared_packet_length(prefix)
+            .map_err(FramingFault::Protocol)?;
         let total = declared
-            .checked_add(capture_protocol::ENVELOPE_PREFIX_BYTES)
+            .checked_add(capture_protocol_core::ENVELOPE_PREFIX_BYTES)
             .ok_or(FramingFault::BufferLimit {
                 bytes: usize::MAX,
                 limit: self.max_packet_bytes,
@@ -113,7 +113,7 @@ impl FrameDecoder {
         while !remaining.is_empty() {
             let needed = match self.total_length()? {
                 Some(total) => total.saturating_sub(self.buffer.len()),
-                None => capture_protocol::ENVELOPE_PREFIX_BYTES - self.buffer.len(),
+                None => capture_protocol_core::ENVELOPE_PREFIX_BYTES - self.buffer.len(),
             };
             let take = needed.min(remaining.len());
             self.buffer.extend_from_slice(&remaining[..take]);
@@ -123,7 +123,7 @@ impl FrameDecoder {
             {
                 let packet = std::mem::take(&mut self.buffer);
                 let message =
-                    capture_protocol::decode_size_prefixed(&packet, &mut self.last_sequence)
+                    capture_protocol_core::decode_size_prefixed(&packet, &mut self.last_sequence)
                         .map_err(FramingFault::Protocol)?;
                 self.decoded = self.decoded.saturating_add(1);
                 output.push(message);

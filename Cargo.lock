@@ -4308,7 +4308,6 @@ name = "native-acquisition"
 version = "0.1.0"
 dependencies = [
  "capture-protocol",
- "native-recording",
  "native-stream-types",
 ]
 

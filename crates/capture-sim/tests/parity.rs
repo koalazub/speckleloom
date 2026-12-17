@@ -184,7 +184,7 @@ fn real_write_mcap_recording(
         .unwrap();
     file.write_all(&encode_mcap_header()).unwrap();
     for (channel, log_time_ns, payload) in records {
-        let record = encode_mcap_record(*channel, *log_time_ns, *payload).unwrap();
+        let record = encode_mcap_record(*channel, *log_time_ns, payload).unwrap();
         file.write_all(&record).unwrap();
     }
     file.write_all(&encode_mcap_footer()).unwrap();
@@ -290,7 +290,7 @@ fn mcap_channels_artifacts_and_recording_match_production_contract_and_real_file
     assert!(marker_bytes.starts_with(b"speckle-native-completion-v1"));
     for (channel, log_time_ns, payload) in &records {
         recording
-            .append_record(&mut vfs, *channel, *log_time_ns, *payload)
+            .append_record(&mut vfs, *channel, *log_time_ns, payload)
             .unwrap();
     }
     let receipt = recording.finalize(&mut vfs, 12_345).unwrap();

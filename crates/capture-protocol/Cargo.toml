@@ -14,4 +14,4 @@ raw-wire = []
 
 [dependencies]
 flatbuffers = "=25.12.19"
-native-stream-types = { path = "../native-stream-types" }
+native-stream-types = { workspace = true }

@@ -12,12 +12,12 @@ name = "capture-sim"
 path = "src/bin/capture_sim.rs"
 
 [dependencies]
-app-service-core = { path = "../app-service-core" }
-capture-protocol = { path = "../capture-protocol" }
-event-filters = { path = "../event-filters" }
-native-replay = { path = "../native-replay" }
-native-stream-types = { path = "../native-stream-types" }
-supervisor-core = { path = "../supervisor-core" }
+app-service-core = { workspace = true }
+capture-protocol = { workspace = true }
+event-filters = { workspace = true }
+native-replay = { workspace = true }
+native-stream-types = { workspace = true }
+supervisor-core = { workspace = true }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.11.3"

@@ -41,6 +41,14 @@ impl MonoTime {
     }
 }
 
+impl std::ops::Add<Duration> for MonoTime {
+    type Output = Self;
+
+    fn add(self, duration: Duration) -> Self {
+        self.saturating_add_duration(duration)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MonoDuration(u64);
 

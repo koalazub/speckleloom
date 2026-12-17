@@ -588,7 +588,7 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
             self.fail(failure.clone());
             return Ok(PreviewWorkerOutput::Failed(failure));
         }
-        let changed_generation = settings.generation != self.worker_generation;
+        let changed_generation = Some(settings.generation) != self.worker_generation;
         self.next_generation = self.next_generation.max(settings.generation);
         self.state = if settings.paused {
             PreviewState::Paused {
@@ -623,7 +623,7 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
     pub fn submit_batch(
         &mut self,
         batch: Arc<CapturedBatch>,
-        now: MonoTime,
+        _now: MonoTime,
     ) -> PreviewSubmitOutcome {
         let Some(settings) = self.state.settings().cloned() else {
             return PreviewSubmitOutcome::SkippedFailed;

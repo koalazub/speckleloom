@@ -59,6 +59,7 @@ impl VoiceIntent {
     }
 }
 
+#[cfg(test)]
 pub(super) fn normalize_transcript(transcript: &str) -> String {
     app_service_core::normalize_transcript(transcript)
 }

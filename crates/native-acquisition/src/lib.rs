@@ -13,29 +13,32 @@ mod recording;
 mod time;
 
 pub use camera::{
-    CameraCapabilities, CameraCatalog, CameraConfigurationCallStatus, CameraConfigurationDecision,
-    CameraConfigurationRuntime, CameraConfigurationState, CameraConfigurationSubmission,
-    CameraConfigurationTicket, CameraConnection, CameraDeviceEnumerator, CameraDiscoveryError,
-    CameraFailureClass, CameraIdentity, CameraModelId, CameraProbeOutcome, CameraReconcileAction,
+    CONFIGURATION_COMPLETION_TIMEOUT_NS, CameraCapabilities, CameraCatalog,
+    CameraConfigurationCallStatus, CameraConfigurationDecision, CameraConfigurationRuntime,
+    CameraConfigurationState, CameraConfigurationSubmission, CameraConfigurationTicket,
+    CameraConnection, CameraDeviceEnumerator, CameraDiscoveryError, CameraFailureClass,
+    CameraIdentity, CameraModelId, CameraProbeOutcome, CameraReconcileAction,
     CameraReconcileTrigger, CameraReconciler, CameraSelector, CameraSessionCore,
     CameraSessionState, CameraSupport, CameraTopology, CameraUsbSpeed, DiscoveredCamera,
     DisplayCall, EnumeratedCamera, PendingDisplayConfiguration, PendingSensorConfiguration,
-    ReconcileGeneration, SensorCall, camera_reopen_block_reason,
-    recording_freezes_sensor_configuration,
+    ReconcileGeneration, SensorCall, camera_reopen_block_reason, default_evk4_capabilities,
+    device_provider, match_serial, recording_freezes_sensor_configuration, selector_for,
+    serial_known, speed_label,
 };
 pub use capture_protocol_core::wire::RecordingOutcome;
 pub use category::FailureCategory;
 pub use config::{
     BiasField, ConfigurationError, ConfigurationState, DeviceSensorConfiguration, RecordingState,
     RingConfiguration, SensorMaskField, TransportOptions, VisualizationSettings,
-    driver_call_returned_state, failed_state, initial_state_from_sensor, native_transport_options,
-    next_session_generation, pending_state, rejected_state, reopened_state_from_sensor,
-    session_generation_from_nanoseconds, unchanged_sensor_state, validate_visualization_settings,
+    driver_call_returned_state, evk3_hd_capabilities, failed_state, initial_state_from_sensor,
+    native_transport_options, next_session_generation, pending_state, rejected_state,
+    reopened_state_from_sensor, session_generation_from_nanoseconds, unchanged_sensor_state,
+    validate_visualization_settings,
 };
 pub use display_policy::{
     AdjustmentReason, AppliedDisplay, AppliedWindow, AutomaticDisplayController,
     AutomaticDisplayState, DisplayObjective, DisplayPolicy, DisplayPolicyError, DisplayProvenance,
-    DisplayReason, DisplayWindowBounds, ManualDisplay, PolicyProvenance,
+    DisplayReason, DisplayWindowBounds, ManualDisplay, PolicyProvenance, display_cadence_for,
 };
 pub use hot_pixel::{
     HotPixelBaselineReport, HotPixelBaselineStatus, HotPixelCandidate, HotPixelDetector,
@@ -54,14 +57,16 @@ pub use piezo::{
 };
 pub use pipeline::{
     AcquisitionCore, AcquisitionCounters, BatchRouting, DIAGNOSTIC_INTERVAL_US, PiezoDrainOutcome,
-    RERUN_QUEUE_BYTES_LIMIT, RerunActor, RerunCommand, RerunLifecycle, VisualizationState,
+    RERUN_QUEUE_BYTES_LIMIT, RawRecordingCompletion, RerunActor, RerunCommand, RerunLifecycle,
+    VisualizationState,
 };
 pub use ports::{
-    AcquisitionFailure, AcquisitionFailureKind, CameraBlock, CameraDecoder, CameraOpenErrorKind,
-    CameraOpenFailure, CameraRuntime, CameraRuntimeEvent, CapturedBatch,
-    DEFAULT_CAMERA_READ_TIMEOUT, Evt3StateSnapshot, McapStorageReceipt, RawBlockReceipt,
-    RawStorageAbort, RawStorageReceipt, RecordedStorageBatch, RecordingStorage,
+    AcquisitionFailure, AcquisitionFailureKind, CameraBlock, CameraConfigurationResult,
+    CameraDecoder, CameraOpenErrorKind, CameraOpenFailure, CameraRuntime, CameraRuntimeEvent,
+    CapturedBatch, DEFAULT_CAMERA_READ_TIMEOUT, Evt3StateSnapshot, McapStorageReceipt,
+    RawBlockReceipt, RawStorageAbort, RawStorageReceipt, RecordedStorageBatch, RecordingStorage,
     RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest, StorageAbort,
+    io_timeout,
 };
 pub use preview::{
     DisplayCadenceCore, FrameImage, FramePacketInfo, MAX_ACCUMULATION_MS, PREVIEW_SLOT_BYTES_LIMIT,
@@ -92,7 +97,7 @@ pub use recording::raw::{
 pub use recording::{
     RawRecordingSlot, RawSlotState, RecordEpoch, RecordingLifecycle, RecordingRequestState,
     RecordingRuntimeCore, RecordingStartFailure, RecordingStartFailureKind, RecordingStats,
-    recording_lifecycle_transition_legal, recording_start_configuration,
-    validate_recording_destination,
+    RecordingStatsProjection, recording_lifecycle_transition_legal, recording_requires_reopen,
+    recording_start_configuration, validate_recording_destination,
 };
 pub use time::{HostClock, HostTime, MonoDuration, MonoTime};

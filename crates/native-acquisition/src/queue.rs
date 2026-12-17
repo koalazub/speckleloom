@@ -661,7 +661,7 @@ pub fn recorder_start_retained_bytes(
     configuration: &NativeRecordingConfiguration,
 ) -> usize {
     size_of::<NativeRecordingConfiguration>()
-        .saturating_add(path.capacity())
+        .saturating_add(path.len())
         .saturating_add(
             configuration
                 .attachments
@@ -794,7 +794,7 @@ mod tests {
         assert!(queue.raw_piezo_queued_bytes() > 0);
         let overflow = queue.push_raw_piezo(RecordEpoch::from_sequence(1), piezo(128));
         assert!(overflow.is_err());
-        assert_eq!(queue.raw_piezo_queued_bytes() > 0, true);
+        assert!(queue.raw_piezo_queued_bytes() > 0);
         let entry = queue.pop().unwrap();
         assert_eq!(entry.epoch(), Some(RecordEpoch::from_sequence(1)));
         queue.complete_raw_piezo_operation(entry.payload_bytes());

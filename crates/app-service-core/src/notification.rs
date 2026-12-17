@@ -177,7 +177,7 @@ impl NoticeRecord {
     }
 
     pub fn has_surface(&self, surface: NoticeSurface) -> bool {
-        self.surfaces.iter().any(|existing| *existing == surface)
+        self.surfaces.contains(&surface)
     }
 }
 
@@ -289,12 +289,12 @@ impl NotificationCenter {
         notice: Notice,
         surface: NoticeSurface,
     ) -> Result<NoticeAdmission, NoticePublishError> {
-        let message = notice.message.trim();
+        let message = notice.message.trim().to_owned();
         if message.is_empty() {
             return Err(NoticePublishError::EmptyMessage);
         }
         let mut normalized = notice;
-        normalized.message = message.to_owned();
+        normalized.message = message;
         let key = NoticeKey::from_notice(&normalized);
         if let Some(existing_id) = self.dedup.get(&key).copied()
             && let Some(record) = self.active.get_mut(&existing_id)

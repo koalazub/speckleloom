@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-capture-protocol = { path = "../capture-protocol" }
+capture-protocol = { workspace = true }

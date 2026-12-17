@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use capture_protocol::{CommandKind, CommonMessage, Source};
+use capture_protocol_core::{CommandKind, CommonMessage, Source};
 use sha2::{Digest, Sha256};
 use supervisor_core::{
     CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage, ControlPipeCore,
@@ -356,6 +356,7 @@ impl SupervisorMachine {
         let clock = SimClock::new(SimTime::ZERO);
         let kernel = SimKernel::new(clock, 128).map_err(|_| SupervisorOracleError::KernelInit)?;
         let cleanup = CleanupOwner::new(spec.policy);
+        let stale_prefix = matches!(spec.fault, SupervisorFault::StaleReply);
         Ok(Self {
             spec,
             kernel,
@@ -363,14 +364,17 @@ impl SupervisorMachine {
             cleanup,
             control: ControlPipeCore::new(
                 CONTROL_TIMEOUT_NS,
-                capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
-                capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
+                capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES,
+                capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES,
             ),
             supervisor_decoder: FrameDecoder::new(
-                capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
+                capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES,
                 65536,
             ),
-            worker_decoder: FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536),
+            worker_decoder: FrameDecoder::new(
+                capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES,
+                65536,
+            ),
             process: None,
             pgid: None,
             generation: 1,
@@ -397,7 +401,7 @@ impl SupervisorMachine {
             duplicate_rejections: 0,
             reply_sequence: 0,
             last_accepted_reply: None,
-            stale_prefix: matches!(spec.fault, SupervisorFault::StaleReply),
+            stale_prefix,
             scheduled_wakes: Vec::new(),
             completed_at_ns: None,
             cleanup_stages: vec![CleanupStage::Idle],
@@ -552,7 +556,7 @@ impl SupervisorMachine {
             return;
         };
         self.accept_command(kind);
-        let bytes = match capture_protocol::encode_command(kind, "", 0) {
+        let bytes = match capture_protocol_core::encode_command(kind, "", 0) {
             Ok(bytes) => bytes,
             Err(error) => {
                 self.protocol_error = Some(format!("command encoding failed: {error}"));
@@ -661,9 +665,8 @@ impl SupervisorMachine {
             match message {
                 CommonMessage::Command(command) => {
                     self.trace("worker_command", command.kind.label());
-                    match command.kind {
-                        CommandKind::Shutdown => self.worker_receives_shutdown(),
-                        _ => {}
+                    if command.kind == CommandKind::Shutdown {
+                        self.worker_receives_shutdown();
                     }
                 }
                 other => {
@@ -686,7 +689,8 @@ impl SupervisorMachine {
             _ => {
                 if !self.finished_received {
                     self.finished_received = true;
-                    if let Ok(bytes) = capture_protocol::encode_session_finished(0, 0.0, None) {
+                    if let Ok(bytes) = capture_protocol_core::encode_session_finished(0, 0.0, None)
+                    {
                         self.emit_worker_bytes(&bytes);
                     }
                 }
@@ -806,27 +810,19 @@ impl SupervisorMachine {
                 let sequence = self.reply_sequence;
                 if self.stale_prefix {
                     self.stale_prefix = false;
-                    match self.consider_reply(0, sequence) {
-                        ReplyDisposition::StaleGeneration => {
-                            self.stale_rejections = self.stale_rejections.saturating_add(1);
-                            self.trace("stale_reply_rejected", "generation=0");
-                        }
-                        _ => {}
+                    if self.consider_reply(0, sequence) == ReplyDisposition::StaleGeneration {
+                        self.stale_rejections = self.stale_rejections.saturating_add(1);
+                        self.trace("stale_reply_rejected", "generation=0");
                     }
                 }
                 match self.consider_reply(self.generation, sequence) {
                     ReplyDisposition::Accepted => {
                         self.trace("finished_accepted", format!("events={total_events}"));
-                        match self.consider_reply(self.generation, sequence) {
-                            ReplyDisposition::Duplicate => {
-                                self.duplicate_rejections =
-                                    self.duplicate_rejections.saturating_add(1);
-                                self.trace(
-                                    "duplicate_reply_rejected",
-                                    format!("sequence={sequence}"),
-                                );
-                            }
-                            _ => {}
+                        if self.consider_reply(self.generation, sequence)
+                            == ReplyDisposition::Duplicate
+                        {
+                            self.duplicate_rejections = self.duplicate_rejections.saturating_add(1);
+                            self.trace("duplicate_reply_rejected", format!("sequence={sequence}"));
                         }
                     }
                     ReplyDisposition::StaleGeneration | ReplyDisposition::Duplicate => {
@@ -898,7 +894,7 @@ impl SupervisorMachine {
             let kind = CommandKind::Shutdown;
             self.accept_command(kind);
             let bytes =
-                capture_protocol::encode_command(kind, "", 0).unwrap_or_else(|_| Vec::new());
+                capture_protocol_core::encode_command(kind, "", 0).unwrap_or_else(|_| Vec::new());
             let shutdown_now = self.now_ns();
             match self.control.enqueue(&bytes, shutdown_now) {
                 Ok(()) => {
@@ -1146,10 +1142,12 @@ impl SupervisorMachine {
                 }
             }
         }
-        if let Ok(ready) = capture_protocol::encode_session_ready(Source::Synthetic, None, 0) {
+        if let Ok(ready) = capture_protocol_core::encode_session_ready(Source::Synthetic, None, 0) {
             self.emit_worker_bytes(&ready);
         }
-        if let Ok(error) = capture_protocol::encode_session_error("protocol", "simulated warning") {
+        if let Ok(error) =
+            capture_protocol_core::encode_session_error("protocol", "simulated warning")
+        {
             self.emit_worker_bytes(&error);
         }
         self.push_stderr("worker started");
@@ -1201,28 +1199,24 @@ impl SupervisorMachine {
             .control
             .deadline_ns()
             .is_some_and(|deadline| now >= deadline)
+            && let Err(error) = self.control.poll_write(0, now)
         {
-            match self.control.poll_write(0, now) {
-                Err(error) => {
-                    let kind = self
-                        .commands
-                        .iter()
-                        .rev()
-                        .find(|record| record.result.is_none())
-                        .map(|record| record.kind);
-                    if let Some(kind) = kind {
-                        self.resolve_command(kind, Err(error));
-                    }
-                    self.active_command = false;
-                    self.outbound.clear();
-                    self.outbound_offset = 0;
-                    self.trace("control_timeout", error.name());
-                    self.signal_wake(SupervisorWake::Control);
-                    self.take_wakes("control_timeout");
-                    self.begin_stop(true, false);
-                }
-                _ => {}
+            let kind = self
+                .commands
+                .iter()
+                .rev()
+                .find(|record| record.result.is_none())
+                .map(|record| record.kind);
+            if let Some(kind) = kind {
+                self.resolve_command(kind, Err(error));
             }
+            self.active_command = false;
+            self.outbound.clear();
+            self.outbound_offset = 0;
+            self.trace("control_timeout", error.name());
+            self.signal_wake(SupervisorWake::Control);
+            self.take_wakes("control_timeout");
+            self.begin_stop(true, false);
         }
     }
 
@@ -1289,12 +1283,11 @@ impl SupervisorMachine {
         if matches!(self.spec.fault, SupervisorFault::TruncatedFrame)
             && self.supervisor_decoder.pending_bytes() > 0
             && self.protocol_error.is_none()
+            && let Err(error) = self.supervisor_decoder.finish()
         {
-            if let Err(error) = self.supervisor_decoder.finish() {
-                self.protocol_failures = self.protocol_failures.saturating_add(1);
-                self.protocol_error = Some(error.to_string());
-                self.trace("supervisor_frame_eof_fault", error.to_string());
-            }
+            self.protocol_failures = self.protocol_failures.saturating_add(1);
+            self.protocol_error = Some(error.to_string());
+            self.trace("supervisor_frame_eof_fault", error.to_string());
         }
         if !self.cleanup_started {
             let protocol_failure = self.protocol_error.is_some();
@@ -1319,6 +1312,7 @@ impl SupervisorMachine {
         }
         output.extend_from_slice(trace_bytes.as_slice());
         let output_hash = hash_hex(&output);
+        let virtual_time_ns = self.completed_at_ns.unwrap_or_else(|| self.now_ns());
         SupervisorReport {
             seed: self.spec.seed,
             fault: self.spec.fault,
@@ -1330,7 +1324,7 @@ impl SupervisorMachine {
             cleanup_stages: self.cleanup_stages,
             cleanup_effects: self.cleanup_effects,
             cleanup_escalations: self.cleanup.escalations(),
-            virtual_time_ns: self.completed_at_ns.unwrap_or_else(|| self.now_ns()),
+            virtual_time_ns,
             steps: self.steps,
             protocol_failures: self.protocol_failures,
             stale_rejections: self.stale_rejections,
@@ -1597,9 +1591,11 @@ mod tests {
 
     #[test]
     fn framing_handles_partial_multiple_and_faults() {
-        let ready = capture_protocol::encode_session_ready(Source::Synthetic, None, 0).unwrap();
-        let finished = capture_protocol::encode_session_finished(3, 0.25, None).unwrap();
-        let mut decoder = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let ready =
+            capture_protocol_core::encode_session_ready(Source::Synthetic, None, 0).unwrap();
+        let finished = capture_protocol_core::encode_session_finished(3, 0.25, None).unwrap();
+        let mut decoder =
+            FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
         let mut combined = ready.clone();
         combined.extend_from_slice(&finished);
         let mut messages = Vec::new();
@@ -1618,29 +1614,32 @@ mod tests {
         assert_eq!(decoder.decoded_frames(), 2);
         decoder.finish().unwrap();
 
-        let mut truncated = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let mut truncated =
+            FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
         truncated.feed(&[1, 0, 0], &mut messages).unwrap();
         assert_eq!(
             truncated.finish(),
             Err(FramingFault::Trail { remaining: 3 })
         );
 
-        let mut oversized = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let mut oversized =
+            FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
         let fault = oversized
             .feed(&[0xff, 0xff, 0xff, 0xff], &mut messages)
             .unwrap_err();
         assert!(matches!(
             fault,
-            FramingFault::Protocol(capture_protocol::ProtocolError::TooLarge)
+            FramingFault::Protocol(capture_protocol_core::ProtocolError::TooLarge)
         ));
 
-        let mut malformed = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let mut malformed =
+            FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
         let mut packet = vec![8, 0, 0, 0];
         packet.extend_from_slice(&[0u8; 8]);
         let fault = malformed.feed(&packet, &mut messages).unwrap_err();
         assert!(matches!(
             fault,
-            FramingFault::Protocol(capture_protocol::ProtocolError::InvalidFlatbuffer(_))
+            FramingFault::Protocol(capture_protocol_core::ProtocolError::InvalidFlatbuffer(_))
         ));
     }
 

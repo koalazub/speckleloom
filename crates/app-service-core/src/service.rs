@@ -75,7 +75,7 @@ pub enum ServiceInput {
         commands: Vec<SettingsCommand>,
     },
     LoadSettings {
-        settings: Settings,
+        settings: Box<Settings>,
         recovered_corrupt: bool,
     },
     AdmitCommand {
@@ -234,7 +234,7 @@ impl ServiceRejection {
         }
     }
 
-    pub const fn category(self) -> &'static str {
+    pub fn category(&self) -> &'static str {
         match self {
             Self::Command(_) => "command",
             Self::Recording(_) => "recording",
@@ -1400,7 +1400,7 @@ impl AppService {
                             return self.reject_with_notice(
                                 ServiceRejection::Command(CommandRejection::Recording(error)),
                                 notice,
-                                NoticeSurface::SideTray,
+                                NoticeSurface::Tray,
                             );
                         }
                     }
@@ -1695,7 +1695,7 @@ impl AppService {
             ServiceInput::LoadSettings {
                 settings,
                 recovered_corrupt,
-            } => self.load_settings(settings, recovered_corrupt),
+            } => self.load_settings(*settings, recovered_corrupt),
             ServiceInput::AdmitCommand { request } => self.admit_request(request),
             ServiceInput::SubmitCommand { command, source } => {
                 self.submit_command_with_destination(command, source, None)
@@ -2057,7 +2057,7 @@ mod tests {
         let state = service.state_view();
         assert_eq!(state.settings_revision, before.settings_revision + 1);
         assert!(state.recording_phase.name() == "failed");
-        assert!(state.preparation_ready == false);
+        assert!(!state.preparation_ready);
         assert!(state.hardware_ready);
         let blocked = recording_start(&mut service, 7);
         assert_eq!(

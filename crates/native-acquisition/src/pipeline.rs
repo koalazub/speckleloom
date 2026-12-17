@@ -7,7 +7,7 @@ use native_stream_types::PiezoBatch;
 use crate::category::FailureCategory;
 use crate::hot_pixel::HotPixelRuntime;
 use crate::ports::CapturedBatch;
-use crate::preview::{PreviewSettings, ReplaceLatestSlot, RetainedBytes};
+use crate::preview::{PreviewSettings, ReplaceLatestSlot};
 use crate::queue::RecordingQueueCore;
 use crate::recording::channel::{ChannelHealth, ChannelHealthState, ChannelId, ChannelRegistry};
 use crate::recording::ledger::LosslessLedger;
@@ -284,6 +284,16 @@ pub struct AcquisitionCore {
     preview_routed_batches: u64,
 }
 
+pub struct RawRecordingCompletion<'a> {
+    pub epoch: RecordEpoch,
+    pub complete: bool,
+    pub blocks_admitted: u64,
+    pub blocks_written: u64,
+    pub bytes_written: u64,
+    pub failure: Option<&'a str>,
+    pub now: MonoTime,
+}
+
 impl AcquisitionCore {
     pub fn new(hot_pixel: HotPixelRuntime, preview_settings: PreviewSettings) -> Self {
         Self {
@@ -461,16 +471,16 @@ impl AcquisitionCore {
         self.ledger.record_raw_block(epoch, bytes);
     }
 
-    pub fn complete_raw_recording(
-        &mut self,
-        epoch: RecordEpoch,
-        complete: bool,
-        blocks_admitted: u64,
-        blocks_written: u64,
-        bytes_written: u64,
-        failure: Option<&str>,
-        now: MonoTime,
-    ) {
+    pub fn complete_raw_recording(&mut self, completion: RawRecordingCompletion<'_>) {
+        let RawRecordingCompletion {
+            epoch,
+            complete,
+            blocks_admitted,
+            blocks_written,
+            bytes_written,
+            failure,
+            now,
+        } = completion;
         if self.runtime.active_raw_epoch() == Some(epoch) {
             self.runtime.raw_mut().detach();
             self.runtime.raw_mut().begin_finalization();
@@ -616,7 +626,7 @@ impl AcquisitionCore {
                 }
             }
         }
-        self.rerun.submit_batch(batch);
+        self.rerun.submit_batch(Arc::clone(&batch));
         let mut diagnostics_requested = false;
         if batch
             .sensor_clock_us
@@ -810,7 +820,15 @@ mod tests {
             PiezoDrainOutcome::RawQueued { samples: 1, .. }
         ));
         assert!(core.queue().raw_piezo_queued_bytes() > 0);
-        core.complete_raw_recording(epoch, true, 1, 1, 32, None, MonoTime::ZERO);
+        core.complete_raw_recording(super::RawRecordingCompletion {
+            epoch,
+            complete: true,
+            blocks_admitted: 1,
+            blocks_written: 1,
+            bytes_written: 32,
+            failure: None,
+            now: MonoTime::ZERO,
+        });
         core.complete_derived_recording(epoch, 4, 1, 1, 128, None);
         assert_eq!(
             core.stats().raw.phase(),

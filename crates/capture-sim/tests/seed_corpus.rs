@@ -89,7 +89,7 @@ fn expected_replay_command(seed: SimSeed, plan: &ScenarioPlan, report: &RunRepor
 }
 
 fn assert_report_invariants(report: &RunReport, plan: &ScenarioPlan, seed: SimSeed) {
-    assert_eq!(report.metadata.seed, SimSeed::new(seed));
+    assert_eq!(report.metadata.seed, seed);
     assert_eq!(report.metadata.scenario, plan.scenario);
     assert_eq!(report.metadata.config_hash, plan.config_hash().unwrap());
     assert_eq!(report.metadata.build_revision, BuildRevision::current());
@@ -187,7 +187,7 @@ fn seed_corpus_replays_identically_across_scenarios_and_seeds() {
             assert_eq!(first.replay_command, second.replay_command);
             assert!(first.steps > 0);
             assert_eq!(first.kernel.pending, 0);
-            assert_report_invariants(&first, &plan, seed);
+            assert_report_invariants(&first, &plan, SimSeed::new(seed));
             assert_eq!(first.metadata.config_hash.to_hex(), config_hex);
             assert!(first.render_report().contains("status=passed"));
             let output_text = String::from_utf8(first.output.clone()).unwrap();
@@ -257,7 +257,7 @@ fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
             assert_eq!(first.output, second.output);
             assert_eq!(first.output_hash, second.output_hash);
             assert_eq!(first.replay_command, second.replay_command);
-            assert_report_invariants(&first, &plan, seed);
+            assert_report_invariants(&first, &plan, SimSeed::new(seed));
             let trace_text = String::from_utf8(first.trace.bytes.clone()).unwrap();
             assert!(trace_text.contains("fault_injected"));
             assert!(trace_text.contains(&format!("kind={}", fault.kind_name())));

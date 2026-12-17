@@ -391,6 +391,10 @@ impl HotPixelEvidenceState {
         self.evidence = None;
         self.unavailable_reason = reason;
     }
+
+    pub fn invalidate_for_camera_reopen(&mut self) {
+        self.invalidate("invalidated_by_camera_reopen");
+    }
 }
 
 pub struct HotPixelRuntime {

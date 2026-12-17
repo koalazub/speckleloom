@@ -1,6 +1,4 @@
-use capture_protocol_core::configuration::{
-    self, ConfigurationState, DeviceSensorConfiguration, VisualizationSettings,
-};
+use capture_protocol_core::configuration::{self, ConfigurationState, VisualizationSettings};
 use capture_protocol_core::wire;
 
 use crate::category::FailureCategory;
@@ -78,10 +76,10 @@ impl CameraCatalog {
         self.discover_with(&enumerated)
     }
 
-    pub fn unique_supported(
+    pub fn unique_supported<'a>(
         &self,
-        discovered: &[DiscoveredCamera],
-    ) -> Result<&DiscoveredCamera, CameraOpenFailure> {
+        discovered: &'a [DiscoveredCamera],
+    ) -> Result<&'a DiscoveredCamera, CameraOpenFailure> {
         let supported: Vec<&DiscoveredCamera> = discovered
             .iter()
             .filter(|camera| camera.is_supported())
@@ -150,7 +148,7 @@ pub enum CameraProbeOutcome {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CameraFailureClass {
     Transient,
     Permanent,
@@ -344,13 +342,13 @@ impl CameraReconciler {
     fn begin_enumeration(&mut self) -> CameraReconcileAction {
         self.next_generation = self.next_generation.saturating_add(1);
         let generation = ReconcileGeneration::from_sequence(self.next_generation);
-        if self.pending_probe.is_some() {
-            if let CameraConnection::Open { identity, .. } = self.connection.clone() {
-                self.connection = CameraConnection::Discovering { generation };
-                return CameraReconcileAction::CloseCurrent {
-                    reason: format!("topology changed for {identity}"),
-                };
-            }
+        if self.pending_probe.is_some()
+            && let CameraConnection::Open { identity, .. } = self.connection.clone()
+        {
+            self.connection = CameraConnection::Discovering { generation };
+            return CameraReconcileAction::CloseCurrent {
+                reason: format!("topology changed for {identity}"),
+            };
         }
         self.pending_probe = Some(generation);
         self.connection = CameraConnection::Discovering { generation };
@@ -631,15 +629,11 @@ impl CameraSessionCore {
     }
 }
 
+#[derive(Default)]
 pub enum SensorCall {
+    #[default]
     Idle,
-    Pending(PendingSensorConfiguration),
-}
-
-impl Default for SensorCall {
-    fn default() -> Self {
-        Self::Idle
-    }
+    Pending(Box<PendingSensorConfiguration>),
 }
 
 pub struct PendingSensorConfiguration {
@@ -656,27 +650,23 @@ impl SensorCall {
     pub fn pending(&self) -> Option<&PendingSensorConfiguration> {
         match self {
             Self::Idle => None,
-            Self::Pending(pending) => Some(pending),
+            Self::Pending(pending) => Some(pending.as_ref()),
         }
     }
 
     pub fn take_pending(&mut self) -> Option<PendingSensorConfiguration> {
         match std::mem::replace(self, Self::Idle) {
             Self::Idle => None,
-            Self::Pending(pending) => Some(pending),
+            Self::Pending(pending) => Some(*pending),
         }
     }
 }
 
+#[derive(Default)]
 pub enum DisplayCall {
+    #[default]
     Idle,
-    Pending(PendingDisplayConfiguration),
-}
-
-impl Default for DisplayCall {
-    fn default() -> Self {
-        Self::Idle
-    }
+    Pending(Box<PendingDisplayConfiguration>),
 }
 
 pub struct PendingDisplayConfiguration {
@@ -693,32 +683,28 @@ impl DisplayCall {
     pub fn take_pending(&mut self) -> Option<PendingDisplayConfiguration> {
         match std::mem::replace(self, Self::Idle) {
             Self::Idle => None,
-            Self::Pending(pending) => Some(pending),
+            Self::Pending(pending) => Some(*pending),
         }
     }
 }
 
+#[derive(Default)]
 pub enum CameraConfigurationState {
+    #[default]
     Unavailable,
-    Available(ConfigurationState),
-}
-
-impl Default for CameraConfigurationState {
-    fn default() -> Self {
-        Self::Unavailable
-    }
+    Available(Box<ConfigurationState>),
 }
 
 impl CameraConfigurationState {
     pub fn state(&self) -> Option<&ConfigurationState> {
         match self {
             Self::Unavailable => None,
-            Self::Available(state) => Some(state),
+            Self::Available(state) => Some(state.as_ref()),
         }
     }
 
     pub fn replace(&mut self, state: ConfigurationState) {
-        *self = Self::Available(state);
+        *self = Self::Available(Box::new(state));
     }
 
     pub fn apply_response(&mut self, response: &ConfigurationState) {
@@ -730,7 +716,7 @@ impl CameraConfigurationState {
             }
         };
         if allowed {
-            *self = Self::Available(response.clone());
+            *self = Self::Available(Box::new(response.clone()));
         }
     }
 }
@@ -838,13 +824,9 @@ impl CameraConfigurationRuntime {
         }
         if sensor_changed || reconnect {
             let reason =
-                record_start_block_reason(recording_requested, recording_phase).or_else(|| {
-                    if pending_recording_control {
-                        Some("recording control operations are pending")
-                    } else {
-                        None
-                    }
-                });
+                record_start_block_reason(recording_requested, recording_phase)
+                    .or(pending_recording_control
+                        .then_some("recording control operations are pending"));
             if let Some(reason) = reason {
                 let rejected = rejected_state(request, &previous, reason.to_owned());
                 self.current.replace(rejected);
@@ -886,11 +868,11 @@ impl CameraConfigurationRuntime {
             return CameraConfigurationDecision::BeginSensorApply;
         }
         if display_changed {
-            self.pending_display = DisplayCall::Pending(PendingDisplayConfiguration {
+            self.pending_display = DisplayCall::Pending(Box::new(PendingDisplayConfiguration {
                 generation: request.request_id,
                 requested: request,
                 previous,
-            });
+            }));
             return CameraConfigurationDecision::Unchanged;
         }
         let unchanged = crate::config::unchanged_sensor_state(request, &previous);
@@ -910,11 +892,11 @@ impl CameraConfigurationRuntime {
         pending.request_id = ticket.request_id;
         let pending = pending_state(pending, &previous);
         self.current.replace(pending.clone());
-        self.pending_sensor = SensorCall::Pending(PendingSensorConfiguration {
+        self.pending_sensor = SensorCall::Pending(Box::new(PendingSensorConfiguration {
             ticket,
             requested: pending,
             previous,
-        });
+        }));
         true
     }
 
@@ -1106,9 +1088,7 @@ mod tests {
         CameraReconciler,
     };
     use crate::config::{DeviceSensorConfiguration, initial_state_from_sensor};
-    use crate::ports::{
-        CameraIdentity, CameraModelId, CameraSerial, CameraUsbSpeed, EnumeratedCamera,
-    };
+    use crate::ports::{CameraModelId, CameraSerial, CameraUsbSpeed, EnumeratedCamera};
     use crate::time::MonoTime;
 
     fn camera(serial: &str) -> EnumeratedCamera {

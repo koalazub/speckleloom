@@ -8,4 +8,4 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
-native-stream-types = { path = "../native-stream-types" }
+native-stream-types = { workspace = true }

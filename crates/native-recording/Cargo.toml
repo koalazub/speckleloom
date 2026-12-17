@@ -5,11 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
-capture-protocol = { path = "../capture-protocol" }
+capture-protocol = { workspace = true }
 thiserror = { workspace = true }
 flatbuffers = "=25.12.19"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
-native-stream-types = { path = "../native-stream-types" }
+native-stream-types = { workspace = true }
 time = { version = "=0.3.55", default-features = false, features = ["formatting"] }
 
 [dev-dependencies]

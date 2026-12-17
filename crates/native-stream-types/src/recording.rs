@@ -1,4 +1,4 @@
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeRecordingConfiguration {
     pub attachments: Vec<(String, String, Vec<u8>)>,
     pub metadata: Vec<(String, String)>,

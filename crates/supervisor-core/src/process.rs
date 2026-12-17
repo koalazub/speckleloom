@@ -301,10 +301,10 @@ impl ProcessTable {
     pub fn terminate_group(&mut self, pgid: Pid, signal: Signal) -> Vec<Pid> {
         let members = self.deliver_signal_to_group(pgid, signal);
         for pid in &members {
-            if let Some(record) = self.records.get_mut(pid) {
-                if record.phase.is_live() {
-                    record.phase = ProcessPhase::Exited(ExitStatus::Signal(signal));
-                }
+            if let Some(record) = self.records.get_mut(pid)
+                && record.phase.is_live()
+            {
+                record.phase = ProcessPhase::Exited(ExitStatus::Signal(signal));
             }
         }
         members

@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-capture-protocol = { path = "../capture-protocol" }
+capture-protocol = { workspace = true }
 thiserror = { workspace = true }
-native-stream-types = { path = "../native-stream-types" }
+native-stream-types = { workspace = true }
 neuromorphic-drivers = "=0.17.0"

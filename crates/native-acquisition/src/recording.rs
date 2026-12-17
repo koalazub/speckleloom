@@ -1,11 +1,8 @@
-use std::collections::BTreeMap;
-
 use capture_protocol_core::configuration::ConfigurationState;
 use capture_protocol_core::wire;
 use native_stream_types::NativeRecordingConfiguration;
 
 use crate::category::FailureCategory;
-use crate::config::{pending_state, rejected_state};
 
 pub mod channel {
     use std::collections::BTreeMap;
@@ -362,7 +359,6 @@ pub mod ledger {
 pub mod mcap {
     use crate::category::FailureCategory;
     use crate::ports::McapStorageReceipt;
-    use crate::preview::MAX_ACCUMULATION_MS;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub enum DerivedMcapPhase {
@@ -1168,10 +1164,10 @@ pub fn recording_start_configuration(
                 .into(),
         );
     }
-    if let Some(state) = state {
-        if let Some(error) = state.error.as_ref() {
-            return Err(error.clone());
-        }
+    if let Some(state) = state
+        && let Some(error) = state.error.as_ref()
+    {
+        return Err(error.clone());
     }
     let mut metadata = Vec::new();
     if let Some(state) = state {

@@ -136,7 +136,7 @@ impl FrozenRecordingContext {
                 }
             }
             ContextChange::Session(generation) => {
-                if generation == self.session_generation {
+                if generation.raw() == self.session_generation.raw() {
                     None
                 } else {
                     Some(InvalidationCause::SessionGenerationChanged)

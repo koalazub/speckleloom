@@ -439,12 +439,10 @@ mod tests {
         assert_eq!(returned.apply_status, wire::ApplyStatus::DriverCallReturned);
         assert_eq!(returned.acknowledged_request_id, 1);
         assert_eq!(returned.applied, previous.applied);
-        assert_eq!(
-            configuration::encode_configuration_state(&returned)
+        assert!(
+            !configuration::encode_configuration_state(&returned)
                 .unwrap()
-                .len()
-                > 0,
-            true
+                .is_empty()
         );
         let decoded = capture_protocol_core::configuration::decode_configuration_state(
             &capture_protocol_core::configuration::encode_configuration_state(&returned).unwrap(),

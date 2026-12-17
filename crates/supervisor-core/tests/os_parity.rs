@@ -2,7 +2,7 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::process::Command;
 
-use capture_protocol::{CommonMessage, Source};
+use capture_protocol_core::{CommonMessage, Source};
 use supervisor_core::{
     ExitStatus, FrameDecoder, Pid, ProcessEvent, ProcessPhase, ProcessTable, SupervisorWake,
     WakeSet,
@@ -10,8 +10,8 @@ use supervisor_core::{
 
 #[test]
 fn framing_matches_production_reader_over_unix_stream_pair() {
-    let ready = capture_protocol::encode_session_ready(Source::Synthetic, None, 0).unwrap();
-    let finished = capture_protocol::encode_session_finished(5, 0.5, None).unwrap();
+    let ready = capture_protocol_core::encode_session_ready(Source::Synthetic, None, 0).unwrap();
+    let finished = capture_protocol_core::encode_session_finished(5, 0.5, None).unwrap();
     let (mut writer, mut reader) = UnixStream::pair().unwrap();
     let mut combined = ready.clone();
     combined.extend_from_slice(&finished);
@@ -20,7 +20,7 @@ fn framing_matches_production_reader_over_unix_stream_pair() {
         let mut last_sequence = 0;
         let mut cursor: &[u8] = &combined;
         while let Some(result) =
-            capture_protocol::read_message(&mut cursor, &mut last_sequence).unwrap()
+            capture_protocol_core::read_message(&mut cursor, &mut last_sequence).unwrap()
         {
             expected.push(result.unwrap());
         }
@@ -28,7 +28,7 @@ fn framing_matches_production_reader_over_unix_stream_pair() {
     };
     writer.write_all(&combined).unwrap();
     drop(writer);
-    let mut decoder = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+    let mut decoder = FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
     let mut actual = Vec::new();
     let mut buffer = [0u8; 7];
     loop {

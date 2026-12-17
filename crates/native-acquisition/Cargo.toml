@@ -9,6 +9,5 @@ name = "native_acquisition"
 path = "src/lib.rs"
 
 [dependencies]
-capture-protocol = { path = "../capture-protocol" }
-native-recording = { path = "../native-recording" }
-native-stream-types = { path = "../native-stream-types" }
+capture-protocol = { workspace = true }
+native-stream-types = { workspace = true }

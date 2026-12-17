@@ -496,7 +496,7 @@ fn summarize_step(
     } else {
         let mut outcome = ServiceTraceOutcome::NoChange;
         let mut detail = 0_u32;
-        for effect in &result.effects {
+        if let Some(effect) = result.effects.first() {
             match effect {
                 ServiceEffect::ContextInvalidated { cause, .. } => {
                     outcome = ServiceTraceOutcome::ContextInvalidated;
@@ -575,7 +575,6 @@ fn summarize_step(
                     detail = *code;
                 }
             }
-            break;
         }
         (outcome, detail)
     };
@@ -642,29 +641,29 @@ fn command_request(
 }
 
 fn build_script(seed: SimSeed) -> Result<Vec<ServiceInput>, u32> {
-    let destination =
-        RecordingDestination::new(format!("sim/trial-{}", seed.value() % 11)).map_err(|_| 89)?;
+    let destination = RecordingDestination::new(format!("sim/trial-{}", seed.value() % 11))
+        .map_err(|_| 89_u32)?;
     let preview_first = command_request(
         1,
         SESSION_A,
         CommandSource::Ui,
         ServiceCommand::PausePreview,
     )
-    .map_err(|_| 90)?;
+    .map_err(|_| 90_u32)?;
     let duplicate_preview = command_request(
         2,
         SESSION_A,
         CommandSource::Ui,
         ServiceCommand::ResumePreview,
     )
-    .map_err(|_| 91)?;
+    .map_err(|_| 91_u32)?;
     let stale_sequence_preview = command_request(
         1,
         SESSION_A,
         CommandSource::Ui,
         ServiceCommand::ResumePreview,
     )
-    .map_err(|_| 92)?;
+    .map_err(|_| 92_u32)?;
     let recording_start = |sequence: u64, generation: u64| ServiceInput::AdmitCommand {
         request: CommandRequest::RecordingStart {
             sequence: CommandSequence::new(sequence),
@@ -826,7 +825,7 @@ fn build_script(seed: SimSeed) -> Result<Vec<ServiceInput>, u32> {
             commands: vec![SettingsCommand::SetVoiceCommands(false)],
         },
         ServiceInput::LoadSettings {
-            settings: Settings::default(),
+            settings: Box::new(Settings::default()),
             recovered_corrupt: true,
         },
         ServiceInput::PublishNotice {

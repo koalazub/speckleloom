@@ -6,16 +6,16 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
-capture-protocol = { path = "../capture-protocol" }
+capture-protocol = { workspace = true }
 thiserror = { workspace = true }
 crc32fast = "=1.5.6"
 flatbuffers = "=25.12.19"
 libc = "0.2"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"
-native-raw-evt3 = { path = "../native-raw-evt3" }
-native-replay = { path = "../native-replay" }
-native-stream-types = { path = "../native-stream-types" }
+native-raw-evt3 = { workspace = true }
+native-replay = { workspace = true }
+native-stream-types = { workspace = true }
 neuromorphic-drivers = "=0.17.0"
 rayon = "=1.12.0"
 rerun = { version = "=0.43.2", default-features = false, features = ["sdk"] }
@@ -26,6 +26,6 @@ tokio = { version = "=1.54.1", features = ["rt", "time", "net"] }
 tonic = { version = "=0.14.9", default-features = false, features = ["transport"] }
 
 [dev-dependencies]
-native-recording = { path = "../native-recording" }
+native-recording = { workspace = true }
 re_log_encoding = { version = "=0.43.2", default-features = false, features = ["decoder"] }
 tempfile = "=3.27.0"
