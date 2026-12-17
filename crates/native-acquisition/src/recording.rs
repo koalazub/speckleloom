@@ -1040,6 +1040,12 @@ impl RawRecordingSlot {
         epoch
     }
 
+    pub fn begin_at(&mut self, epoch: RecordEpoch) -> RecordEpoch {
+        self.next_epoch = self.next_epoch.max(epoch.sequence());
+        self.state = RawSlotState::Active { epoch };
+        epoch
+    }
+
     pub fn detach(&mut self) -> Option<RecordEpoch> {
         match self.state {
             RawSlotState::Active { epoch } => {

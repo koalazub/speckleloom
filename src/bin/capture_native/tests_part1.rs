@@ -264,24 +264,6 @@ const ALTERNATE_TEST_DETECTION_PROFILE: HotPixelDetectionProfile = HotPixelDetec
 };
 
 fn hot_pixel_evidence_fixture() -> HotPixelBaselineEvidence {
-    let mut candidates = [HotPixelCandidate {
-        x: 0,
-        y: 0,
-        event_count: 0,
-        rate_hz: 0.0,
-    }; HOT_PIXEL_EVIDENCE_CANDIDATES];
-    candidates[0] = HotPixelCandidate {
-        x: 3,
-        y: 2,
-        event_count: 1_200,
-        rate_hz: 600.0,
-    };
-    candidates[1] = HotPixelCandidate {
-        x: 4,
-        y: 1,
-        event_count: 42,
-        rate_hz: 21.0,
-    };
     let mut pixel_mask = vec![0_u64; ALTERNATE_TEST_PIXEL_MASK_PROFILE.word_count];
     ALTERNATE_TEST_PIXEL_MASK_PROFILE
         .place_pixel(&mut pixel_mask, 0, 3, 2)
@@ -296,6 +278,8 @@ fn hot_pixel_evidence_fixture() -> HotPixelBaselineEvidence {
         detection_profile: ALTERNATE_TEST_DETECTION_PROFILE,
         sensor_width: ALTERNATE_TEST_PIXEL_MASK_PROFILE.sensor_width,
         sensor_height: ALTERNATE_TEST_PIXEL_MASK_PROFILE.sensor_height,
+        start_sensor_time_us: 0,
+        end_sensor_time_us: 2_000_000,
         window_duration_us: 2_000_000,
         sampled_event_count: 5_000,
         median_rate_hz: 2.5,
@@ -303,8 +287,20 @@ fn hot_pixel_evidence_fixture() -> HotPixelBaselineEvidence {
         candidate_count: 2,
         overflow_count: 3,
         pixel_mask,
-        candidates,
-        candidate_summary_count: 2,
+        candidates: vec![
+            HotPixelCandidate {
+                x: 3,
+                y: 2,
+                event_count: 1_200,
+                rate_hz: 600.0,
+            },
+            HotPixelCandidate {
+                x: 4,
+                y: 1,
+                event_count: 42,
+                rate_hz: 21.0,
+            },
+        ],
     }
 }
 

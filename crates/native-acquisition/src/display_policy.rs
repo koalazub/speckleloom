@@ -6,9 +6,51 @@ use capture_protocol_core::configuration::VisualizationSettings;
 use capture_protocol_core::wire;
 
 use crate::config::validate_visualization_settings;
-use crate::ports::CapturedBatch;
 use crate::preview::DisplayCadenceCore;
 use crate::time::MonoTime;
+
+pub trait SensorBatch {
+    fn event_count(&self) -> usize;
+    fn first_event_time_us(&self) -> Option<u64>;
+    fn last_event_time_us(&self) -> Option<u64>;
+    fn sensor_clock_us(&self) -> u64;
+}
+
+impl SensorBatch for crate::ports::CapturedBatch {
+    fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    fn first_event_time_us(&self) -> Option<u64> {
+        self.events.first().map(|event| event.t_us)
+    }
+
+    fn last_event_time_us(&self) -> Option<u64> {
+        self.events.last().map(|event| event.t_us)
+    }
+
+    fn sensor_clock_us(&self) -> u64 {
+        self.sensor_clock_us
+    }
+}
+
+impl SensorBatch for native_stream_types::NativeBatch {
+    fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    fn first_event_time_us(&self) -> Option<u64> {
+        self.events.first().map(|event| event.t_us)
+    }
+
+    fn last_event_time_us(&self) -> Option<u64> {
+        self.events.last().map(|event| event.t_us)
+    }
+
+    fn sensor_clock_us(&self) -> u64 {
+        self.sensor_clock_us
+    }
+}
 
 const HISTORY_LIMIT: usize = 9;
 const UPDATE_LIMIT: usize = 4;
@@ -404,27 +446,27 @@ impl AutomaticDisplayController {
         self.last_sensor_time_us = Some(sensor_clock_us);
     }
 
-    fn observe_rate(&mut self, batch: &CapturedBatch) -> Option<(u64, f64)> {
-        if !(2..=native_stream_types::MAX_NATIVE_BATCH_EVENTS).contains(&batch.events.len()) {
+    fn observe_rate<B: SensorBatch + ?Sized>(&mut self, batch: &B) -> Option<(u64, f64)> {
+        if !(2..=native_stream_types::MAX_NATIVE_BATCH_EVENTS).contains(&batch.event_count()) {
             return None;
         }
-        let first = batch.events.first()?.t_us;
-        let last = batch.events.last()?.t_us;
+        let first = batch.first_event_time_us()?;
+        let last = batch.last_event_time_us()?;
         let span_us = last.checked_sub(first)?;
-        if span_us == 0 || last > batch.sensor_clock_us {
+        if span_us == 0 || last > batch.sensor_clock_us() {
             return None;
         }
         if self.rates.len() == HISTORY_LIMIT {
             self.rates.pop_front();
         }
         self.rates
-            .push_back(batch.events.len() as f64 / span_us as f64);
+            .push_back(batch.event_count() as f64 / span_us as f64);
         let mut sorted = [0.0_f64; HISTORY_LIMIT];
         for (target, rate) in sorted.iter_mut().zip(&self.rates) {
             *target = *rate;
         }
         let rate = median_rate(&mut sorted[..self.rates.len()])?;
-        Some((batch.sensor_clock_us, rate))
+        Some((batch.sensor_clock_us(), rate))
     }
 
     fn admit_update(&mut self, sensor_clock_us: u64, now: MonoTime) -> bool {
@@ -449,11 +491,15 @@ impl AutomaticDisplayController {
         true
     }
 
-    pub fn observe(&mut self, batch: &CapturedBatch, now: MonoTime) -> Option<AppliedDisplay> {
+    pub fn observe<B: SensorBatch + ?Sized>(
+        &mut self,
+        batch: &B,
+        now: MonoTime,
+    ) -> Option<AppliedDisplay> {
         if self.settings.display_mode != wire::DisplayMode::Automatic {
             return None;
         }
-        self.track_sensor_clock(batch.sensor_clock_us);
+        self.track_sensor_clock(batch.sensor_clock_us());
         let (sensor_clock_us, rate) = self.observe_rate(batch)?;
         let desired = desired_accumulation(rate, self.policy.objective, self.policy.bounds).ok()?;
         let current_ms = self.applied.accumulation_ms;

@@ -11,3 +11,4 @@ path = "src/lib.rs"
 [dependencies]
 capture-protocol = { workspace = true }
 native-stream-types = { workspace = true }
+thiserror = { workspace = true }

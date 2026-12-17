@@ -1,8 +1,12 @@
 use std::sync::{Arc, Mutex};
 
 use crate::diagnostic_category::DiagnosticCategory;
+use native_acquisition::{
+    CameraModelId as CoreCameraModelId, CameraOpenErrorKind as CoreCameraOpenErrorKind,
+    CameraOpenFailure, CameraSessionCore, CameraSessionState, FailureCategory,
+};
 use native_camera::{
-    CameraCancelHandle, CameraModelId, CameraOpenError, CameraOpenErrorKind, NativeCamera,
+    CameraCancelHandle, CameraOpenError, CameraOpenErrorKind, NativeCamera,
     NativeSensorConfiguration, open_camera, open_camera_with_configuration,
 };
 use native_stream_types::NativeDeviceInfo;
@@ -53,6 +57,28 @@ fn camera_open_category(kind: CameraOpenErrorKind) -> DiagnosticCategory {
     }
 }
 
+fn core_open_kind(kind: CameraOpenErrorKind) -> CoreCameraOpenErrorKind {
+    match kind {
+        CameraOpenErrorKind::Unavailable => CoreCameraOpenErrorKind::Unavailable,
+        CameraOpenErrorKind::Busy => CoreCameraOpenErrorKind::Busy,
+        CameraOpenErrorKind::PermissionDenied => CoreCameraOpenErrorKind::PermissionDenied,
+        CameraOpenErrorKind::Communication => CoreCameraOpenErrorKind::Communication,
+        CameraOpenErrorKind::Unsupported => CoreCameraOpenErrorKind::Unsupported,
+        CameraOpenErrorKind::OpenFailure => CoreCameraOpenErrorKind::OpenFailure,
+    }
+}
+
+fn core_open_failure(error: &CameraOpenError) -> CameraOpenFailure {
+    CameraOpenFailure::new(core_open_kind(error.kind()), error.to_string())
+}
+
+fn reopen_category(category: FailureCategory) -> DiagnosticCategory {
+    match category {
+        FailureCategory::CameraReopen => DiagnosticCategory::CameraReopen,
+        _ => DiagnosticCategory::CameraConfiguration,
+    }
+}
+
 impl std::fmt::Display for NativeWorkerFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -74,25 +100,31 @@ impl From<&str> for NativeWorkerFailure {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
-enum CameraState {
-    Open(NativeCamera),
-    Closed,
-}
-
 pub(super) struct CameraSession {
-    state: CameraState,
+    core: CameraSessionCore,
+    handle: Option<NativeCamera>,
     info: NativeDeviceInfo,
     cancel: Arc<Mutex<CameraCancelHandle>>,
 }
 
 impl CameraSession {
     pub(super) fn open() -> Result<Self, NativeWorkerFailure> {
-        let camera = open_camera(None).map_err(NativeWorkerFailure::CameraOpen)?;
+        let mut core = CameraSessionCore::new();
+        core.begin_open(None);
+        let camera = match open_camera(None) {
+            Ok(camera) => camera,
+            Err(error) => {
+                core.open_failed(&core_open_failure(&error));
+                return Err(NativeWorkerFailure::CameraOpen(error));
+            }
+        };
         let info = camera.info().clone();
+        let model = CoreCameraModelId::new(camera.model().as_str());
+        core.open_succeeded(info.clone(), model, 1);
         let cancel = Arc::new(Mutex::new(camera.cancel_handle()));
         Ok(Self {
-            state: CameraState::Open(camera),
+            core,
+            handle: Some(camera),
             info,
             cancel,
         })
@@ -107,41 +139,48 @@ impl CameraSession {
     }
 
     pub(super) fn camera(&self) -> Result<&NativeCamera, NativeWorkerFailure> {
-        match &self.state {
-            CameraState::Open(camera) => Ok(camera),
-            CameraState::Closed => Err("camera is closed".into()),
-        }
+        self.handle
+            .as_ref()
+            .ok_or_else(|| "camera is closed".into())
     }
 
     pub(super) fn camera_mut(&mut self) -> Result<&mut NativeCamera, NativeWorkerFailure> {
-        match &mut self.state {
-            CameraState::Open(camera) => Ok(camera),
-            CameraState::Closed => Err("camera is closed".into()),
-        }
+        self.handle
+            .as_mut()
+            .ok_or_else(|| "camera is closed".into())
     }
 
     pub(super) fn reopen(
         &mut self,
         sensor: &NativeSensorConfiguration,
     ) -> Result<(), NativeWorkerFailure> {
-        let (serial, model): (String, CameraModelId) = match &self.state {
-            CameraState::Open(camera) => (camera.info().serial.clone(), camera.model().clone()),
-            CameraState::Closed => return Err("camera is already closed for reopen".into()),
-        };
-        if serial.is_empty() {
+        if let CameraSessionState::Open { serial, .. } = self.core.state()
+            && serial.is_empty()
+        {
             return Err(
                 "camera serial is unavailable; refusing to reopen a different device".into(),
             );
         }
-        let previous = std::mem::replace(&mut self.state, CameraState::Closed);
-        if let CameraState::Open(camera) = previous {
-            drop(camera);
-        }
+        let (serial, _model) = self.core.begin_reopen().map_err(|category| {
+            NativeWorkerFailure::categorized(
+                reopen_category(category),
+                "camera is already closed for reopen",
+            )
+        })?;
+        self.handle = None;
         let reopened = match open_camera_with_configuration(Some(&serial), Some(sensor)) {
             Ok(reopened) => reopened,
-            Err(error) => return Err(NativeWorkerFailure::CameraOpen(error)),
+            Err(error) => {
+                self.core.close();
+                return Err(NativeWorkerFailure::CameraOpen(error));
+            }
         };
-        if *reopened.model() != model || reopened.info().serial != serial {
+        let reopened_model = CoreCameraModelId::new(reopened.model().as_str());
+        if self
+            .core
+            .reopen_succeeded(reopened.info().clone(), reopened_model)
+            .is_err()
+        {
             return Err("reopened camera identity does not match the prior device".into());
         }
         self.info = reopened.info().clone();
@@ -149,7 +188,7 @@ impl CameraSession {
             .cancel
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = reopened.cancel_handle();
-        self.state = CameraState::Open(reopened);
+        self.handle = Some(reopened);
         Ok(())
     }
 

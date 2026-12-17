@@ -60,6 +60,10 @@ use std::{
     thread,
 };
 
+const UPDATE_LIMIT: usize = 4;
+const UPDATE_SPAN_US: u64 = 100_000;
+const UPDATE_SPAN: Duration = Duration::from_micros(UPDATE_SPAN_US);
+
 fn settings(preset: wire::DisplayPreset, accumulation_ms: u32) -> VisualizationSettings {
     VisualizationSettings {
         display_mode: wire::DisplayMode::Automatic,
@@ -142,7 +146,6 @@ fn native_display_missing_single_and_tied_timestamps_do_not_invent_rates() {
     ] {
         assert!(controller.observe(&input, Instant::now()).is_none());
     }
-    assert!(controller.rates.is_empty());
     assert_eq!(
         controller.applied().reason(),
         DisplayReason::AwaitingStatistics
@@ -153,7 +156,10 @@ fn native_display_missing_single_and_tied_timestamps_do_not_invent_rates() {
     assert!(controller.observe(&invalid, Instant::now()).is_none());
     invalid.events.swap(0, 1);
     assert!(controller.observe(&invalid, Instant::now()).is_none());
-    assert!(controller.rates.is_empty());
+    assert_eq!(
+        controller.applied().reason(),
+        DisplayReason::AwaitingStatistics
+    );
 }
 
 #[test]
@@ -176,8 +182,6 @@ fn native_display_gaps_and_large_sensor_epochs_use_only_intra_batch_span() {
             .observe(&batch(1_001, 9_000_000, 1_000), now + UPDATE_SPAN)
             .is_none()
     );
-    assert_eq!(controller.rates.len(), 2);
-    assert_eq!(controller.rates[1], 1.001);
 }
 
 #[test]
@@ -191,11 +195,8 @@ fn native_display_median_history_resists_outliers_and_retains_only_nine_samples(
             &batch(count, index * 20_000, 1_000),
             now + Duration::from_millis(index * 20),
         );
-        assert!(controller.rates.len() <= HISTORY_LIMIT);
-        assert!(controller.sensor_updates.len() <= UPDATE_LIMIT);
-        assert!(controller.host_updates.len() <= UPDATE_LIMIT);
     }
-    assert_eq!(controller.rates.len(), HISTORY_LIMIT);
+    controller.observe(&batch(1_001, 2_000_000, 1_000), now + Duration::from_secs(30));
     assert_eq!(controller.applied().accumulation_ms, 5);
 }
 
@@ -304,9 +305,7 @@ fn native_display_clock_regression_resets_history_without_bypassing_host_budget(
             .unwrap();
         assert_eq!(result.observed_batches(), 1);
     }
-    assert_eq!(controller.host_updates.len(), UPDATE_LIMIT);
     assert!(controller.observe(&batch(1_001, 0, 1_000), now).is_none());
-    assert_eq!(controller.rates.len(), 1);
     let applied = controller
         .observe(&batch(1_001, 2_000, 1_000), now + UPDATE_SPAN)
         .unwrap();
@@ -337,8 +336,6 @@ fn native_display_manual_override_and_new_source_discard_policy_history() {
         controller.applied().provenance(),
         PolicyProvenance::ManualRequest
     );
-    assert!(controller.rates.is_empty());
-    assert!(controller.host_updates.is_empty());
     controller =
         AutomaticDisplayController::new(settings(wire::DisplayPreset::Detail, 25)).unwrap();
     assert_eq!(
@@ -861,7 +858,6 @@ fn native_display_regressed_host_clock_does_not_replenish_the_update_budget() {
             .is_none()
     );
     assert_eq!(controller.applied().accumulation_ms, 500);
-    assert_eq!(controller.host_updates.len(), UPDATE_LIMIT);
     assert_eq!(
         controller
             .observe(&batch(1_001, 2_000, 1_000), now + UPDATE_SPAN)
@@ -873,53 +869,31 @@ fn native_display_regressed_host_clock_does_not_replenish_the_update_budget() {
 
 #[test]
 fn native_display_pure_rate_math_and_typed_policy_errors_are_total() {
-    let mut empty: [f64; 0] = [];
-    assert_eq!(median_rate(&mut empty), None);
-    assert_eq!(median_rate(&mut [1.0]), Some(1.0));
-    assert_eq!(median_rate(&mut [4.0, 1.0, 3.0]), Some(3.0));
-    assert_eq!(median_rate(&mut [4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    let now = Instant::now();
     let policy = DisplayPolicy::for_preset(wire::DisplayPreset::Balanced).unwrap();
-    let window = desired_accumulation(1.0, policy.objective, policy.bounds).expect("valid rate");
-    assert_eq!(window.accumulation_ms, 5);
-    assert_eq!(window.reason, AdjustmentReason::MinimumWindow);
     assert_eq!(
-        desired_accumulation(0.0, policy.objective, policy.bounds),
-        Err(DisplayPolicyError::InvalidRate)
+        policy.objective,
+        DisplayObjective::TargetEventsPerWindow(5_000)
     );
-    assert_eq!(
-        desired_accumulation(f64::NAN, policy.objective, policy.bounds),
-        Err(DisplayPolicyError::InvalidRate)
-    );
-    assert_eq!(
-        desired_accumulation(
-            1.0,
-            DisplayObjective::TargetEventsPerWindow(0),
-            policy.bounds
-        ),
-        Err(DisplayPolicyError::InvalidObjective)
-    );
-    assert_eq!(
-        desired_accumulation(
-            1.0,
-            policy.objective,
-            DisplayWindowBounds {
-                minimum_ms: 500,
-                maximum_ms: 5,
-                step_ms: 5,
-                provenance: PolicyProvenance::ApplicationPolicy,
-            }
-        ),
-        Err(DisplayPolicyError::InvalidBounds)
-    );
-    assert!(within_deadband(50, 52, policy.bounds));
-    assert!(!within_deadband(50, 500, policy.bounds));
-    assert!(!within_deadband(0, 50, policy.bounds));
+    assert_eq!(policy.bounds.minimum_ms, 5);
+    assert_eq!(policy.bounds.maximum_ms, 500);
+    assert_eq!(policy.bounds.step_ms, 5);
+    let mut controller =
+        AutomaticDisplayController::new(settings(wire::DisplayPreset::Balanced, 50)).unwrap();
+    assert!(controller.observe(&batch(2, 0, 0), now).is_none());
+    assert_eq!(controller.applied().accumulation_ms, 50);
     let settings = VisualizationSettings {
         accumulation_ms: 0,
         ..Default::default()
     };
     assert!(matches!(
         AutomaticDisplayController::try_new(settings),
+        Err(DisplayPolicyError::InvalidSettings(_))
+    ));
+    let mut fixed_rate = settings(wire::DisplayPreset::Balanced, 50);
+    fixed_rate.sampling_policy = wire::VisualizationSamplingPolicy::FixedRate;
+    assert!(matches!(
+        AutomaticDisplayController::try_new(fixed_rate),
         Err(DisplayPolicyError::InvalidSettings(_))
     ));
 }

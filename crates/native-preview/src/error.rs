@@ -162,6 +162,7 @@ pub enum PreviewError {
     FrameSequenceExhausted,
     FrameMemoryExceeded,
     BucketCountChanged,
+    FrameContract(String),
     Metal(MetalError),
 }
 
@@ -232,6 +233,7 @@ impl Display for PreviewError {
             Self::BucketCountChanged => {
                 formatter.write_str("preview bucket count changed unexpectedly")
             }
+            Self::FrameContract(message) => formatter.write_str(message),
             Self::Metal(error) => Display::fmt(error, formatter),
         }
     }

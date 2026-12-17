@@ -9,16 +9,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) use native_acquisition::PiezoLink;
+
+use native_acquisition::{
+    MonoTime, PiezoMachine, PiezoStepOutput, ReaderClock as CoreReaderClock,
+};
 use native_stream_types::{PiezoBatch, PiezoSample};
 
 use crate::phase::{PiezoControl, PiezoPhase};
-use crate::sample::{LineBuffer, TickUnwrapper, parse_sample_line};
+#[cfg(test)]
+use crate::BATCH_CAPACITY;
 use crate::{
-    BATCH_CAPACITY, BATCH_MAX_AGE, CHANNEL_CAPACITY, PiezoWake, READ_BUFFER_BYTES, READ_TIMEOUT,
-    READY_TIMEOUT, RECYCLE_CAPACITY, try_discover_piezo_port,
+    CHANNEL_CAPACITY, PiezoWake, READ_TIMEOUT, RECYCLE_CAPACITY, try_discover_piezo_port,
 };
 
-const ZERO_READ_BACKOFF_FLOOR: Duration = Duration::from_millis(1);
 const MIN_SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,12 +69,6 @@ fn transition_or_fail(control: &PiezoControl, port: &str, next: PiezoPhase) -> R
             }
         }
     }
-}
-
-pub(crate) trait PiezoLink {
-    fn read(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize>;
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
-    fn flush(&mut self) -> io::Result<()>;
 }
 
 struct SerialPiezoLink {
@@ -121,23 +119,7 @@ impl ReaderWaiter for ThreadWaiter {
     }
 }
 
-fn next_backoff(backoff: Duration) -> Duration {
-    backoff.saturating_mul(2).min(READ_TIMEOUT)
-}
-
-fn wait_remainder<C: ReaderClock, W: ReaderWaiter>(
-    clock: &C,
-    waiter: &W,
-    started: Instant,
-    target: Duration,
-) {
-    let elapsed = clock.now().saturating_duration_since(started);
-    let remaining = target.saturating_sub(elapsed);
-    if !remaining.is_zero() {
-        waiter.wait(remaining);
-    }
-}
-
+#[cfg(test)]
 pub(crate) struct BatchBuffers {
     ready: Vec<PiezoSample>,
     recycled: Option<Receiver<Vec<PiezoSample>>>,
@@ -221,6 +203,7 @@ pub(crate) fn recycle_channel() -> (PiezoRecycler, Receiver<Vec<PiezoSample>>) {
     (PiezoRecycler { sender }, receiver)
 }
 
+#[cfg(test)]
 pub(crate) fn send_batch(
     sender: &SyncSender<PiezoBatch>,
     buffers: &mut BatchBuffers,
@@ -241,18 +224,21 @@ pub(crate) fn send_batch(
     }
 }
 
-fn flush_expired<C: ReaderClock>(
-    sender: &SyncSender<PiezoBatch>,
-    buffers: &mut BatchBuffers,
-    batch_started: &mut Instant,
-    clock: &C,
-) -> Result<bool, String> {
-    let now = clock.now();
-    if buffers.is_empty() || now.saturating_duration_since(*batch_started) < BATCH_MAX_AGE {
-        return Ok(false);
+struct MachineClock<'a, C: ReaderClock> {
+    clock: &'a C,
+    origin: Instant,
+}
+
+impl<C: ReaderClock> CoreReaderClock for MachineClock<'_, C> {
+    fn now(&self) -> MonoTime {
+        let elapsed = self
+            .clock
+            .now()
+            .checked_duration_since(self.origin)
+            .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        MonoTime::from_nanoseconds(elapsed)
     }
-    send_batch(sender, buffers, batch_started, now)?;
-    Ok(true)
 }
 
 pub(crate) fn run_link<L, C, W>(
@@ -269,197 +255,70 @@ where
     C: ReaderClock,
     W: ReaderWaiter,
 {
-    if let Err(error) = link.write_all(b"\x03\x03\x04").and_then(|_| link.flush()) {
-        return fail(
-            control,
-            port,
-            format!("cannot soft-reset piezo device {port}: {error}"),
-        );
+    let origin = clock.now();
+    let machine_clock = MachineClock { clock, origin };
+    let mut machine = PiezoMachine::new();
+    if let Err(error) = machine.connect(port, MonoTime::ZERO) {
+        return fail(control, port, error.message);
     }
-    let mut lines = LineBuffer::default();
-    let mut chunk = [0u8; READ_BUFFER_BYTES];
-    let ready_deadline = clock.now() + READY_TIMEOUT;
-    let mut ready = false;
-    let mut ready_backoff = ZERO_READ_BACKOFF_FLOOR;
-    while !ready && !control.is_stop_requested() {
-        let now = clock.now();
-        if now >= ready_deadline {
-            break;
-        }
-        let timeout = ready_deadline
-            .saturating_duration_since(now)
-            .min(READ_TIMEOUT);
-        match link.read(&mut chunk, timeout) {
-            Ok(0) => {
-                if control.is_stop_requested() {
-                    break;
-                }
-                let wait = ready_backoff.min(timeout);
-                ready_backoff = next_backoff(ready_backoff);
-                wait_remainder(clock, waiter, now, wait);
-            }
-            Ok(count) => {
-                ready_backoff = ZERO_READ_BACKOFF_FLOOR;
-                lines.push(&chunk[..count]);
-                for line in lines.take_lines() {
-                    if line.contains("# piezo") && line.contains("state=ready") {
-                        ready = true;
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                if control.is_stop_requested() {
-                    break;
-                }
-                wait_remainder(clock, waiter, now, timeout);
-            }
-            Err(error) => {
-                return fail(
-                    control,
-                    port,
-                    format!("piezo serial read failed during handshake: {error}"),
-                );
+    let mut recycled = recycled;
+    loop {
+        if let Some(receiver) = recycled.as_ref() {
+            while let Ok(mut buffer) = receiver.try_recv() {
+                buffer.clear();
+                machine.recycle_samples(buffer);
             }
         }
-    }
-    if control.is_stop_requested() {
-        return Ok(());
-    }
-    if !ready {
-        return fail(
-            control,
-            port,
-            "piezo device did not report ready after soft reboot".to_string(),
-        );
-    }
-    transition_or_fail(
-        control,
-        port,
-        PiezoPhase::Streaming {
-            port: port.to_string(),
-        },
-    )?;
-    if let Err(error) = link.write_all(b"s\n").and_then(|_| link.flush()) {
-        return fail(
-            control,
-            port,
-            format!("cannot start piezo streaming on {port}: {error}"),
-        );
-    }
-    let mut unwrapper = TickUnwrapper::default();
-    let mut buffers = match recycled {
-        Some(receiver) => BatchBuffers::with_recycler(receiver),
-        None => BatchBuffers::new(),
-    };
-    let mut batch_started = clock.now();
-    let mut zero_backoff = ZERO_READ_BACKOFF_FLOOR;
-    'read_loop: while !control.is_stop_requested() {
-        match flush_expired(sender, &mut buffers, &mut batch_started, clock) {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(message) => {
-                fail(control, port, message)?;
-                break 'read_loop;
+        if matches!(machine.phase(), PiezoPhase::Absent) {
+            return transition_or_fail(control, port, PiezoPhase::Absent);
+        }
+        if control.is_stop_requested() {
+            machine.request_stop();
+        }
+        let phase_before = machine.phase().clone();
+        let poll_started = clock.now();
+        let step = machine.poll(link, &machine_clock, host_monotonic_ns());
+        let phase_after = machine.phase().clone();
+        if phase_after != phase_before
+            && matches!(
+                phase_after,
+                PiezoPhase::Streaming { .. } | PiezoPhase::Absent
+            )
+        {
+            transition_or_fail(control, port, phase_after.clone())?;
+        }
+        match step.output {
+            PiezoStepOutput::None => {}
+            PiezoStepOutput::Batch(batch) => match sender.try_send(batch) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    return fail(
+                        control,
+                        port,
+                        "piezo batch consumer stalled; bounded sample channel is full".into(),
+                    );
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return fail(control, port, "piezo batch consumer dropped".into());
+                }
+            },
+            PiezoStepOutput::Done(phase) => {
+                if matches!(phase, PiezoPhase::Absent) {
+                    return transition_or_fail(control, port, PiezoPhase::Absent);
+                }
+            }
+            PiezoStepOutput::Failed(error) => {
+                return fail(control, port, error.message);
             }
         }
-        let now = clock.now();
-        let poll_timeout = if buffers.is_empty() {
-            READ_TIMEOUT
-        } else {
-            BATCH_MAX_AGE
-                .saturating_sub(now.saturating_duration_since(batch_started))
-                .min(READ_TIMEOUT)
-        };
-        match link.read(&mut chunk, poll_timeout) {
-            Ok(0) => {
-                if control.is_stop_requested() {
-                    break;
-                }
-                let wait = zero_backoff.min(poll_timeout);
-                zero_backoff = next_backoff(zero_backoff);
-                wait_remainder(clock, waiter, now, wait);
-                match flush_expired(sender, &mut buffers, &mut batch_started, clock) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(message) => {
-                        fail(control, port, message)?;
-                        break 'read_loop;
-                    }
-                }
-            }
-            Ok(count) => {
-                zero_backoff = ZERO_READ_BACKOFF_FLOOR;
-                lines.push(&chunk[..count]);
-                for line in lines.take_lines() {
-                    let Some((ticks_us, raw)) = parse_sample_line(&line) else {
-                        continue;
-                    };
-                    if buffers.is_empty() {
-                        batch_started = clock.now();
-                    }
-                    buffers.push(PiezoSample {
-                        device_us: unwrapper.push(ticks_us),
-                        raw,
-                        host_mono_ns: host_monotonic_ns(),
-                    });
-                    if buffers.len() >= BATCH_CAPACITY {
-                        let now = clock.now();
-                        if let Err(message) =
-                            send_batch(sender, &mut buffers, &mut batch_started, now)
-                        {
-                            fail(control, port, message)?;
-                            break 'read_loop;
-                        }
-                    }
-                }
-                match flush_expired(sender, &mut buffers, &mut batch_started, clock) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(message) => {
-                        fail(control, port, message)?;
-                        break 'read_loop;
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                if control.is_stop_requested() {
-                    break;
-                }
-                wait_remainder(clock, waiter, now, poll_timeout);
-                match flush_expired(sender, &mut buffers, &mut batch_started, clock) {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(message) => {
-                        fail(control, port, message)?;
-                        break 'read_loop;
-                    }
-                }
-            }
-            Err(error) => {
-                fail(control, port, format!("piezo serial read failed: {error}"))?;
-                break 'read_loop;
+        if let Some(wait) = step.wait {
+            let elapsed = clock.now().saturating_duration_since(poll_started);
+            let remaining = wait.saturating_sub(elapsed);
+            if !remaining.is_zero() {
+                waiter.wait(remaining);
             }
         }
     }
-    if control.is_stop_requested() {
-        if let Err(error) = link.write_all(b"\x03").and_then(|_| link.flush()) {
-            return fail(
-                control,
-                port,
-                format!("cannot stop piezo device {port}: {error}"),
-            );
-        }
-        if !buffers.is_empty() {
-            let now = clock.now();
-            if let Err(message) = send_batch(sender, &mut buffers, &mut batch_started, now) {
-                return fail(control, port, message);
-            }
-        }
-        if !matches!(control.phase(), PiezoPhase::Absent) {
-            transition_or_fail(control, port, PiezoPhase::Absent)?;
-        }
-    }
-    Ok(())
 }
 
 fn run_reader(
@@ -658,7 +517,7 @@ impl PiezoReader {
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            let port = self.control.phase().port_label();
+            let port = crate::phase::port_label(&self.control.phase());
             if let Err(error) = self
                 .control
                 .latch_failure(&port, "native piezo reader thread panicked".into())
@@ -673,7 +532,7 @@ impl PiezoReader {
                 Err(self.control.last_error().unwrap_or(message))
             }
             PiezoPhase::Connecting { .. } | PiezoPhase::Streaming { .. } => {
-                let port = self.control.phase().port_label();
+                let port = crate::phase::port_label(&self.control.phase());
                 if let Err(error) = self.control.transition(PiezoPhase::Absent) {
                     let message = format!("cannot clear piezo phase after shutdown: {error}");
                     return match self.control.latch_failure(&port, message.clone()) {
@@ -693,7 +552,7 @@ impl Drop for PiezoReader {
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
-            let port = self.control.phase().port_label();
+            let port = crate::phase::port_label(&self.control.phase());
             if let Err(error) = self
                 .control
                 .latch_failure(&port, "native piezo reader thread panicked".into())

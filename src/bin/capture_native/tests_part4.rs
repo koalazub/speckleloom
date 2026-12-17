@@ -415,17 +415,16 @@ fn pending_display_failure_rolls_back_visualization_and_shadow_state() {
     requested.visualization.accumulation_ms = 25;
     requested.visualization.target_fps = 30;
     let pending_request = native_configuration::pending_state(requested.clone(), &previous);
-    let mut runtime = crate::camera_configuration::ConfigurationRuntime {
-        current: CameraConfigurationState::Available(pending_request),
-        pending_sensor: SensorCall::Idle,
-        pending_display: DisplayCall::Pending(PendingDisplayConfiguration {
-            generation: 1,
-            requested,
-            previous: previous.clone(),
-        }),
-    };
+    let mut runtime = crate::camera_configuration::ConfigurationRuntime::new();
+    runtime.current = CameraConfigurationState::Available(pending_request);
+    runtime.pending_sensor = SensorCall::Idle;
+    runtime.pending_display = DisplayCall::Pending(PendingDisplayConfiguration {
+        generation: 1,
+        requested,
+        previous: previous.clone(),
+    });
     let bus = OutputBus::default();
-    runtime.publish_pending_failures(&bus);
+    crate::camera_configuration::publish_pending_failures(&mut runtime, &bus);
     assert!(!runtime.pending_display.is_pending());
     let packet = next_packet(&bus);
     let response =
@@ -454,18 +453,17 @@ fn pending_configuration_failure_publish_latches_visible_output_failure() {
     requested.request_id += 1;
     requested.visualization.accumulation_ms = 25;
     requested.visualization.target_fps = 30;
-    let mut runtime = crate::camera_configuration::ConfigurationRuntime {
-        current: CameraConfigurationState::Unavailable,
-        pending_sensor: SensorCall::Pending(pending_configuration_fixture()),
-        pending_display: DisplayCall::Pending(PendingDisplayConfiguration {
-            generation: 1,
-            requested,
-            previous,
-        }),
-    };
+    let mut runtime = crate::camera_configuration::ConfigurationRuntime::new();
+    runtime.current = CameraConfigurationState::Unavailable;
+    runtime.pending_sensor = SensorCall::Pending(pending_configuration_fixture());
+    runtime.pending_display = DisplayCall::Pending(PendingDisplayConfiguration {
+        generation: 1,
+        requested,
+        previous,
+    });
     let bus = OutputBus::default();
     bus.close();
-    runtime.publish_pending_failures(&bus);
+    crate::camera_configuration::publish_pending_failures(&mut runtime, &bus);
     assert!(!runtime.pending_sensor.is_pending());
     assert!(!runtime.pending_display.is_pending());
     match bus.output_failure() {

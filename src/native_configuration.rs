@@ -1,121 +1,26 @@
 use crate::configuration::{
-    self, BiasField, ConfigurationState, DeviceSensorConfiguration, NATIVE_DRIVER_PROFILE,
-    RecordingState, SensorMaskField, TransportOptions, VisualizationSettings,
+    self, BiasField, ConfigurationState, DeviceSensorConfiguration, RecordingState,
+    SensorMaskField, TransportOptions, VisualizationSettings,
 };
 use crate::wire;
 use native_camera::{NativeCamera, NativeConfigurationValidationError, NativeSensorConfiguration};
-use std::{
-    fmt,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const MIN_DISPLAY_TARGET_FPS: u16 = 1;
+pub use native_acquisition::ConfigurationError;
+
+#[cfg(test)]
 const MAX_DISPLAY_TARGET_FPS: u16 = 240;
-const MIN_DISPLAY_ACCUMULATION_MS: u32 = 1;
-const MAX_DISPLAY_ACCUMULATION_MS: u32 = native_preview::MAX_ACCUMULATION_MS;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConfigurationError {
-    InvalidSensorConfiguration(configuration::ConfigurationError),
-    NativeValidation(NativeConfigurationValidationError),
-    RegisterOutOfRange { field: BiasField },
-    RateLimiterExceedsRegister,
-    Evk4Capabilities(configuration::ConfigurationError),
-    Evk3HdCapabilities(configuration::ConfigurationError),
-    TargetFpsOutOfRange { actual: u16 },
-    AccumulationMsOutOfRange { actual: u32 },
-    UnknownSamplingPolicy,
-    UnknownDisplayMode,
-    DisplayPresetUnsupported(String),
-    InitialState(configuration::ConfigurationError),
-    MissingInitialSensorConfiguration,
-    SessionGenerationExhausted,
-    SessionGenerationZero,
-    ReopenGenerationNotFresh,
-}
-
-impl fmt::Display for ConfigurationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidSensorConfiguration(error) => {
-                write!(formatter, "invalid native sensor configuration: {error}")
-            }
-            Self::NativeValidation(error) => {
-                write!(formatter, "invalid native sensor configuration: {error}")
-            }
-            Self::RegisterOutOfRange { field } => write!(
-                formatter,
-                "invalid native sensor configuration: {} raw register value must fit u8 (0..=255)",
-                field.path()
-            ),
-            Self::RateLimiterExceedsRegister => formatter.write_str(
-                "invalid native sensor configuration: rate_limiter.maximum_events_per_period must fit 22 bits",
-            ),
-            Self::Evk4Capabilities(error) => {
-                write!(
-                    formatter,
-                    "could not describe native EVK4 capabilities: {error}"
-                )
-            }
-            Self::Evk3HdCapabilities(error) => {
-                write!(
-                    formatter,
-                    "could not describe native EVK3 HD capabilities: {error}"
-                )
-            }
-            Self::TargetFpsOutOfRange { actual } => write!(
-                formatter,
-                "native display target FPS must be between {MIN_DISPLAY_TARGET_FPS} and {MAX_DISPLAY_TARGET_FPS} (received {actual})"
-            ),
-            Self::AccumulationMsOutOfRange { actual } => write!(
-                formatter,
-                "native display accumulation must be between {MIN_DISPLAY_ACCUMULATION_MS} and {MAX_DISPLAY_ACCUMULATION_MS} ms (received {actual})"
-            ),
-            Self::UnknownSamplingPolicy => {
-                formatter.write_str("native display only supports replace-latest sampling")
-            }
-            Self::UnknownDisplayMode => formatter.write_str("unknown native display mode"),
-            Self::DisplayPresetUnsupported(error) => formatter.write_str(error),
-            Self::InitialState(error) => {
-                write!(formatter, "invalid initial native camera state: {error}")
-            }
-            Self::MissingInitialSensorConfiguration => formatter.write_str(
-                "this native camera model has no shared EVK4 configuration schema",
-            ),
-            Self::SessionGenerationExhausted => {
-                formatter.write_str("native camera session generation is exhausted")
-            }
-            Self::SessionGenerationZero => {
-                formatter.write_str("native camera session generation must be nonzero")
-            }
-            Self::ReopenGenerationNotFresh => {
-                formatter.write_str("reopened camera session generation must be fresh")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ConfigurationError {}
-
-impl From<ConfigurationError> for String {
-    fn from(error: ConfigurationError) -> Self {
-        error.to_string()
-    }
-}
 
 pub fn session_generation() -> u64 {
-    SystemTime::now()
+    let unix_ns = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
-        .unwrap_or(1)
-        .max(1)
+        .unwrap_or(1);
+    native_acquisition::session_generation_from_nanoseconds(unix_ns)
 }
 
 fn next_session_generation_checked(previous: u64) -> Result<u64, ConfigurationError> {
-    let minimum = previous
-        .checked_add(1)
-        .ok_or(ConfigurationError::SessionGenerationExhausted)?;
-    Ok(session_generation().max(minimum))
+    native_acquisition::next_session_generation(previous, session_generation())
 }
 
 pub fn next_session_generation(previous: u64) -> Result<u64, String> {
@@ -177,7 +82,7 @@ fn conversion_error(error: NativeConfigurationValidationError) -> ConfigurationE
                 configuration::ConfigurationError::InvalidField("clock value"),
             )
         }
-        other => ConfigurationError::NativeValidation(other),
+        other => ConfigurationError::NativeValidation(other.to_string()),
     }
 }
 
@@ -202,21 +107,7 @@ pub fn application_sensor_configuration(
 
 fn evk4_capabilities_checked() -> Result<configuration::Evk4DeviceCapabilities, ConfigurationError>
 {
-    let defaults = NativeSensorConfiguration::evk4_default();
-    let capabilities = configuration::evk4_device_capabilities_with_bias_defaults(
-        NATIVE_DRIVER_PROFILE.version,
-        None,
-        &application_sensor_configuration(&defaults).biases,
-    )
-    .map_err(ConfigurationError::Evk4Capabilities)?;
-    if capabilities.model != wire::DeviceModel::PropheseeEvk4
-        || !NATIVE_DRIVER_PROFILE.matches(&capabilities.driver_name, &capabilities.driver_version)
-    {
-        return Err(ConfigurationError::Evk4Capabilities(
-            configuration::ConfigurationError::UnsupportedModel,
-        ));
-    }
-    Ok(capabilities)
+    native_acquisition::evk4_capabilities()
 }
 
 pub fn evk4_capabilities() -> Result<configuration::Evk4DeviceCapabilities, String> {
@@ -224,8 +115,7 @@ pub fn evk4_capabilities() -> Result<configuration::Evk4DeviceCapabilities, Stri
 }
 
 fn evk3_hd_capabilities_checked() -> Result<configuration::DeviceCapabilities, ConfigurationError> {
-    configuration::evk3_hd_device_capabilities(NATIVE_DRIVER_PROFILE.version)
-        .map_err(ConfigurationError::Evk3HdCapabilities)
+    native_acquisition::evk3_hd_capabilities()
 }
 
 pub fn evk3_hd_capabilities() -> Result<configuration::DeviceCapabilities, String> {
@@ -239,24 +129,7 @@ pub fn native_transport_options() -> TransportOptions {
 fn validate_visualization_settings_checked(
     settings: &VisualizationSettings,
 ) -> Result<(), ConfigurationError> {
-    if !(MIN_DISPLAY_TARGET_FPS..=MAX_DISPLAY_TARGET_FPS).contains(&settings.target_fps) {
-        return Err(ConfigurationError::TargetFpsOutOfRange {
-            actual: settings.target_fps,
-        });
-    }
-    if !(MIN_DISPLAY_ACCUMULATION_MS..=MAX_DISPLAY_ACCUMULATION_MS)
-        .contains(&settings.accumulation_ms)
-    {
-        return Err(ConfigurationError::AccumulationMsOutOfRange {
-            actual: settings.accumulation_ms,
-        });
-    }
-    if settings.sampling_policy != wire::VisualizationSamplingPolicy::ReplaceLatest {
-        return Err(ConfigurationError::UnknownSamplingPolicy);
-    }
-    crate::native_display_policy::DisplayPolicy::for_preset(settings.display_preset)
-        .map_err(ConfigurationError::DisplayPresetUnsupported)?;
-    Ok(())
+    native_acquisition::validate_visualization_settings(settings)
 }
 
 pub fn validate_visualization_settings(settings: &VisualizationSettings) -> Result<(), String> {
@@ -291,39 +164,13 @@ fn initial_state_from_sensor(
     accumulation_ms: u32,
     target_fps: u16,
 ) -> Result<ConfigurationState, ConfigurationError> {
-    if generation == 0 {
-        return Err(ConfigurationError::SessionGenerationZero);
-    }
     let configuration = application_sensor_configuration(sensor);
-    let state = ConfigurationState {
-        session_generation: generation,
-        request_id: 1,
-        requested: configuration.clone(),
-        current: Some(configuration.clone()),
-        current_origin: wire::ValueOrigin::ApplicationShadow,
-        applied: Some(configuration),
-        applied_origin: wire::ValueOrigin::ApplicationShadow,
-        apply_status: wire::ApplyStatus::AppliedUnverified,
-        readback_mode: wire::ReadbackMode::Unavailable,
-        acknowledged_request_id: 1,
-        transport: native_transport_options(),
-        visualization: VisualizationSettings {
-            accumulation_ms,
-            target_fps,
-            ..VisualizationSettings::default()
-        },
-        recording: RecordingState {
-            phase: wire::RecordingPhase::Idle,
-            output_path: None,
-            session_generation: generation,
-            sensor_configuration_policy: wire::SensorConfigurationPolicy::FreezeDuringRecording,
-        },
-        error: None,
-    };
-    validate_visualization_settings_checked(&state.visualization)?;
-    configuration::validate_configuration_state(&state, None, None, None)
-        .map_err(ConfigurationError::InitialState)?;
-    Ok(state)
+    native_acquisition::initial_state_from_sensor(
+        &configuration,
+        generation,
+        accumulation_ms,
+        target_fps,
+    )
 }
 
 pub fn reopened_configuration_state(
@@ -331,165 +178,17 @@ pub fn reopened_configuration_state(
     previous: &ConfigurationState,
     generation: u64,
 ) -> Result<ConfigurationState, ConfigurationError> {
-    if generation <= previous.session_generation {
-        return Err(ConfigurationError::ReopenGenerationNotFresh);
-    }
-    let mut state = initial_configuration_state_checked(
-        camera,
-        generation,
-        previous.visualization.accumulation_ms,
-        previous.visualization.target_fps,
-    )?;
-    state.transport = previous.transport.clone();
-    state.visualization = previous.visualization.clone();
-    Ok(state)
+    let sensor = camera
+        .initial_sensor_configuration()
+        .ok_or(ConfigurationError::MissingInitialSensorConfiguration)?;
+    let configuration = application_sensor_configuration(&sensor);
+    native_acquisition::reopened_state_from_sensor(&configuration, previous, generation)
 }
 
-struct PreservedShadow {
-    current: Option<DeviceSensorConfiguration>,
-    current_origin: wire::ValueOrigin,
-    applied: Option<DeviceSensorConfiguration>,
-    applied_origin: wire::ValueOrigin,
-    recording: RecordingState,
-}
-
-impl PreservedShadow {
-    fn from_previous(previous: &ConfigurationState) -> Self {
-        let ConfigurationState {
-            session_generation: _,
-            request_id: _,
-            requested: _,
-            current,
-            current_origin,
-            applied,
-            applied_origin,
-            apply_status: _,
-            readback_mode: _,
-            acknowledged_request_id: _,
-            transport: _,
-            visualization: _,
-            recording,
-            error: _,
-        } = previous;
-        Self {
-            current: current.clone(),
-            current_origin: *current_origin,
-            applied: applied.clone(),
-            applied_origin: *applied_origin,
-            recording: recording.clone(),
-        }
-    }
-
-    fn restore(self, state: &mut ConfigurationState) {
-        state.current = self.current;
-        state.current_origin = self.current_origin;
-        state.applied = self.applied;
-        state.applied_origin = self.applied_origin;
-        state.recording = self.recording;
-    }
-}
-
-enum ShadowTransition {
-    Rejected(String),
-    Pending,
-    Failed(String),
-    DriverCallReturned,
-    UnchangedSensor,
-}
-
-fn preserve_shadow_fields(
-    mut requested: ConfigurationState,
-    previous: &ConfigurationState,
-    transition: ShadowTransition,
-) -> ConfigurationState {
-    let request_id = requested.request_id;
-    PreservedShadow::from_previous(previous).restore(&mut requested);
-    let (readback_mode, acknowledged_request_id, apply_status, error, restore_requested) =
-        match transition {
-            ShadowTransition::Rejected(error) => (
-                previous.readback_mode,
-                previous.acknowledged_request_id,
-                wire::ApplyStatus::Rejected,
-                Some(error),
-                true,
-            ),
-            ShadowTransition::Pending => (
-                wire::ReadbackMode::Unavailable,
-                previous.acknowledged_request_id,
-                wire::ApplyStatus::Pending,
-                None,
-                false,
-            ),
-            ShadowTransition::Failed(error) => (
-                wire::ReadbackMode::Unavailable,
-                previous.acknowledged_request_id,
-                wire::ApplyStatus::Failed,
-                Some(error),
-                false,
-            ),
-            ShadowTransition::DriverCallReturned => (
-                wire::ReadbackMode::Unavailable,
-                previous.acknowledged_request_id,
-                wire::ApplyStatus::DriverCallReturned,
-                None,
-                false,
-            ),
-            ShadowTransition::UnchangedSensor => (
-                previous.readback_mode,
-                request_id,
-                wire::ApplyStatus::AppliedUnverified,
-                None,
-                false,
-            ),
-        };
-    if restore_requested {
-        requested.requested = previous.requested.clone();
-        requested.transport = previous.transport.clone();
-        requested.visualization = previous.visualization.clone();
-    }
-    requested.readback_mode = readback_mode;
-    requested.acknowledged_request_id = acknowledged_request_id;
-    requested.apply_status = apply_status;
-    requested.error = error;
-    requested
-}
-
-pub fn rejected_state(
-    requested: ConfigurationState,
-    previous: &ConfigurationState,
-    error: String,
-) -> ConfigurationState {
-    preserve_shadow_fields(requested, previous, ShadowTransition::Rejected(error))
-}
-
-pub fn pending_state(
-    requested: ConfigurationState,
-    previous: &ConfigurationState,
-) -> ConfigurationState {
-    preserve_shadow_fields(requested, previous, ShadowTransition::Pending)
-}
-
-pub fn failed_state(
-    requested: ConfigurationState,
-    previous: &ConfigurationState,
-    error: String,
-) -> ConfigurationState {
-    preserve_shadow_fields(requested, previous, ShadowTransition::Failed(error))
-}
-
-pub fn driver_call_returned_state(
-    requested: ConfigurationState,
-    previous: &ConfigurationState,
-) -> ConfigurationState {
-    preserve_shadow_fields(requested, previous, ShadowTransition::DriverCallReturned)
-}
-
-pub fn unchanged_sensor_state(
-    requested: ConfigurationState,
-    previous: &ConfigurationState,
-) -> ConfigurationState {
-    preserve_shadow_fields(requested, previous, ShadowTransition::UnchangedSensor)
-}
+pub use native_acquisition::{
+    driver_call_returned_state, failed_state, pending_state, rejected_state,
+    unchanged_sensor_state,
+};
 
 #[cfg(test)]
 mod tests {

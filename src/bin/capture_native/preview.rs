@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::diagnostic_category::DiagnosticCategory;
+use native_acquisition::{DisplayCadenceCore, MonoTime};
 use native_preview::{LatestSlot, NativePreview, PreviewFrameBuffer, RetainedBytes};
 use native_stream_types::{NativeBatch, SensorGeometry};
 
@@ -15,49 +16,50 @@ use super::{
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DisplayCadence {
-    interval: Duration,
-    next_frame: Instant,
-    previous_publication: Option<Instant>,
+    core: DisplayCadenceCore,
+    origin: Instant,
 }
 
 impl DisplayCadence {
+    fn monotonic_at(&self, now: Instant) -> MonoTime {
+        let nanos = now
+            .checked_duration_since(self.origin)
+            .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        MonoTime::from_nanoseconds(nanos)
+    }
+
     pub(super) fn new(target_fps: u16, now: Instant) -> Self {
         Self {
-            interval: Duration::from_secs_f64(1.0 / f64::from(target_fps.max(1))),
-            next_frame: now,
-            previous_publication: None,
+            core: DisplayCadenceCore::new(target_fps, MonoTime::ZERO),
+            origin: now,
         }
     }
 
     pub(super) fn set_target_fps(&mut self, target_fps: u16, now: Instant) {
-        self.interval = Duration::from_secs_f64(1.0 / f64::from(target_fps.max(1)));
-        self.next_frame = self
-            .previous_publication
-            .map_or(now, |previous| previous + self.interval);
+        let now = self.monotonic_at(now);
+        self.core.set_target_fps(target_fps, now);
     }
 
     pub(super) fn clear_publication(&mut self, now: Instant) {
-        self.previous_publication = None;
-        self.next_frame = now;
+        let now = self.monotonic_at(now);
+        self.core.clear_publication(now);
     }
 
     pub(super) fn deadline(&self) -> Instant {
-        self.next_frame
+        let duration = self
+            .core
+            .deadline()
+            .saturating_duration_since(MonoTime::ZERO);
+        self.origin.checked_add(duration).unwrap_or(self.origin)
     }
 
     pub(super) fn is_due(&self, now: Instant) -> bool {
-        now >= self.next_frame
+        self.core.is_due(self.monotonic_at(now))
     }
 
     pub(super) fn published(&mut self, now: Instant) -> f64 {
-        let fps = self
-            .previous_publication
-            .and_then(|previous| now.checked_duration_since(previous))
-            .filter(|duration| !duration.is_zero())
-            .map_or(0.0, |duration| 1.0 / duration.as_secs_f64());
-        self.previous_publication = Some(now);
-        self.next_frame = now + self.interval;
-        fps
+        self.core.published(self.monotonic_at(now))
     }
 }
 

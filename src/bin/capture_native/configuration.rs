@@ -3,10 +3,7 @@ use std::sync::Mutex;
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{configuration, recording_context, wire};
 
-use native_camera::{
-    NativeCamera, NativeConfigurationCallStatus, NativeConfigurationError,
-    NativeConfigurationSubmission, NativeConfigurationTicket,
-};
+use native_camera::{NativeCamera, NativeConfigurationError};
 use native_stream_types::NativeRecordingConfiguration;
 use native_stream_types::recording_provenance::{
     ConfigurationStateMetadataKey, RecordingProvenanceMetadata,
@@ -22,213 +19,91 @@ use super::{
     state::StreamStats,
 };
 
-pub(super) struct PendingSensorConfiguration {
-    pub(super) ticket: NativeConfigurationTicket,
-    pub(super) requested: configuration::ConfigurationState,
-    pub(super) previous: configuration::ConfigurationState,
+pub(super) use native_acquisition::{
+    CameraConfigurationDecision, CameraConfigurationRuntime as ConfigurationRuntime,
+    CameraConfigurationState, DisplayCall, PendingDisplayConfiguration,
+    PendingSensorConfiguration, SensorCall,
+};
+
+pub(super) fn reconcile_display_configuration_runtime(
+    runtime: &mut ConfigurationRuntime,
+    stats: &Mutex<StreamStats>,
+    bus: &OutputBus,
+) -> Result<(), String> {
+    if !runtime.pending_display.is_pending() {
+        return Ok(());
+    }
+    let (applied_generation, applied_settings, error) = {
+        let status = stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            status.preview.applied_generation,
+            status.preview.applied_settings.clone(),
+            status.preview.error.clone(),
+        )
+    };
+    if let Some(response) = runtime.reconcile_display_response(
+        applied_generation,
+        applied_settings.as_ref(),
+        error.as_deref(),
+    ) {
+        publish_configuration_state(bus, &response)?;
+    }
+    Ok(())
 }
 
-pub(super) struct PendingDisplayConfiguration {
-    pub(super) generation: u64,
-    pub(super) requested: configuration::ConfigurationState,
-    pub(super) previous: configuration::ConfigurationState,
+pub(super) fn reconcile_configuration_submission(
+    camera: &mut NativeCamera,
+    runtime: &mut ConfigurationRuntime,
+    bus: &OutputBus,
+) -> Result<(), String> {
+    let mut result = camera.try_next_configuration_submission();
+    if matches!(result, Ok(None))
+        && let Some(expired) = camera.expire_configuration_call(std::time::Instant::now())
+    {
+        result = Ok(Some(expired));
+    }
+    let camera_closed = camera.is_closed();
+    reconcile_runtime_submission_result(result, camera_closed, runtime, bus)
 }
 
-#[derive(Default)]
-#[allow(clippy::large_enum_variant)]
-pub(super) enum SensorCall {
-    #[default]
-    Idle,
-    Pending(PendingSensorConfiguration),
-}
-
-impl SensorCall {
-    pub(super) fn is_pending(&self) -> bool {
-        matches!(self, Self::Pending(_))
-    }
-
-    pub(super) fn pending(&self) -> Option<&PendingSensorConfiguration> {
-        match self {
-            Self::Idle => None,
-            Self::Pending(pending) => Some(pending),
-        }
-    }
-
-    pub(super) fn take_pending(&mut self) -> Option<PendingSensorConfiguration> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Idle => None,
-            Self::Pending(pending) => Some(pending),
-        }
-    }
-}
-
-#[derive(Default)]
-#[allow(clippy::large_enum_variant)]
-pub(super) enum DisplayCall {
-    #[default]
-    Idle,
-    Pending(PendingDisplayConfiguration),
-}
-
-impl DisplayCall {
-    pub(super) fn is_pending(&self) -> bool {
-        matches!(self, Self::Pending(_))
-    }
-
-    pub(super) fn take_pending(&mut self) -> Option<PendingDisplayConfiguration> {
-        match std::mem::replace(self, Self::Idle) {
-            Self::Idle => None,
-            Self::Pending(pending) => Some(pending),
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-#[allow(clippy::large_enum_variant)]
-pub(super) enum CameraConfigurationState {
-    #[default]
-    Unavailable,
-    Available(configuration::ConfigurationState),
-}
-
-impl CameraConfigurationState {
-    pub(super) fn state(&self) -> Option<&configuration::ConfigurationState> {
-        match self {
-            Self::Unavailable => None,
-            Self::Available(state) => Some(state),
-        }
-    }
-
-    pub(super) fn replace(&mut self, state: configuration::ConfigurationState) {
-        *self = Self::Available(state);
-    }
-
-    fn apply_response(&mut self, response: &configuration::ConfigurationState) {
-        let response_is_current_or_newer = match self {
-            Self::Unavailable => true,
-            Self::Available(state) => {
-                state.session_generation == response.session_generation
-                    && state.request_id <= response.request_id
-            }
-        };
-        if response_is_current_or_newer {
-            *self = Self::Available(response.clone());
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) struct ConfigurationRuntime {
-    pub(super) current: CameraConfigurationState,
-    pub(super) pending_sensor: SensorCall,
-    pub(super) pending_display: DisplayCall,
-}
-
-impl ConfigurationRuntime {
-    pub(super) fn state(&self) -> Option<&configuration::ConfigurationState> {
-        self.current.state()
-    }
-
-    pub(super) fn reconcile_display(
-        &mut self,
-        stats: &Mutex<StreamStats>,
-        bus: &OutputBus,
-    ) -> Result<(), String> {
-        reconcile_display_call(&mut self.pending_display, &mut self.current, stats, bus)
-    }
-
-    pub(super) fn reconcile_submission(
-        &mut self,
-        camera: &mut NativeCamera,
-        bus: &OutputBus,
-    ) -> Result<(), String> {
-        reconcile_configuration_submission(camera, &mut self.pending_sensor, &mut self.current, bus)
-    }
-
-    pub(super) fn publish_pending_failures(&mut self, bus: &OutputBus) {
-        if let Some(pending) = self.pending_sensor.take_pending() {
-            let state = native_configuration::failed_state(pending.requested, &pending.previous, "capture stopped before the configuration submission was reconciled; hardware completion is unknown".into());
-            publish_configuration_state_or_report(bus, &state);
-        }
-        if let Some(pending) = self.pending_display.take_pending() {
-            let mut state = native_configuration::failed_state(
-                pending.requested,
-                &pending.previous,
-                "capture stopped before display settings were applied".into(),
-            );
-            state.visualization = pending.previous.visualization;
-            publish_configuration_state_or_report(bus, &state);
-        }
-    }
-}
-
-pub(super) fn reconcile_configuration_submission_result(
-    result: Result<Option<NativeConfigurationSubmission>, NativeConfigurationError>,
+fn reconcile_runtime_submission_result(
+    result: Result<Option<native_acquisition::CameraConfigurationSubmission>, NativeConfigurationError>,
     camera_closed: bool,
-    pending: &mut SensorCall,
-    current: &mut CameraConfigurationState,
+    runtime: &mut ConfigurationRuntime,
     bus: &OutputBus,
 ) -> Result<(), String> {
     match result {
-        Ok(Some(submission)) => {
-            let Some(pending_request) = pending.pending() else {
+        Ok(Some(submission)) => match runtime.reconcile_submission(Ok(Some(submission))) {
+            Ok(Some(CameraConfigurationDecision::Rejected { category, message })) => {
                 publish_error(
                     bus,
-                    DiagnosticCategory::ConfigurationOrphanCompletion,
-                    "native camera returned a configuration ticket with no request owner",
+                    DiagnosticCategory::from_wire(category.as_str()),
+                    &message,
                 );
-                return Ok(());
-            };
-            let ticket_matches = pending_request.ticket == submission.ticket
-                && pending_request.requested.session_generation
-                    == submission.ticket.session_generation
-                && pending_request.requested.request_id == submission.ticket.request_id
-                && pending_request.previous.session_generation
-                    == submission.ticket.session_generation;
-            if !ticket_matches {
-                publish_error(
-                    bus,
-                    DiagnosticCategory::ConfigurationStaleCompletion,
-                    "native camera returned a stale configuration ticket",
-                );
-                return Ok(());
+                Ok(())
             }
-            let Some(pending_request) = pending.take_pending() else {
+            Ok(Some(_)) => {
+                if let Some(response) = runtime.take_reconciled_response() {
+                    publish_configuration_state(bus, &response)?;
+                }
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
                 publish_error(
                     bus,
-                    DiagnosticCategory::ConfigurationOrphanCompletion,
-                    "native camera returned a configuration ticket with no request owner",
+                    DiagnosticCategory::ConfigurationSubmission,
+                    &error.to_string(),
                 );
-                return Ok(());
-            };
-            let response = match submission.status {
-                NativeConfigurationCallStatus::DriverCallReturned => {
-                    native_configuration::driver_call_returned_state(
-                        pending_request.requested,
-                        &pending_request.previous,
-                    )
-                }
-                NativeConfigurationCallStatus::NotificationLost => {
-                    native_configuration::failed_state(
-                        pending_request.requested,
-                        &pending_request.previous,
-                        "camera SDK did not report configuration completion before the deadline"
-                            .into(),
-                    )
-                }
-            };
-            current.apply_response(&response);
-            publish_configuration_state(bus, &response)
-        }
+                Ok(())
+            }
+        },
         Ok(None) => Ok(()),
         Err(error) if camera_closed => {
-            if let Some(pending_request) = pending.take_pending() {
-                let response = native_configuration::failed_state(
-                    pending_request.requested,
-                    &pending_request.previous,
-                    format!("camera acquisition closed before the SDK setter returned: {error}"),
-                );
-                current.apply_response(&response);
+            let message = format!("camera acquisition closed before the SDK setter returned: {error}");
+            if let Some(response) = runtime.fail_pending_submission(&message) {
                 publish_configuration_state(bus, &response)?;
             }
             Ok(())
@@ -244,20 +119,36 @@ pub(super) fn reconcile_configuration_submission_result(
     }
 }
 
-pub(super) fn reconcile_configuration_submission(
-    camera: &mut NativeCamera,
+pub(super) fn publish_pending_failures(runtime: &mut ConfigurationRuntime, bus: &OutputBus) {
+    if let Some(pending) = runtime.pending_sensor.take_pending() {
+        let state = native_configuration::failed_state(pending.requested, &pending.previous, "capture stopped before the configuration submission was reconciled; hardware completion is unknown".into());
+        publish_configuration_state_or_report(bus, &state);
+    }
+    if let Some(pending) = runtime.pending_display.take_pending() {
+        let mut state = native_configuration::failed_state(
+            pending.requested,
+            &pending.previous,
+            "capture stopped before display settings were applied".into(),
+        );
+        state.visualization = pending.previous.visualization;
+        publish_configuration_state_or_report(bus, &state);
+    }
+}
+
+pub(super) fn reconcile_configuration_submission_result(
+    result: Result<Option<native_acquisition::CameraConfigurationSubmission>, NativeConfigurationError>,
+    camera_closed: bool,
     pending: &mut SensorCall,
     current: &mut CameraConfigurationState,
     bus: &OutputBus,
 ) -> Result<(), String> {
-    let result = camera.try_next_configuration_submission();
-    if matches!(result, Ok(None))
-        && let Some(expired) = camera.expire_configuration_call(std::time::Instant::now())
-    {
-        reconcile_configuration_submission_result(Ok(Some(expired)), false, pending, current, bus)?;
-    }
-    let camera_closed = camera.is_closed();
-    reconcile_configuration_submission_result(result, camera_closed, pending, current, bus)
+    let mut runtime = ConfigurationRuntime::new();
+    runtime.current = std::mem::take(current);
+    runtime.pending_sensor = std::mem::take(pending);
+    let result = reconcile_runtime_submission_result(result, camera_closed, &mut runtime, bus);
+    *current = runtime.current;
+    *pending = runtime.pending_sensor;
+    result
 }
 
 pub(super) fn reconcile_display_call(
@@ -266,34 +157,13 @@ pub(super) fn reconcile_display_call(
     stats: &Mutex<StreamStats>,
     bus: &OutputBus,
 ) -> Result<(), String> {
-    let DisplayCall::Pending(request) = pending else {
-        return Ok(());
-    };
-    let status = stats
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let error = status.preview.error.clone();
-    let applied = status.preview.applied_generation >= request.generation
-        && status.preview.applied_settings.as_ref() == Some(&request.requested.visualization);
-    drop(status);
-    if error.is_none() && !applied {
-        return Ok(());
-    }
-    let Some(request) = pending.take_pending() else {
-        return Ok(());
-    };
-    let response = match error {
-        Some(error) => {
-            let mut failed =
-                native_configuration::failed_state(request.requested, &request.previous, error);
-            failed.visualization = request.previous.visualization;
-            failed
-        }
-        None => native_configuration::unchanged_sensor_state(request.requested, &request.previous),
-    };
-    publish_configuration_state(bus, &response)?;
-    current.replace(response);
-    Ok(())
+    let mut runtime = ConfigurationRuntime::new();
+    runtime.current = std::mem::take(current);
+    runtime.pending_display = std::mem::take(pending);
+    let result = reconcile_display_configuration_runtime(&mut runtime, stats, bus);
+    *current = runtime.current;
+    *pending = runtime.pending_display;
+    result
 }
 
 #[cfg(test)]
@@ -313,10 +183,7 @@ pub(super) fn reconcile_display_configuration(
     };
     let result = reconcile_display_call(&mut display, &mut state, stats, bus);
     *pending = display.take_pending();
-    *current = match state {
-        CameraConfigurationState::Available(state) => Some(state),
-        CameraConfigurationState::Unavailable => None,
-    };
+    *current = state.state().cloned();
     result
 }
 

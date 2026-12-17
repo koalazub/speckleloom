@@ -906,37 +906,40 @@ pub enum PreviewSubmitOutcome {
     Rejected,
 }
 
-fn validate_frame(frame: &FrameImage, sensor: SensorGeometry) -> Result<(), PreviewFailure> {
-    let geometry = native_stream_types::FrameGeometry::new(
-        frame.width,
-        frame.height,
-        frame.sensor_width,
-        frame.sensor_height,
-    )
-    .map_err(|error| {
-        PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            format!("preview frame geometry is invalid: {error}"),
-        )
-    })?;
+pub fn validate_frame_contract(
+    width: u32,
+    height: u32,
+    sensor_width: u32,
+    sensor_height: u32,
+    pixels: &[u8],
+    sensor: SensorGeometry,
+) -> Result<(), PreviewFailure> {
+    let geometry =
+        native_stream_types::FrameGeometry::new(width, height, sensor_width, sensor_height)
+            .map_err(|error| {
+                PreviewFailure::new(
+                    PreviewFailureKind::Frame,
+                    format!("preview frame geometry is invalid: {error}"),
+                )
+            })?;
     geometry
-        .validate_pixels(frame.pixels.len())
+        .validate_pixels(pixels.len())
         .map_err(|error| {
             PreviewFailure::new(
                 PreviewFailureKind::Frame,
                 format!("preview frame pixel count is invalid: {error}"),
             )
         })?;
-    capture_protocol_core::validate_frame_pixels(&frame.pixels).map_err(|error| {
+    capture_protocol_core::validate_frame_pixels(pixels).map_err(|error| {
         PreviewFailure::new(
             PreviewFailureKind::Frame,
             format!("preview frame pixels are invalid: {error}"),
         )
     })?;
-    if frame.width > sensor.width()
-        || frame.height > sensor.height()
-        || frame.sensor_width != sensor.width()
-        || frame.sensor_height != sensor.height()
+    if width > sensor.width()
+        || height > sensor.height()
+        || sensor_width != sensor.width()
+        || sensor_height != sensor.height()
     {
         return Err(PreviewFailure::new(
             PreviewFailureKind::Frame,
@@ -944,6 +947,17 @@ fn validate_frame(frame: &FrameImage, sensor: SensorGeometry) -> Result<(), Prev
         ));
     }
     Ok(())
+}
+
+fn validate_frame(frame: &FrameImage, sensor: SensorGeometry) -> Result<(), PreviewFailure> {
+    validate_frame_contract(
+        frame.width,
+        frame.height,
+        frame.sensor_width,
+        frame.sensor_height,
+        &frame.pixels,
+        sensor,
+    )
 }
 
 pub struct PreviewCore;

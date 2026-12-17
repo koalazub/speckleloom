@@ -19,6 +19,8 @@ use super::{
     },
 };
 
+pub(super) use native_acquisition::{DerivedMcapPhase, RawTrialPhase, RecordingLifecycle};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum RawTrialState {
     #[default]
@@ -40,14 +42,6 @@ pub(super) enum RawTrialState {
         outcome: wire::RecordingOutcome,
         failure: RawFinalizeFailure,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RawTrialPhase {
-    Absent,
-    Active,
-    Complete,
-    Incomplete,
 }
 
 impl RawTrialState {
@@ -189,50 +183,6 @@ impl RawTrialState {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum DerivedMcapPhase {
-    #[default]
-    Idle,
-    Starting,
-    Live,
-    LiveUnavailable,
-    Finalizing,
-    DerivingFromRaw,
-    Complete,
-    Unavailable,
-    Failed {
-        outcome: wire::RecordingOutcome,
-    },
-}
-
-impl DerivedMcapPhase {
-    pub(super) fn wire_phase(self) -> wire::DerivedMcapPhase {
-        match self {
-            Self::Idle => wire::DerivedMcapPhase::Idle,
-            Self::Starting | Self::Live | Self::Failed { .. } => wire::DerivedMcapPhase::Live,
-            Self::LiveUnavailable => wire::DerivedMcapPhase::LiveUnavailable,
-            Self::Finalizing => wire::DerivedMcapPhase::Live,
-            Self::DerivingFromRaw => wire::DerivedMcapPhase::DerivingFromRaw,
-            Self::Complete => wire::DerivedMcapPhase::Complete,
-            Self::Unavailable => wire::DerivedMcapPhase::Unavailable,
-        }
-    }
-
-    pub(super) fn summary_label(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Starting => "starting",
-            Self::Live => "live",
-            Self::LiveUnavailable => "live_unavailable",
-            Self::Finalizing => "finalizing",
-            Self::DerivingFromRaw => "deriving_from_raw",
-            Self::Complete => "complete",
-            Self::Unavailable => "unavailable",
-            Self::Failed { .. } => "failed",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct DerivedMcapStats {
     pub(super) phase: DerivedMcapPhase,
@@ -319,75 +269,6 @@ impl DerivedMcapStats {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum RecordingLifecycle {
-    #[default]
-    Idle,
-    Starting,
-    Recording,
-    Flushing,
-    Completed,
-    Failed {
-        outcome: wire::RecordingOutcome,
-    },
-}
-
-impl RecordingLifecycle {
-    fn project(raw: &RawTrialState, derived: &DerivedMcapStats) -> Self {
-        match raw.phase() {
-            RawTrialPhase::Absent => match derived.phase {
-                DerivedMcapPhase::Idle => Self::Idle,
-                DerivedMcapPhase::Starting => Self::Starting,
-                DerivedMcapPhase::Live | DerivedMcapPhase::DerivingFromRaw => Self::Recording,
-                DerivedMcapPhase::Finalizing => Self::Flushing,
-                DerivedMcapPhase::Complete => Self::Completed,
-                DerivedMcapPhase::LiveUnavailable | DerivedMcapPhase::Unavailable => Self::Failed {
-                    outcome: wire::RecordingOutcome::FailedIncomplete,
-                },
-                DerivedMcapPhase::Failed { outcome } => Self::Failed { outcome },
-            },
-            RawTrialPhase::Active => Self::Recording,
-            RawTrialPhase::Incomplete => Self::Failed {
-                outcome: raw.outcome(),
-            },
-            RawTrialPhase::Complete => match derived.phase {
-                DerivedMcapPhase::Idle
-                | DerivedMcapPhase::Complete
-                | DerivedMcapPhase::Unavailable => Self::Completed,
-                DerivedMcapPhase::Starting
-                | DerivedMcapPhase::Live
-                | DerivedMcapPhase::LiveUnavailable
-                | DerivedMcapPhase::Finalizing
-                | DerivedMcapPhase::DerivingFromRaw
-                | DerivedMcapPhase::Failed { .. } => Self::Flushing,
-            },
-        }
-    }
-
-    pub(super) fn phase(self) -> wire::RecordingPhase {
-        match self {
-            Self::Idle => wire::RecordingPhase::Idle,
-            Self::Starting => wire::RecordingPhase::Starting,
-            Self::Recording => wire::RecordingPhase::Recording,
-            Self::Flushing => wire::RecordingPhase::Flushing,
-            Self::Completed => wire::RecordingPhase::Completed,
-            Self::Failed { .. } => wire::RecordingPhase::Failed,
-        }
-    }
-
-    pub(super) fn outcome(self) -> wire::RecordingOutcome {
-        match self {
-            Self::Flushing | Self::Completed => wire::RecordingOutcome::Completed,
-            Self::Failed { outcome } => outcome,
-            Self::Idle | Self::Starting | Self::Recording => wire::RecordingOutcome::Unknown,
-        }
-    }
-
-    pub(super) fn finalized(self) -> bool {
-        self == Self::Completed
-    }
-}
-
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct RecordingStats {
     pub(super) path: Option<String>,
@@ -398,7 +279,38 @@ pub(super) struct RecordingStats {
 
 impl RecordingStats {
     pub(super) fn lifecycle(&self) -> RecordingLifecycle {
-        RecordingLifecycle::project(&self.raw, &self.derived)
+        match self.raw.phase() {
+            RawTrialPhase::Absent => match self.derived.phase {
+                DerivedMcapPhase::Idle => RecordingLifecycle::Idle,
+                DerivedMcapPhase::Starting => RecordingLifecycle::Starting,
+                DerivedMcapPhase::Live | DerivedMcapPhase::DerivingFromRaw => {
+                    RecordingLifecycle::Recording
+                }
+                DerivedMcapPhase::Finalizing => RecordingLifecycle::Flushing,
+                DerivedMcapPhase::Complete => RecordingLifecycle::Completed,
+                DerivedMcapPhase::LiveUnavailable | DerivedMcapPhase::Unavailable => {
+                    RecordingLifecycle::Failed {
+                        outcome: wire::RecordingOutcome::FailedIncomplete,
+                    }
+                }
+                DerivedMcapPhase::Failed { outcome } => RecordingLifecycle::Failed { outcome },
+            },
+            RawTrialPhase::Active => RecordingLifecycle::Recording,
+            RawTrialPhase::Incomplete => RecordingLifecycle::Failed {
+                outcome: self.raw.outcome(),
+            },
+            RawTrialPhase::Complete => match self.derived.phase {
+                DerivedMcapPhase::Idle
+                | DerivedMcapPhase::Complete
+                | DerivedMcapPhase::Unavailable => RecordingLifecycle::Completed,
+                DerivedMcapPhase::Starting
+                | DerivedMcapPhase::Live
+                | DerivedMcapPhase::LiveUnavailable
+                | DerivedMcapPhase::Finalizing
+                | DerivedMcapPhase::DerivingFromRaw
+                | DerivedMcapPhase::Failed { .. } => RecordingLifecycle::Flushing,
+            },
+        }
     }
 
     pub(super) fn phase(&self) -> wire::RecordingPhase {

@@ -13,17 +13,17 @@ mod recording;
 mod time;
 
 pub use camera::{
-    CONFIGURATION_COMPLETION_TIMEOUT_NS, CameraCapabilities, CameraCatalog,
-    CameraConfigurationCallStatus, CameraConfigurationDecision, CameraConfigurationRuntime,
-    CameraConfigurationState, CameraConfigurationSubmission, CameraConfigurationSubmissionError,
-    CameraConfigurationTicket, CameraConnection, CameraDeviceEnumerator, CameraDiscoveryError,
-    CameraFailureClass, CameraIdentity, CameraModelId, CameraProbeOutcome, CameraReconcileAction,
-    CameraReconcileTrigger, CameraReconciler, CameraSelector, CameraSerial, CameraSessionCore,
-    CameraSessionState, CameraSupport, CameraTopology, CameraUsbSpeed, DiscoveredCamera,
-    DisplayCall, EnumeratedCamera, PendingDisplayConfiguration, PendingSensorConfiguration,
-    ReconcileGeneration, SensorCall, camera_reopen_block_reason, default_evk4_capabilities,
-    device_provider, match_serial, recording_freezes_sensor_configuration, selector_for,
-    serial_known, speed_label,
+    CONFIGURATION_COMPLETION_TIMEOUT_NS, CameraAmbiguityResolutionError, CameraCapabilities,
+    CameraCatalog, CameraConfigurationCallStatus, CameraConfigurationDecision,
+    CameraConfigurationRuntime, CameraConfigurationState, CameraConfigurationSubmission,
+    CameraConfigurationSubmissionError, CameraConfigurationTicket, CameraConnection,
+    CameraDeviceEnumerator, CameraDiscoveryError, CameraFailureClass, CameraIdentity,
+    CameraModelId, CameraProbeOutcome, CameraReconcileAction, CameraReconcileTrigger,
+    CameraReconciler, CameraSelector, CameraSerial, CameraSessionCore, CameraSessionState,
+    CameraSupport, CameraTopology, CameraUsbSpeed, DiscoveredCamera, DisplayCall, EnumeratedCamera,
+    PendingDisplayConfiguration, PendingSensorConfiguration, ReconcileGeneration, SensorCall,
+    camera_reopen_block_reason, default_evk4_capabilities, device_provider, match_serial,
+    recording_freezes_sensor_configuration, selector_for, serial_known, speed_label,
 };
 pub use capture_protocol_core::wire::RecordingOutcome;
 pub use category::FailureCategory;
@@ -38,12 +38,13 @@ pub use config::{
 pub use display_policy::{
     AdjustmentReason, AppliedDisplay, AppliedWindow, AutomaticDisplayController,
     AutomaticDisplayState, DisplayObjective, DisplayPolicy, DisplayPolicyError, DisplayProvenance,
-    DisplayReason, DisplayWindowBounds, ManualDisplay, PolicyProvenance, display_cadence_for,
+    DisplayReason, DisplayWindowBounds, ManualDisplay, PolicyProvenance, SensorBatch,
+    display_cadence_for,
 };
 pub use hot_pixel::{
     HotPixelBaselineReport, HotPixelBaselineStatus, HotPixelCandidate, HotPixelDetector,
     HotPixelEvidenceState, HotPixelGeometryError, HotPixelProfileState, HotPixelRecordingEvidence,
-    HotPixelRuntime, hot_pixel_baseline_metadata, hot_pixel_report_packet,
+    HotPixelRuntime, hot_pixel_baseline_metadata, hot_pixel_report_packet, rejected_hot_pixel_report,
 };
 pub use output::{
     DiagnosticsCoalescerCore, DiagnosticsCounters, DiagnosticsPriority, DiagnosticsScheduled,
@@ -74,7 +75,7 @@ pub use preview::{
     PreviewCore, PreviewFailure, PreviewFailureKind, PreviewInput, PreviewLifecycleState,
     PreviewPipeline, PreviewRenderer, PreviewSettings, PreviewState, PreviewStats,
     PreviewSubmitOutcome, PreviewWorkerOutput, RenderedPreviewFrame, ReplaceLatestSlot,
-    RetainedBytes, SlotCounters, SlotError,
+    RetainedBytes, SlotCounters, SlotError, validate_frame_contract,
 };
 pub use queue::{
     AdmissionFailure, MAX_NATIVE_RECORDING_BYTES, QueueError, QueueLifecycle,

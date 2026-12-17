@@ -1,44 +1,15 @@
 use std::sync::{Mutex, MutexGuard};
 
+pub use native_acquisition::PiezoPhase;
+
 use crate::PiezoWake;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PiezoPhase {
-    Absent,
-    Connecting { port: String },
-    Streaming { port: String },
-    Failed { port: String, message: String },
-}
-
-impl PiezoPhase {
-    pub(crate) fn transition(&mut self, next: Self) -> Result<(), String> {
-        let allowed = matches!(
-            (&*self, &next),
-            (Self::Absent, Self::Connecting { .. })
-                | (Self::Connecting { .. }, Self::Streaming { .. })
-                | (
-                    Self::Absent | Self::Connecting { .. } | Self::Streaming { .. },
-                    Self::Failed { .. }
-                )
-                | (_, Self::Absent)
-        );
-        if allowed {
-            *self = next;
-            Ok(())
-        } else {
-            Err(format!(
-                "invalid piezo phase transition from {self:?} to {next:?}"
-            ))
-        }
-    }
-
-    pub(crate) fn port_label(&self) -> String {
-        match self {
-            Self::Connecting { port } | Self::Streaming { port } | Self::Failed { port, .. } => {
-                port.clone()
-            }
-            Self::Absent => "auto".into(),
-        }
+pub(crate) fn port_label(phase: &PiezoPhase) -> String {
+    match phase {
+        PiezoPhase::Connecting { port }
+        | PiezoPhase::Streaming { port }
+        | PiezoPhase::Failed { port, .. } => port.clone(),
+        PiezoPhase::Absent => "auto".into(),
     }
 }
 
@@ -99,7 +70,10 @@ impl PiezoControl {
 
     pub(crate) fn transition(&self, next: PiezoPhase) -> Result<(), String> {
         let mut lifecycle = self.lock();
-        lifecycle.phase_mut().transition(next)?;
+        lifecycle
+            .phase_mut()
+            .transition(next)
+            .map_err(|error| error.to_string())?;
         drop(lifecycle);
         self.notify_wake();
         Ok(())

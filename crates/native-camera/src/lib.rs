@@ -918,17 +918,11 @@ impl NativeSensorConfiguration {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NativeConfigurationTicket {
-    pub session_generation: u64,
-    pub request_id: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NativeConfigurationCallStatus {
-    DriverCallReturned,
-    NotificationLost,
-}
+pub use native_acquisition::{
+    CameraConfigurationCallStatus as NativeConfigurationCallStatus,
+    CameraConfigurationSubmission as NativeConfigurationSubmission,
+    CameraConfigurationTicket as NativeConfigurationTicket,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeConfigurationCall {
@@ -943,12 +937,6 @@ pub enum NativeConfigurationCall {
     Failed {
         ticket: NativeConfigurationTicket,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NativeConfigurationSubmission {
-    pub ticket: NativeConfigurationTicket,
-    pub status: NativeConfigurationCallStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

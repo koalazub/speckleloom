@@ -3,6 +3,7 @@ use std::{
     thread,
 };
 
+use native_acquisition::{RawSlotState, RecordEpoch, RecordingRuntimeCore};
 use native_camera::{NativeCamera, NativeRawMembership, NativeRawRecordingEpoch};
 
 use super::{
@@ -16,89 +17,58 @@ use super::{
     state::StreamStats,
 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum RecordingRequest {
-    #[default]
-    Inactive,
-    Active,
-}
-
-impl RecordingRequest {
-    pub(super) fn is_requested(self) -> bool {
-        matches!(self, Self::Active)
-    }
-}
-
-#[derive(Default)]
-pub(super) enum RawRecordingSlot {
-    #[default]
-    Idle,
+enum RawPayload {
     Active {
         session: RawRecordingSession,
-        epoch: NativeRawRecordingEpoch,
+        native_epoch: NativeRawRecordingEpoch,
     },
     Stopping {
         stop: RawRecordingStop,
-        epoch: NativeRawRecordingEpoch,
+        native_epoch: NativeRawRecordingEpoch,
     },
     Finalizing(thread::JoinHandle<()>),
 }
 
 #[derive(Default)]
 pub(super) struct RecordingRuntime {
-    request: RecordingRequest,
-    raw: RawRecordingSlot,
+    core: RecordingRuntimeCore,
+    payload: Option<RawPayload>,
 }
 
 impl RecordingRuntime {
     pub(super) fn is_requested(&self) -> bool {
-        self.request.is_requested()
+        self.core.is_requested()
     }
 
     pub(super) fn activate_request(&mut self) {
-        self.request = RecordingRequest::Active;
+        self.core.activate_request();
     }
 
     pub(super) fn deactivate_request(&mut self) {
-        self.request = RecordingRequest::Inactive;
+        self.core.deactivate_request();
     }
 
     pub(super) fn raw_is_active(&self) -> bool {
-        matches!(self.raw, RawRecordingSlot::Active { .. })
+        self.core.raw_is_active()
     }
 
     pub(super) fn raw_is_finalizing(&self) -> bool {
-        matches!(
-            self.raw,
-            RawRecordingSlot::Stopping { .. } | RawRecordingSlot::Finalizing(_)
-        )
+        self.core.raw_is_finalizing()
     }
 
     pub(super) fn active_raw_epoch(&self) -> Option<NativeRawRecordingEpoch> {
-        match &self.raw {
-            RawRecordingSlot::Active { epoch, .. } => Some(*epoch),
-            RawRecordingSlot::Idle
-            | RawRecordingSlot::Stopping { .. }
-            | RawRecordingSlot::Finalizing(_) => None,
-        }
-    }
-
-    fn recording_raw_epoch(&self) -> Option<NativeRawRecordingEpoch> {
-        match &self.raw {
-            RawRecordingSlot::Active { epoch, .. } | RawRecordingSlot::Stopping { epoch, .. } => {
-                Some(*epoch)
-            }
-            RawRecordingSlot::Idle | RawRecordingSlot::Finalizing(_) => None,
-        }
+        self.core
+            .active_raw_epoch()
+            .map(|epoch| NativeRawRecordingEpoch::from_sequence(epoch.sequence()))
     }
 
     pub(super) fn accepts_membership(&self, membership: Option<NativeRawMembership>) -> bool {
         match membership {
-            None => self.is_requested(),
+            None => self.core.accepts_membership(None),
             Some(NativeRawMembership::Unrecorded) => false,
-            Some(NativeRawMembership::RawRecording { epoch }) => {
-                self.is_requested() && self.recording_raw_epoch() == Some(epoch)
-            }
+            Some(NativeRawMembership::RawRecording { epoch }) => self
+                .core
+                .accepts_membership(Some(RecordEpoch::from_sequence(epoch.sequence()))),
         }
     }
 
@@ -107,7 +77,13 @@ impl RecordingRuntime {
         session: RawRecordingSession,
         epoch: NativeRawRecordingEpoch,
     ) {
-        self.raw = RawRecordingSlot::Active { session, epoch };
+        self.core
+            .raw_mut()
+            .begin_at(RecordEpoch::from_sequence(epoch.sequence()));
+        self.payload = Some(RawPayload::Active {
+            session,
+            native_epoch: epoch,
+        });
     }
 
     pub(super) fn detach_active_raw(
@@ -115,15 +91,18 @@ impl RecordingRuntime {
         camera: &NativeCamera,
         abort: Option<RawAbort>,
     ) -> Option<NativeRawRecordingEpoch> {
-        let slot = std::mem::replace(&mut self.raw, RawRecordingSlot::Idle);
-        match slot {
-            RawRecordingSlot::Active { session, epoch } => {
+        self.core.raw_mut().detach()?;
+        match self.payload.take() {
+            Some(RawPayload::Active {
+                session,
+                native_epoch,
+            }) => {
                 let stop = stop_raw_recording(camera, session, abort);
-                self.raw = RawRecordingSlot::Stopping { stop, epoch };
-                Some(epoch)
+                self.payload = Some(RawPayload::Stopping { stop, native_epoch });
+                Some(native_epoch)
             }
             other => {
-                self.raw = other;
+                self.payload = other;
                 None
             }
         }
@@ -135,19 +114,21 @@ impl RecordingRuntime {
         queue: &Arc<RecorderQueue>,
         bus: &Arc<OutputBus>,
     ) -> bool {
-        let slot = std::mem::replace(&mut self.raw, RawRecordingSlot::Idle);
-        match slot {
-            RawRecordingSlot::Stopping { stop, .. } => {
-                self.raw = RawRecordingSlot::Finalizing(spawn_raw_finalization(
+        if !self.core.raw_mut().begin_finalization() {
+            return false;
+        }
+        match self.payload.take() {
+            Some(RawPayload::Stopping { stop, .. }) => {
+                self.payload = Some(RawPayload::Finalizing(spawn_raw_finalization(
                     stop,
                     Arc::clone(stats),
                     Arc::clone(queue),
                     Arc::clone(bus),
-                ));
+                )));
                 true
             }
             other => {
-                self.raw = other;
+                self.payload = other;
                 false
             }
         }
@@ -159,15 +140,18 @@ impl RecordingRuntime {
         queue: &RecorderQueue,
         bus: &OutputBus,
     ) {
-        let slot = std::mem::replace(&mut self.raw, RawRecordingSlot::Idle);
-        match slot {
-            RawRecordingSlot::Finalizing(handle) if handle.is_finished() => {
+        if !matches!(self.core.raw().state(), RawSlotState::Finalizing { .. }) {
+            return;
+        }
+        match self.payload.take() {
+            Some(RawPayload::Finalizing(handle)) if handle.is_finished() => {
                 if handle.join().is_err() {
                     fail_raw_finalization_panic(stats, queue, bus);
                 }
+                self.core.raw_mut().complete_finalization();
             }
             other => {
-                self.raw = other;
+                self.payload = other;
             }
         }
     }
@@ -178,17 +162,18 @@ impl RecordingRuntime {
         queue: &RecorderQueue,
         bus: &OutputBus,
     ) -> Option<RawFinalizeFailure> {
-        let slot = std::mem::replace(&mut self.raw, RawRecordingSlot::Idle);
-        match slot {
-            RawRecordingSlot::Finalizing(handle) => {
-                if handle.join().is_err() {
+        match self.payload.take() {
+            Some(RawPayload::Finalizing(handle)) => {
+                let result = if handle.join().is_err() {
                     fail_raw_finalization_panic(stats, queue, bus)
                 } else {
                     None
-                }
+                };
+                self.core.raw_mut().complete_finalization();
+                result
             }
             other => {
-                self.raw = other;
+                self.payload = other;
                 None
             }
         }
@@ -201,9 +186,9 @@ impl RecordingRuntime {
         stats: &Arc<Mutex<StreamStats>>,
         bus: &OutputBus,
     ) -> Option<RawFinalizeFailure> {
-        let slot = std::mem::replace(&mut self.raw, RawRecordingSlot::Idle);
-        match slot {
-            RawRecordingSlot::Active { session, .. } => {
+        let active = self.core.raw_is_active();
+        let result = match self.payload.take() {
+            Some(RawPayload::Active { session, .. }) if active => {
                 let stop = match camera {
                     Some(camera) => stop_raw_recording(camera, session, Some(abort)),
                     None => session.stop(
@@ -214,11 +199,18 @@ impl RecordingRuntime {
                 };
                 apply_raw_stop(&stop.finish(), stats, bus)
             }
-            RawRecordingSlot::Stopping { stop, .. } => apply_raw_stop(&stop.finish(), stats, bus),
+            Some(RawPayload::Stopping { stop, .. }) => apply_raw_stop(&stop.finish(), stats, bus),
             other => {
-                self.raw = other;
-                None
+                self.payload = other;
+                return None;
             }
+        };
+        if self.core.raw_mut().detach().is_some() {
+            self.core.raw_mut().begin_finalization();
+        } else if matches!(self.core.raw().state(), RawSlotState::Stopping { .. }) {
+            self.core.raw_mut().begin_finalization();
         }
+        self.core.raw_mut().complete_finalization();
+        result
     }
 }

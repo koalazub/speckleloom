@@ -36,8 +36,7 @@ use crate::{
 };
 use capture_protocol_core::{configuration, recording_context, wire};
 use native_camera::{
-    CameraModelId, HotPixelBaselineReport as NativeHotPixelReport,
-    HotPixelBaselineStatus as NativeHotPixelStatus, HotPixelCandidate, NATIVE_TRANSPORT_BUDGET,
+    CameraModelId, NATIVE_TRANSPORT_BUDGET,
     NativeAcquisitionError, NativeConfigurationCallStatus, NativeConfigurationError,
     NativeConfigurationSubmission, NativeConfigurationTicket, NativeEvt3State,
     NativeRawAdmissionFailure, NativeRawAdmissionFailureKind, NativeRawBlockReceipt,

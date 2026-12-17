@@ -137,6 +137,35 @@ pub enum CameraReconcileTrigger {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CameraAmbiguityResolutionError {
+    NotAmbiguous,
+    StaleGeneration {
+        expected: ReconcileGeneration,
+        actual: ReconcileGeneration,
+    },
+    UnknownCandidate(CameraIdentity),
+}
+
+impl std::fmt::Display for CameraAmbiguityResolutionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAmbiguous => formatter.write_str("camera connection is not ambiguous"),
+            Self::StaleGeneration { expected, actual } => write!(
+                formatter,
+                "camera ambiguity generation {} is stale (expected {})",
+                actual.sequence(),
+                expected.sequence()
+            ),
+            Self::UnknownCandidate(identity) => {
+                write!(formatter, "camera {identity} is not an ambiguity candidate")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CameraAmbiguityResolutionError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CameraProbeOutcome {
     Enumerated(Vec<EnumeratedCamera>),
     EnumerationFailed(CameraDiscoveryError),
@@ -315,45 +344,92 @@ impl CameraReconciler {
                 CameraConnection::RetryWait { retry_at, .. } if *retry_at > now => {
                     CameraReconcileAction::Noop
                 }
-                _ => self.begin_enumeration(),
+                _ => self.begin_enumeration(trigger),
             },
             CameraReconcileTrigger::ManualReconnectAll => {
                 self.retry_backoff_ns = 100_000_000;
-                self.begin_enumeration()
+                self.begin_enumeration(trigger)
             }
             CameraReconcileTrigger::HotplugAttach | CameraReconcileTrigger::HotplugDetach => {
                 self.topology_revision = self.topology_revision.saturating_add(1);
-                if matches!(
-                    self.connection,
-                    CameraConnection::Opening { .. } | CameraConnection::Discovering { .. }
-                ) {
-                    if self.pending_probe.is_none() {
-                        self.begin_enumeration()
-                    } else {
-                        CameraReconcileAction::Noop
-                    }
+                self.retry_backoff_ns = 100_000_000;
+                if self.pending_probe.is_some()
+                    && matches!(
+                        self.connection,
+                        CameraConnection::Opening { .. }
+                            | CameraConnection::Discovering { .. }
+                    )
+                {
+                    CameraReconcileAction::Noop
                 } else {
-                    self.begin_enumeration()
+                    self.begin_enumeration(trigger)
                 }
             }
-            CameraReconcileTrigger::Startup => self.begin_enumeration(),
+            CameraReconcileTrigger::Startup => self.begin_enumeration(trigger),
         }
     }
 
-    fn begin_enumeration(&mut self) -> CameraReconcileAction {
+    fn begin_enumeration(&mut self, trigger: CameraReconcileTrigger) -> CameraReconcileAction {
+        if self.pending_probe.is_some() {
+            return CameraReconcileAction::Noop;
+        }
         self.next_generation = self.next_generation.saturating_add(1);
         let generation = ReconcileGeneration::from_sequence(self.next_generation);
-        if self.pending_probe.is_some()
-            && let CameraConnection::Open { identity, .. } = self.connection.clone()
-        {
+        if let CameraConnection::Open { identity, .. } = self.connection.clone() {
+            self.pending_probe = Some(generation);
             self.connection = CameraConnection::Discovering { generation };
-            return CameraReconcileAction::CloseCurrent {
-                reason: format!("topology changed for {identity}"),
+            let reason = match trigger {
+                CameraReconcileTrigger::ManualReconnectAll => {
+                    format!("manual reconnect for {identity}")
+                }
+                CameraReconcileTrigger::RetryDeadline => {
+                    format!("retry deadline for {identity}")
+                }
+                CameraReconcileTrigger::Startup
+                | CameraReconcileTrigger::HotplugAttach
+                | CameraReconcileTrigger::HotplugDetach => {
+                    format!("topology changed for {identity}")
+                }
             };
+            return CameraReconcileAction::CloseCurrent { reason };
         }
         self.pending_probe = Some(generation);
         self.connection = CameraConnection::Discovering { generation };
         CameraReconcileAction::Enumerate { generation }
+    }
+
+    pub fn resolve_ambiguity(
+        &mut self,
+        generation: ReconcileGeneration,
+        identity: CameraIdentity,
+        _now: crate::time::MonoTime,
+    ) -> Result<CameraReconcileAction, CameraAmbiguityResolutionError> {
+        let CameraConnection::Ambiguous {
+            generation: current,
+            candidates,
+        } = &self.connection
+        else {
+            return Err(CameraAmbiguityResolutionError::NotAmbiguous);
+        };
+        if *current != generation {
+            return Err(CameraAmbiguityResolutionError::StaleGeneration {
+                expected: *current,
+                actual: generation,
+            });
+        }
+        if !candidates.contains(&identity) {
+            return Err(CameraAmbiguityResolutionError::UnknownCandidate(identity));
+        }
+        let attempt = 1;
+        self.connection = CameraConnection::Opening {
+            generation,
+            identity: identity.clone(),
+            attempt,
+        };
+        Ok(CameraReconcileAction::Open {
+            generation,
+            identity,
+        })
     }
 
     pub fn complete_probe(
@@ -422,11 +498,10 @@ impl CameraReconciler {
                 }
             }
             CameraProbeOutcome::OpenSucceeded { identity } => {
-                let generation = self.pending_probe.unwrap_or(generation);
-                let _ = generation;
                 let current = match &self.connection {
                     CameraConnection::Opening { generation, .. } => *generation,
                     CameraConnection::RetryWait { generation, .. } => *generation,
+                    CameraConnection::Discovering { generation } => *generation,
                     _ => generation,
                 };
                 self.connection = CameraConnection::Open {
@@ -631,10 +706,11 @@ impl CameraSessionCore {
 }
 
 #[derive(Default)]
+#[allow(clippy::large_enum_variant)]
 pub enum SensorCall {
     #[default]
     Idle,
-    Pending(Box<PendingSensorConfiguration>),
+    Pending(PendingSensorConfiguration),
 }
 
 pub struct PendingSensorConfiguration {
@@ -651,23 +727,24 @@ impl SensorCall {
     pub fn pending(&self) -> Option<&PendingSensorConfiguration> {
         match self {
             Self::Idle => None,
-            Self::Pending(pending) => Some(pending.as_ref()),
+            Self::Pending(pending) => Some(pending),
         }
     }
 
     pub fn take_pending(&mut self) -> Option<PendingSensorConfiguration> {
         match std::mem::replace(self, Self::Idle) {
             Self::Idle => None,
-            Self::Pending(pending) => Some(*pending),
+            Self::Pending(pending) => Some(pending),
         }
     }
 }
 
 #[derive(Default)]
+#[allow(clippy::large_enum_variant)]
 pub enum DisplayCall {
     #[default]
     Idle,
-    Pending(Box<PendingDisplayConfiguration>),
+    Pending(PendingDisplayConfiguration),
 }
 
 pub struct PendingDisplayConfiguration {
@@ -684,28 +761,29 @@ impl DisplayCall {
     pub fn take_pending(&mut self) -> Option<PendingDisplayConfiguration> {
         match std::mem::replace(self, Self::Idle) {
             Self::Idle => None,
-            Self::Pending(pending) => Some(*pending),
+            Self::Pending(pending) => Some(pending),
         }
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CameraConfigurationState {
     #[default]
     Unavailable,
-    Available(Box<ConfigurationState>),
+    Available(ConfigurationState),
 }
 
 impl CameraConfigurationState {
     pub fn state(&self) -> Option<&ConfigurationState> {
         match self {
             Self::Unavailable => None,
-            Self::Available(state) => Some(state.as_ref()),
+            Self::Available(state) => Some(state),
         }
     }
 
     pub fn replace(&mut self, state: ConfigurationState) {
-        *self = Self::Available(Box::new(state));
+        *self = Self::Available(state);
     }
 
     pub fn apply_response(&mut self, response: &ConfigurationState) {
@@ -717,7 +795,7 @@ impl CameraConfigurationState {
             }
         };
         if allowed {
-            *self = Self::Available(Box::new(response.clone()));
+            *self = Self::Available(response.clone());
         }
     }
 }
@@ -750,6 +828,9 @@ pub enum CameraConfigurationDecision {
         message: String,
     },
     Unchanged,
+    BeginDisplayApply {
+        generation: u64,
+    },
     BeginReopen,
     BeginSensorApply,
 }
@@ -759,6 +840,7 @@ pub struct CameraConfigurationRuntime {
     pub pending_sensor: SensorCall,
     pub pending_display: DisplayCall,
     quarantined: bool,
+    last_reconciled_response: Option<ConfigurationState>,
 }
 
 impl Default for CameraConfigurationRuntime {
@@ -774,6 +856,7 @@ impl CameraConfigurationRuntime {
             pending_sensor: SensorCall::Idle,
             pending_display: DisplayCall::Idle,
             quarantined: false,
+            last_reconciled_response: None,
         }
     }
 
@@ -802,6 +885,26 @@ impl CameraConfigurationRuntime {
         recording_phase: wire::RecordingPhase,
         pending_recording_control: bool,
     ) -> CameraConfigurationDecision {
+        let display_generation = request.request_id;
+        self.apply_request_with_display_generation(
+            request,
+            reconnect,
+            recording_requested,
+            recording_phase,
+            pending_recording_control,
+            display_generation,
+        )
+    }
+
+    pub fn apply_request_with_display_generation(
+        &mut self,
+        request: ConfigurationState,
+        reconnect: bool,
+        recording_requested: bool,
+        recording_phase: wire::RecordingPhase,
+        pending_recording_control: bool,
+        display_generation: u64,
+    ) -> CameraConfigurationDecision {
         let Some(previous) = self.state().cloned() else {
             return CameraConfigurationDecision::Unavailable;
         };
@@ -820,28 +923,32 @@ impl CameraConfigurationRuntime {
             return CameraConfigurationDecision::TransportRequiresReopen;
         }
         if let Err(error) = validate_visualization_settings(&request.visualization) {
-            let rejected = rejected_state(request, &previous, error.to_string());
+            let message = error.to_string();
+            let rejected = rejected_state(request, &previous, message.clone());
             self.current.replace(rejected);
             return CameraConfigurationDecision::Rejected {
                 category: FailureCategory::CameraConfiguration,
-                message: error.to_string(),
+                message,
             };
         }
         if (sensor_changed || reconnect) && display_changed {
-            let rejected = rejected_state(
-                request,
-                &previous,
-                "apply sensor and display changes in separate requests".into(),
-            );
+            let message = "apply sensor and display changes in separate requests".to_owned();
+            let rejected = rejected_state(request, &previous, message.clone());
             self.current.replace(rejected);
             return CameraConfigurationDecision::Rejected {
                 category: FailureCategory::CameraConfiguration,
-                message: "apply sensor and display changes in separate requests".into(),
+                message,
             };
         }
         if sensor_changed || reconnect {
             let reason =
                 record_start_block_reason(recording_requested, recording_phase)
+                    .or_else(|| {
+                        recording_freezes_sensor_configuration(false, request.recording.phase)
+                            .then_some(
+                                "trial-sensitive camera controls are locked while recording is starting, active, flushing or failed",
+                            )
+                    })
                     .or(pending_recording_control
                         .then_some("recording control operations are pending"));
             if let Some(reason) = reason {
@@ -880,17 +987,28 @@ impl CameraConfigurationRuntime {
                 }
                 return CameraConfigurationDecision::BeginReopen;
             }
+            let ticket =
+                CameraConfigurationTicket::new(request.session_generation, request.request_id);
             let pending = pending_state(request, &previous);
-            self.current.replace(pending);
+            self.current.replace(pending.clone());
+            self.pending_sensor = SensorCall::Pending(PendingSensorConfiguration {
+                ticket,
+                requested: pending,
+                previous,
+            });
             return CameraConfigurationDecision::BeginSensorApply;
         }
         if display_changed {
-            self.pending_display = DisplayCall::Pending(Box::new(PendingDisplayConfiguration {
-                generation: request.request_id,
+            let pending = pending_state(request.clone(), &previous);
+            self.current.replace(pending);
+            self.pending_display = DisplayCall::Pending(PendingDisplayConfiguration {
+                generation: display_generation,
                 requested: request,
                 previous,
-            }));
-            return CameraConfigurationDecision::Unchanged;
+            });
+            return CameraConfigurationDecision::BeginDisplayApply {
+                generation: display_generation,
+            };
         }
         let unchanged = crate::config::unchanged_sensor_state(request, &previous);
         self.current.replace(unchanged);
@@ -898,22 +1016,25 @@ impl CameraConfigurationRuntime {
     }
 
     pub fn begin_sensor_call(&mut self, ticket: CameraConfigurationTicket) -> bool {
-        let Some(previous) = self.state().cloned() else {
-            return false;
-        };
         if !ticket.is_valid() {
             return false;
         }
+        if let Some(pending) = self.pending_sensor.pending() {
+            return pending.ticket == ticket;
+        }
+        let Some(previous) = self.state().cloned() else {
+            return false;
+        };
         let mut pending = previous.clone();
         pending.session_generation = ticket.session_generation;
         pending.request_id = ticket.request_id;
         let pending = pending_state(pending, &previous);
         self.current.replace(pending.clone());
-        self.pending_sensor = SensorCall::Pending(Box::new(PendingSensorConfiguration {
+        self.pending_sensor = SensorCall::Pending(PendingSensorConfiguration {
             ticket,
             requested: pending,
             previous,
-        }));
+        });
         true
     }
 
@@ -966,6 +1087,7 @@ impl CameraConfigurationRuntime {
                     }
                 };
                 self.current.apply_response(&response);
+                self.last_reconciled_response = Some(response);
                 Ok(Some(CameraConfigurationDecision::Unchanged))
             }
             Ok(None) => Ok(None),
@@ -979,17 +1101,25 @@ impl CameraConfigurationRuntime {
         applied: Option<&VisualizationSettings>,
         error: Option<&str>,
     ) -> bool {
+        self.reconcile_display_response(applied_generation, applied, error)
+            .is_some()
+    }
+
+    pub fn reconcile_display_response(
+        &mut self,
+        applied_generation: u64,
+        applied: Option<&VisualizationSettings>,
+        error: Option<&str>,
+    ) -> Option<ConfigurationState> {
         let DisplayCall::Pending(pending) = &self.pending_display else {
-            return false;
+            return None;
         };
         let is_applied = applied_generation >= pending.generation
             && applied == Some(&pending.requested.visualization);
         if error.is_none() && !is_applied {
-            return false;
+            return None;
         }
-        let Some(pending) = self.pending_display.take_pending() else {
-            return false;
-        };
+        let pending = self.pending_display.take_pending()?;
         let response = match error {
             Some(error) => {
                 let mut failed = crate::config::failed_state(
@@ -1002,8 +1132,21 @@ impl CameraConfigurationRuntime {
             }
             None => crate::config::unchanged_sensor_state(pending.requested, &pending.previous),
         };
-        self.current.replace(response);
-        true
+        self.current.replace(response.clone());
+        Some(response)
+    }
+
+    pub fn fail_pending_submission(&mut self, message: &str) -> Option<ConfigurationState> {
+        let pending = self.pending_sensor.take_pending()?;
+        let response =
+            crate::config::failed_state(pending.requested, &pending.previous, message.to_owned());
+        self.current.apply_response(&response);
+        self.last_reconciled_response = Some(response.clone());
+        Some(response)
+    }
+
+    pub fn take_reconciled_response(&mut self) -> Option<ConfigurationState> {
+        self.last_reconciled_response.take()
     }
 
     pub fn next_generation(&self, now_unix_ns: u64) -> Result<u64, ConfigurationError> {
@@ -1192,6 +1335,179 @@ mod tests {
                 category: crate::FailureCategory::CameraPermission,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn reconciler_closes_an_open_camera_before_revalidating_a_fresh_generation() {
+        let mut reconciler = CameraReconciler::new();
+        let CameraReconcileAction::Enumerate { generation } =
+            reconciler.trigger(CameraReconcileTrigger::Startup, MonoTime::ZERO)
+        else {
+            panic!("startup must enumerate");
+        };
+        let identity = camera("EVK-1").identity("prophesee");
+        let action = reconciler.complete_probe(
+            generation,
+            CameraProbeOutcome::Enumerated(vec![camera("EVK-1")]),
+            MonoTime::from_nanoseconds(1),
+            "prophesee",
+        );
+        assert_eq!(
+            action,
+            CameraReconcileAction::Open {
+                generation,
+                identity: identity.clone(),
+            }
+        );
+        reconciler.complete_probe(
+            generation,
+            CameraProbeOutcome::OpenSucceeded {
+                identity: identity.clone(),
+            },
+            MonoTime::from_nanoseconds(2),
+            "prophesee",
+        );
+        assert!(matches!(reconciler.connection(), crate::CameraConnection::Open { .. }));
+        let action = reconciler.trigger(
+            CameraReconcileTrigger::HotplugDetach,
+            MonoTime::from_nanoseconds(3),
+        );
+        let CameraReconcileAction::CloseCurrent { reason } = action else {
+            panic!("topology change while open must close the current connection: {action:?}");
+        };
+        assert!(reason.contains("topology changed"));
+        let next_generation = reconciler.pending_probe().expect("revalidation probe");
+        assert!(next_generation.sequence() > generation.sequence());
+        assert!(matches!(
+            reconciler.connection(),
+            crate::CameraConnection::Discovering { generation } if *generation == next_generation
+        ));
+        assert_eq!(
+            reconciler.complete_probe(
+                generation,
+                CameraProbeOutcome::Enumerated(vec![camera("EVK-1")]),
+                MonoTime::from_nanoseconds(4),
+                "prophesee",
+            ),
+            CameraReconcileAction::Noop
+        );
+        assert_eq!(
+            reconciler.complete_probe(
+                next_generation,
+                CameraProbeOutcome::Enumerated(Vec::new()),
+                MonoTime::from_nanoseconds(5),
+                "prophesee",
+            ),
+            CameraReconcileAction::Noop
+        );
+        assert!(matches!(
+            reconciler.connection(),
+            crate::CameraConnection::WaitingForDevice { generation } if *generation == next_generation
+        ));
+    }
+
+    #[test]
+    fn reconciler_resolves_ambiguity_only_with_typed_matching_candidates() {
+        let mut reconciler = CameraReconciler::new();
+        let CameraReconcileAction::Enumerate { generation } =
+            reconciler.trigger(CameraReconcileTrigger::Startup, MonoTime::ZERO)
+        else {
+            panic!("startup must enumerate");
+        };
+        let first = camera("EVK-1").identity("prophesee");
+        let second = camera("EVK-2").identity("prophesee");
+        let action = reconciler.complete_probe(
+            generation,
+            CameraProbeOutcome::Enumerated(vec![camera("EVK-1"), camera("EVK-2")]),
+            MonoTime::from_nanoseconds(1),
+            "prophesee",
+        );
+        assert_eq!(
+            action,
+            CameraReconcileAction::ResolveAmbiguity {
+                generation,
+                candidates: vec![first.clone(), second.clone()],
+            }
+        );
+        let unknown = camera("EVK-9").identity("prophesee");
+        assert_eq!(
+            reconciler.resolve_ambiguity(generation, unknown, MonoTime::ZERO),
+            Err(crate::CameraAmbiguityResolutionError::UnknownCandidate(
+                camera("EVK-9").identity("prophesee")
+            ))
+        );
+        let stale = crate::ReconcileGeneration::from_sequence(generation.sequence() + 1);
+        assert_eq!(
+            reconciler.resolve_ambiguity(stale, first.clone(), MonoTime::ZERO),
+            Err(crate::CameraAmbiguityResolutionError::StaleGeneration {
+                expected: generation,
+                actual: stale,
+            })
+        );
+        assert_eq!(
+            reconciler.resolve_ambiguity(generation, second.clone(), MonoTime::ZERO),
+            Ok(CameraReconcileAction::Open {
+                generation,
+                identity: second.clone(),
+            })
+        );
+        assert!(matches!(
+            reconciler.connection(),
+            crate::CameraConnection::Opening { identity, generation: active, .. }
+                if *identity == second && *active == generation
+        ));
+        assert_eq!(
+            reconciler.resolve_ambiguity(generation, first, MonoTime::ZERO),
+            Err(crate::CameraAmbiguityResolutionError::NotAmbiguous)
+        );
+    }
+
+    #[test]
+    fn session_core_requires_fresh_reopen_and_rejects_identity_mismatch() {
+        use super::{
+            CameraSessionCore, CameraSessionState,
+        };
+        use crate::ports::CameraModelId;
+        use crate::FailureCategory;
+        let mut session = CameraSessionCore::new();
+        assert_eq!(session.begin_reopen(), Err(FailureCategory::CameraReopen));
+        session.begin_open(Some("EVK-1".into()));
+        let info = native_stream_types::NativeDeviceInfo {
+            name: "EVK4".into(),
+            serial: "EVK-1".into(),
+            width: 1280,
+            height: 720,
+        };
+        session.open_succeeded(info.clone(), CameraModelId::new("prophesee_evk4"), 7);
+        let (serial, model) = session.begin_reopen().unwrap();
+        assert_eq!(serial, "EVK-1");
+        assert_eq!(model.as_str(), "prophesee_evk4");
+        assert!(matches!(
+            session.state(),
+            CameraSessionState::Reopening { generation: 8, .. }
+        ));
+        let mut mismatched = info.clone();
+        mismatched.serial = "EVK-2".into();
+        assert_eq!(
+            session.reopen_succeeded(mismatched, CameraModelId::new("prophesee_evk4")),
+            Err(FailureCategory::CameraReopen)
+        );
+        assert!(matches!(
+            session.state(),
+            CameraSessionState::Failed {
+                category: FailureCategory::CameraReopen,
+                ..
+            }
+        ));
+        assert_eq!(session.begin_reopen(), Err(FailureCategory::CameraReopen));
+        session.begin_open(Some("EVK-1".into()));
+        session.open_succeeded(info.clone(), CameraModelId::new("prophesee_evk4"), 9);
+        let (_, model) = session.begin_reopen().unwrap();
+        session.reopen_succeeded(info, model).unwrap();
+        assert!(matches!(
+            session.state(),
+            CameraSessionState::Open { generation: 10, .. }
         ));
     }
 

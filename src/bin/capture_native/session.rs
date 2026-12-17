@@ -14,8 +14,8 @@ use native_stream_types::{NativeDeviceInfo, SensorGeometry};
 use super::{
     acquisition::{CameraReadPipeline, CameraReadProgress, CaptureWorkers, drain_piezo},
     camera_configuration::{
-        ConfigurationRuntime, DisplayCall, PendingDisplayConfiguration, PendingSensorConfiguration,
-        SensorCall, camera_reopen_block_reason, recording_freezes_sensor_configuration,
+        ConfigurationRuntime, publish_pending_failures, reconcile_configuration_submission,
+        reconcile_display_configuration_runtime,
     },
     camera_session::{CameraSession, NativeWorkerFailure},
     control::{WorkerCommand, start_control_reader},
@@ -335,84 +335,98 @@ impl CommandContext<'_> {
             );
             return Ok(CommandAction::Continue);
         };
-        if request.session_generation != previous.session_generation {
-            publish_error(
-                self.bus,
-                DiagnosticCategory::ConfigurationStale,
-                "configuration session generation is stale",
+        let recording_phase = self
+            .stats
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .recording
+            .phase();
+        let pending_recording_control = self.recorder_queue.has_pending_control_operations();
+        let display_generation = self.preview_settings.generation.saturating_add(1);
+        let decision = self
+            .configuration
+            .apply_request_with_display_generation(
+                request.clone(),
+                reconnect,
+                self.recording.is_requested(),
+                recording_phase,
+                pending_recording_control,
+                display_generation,
             );
-            return Ok(CommandAction::Continue);
-        }
-        if request.request_id <= previous.request_id {
-            publish_error(
-                self.bus,
-                DiagnosticCategory::ConfigurationStale,
-                "configuration request ID is stale or duplicated",
-            );
-            return Ok(CommandAction::Continue);
-        }
-        let sensor_changed = request.requested != previous.requested;
-        let display_changed = request.visualization != previous.visualization;
-        let reject_reason = if self.configuration.pending_sensor.is_pending()
-            || self.configuration.pending_display.is_pending()
-        {
-            Some("a previous camera configuration call is still pending".to_owned())
-        } else if request.transport != previous.transport {
-            Some(
-                "native transport changes require an explicit reopen and are not applied live"
-                    .to_owned(),
-            )
-        } else if let Err(error) =
-            native_configuration::validate_visualization_settings(&request.visualization)
-        {
-            Some(error)
-        } else if (sensor_changed || reconnect) && display_changed {
-            Some("apply sensor and display changes in separate requests".into())
-        } else if sensor_changed || reconnect {
-            let phase = self
-                .stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recording
-                .phase();
-            if self.recorder_queue.has_pending_control_operations()
-                || recording_freezes_sensor_configuration(self.recording.is_requested(), phase)
-                || recording_freezes_sensor_configuration(false, request.recording.phase)
-            {
-                Some("trial-sensitive camera controls are locked while recording is starting, active, flushing or failed".to_owned())
-            } else {
-                None
+        match decision {
+            native_acquisition::CameraConfigurationDecision::Unavailable => {
+                publish_error(
+                    self.bus,
+                    DiagnosticCategory::ConfigurationUnavailable,
+                    "native camera controls are unavailable for this model",
+                );
+                return Ok(CommandAction::Continue);
             }
-        } else {
-            None
-        };
-        if let Some(error) = reject_reason {
-            let rejected = native_configuration::rejected_state(request, &previous, error);
-            publish_configuration_state(self.bus, &rejected)?;
-            self.configuration.current.replace(rejected);
-            return Ok(CommandAction::Continue);
-        }
-        if !sensor_changed && !reconnect {
-            if display_changed {
+            native_acquisition::CameraConfigurationDecision::StaleGeneration => {
+                publish_error(
+                    self.bus,
+                    DiagnosticCategory::ConfigurationStale,
+                    "configuration session generation is stale",
+                );
+                return Ok(CommandAction::Continue);
+            }
+            native_acquisition::CameraConfigurationDecision::StaleRequestId => {
+                publish_error(
+                    self.bus,
+                    DiagnosticCategory::ConfigurationStale,
+                    "configuration request ID is stale or duplicated",
+                );
+                return Ok(CommandAction::Continue);
+            }
+            native_acquisition::CameraConfigurationDecision::PendingCallOutstanding => {
+                let rejected = native_configuration::rejected_state(
+                    request,
+                    &previous,
+                    "a previous camera configuration call is still pending".to_owned(),
+                );
+                publish_configuration_state(self.bus, &rejected)?;
+                self.configuration.replace(rejected);
+                return Ok(CommandAction::Continue);
+            }
+            native_acquisition::CameraConfigurationDecision::TransportRequiresReopen => {
+                let rejected = native_configuration::rejected_state(
+                    request,
+                    &previous,
+                    "native transport changes require an explicit reopen and are not applied live"
+                        .to_owned(),
+                );
+                publish_configuration_state(self.bus, &rejected)?;
+                self.configuration.replace(rejected);
+                return Ok(CommandAction::Continue);
+            }
+            native_acquisition::CameraConfigurationDecision::InvalidVisualization(message) => {
+                let rejected = native_configuration::rejected_state(request, &previous, message);
+                publish_configuration_state(self.bus, &rejected)?;
+                self.configuration.replace(rejected);
+                return Ok(CommandAction::Continue);
+            }
+            native_acquisition::CameraConfigurationDecision::Rejected { .. } => {
+                if let Some(state) = self.configuration.state().cloned() {
+                    publish_configuration_state(self.bus, &state)?;
+                }
+                return Ok(CommandAction::Continue);
+            }
+            native_acquisition::CameraConfigurationDecision::Unchanged => {
+                if let Some(state) = self.configuration.state().cloned() {
+                    publish_configuration_state(self.bus, &state)?;
+                }
+                return Ok(CommandAction::Continue);
+            }
+            native_acquisition::CameraConfigurationDecision::BeginDisplayApply { generation } => {
                 self.preview_settings.accumulation_ms = request.visualization.accumulation_ms;
                 self.preview_settings.target_fps = request.visualization.target_fps;
                 self.preview_settings.display_mode = request.visualization.display_mode;
                 self.preview_settings.display_preset = request.visualization.display_preset;
-                self.preview_settings.generation =
-                    self.preview_settings.generation.saturating_add(1);
+                self.preview_settings.generation = generation;
                 self.rerun.target_fps = request.visualization.target_fps;
                 if let Some(session) = self.rerun.session.as_ref() {
                     session.set_target_fps(request.visualization.target_fps);
                 }
-                self.configuration.pending_display =
-                    DisplayCall::Pending(PendingDisplayConfiguration {
-                        generation: self.preview_settings.generation,
-                        requested: request.clone(),
-                        previous: previous.clone(),
-                    });
-                self.configuration
-                    .current
-                    .replace(native_configuration::pending_state(request, &previous));
                 update_preview_slot(
                     self.preview_slot,
                     self.stats,
@@ -422,158 +436,26 @@ impl CommandContext<'_> {
                 );
                 return Ok(CommandAction::Continue);
             }
-            let unchanged = native_configuration::unchanged_sensor_state(request, &previous);
-            publish_configuration_state(self.bus, &unchanged)?;
-            self.configuration.current.replace(unchanged);
-            return Ok(CommandAction::Continue);
-        }
-        let sensor = match native_configuration::native_sensor_configuration(&request.requested) {
-            Ok(sensor) => sensor,
-            Err(error) => {
-                let rejected = native_configuration::rejected_state(request, &previous, error);
-                publish_configuration_state(self.bus, &rejected)?;
-                self.configuration.current.replace(rejected);
-                return Ok(CommandAction::Continue);
-            }
-        };
-        if reconnect {
-            let capabilities = match native_configuration::evk4_capabilities() {
-                Ok(capabilities) => capabilities,
-                Err(error) => {
-                    let rejected = native_configuration::rejected_state(request, &previous, error);
-                    publish_configuration_state(self.bus, &rejected)?;
-                    self.configuration.current.replace(rejected);
-                    return Ok(CommandAction::Continue);
-                }
-            };
-            if let Err(error) = configuration::validate_reopen_sensor_configuration(
-                &previous.requested,
-                &request.requested,
-                &capabilities,
-            ) {
-                let rejected =
-                    native_configuration::rejected_state(request, &previous, error.to_string());
-                publish_configuration_state(self.bus, &rejected)?;
-                self.configuration.current.replace(rejected);
-                return Ok(CommandAction::Continue);
-            }
-            let recording_phase = self
-                .stats
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .recording
-                .phase();
-            if let Some(error) = camera_reopen_block_reason(
-                self.configuration.pending_sensor.is_pending(),
-                self.recording.is_requested(),
-                self.recorder_queue.has_pending_control_operations(),
-                recording_phase,
-            ) {
-                let rejected =
-                    native_configuration::rejected_state(request, &previous, error.into());
-                publish_configuration_state(self.bus, &rejected)?;
-                self.configuration.current.replace(rejected);
-                return Ok(CommandAction::Continue);
-            }
-            let generation =
-                match native_configuration::next_session_generation(previous.session_generation) {
-                    Ok(generation) => generation,
+            native_acquisition::CameraConfigurationDecision::BeginSensorApply => {
+                let sensor = match native_configuration::native_sensor_configuration(
+                    &request.requested,
+                ) {
+                    Ok(sensor) => sensor,
                     Err(error) => {
-                        let failed =
-                            native_configuration::failed_state(request, &previous, error.clone());
-                        publish_configuration_state(self.bus, &failed)?;
-                        self.status
-                            .replace_failure(NativeWorkerFailure::categorized(
-                                DiagnosticCategory::CameraConfiguration,
-                                error,
-                            ));
-                        return Ok(CommandAction::ExitCameraLoop);
+                        let _ = self.configuration.pending_sensor.take_pending();
+                        let rejected =
+                            native_configuration::rejected_state(request, &previous, error);
+                        publish_configuration_state(self.bus, &rejected)?;
+                        self.configuration.replace(rejected);
+                        return Ok(CommandAction::Continue);
                     }
                 };
-            let pending = native_configuration::pending_state(request.clone(), &previous);
-            publish_configuration_state(self.bus, &pending)?;
-            self.preview_settings.generation = self.preview_settings.generation.saturating_add(1);
-            update_preview_slot(
-                self.preview_slot,
-                self.stats,
-                self.bus,
-                self.preview_settings,
-                None,
-            );
-            reset_acquisition_stats_for_reopen(self.stats);
-            self.hot_pixel.cancel(self.bus)?;
-            self.hot_pixel.invalidate_for_camera_reopen();
-            self.rerun.pending_start = None;
-            if let Some(session) = self.rerun.session.as_ref() {
-                session.request_shutdown();
-            }
-            *self.last_diagnostic_clock_us = 0;
-            self.bus.force_diagnostics();
-            let reopened = self.camera_session.reopen(&sensor);
-            if let Err(error) = reopened {
-                let category = error.category();
-                let message = format!("camera reopen failed: {error}");
-                let failed =
-                    native_configuration::failed_state(request, &previous, message.clone());
-                publish_configuration_state(self.bus, &failed)?;
-                publish_error(self.bus, category.clone(), &message);
-                self.status
-                    .replace_failure(NativeWorkerFailure::categorized(category, message));
-                return Ok(CommandAction::ExitCameraLoop);
-            }
-            self.camera_session.wake_cancel();
-            let reopened_state = match native_configuration::reopened_configuration_state(
-                self.camera_session.camera()?,
-                &previous,
-                generation,
-            ) {
-                Ok(state) => state,
-                Err(error) => {
-                    let message = format!("could not establish reopened camera state: {error}");
-                    let failed =
-                        native_configuration::failed_state(request, &previous, message.clone());
-                    publish_configuration_state(self.bus, &failed)?;
-                    self.status
-                        .replace_failure(NativeWorkerFailure::categorized(
-                            DiagnosticCategory::CameraConfiguration,
-                            message,
-                        ));
-                    return Ok(CommandAction::ExitCameraLoop);
-                }
-            };
-            let reopened_info = self.camera_session.info().clone();
-            let reopened_capabilities = native_configuration::evk4_capabilities()?;
-            let reopened_capabilities_packet = device_capabilities_packet(&reopened_capabilities)?;
-            self.bus
-                .publish_critical(ready_packet(&reopened_info, 0)?)?;
-            self.bus
-                .publish_critical(reopened_capabilities_packet.clone())?;
-            publish_configuration_state(self.bus, &reopened_state)?;
-            *self.recording_capabilities_packet = Some(reopened_capabilities_packet);
-            self.configuration.current.replace(reopened_state);
-            self.bus.set_session_generation(generation);
-            self.bus.force_diagnostics();
-            return Ok(CommandAction::ContinueCameraLoop);
-        }
-        let ticket = native_camera::NativeConfigurationTicket {
-            session_generation: request.session_generation,
-            request_id: request.request_id,
-        };
-        let pending = native_configuration::pending_state(request, &previous);
-        self.configuration.pending_sensor = SensorCall::Pending(PendingSensorConfiguration {
-            ticket,
-            requested: pending.clone(),
-            previous,
-        });
-        self.configuration.current.replace(pending);
-        match self
-            .camera_session
-            .camera_mut()?
-            .submit_sensor_configuration(ticket, &sensor)
-        {
-            Ok(()) => self.hot_pixel.invalidate_for_mask_apply(),
-            Err(error) => {
-                let Some(pending_request) = self.configuration.pending_sensor.take_pending() else {
+                let Some(ticket) = self
+                    .configuration
+                    .pending_sensor
+                    .pending()
+                    .map(|pending| pending.ticket)
+                else {
                     publish_error(
                         self.bus,
                         DiagnosticCategory::ConfigurationSubmission,
@@ -581,16 +463,126 @@ impl CommandContext<'_> {
                     );
                     return Ok(CommandAction::Continue);
                 };
-                let rejected = native_configuration::rejected_state(
-                    pending_request.requested,
-                    &pending_request.previous,
-                    error.to_string(),
-                );
-                publish_configuration_state(self.bus, &rejected)?;
-                self.configuration.current.replace(rejected);
+                match self
+                    .camera_session
+                    .camera_mut()?
+                    .submit_sensor_configuration(ticket, &sensor)
+                {
+                    Ok(()) => self.hot_pixel.invalidate_for_mask_apply(),
+                    Err(error) => {
+                        let Some(pending_request) =
+                            self.configuration.pending_sensor.take_pending()
+                        else {
+                            publish_error(
+                                self.bus,
+                                DiagnosticCategory::ConfigurationSubmission,
+                                "registered configuration request was missing",
+                            );
+                            return Ok(CommandAction::Continue);
+                        };
+                        let rejected = native_configuration::rejected_state(
+                            pending_request.requested,
+                            &pending_request.previous,
+                            error.to_string(),
+                        );
+                        publish_configuration_state(self.bus, &rejected)?;
+                        self.configuration.replace(rejected);
+                    }
+                }
+                return Ok(CommandAction::Continue);
             }
+            native_acquisition::CameraConfigurationDecision::BeginReopen => {}
         }
-        Ok(CommandAction::Continue)
+        let sensor = match native_configuration::native_sensor_configuration(&request.requested) {
+            Ok(sensor) => sensor,
+            Err(error) => {
+                let rejected = native_configuration::rejected_state(request, &previous, error);
+                publish_configuration_state(self.bus, &rejected)?;
+                self.configuration.replace(rejected);
+                return Ok(CommandAction::Continue);
+            }
+        };
+        let generation = match self
+            .configuration
+            .next_generation(native_configuration::session_generation())
+        {
+            Ok(generation) => generation,
+            Err(error) => {
+                let message = error.to_string();
+                let failed =
+                    native_configuration::failed_state(request, &previous, message.clone());
+                publish_configuration_state(self.bus, &failed)?;
+                self.status
+                    .replace_failure(NativeWorkerFailure::categorized(
+                        DiagnosticCategory::CameraConfiguration,
+                        message,
+                    ));
+                return Ok(CommandAction::ExitCameraLoop);
+            }
+        };
+        let pending = native_configuration::pending_state(request.clone(), &previous);
+        publish_configuration_state(self.bus, &pending)?;
+        self.preview_settings.generation = self.preview_settings.generation.saturating_add(1);
+        update_preview_slot(
+            self.preview_slot,
+            self.stats,
+            self.bus,
+            self.preview_settings,
+            None,
+        );
+        reset_acquisition_stats_for_reopen(self.stats);
+        self.hot_pixel.cancel(self.bus)?;
+        self.hot_pixel.invalidate_for_camera_reopen();
+        self.rerun.pending_start = None;
+        if let Some(session) = self.rerun.session.as_ref() {
+            session.request_shutdown();
+        }
+        *self.last_diagnostic_clock_us = 0;
+        self.bus.force_diagnostics();
+        let reopened = self.camera_session.reopen(&sensor);
+        if let Err(error) = reopened {
+            let category = error.category();
+            let message = format!("camera reopen failed: {error}");
+            let failed = native_configuration::failed_state(request, &previous, message.clone());
+            publish_configuration_state(self.bus, &failed)?;
+            publish_error(self.bus, category.clone(), &message);
+            self.status
+                .replace_failure(NativeWorkerFailure::categorized(category, message));
+            return Ok(CommandAction::ExitCameraLoop);
+        }
+        self.camera_session.wake_cancel();
+        let reopened_state = match native_configuration::reopened_configuration_state(
+            self.camera_session.camera()?,
+            &previous,
+            generation,
+        ) {
+            Ok(state) => state,
+            Err(error) => {
+                let message = format!("could not establish reopened camera state: {error}");
+                let failed =
+                    native_configuration::failed_state(request, &previous, message.clone());
+                publish_configuration_state(self.bus, &failed)?;
+                self.status
+                    .replace_failure(NativeWorkerFailure::categorized(
+                        DiagnosticCategory::CameraConfiguration,
+                        message,
+                    ));
+                return Ok(CommandAction::ExitCameraLoop);
+            }
+        };
+        let reopened_info = self.camera_session.info().clone();
+        let reopened_capabilities = native_configuration::evk4_capabilities()?;
+        let reopened_capabilities_packet = device_capabilities_packet(&reopened_capabilities)?;
+        self.bus
+            .publish_critical(ready_packet(&reopened_info, 0)?)?;
+        self.bus
+            .publish_critical(reopened_capabilities_packet.clone())?;
+        publish_configuration_state(self.bus, &reopened_state)?;
+        *self.recording_capabilities_packet = Some(reopened_capabilities_packet);
+        self.configuration.replace(reopened_state);
+        self.bus.set_session_generation(generation);
+        self.bus.force_diagnostics();
+        Ok(CommandAction::ContinueCameraLoop)
     }
 }
 
@@ -767,9 +759,9 @@ pub(super) fn run_camera(
                     &mut hot_pixel,
                 );
             }
-            configuration.reconcile_display(&stats, &bus)?;
+            reconcile_display_configuration_runtime(&mut configuration, &stats, &bus)?;
             if let Err(error) =
-                configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
+                reconcile_configuration_submission(camera_session.camera_mut()?, &mut configuration, &bus)
             {
                 status.replace_failure(NativeWorkerFailure::categorized(
                     DiagnosticCategory::CameraConfiguration,
@@ -816,7 +808,7 @@ pub(super) fn run_camera(
                 }
             }
             if let Err(error) =
-                configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
+                reconcile_configuration_submission(camera_session.camera_mut()?, &mut configuration, &bus)
             {
                 status.replace_failure(NativeWorkerFailure::categorized(
                     DiagnosticCategory::CameraConfiguration,
@@ -863,9 +855,11 @@ pub(super) fn run_camera(
             match progress {
                 Ok(CameraReadProgress::Continue) => {}
                 Ok(CameraReadProgress::Finished) => {
-                    if let Err(error) =
-                        configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
-                    {
+                    if let Err(error) = reconcile_configuration_submission(
+                        camera_session.camera_mut()?,
+                        &mut configuration,
+                        &bus,
+                    ) {
                         status.replace_failure(NativeWorkerFailure::categorized(
                             DiagnosticCategory::CameraConfiguration,
                             format!(
@@ -883,9 +877,11 @@ pub(super) fn run_camera(
                         category.clone(),
                         camera_error.message.clone(),
                     ));
-                    if let Err(reconciliation_error) =
-                        configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
-                    {
+                    if let Err(reconciliation_error) = reconcile_configuration_submission(
+                        camera_session.camera_mut()?,
+                        &mut configuration,
+                        &bus,
+                    ) {
                         status.replace_failure(NativeWorkerFailure::categorized(
                             category,
                             format!(
@@ -912,7 +908,7 @@ pub(super) fn run_camera(
     if let Err(error) = session_result {
         status.replace_failure(error);
     }
-    configuration.publish_pending_failures(&bus);
+    publish_pending_failures(&mut configuration, &bus);
     camera_session.interrupt_cancel();
     let rerun_cleanup = rerun_lifecycle.session.take().map(|session| {
         session.request_shutdown();

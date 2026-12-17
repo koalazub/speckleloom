@@ -736,6 +736,222 @@ fn transport_summary_reports_the_explicit_budget_and_every_counter() {
 }
 
 #[test]
+fn configuration_adapter_delegates_core_decision_matrix_and_display_ack() {
+    use native_acquisition::{
+        CameraConfigurationDecision, CameraConfigurationRuntime,
+    };
+    let initial = configuration_state_fixture();
+    let mut runtime = CameraConfigurationRuntime::new();
+    runtime.replace(initial.clone());
+
+    let mut stale = initial.clone();
+    stale.request_id = 2;
+    stale.session_generation = 72;
+    assert_eq!(
+        runtime.apply_request_with_display_generation(
+            stale,
+            false,
+            false,
+            wire::RecordingPhase::Idle,
+            false,
+            1,
+        ),
+        CameraConfigurationDecision::StaleGeneration
+    );
+
+    let mut invalid = initial.clone();
+    invalid.request_id = 2;
+    invalid.visualization.target_fps = 0;
+    assert!(matches!(
+        runtime.apply_request_with_display_generation(
+            invalid,
+            false,
+            false,
+            wire::RecordingPhase::Idle,
+            false,
+            1,
+        ),
+        CameraConfigurationDecision::Rejected { .. }
+    ));
+    let rejected = runtime.state().unwrap();
+    assert_eq!(rejected.apply_status, wire::ApplyStatus::Rejected);
+    assert_eq!(rejected.visualization, initial.visualization);
+
+    let mut display = initial.clone();
+    display.request_id = 3;
+    display.visualization.accumulation_ms = 25;
+    assert_eq!(
+        runtime.apply_request_with_display_generation(
+            display.clone(),
+            false,
+            false,
+            wire::RecordingPhase::Idle,
+            false,
+            9,
+        ),
+        CameraConfigurationDecision::BeginDisplayApply { generation: 9 }
+    );
+    assert!(runtime.pending_display.is_pending());
+    assert!(
+        runtime
+            .reconcile_display_response(8, Some(&display.visualization), None)
+            .is_none()
+    );
+    assert!(runtime.pending_display.is_pending());
+    let response = runtime
+        .reconcile_display_response(9, Some(&display.visualization), None)
+        .expect("display acknowledgement");
+    assert_eq!(response.apply_status, wire::ApplyStatus::AppliedUnverified);
+    assert_eq!(response.request_id, 3);
+    assert_eq!(response.visualization.accumulation_ms, 25);
+    assert!(!runtime.pending_display.is_pending());
+    assert_eq!(runtime.state().unwrap().request_id, 3);
+}
+
+#[test]
+fn hot_pixel_adapter_delegates_core_runtime_and_shares_packet_contract() {
+    use native_stream_types::NativeEvent;
+    let profile = capture_protocol_core::HotPixelProfileState::Active(
+        native_stream_types::EVK4_HOT_PIXEL_PROFILE,
+    );
+    let geometry = SensorGeometry::new(1280, 720).unwrap();
+    let bus = OutputBus::default();
+    let mut runtime = HotPixelRuntime::new(profile).unwrap();
+    runtime
+        .start_baseline(false, 1, geometry, &bus)
+        .unwrap();
+    assert!(matches!(
+        runtime.recording_evidence(),
+        HotPixelRecordingEvidence::Unavailable("no_completed_baseline")
+    ));
+    let events = (0..500)
+        .map(|index| NativeEvent {
+            t_us: index * 10,
+            x: 9,
+            y: 9,
+            on: true,
+        })
+        .chain((0..50).map(|index| NativeEvent {
+            t_us: index * 100,
+            x: 3,
+            y: 4,
+            on: true,
+        }))
+        .collect::<Vec<_>>();
+    let batch = NativeBatch {
+        events,
+        triggers: Vec::new(),
+        sensor_clock_us: 5_000,
+        received_at: Instant::now(),
+        health: None,
+    };
+    runtime.observe(&batch);
+    runtime.stop_baseline(1, geometry, &bus).unwrap();
+    let evidence = match runtime.recording_evidence() {
+        HotPixelRecordingEvidence::Available(report) => report.clone(),
+        other => panic!("expected completed evidence, got {other:?}"),
+    };
+    assert_eq!(evidence.status, NativeHotPixelStatus::Completed);
+    assert_eq!(evidence.generation, 1);
+    assert!(evidence.candidate_count >= 1);
+    assert_eq!(
+        hot_pixel_report_packet(&evidence).unwrap(),
+        native_acquisition::hot_pixel_report_packet(&evidence).unwrap()
+    );
+    let metadata = hot_pixel_baseline_metadata(runtime.recording_evidence());
+    assert_eq!(metadata["hot_pixel_baseline_status"], "COMPLETED");
+    assert_eq!(metadata["hot_pixel_baseline_generation"], "1");
+    runtime.invalidate_for_mask_apply();
+    assert!(matches!(
+        runtime.recording_evidence(),
+        HotPixelRecordingEvidence::Unavailable("invalidated_by_mask_apply")
+    ));
+}
+
+#[test]
+fn display_cadence_adapter_matches_core_for_seeded_target_sequences() {
+    use native_acquisition::{DisplayCadenceCore, MonoTime};
+    let origin = Instant::now();
+    let mut adapter = DisplayCadence::new(120, origin);
+    let mut core = DisplayCadenceCore::new(120, MonoTime::ZERO);
+    let mut offset_us = 0u64;
+    let mut seed = 0x5eed_1234_u64;
+    let targets = [120u16, 30, 60, 240, 15];
+    for step in 0..96u64 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        offset_us = offset_us.saturating_add(250 + (seed >> 58) * 1_000);
+        let now = origin + Duration::from_micros(offset_us);
+        let mono = MonoTime::from_nanoseconds(offset_us * 1_000);
+        assert_eq!(adapter.is_due(now), core.is_due(mono));
+        if adapter.is_due(now) {
+            let adapter_fps = adapter.published(now);
+            let core_fps = core.published(mono);
+            assert!((adapter_fps - core_fps).abs() < 1e-9);
+        }
+        assert_eq!(
+            adapter.deadline().duration_since(origin).as_nanos(),
+            u128::from(core.deadline().nanoseconds())
+        );
+        if step % 13 == 12 {
+            let target = targets[(step as usize / 13) % targets.len()];
+            adapter.set_target_fps(target, now);
+            core.set_target_fps(target, mono);
+        }
+        if step % 29 == 28 {
+            adapter.clear_publication(now);
+            core.clear_publication(mono);
+        }
+    }
+}
+
+#[test]
+fn recording_runtime_adapter_matches_core_membership_gating() {
+    use native_acquisition::RecordingRuntimeCore;
+    let mut adapter = RecordingRuntime::default();
+    let mut core = RecordingRuntimeCore::new();
+    let epoch = native_camera::NativeRawRecordingEpoch::from_sequence(4);
+    let membership = |epoch_value: u64| {
+        Some(native_camera::NativeRawMembership::RawRecording {
+            epoch: native_camera::NativeRawRecordingEpoch::from_sequence(epoch_value),
+        })
+    };
+    for step in 0..16u64 {
+        match (step * 7 + 3) % 5 {
+            0 => {
+                adapter.activate_request();
+                core.activate_request();
+            }
+            1 => {
+                adapter.deactivate_request();
+                core.deactivate_request();
+            }
+            2 => {
+                assert_eq!(adapter.is_requested(), core.is_requested());
+                assert_eq!(adapter.raw_is_active(), core.raw_is_active());
+                assert_eq!(adapter.raw_is_finalizing(), core.raw_is_finalizing());
+            }
+            _ => {
+                let candidate = epoch.sequence() + (step % 2);
+                assert_eq!(
+                    adapter.accepts_membership(membership(candidate)),
+                    core.accepts_membership(Some(
+                        native_acquisition::RecordEpoch::from_sequence(candidate)
+                    ))
+                );
+            }
+        }
+        assert_eq!(
+            adapter.accepts_membership(Some(native_camera::NativeRawMembership::Unrecorded)),
+            false
+        );
+    }
+    assert_eq!(adapter.accepts_membership(None), core.accepts_membership(None));
+    assert_eq!(adapter.active_raw_epoch(), None);
+}
+
+#[test]
 fn recording_failure_publish_error_latches_visible_output_failure() {
     let bus = OutputBus::default();
     bus.close();

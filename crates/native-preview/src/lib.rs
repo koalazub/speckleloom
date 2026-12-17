@@ -1,6 +1,6 @@
 use std::mem::size_of;
 
-use native_stream_types::NativeBatch;
+use native_stream_types::{NativeBatch, SensorGeometry};
 
 mod backend;
 mod cpu_accumulator;
@@ -200,6 +200,23 @@ impl NativePreview {
         prepare_frame_pixels(pixels, cells)?;
         self.ensure_frame_memory(pixels.capacity())?;
         self.backend.render(&self.model, pixels.as_mut_slice())?;
+        let sensor =
+            SensorGeometry::new(self.model.sensor_width(), self.model.sensor_height()).map_err(
+                |error| {
+                    PreviewError::FrameContract(format!(
+                        "preview sensor geometry is invalid: {error}"
+                    ))
+                },
+            )?;
+        native_acquisition::validate_frame_contract(
+            self.model.width(),
+            self.model.height(),
+            self.model.sensor_width(),
+            self.model.sensor_height(),
+            pixels.as_slice(),
+            sensor,
+        )
+        .map_err(|failure| PreviewError::FrameContract(failure.to_string()))?;
         let pixel_bytes = pixels.len();
         self.model.commit_frame(sequence, pixel_bytes);
         Ok((last_batch, sequence))

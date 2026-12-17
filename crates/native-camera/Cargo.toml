@@ -7,5 +7,6 @@ publish = false
 [dependencies]
 capture-protocol = { workspace = true }
 thiserror = { workspace = true }
+native-acquisition = { workspace = true }
 native-stream-types = { workspace = true }
 neuromorphic-drivers = "=0.17.0"

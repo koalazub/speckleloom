@@ -187,6 +187,7 @@ impl std::error::Error for PiezoCoreError {}
 
 pub struct BatchBuffers {
     ready: Vec<PiezoSample>,
+    recycled: Vec<Vec<PiezoSample>>,
 }
 
 impl Default for BatchBuffers {
@@ -199,6 +200,7 @@ impl BatchBuffers {
     pub fn new() -> Self {
         Self {
             ready: Vec::with_capacity(BATCH_CAPACITY),
+            recycled: Vec::with_capacity(RECYCLE_CAPACITY),
         }
     }
 
@@ -210,8 +212,28 @@ impl BatchBuffers {
         self.ready.len()
     }
 
+    fn acquire_buffer(&mut self) -> Vec<PiezoSample> {
+        if let Some(mut buffer) = self.recycled.pop() {
+            buffer.clear();
+            if buffer.capacity() == BATCH_CAPACITY {
+                return buffer;
+            }
+        }
+        Vec::with_capacity(BATCH_CAPACITY)
+    }
+
     pub fn push(&mut self, sample: PiezoSample) {
+        if self.ready.capacity() == 0 {
+            self.ready = self.acquire_buffer();
+        }
         self.ready.push(sample);
+    }
+
+    pub fn recycle_samples(&mut self, mut samples: Vec<PiezoSample>) {
+        samples.clear();
+        if samples.capacity() == BATCH_CAPACITY && self.recycled.len() < RECYCLE_CAPACITY {
+            self.recycled.push(samples);
+        }
     }
 
     pub fn take_batch(&mut self) -> Option<PiezoBatch> {
@@ -275,6 +297,8 @@ pub struct PiezoMachine {
     handshake_written: bool,
     handshake_ready: bool,
     failed: Option<PiezoCoreError>,
+    ready_backoff: Duration,
+    zero_backoff: Duration,
 }
 
 impl Default for PiezoMachine {
@@ -298,7 +322,17 @@ impl PiezoMachine {
             handshake_written: false,
             handshake_ready: false,
             failed: None,
+            ready_backoff: Duration::from_millis(1),
+            zero_backoff: Duration::from_millis(1),
         }
+    }
+
+    pub fn versioned_backoff(backoff: Duration) -> Duration {
+        backoff.saturating_mul(2).min(READ_TIMEOUT)
+    }
+
+    pub fn recycle_samples(&mut self, samples: Vec<PiezoSample>) {
+        self.buffers.recycle_samples(samples);
     }
 
     pub fn phase(&self) -> &PiezoPhase {
@@ -330,10 +364,15 @@ impl PiezoMachine {
         self.stop_requested = false;
         self.stage = Stage::Handshake;
         self.deadline = now.saturating_add_duration(READY_TIMEOUT);
+        self.batch_started = MonoTime::ZERO;
         self.handshake_written = false;
         self.handshake_ready = false;
         self.lines = LineBuffer::default();
         self.unwrapper = TickUnwrapper::default();
+        self.buffers = BatchBuffers::new();
+        self.failed = None;
+        self.ready_backoff = Duration::from_millis(1);
+        self.zero_backoff = Duration::from_millis(1);
         Ok(())
     }
 
@@ -362,6 +401,7 @@ impl PiezoMachine {
                 let _ = self.phase.transition(PiezoPhase::Absent);
             }
             self.stage = Stage::Stopped;
+            self.stop_requested = false;
             return match batch {
                 Some(batch) => PiezoStep {
                     output: PiezoStepOutput::Batch(batch),
@@ -407,8 +447,13 @@ impl PiezoMachine {
                 }
                 let mut chunk = [0u8; READ_BUFFER_BYTES];
                 match link.read(&mut chunk, timeout) {
-                    Ok(0) => PiezoStep::idle(Some(Duration::from_millis(1).min(timeout))),
+                    Ok(0) => {
+                        let wait = self.ready_backoff.min(timeout);
+                        self.ready_backoff = Self::versioned_backoff(self.ready_backoff);
+                        PiezoStep::idle(Some(wait))
+                    }
                     Ok(count) => {
+                        self.ready_backoff = Duration::from_millis(1);
                         self.lines.push(&chunk[..count]);
                         for line in self.lines.take_lines() {
                             if line.contains("# piezo") && line.contains("state=ready") {
@@ -471,8 +516,13 @@ impl PiezoMachine {
                 }
                 let mut chunk = [0u8; READ_BUFFER_BYTES];
                 match link.read(&mut chunk, poll_timeout) {
-                    Ok(0) => PiezoStep::idle(Some(Duration::from_millis(1).min(poll_timeout))),
+                    Ok(0) => {
+                        let wait = self.zero_backoff.min(poll_timeout);
+                        self.zero_backoff = Self::versioned_backoff(self.zero_backoff);
+                        PiezoStep::idle(Some(wait))
+                    }
                     Ok(count) => {
+                        self.zero_backoff = Duration::from_millis(1);
                         self.lines.push(&chunk[..count]);
                         let mut output = None;
                         for line in self.lines.take_lines() {
@@ -644,6 +694,77 @@ mod tests {
             PiezoStepOutput::Done(PiezoPhase::Absent)
         ));
         assert_eq!(link.writes.last().unwrap(), &b"\x03".to_vec());
+    }
+
+    #[test]
+    fn connect_retry_after_failed_clears_failure_and_streams_again() {
+        let clock = ManualClock(std::cell::Cell::new(0));
+        let mut link = ScriptedLink {
+            actions: VecDeque::from([
+                Ok(b"# piezo state=ready\n".to_vec()),
+                Err(io::Error::other("transient serial failure")),
+                Ok(b"# piezo state=ready\n".to_vec()),
+                Ok(b"2000,500\n".to_vec()),
+            ]),
+            writes: Vec::new(),
+        };
+        let mut machine = PiezoMachine::new();
+        machine.connect("cu.first", clock.now()).unwrap();
+        let _ = machine.poll(&mut link, &clock, 0);
+        let step = machine.poll(&mut link, &clock, 0);
+        assert!(matches!(step.output, PiezoStepOutput::Failed(_)));
+        assert!(matches!(machine.phase(), PiezoPhase::Failed { .. }));
+        assert!(machine.error().is_some());
+        machine.connect("cu.retry", clock.now()).unwrap();
+        assert_eq!(
+            machine.phase(),
+            &PiezoPhase::Connecting {
+                port: "cu.retry".into()
+            }
+        );
+        assert!(machine.error().is_none());
+        let _ = machine.poll(&mut link, &clock, 10);
+        assert_eq!(
+            machine.phase(),
+            &PiezoPhase::Streaming {
+                port: "cu.retry".into()
+            }
+        );
+        let _ = machine.poll(&mut link, &clock, 11);
+        clock.0.set(BATCH_MAX_AGE.as_nanos() as u64);
+        let step = machine.poll(&mut link, &clock, 12);
+        match step.output {
+            PiezoStepOutput::Batch(batch) => {
+                assert_eq!(batch.samples.len(), 1);
+                assert_eq!(batch.samples[0].device_us, 2000);
+                assert_eq!(batch.samples[0].raw, 500);
+            }
+            other => panic!("expected recovered batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connect_from_streaming_is_rejected_and_latches_failed_lifecycle() {
+        let clock = ManualClock(std::cell::Cell::new(0));
+        let mut link = ScriptedLink {
+            actions: VecDeque::from([Ok(b"# piezo state=ready\n".to_vec())]),
+            writes: Vec::new(),
+        };
+        let mut machine = PiezoMachine::new();
+        machine.connect("cu.live", clock.now()).unwrap();
+        let _ = machine.poll(&mut link, &clock, 0);
+        assert!(matches!(machine.phase(), PiezoPhase::Streaming { .. }));
+        assert!(machine.connect("cu.other", clock.now()).is_err());
+        assert!(matches!(machine.phase(), PiezoPhase::Failed { .. }));
+        assert!(machine.error().is_some());
+        machine.connect("cu.other", clock.now()).unwrap();
+        assert!(machine.error().is_none());
+        assert_eq!(
+            machine.phase(),
+            &PiezoPhase::Connecting {
+                port: "cu.other".into()
+            }
+        );
     }
 
     #[test]
