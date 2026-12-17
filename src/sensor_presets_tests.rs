@@ -216,8 +216,14 @@ fn bounded_loading_rejects_large_nonregular_and_symlink_files() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("Large.sensor-preset");
     fs::write(&path, vec![b'x'; MAX_PRESET_BYTES + 1]).unwrap();
-    assert_eq!(load(&path, &driver()).unwrap_err(), PresetError::NotRegularFile);
-    assert_eq!(load(directory.path(), &driver()).unwrap_err(), PresetError::NotRegularFile);
+    assert_eq!(
+        load(&path, &driver()).unwrap_err(),
+        PresetError::NotRegularFile
+    );
+    assert_eq!(
+        load(directory.path(), &driver()).unwrap_err(),
+        PresetError::NotRegularFile
+    );
     let link = directory.path().join("Link.sensor-preset");
     std::os::unix::fs::symlink(&path, &link).unwrap();
     assert!(load(&link, &driver()).is_err());

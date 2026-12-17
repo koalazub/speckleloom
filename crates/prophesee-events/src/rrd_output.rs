@@ -545,7 +545,10 @@ mod tests {
         let RrdOutputError::PublicationIncomplete { source, .. } = &error else {
             panic!("expected incomplete publication, got {error}");
         };
-        assert!(matches!(source.as_ref(), RrdOutputError::PublicationChanged));
+        assert!(matches!(
+            source.as_ref(),
+            RrdOutputError::PublicationChanged
+        ));
         drop(output);
         assert_eq!(fs::read(destination).unwrap(), b"other owner");
         assert_eq!(fs::read(staged).unwrap(), b"derived data");

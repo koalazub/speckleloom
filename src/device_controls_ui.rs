@@ -4089,26 +4089,10 @@ mod tests {
                 field.value(&original.biases)
             );
         }
-        assert!(
-            controller
-                .set_bias(BiasField::Pr, 100, &caps)
-                .is_err()
-        );
-        assert!(
-            controller
-                .set_bias(BiasField::Diff, 100, &caps)
-                .is_err()
-        );
-        assert!(
-            controller
-                .set_bias(BiasField::Fo, -1, &caps)
-                .is_err()
-        );
-        assert!(
-            controller
-                .set_bias(BiasField::Fo, 256, &caps)
-                .is_err()
-        );
+        assert!(controller.set_bias(BiasField::Pr, 100, &caps).is_err());
+        assert!(controller.set_bias(BiasField::Diff, 100, &caps).is_err());
+        assert!(controller.set_bias(BiasField::Fo, -1, &caps).is_err());
+        assert!(controller.set_bias(BiasField::Fo, 256, &caps).is_err());
         assert_eq!(controller.configuration().cloned(), Some(original));
         assert_eq!(format_bias_draft(Some(255)), "255 (raw 0xFF)");
         assert!(format_bias_draft(Some(-1)).contains("not representable"));
@@ -4277,16 +4261,8 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(
-            controller
-                .apply(&Supervisor::new(), &snapshot)
-                .is_err()
-        );
-        assert!(
-            controller
-                .stage_driver_defaults(&snapshot)
-                .is_err()
-        );
+        assert!(controller.apply(&Supervisor::new(), &snapshot).is_err());
+        assert!(controller.stage_driver_defaults(&snapshot).is_err());
         assert_eq!(controller.configuration(), Some(&original));
         assert!(!controller.dirty());
         assert_eq!(controller.pending_request(), None);
@@ -4326,16 +4302,8 @@ mod tests {
         );
         assert_eq!(controller.configuration(), Some(&original));
         assert!(!controller.dirty());
-        assert!(
-            controller
-                .apply(&Supervisor::new(), &snapshot)
-                .is_err()
-        );
-        assert!(
-            controller
-                .stage_driver_defaults(&snapshot)
-                .is_err()
-        );
+        assert!(controller.apply(&Supervisor::new(), &snapshot).is_err());
+        assert!(controller.stage_driver_defaults(&snapshot).is_err());
         assert_eq!(controller.configuration(), Some(&original));
         assert!(!controller.dirty());
         assert_eq!(controller.pending_request(), None);
@@ -5224,11 +5192,7 @@ mod tests {
                 controller.error().map(str::to_owned),
                 snapshot.configuration_error
             );
-            assert!(
-                controller
-                    .apply(&Supervisor::new(), &snapshot)
-                    .is_err()
-            );
+            assert!(controller.apply(&Supervisor::new(), &snapshot).is_err());
             assert_eq!(controller.pending_request(), None);
             controller.revert().unwrap();
             assert_eq!(controller.configuration(), Some(&acknowledged));
@@ -6219,7 +6183,7 @@ mod tests {
             .place_pixel(&mut expected, 0, 1167, 601)
             .unwrap();
         assert_eq!(decoded.requested.pixel_mask, expected);
-        let pending = view.read_with(window_cx, |view, _| view.controller.submitted_request());
+        let pending = view.read_with(window_cx, |view, _| view.controller.pending_request());
         assert_eq!(pending, Some(ConfigurationRequest::new(51, 3)));
     }
 

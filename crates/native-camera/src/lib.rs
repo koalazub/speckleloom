@@ -1455,9 +1455,7 @@ impl BatchWaitClock {
         match self {
             Self::System => Instant::now(),
             #[cfg(test)]
-            Self::Manual(now) => *now
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Self::Manual(now) => *now.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
         }
     }
 }
@@ -1485,9 +1483,8 @@ impl<'a> DecodedBatchWait<'a> {
 impl Drop for DecodedBatchWait<'_> {
     fn drop(&mut self) {
         if let Some(parked_at) = self.parked_at {
-            self.recorder.observe_decoded_batch_wait(
-                self.clock.now().saturating_duration_since(parked_at),
-            );
+            self.recorder
+                .observe_decoded_batch_wait(self.clock.now().saturating_duration_since(parked_at));
         }
     }
 }

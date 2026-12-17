@@ -1640,7 +1640,9 @@ mod preview_fault_protocol {
 
     use super::{
         fixtures,
-        protocol::{self, DiagnosticCategory, ReplayOperation, VisualizationSettings, WorkerMessage},
+        protocol::{
+            self, DiagnosticCategory, ReplayOperation, VisualizationSettings, WorkerMessage,
+        },
         support::replay_worker::replay_command,
     };
 
