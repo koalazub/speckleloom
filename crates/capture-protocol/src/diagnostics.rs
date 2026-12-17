@@ -239,8 +239,7 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
             queue_bytes: recording.map(|value| value.queue_bytes()),
             finalized: recording.is_some_and(|value| value.finalized()),
             error: recording.and_then(|value| value.error().map(str::to_owned)),
-            error_category: recording
-                .and_then(|value| value.error_category().map(str::to_owned)),
+            error_category: recording.and_then(|value| value.error_category().map(str::to_owned)),
             outcome: recording_outcome
                 .map(decode_wire_enum)
                 .transpose()?

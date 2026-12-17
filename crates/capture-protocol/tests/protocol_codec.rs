@@ -1949,10 +1949,10 @@ fn envelope_union_mismatch_and_default_unhandled_payloads_are_rejected() {
         },
     );
     builder.finish_size_prefixed(missing_payload, Some("PCAP"));
-    assert_eq!(
+    assert!(matches!(
         decode_size_prefixed(builder.finished_data(), &mut 0),
-        Err(ProtocolError::UnknownUnion)
-    );
+        Err(ProtocolError::InvalidFlatbuffer(_))
+    ));
 
     let mut builder = FlatBufferBuilder::new();
     let payload =

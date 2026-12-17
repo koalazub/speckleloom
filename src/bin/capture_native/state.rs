@@ -1,9 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use capture_protocol_core::wire;
-use native_recording::{
-    NativeRecordingPhase, NativeRecordingStats,
-};
+use native_recording::{NativeRecordingPhase, NativeRecordingStats};
 use native_stream_types::NativeBatch;
 use prophesee_events::raw_evt3::RawDerivationReport;
 
@@ -605,9 +603,9 @@ fn combine_derived_failures(
         (Some(prior), Some(finalize)) if prior.message() == finalize.message() => {
             Some(prior.clone())
         }
-        (Some(prior), Some(finalize)) => Some(
-            prior.with_message(format!("{}; {}", prior.message(), finalize.message())),
-        ),
+        (Some(prior), Some(finalize)) => {
+            Some(prior.with_message(format!("{}; {}", prior.message(), finalize.message())))
+        }
         (Some(prior), None) => Some(prior.clone()),
         (None, Some(finalize)) => Some(finalize.clone()),
         (None, None) => None,
@@ -916,9 +914,7 @@ pub(super) fn recording_error_text(recording: &RecordingStats) -> Option<String>
     }
 }
 
-pub(super) fn recording_primary_category(
-    recording: &RecordingStats,
-) -> Option<DiagnosticCategory> {
+pub(super) fn recording_primary_category(recording: &RecordingStats) -> Option<DiagnosticCategory> {
     if let Some(raw) = recording.raw.failure() {
         return Some(raw.category());
     }

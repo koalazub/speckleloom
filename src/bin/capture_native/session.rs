@@ -476,10 +476,11 @@ impl CommandContext<'_> {
                         let failed =
                             native_configuration::failed_state(request, &previous, error.clone());
                         publish_configuration_state(self.bus, &failed)?;
-                        self.status.replace_failure(NativeWorkerFailure::categorized(
-                            DiagnosticCategory::CameraConfiguration,
-                            error,
-                        ));
+                        self.status
+                            .replace_failure(NativeWorkerFailure::categorized(
+                                DiagnosticCategory::CameraConfiguration,
+                                error,
+                            ));
                         return Ok(CommandAction::ExitCameraLoop);
                     }
                 };
@@ -510,9 +511,8 @@ impl CommandContext<'_> {
                     native_configuration::failed_state(request, &previous, message.clone());
                 publish_configuration_state(self.bus, &failed)?;
                 publish_error(self.bus, category.clone(), &message);
-                self.status.replace_failure(NativeWorkerFailure::categorized(
-                    category, message,
-                ));
+                self.status
+                    .replace_failure(NativeWorkerFailure::categorized(category, message));
                 return Ok(CommandAction::ExitCameraLoop);
             }
             self.camera_session.wake_cancel();
@@ -527,10 +527,11 @@ impl CommandContext<'_> {
                     let failed =
                         native_configuration::failed_state(request, &previous, message.clone());
                     publish_configuration_state(self.bus, &failed)?;
-                    self.status.replace_failure(NativeWorkerFailure::categorized(
-                        DiagnosticCategory::CameraConfiguration,
-                        message,
-                    ));
+                    self.status
+                        .replace_failure(NativeWorkerFailure::categorized(
+                            DiagnosticCategory::CameraConfiguration,
+                            message,
+                        ));
                     return Ok(CommandAction::ExitCameraLoop);
                 }
             };

@@ -839,15 +839,12 @@ pub(super) fn recover_derived_mcap(
                 "derived event MCAP recovery requires complete raw EVT3 evidence",
             ));
         }
-        let mcap_path = recording
-            .path
-            .clone()
-            .ok_or_else(|| DerivedOutputFailure::recovery("the recording destination is unavailable"))?;
-        let raw_path = recording
-            .raw
-            .path()
-            .map(str::to_owned)
-            .ok_or_else(|| DerivedOutputFailure::recovery("the raw EVT3 evidence path is unavailable"))?;
+        let mcap_path = recording.path.clone().ok_or_else(|| {
+            DerivedOutputFailure::recovery("the recording destination is unavailable")
+        })?;
+        let raw_path = recording.raw.path().map(str::to_owned).ok_or_else(|| {
+            DerivedOutputFailure::recovery("the raw EVT3 evidence path is unavailable")
+        })?;
         (PathBuf::from(mcap_path), PathBuf::from(raw_path))
     };
     super::state::update_recording_stats(stats, bus, |recording| {

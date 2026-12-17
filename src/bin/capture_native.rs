@@ -46,10 +46,10 @@ mod rate_window;
 mod raw_recording;
 #[path = "capture_native/recorder_queue.rs"]
 mod recorder_queue;
-#[path = "capture_native/recording_error.rs"]
-mod recording_error;
 #[path = "capture_native/recorder_worker.rs"]
 mod recorder_worker;
+#[path = "capture_native/recording_error.rs"]
+mod recording_error;
 #[path = "capture_native/rerun.rs"]
 mod rerun;
 #[path = "capture_native/runtime.rs"]

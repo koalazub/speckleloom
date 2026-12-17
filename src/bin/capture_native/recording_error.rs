@@ -230,7 +230,10 @@ impl DerivedOutputFailure {
         Self::new(DerivedOutputFailureKind::PiezoSpool, message)
     }
 
-    pub(super) fn from_native_error(error: &NativeRecordingError, message: impl Into<String>) -> Self {
+    pub(super) fn from_native_error(
+        error: &NativeRecordingError,
+        message: impl Into<String>,
+    ) -> Self {
         let kind = match error.kind() {
             NativeRecordingFailureKind::Admission => DerivedOutputFailureKind::AdmissionOverflow,
             NativeRecordingFailureKind::Other => DerivedOutputFailureKind::Submit,
@@ -243,7 +246,10 @@ impl DerivedOutputFailure {
         }
     }
 
-    pub(super) fn from_native_start(error: &NativeRecordingError, message: impl Into<String>) -> Self {
+    pub(super) fn from_native_start(
+        error: &NativeRecordingError,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             kind: DerivedOutputFailureKind::Start,
             native_failure_kind: Some(error.kind()),

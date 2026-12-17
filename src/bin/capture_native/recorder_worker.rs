@@ -44,12 +44,15 @@ pub(super) fn finish_recording(
         return;
     };
     let (raw_state, raw_outcome, raw_failure) = raw_trial_snapshot(stats);
-    let raw_error = raw_failure.as_ref().map(|failure| failure.message().to_owned());
+    let raw_error = raw_failure
+        .as_ref()
+        .map(|failure| failure.message().to_owned());
     let prior_message = prior_failure.as_ref().map(DerivedOutputFailure::message);
     let mark_incomplete = match raw_state {
         RawTrialPhase::Absent => prior_message.map(str::to_owned),
-        RawTrialPhase::Active | RawTrialPhase::Complete => prior_message
-            .map(|error| format!("derived event MCAP incomplete: {error}")),
+        RawTrialPhase::Active | RawTrialPhase::Complete => {
+            prior_message.map(|error| format!("derived event MCAP incomplete: {error}"))
+        }
         RawTrialPhase::Incomplete => raw_error
             .clone()
             .or_else(|| prior_message.map(str::to_owned)),
@@ -204,11 +207,14 @@ fn record_piezo_spool_failure(
                 let mut stats = stats
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                stats.recording.raw.fail_finalization(RawFinalizeFailure::new(
-                    RawFinalizeFailureKind::PiezoSpool,
-                    wire::RecordingOutcome::FailedIncomplete,
-                    message.clone(),
-                ));
+                stats
+                    .recording
+                    .raw
+                    .fail_finalization(RawFinalizeFailure::new(
+                        RawFinalizeFailureKind::PiezoSpool,
+                        wire::RecordingOutcome::FailedIncomplete,
+                        message.clone(),
+                    ));
             }
             update_recording_stats(stats, bus, |recording| {
                 recording.note_derived_failure(failure.clone());
@@ -400,9 +406,8 @@ pub(super) fn recorder_worker(
                                     outcome: wire::RecordingOutcome::AbortedIncomplete,
                                 };
                                 recording.derived.failure = Some(failure.clone());
-                                recording.failure = Some(RecordingLifecycleError::DerivedOutput(
-                                    failure.clone(),
-                                ));
+                                recording.failure =
+                                    Some(RecordingLifecycleError::DerivedOutput(failure.clone()));
                             }
                         });
                         if raw_active {
@@ -445,14 +450,16 @@ pub(super) fn recorder_worker(
                                     recording.note_derived_failure(failure.clone());
                                 });
                             } else {
-                                let failure =
-                                    DerivedOutputFailure::from_native_error(&error, error.to_string());
+                                let failure = DerivedOutputFailure::from_native_error(
+                                    &error,
+                                    error.to_string(),
+                                );
                                 let (message, report) = queue.latch_failure(error.to_string());
                                 let failure = failure.with_message(message.clone());
                                 update_recording_stats(&stats, &bus, |recording| {
-                                    recording.failure = Some(RecordingLifecycleError::DerivedOutput(
-                                        failure.clone(),
-                                    ));
+                                    recording.failure = Some(
+                                        RecordingLifecycleError::DerivedOutput(failure.clone()),
+                                    );
                                 });
                                 if report {
                                     publish_recording_failure(&bus, failure.category(), &message);
@@ -510,20 +517,13 @@ pub(super) fn recorder_worker(
                             let (message, report) = queue.latch_failure(error.to_string());
                             let failure = failure.with_message(message.clone());
                             update_recording_stats(&stats, &bus, |recording| {
-                                recording.failure = Some(RecordingLifecycleError::DerivedOutput(
-                                    failure.clone(),
-                                ));
+                                recording.failure =
+                                    Some(RecordingLifecycleError::DerivedOutput(failure.clone()));
                             });
                             if report {
                                 publish_recording_failure(&bus, failure.category(), &message);
                             }
-                            finish_recording(
-                                &mut recorder,
-                                &stats,
-                                &queue,
-                                &bus,
-                                Some(failure),
-                            );
+                            finish_recording(&mut recorder, &stats, &queue, &bus, Some(failure));
                         }
                     }
                 } else {
@@ -604,20 +604,13 @@ pub(super) fn recorder_worker(
                             let (message, report) = queue.latch_failure(error.to_string());
                             let failure = failure.with_message(message.clone());
                             update_recording_stats(&stats, &bus, |recording| {
-                                recording.failure = Some(RecordingLifecycleError::DerivedOutput(
-                                    failure.clone(),
-                                ));
+                                recording.failure =
+                                    Some(RecordingLifecycleError::DerivedOutput(failure.clone()));
                             });
                             if report {
                                 publish_recording_failure(&bus, failure.category(), &message);
                             }
-                            finish_recording(
-                                &mut recorder,
-                                &stats,
-                                &queue,
-                                &bus,
-                                Some(failure),
-                            );
+                            finish_recording(&mut recorder, &stats, &queue, &bus, Some(failure));
                         }
                     }
                 } else {
@@ -735,9 +728,9 @@ pub(super) fn recorder_worker(
                 "recording worker stopped before an explicit stop; {}",
                 spool_error.message()
             )),
-            None => DerivedOutputFailure::finish(
-                "recording worker stopped before an explicit stop",
-            ),
+            None => {
+                DerivedOutputFailure::finish("recording worker stopped before an explicit stop")
+            }
         });
         finish_recording(&mut recorder, &stats, &queue, &bus, prior_failure);
     }

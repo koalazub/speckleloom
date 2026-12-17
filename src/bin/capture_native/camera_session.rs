@@ -20,10 +20,7 @@ impl NativeWorkerFailure {
         Self::Terminal(CameraTerminalFailure::state(message))
     }
 
-    pub(super) fn categorized(
-        category: DiagnosticCategory,
-        message: impl Into<String>,
-    ) -> Self {
+    pub(super) fn categorized(category: DiagnosticCategory, message: impl Into<String>) -> Self {
         Self::Terminal(CameraTerminalFailure::categorized(category, message))
     }
 

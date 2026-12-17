@@ -535,9 +535,7 @@ fn decode_replay_result(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, 
     })
 }
 
-fn decode_replay_progress(
-    envelope: &wire::Envelope<'_>,
-) -> Result<WorkerMessage, DecodeError> {
+fn decode_replay_progress(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, DecodeError> {
     let event = envelope
         .payload_as_replay_analysis_progress_event()
         .ok_or_else(|| DecodeError::protocol("missing ReplayAnalysisProgressEvent payload"))?;
@@ -575,11 +573,9 @@ fn replay_receipt_decode_message(error: ReplayReceiptDecodeError) -> String {
     }
 }
 
-fn decode_export_receipt(
-    value: wire::ClipExportReceipt<'_>,
-) -> Result<ExportReceipt, DecodeError> {
-    let fields = replay_wire::decode_replay_receipt(value)
-        .map_err(DecodeError::protocol_receipt)?;
+fn decode_export_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ExportReceipt, DecodeError> {
+    let fields =
+        replay_wire::decode_replay_receipt(value).map_err(DecodeError::protocol_receipt)?;
     let end_sensor_time_us_exclusive = join_sensor_time_end(
         fields.end_sensor_time_us_exclusive_hi,
         fields.end_sensor_time_us_exclusive_lo,
@@ -716,8 +712,8 @@ fn decode_filter(value: wire::ReplayFilterSpec<'_>) -> Result<FilterSpec, Decode
 }
 
 fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<FilterCounts, DecodeError> {
-    let fields = replay_wire::decode_replay_filter_counts(value)
-        .map_err(DecodeError::protocol_filter)?;
+    let fields =
+        replay_wire::decode_replay_filter_counts(value).map_err(DecodeError::protocol_filter)?;
     Ok(FilterCounts {
         input_count: fields.input_count,
         retained_count: fields.retained_count,
@@ -2433,7 +2429,10 @@ mod tests {
         let error = decode_worker_message(&packet).expect_err("six filters exceed the chain bound");
         assert_eq!(error.category, DiagnosticCategory::Protocol);
         assert!(error.fatal);
-        assert_eq!(error.message, "replay snapshot filter chain exceeds five stages");
+        assert_eq!(
+            error.message,
+            "replay snapshot filter chain exceeds five stages"
+        );
         assert_eq!(
             error.cause(),
             Some(&DecodeErrorCause::ReplayFilter(

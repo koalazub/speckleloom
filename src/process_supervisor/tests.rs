@@ -413,12 +413,8 @@ fn lifecycle_diagnostics_message(fixture: &LifecycleDiagnosticsFixture<'_>) -> V
     use capture_protocol::wire;
     let mut builder = flatbuffers::FlatBufferBuilder::new();
     let path = builder.create_string("fixture.mcap");
-    let raw_path = fixture
-        .raw_path
-        .map(|value| builder.create_string(value));
-    let raw_error = fixture
-        .raw_error
-        .map(|value| builder.create_string(value));
+    let raw_path = fixture.raw_path.map(|value| builder.create_string(value));
+    let raw_error = fixture.raw_error.map(|value| builder.create_string(value));
     let raw_category = fixture
         .raw_category
         .map(|value| builder.create_string(value));
@@ -2408,7 +2404,10 @@ fn lifecycle_failure_categories_are_distinct_through_supervisor_and_diagnostics(
         command_error,
     ) in cases
     {
-        assert!(seen.insert(expected.clone()), "duplicate category for {name}");
+        assert!(
+            seen.insert(expected.clone()),
+            "duplicate category for {name}"
+        );
         let mut payload = lifecycle_diagnostics_message(&fixture);
         if session_error {
             payload.extend(error_message(expected.as_str(), &format!("{name} failure")));
@@ -2429,7 +2428,11 @@ fn lifecycle_failure_categories_are_distinct_through_supervisor_and_diagnostics(
         } else {
             Phase::Completed
         };
-        assert_eq!(snapshot.phase, expected_phase, "{name}: {}", snapshot.message);
+        assert_eq!(
+            snapshot.phase, expected_phase,
+            "{name}: {}",
+            snapshot.message
+        );
         assert_eq!(
             snapshot.recording_error_category(),
             expected_recording_category,

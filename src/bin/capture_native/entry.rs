@@ -158,7 +158,10 @@ pub(super) fn main() -> ExitCode {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .acquisition
         .total_events;
-    let terminal_failure = result.as_ref().err().map(NativeWorkerFailure::terminal_failure);
+    let terminal_failure = result
+        .as_ref()
+        .err()
+        .map(NativeWorkerFailure::terminal_failure);
     let terminal_error = terminal_failure
         .as_ref()
         .map(|failure| failure.message().to_owned());
