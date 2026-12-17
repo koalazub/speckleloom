@@ -3,7 +3,7 @@ use crate::capture_protocol::Source;
 #[path = "diagnostic_category.rs"]
 mod category;
 
-pub use category::{DiagnosticCategory, MAX_DIAGNOSTIC_CATEGORY_BYTES};
+pub use category::DiagnosticCategory;
 pub const MAX_SESSION_DIAGNOSTICS: usize = 32;
 pub const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 4096;
 
@@ -73,6 +73,7 @@ impl DiagnosticKind {
             | Category::ConfigurationSubmission
             | Category::ConfigurationOrphanCompletion
             | Category::ConfigurationStaleCompletion
+            | Category::ConfigurationState
             | Category::UnsupportedControl
             | Category::Piezo
             | Category::PiezoReconnect
@@ -83,24 +84,6 @@ impl DiagnosticKind {
             | Category::WorkerExit
             | Category::Worker
             | Category::Other(_) => Self::WorkerFailure,
-        }
-    }
-
-    fn canonical_category(self) -> DiagnosticCategory {
-        match self {
-            Self::CameraUnavailable => DiagnosticCategory::CameraUnavailable,
-            Self::CameraBusy => DiagnosticCategory::CameraBusy,
-            Self::CameraPermissionDenied => DiagnosticCategory::CameraPermission,
-            Self::CameraCommunicationFailure => DiagnosticCategory::CameraRead,
-            Self::CameraDecodeFailure => DiagnosticCategory::CameraDecode,
-            Self::CameraConfigurationFailure => DiagnosticCategory::CameraConfiguration,
-            Self::CameraUnsupported => DiagnosticCategory::CameraUnsupported,
-            Self::CameraOpenFailure => DiagnosticCategory::CameraOpen,
-            Self::RecordingFailure => DiagnosticCategory::Recording,
-            Self::PreviewFailure => DiagnosticCategory::Preview,
-            Self::VisualizationFailure => DiagnosticCategory::Visualization,
-            Self::ReplayFailure => DiagnosticCategory::Replay,
-            Self::WorkerFailure => DiagnosticCategory::Worker,
         }
     }
 
@@ -239,10 +222,6 @@ pub struct SessionDiagnostic {
 }
 
 impl SessionDiagnostic {
-    pub fn from_kind(kind: DiagnosticKind, detail: &str) -> Self {
-        Self::from_category(kind.canonical_category(), detail)
-    }
-
     pub fn from_category(category: DiagnosticCategory, detail: &str) -> Self {
         let kind = DiagnosticKind::from_category(&category);
         Self {

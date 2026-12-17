@@ -1958,11 +1958,11 @@ mod tests {
 
     impl std::task::Wake for LatchWaker {
         fn wake(self: Arc<Self>) {
-            self.wake();
+            self.as_ref().wake();
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            self.wake();
+            self.as_ref().wake();
         }
     }
 

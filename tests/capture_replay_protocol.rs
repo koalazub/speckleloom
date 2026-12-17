@@ -1640,7 +1640,7 @@ mod preview_fault_protocol {
 
     use super::{
         fixtures,
-        protocol::{self, ReplayOperation, VisualizationSettings, WorkerMessage},
+        protocol::{self, DiagnosticCategory, ReplayOperation, VisualizationSettings, WorkerMessage},
         support::replay_worker::replay_command,
     };
 
@@ -1790,7 +1790,7 @@ mod preview_fault_protocol {
         for message in messages {
             match message {
                 WorkerMessage::Error { category, message } => {
-                    assert_eq!(category, DiagnosticCategory::Replay);
+                    assert_eq!(category, &DiagnosticCategory::Replay);
                     assert!(
                         message.starts_with(expected_prefix),
                         "unexpected protocol error: {message}"
