@@ -119,8 +119,7 @@
         }) runePackages
       );
       runeVendorFor =
-        package:
-        if lib.hasPrefix "git+${runePin.url}" package.source then runeVendor else cargoVendor;
+        package: if lib.hasPrefix "git+${runePin.url}" package.source then runeVendor else cargoVendor;
       gpuiPackage = lib.findFirst (
         package: package.name == "gpui" && package ? source
       ) null cargoLockPackages;
@@ -241,25 +240,27 @@
           '';
         }
       );
-      runePinCheck = pkgs.runCommand "prophesee-rune-pin-check"
-        {
-          nativeBuildInputs = [ pkgs.nushell ];
-        }
-        ''
-          nu --no-config-file ${source}/tools/rune-pin-check.nu
-          touch $out
-        '';
-      runeSmokeCheck = pkgs.runCommand "prophesee-rune-smoke-check"
-        {
-          nativeBuildInputs = [ pkgs.nushell ];
-        }
-        ''
-          test -x ${nativeBinaries}/bin/rune-smoke
-          test -x ${nativeBinaries}/bin/rune-gpu-smoke
-          RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-smoke
-          RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-gpu-smoke
-          touch $out
-        '';
+      runePinCheck =
+        pkgs.runCommand "prophesee-rune-pin-check"
+          {
+            nativeBuildInputs = [ pkgs.nushell ];
+          }
+          ''
+            nu --no-config-file ${source}/tools/rune-pin-check.nu
+            touch $out
+          '';
+      runeSmokeCheck =
+        pkgs.runCommand "prophesee-rune-smoke-check"
+          {
+            nativeBuildInputs = [ pkgs.nushell ];
+          }
+          ''
+            test -x ${nativeBinaries}/bin/rune-smoke
+            test -x ${nativeBinaries}/bin/rune-gpu-smoke
+            RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-smoke
+            RUNE_SMOKE_SELF_CHECK=1 ${nativeBinaries}/bin/rune-gpu-smoke
+            touch $out
+          '';
       delivery = import ./nix/application.nix {
         inherit
           pkgs
