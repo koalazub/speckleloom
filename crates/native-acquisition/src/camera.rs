@@ -786,7 +786,8 @@ impl CameraConfigurationRuntime {
     }
 
     pub fn recording_requires_reopen(&self) -> bool {
-        self.quarantined
+        self.pending_sensor.is_pending()
+            || self.quarantined
             || self.state().is_some_and(|state| {
                 state.apply_status == wire::ApplyStatus::DriverCallReturned
                     || state.applied.as_ref() != Some(&state.requested)
@@ -1142,18 +1143,56 @@ mod tests {
             MonoTime::from_nanoseconds(1),
             "prophesee",
         );
-        assert!(matches!(
-            action,
-            CameraReconcileAction::RetryScheduled { .. }
-        ));
-        assert!(CameraFailureClass::Busy.is_retryable());
+        let CameraReconcileAction::RetryScheduled { retry_at, .. } = action else {
+            panic!("expected retry scheduling, got {action:?}");
+        };
+        assert_eq!(
+            reconciler.trigger(
+                CameraReconcileTrigger::RetryDeadline,
+                MonoTime::from_nanoseconds(1),
+            ),
+            CameraReconcileAction::Noop
+        );
+        let action = reconciler.trigger(CameraReconcileTrigger::RetryDeadline, retry_at);
+        let generation = match action {
+            CameraReconcileAction::Enumerate { generation } => generation,
+            other => panic!("unexpected retry action {other:?}"),
+        };
         let action = reconciler.complete_probe(
             generation,
             CameraProbeOutcome::Enumerated(vec![camera("EVK-1")]),
-            MonoTime::from_nanoseconds(2),
+            retry_at,
             "prophesee",
         );
         assert!(matches!(action, CameraReconcileAction::Open { .. }));
+        assert!(CameraFailureClass::Busy.is_retryable());
+
+        let mut permanent = CameraReconciler::new();
+        let action = permanent.trigger(CameraReconcileTrigger::Startup, MonoTime::ZERO);
+        let generation = match action {
+            CameraReconcileAction::Enumerate { generation } => generation,
+            other => panic!("unexpected action {other:?}"),
+        };
+        let action = permanent.complete_probe(
+            generation,
+            CameraProbeOutcome::OpenFailed {
+                identity: camera("EVK-2").identity("prophesee"),
+                failure: crate::ports::CameraOpenFailure::new(
+                    crate::ports::CameraOpenErrorKind::PermissionDenied,
+                    "permission denied",
+                ),
+            },
+            MonoTime::from_nanoseconds(1),
+            "prophesee",
+        );
+        assert!(matches!(
+            action,
+            CameraReconcileAction::FailClosed {
+                class: CameraFailureClass::Permission,
+                category: crate::FailureCategory::CameraPermission,
+                ..
+            }
+        ));
     }
 
     #[test]

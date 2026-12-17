@@ -214,6 +214,14 @@ pub struct PreparationProgress {
 }
 
 impl PreparationProgress {
+    pub fn is_completed(&self, step: PreparationStep) -> bool {
+        match step {
+            PreparationStep::CalibrateHotPixels => self.hot_pixels,
+            PreparationStep::DarkenDisplays => self.displays,
+            PreparationStep::ArmBench => self.bench,
+        }
+    }
+
     pub fn mark(&mut self, step: PreparationStep) -> Result<(), PreparationError> {
         let slot = match step {
             PreparationStep::CalibrateHotPixels => &mut self.hot_pixels,
@@ -306,6 +314,9 @@ impl PreparationTracker {
                 step: failure.step,
                 reason: failure.reason.clone(),
             });
+        }
+        if self.progress.is_completed(step) {
+            return Err(PreparationError::AlreadyCompleted { step });
         }
         let expected = self.requirements.next_step(self.progress);
         if expected != Some(step) {

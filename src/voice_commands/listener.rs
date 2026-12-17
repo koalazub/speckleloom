@@ -778,7 +778,7 @@ mod tests {
         assert!(executed.lock().expect("executed intents").is_empty());
         assert_eq!(
             *unmatched.lock().expect("unmatched transcripts"),
-            vec!["please start recording when the sensor is ready".to_owned()]
+            vec!["please start recording when the sensor is ready\n".to_owned()]
         );
     }
 }

@@ -587,11 +587,13 @@ mod tests {
         rec.flush_with_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         drop(rec);
+        let recovery = output.recovery.clone();
         let bytes = output.commit().unwrap();
         assert!(bytes > 0);
         assert!(destination.is_file());
         assert!(!output.marker.exists());
-        assert!(!output.recovery.exists());
+        drop(output);
+        assert!(!recovery.exists());
         assert!(matches!(
             RrdOutput::create(&destination, 1024),
             Err(RrdOutputError::DestinationExists { .. })

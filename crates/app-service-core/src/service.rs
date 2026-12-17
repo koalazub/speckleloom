@@ -2039,7 +2039,15 @@ mod tests {
             result.rejection,
             Some(ServiceRejection::Settings(_))
         ));
-        assert_eq!(service.state_view(), before);
+        let mut expected_after_rejection = before.clone();
+        expected_after_rejection.active_notices += 1;
+        assert_eq!(service.state_view(), expected_after_rejection);
+        assert!(
+            result
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, ServiceEffect::NoticePublished { .. }))
+        );
         let result = service.handle(ServiceInput::ApplySettings {
             commands: vec![
                 SettingsCommand::SetAutoSetupBench(true),

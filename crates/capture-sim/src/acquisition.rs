@@ -1130,19 +1130,7 @@ impl AcquisitionSimulation {
                             .is_some_and(|core| core.channels().is_failed(ChannelId::DerivedMcap));
                     if !derived_unavailable {
                         match self.storage.submit_mcap_batch(handle, &batch, log_time_ns) {
-                            Ok(()) => {
-                                if let Some(epoch) = active_epoch {
-                                    let Some(core) = self.core.as_mut() else {
-                                        return Err(SimulationError::Invariant { code: 20 });
-                                    };
-                                    core.ledger_mut().record_mcap(
-                                        epoch,
-                                        batch.events.len() as u64,
-                                        batch.triggers.len() as u64,
-                                        0,
-                                    );
-                                }
-                            }
+                            Ok(()) => {}
                             Err(error) => {
                                 self.derived_failed = true;
                                 let Some(core) = self.core.as_mut() else {
@@ -1204,8 +1192,7 @@ impl AcquisitionSimulation {
                     };
                     core.queue_mut().complete_batch_operation(payload_bytes);
                 }
-                RecordingQueueEntry::RawPiezo { epoch, batch } => {
-                    let samples = batch.samples.len() as u64;
+                RecordingQueueEntry::RawPiezo { batch, .. } => {
                     if let Err(error) = self.storage.append_piezo_spool(handle, &batch)
                         && !self.piezo_spool_failed
                     {
@@ -1233,12 +1220,7 @@ impl AcquisitionSimulation {
                             .is_some_and(|core| core.channels().is_failed(ChannelId::DerivedMcap));
                     if !derived_unavailable {
                         match self.storage.submit_mcap_piezo(handle, &batch, log_time_ns) {
-                            Ok(()) => {
-                                let Some(core) = self.core.as_mut() else {
-                                    return Err(SimulationError::Invariant { code: 20 });
-                                };
-                                core.ledger_mut().record_mcap(epoch, 0, 0, samples);
-                            }
+                            Ok(()) => {}
                             Err(error) => {
                                 self.derived_failed = true;
                                 let Some(core) = self.core.as_mut() else {
@@ -2778,8 +2760,12 @@ impl Simulation for AcquisitionSimulation {
         );
         let _ = writeln!(output, "raw_bytes_admitted={}", summary.raw_bytes_admitted);
         let _ = writeln!(output, "raw_bytes_written={}", self.raw_bytes_final_written);
-        let _ = writeln!(output, "raw_complete={}", self.raw_complete);
-        let _ = writeln!(output, "derived_complete={}", self.derived_complete);
+        let _ = writeln!(output, "raw_complete={}", u64::from(self.raw_complete));
+        let _ = writeln!(
+            output,
+            "derived_complete={}",
+            u64::from(self.derived_complete)
+        );
         let _ = writeln!(
             output,
             "recording_lifecycle={}",

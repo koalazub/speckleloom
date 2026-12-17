@@ -777,7 +777,10 @@ mod tests {
 
     #[test]
     fn overflow_latches_pending_failure_and_enqueues_abort() {
-        let mut queue = RecordingQueueCore::with_limits(small_limits(64, 64));
+        let queued_bytes = batch(1)
+            .retained_bytes()
+            .saturating_add(super::RECORDING_BATCH_HANDOFF_OVERHEAD);
+        let mut queue = RecordingQueueCore::with_limits(small_limits(queued_bytes, 64));
         let first = queue.push_batch(batch(1));
         assert!(first.is_ok());
         let overflow = queue.push_batch(batch(8));
@@ -796,7 +799,10 @@ mod tests {
 
     #[test]
     fn raw_piezo_has_independent_budget_and_epoch_fencing_metadata() {
-        let mut queue = RecordingQueueCore::with_limits(small_limits(4096, 128));
+        let piezo_budget = piezo(4)
+            .retained_bytes()
+            .saturating_add(super::RECORDING_BATCH_HANDOFF_OVERHEAD);
+        let mut queue = RecordingQueueCore::with_limits(small_limits(4096, piezo_budget));
         queue
             .push_raw_piezo(RecordEpoch::from_sequence(1), piezo(4))
             .unwrap();

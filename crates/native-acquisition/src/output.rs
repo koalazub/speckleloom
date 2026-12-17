@@ -523,19 +523,20 @@ mod tests {
         let mut coalescer = DiagnosticsCoalescerCore::default();
         let start = MonoTime::ZERO;
         coalescer.request(start, DiagnosticsPriority::Coalesced);
-        assert!(coalescer.take(start).is_none());
-        coalescer.request(
-            start + std::time::Duration::from_millis(20),
-            DiagnosticsPriority::Forced,
-        );
-        let ticket = coalescer
-            .take(start + std::time::Duration::from_millis(20))
-            .unwrap();
-        assert!(ticket.forced);
-        assert_eq!(coalescer.counters().coalesced, 1);
-        coalescer.complete(start + std::time::Duration::from_millis(20), ticket);
-        assert_eq!(coalescer.counters().published, 1);
-        assert_eq!(coalescer.counters().forced, 1);
+        let initial = coalescer.take(start).expect("initial publication");
+        assert!(!initial.forced);
+        coalescer.complete(start, initial);
+        let early = start + std::time::Duration::from_millis(20);
+        coalescer.request(early, DiagnosticsPriority::Coalesced);
+        assert!(coalescer.take(early).is_none());
+        coalescer.request(early, DiagnosticsPriority::Forced);
+        let forced = coalescer.take(early).expect("forced publication");
+        assert!(forced.forced);
+        coalescer.complete(early, forced);
+        let counters = coalescer.counters();
+        assert_eq!(counters.published, 2);
+        assert_eq!(counters.coalesced, 1);
+        assert_eq!(counters.forced, 1);
     }
 
     #[test]

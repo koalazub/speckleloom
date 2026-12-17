@@ -536,6 +536,12 @@ impl AcquisitionCore {
         self.stats.derived.bytes_written = bytes_written;
         self.stats.derived.failure = None;
         self.stats.clear_failure();
+        self.ledger.record_mcap(
+            epoch,
+            events_written,
+            triggers_written,
+            piezo_samples_written,
+        );
         self.ledger.mark_mcap_complete(epoch);
     }
 
@@ -600,9 +606,6 @@ impl AcquisitionCore {
                         event_count,
                         batch.triggers.len() as u64,
                     );
-                    if let Some(epoch) = membership.or_else(|| self.runtime.active_raw_epoch()) {
-                        self.ledger.record_mcap(epoch, 0, 0, 0);
-                    }
                 }
                 Err(error) => {
                     self.runtime.deactivate_request();

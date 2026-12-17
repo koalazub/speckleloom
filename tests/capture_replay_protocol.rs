@@ -1658,7 +1658,11 @@ fn direct_clip_export_rechecks_source_identity_during_export() {
     match error {
         replay_clip::ClipError::Rejected(message) => assert_eq!(
             message,
-            "MCAP input changed during clip export; refusing to publish the clip"
+            format!(
+                "{} {}",
+                contracts::REPLAY_READ_FAILED_PREFIX,
+                native_replay::NativeReplayError::SourceChanged
+            )
         ),
         replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
     }

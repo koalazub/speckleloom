@@ -464,10 +464,12 @@ mod tests {
         requested.visualization.display_mode = wire::DisplayMode::Automatic;
         requested.visualization.display_preset = wire::DisplayPreset::Detail;
         validate_visualization_settings(&requested.visualization).unwrap();
+        let expected_visualization = requested.visualization.clone();
         let response = unchanged_sensor_state(requested, &previous);
         assert_eq!(response.acknowledged_request_id, 2);
         assert_eq!(response.readback_mode, wire::ReadbackMode::Unavailable);
-        assert_eq!(response.visualization, previous.visualization);
+        assert_eq!(response.apply_status, wire::ApplyStatus::AppliedUnverified);
+        assert_eq!(response.visualization, expected_visualization);
         assert_eq!(response.recording, previous.recording);
         assert_eq!(response.requested, previous.requested);
         assert_eq!(response.transport, native_transport_options());
