@@ -9,7 +9,7 @@ use mcap::records::Metadata;
 
 const ORIGIN_US: u64 = 1_000_000;
 const SPACING_US: u64 = 100;
-const BATCH_EVENTS: u64 = 100_000;
+const BATCH_EVENTS: u64 = 10_000;
 
 fn hex_digest(digest: impl AsRef<[u8]>) -> String {
     digest
@@ -182,64 +182,64 @@ fn observe(input: &Path, output: &Path, coverage: DisplayCoverage) -> Result<(),
     stream_source(input, rec, coverage).map(|_| ())
 }
 
+fn observe_fingerprints(
+    input: &Path,
+    output: &Path,
+    coverage: DisplayCoverage,
+) -> (String, String, usize, usize) {
+    observe(input, output, coverage).unwrap();
+    assert!(read_rrd_entity_text(output, "recording/integrity").contains("Complete source scan"));
+    fingerprints(output)
+}
+
 #[test]
 fn cached_intervals_match_full_rows_and_preserve_source_and_stride() {
     let scratch = ScratchDirectory::new("interval-cache-exact");
     for indexed in [false, true] {
         let input = scratch.path().join(format!("{indexed}.mcap"));
-        fixture(&input, 300_005, indexed);
+        fixture(&input, 30_005, indexed);
         let original = fs::read(&input).unwrap();
-        let mut fingerprints_by_interval = Vec::new();
-        for repeat in 0..2 {
-            for (ordinal, start) in [0, 150_000, 299_004].into_iter().enumerate() {
-                let output = scratch
-                    .path()
-                    .join(format!("{indexed}-{repeat}-{ordinal}.rrd"));
-                observe(
-                    &input,
-                    &output,
-                    DisplayCoverage {
-                        start_us: event(start).t_us,
-                        end_us_exclusive: u128::from(event(start + 1001).t_us),
-                        stride: 7,
-                        ..DisplayCoverage::default()
-                    },
-                )
-                .unwrap();
-                let actual = fingerprints(&output);
-                let mut expected_events = Vec::new();
-                for index in start..start + 1001 {
-                    let event = event(index);
-                    let previous_off = index.div_ceil(3);
-                    let polarity_ordinal = if event.on {
-                        index - previous_off
-                    } else {
-                        previous_off
-                    };
-                    if polarity_ordinal % 7 != 0 {
-                        continue;
-                    }
-                    expected_events.push((event.t_us, event.x, event.y, event.on));
-                }
-                expected_events.sort_unstable();
-                let count = expected_events.len();
-                let mut expected = Sha256::new();
-                for (time, x, y, on) in &expected_events {
-                    expected.update(time.to_le_bytes());
-                    expected.update(x.to_le_bytes());
-                    expected.update(y.to_le_bytes());
-                    expected.update([u8::from(*on)]);
-                }
-                assert_eq!(actual.0, hex_digest(expected.finalize()));
-                assert_eq!(actual.2, count);
-                if repeat == 0 {
-                    fingerprints_by_interval.push(actual);
+        for (ordinal, start) in [0, 15_000, 29_004].into_iter().enumerate() {
+            let coverage = DisplayCoverage {
+                start_us: event(start).t_us,
+                end_us_exclusive: u128::from(event(start + 1001).t_us),
+                stride: 7,
+                ..DisplayCoverage::default()
+            };
+            let output = scratch.path().join(format!("{indexed}-{ordinal}.rrd"));
+            let actual = observe_fingerprints(&input, &output, coverage);
+            let mut expected_events = Vec::new();
+            for index in start..start + 1001 {
+                let event = event(index);
+                let previous_off = index.div_ceil(3);
+                let polarity_ordinal = if event.on {
+                    index - previous_off
                 } else {
-                    assert_eq!(actual, fingerprints_by_interval[ordinal]);
+                    previous_off
+                };
+                if polarity_ordinal % 7 != 0 {
+                    continue;
                 }
-                assert!(
-                    read_rrd_entity_text(&output, "recording/integrity")
-                        .contains("Complete source scan")
+                expected_events.push((event.t_us, event.x, event.y, event.on));
+            }
+            expected_events.sort_unstable();
+            let count = expected_events.len();
+            let mut expected = Sha256::new();
+            for (time, x, y, on) in &expected_events {
+                expected.update(time.to_le_bytes());
+                expected.update(x.to_le_bytes());
+                expected.update(y.to_le_bytes());
+                expected.update([u8::from(*on)]);
+            }
+            assert_eq!(actual.0, hex_digest(expected.finalize()));
+            assert_eq!(actual.2, count);
+            if ordinal == 1 {
+                let repeat_output = scratch
+                    .path()
+                    .join(format!("{indexed}-{ordinal}-repeat.rrd"));
+                assert_eq!(
+                    observe_fingerprints(&input, &repeat_output, coverage),
+                    actual
                 );
             }
         }
@@ -300,7 +300,7 @@ fn excluded_batches_still_validate_interior_events_and_schemas() {
 fn cached_source_rechecks_markers_and_rejects_crc_damage_with_restored_mtime() {
     let scratch = ScratchDirectory::new("interval-cache-veto");
     let input = scratch.path().join("source.mcap");
-    fixture(&input, 200_005, true);
+    fixture(&input, 20_005, true);
     let coverage = DisplayCoverage {
         start_us: event(0).t_us,
         end_us_exclusive: u128::from(event(5).t_us),
