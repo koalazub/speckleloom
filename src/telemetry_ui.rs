@@ -421,6 +421,7 @@ mod tests {
                     queue_bytes: Some(0),
                     finalized: false,
                     error: None,
+                    error_category: None,
                     outcome: wire::RecordingOutcome::Unknown,
                     raw_evidence: Default::default(),
                     derived_mcap: Default::default(),

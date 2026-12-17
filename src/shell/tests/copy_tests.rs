@@ -51,6 +51,7 @@ fn recording_file_size_stays_unknown_until_bytes_are_reported() {
                     queue_bytes: None,
                     finalized: false,
                     error: None,
+                    error_category: None,
                     outcome: crate::capture_protocol::wire::RecordingOutcome::Unknown,
                     raw_evidence: Default::default(),
                     derived_mcap: Default::default(),

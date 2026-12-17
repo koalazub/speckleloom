@@ -133,6 +133,7 @@ pub struct BridgeRawEvidenceSnapshot {
     pub blocks_admitted: Option<u64>,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +162,7 @@ pub struct BridgeDerivedMcapSnapshot {
     pub derivation_elapsed_ms: Option<u64>,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
     pub piezo_samples_written: Option<u64>,
 }
 
@@ -174,6 +176,7 @@ pub struct BridgeRecordingSnapshot {
     pub queue_bytes: Option<u64>,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
     pub outcome: BridgeRecordingOutcome,
     pub raw_evidence: BridgeRawEvidenceSnapshot,
     pub derived_mcap: BridgeDerivedMcapSnapshot,
@@ -190,6 +193,7 @@ impl Default for BridgeRecordingSnapshot {
             queue_bytes: None,
             finalized: false,
             error: None,
+            error_category: None,
             outcome: BridgeRecordingOutcome::Unknown,
             raw_evidence: BridgeRawEvidenceSnapshot::default(),
             derived_mcap: BridgeDerivedMcapSnapshot::default(),
@@ -559,6 +563,7 @@ pub enum BridgeDiagnosticKind {
     CameraUnsupported,
     CameraOpenFailure,
     RecordingFailure,
+    RecordingDerivedOutputFailure,
     PreviewFailure,
     VisualizationFailure,
     ReplayFailure,
@@ -1185,6 +1190,7 @@ fn bridge_recording(snapshot: &Snapshot) -> BridgeRecordingSnapshot {
                 queue_bytes: recording.queue_bytes,
                 finalized: recording.finalized,
                 error: recording.error.clone(),
+                error_category: recording.error_category.clone(),
                 outcome: bridge_recording_outcome(recording.outcome),
                 raw_evidence: BridgeRawEvidenceSnapshot {
                     phase: recording.raw_evidence.phase.map(bridge_raw_evidence_phase),
@@ -1194,6 +1200,7 @@ fn bridge_recording(snapshot: &Snapshot) -> BridgeRecordingSnapshot {
                     blocks_admitted: recording.raw_evidence.blocks_admitted,
                     finalized: recording.raw_evidence.finalized,
                     error: recording.raw_evidence.error.clone(),
+                    error_category: recording.raw_evidence.error_category.clone(),
                 },
                 derived_mcap: BridgeDerivedMcapSnapshot {
                     phase: recording.derived_mcap.phase.map(bridge_derived_mcap_phase),
@@ -1209,6 +1216,7 @@ fn bridge_recording(snapshot: &Snapshot) -> BridgeRecordingSnapshot {
                     derivation_elapsed_ms: recording.derived_mcap.derivation_elapsed_ms,
                     finalized: recording.derived_mcap.finalized,
                     error: recording.derived_mcap.error.clone(),
+                    error_category: recording.derived_mcap.error_category.clone(),
                     piezo_samples_written: recording.derived_mcap.piezo_samples_written,
                 },
             }
@@ -1713,6 +1721,9 @@ fn bridge_diagnostic_kind(kind: DiagnosticKind) -> BridgeDiagnosticKind {
         DiagnosticKind::CameraUnsupported => BridgeDiagnosticKind::CameraUnsupported,
         DiagnosticKind::CameraOpenFailure => BridgeDiagnosticKind::CameraOpenFailure,
         DiagnosticKind::RecordingFailure => BridgeDiagnosticKind::RecordingFailure,
+        DiagnosticKind::RecordingDerivedOutputFailure => {
+            BridgeDiagnosticKind::RecordingDerivedOutputFailure
+        }
         DiagnosticKind::PreviewFailure => BridgeDiagnosticKind::PreviewFailure,
         DiagnosticKind::VisualizationFailure => BridgeDiagnosticKind::VisualizationFailure,
         DiagnosticKind::ReplayFailure => BridgeDiagnosticKind::ReplayFailure,
@@ -2050,6 +2061,7 @@ mod tests {
                 queue_bytes: Some(4),
                 finalized: false,
                 error: None,
+                error_category: None,
                 outcome: wire::RecordingOutcome::Unknown,
                 raw_evidence: RawEvidenceDiagnostics::default(),
                 derived_mcap: DerivedMcapDiagnostics {

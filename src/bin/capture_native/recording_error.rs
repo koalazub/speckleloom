@@ -1,0 +1,478 @@
+use std::fmt;
+
+use capture_protocol_core::wire;
+use native_recording::{
+    NativeRecordingError, NativeRecordingFailureKind, NativeRecordingFinalizeError,
+    NativeRecordingStats,
+};
+
+use crate::diagnostic_category::DiagnosticCategory;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordingFailureScope {
+    TrialCritical,
+    DerivedOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordingStartFailureKind {
+    CameraConfiguration,
+    RecordingPhase,
+    Destination,
+    RawEvidence,
+    DerivedStart,
+    CaptureAdmission,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RecordingStartFailure {
+    kind: RecordingStartFailureKind,
+    message: String,
+}
+
+impl RecordingStartFailure {
+    pub(super) fn new(kind: RecordingStartFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn kind(&self) -> RecordingStartFailureKind {
+        self.kind
+    }
+
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(super) fn category(&self) -> DiagnosticCategory {
+        DiagnosticCategory::RecordingStart
+    }
+
+    pub(super) fn scope(&self) -> RecordingFailureScope {
+        RecordingFailureScope::TrialCritical
+    }
+}
+
+impl fmt::Display for RecordingStartFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawFinalizeFailureKind {
+    OperatorAbort,
+    ExecutionAbort,
+    AdmissionFailure,
+    SinkDetached,
+    WriterUnavailable,
+    IncompleteEvidence,
+    FinalizationPanic,
+    PiezoSpool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RawFinalizeFailure {
+    kind: RawFinalizeFailureKind,
+    outcome: wire::RecordingOutcome,
+    message: String,
+}
+
+impl RawFinalizeFailure {
+    pub(super) fn new(
+        kind: RawFinalizeFailureKind,
+        outcome: wire::RecordingOutcome,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            outcome,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn kind(&self) -> RawFinalizeFailureKind {
+        self.kind
+    }
+
+    pub(super) fn outcome(&self) -> wire::RecordingOutcome {
+        self.outcome
+    }
+
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(super) fn category(&self) -> DiagnosticCategory {
+        match self.kind {
+            RawFinalizeFailureKind::OperatorAbort => DiagnosticCategory::RecordingAbort,
+            RawFinalizeFailureKind::ExecutionAbort
+            | RawFinalizeFailureKind::AdmissionFailure
+            | RawFinalizeFailureKind::SinkDetached
+            | RawFinalizeFailureKind::WriterUnavailable
+            | RawFinalizeFailureKind::IncompleteEvidence
+            | RawFinalizeFailureKind::FinalizationPanic
+            | RawFinalizeFailureKind::PiezoSpool => DiagnosticCategory::RecordingRawFinalize,
+        }
+    }
+
+    pub(super) fn scope(&self) -> RecordingFailureScope {
+        RecordingFailureScope::TrialCritical
+    }
+}
+
+impl fmt::Display for RawFinalizeFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::ops::Deref for RawFinalizeFailure {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+
+impl PartialEq<&str> for RawFinalizeFailure {
+    fn eq(&self, other: &&str) -> bool {
+        self.message == *other
+    }
+}
+
+impl PartialEq<str> for RawFinalizeFailure {
+    fn eq(&self, other: &str) -> bool {
+        self.message == other
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NativeFinalizeFailureKind {
+    Incomplete,
+    Failed,
+    FinalizationFailed,
+    WriterPanicked,
+    WriterHandleMissing,
+}
+
+impl NativeFinalizeFailureKind {
+    fn from_error(error: &NativeRecordingFinalizeError) -> Self {
+        match error {
+            NativeRecordingFinalizeError::Incomplete { .. } => Self::Incomplete,
+            NativeRecordingFinalizeError::Failed { .. } => Self::Failed,
+            NativeRecordingFinalizeError::FinalizationFailed { .. } => Self::FinalizationFailed,
+            NativeRecordingFinalizeError::WriterPanicked => Self::WriterPanicked,
+            NativeRecordingFinalizeError::WriterHandleMissing => Self::WriterHandleMissing,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DerivedOutputFailureKind {
+    Start,
+    Submit,
+    AdmissionOverflow,
+    QueueOverflow,
+    Finalize,
+    Recovery,
+    PiezoSpool,
+    DerivedStop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DerivedOutputFailure {
+    kind: DerivedOutputFailureKind,
+    native_failure_kind: Option<NativeRecordingFailureKind>,
+    finalize_failure_kind: Option<NativeFinalizeFailureKind>,
+    message: String,
+}
+
+impl DerivedOutputFailure {
+    pub(super) fn new(kind: DerivedOutputFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            native_failure_kind: None,
+            finalize_failure_kind: None,
+            message: message.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn admission(message: impl Into<String>) -> Self {
+        Self {
+            kind: DerivedOutputFailureKind::AdmissionOverflow,
+            native_failure_kind: Some(NativeRecordingFailureKind::Admission),
+            finalize_failure_kind: None,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn other(message: impl Into<String>) -> Self {
+        Self::new(DerivedOutputFailureKind::Recovery, message)
+    }
+
+    pub(super) fn submit(message: impl Into<String>) -> Self {
+        Self::new(DerivedOutputFailureKind::Submit, message)
+    }
+
+    pub(super) fn finish(message: impl Into<String>) -> Self {
+        Self::new(DerivedOutputFailureKind::Finalize, message)
+    }
+
+    pub(super) fn recovery(message: impl Into<String>) -> Self {
+        Self::new(DerivedOutputFailureKind::Recovery, message)
+    }
+
+    pub(super) fn piezo_spool(message: impl Into<String>) -> Self {
+        Self::new(DerivedOutputFailureKind::PiezoSpool, message)
+    }
+
+    pub(super) fn from_native_error(error: &NativeRecordingError, message: impl Into<String>) -> Self {
+        let kind = match error.kind() {
+            NativeRecordingFailureKind::Admission => DerivedOutputFailureKind::AdmissionOverflow,
+            NativeRecordingFailureKind::Other => DerivedOutputFailureKind::Submit,
+        };
+        Self {
+            kind,
+            native_failure_kind: Some(error.kind()),
+            finalize_failure_kind: None,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn from_native_start(error: &NativeRecordingError, message: impl Into<String>) -> Self {
+        Self {
+            kind: DerivedOutputFailureKind::Start,
+            native_failure_kind: Some(error.kind()),
+            finalize_failure_kind: None,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn from_native_snapshot(snapshot: &NativeRecordingStats) -> Self {
+        let message = snapshot
+            .error
+            .clone()
+            .unwrap_or_else(|| "native MCAP writer failed".into());
+        Self {
+            kind: DerivedOutputFailureKind::Finalize,
+            native_failure_kind: snapshot.failure_kind,
+            finalize_failure_kind: None,
+            message,
+        }
+    }
+
+    pub(super) fn from_finalize_error(
+        error: &NativeRecordingFinalizeError,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind: DerivedOutputFailureKind::Finalize,
+            native_failure_kind: None,
+            finalize_failure_kind: Some(NativeFinalizeFailureKind::from_error(error)),
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn with_message(&self, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn kind(&self) -> DerivedOutputFailureKind {
+        self.kind
+    }
+
+    pub(super) fn native_failure_kind(&self) -> Option<NativeRecordingFailureKind> {
+        self.native_failure_kind
+    }
+
+    pub(super) fn finalize_failure_kind(&self) -> Option<NativeFinalizeFailureKind> {
+        self.finalize_failure_kind
+    }
+
+    pub(super) fn is_admission(&self) -> bool {
+        self.native_failure_kind == Some(NativeRecordingFailureKind::Admission)
+    }
+
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(super) fn category(&self) -> DiagnosticCategory {
+        match self.kind {
+            DerivedOutputFailureKind::Start => DiagnosticCategory::RecordingStart,
+            DerivedOutputFailureKind::Submit => DiagnosticCategory::RecordingSubmit,
+            DerivedOutputFailureKind::AdmissionOverflow
+            | DerivedOutputFailureKind::QueueOverflow => DiagnosticCategory::RecordingOverflow,
+            DerivedOutputFailureKind::Finalize => DiagnosticCategory::RecordingFinish,
+            DerivedOutputFailureKind::Recovery => DiagnosticCategory::RecordingDerivedOutput,
+            DerivedOutputFailureKind::PiezoSpool => DiagnosticCategory::PiezoSpool,
+            DerivedOutputFailureKind::DerivedStop => DiagnosticCategory::RecordingDerivedStop,
+        }
+    }
+
+    pub(super) fn scope(&self) -> RecordingFailureScope {
+        RecordingFailureScope::DerivedOnly
+    }
+}
+
+impl fmt::Display for DerivedOutputFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CameraTerminalFailureKind {
+    Open,
+    Read,
+    Decode,
+    Configuration,
+    Geometry,
+    State,
+}
+
+impl CameraTerminalFailureKind {
+    pub(super) fn from_category(category: &DiagnosticCategory) -> Self {
+        match category {
+            DiagnosticCategory::CameraUnavailable
+            | DiagnosticCategory::CameraBusy
+            | DiagnosticCategory::CameraPermission
+            | DiagnosticCategory::CameraOpen
+            | DiagnosticCategory::CameraReopen => Self::Open,
+            DiagnosticCategory::CameraRead => Self::Read,
+            DiagnosticCategory::CameraDecode => Self::Decode,
+            DiagnosticCategory::CameraConfiguration => Self::Configuration,
+            _ => Self::State,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CameraTerminalFailure {
+    kind: CameraTerminalFailureKind,
+    category: DiagnosticCategory,
+    message: String,
+}
+
+impl CameraTerminalFailure {
+    pub(super) fn new(
+        kind: CameraTerminalFailureKind,
+        category: DiagnosticCategory,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            category,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn categorized(category: DiagnosticCategory, message: impl Into<String>) -> Self {
+        let kind = CameraTerminalFailureKind::from_category(&category);
+        Self::new(kind, category, message)
+    }
+
+    pub(super) fn state(message: impl Into<String>) -> Self {
+        Self::new(
+            CameraTerminalFailureKind::State,
+            DiagnosticCategory::NativeWorker,
+            message,
+        )
+    }
+
+    pub(super) fn kind(&self) -> CameraTerminalFailureKind {
+        self.kind
+    }
+
+    pub(super) fn category(&self) -> DiagnosticCategory {
+        self.category.clone()
+    }
+
+    pub(super) fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub(super) fn scope(&self) -> RecordingFailureScope {
+        RecordingFailureScope::TrialCritical
+    }
+}
+
+impl fmt::Display for CameraTerminalFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RecordingLifecycleError {
+    StartRejected(RecordingStartFailure),
+    RawFinalize(RawFinalizeFailure),
+    DerivedOutput(DerivedOutputFailure),
+    CameraTerminal(CameraTerminalFailure),
+}
+
+impl RecordingLifecycleError {
+    pub(super) fn category(&self) -> DiagnosticCategory {
+        match self {
+            Self::StartRejected(failure) => failure.category(),
+            Self::RawFinalize(failure) => failure.category(),
+            Self::DerivedOutput(failure) => failure.category(),
+            Self::CameraTerminal(failure) => failure.category(),
+        }
+    }
+
+    pub(super) fn scope(&self) -> RecordingFailureScope {
+        match self {
+            Self::StartRejected(failure) => failure.scope(),
+            Self::RawFinalize(failure) => failure.scope(),
+            Self::DerivedOutput(failure) => failure.scope(),
+            Self::CameraTerminal(failure) => failure.scope(),
+        }
+    }
+
+    pub(super) fn message(&self) -> &str {
+        match self {
+            Self::StartRejected(failure) => failure.message(),
+            Self::RawFinalize(failure) => failure.message(),
+            Self::DerivedOutput(failure) => failure.message(),
+            Self::CameraTerminal(failure) => failure.message(),
+        }
+    }
+}
+
+impl fmt::Display for RecordingLifecycleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl From<DerivedOutputFailure> for RecordingLifecycleError {
+    fn from(failure: DerivedOutputFailure) -> Self {
+        Self::DerivedOutput(failure)
+    }
+}
+
+impl From<RawFinalizeFailure> for RecordingLifecycleError {
+    fn from(failure: RawFinalizeFailure) -> Self {
+        Self::RawFinalize(failure)
+    }
+}
+
+impl From<RecordingStartFailure> for RecordingLifecycleError {
+    fn from(failure: RecordingStartFailure) -> Self {
+        Self::StartRejected(failure)
+    }
+}
+
+impl From<CameraTerminalFailure> for RecordingLifecycleError {
+    fn from(failure: CameraTerminalFailure) -> Self {
+        Self::CameraTerminal(failure)
+    }
+}

@@ -7,22 +7,40 @@ use native_camera::{
 };
 use native_stream_types::NativeDeviceInfo;
 
+use super::recording_error::CameraTerminalFailure;
+
 #[derive(Debug)]
 pub(super) enum NativeWorkerFailure {
     CameraOpen(CameraOpenError),
-    Categorized {
-        category: DiagnosticCategory,
-        message: String,
-    },
-    Other(String),
+    Terminal(CameraTerminalFailure),
 }
 
 impl NativeWorkerFailure {
+    pub(super) fn state(message: impl Into<String>) -> Self {
+        Self::Terminal(CameraTerminalFailure::state(message))
+    }
+
+    pub(super) fn categorized(
+        category: DiagnosticCategory,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Terminal(CameraTerminalFailure::categorized(category, message))
+    }
+
+    pub(super) fn terminal_failure(&self) -> CameraTerminalFailure {
+        match self {
+            Self::CameraOpen(error) => CameraTerminalFailure::categorized(
+                camera_open_category(error.kind()),
+                format!("could not open camera: {error}"),
+            ),
+            Self::Terminal(failure) => failure.clone(),
+        }
+    }
+
     pub(super) fn category(&self) -> DiagnosticCategory {
         match self {
             Self::CameraOpen(error) => camera_open_category(error.kind()),
-            Self::Categorized { category, .. } => category.clone(),
-            Self::Other(_) => DiagnosticCategory::NativeWorker,
+            Self::Terminal(failure) => failure.category(),
         }
     }
 }
@@ -42,22 +60,20 @@ impl std::fmt::Display for NativeWorkerFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::CameraOpen(error) => write!(formatter, "could not open camera: {error}"),
-            Self::Categorized { message, .. } | Self::Other(message) => {
-                formatter.write_str(message)
-            }
+            Self::Terminal(failure) => formatter.write_str(failure.message()),
         }
     }
 }
 
 impl From<String> for NativeWorkerFailure {
     fn from(error: String) -> Self {
-        Self::Other(error)
+        Self::state(error)
     }
 }
 
 impl From<&str> for NativeWorkerFailure {
     fn from(error: &str) -> Self {
-        Self::Other(error.to_owned())
+        Self::state(error)
     }
 }
 

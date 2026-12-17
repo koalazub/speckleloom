@@ -21,11 +21,15 @@ use super::{
         stop_raw_recording,
     },
     recorder_queue::{RecorderInput, RecorderItem, RecorderQueue},
+    recording_error::{
+        DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
+        RecordingStartFailure, RecordingStartFailureKind,
+    },
     runtime::RecordingRuntime,
     state::{
-        DerivedMcapFailure, DerivedMcapPhase, DerivedMcapStats, RawTrialPhase, RawTrialState,
-        RecordingStats, StreamStats, copy_recording_progress, publish_recording_failure,
-        raw_trial_snapshot, recording_finish, recording_raw_phase, update_recording_stats,
+        DerivedMcapPhase, DerivedMcapStats, RawTrialPhase, RawTrialState, RecordingStats,
+        StreamStats, copy_recording_progress, publish_recording_failure, raw_trial_snapshot,
+        recording_finish, recording_raw_phase, update_recording_stats,
     },
 };
 
@@ -34,58 +38,69 @@ pub(super) fn finish_recording(
     stats: &Arc<Mutex<StreamStats>>,
     queue: &Arc<RecorderQueue>,
     bus: &Arc<OutputBus>,
-    prior_error: Option<String>,
+    prior_failure: Option<DerivedOutputFailure>,
 ) {
     let Some(mut active) = recorder.take() else {
         return;
     };
-    let (raw_state, raw_outcome, raw_error) = raw_trial_snapshot(stats);
+    let (raw_state, raw_outcome, raw_failure) = raw_trial_snapshot(stats);
+    let raw_error = raw_failure.as_ref().map(|failure| failure.message().to_owned());
+    let prior_message = prior_failure.as_ref().map(DerivedOutputFailure::message);
     let mark_incomplete = match raw_state {
-        RawTrialPhase::Absent => prior_error.clone(),
-        RawTrialPhase::Active | RawTrialPhase::Complete => prior_error
-            .as_ref()
+        RawTrialPhase::Absent => prior_message.map(str::to_owned),
+        RawTrialPhase::Active | RawTrialPhase::Complete => prior_message
             .map(|error| format!("derived event MCAP incomplete: {error}")),
-        RawTrialPhase::Incomplete => raw_error.clone().or_else(|| prior_error.clone()),
+        RawTrialPhase::Incomplete => raw_error
+            .clone()
+            .or_else(|| prior_message.map(str::to_owned)),
     };
     if let Some(reason) = mark_incomplete {
         active.mark_incomplete(reason);
     }
     if raw_state == RawTrialPhase::Absent {
         update_recording_stats(stats, bus, |recording| {
-            recording.derived.phase = if prior_error.is_some() {
+            recording.derived.phase = if prior_failure.is_some() {
                 DerivedMcapPhase::Failed {
                     outcome: wire::RecordingOutcome::FailedIncomplete,
                 }
             } else {
                 DerivedMcapPhase::Finalizing
             };
-            if let Some(error) = &prior_error {
-                recording.error = Some(error.clone());
+            if let Some(failure) = &prior_failure {
+                recording.failure = Some(RecordingLifecycleError::DerivedOutput(failure.clone()));
             }
         });
     }
     let finalization = active.finalize();
     queue.release_recording_start();
     let final_stats = finalization.stats;
-    let finalize_error = finalization.result.err().map(|error| error.to_string());
+    let finalize_failure = finalization
+        .result
+        .err()
+        .map(|error| DerivedOutputFailure::from_finalize_error(&error, error.to_string()));
     let finish = recording_finish(
         raw_state,
         raw_outcome,
-        raw_error.as_deref(),
-        prior_error.as_deref(),
-        finalize_error.as_deref(),
+        raw_failure.as_ref(),
+        prior_failure.as_ref(),
+        finalize_failure.as_ref(),
     );
     let recovering = raw_state == RawTrialPhase::Complete && finish.derived_failure();
     update_recording_stats(stats, bus, |recording| {
         recording.derived.live_progress(&final_stats);
         if !recovering {
             finish.apply(recording);
+        } else if let Some(failure) = recording.derived.failure.clone() {
+            recording.failure = Some(RecordingLifecycleError::DerivedOutput(failure));
         }
     });
     if let Some(message) = finish.failure_report() {
-        let (message, report) = queue.latch_failure(message.to_owned());
+        let (message, report) = queue.latch_failure(message);
         if report {
-            publish_recording_failure(bus, DiagnosticCategory::RecordingFinish, &message);
+            let category = finish
+                .failure_category()
+                .unwrap_or(DiagnosticCategory::RecordingFinish);
+            publish_recording_failure(bus, category, &message);
         }
     }
     if finish.derived_failure() {
@@ -146,7 +161,7 @@ fn transition_piezo_spool(
     stats: &Arc<Mutex<StreamStats>>,
     queue: &RecorderQueue,
     bus: &OutputBus,
-) -> Option<String> {
+) -> Option<DerivedOutputFailure> {
     match raw_spool_transition(stats) {
         RawSpoolTransition::KeepOpen => None,
         RawSpoolTransition::Discard => {
@@ -162,7 +177,7 @@ fn transition_piezo_spool(
 fn record_piezo_spool_failure(
     message: String,
     spool: &mut Option<PiezoSpoolWriter>,
-    spool_failure: &mut Option<String>,
+    spool_failure: &mut Option<DerivedOutputFailure>,
     derived_suspended: &mut bool,
     stats: &Arc<Mutex<StreamStats>>,
     queue: &RecorderQueue,
@@ -172,17 +187,16 @@ fn record_piezo_spool_failure(
         spool.preserve();
     }
     let raw_phase = recording_raw_phase(stats);
-    *spool_failure = Some(message.clone());
+    let failure = DerivedOutputFailure::piezo_spool(message.clone());
+    *spool_failure = Some(failure.clone());
     match raw_phase {
         RawTrialPhase::Active => {
             *derived_suspended = true;
             queue.request_raw_fatal_failure(message.clone());
             update_recording_stats(stats, bus, |recording| {
-                recording
-                    .derived
-                    .live_unavailable(DerivedMcapFailure::other(message.clone()));
+                recording.note_derived_failure(failure.clone());
             });
-            publish_recording_failure(bus, DiagnosticCategory::PiezoSpool, &message);
+            publish_recording_failure(bus, failure.category(), &message);
         }
         RawTrialPhase::Complete => {
             *derived_suspended = true;
@@ -190,25 +204,30 @@ fn record_piezo_spool_failure(
                 let mut stats = stats
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                stats.recording.raw.fail_finalization(message.clone());
+                stats.recording.raw.fail_finalization(RawFinalizeFailure::new(
+                    RawFinalizeFailureKind::PiezoSpool,
+                    wire::RecordingOutcome::FailedIncomplete,
+                    message.clone(),
+                ));
             }
             update_recording_stats(stats, bus, |recording| {
-                recording
-                    .derived
-                    .live_unavailable(DerivedMcapFailure::other(message.clone()));
+                recording.note_derived_failure(failure.clone());
             });
             let (_, report) = queue.latch_failure(message.clone());
             if report {
-                publish_recording_failure(bus, DiagnosticCategory::PiezoSpool, &message);
+                publish_recording_failure(bus, failure.category(), &message);
             }
         }
         RawTrialPhase::Absent | RawTrialPhase::Incomplete => {
             let (retained, report) = queue.latch_failure(message);
+            let retained_failure = failure.with_message(retained.clone());
             update_recording_stats(stats, bus, |recording| {
-                recording.error = Some(retained.clone());
+                recording.failure = Some(RecordingLifecycleError::DerivedOutput(
+                    retained_failure.clone(),
+                ));
             });
             if report {
-                publish_recording_failure(bus, DiagnosticCategory::PiezoSpool, &retained);
+                publish_recording_failure(bus, failure.category(), &retained);
             }
         }
     }
@@ -219,23 +238,33 @@ fn finish_piezo_spool(
     stats: &Arc<Mutex<StreamStats>>,
     queue: &RecorderQueue,
     bus: &OutputBus,
-) -> Option<String> {
+) -> Option<DerivedOutputFailure> {
     let finished = spool.take()?;
     match finished.finish() {
         Ok(()) => None,
         Err(error) => {
-            let (message, report) = queue.latch_failure(error);
+            let failure = DerivedOutputFailure::piezo_spool(error);
+            let (message, report) = queue.latch_failure(failure.message().to_owned());
+            let failure = failure.with_message(message.clone());
             update_recording_stats(stats, bus, |recording| {
-                recording
-                    .derived
-                    .live_unavailable(DerivedMcapFailure::other(message.clone()));
+                recording.note_derived_failure(failure.clone());
             });
             if report {
-                publish_recording_failure(bus, DiagnosticCategory::PiezoSpool, &message);
+                publish_recording_failure(bus, failure.category(), &message);
             }
-            Some(message)
+            Some(failure)
         }
     }
+}
+
+fn queue_stop_failure(
+    queue: &RecorderQueue,
+    spool_failure: &Option<DerivedOutputFailure>,
+) -> Option<DerivedOutputFailure> {
+    queue
+        .admission_failure()
+        .map(|message| DerivedOutputFailure::finish(message))
+        .or_else(|| spool_failure.clone())
 }
 
 pub(super) fn recorder_worker(
@@ -248,7 +277,7 @@ pub(super) fn recorder_worker(
     let mut derived_suspended = false;
     let mut piezo_spool: Option<PiezoSpoolWriter> = None;
     let mut raw_piezo_epoch: Option<NativeRawRecordingEpoch> = None;
-    let mut spool_failure: Option<String> = None;
+    let mut spool_failure: Option<DerivedOutputFailure> = None;
     while let Some(item) = queue.wait_pop() {
         match item {
             RecorderItem::WriterStatus => {
@@ -257,10 +286,7 @@ pub(super) fn recorder_worker(
                 };
                 let snapshot = active.stats();
                 if snapshot.phase == NativeRecordingPhase::Failed {
-                    let message = snapshot
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "native MCAP writer failed".into());
+                    let failure = DerivedOutputFailure::from_native_snapshot(&snapshot);
                     update_recording_stats(&stats, &bus, |recording| {
                         copy_recording_progress(recording, &snapshot);
                     });
@@ -270,12 +296,11 @@ pub(super) fn recorder_worker(
                     );
                     if raw_active {
                         derived_suspended = true;
-                        let failure = DerivedMcapFailure::from_native_snapshot(&snapshot);
                         update_recording_stats(&stats, &bus, |recording| {
-                            recording.derived.live_unavailable(failure);
+                            recording.note_derived_failure(failure.clone());
                         });
                     } else {
-                        finish_recording(&mut recorder, &stats, &queue, &bus, Some(message));
+                        finish_recording(&mut recorder, &stats, &queue, &bus, Some(failure));
                     }
                 } else {
                     update_recording_stats(&stats, &bus, |recording| {
@@ -308,12 +333,12 @@ pub(super) fn recorder_worker(
                     match PiezoSpoolWriter::open(&path) {
                         Ok(spool) => piezo_spool = Some(spool),
                         Err(error) => {
-                            let failure = DerivedMcapFailure::other(error.clone());
+                            let failure = DerivedOutputFailure::piezo_spool(error.clone());
                             update_recording_stats(&stats, &bus, |recording| {
-                                recording.derived.live_unavailable(failure);
+                                recording.note_derived_failure(failure.clone());
                             });
                             derived_suspended = true;
-                            spool_failure = Some(error.clone());
+                            spool_failure = Some(failure);
                             queue.request_raw_fatal_failure(error);
                             remove_piezo_spool(&path);
                             drop(configuration);
@@ -334,7 +359,7 @@ pub(super) fn recorder_worker(
                         path: Some(path.to_string_lossy().into_owned()),
                         ..DerivedMcapStats::default()
                     };
-                    recording.error = None;
+                    recording.clear_failure();
                 });
                 let status_queue = Arc::clone(&queue);
                 let external_reserve = queue.external_reserve_bytes(&info);
@@ -356,20 +381,28 @@ pub(super) fn recorder_worker(
                     Err(error) => {
                         let start_message = format!("could not start native recording: {error}");
                         let failure =
-                            DerivedMcapFailure::from_native_error(&error, start_message.clone());
+                            DerivedOutputFailure::from_native_start(&error, start_message.clone());
                         let (message, report) = if raw_active {
                             (start_message, false)
                         } else {
                             queue.latch_failure(start_message)
                         };
+                        let failure = if raw_active {
+                            failure
+                        } else {
+                            failure.with_message(message.clone())
+                        };
                         update_recording_stats(&stats, &bus, |recording| {
                             if raw_active {
-                                recording.derived.live_unavailable(failure);
+                                recording.note_derived_failure(failure.clone());
                             } else {
                                 recording.derived.phase = DerivedMcapPhase::Failed {
                                     outcome: wire::RecordingOutcome::AbortedIncomplete,
                                 };
-                                recording.error = Some(message.clone());
+                                recording.derived.failure = Some(failure.clone());
+                                recording.failure = Some(RecordingLifecycleError::DerivedOutput(
+                                    failure.clone(),
+                                ));
                             }
                         });
                         if raw_active {
@@ -379,11 +412,7 @@ pub(super) fn recorder_worker(
                                 spool.discard();
                             }
                             if report {
-                                publish_recording_failure(
-                                    &bus,
-                                    DiagnosticCategory::RecordingStart,
-                                    &message,
-                                );
+                                publish_recording_failure(&bus, failure.category(), &message);
                             }
                         }
                     }
@@ -408,31 +437,32 @@ pub(super) fn recorder_worker(
                             );
                             if raw_active {
                                 derived_suspended = true;
-                                let failure = DerivedMcapFailure::from_native_error(
+                                let failure = DerivedOutputFailure::from_native_error(
                                     &error,
                                     error.to_string(),
                                 );
                                 update_recording_stats(&stats, &bus, |recording| {
-                                    recording.derived.live_unavailable(failure);
+                                    recording.note_derived_failure(failure.clone());
                                 });
                             } else {
+                                let failure =
+                                    DerivedOutputFailure::from_native_error(&error, error.to_string());
                                 let (message, report) = queue.latch_failure(error.to_string());
+                                let failure = failure.with_message(message.clone());
                                 update_recording_stats(&stats, &bus, |recording| {
-                                    recording.error = Some(message.clone());
+                                    recording.failure = Some(RecordingLifecycleError::DerivedOutput(
+                                        failure.clone(),
+                                    ));
                                 });
                                 if report {
-                                    publish_recording_failure(
-                                        &bus,
-                                        DiagnosticCategory::RecordingSubmit,
-                                        &message,
-                                    );
+                                    publish_recording_failure(&bus, failure.category(), &message);
                                 }
                                 finish_recording(
                                     &mut recorder,
                                     &stats,
                                     &queue,
                                     &bus,
-                                    Some(message.clone()),
+                                    Some(failure),
                                 );
                             }
                         }
@@ -470,28 +500,29 @@ pub(super) fn recorder_worker(
                         if raw_active {
                             derived_suspended = true;
                             let failure =
-                                DerivedMcapFailure::from_native_error(&error, error.to_string());
+                                DerivedOutputFailure::from_native_error(&error, error.to_string());
                             update_recording_stats(&stats, &bus, |recording| {
-                                recording.derived.live_unavailable(failure);
+                                recording.note_derived_failure(failure.clone());
                             });
                         } else {
+                            let failure =
+                                DerivedOutputFailure::from_native_error(&error, error.to_string());
                             let (message, report) = queue.latch_failure(error.to_string());
+                            let failure = failure.with_message(message.clone());
                             update_recording_stats(&stats, &bus, |recording| {
-                                recording.error = Some(message.clone());
+                                recording.failure = Some(RecordingLifecycleError::DerivedOutput(
+                                    failure.clone(),
+                                ));
                             });
                             if report {
-                                publish_recording_failure(
-                                    &bus,
-                                    DiagnosticCategory::RecordingSubmit,
-                                    &message,
-                                );
+                                publish_recording_failure(&bus, failure.category(), &message);
                             }
                             finish_recording(
                                 &mut recorder,
                                 &stats,
                                 &queue,
                                 &bus,
-                                Some(message.clone()),
+                                Some(failure),
                             );
                         }
                     }
@@ -563,28 +594,29 @@ pub(super) fn recorder_worker(
                         if raw_active {
                             derived_suspended = true;
                             let failure =
-                                DerivedMcapFailure::from_native_error(&error, error.to_string());
+                                DerivedOutputFailure::from_native_error(&error, error.to_string());
                             update_recording_stats(&stats, &bus, |recording| {
-                                recording.derived.live_unavailable(failure);
+                                recording.note_derived_failure(failure.clone());
                             });
                         } else {
+                            let failure =
+                                DerivedOutputFailure::from_native_error(&error, error.to_string());
                             let (message, report) = queue.latch_failure(error.to_string());
+                            let failure = failure.with_message(message.clone());
                             update_recording_stats(&stats, &bus, |recording| {
-                                recording.error = Some(message.clone());
+                                recording.failure = Some(RecordingLifecycleError::DerivedOutput(
+                                    failure.clone(),
+                                ));
                             });
                             if report {
-                                publish_recording_failure(
-                                    &bus,
-                                    DiagnosticCategory::RecordingSubmit,
-                                    &message,
-                                );
+                                publish_recording_failure(&bus, failure.category(), &message);
                             }
                             finish_recording(
                                 &mut recorder,
                                 &stats,
                                 &queue,
                                 &bus,
-                                Some(message.clone()),
+                                Some(failure),
                             );
                         }
                     }
@@ -625,8 +657,8 @@ pub(super) fn recorder_worker(
                     queue.complete_control_operation();
                     continue;
                 }
-                let prior_error = queue.admission_failure().or_else(|| spool_failure.clone());
-                finish_recording(&mut recorder, &stats, &queue, &bus, prior_error);
+                let prior_failure = queue_stop_failure(&queue, &spool_failure);
+                finish_recording(&mut recorder, &stats, &queue, &bus, prior_failure);
                 queue.complete_control_operation();
             }
             RecorderItem::Input(RecorderInput::Abort(error)) => {
@@ -637,20 +669,32 @@ pub(super) fn recorder_worker(
                 }
                 if recorder.is_none() {
                     if recording_raw_phase(&stats) == RawTrialPhase::Incomplete {
+                        let category = stats
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .recording
+                            .raw
+                            .failure()
+                            .map(|failure| failure.category());
                         let (message, _) = queue.latch_failure(error);
                         publish_recording_failure(
                             &bus,
-                            DiagnosticCategory::RecordingAbort,
+                            category.unwrap_or(DiagnosticCategory::RecordingAbort),
                             &message,
                         );
                     }
                     cleanup_irrecoverable_piezo_spool(&stats);
                 } else {
-                    let prior_error = Some(match spool_failure.take() {
-                        Some(spool_error) => format!("{error}; {spool_error}"),
-                        None => error,
+                    let failure = DerivedOutputFailure::finish(error);
+                    let prior_failure = Some(match spool_failure.take() {
+                        Some(spool_error) => failure.with_message(format!(
+                            "{}; {}",
+                            failure.message(),
+                            spool_error.message()
+                        )),
+                        None => failure,
                     });
-                    finish_recording(&mut recorder, &stats, &queue, &bus, prior_error);
+                    finish_recording(&mut recorder, &stats, &queue, &bus, prior_failure);
                 }
                 queue.complete_control_operation();
             }
@@ -674,8 +718,8 @@ pub(super) fn recorder_worker(
                         cleanup_irrecoverable_piezo_spool(&stats);
                     }
                 } else {
-                    let prior_error = queue.admission_failure().or_else(|| spool_failure.clone());
-                    finish_recording(&mut recorder, &stats, &queue, &bus, prior_error);
+                    let prior_failure = queue_stop_failure(&queue, &spool_failure);
+                    finish_recording(&mut recorder, &stats, &queue, &bus, prior_failure);
                 }
                 queue.complete_control_operation();
                 break;
@@ -686,13 +730,16 @@ pub(super) fn recorder_worker(
         spool_failure = Some(spool_error);
     }
     if recorder.is_some() {
-        let prior_error = Some(match spool_failure.take() {
-            Some(spool_error) => {
-                format!("recording worker stopped before an explicit stop; {spool_error}")
-            }
-            None => "recording worker stopped before an explicit stop".into(),
+        let prior_failure = Some(match spool_failure.take() {
+            Some(spool_error) => DerivedOutputFailure::finish(format!(
+                "recording worker stopped before an explicit stop; {}",
+                spool_error.message()
+            )),
+            None => DerivedOutputFailure::finish(
+                "recording worker stopped before an explicit stop",
+            ),
         });
-        finish_recording(&mut recorder, &stats, &queue, &bus, prior_error);
+        finish_recording(&mut recorder, &stats, &queue, &bus, prior_failure);
     }
 }
 
@@ -702,7 +749,7 @@ pub(super) fn reject_recording_start(
     bus: &OutputBus,
     path: &Path,
     recording_requested: bool,
-    message: &str,
+    failure: &RecordingStartFailure,
 ) -> Result<(), String> {
     let pending_control = queue.has_pending_control_operations();
     {
@@ -716,17 +763,20 @@ pub(super) fn reject_recording_start(
                 wire::RecordingPhase::Idle | wire::RecordingPhase::Completed
             )
         {
-            stats.recording = RecordingStats {
+            let bounded = failure.message().chars().take(512).collect::<String>();
+            let bounded_failure = RecordingStartFailure::new(failure.kind(), bounded);
+            let mut rejected = RecordingStats {
                 path: Some(path.to_string_lossy().into_owned()),
-                error: Some(message.chars().take(512).collect()),
                 ..RecordingStats::default()
             };
+            rejected.record_start_rejection(bounded_failure);
+            stats.recording = rejected;
         }
     }
     bus.force_diagnostics();
     let packet = super::output::error_packet(
-        DiagnosticCategory::RecordingStart,
-        &message.chars().take(512).collect::<String>(),
+        failure.category(),
+        &failure.message().chars().take(512).collect::<String>(),
     )?;
     bus.publish_critical(packet)
 }
@@ -757,7 +807,11 @@ pub(super) struct RecordingStart<'a> {
 
 impl RecordingStart<'_> {
     #[cfg(test)]
-    pub(super) fn submit(self, path: &Path, requested_accumulation: u32) -> Result<(), String> {
+    pub(super) fn submit(
+        self,
+        path: &Path,
+        requested_accumulation: u32,
+    ) -> Result<(), RecordingStartFailure> {
         self.submit_with_context(
             path,
             requested_accumulation,
@@ -770,7 +824,7 @@ impl RecordingStart<'_> {
         path: &Path,
         requested_accumulation: u32,
         context: &recording_context::RecordingContext,
-    ) -> Result<(), String> {
+    ) -> Result<(), RecordingStartFailure> {
         let admission = (|| {
             let phase = self
                 .stats
@@ -784,29 +838,43 @@ impl RecordingStart<'_> {
                 self.queue.has_pending_control_operations(),
                 phase,
             ) {
-                return Err(reason.to_owned());
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::RecordingPhase,
+                    reason,
+                ));
             }
             if self.recording.raw_is_finalizing() {
-                return Err(
-                    "raw EVT3 evidence from the previous recording is still finalizing".into(),
-                );
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::RecordingPhase,
+                    "raw EVT3 evidence from the previous recording is still finalizing",
+                ));
             }
             if self.recording.raw_is_active() {
-                return Err("a raw EVT3 trial recording is already active".into());
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::RecordingPhase,
+                    "a raw EVT3 trial recording is already active",
+                ));
             }
             if let Some(error) = self.queue.admission_failure() {
-                return Err(format!(
-                    "recording is locked after a failed derived event MCAP: {error}"
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::CaptureAdmission,
+                    format!("recording is locked after a failed derived event MCAP: {error}"),
                 ));
             }
             if requested_accumulation > native_preview::MAX_ACCUMULATION_MS {
-                return Err("requested preview accumulation exceeds 10000 ms".into());
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::CaptureAdmission,
+                    "requested preview accumulation exceeds 10000 ms",
+                ));
             }
             if self.pending_display
                 && requested_accumulation > 0
                 && requested_accumulation != self.preview_settings.accumulation_ms
             {
-                return Err("wait for the outstanding display settings before changing the recording preview window".into());
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::CameraConfiguration,
+                    "wait for the outstanding display settings before changing the recording preview window",
+                ));
             }
             let mut configuration = self.configuration.clone();
             if requested_accumulation > 0
@@ -822,33 +890,52 @@ impl RecordingStart<'_> {
                 self.requires_reopen,
                 context,
                 self.hot_pixel,
-            )?;
+            )
+            .map_err(|error| {
+                RecordingStartFailure::new(RecordingStartFailureKind::CameraConfiguration, error)
+            })?;
             #[allow(clippy::infallible_destructuring_match)]
             let camera = match self.camera {
                 RecordingCamera::Connected(camera) => camera,
                 #[cfg(test)]
                 RecordingCamera::Unavailable => {
-                    return Err("raw EVT3 evidence requires an open camera connection".to_owned());
+                    return Err(RecordingStartFailure::new(
+                        RecordingStartFailureKind::RawEvidence,
+                        "raw EVT3 evidence requires an open camera connection",
+                    ));
                 }
             };
-            recording_destination_available(path)?;
+            recording_destination_available(path).map_err(|error| {
+                RecordingStartFailure::new(RecordingStartFailureKind::Destination, error)
+            })?;
             let prepared = RawRecordingPreparation::prepare(RawRecordingRequest {
                 recording_path: path,
                 info: self.info,
                 model: camera.model(),
                 configuration: &snapshot,
             })
-            .map_err(|error| format!("could not prepare raw EVT3 evidence: {error}"))?;
-            let reservation = camera
-                .reserve_raw_recording()
-                .map_err(|error| format!("could not reserve the raw EVT3 block sink: {error}"))?;
+            .map_err(|error| {
+                RecordingStartFailure::new(
+                    RecordingStartFailureKind::RawEvidence,
+                    format!("could not prepare raw EVT3 evidence: {error}"),
+                )
+            })?;
+            let reservation = camera.reserve_raw_recording().map_err(|error| {
+                RecordingStartFailure::new(
+                    RecordingStartFailureKind::RawEvidence,
+                    format!("could not reserve the raw EVT3 block sink: {error}"),
+                )
+            })?;
             let evt3_state = reservation.evt3_state();
             let session = match prepared.start(evt3_state) {
                 Ok(session) => session,
                 Err(error) => {
                     drop(reservation);
                     remove_piezo_spool(path);
-                    return Err(format!("could not create raw EVT3 evidence: {error}"));
+                    return Err(RecordingStartFailure::new(
+                        RecordingStartFailureKind::RawEvidence,
+                        format!("could not create raw EVT3 evidence: {error}"),
+                    ));
                 }
             };
             let raw_path = session.path().to_path_buf();
@@ -865,8 +952,9 @@ impl RecordingStart<'_> {
                     let report = stop.finish();
                     apply_raw_stop(&report, self.stats, self.bus);
                     remove_piezo_spool(path);
-                    return Err(format!(
-                        "could not install the raw EVT3 block sink: {error}"
+                    return Err(RecordingStartFailure::new(
+                        RecordingStartFailureKind::RawEvidence,
+                        format!("could not install the raw EVT3 block sink: {error}"),
                     ));
                 }
             };
@@ -881,12 +969,15 @@ impl RecordingStart<'_> {
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
                 remove_piezo_spool(path);
-                return Err(format!("could not create raw EVT3 evidence: {error}"));
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::RawEvidence,
+                    format!("could not create raw EVT3 evidence: {error}"),
+                ));
             }
             update_recording_stats(self.stats, self.bus, |recording| {
                 recording.raw = RawTrialState::active(raw_path.to_string_lossy().into_owned());
                 recording.path = Some(path.to_string_lossy().into_owned());
-                recording.error = None;
+                recording.clear_failure();
                 recording.derived = DerivedMcapStats {
                     phase: DerivedMcapPhase::Live,
                     path: Some(path.to_string_lossy().into_owned()),
@@ -907,8 +998,11 @@ impl RecordingStart<'_> {
                 let report = stop.finish();
                 apply_raw_stop(&report, self.stats, self.bus);
                 remove_piezo_spool(path);
-                return Err(format!(
-                    "could not start the derived event MCAP after raw evidence activation: {error}"
+                return Err(RecordingStartFailure::new(
+                    RecordingStartFailureKind::DerivedStart,
+                    format!(
+                        "could not start the derived event MCAP after raw evidence activation: {error}"
+                    ),
                 ));
             }
             Ok((configuration, session, epoch))
@@ -932,14 +1026,17 @@ impl RecordingStart<'_> {
                 self.recording.activate_request();
                 Ok(())
             }
-            Err(error) => reject_recording_start(
+            Err(failure) => reject_recording_start(
                 self.stats,
                 self.queue,
                 self.bus,
                 path,
                 self.recording.is_requested(),
-                &error,
-            ),
+                &failure,
+            )
+            .map_err(|error| {
+                RecordingStartFailure::new(RecordingStartFailureKind::CaptureAdmission, error)
+            }),
         }
     }
 }

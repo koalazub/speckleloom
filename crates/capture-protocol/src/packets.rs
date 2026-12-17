@@ -234,6 +234,10 @@ fn encode_recording<'a>(
         .error
         .as_deref()
         .map(|message| builder.create_string(message));
+    let error_category = report
+        .error_category
+        .as_deref()
+        .map(|category| builder.create_string(category));
     wire::RecordingDiagnostics::create(
         builder,
         &wire::RecordingDiagnosticsArgs {
@@ -245,6 +249,7 @@ fn encode_recording<'a>(
             queue_bytes: report.queue_bytes,
             finalized: report.finalized,
             error,
+            error_category,
             outcome: report.outcome.into(),
             raw_evidence: Some(raw_evidence),
             derived_mcap: Some(derived_mcap),
@@ -264,6 +269,10 @@ fn encode_raw_evidence<'a>(
         .error
         .as_deref()
         .map(|message| builder.create_string(message));
+    let error_category = report
+        .error_category
+        .as_deref()
+        .map(|category| builder.create_string(category));
     wire::RawEvidenceDiagnostics::create(
         builder,
         &wire::RawEvidenceDiagnosticsArgs {
@@ -274,6 +283,7 @@ fn encode_raw_evidence<'a>(
             blocks_admitted: report.blocks_admitted,
             finalized: report.finalized,
             error,
+            error_category,
         },
     )
 }
@@ -290,6 +300,10 @@ fn encode_derived_mcap<'a>(
         .error
         .as_deref()
         .map(|message| builder.create_string(message));
+    let error_category = report
+        .error_category
+        .as_deref()
+        .map(|category| builder.create_string(category));
     wire::DerivedMcapDiagnostics::create(
         builder,
         &wire::DerivedMcapDiagnosticsArgs {
@@ -306,6 +320,7 @@ fn encode_derived_mcap<'a>(
             derivation_elapsed_ms: report.derivation_elapsed_ms,
             finalized: report.finalized,
             error,
+            error_category,
             piezo_samples_written: report.piezo_samples_written,
         },
     )

@@ -34,7 +34,11 @@ fn recording_with_lifecycle(lifecycle: RecordingLifecycle) -> RecordingStats {
                 blocks_admitted: 0,
                 blocks_written: 0,
                 outcome,
-                error: "raw trial failed".into(),
+                failure: RawFinalizeFailure::new(
+                    RawFinalizeFailureKind::IncompleteEvidence,
+                    outcome,
+                    "raw trial failed",
+                ),
             };
         }
     }

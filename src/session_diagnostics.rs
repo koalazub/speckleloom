@@ -24,6 +24,7 @@ pub enum DiagnosticKind {
     CameraUnsupported,
     CameraOpenFailure,
     RecordingFailure,
+    RecordingDerivedOutputFailure,
     PreviewFailure,
     VisualizationFailure,
     ReplayFailure,
@@ -48,12 +49,13 @@ impl DiagnosticKind {
             | Category::RecordingStart
             | Category::RecordingStartDelivery
             | Category::RecordingStop
-            | Category::RecordingSubmit
             | Category::RecordingFinish
-            | Category::RecordingOverflow
             | Category::RecordingAbort
             | Category::RecordingDerivedStop
             | Category::RecordingRawFinalize => Self::RecordingFailure,
+            Category::RecordingSubmit
+            | Category::RecordingOverflow
+            | Category::RecordingDerivedOutput => Self::RecordingDerivedOutputFailure,
             Category::Preview
             | Category::PreviewInit
             | Category::PreviewSettings
@@ -99,6 +101,7 @@ impl DiagnosticKind {
             Self::CameraUnsupported => DiagnosticCategory::CameraUnsupported,
             Self::CameraOpenFailure => DiagnosticCategory::CameraOpen,
             Self::RecordingFailure => DiagnosticCategory::Recording,
+            Self::RecordingDerivedOutputFailure => DiagnosticCategory::RecordingDerivedOutput,
             Self::PreviewFailure => DiagnosticCategory::Preview,
             Self::VisualizationFailure => DiagnosticCategory::Visualization,
             Self::ReplayFailure => DiagnosticCategory::Replay,
@@ -139,6 +142,7 @@ impl DiagnosticKind {
             Self::CameraUnsupported => "Unsupported camera",
             Self::CameraOpenFailure => "Unable to open the camera",
             Self::RecordingFailure => "Recording failed",
+            Self::RecordingDerivedOutputFailure => "Derived MCAP unavailable",
             Self::PreviewFailure => "Preview failed",
             Self::VisualizationFailure => "Rerun connection failed",
             Self::ReplayFailure => "Replay failed",
@@ -166,6 +170,9 @@ impl DiagnosticKind {
             Self::CameraOpenFailure => "The camera could not be opened.",
             Self::RecordingFailure => {
                 "The recording could not be completed; the output may be incomplete."
+            }
+            Self::RecordingDerivedOutputFailure => {
+                "Raw EVT3 evidence continued while the derived event MCAP output failed."
             }
             Self::PreviewFailure => "The preview reported an error.",
             Self::VisualizationFailure => "Rerun reported an error.",
@@ -198,6 +205,9 @@ impl DiagnosticKind {
             }
             Self::RecordingFailure => {
                 "Stop capture and inspect the output before starting another recording."
+            }
+            Self::RecordingDerivedOutputFailure => {
+                "Raw EVT3 evidence remains available; inspect or recover the derived MCAP from the raw file."
             }
             Self::PreviewFailure => "Restart preview after checking the technical details.",
             Self::VisualizationFailure => {
@@ -602,6 +612,36 @@ mod tests {
         assert_eq!(spool.kind, DiagnosticKind::WorkerFailure);
         assert_eq!(spool.severity(), DiagnosticSeverity::Recoverable);
         assert_eq!(spool.category.as_str(), "piezo_spool");
+    }
+
+    #[test]
+    fn derived_output_failure_remains_recoverable_while_raw_recording_failure_is_data_integrity() {
+        let derived = SessionDiagnostic::from_category(
+            DiagnosticCategory::RecordingDerivedOutput,
+            "raw EVT3 evidence remained complete",
+        );
+        assert_eq!(derived.kind, DiagnosticKind::RecordingDerivedOutputFailure);
+        assert_eq!(derived.severity(), DiagnosticSeverity::Recoverable);
+        assert_eq!(derived.title(), "Derived MCAP unavailable");
+        assert_eq!(derived.category.as_str(), "recording_derived_output");
+        for category in [
+            DiagnosticCategory::RecordingOverflow,
+            DiagnosticCategory::RecordingSubmit,
+        ] {
+            let live = SessionDiagnostic::from_category(category.clone(), "live MCAP failure");
+            assert_eq!(live.kind, DiagnosticKind::RecordingDerivedOutputFailure);
+            assert_eq!(live.severity(), DiagnosticSeverity::Recoverable);
+            assert_eq!(live.category, category);
+        }
+
+        let raw = SessionDiagnostic::from_category(
+            DiagnosticCategory::RecordingRawFinalize,
+            "raw EVT3 completion marker is unconfirmed",
+        );
+        assert_eq!(raw.kind, DiagnosticKind::RecordingFailure);
+        assert_eq!(raw.severity(), DiagnosticSeverity::DataIntegrity);
+        assert_ne!(derived.kind, raw.kind);
+        assert_ne!(derived.severity(), raw.severity());
     }
 
     #[test]

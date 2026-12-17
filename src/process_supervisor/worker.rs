@@ -603,11 +603,16 @@ pub fn run_worker(
                 }
                 Ok(Some(Ok(_))) => stdout_latch.signal(WakeReason::StdoutState),
                 Ok(Some(Err(error))) => {
+                    let message = error.to_string();
                     {
                         let mut state = stdout_state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.error = Some(error.to_string());
+                        state.error = Some(message.clone());
+                        state.push_session_error(
+                            crate::session_diagnostics::DiagnosticCategory::Protocol,
+                            &message,
+                        );
                         state.stdout = PipeState::Closed;
                     }
                     stdout_latch.signal(WakeReason::StdoutEof);
@@ -624,11 +629,16 @@ pub fn run_worker(
                     break;
                 }
                 Err(error) => {
+                    let message = format!("capture protocol read failed: {error}");
                     {
                         let mut state = stdout_state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.error = Some(format!("capture protocol read failed: {error}"));
+                        state.error = Some(message.clone());
+                        state.push_session_error(
+                            crate::session_diagnostics::DiagnosticCategory::Protocol,
+                            &message,
+                        );
                         state.stdout = PipeState::Closed;
                     }
                     stdout_latch.signal(WakeReason::StdoutEof);

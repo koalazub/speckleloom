@@ -394,6 +394,110 @@ fn diagnostics_message_tagged(
 
 static NEXT_FIXTURE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+struct LifecycleDiagnosticsFixture<'a> {
+    phase: capture_protocol::wire::RecordingPhase,
+    outcome: capture_protocol::wire::RecordingOutcome,
+    finalized: bool,
+    raw_phase: capture_protocol::wire::RawEvidencePhase,
+    raw_path: Option<&'a str>,
+    raw_error: Option<&'a str>,
+    raw_category: Option<&'a str>,
+    derived_phase: capture_protocol::wire::DerivedMcapPhase,
+    derived_error: Option<&'a str>,
+    derived_category: Option<&'a str>,
+    error: Option<&'a str>,
+    error_category: Option<&'a str>,
+}
+
+fn lifecycle_diagnostics_message(fixture: &LifecycleDiagnosticsFixture<'_>) -> Vec<u8> {
+    use capture_protocol::wire;
+    let mut builder = flatbuffers::FlatBufferBuilder::new();
+    let path = builder.create_string("fixture.mcap");
+    let raw_path = fixture
+        .raw_path
+        .map(|value| builder.create_string(value));
+    let raw_error = fixture
+        .raw_error
+        .map(|value| builder.create_string(value));
+    let raw_category = fixture
+        .raw_category
+        .map(|value| builder.create_string(value));
+    let derived_path = builder.create_string("fixture.mcap");
+    let derived_error = fixture
+        .derived_error
+        .map(|value| builder.create_string(value));
+    let derived_category = fixture
+        .derived_category
+        .map(|value| builder.create_string(value));
+    let error = fixture.error.map(|value| builder.create_string(value));
+    let error_category = fixture
+        .error_category
+        .map(|value| builder.create_string(value));
+    let raw_evidence = wire::RawEvidenceDiagnostics::create(
+        &mut builder,
+        &wire::RawEvidenceDiagnosticsArgs {
+            phase: fixture.raw_phase.into(),
+            path: raw_path,
+            bytes_written: 1,
+            blocks_written: 1,
+            blocks_admitted: 1,
+            finalized: fixture.raw_phase == wire::RawEvidencePhase::Complete,
+            error: raw_error,
+            error_category: raw_category,
+        },
+    );
+    let derived_mcap = wire::DerivedMcapDiagnostics::create(
+        &mut builder,
+        &wire::DerivedMcapDiagnosticsArgs {
+            phase: fixture.derived_phase.into(),
+            path: Some(derived_path),
+            bytes_written: 1,
+            events_written: 1,
+            triggers_written: 1,
+            finalized: fixture.derived_phase == wire::DerivedMcapPhase::Complete,
+            error: derived_error,
+            error_category: derived_category,
+            ..Default::default()
+        },
+    );
+    let recording = wire::RecordingDiagnostics::create(
+        &mut builder,
+        &wire::RecordingDiagnosticsArgs {
+            phase: fixture.phase.into(),
+            path: Some(path),
+            bytes_written: 1,
+            events_written: 1,
+            triggers_written: 1,
+            queue_bytes: 0,
+            finalized: fixture.finalized,
+            error,
+            error_category,
+            outcome: fixture.outcome.into(),
+            raw_evidence: Some(raw_evidence),
+            derived_mcap: Some(derived_mcap),
+        },
+    );
+    let diagnostics = wire::Diagnostics::create(
+        &mut builder,
+        &wire::DiagnosticsArgs {
+            recording: Some(recording),
+            session_generation: 1,
+            diagnostic_sequence: 1,
+            ..Default::default()
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: 1,
+            payload_type: wire::Payload::Diagnostics,
+            payload: Some(diagnostics.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    builder.finished_data().to_vec()
+}
+
 fn fixture_program() -> PathBuf {
     let root = std::env::var_os("PROPHESEE_SOURCE_ROOT")
         .map(PathBuf::from)
@@ -2140,4 +2244,260 @@ fn malformed_and_truncated_binary_messages_are_protocol_errors() {
             result.message
         );
     }
+}
+
+#[test]
+fn lifecycle_failure_categories_are_distinct_through_supervisor_and_diagnostics() {
+    use crate::session_diagnostics::DiagnosticCategory;
+    use capture_protocol::wire::{
+        DerivedMcapPhase, RawEvidencePhase, RecordingOutcome, RecordingPhase,
+    };
+    use std::collections::HashSet;
+
+    let cases = [
+        (
+            "overflow",
+            DiagnosticCategory::RecordingOverflow,
+            LifecycleDiagnosticsFixture {
+                phase: RecordingPhase::Recording,
+                outcome: RecordingOutcome::Unknown,
+                finalized: false,
+                raw_phase: RawEvidencePhase::Recording,
+                raw_path: Some("fixture.evt3"),
+                raw_error: None,
+                raw_category: None,
+                derived_phase: DerivedMcapPhase::LiveUnavailable,
+                derived_error: Some("live MCAP overflow"),
+                derived_category: Some("recording_overflow"),
+                error: Some("derived event MCAP: live MCAP overflow"),
+                error_category: Some("recording_overflow"),
+            },
+            true,
+            Some(DiagnosticCategory::RecordingOverflow),
+            None,
+            Some(DiagnosticCategory::RecordingOverflow),
+            Some(false),
+        ),
+        (
+            "disk-full",
+            DiagnosticCategory::RecordingFinish,
+            LifecycleDiagnosticsFixture {
+                phase: RecordingPhase::Failed,
+                outcome: RecordingOutcome::FailedIncomplete,
+                finalized: false,
+                raw_phase: RawEvidencePhase::Idle,
+                raw_path: None,
+                raw_error: None,
+                raw_category: None,
+                derived_phase: DerivedMcapPhase::Live,
+                derived_error: Some("disk full"),
+                derived_category: Some("recording_finish"),
+                error: Some("disk full"),
+                error_category: Some("recording_finish"),
+            },
+            true,
+            Some(DiagnosticCategory::RecordingFinish),
+            None,
+            Some(DiagnosticCategory::RecordingFinish),
+            Some(true),
+        ),
+        (
+            "cancellation",
+            DiagnosticCategory::RecordingAbort,
+            LifecycleDiagnosticsFixture {
+                phase: RecordingPhase::Failed,
+                outcome: RecordingOutcome::AbortedIncomplete,
+                finalized: false,
+                raw_phase: RawEvidencePhase::Failed,
+                raw_path: Some("fixture.evt3"),
+                raw_error: Some("operator cancelled capture"),
+                raw_category: Some("recording_abort"),
+                derived_phase: DerivedMcapPhase::LiveUnavailable,
+                derived_error: Some("live MCAP incomplete"),
+                derived_category: Some("recording_derived_output"),
+                error: Some("operator cancelled capture; derived event MCAP: live MCAP incomplete"),
+                error_category: Some("recording_abort"),
+            },
+            true,
+            Some(DiagnosticCategory::RecordingAbort),
+            Some(DiagnosticCategory::RecordingAbort),
+            Some(DiagnosticCategory::RecordingDerivedOutput),
+            Some(true),
+        ),
+        (
+            "configuration",
+            DiagnosticCategory::CameraConfiguration,
+            LifecycleDiagnosticsFixture {
+                phase: RecordingPhase::Idle,
+                outcome: RecordingOutcome::Unknown,
+                finalized: false,
+                raw_phase: RawEvidencePhase::Idle,
+                raw_path: None,
+                raw_error: None,
+                raw_category: None,
+                derived_phase: DerivedMcapPhase::Idle,
+                derived_error: None,
+                derived_category: None,
+                error: None,
+                error_category: None,
+            },
+            true,
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            "raw-finalize",
+            DiagnosticCategory::RecordingRawFinalize,
+            LifecycleDiagnosticsFixture {
+                phase: RecordingPhase::Failed,
+                outcome: RecordingOutcome::FailedIncomplete,
+                finalized: false,
+                raw_phase: RawEvidencePhase::Failed,
+                raw_path: Some("fixture.evt3"),
+                raw_error: Some("raw finalize failed"),
+                raw_category: Some("recording_raw_finalize"),
+                derived_phase: DerivedMcapPhase::LiveUnavailable,
+                derived_error: Some("live MCAP submit failed"),
+                derived_category: Some("recording_submit"),
+                error: Some("raw finalize failed; derived event MCAP: live MCAP submit failed"),
+                error_category: Some("recording_raw_finalize"),
+            },
+            true,
+            Some(DiagnosticCategory::RecordingRawFinalize),
+            Some(DiagnosticCategory::RecordingRawFinalize),
+            Some(DiagnosticCategory::RecordingSubmit),
+            Some(true),
+        ),
+        (
+            "derivation",
+            DiagnosticCategory::RecordingDerivedOutput,
+            LifecycleDiagnosticsFixture {
+                phase: RecordingPhase::Completed,
+                outcome: RecordingOutcome::Completed,
+                finalized: true,
+                raw_phase: RawEvidencePhase::Complete,
+                raw_path: Some("fixture.evt3"),
+                raw_error: None,
+                raw_category: None,
+                derived_phase: DerivedMcapPhase::Unavailable,
+                derived_error: Some("raw derivation failed"),
+                derived_category: Some("recording_derived_output"),
+                error: Some(
+                    "Raw EVT3 evidence is complete at fixture.evt3. Derived event MCAP unavailable: raw derivation failed",
+                ),
+                error_category: Some("recording_derived_output"),
+            },
+            false,
+            Some(DiagnosticCategory::RecordingDerivedOutput),
+            None,
+            Some(DiagnosticCategory::RecordingDerivedOutput),
+            Some(false),
+        ),
+    ];
+    let mut seen = HashSet::new();
+    for (
+        name,
+        expected,
+        fixture,
+        session_error,
+        expected_recording_category,
+        expected_raw_category,
+        expected_derived_category,
+        command_error,
+    ) in cases
+    {
+        assert!(seen.insert(expected.clone()), "duplicate category for {name}");
+        let mut payload = lifecycle_diagnostics_message(&fixture);
+        if session_error {
+            payload.extend(error_message(expected.as_str(), &format!("{name} failure")));
+        }
+        payload.extend(finished_message(0));
+        let supervisor = Supervisor::new();
+        let subscription = supervisor.subscribe();
+        supervisor.start(child_for_bytes(&payload, "", 0)).unwrap();
+        let snapshot = wait_for_event(
+            &supervisor,
+            &subscription,
+            Instant::now() + Duration::from_secs(8),
+            |snapshot| matches!(snapshot.phase, Phase::Completed | Phase::Error),
+            "lifecycle fixture did not terminate",
+        );
+        let expected_phase = if session_error {
+            Phase::Error
+        } else {
+            Phase::Completed
+        };
+        assert_eq!(snapshot.phase, expected_phase, "{name}: {}", snapshot.message);
+        assert_eq!(
+            snapshot.recording_error_category(),
+            expected_recording_category,
+            "{name}: recording error category"
+        );
+        assert_eq!(
+            snapshot.raw_evidence_error_category(),
+            expected_raw_category,
+            "{name}: raw evidence error category"
+        );
+        assert_eq!(
+            snapshot.derived_mcap_error_category(),
+            expected_derived_category,
+            "{name}: derived MCAP error category"
+        );
+        if session_error {
+            assert!(
+                snapshot
+                    .session_errors
+                    .iter()
+                    .any(|diagnostic| diagnostic.category == expected),
+                "{name}: session diagnostic category missing: {:?}",
+                snapshot.session_errors
+            );
+        } else {
+            assert!(
+                snapshot.session_errors.is_empty(),
+                "{name}: derived-only failure produced terminal session errors: {:?}",
+                snapshot.session_errors
+            );
+        }
+        if let Some(expected_error) = command_error {
+            let mut commands = crate::command_state::CommandState::default();
+            commands.begin_source(capture_protocol::Source::Synthetic);
+            commands.reconcile(&snapshot);
+            assert_eq!(
+                commands.has_error(),
+                expected_error,
+                "{name}: command state severity {}",
+                commands.message().unwrap_or("")
+            );
+        }
+    }
+
+    let valid = frame_message(1, &[1, 2]);
+    let mut malformed = valid;
+    malformed[8..12].copy_from_slice(b"NOPE");
+    let supervisor = Supervisor::new();
+    let subscription = supervisor.subscribe();
+    supervisor
+        .start(child_for_bytes(&malformed, "", 0))
+        .unwrap();
+    let snapshot = wait_for_event(
+        &supervisor,
+        &subscription,
+        Instant::now() + Duration::from_secs(8),
+        |snapshot| snapshot.phase == Phase::Error,
+        "protocol mismatch fixture did not terminate",
+    );
+    assert!(
+        snapshot
+            .session_errors
+            .iter()
+            .any(|diagnostic| diagnostic.category == DiagnosticCategory::Protocol),
+        "protocol mismatch category missing: {:?}",
+        snapshot.session_errors
+    );
+    assert_eq!(snapshot.recording_error_category(), None);
+    assert!(seen.insert(DiagnosticCategory::Protocol));
+    assert_eq!(seen.len(), 7);
 }

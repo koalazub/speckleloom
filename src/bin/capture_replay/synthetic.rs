@@ -627,6 +627,7 @@ impl SyntheticWorker {
             queue_bytes: recording.queue_bytes,
             finalized: recording.phase == protocol::wire::RecordingPhase::Completed,
             error: recording.error.as_deref(),
+            error_category: None,
             outcome: recording.outcome,
         };
         self.diagnostic_sequence = self.diagnostic_sequence.saturating_add(1);

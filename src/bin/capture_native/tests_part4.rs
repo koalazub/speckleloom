@@ -173,7 +173,7 @@ fn camera_wake_and_terminal_bridge_preserves_exact_mcap_payloads_and_failure() {
                 wire::RecordingPhase::Completed
             }
         );
-        assert_eq!(recording.error, terminal_error);
+        assert_eq!(recording.error_text(), terminal_error);
         let diagnostics = diagnostics_packet(&stats.lock().unwrap(), queue.pending_bytes(), 1, 1)
             .unwrap();
         let envelope = wire::size_prefixed_root_as_envelope(&diagnostics).unwrap();

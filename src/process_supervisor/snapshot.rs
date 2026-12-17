@@ -355,6 +355,35 @@ impl Default for Snapshot {
     }
 }
 
+impl Snapshot {
+    pub fn recording_error_category(
+        &self,
+    ) -> Option<crate::session_diagnostics::DiagnosticCategory> {
+        self.diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.recording.error_category.as_deref())
+            .map(crate::session_diagnostics::DiagnosticCategory::from_wire)
+    }
+
+    pub fn raw_evidence_error_category(
+        &self,
+    ) -> Option<crate::session_diagnostics::DiagnosticCategory> {
+        self.diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.recording.raw_evidence.error_category.as_deref())
+            .map(crate::session_diagnostics::DiagnosticCategory::from_wire)
+    }
+
+    pub fn derived_mcap_error_category(
+        &self,
+    ) -> Option<crate::session_diagnostics::DiagnosticCategory> {
+        self.diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.recording.derived_mcap.error_category.as_deref())
+            .map(crate::session_diagnostics::DiagnosticCategory::from_wire)
+    }
+}
+
 pub fn raw_evidence_path(recording_path: &str) -> String {
     std::path::Path::new(recording_path)
         .with_extension("evt3")

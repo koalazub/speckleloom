@@ -9,7 +9,7 @@ pub mod diagnostic_category;
 pub use diagnostic_category::DiagnosticCategory;
 
 use capture_protocol_core::{
-    CommonMessage, DeviceDescriptor, FramePacket, ProtocolError,
+    CommonMessage, DeviceDescriptor, FramePacket,
     configuration::{self, BiasField, DeviceSensorConfiguration, TransportOptions},
 };
 #[cfg(test)]
@@ -158,10 +158,17 @@ pub enum ControlMessage {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DecodeErrorCause {
+    ReplayFilter(ReplayFilterDecodeError),
+    ReplayReceipt(ReplayReceiptDecodeError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {
     pub category: DiagnosticCategory,
     pub message: String,
     pub fatal: bool,
+    pub(crate) cause: Option<DecodeErrorCause>,
 }
 
 impl DecodeError {
@@ -170,6 +177,7 @@ impl DecodeError {
             category,
             message: message.into(),
             fatal,
+            cause: None,
         }
     }
 
@@ -189,8 +197,39 @@ impl DecodeError {
         Self::new(DiagnosticCategory::ReplayAnalysis, message, false)
     }
 
+    fn replay_filter(error: ReplayFilterDecodeError) -> Self {
+        Self {
+            category: DiagnosticCategory::ReplayAnalysis,
+            message: replay_filter_decode_message(error),
+            fatal: false,
+            cause: Some(DecodeErrorCause::ReplayFilter(error)),
+        }
+    }
+
     fn protocol(message: impl Into<String>) -> Self {
         Self::new(DiagnosticCategory::Protocol, message, true)
+    }
+
+    fn protocol_filter(error: ReplayFilterDecodeError) -> Self {
+        Self {
+            category: DiagnosticCategory::Protocol,
+            message: replay_filter_decode_message(error),
+            fatal: true,
+            cause: Some(DecodeErrorCause::ReplayFilter(error)),
+        }
+    }
+
+    fn protocol_receipt(error: ReplayReceiptDecodeError) -> Self {
+        Self {
+            category: DiagnosticCategory::Protocol,
+            message: replay_receipt_decode_message(error),
+            fatal: true,
+            cause: Some(DecodeErrorCause::ReplayReceipt(error)),
+        }
+    }
+
+    pub(crate) fn cause(&self) -> Option<&DecodeErrorCause> {
+        self.cause.as_ref()
     }
 }
 
@@ -449,51 +488,41 @@ pub struct DecodedReplaySnapshot {
 }
 
 pub fn decode_worker_message(bytes: &[u8]) -> Result<WorkerMessage, DecodeError> {
-    capture_protocol_core::decode_size_prefixed_ext(bytes, &mut 0, decode_replay_extension)
-        .map_err(|error| DecodeError::protocol(error.to_string()))
-}
-
-fn decode_replay_extension(
-    payload_type: wire::Payload,
-    envelope: &wire::Envelope<'_>,
-) -> Result<WorkerMessage, ProtocolError> {
-    match payload_type {
-        wire::Payload::ReplayAnalysisReady => {
-            replay_wire::wrap_extension(payload_type, decode_replay_ready(envelope))
-        }
-        wire::Payload::ReplayAnalysisResult => {
-            replay_wire::wrap_extension(payload_type, decode_replay_result(envelope))
-        }
-        wire::Payload::ReplayAnalysisProgressEvent => {
-            replay_wire::wrap_extension(payload_type, decode_replay_progress(envelope))
-        }
-        other => Err(ProtocolError::UnsupportedPayload(other)),
+    let envelope = capture_protocol_core::decode_envelope(bytes)
+        .map_err(|error| DecodeError::protocol(error.to_string()))?;
+    match envelope.payload_type() {
+        wire::Payload::ReplayAnalysisReady => decode_replay_ready(&envelope),
+        wire::Payload::ReplayAnalysisResult => decode_replay_result(&envelope),
+        wire::Payload::ReplayAnalysisProgressEvent => decode_replay_progress(&envelope),
+        _ => capture_protocol_core::decode_size_prefixed(bytes, &mut 0)
+            .map(WorkerMessage::from)
+            .map_err(|error| DecodeError::protocol(error.to_string())),
     }
 }
 
-fn decode_replay_ready(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, String> {
+fn decode_replay_ready(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, DecodeError> {
     let ready = envelope
         .payload_as_replay_analysis_ready()
-        .ok_or_else(|| "missing ReplayAnalysisReady payload".to_owned())?;
+        .ok_or_else(|| DecodeError::protocol("missing ReplayAnalysisReady payload"))?;
     let snapshot = ready
         .snapshot()
-        .ok_or_else(|| "missing replay snapshot".to_owned())?;
+        .ok_or_else(|| DecodeError::protocol("missing replay snapshot"))?;
     Ok(WorkerMessage::ReplayReady {
         generation: ready.generation(),
         snapshot: decode_snapshot(snapshot)?,
     })
 }
 
-fn decode_replay_result(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, String> {
+fn decode_replay_result(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, DecodeError> {
     let result = envelope
         .payload_as_replay_analysis_result()
-        .ok_or_else(|| "missing ReplayAnalysisResult payload".to_owned())?;
+        .ok_or_else(|| DecodeError::protocol("missing ReplayAnalysisResult payload"))?;
     let outcome =
         replay_wire::ReplayAnalysisOutcomeKind::from_wire(result.outcome()).map_err(|error| {
-            format!(
+            DecodeError::protocol(format!(
                 "unknown replay-analysis outcome {} discriminant {}",
                 error.enum_name, error.raw
-            )
+            ))
         })?;
     Ok(WorkerMessage::ReplayResult {
         generation: result.generation(),
@@ -506,13 +535,15 @@ fn decode_replay_result(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, 
     })
 }
 
-fn decode_replay_progress(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage, String> {
+fn decode_replay_progress(
+    envelope: &wire::Envelope<'_>,
+) -> Result<WorkerMessage, DecodeError> {
     let event = envelope
         .payload_as_replay_analysis_progress_event()
-        .ok_or_else(|| "missing ReplayAnalysisProgressEvent payload".to_owned())?;
+        .ok_or_else(|| DecodeError::protocol("missing ReplayAnalysisProgressEvent payload"))?;
     let progress = event
         .progress()
-        .ok_or_else(|| "missing clip export progress".to_owned())?;
+        .ok_or_else(|| DecodeError::protocol("missing clip export progress"))?;
     let progress = ReplayExportProgressFields::from_wire(progress);
     Ok(WorkerMessage::ReplayProgress {
         generation: event.generation(),
@@ -528,8 +559,8 @@ fn decode_replay_progress(envelope: &wire::Envelope<'_>) -> Result<WorkerMessage
     })
 }
 
-fn decode_export_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ExportReceipt, String> {
-    let fields = replay_wire::decode_replay_receipt(value).map_err(|error| match error {
+fn replay_receipt_decode_message(error: ReplayReceiptDecodeError) -> String {
+    match error {
         ReplayReceiptDecodeError::InputIdentity => {
             "clip receipt is missing its input identity".to_owned()
         }
@@ -541,13 +572,23 @@ fn decode_export_receipt(value: wire::ClipExportReceipt<'_>) -> Result<ExportRec
             "clip receipt has unknown clip mode {} discriminant {}",
             error.enum_name, error.raw
         ),
-    })?;
+    }
+}
+
+fn decode_export_receipt(
+    value: wire::ClipExportReceipt<'_>,
+) -> Result<ExportReceipt, DecodeError> {
+    let fields = replay_wire::decode_replay_receipt(value)
+        .map_err(DecodeError::protocol_receipt)?;
     let end_sensor_time_us_exclusive = join_sensor_time_end(
         fields.end_sensor_time_us_exclusive_hi,
         fields.end_sensor_time_us_exclusive_lo,
-    )?;
+    )
+    .map_err(DecodeError::protocol)?;
     if end_sensor_time_us_exclusive <= u128::from(fields.start_sensor_time_us) {
-        return Err("clip receipt has an empty sensor-time range".to_owned());
+        return Err(DecodeError::protocol(
+            "clip receipt has an empty sensor-time range",
+        ));
     }
     Ok(ExportReceipt {
         input_path: fields.input_path,
@@ -671,13 +712,12 @@ fn replay_filter_decode_message(error: ReplayFilterDecodeError) -> String {
 }
 
 fn decode_filter(value: wire::ReplayFilterSpec<'_>) -> Result<FilterSpec, DecodeError> {
-    replay_wire::decode_replay_filter(value)
-        .map_err(|error| DecodeError::replay(replay_filter_decode_message(error)))
+    replay_wire::decode_replay_filter(value).map_err(DecodeError::replay_filter)
 }
 
-fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<FilterCounts, String> {
-    let fields =
-        replay_wire::decode_replay_filter_counts(value).map_err(replay_filter_decode_message)?;
+fn decode_filter_counts(value: wire::ReplayFilterCounts<'_>) -> Result<FilterCounts, DecodeError> {
+    let fields = replay_wire::decode_replay_filter_counts(value)
+        .map_err(DecodeError::protocol_filter)?;
     Ok(FilterCounts {
         input_count: fields.input_count,
         retained_count: fields.retained_count,
@@ -728,38 +768,43 @@ fn decode_filter_chain(
     values: Option<
         flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<wire::ReplayFilterSpec<'_>>>,
     >,
-) -> Result<Vec<FilterSpec>, String> {
-    replay_wire::decode_replay_filter_chain(values).map_err(replay_filter_decode_message)
+) -> Result<Vec<FilterSpec>, DecodeError> {
+    replay_wire::decode_replay_filter_chain(values).map_err(DecodeError::protocol_filter)
 }
 
 fn decode_snapshot(
     snapshot: wire::ReplayAnalysisSnapshot<'_>,
-) -> Result<DecodedReplaySnapshot, String> {
+) -> Result<DecodedReplaySnapshot, DecodeError> {
     let timeline = snapshot
         .timeline()
-        .ok_or_else(|| "missing replay timeline".to_owned())?;
+        .ok_or_else(|| DecodeError::protocol("missing replay timeline"))?;
     let timeline = replay_wire::decode_replay_timeline(timeline);
     let activity_bins = timeline.activity_on.len();
     if timeline.activity_off.len() != activity_bins {
-        return Err("replay activity vectors disagree".to_owned());
+        return Err(DecodeError::protocol("replay activity vectors disagree"));
     }
     if activity_bins > 256 {
-        return Err("replay activity exceeds 256 bins".to_owned());
+        return Err(DecodeError::protocol("replay activity exceeds 256 bins"));
     }
     let out_point_us_exclusive = if timeline.has_out_point {
-        Some(join_sensor_time_end(
-            timeline.out_point_us_exclusive_hi,
-            timeline.out_point_us_exclusive_lo,
-        )?)
+        Some(
+            join_sensor_time_end(
+                timeline.out_point_us_exclusive_hi,
+                timeline.out_point_us_exclusive_lo,
+            )
+            .map_err(DecodeError::protocol)?,
+        )
     } else {
         None
     };
     let playback = PlaybackSelection::from_endpoints(timeline.in_point_us, out_point_us_exclusive)
-        .map_err(|error| format!("mismatched replay in and out points: {error}"))?;
+        .map_err(|error| {
+            DecodeError::protocol(format!("mismatched replay in and out points: {error}"))
+        })?;
     Ok(DecodedReplaySnapshot {
         source_path: timeline
             .source_path
-            .ok_or_else(|| "replay timeline has no source path".to_owned())?,
+            .ok_or_else(|| DecodeError::protocol("replay timeline has no source path"))?,
         start_us: timeline.start_us,
         end_us_inclusive: timeline.end_us_inclusive,
         cursor_us: timeline.cursor_us,
@@ -1097,6 +1142,7 @@ pub struct RecordingDiagnosticsView<'a> {
     pub queue_bytes: u64,
     pub finalized: bool,
     pub error: Option<&'a str>,
+    pub error_category: Option<&'a str>,
     pub outcome: wire::RecordingOutcome,
 }
 
@@ -1112,6 +1158,7 @@ pub fn diagnostics_packet(value: &ReplayDiagnostics) -> Result<Vec<u8>, String> 
             queue_bytes: 0,
             finalized: false,
             error: None,
+            error_category: None,
             outcome: wire::RecordingOutcome::Unknown,
         },
     )
@@ -1148,6 +1195,7 @@ pub fn diagnostics_packet_with_recording(
             queue_bytes: recording.queue_bytes,
             finalized: recording.finalized,
             error: recording.error.map(str::to_owned),
+            error_category: recording.error_category.map(str::to_owned),
             outcome: recording.outcome,
             raw_evidence: capture_protocol_core::RawEvidenceReport {
                 phase: wire::RawEvidencePhase::Idle,
@@ -1157,6 +1205,7 @@ pub fn diagnostics_packet_with_recording(
                 blocks_admitted: 0,
                 finalized: false,
                 error: None,
+                error_category: None,
             },
             derived_mcap: capture_protocol_core::DerivedMcapReport {
                 phase: wire::DerivedMcapPhase::Idle,
@@ -1172,6 +1221,7 @@ pub fn diagnostics_packet_with_recording(
                 derivation_elapsed_ms: 0,
                 finalized: recording.finalized,
                 error: recording.error.map(str::to_owned),
+                error_category: recording.error_category.map(str::to_owned),
                 piezo_samples_written: 0,
             },
         },
@@ -2349,6 +2399,46 @@ mod tests {
                 Some(&invalid),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn worker_filter_chain_decode_preserves_typed_cause_at_boundary() {
+        let filters = (0..6)
+            .map(|_| FilterSpec::Polarity {
+                include_on: true,
+                include_off: false,
+            })
+            .collect::<Vec<_>>();
+        let snapshot = ReplaySnapshot {
+            source_path: "/recordings/source.mcap",
+            start_us: 0,
+            end_us_inclusive: 1_000,
+            cursor_us: 100,
+            playing: false,
+            playback_loop: false,
+            previous_step_target_us: None,
+            next_step_target_us: None,
+            width: 320,
+            height: 240,
+            rate: 1.0,
+            playback: PlaybackSelection::Committed(SensorTimeRange::new(0, 1_001).unwrap()),
+            filters: &filters,
+            filters_bypassed: false,
+            filter_counts: None,
+            activity_on: &[],
+            activity_off: &[],
+        };
+        let packet = replay_ready(9, &snapshot).expect("ready packet with oversized chain");
+        let error = decode_worker_message(&packet).expect_err("six filters exceed the chain bound");
+        assert_eq!(error.category, DiagnosticCategory::Protocol);
+        assert!(error.fatal);
+        assert_eq!(error.message, "replay snapshot filter chain exceeds five stages");
+        assert_eq!(
+            error.cause(),
+            Some(&DecodeErrorCause::ReplayFilter(
+                replay_wire::ReplayFilterDecodeError::ChainTooLong
+            ))
         );
     }
 }

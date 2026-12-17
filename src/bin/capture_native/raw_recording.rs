@@ -29,6 +29,9 @@ use sha2::{Digest, Sha256};
 use super::{
     output::{OutputBus, publish_error},
     recorder_queue::{RecorderInput, RecorderQueue},
+    recording_error::{
+        DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
+    },
     state::{RawTrialState, StreamStats},
 };
 
@@ -648,7 +651,7 @@ pub(super) fn apply_raw_stop(
     report: &RawStopReport,
     stats: &Arc<Mutex<StreamStats>>,
     bus: &OutputBus,
-) -> Option<String> {
+) -> Option<RawFinalizeFailure> {
     let mut failure = None;
     {
         let mut stats = stats
@@ -715,15 +718,29 @@ pub(super) fn apply_raw_stop(
             } else {
                 wire::RecordingOutcome::FailedIncomplete
             };
+            let kind = if report.admission_failure.is_some() {
+                RawFinalizeFailureKind::AdmissionFailure
+            } else if execution_failure {
+                RawFinalizeFailureKind::ExecutionAbort
+            } else if operator_abort && !sink_lost {
+                RawFinalizeFailureKind::OperatorAbort
+            } else if sink_lost {
+                RawFinalizeFailureKind::SinkDetached
+            } else if report.receipt.is_none() {
+                RawFinalizeFailureKind::WriterUnavailable
+            } else {
+                RawFinalizeFailureKind::IncompleteEvidence
+            };
+            let typed_failure = RawFinalizeFailure::new(kind, outcome, message);
             recording.raw = RawTrialState::Incomplete {
                 path,
                 bytes_written,
                 blocks_admitted,
                 blocks_written,
                 outcome,
-                error: message.clone(),
+                failure: typed_failure.clone(),
             };
-            failure = Some(message);
+            failure = Some(typed_failure);
         }
     }
     bus.force_diagnostics();
@@ -731,12 +748,12 @@ pub(super) fn apply_raw_stop(
 }
 
 pub(super) fn request_derived_recording_stop(
-    raw_failure: Option<&str>,
+    raw_failure: Option<&RawFinalizeFailure>,
     queue: &RecorderQueue,
     bus: &OutputBus,
 ) {
     let request = match raw_failure {
-        Some(message) => RecorderInput::Abort(message.to_owned()),
+        Some(failure) => RecorderInput::Abort(failure.message().to_owned()),
         None => RecorderInput::Stop,
     };
     if let Err(error) = queue.push_control(request) {
@@ -758,7 +775,7 @@ pub(super) fn finish_raw_recording(
 ) {
     let report = stop.finish();
     let failure = apply_raw_stop(&report, stats, bus);
-    request_derived_recording_stop(failure.as_deref(), queue, bus);
+    request_derived_recording_stop(failure.as_ref(), queue, bus);
 }
 
 pub(super) fn stop_raw_recording(
@@ -786,51 +803,55 @@ pub(super) fn fail_raw_finalization_panic(
     stats: &Arc<Mutex<StreamStats>>,
     queue: &RecorderQueue,
     bus: &OutputBus,
-) -> Option<String> {
-    let message = {
+) -> Option<RawFinalizeFailure> {
+    let failure = {
         let mut stats = stats
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let message =
-            "raw EVT3 evidence finalization worker panicked; the completion marker is unconfirmed"
-                .to_owned();
-        if !stats.recording.raw.fail_finalization(message.clone()) {
+        let failure = RawFinalizeFailure::new(
+            RawFinalizeFailureKind::FinalizationPanic,
+            wire::RecordingOutcome::FailedIncomplete,
+            "raw EVT3 evidence finalization worker panicked; the completion marker is unconfirmed",
+        );
+        if !stats.recording.raw.fail_finalization(failure.clone()) {
             return None;
         }
-        message
+        failure
     };
     bus.force_diagnostics();
-    if let Err(error) = queue.push_control(RecorderInput::Abort(message.clone())) {
+    if let Err(error) = queue.push_control(RecorderInput::Abort(failure.message().to_owned())) {
         publish_error(bus, DiagnosticCategory::RecordingRawFinalize, &error);
     }
-    Some(message)
+    Some(failure)
 }
 
 pub(super) fn recover_derived_mcap(
     stats: &Arc<Mutex<StreamStats>>,
     bus: &Arc<OutputBus>,
-) -> Result<prophesee_events::raw_evt3::RawDerivationReport, String> {
+) -> Result<prophesee_events::raw_evt3::RawDerivationReport, DerivedOutputFailure> {
     let (mcap_path, raw_path) = {
         let stats = stats
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let recording = &stats.recording;
         if recording.raw.phase() != super::state::RawTrialPhase::Complete {
-            return Err("derived event MCAP recovery requires complete raw EVT3 evidence".into());
+            return Err(DerivedOutputFailure::recovery(
+                "derived event MCAP recovery requires complete raw EVT3 evidence",
+            ));
         }
         let mcap_path = recording
             .path
             .clone()
-            .ok_or_else(|| "the recording destination is unavailable".to_owned())?;
+            .ok_or_else(|| DerivedOutputFailure::recovery("the recording destination is unavailable"))?;
         let raw_path = recording
             .raw
             .path()
             .map(str::to_owned)
-            .ok_or_else(|| "the raw EVT3 evidence path is unavailable".to_owned())?;
+            .ok_or_else(|| DerivedOutputFailure::recovery("the raw EVT3 evidence path is unavailable"))?;
         (PathBuf::from(mcap_path), PathBuf::from(raw_path))
     };
     super::state::update_recording_stats(stats, bus, |recording| {
-        recording.error = None;
+        recording.clear_failure();
         recording.derived.begin_derivation();
     });
     if !mcap_path
@@ -838,22 +859,29 @@ pub(super) fn recover_derived_mcap(
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mcap"))
     {
-        return Err("derived event MCAP recovery requires an .mcap destination".into());
+        return Err(DerivedOutputFailure::recovery(
+            "derived event MCAP recovery requires an .mcap destination",
+        ));
     }
     if raw_evidence_path(&mcap_path).ok().as_deref() != Some(raw_path.as_path()) {
-        return Err("the raw EVT3 evidence path does not match the recording destination".into());
+        return Err(DerivedOutputFailure::recovery(
+            "the raw EVT3 evidence path does not match the recording destination",
+        ));
     }
-    native_recording::discard_incomplete_output(&mcap_path)
-        .map_err(|error| format!("cannot discard the incomplete derived MCAP: {error}"))?;
+    native_recording::discard_incomplete_output(&mcap_path).map_err(|error| {
+        DerivedOutputFailure::recovery(format!(
+            "cannot discard the incomplete derived MCAP: {error}"
+        ))
+    })?;
     let sidecar = checkpoint_sidecar_path(&mcap_path);
     match std::fs::remove_file(&sidecar) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!(
+            return Err(DerivedOutputFailure::recovery(format!(
                 "cannot discard the derived MCAP checkpoint sidecar {}: {error}",
                 sidecar.display()
-            ));
+            )));
         }
     }
     let derivation_started = std::time::Instant::now();
@@ -864,7 +892,11 @@ pub(super) fn recover_derived_mcap(
         &prophesee_events::raw_evt3::DerivationOptions::default(),
         Some(&spool_path),
     )
-    .map_err(|error| format!("cannot derive the event MCAP from raw EVT3 evidence: {error}"))?;
+    .map_err(|error| {
+        DerivedOutputFailure::recovery(format!(
+            "cannot derive the event MCAP from raw EVT3 evidence: {error}"
+        ))
+    })?;
     let elapsed_ms = u64::try_from(derivation_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     super::state::update_recording_stats(stats, bus, |recording| {
         recording.derived.derivation_elapsed_ms = elapsed_ms;
@@ -892,13 +924,13 @@ pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &A
                 .clone();
             super::state::update_recording_stats(stats, bus, |recording| {
                 recording.derived.derivation_complete(&report);
-                recording.error = None;
+                recording.clear_failure();
             });
             if let Some(mcap_path) = mcap_path {
                 remove_piezo_spool(Path::new(&mcap_path));
             }
         }
-        Err(error) => {
+        Err(failure) => {
             let raw_path = stats
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -908,11 +940,13 @@ pub(super) fn complete_derived_recovery(stats: &Arc<Mutex<StreamStats>>, bus: &A
                 .map(str::to_owned)
                 .unwrap_or_else(|| "the raw EVT3 evidence path".into());
             let warning = format!(
-                "Raw EVT3 evidence is complete at {raw_path}. Derived event MCAP unavailable: {error}"
+                "Raw EVT3 evidence is complete at {raw_path}. Derived event MCAP unavailable: {}",
+                failure.message()
             );
+            let failure = failure.with_message(warning);
             super::state::update_recording_stats(stats, bus, |recording| {
-                recording.derived.derivation_failed(error);
-                recording.error = Some(warning.clone());
+                recording.derived.derivation_failed(failure.clone());
+                recording.failure = Some(RecordingLifecycleError::DerivedOutput(failure));
             });
         }
     }

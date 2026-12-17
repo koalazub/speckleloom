@@ -12,6 +12,7 @@ use super::{
         fail_raw_finalization_panic, spawn_raw_finalization, stop_raw_recording,
     },
     recorder_queue::RecorderQueue,
+    recording_error::RawFinalizeFailure,
     state::StreamStats,
 };
 
@@ -176,7 +177,7 @@ impl RecordingRuntime {
         stats: &Arc<Mutex<StreamStats>>,
         queue: &RecorderQueue,
         bus: &OutputBus,
-    ) -> Option<String> {
+    ) -> Option<RawFinalizeFailure> {
         let slot = std::mem::replace(&mut self.raw, RawRecordingSlot::Idle);
         match slot {
             RawRecordingSlot::Finalizing(handle) => {
@@ -199,7 +200,7 @@ impl RecordingRuntime {
         abort: RawAbort,
         stats: &Arc<Mutex<StreamStats>>,
         bus: &OutputBus,
-    ) -> Option<String> {
+    ) -> Option<RawFinalizeFailure> {
         let slot = std::mem::replace(&mut self.raw, RawRecordingSlot::Idle);
         match slot {
             RawRecordingSlot::Active { session, .. } => {

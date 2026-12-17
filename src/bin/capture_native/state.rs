@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use capture_protocol_core::wire;
 use native_recording::{
-    NativeRecordingError, NativeRecordingFailureKind, NativeRecordingPhase, NativeRecordingStats,
+    NativeRecordingPhase, NativeRecordingStats,
 };
 use native_stream_types::NativeBatch;
 use prophesee_events::raw_evt3::RawDerivationReport;
@@ -12,6 +12,10 @@ use crate::diagnostic_category::DiagnosticCategory;
 use super::{
     output::{OutputBus, OutputFailure},
     rate_window::EventRateWindow,
+    recording_error::{
+        DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingFailureScope,
+        RecordingLifecycleError, RecordingStartFailure,
+    },
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -33,7 +37,7 @@ pub(super) enum RawTrialState {
         blocks_admitted: u64,
         blocks_written: u64,
         outcome: wire::RecordingOutcome,
-        error: String,
+        failure: RawFinalizeFailure,
     },
 }
 
@@ -107,9 +111,13 @@ impl RawTrialState {
     }
 
     pub(super) fn error(&self) -> Option<&str> {
+        self.failure().map(RawFinalizeFailure::message)
+    }
+
+    pub(super) fn failure(&self) -> Option<&RawFinalizeFailure> {
         match self {
+            Self::Incomplete { failure, .. } => Some(failure),
             Self::Absent | Self::Active { .. } | Self::Complete { .. } => None,
-            Self::Incomplete { error, .. } => Some(error),
         }
     }
 
@@ -135,7 +143,7 @@ impl RawTrialState {
         }
     }
 
-    pub(super) fn fail_finalization(&mut self, error: String) -> bool {
+    pub(super) fn fail_finalization(&mut self, failure: RawFinalizeFailure) -> bool {
         let (path, bytes_written, blocks_admitted, blocks_written) = match self {
             Self::Absent => return false,
             Self::Active { path } => (path.clone(), 0, 0, 0),
@@ -158,13 +166,14 @@ impl RawTrialState {
                 *blocks_written,
             ),
         };
+        let outcome = failure.outcome();
         *self = Self::Incomplete {
             path,
             bytes_written,
             blocks_admitted,
             blocks_written,
-            outcome: wire::RecordingOutcome::FailedIncomplete,
-            error,
+            outcome,
+            failure,
         };
         true
     }
@@ -223,45 +232,6 @@ impl DerivedMcapPhase {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DerivedMcapFailure {
-    kind: NativeRecordingFailureKind,
-    message: String,
-}
-
-impl DerivedMcapFailure {
-    pub(super) fn new(kind: NativeRecordingFailureKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn admission(message: impl Into<String>) -> Self {
-        Self::new(NativeRecordingFailureKind::Admission, message)
-    }
-
-    pub(super) fn other(message: impl Into<String>) -> Self {
-        Self::new(NativeRecordingFailureKind::Other, message)
-    }
-
-    pub(super) fn from_native_error(error: &NativeRecordingError, message: String) -> Self {
-        Self::new(error.kind(), message)
-    }
-
-    pub(super) fn from_native_snapshot(snapshot: &NativeRecordingStats) -> Self {
-        let kind = snapshot
-            .failure_kind
-            .unwrap_or(NativeRecordingFailureKind::Other);
-        let message = snapshot
-            .error
-            .clone()
-            .unwrap_or_else(|| "native MCAP writer failed".into());
-        Self::new(kind, message)
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct DerivedMcapStats {
     pub(super) phase: DerivedMcapPhase,
@@ -275,7 +245,7 @@ pub(super) struct DerivedMcapStats {
     pub(super) admission_failures: u64,
     pub(super) recovery_attempts: u32,
     pub(super) derivation_elapsed_ms: u64,
-    pub(super) error: Option<String>,
+    pub(super) failure: Option<DerivedOutputFailure>,
     pub(super) piezo_samples_written: u64,
 }
 
@@ -288,11 +258,11 @@ impl DerivedMcapStats {
         self.queue_bytes = snapshot.queue_bytes;
         self.high_water_bytes = self.high_water_bytes.max(snapshot.queue_high_water_bytes);
         if snapshot.phase == NativeRecordingPhase::Failed {
-            self.live_unavailable(DerivedMcapFailure::from_native_snapshot(snapshot));
+            self.live_unavailable(DerivedOutputFailure::from_native_snapshot(snapshot));
         }
     }
 
-    pub(super) fn live_unavailable(&mut self, failure: DerivedMcapFailure) {
+    pub(super) fn live_unavailable(&mut self, failure: DerivedOutputFailure) {
         if !matches!(
             self.phase,
             DerivedMcapPhase::LiveUnavailable
@@ -301,19 +271,19 @@ impl DerivedMcapStats {
                 | DerivedMcapPhase::Unavailable
         ) {
             self.live_failures = self.live_failures.saturating_add(1);
-            if failure.kind == NativeRecordingFailureKind::Admission {
+            if failure.is_admission() {
                 self.admission_failures = self.admission_failures.saturating_add(1);
             }
         }
         self.phase = DerivedMcapPhase::LiveUnavailable;
-        self.error = Some(failure.message);
+        self.failure = Some(failure);
         self.queue_bytes = 0;
     }
 
     pub(super) fn begin_derivation(&mut self) {
         self.phase = DerivedMcapPhase::DerivingFromRaw;
         self.recovery_attempts = self.recovery_attempts.saturating_add(1);
-        self.error = None;
+        self.failure = None;
         self.queue_bytes = 0;
     }
 
@@ -324,12 +294,16 @@ impl DerivedMcapStats {
         self.bytes_written = report.output_bytes;
         self.piezo_samples_written = report.piezo_sample_count;
         self.queue_bytes = 0;
-        self.error = None;
+        self.failure = None;
     }
 
-    pub(super) fn derivation_failed(&mut self, reason: String) {
+    pub(super) fn derivation_failed(&mut self, failure: DerivedOutputFailure) {
         self.phase = DerivedMcapPhase::Unavailable;
-        self.error = Some(reason);
+        self.failure = Some(failure);
+    }
+
+    pub(super) fn error(&self) -> Option<&str> {
+        self.failure.as_ref().map(DerivedOutputFailure::message)
     }
 
     pub(super) fn is_complete(&self) -> bool {
@@ -416,7 +390,7 @@ impl RecordingLifecycle {
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct RecordingStats {
     pub(super) path: Option<String>,
-    pub(super) error: Option<String>,
+    pub(super) failure: Option<RecordingLifecycleError>,
     pub(super) raw: RawTrialState,
     pub(super) derived: DerivedMcapStats,
 }
@@ -436,6 +410,34 @@ impl RecordingStats {
 
     pub(super) fn finalized(&self) -> bool {
         self.lifecycle().finalized()
+    }
+
+    pub(super) fn error_text(&self) -> Option<String> {
+        recording_error_text(self)
+    }
+
+    pub(super) fn primary_failure_category(&self) -> Option<DiagnosticCategory> {
+        recording_primary_category(self)
+    }
+
+    pub(super) fn failure_scope(&self) -> Option<RecordingFailureScope> {
+        self.raw
+            .failure()
+            .map(RawFinalizeFailure::scope)
+            .or_else(|| self.failure.as_ref().map(RecordingLifecycleError::scope))
+    }
+
+    pub(super) fn note_derived_failure(&mut self, failure: DerivedOutputFailure) {
+        self.derived.live_unavailable(failure.clone());
+        self.failure = Some(RecordingLifecycleError::DerivedOutput(failure));
+    }
+
+    pub(super) fn record_start_rejection(&mut self, failure: RecordingStartFailure) {
+        self.failure = Some(RecordingLifecycleError::StartRejected(failure));
+    }
+
+    pub(super) fn clear_failure(&mut self) {
+        self.failure = None;
     }
 }
 
@@ -505,116 +507,143 @@ pub(super) struct VisualizationStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RecordingFinish {
     Continuing {
-        derived_error: Option<String>,
+        derived_failure: Option<DerivedOutputFailure>,
     },
     Finalized {
-        derived_error: Option<String>,
+        derived_failure: Option<DerivedOutputFailure>,
     },
     Rejected {
         outcome: wire::RecordingOutcome,
-        message: String,
+        failure: DerivedOutputFailure,
     },
     Incomplete {
         outcome: wire::RecordingOutcome,
-        message: String,
-        derived_error: Option<String>,
+        failure: RawFinalizeFailure,
+        derived_failure: Option<DerivedOutputFailure>,
     },
 }
 
 impl RecordingFinish {
     pub(super) fn derived_failure(&self) -> bool {
         match self {
-            Self::Continuing { derived_error } | Self::Finalized { derived_error } => {
-                derived_error.is_some()
+            Self::Continuing { derived_failure } | Self::Finalized { derived_failure } => {
+                derived_failure.is_some()
             }
             Self::Rejected { .. } | Self::Incomplete { .. } => false,
         }
     }
 
-    pub(super) fn failure_report(&self) -> Option<&str> {
+    pub(super) fn failure_report(&self) -> Option<String> {
         match self {
-            Self::Rejected { message, .. } | Self::Incomplete { message, .. } => Some(message),
+            Self::Rejected { failure, .. } => Some(failure.message().to_owned()),
+            Self::Incomplete {
+                failure,
+                derived_failure,
+                ..
+            } => Some(match derived_failure {
+                Some(derived) if derived.message() != failure.message() => format!(
+                    "{}; derived event MCAP: {}",
+                    failure.message(),
+                    derived.message()
+                ),
+                _ => failure.message().to_owned(),
+            }),
+            Self::Continuing { .. } | Self::Finalized { .. } => None,
+        }
+    }
+
+    pub(super) fn failure_category(&self) -> Option<DiagnosticCategory> {
+        match self {
+            Self::Rejected { failure, .. } => Some(failure.category()),
+            Self::Incomplete { failure, .. } => Some(failure.category()),
             Self::Continuing { .. } | Self::Finalized { .. } => None,
         }
     }
 
     pub(super) fn apply(&self, recording: &mut RecordingStats) {
         match self {
-            Self::Continuing { derived_error } => {
-                if let Some(error) = derived_error {
-                    recording
-                        .derived
-                        .live_unavailable(DerivedMcapFailure::other(error.clone()));
-                }
-            }
-            Self::Finalized { derived_error } => {
-                match derived_error {
-                    Some(error) => recording
-                        .derived
-                        .live_unavailable(DerivedMcapFailure::other(error.clone())),
+            Self::Continuing { derived_failure } | Self::Finalized { derived_failure } => {
+                match derived_failure {
+                    Some(failure) => recording.note_derived_failure(failure.clone()),
                     None => {
-                        recording.derived.phase = DerivedMcapPhase::Complete;
-                        recording.derived.error = None;
+                        if matches!(self, Self::Finalized { .. }) {
+                            recording.derived.phase = DerivedMcapPhase::Complete;
+                            recording.derived.failure = None;
+                            recording.failure = None;
+                        }
                     }
                 }
-                recording.error = derived_error.clone();
             }
-            Self::Rejected { outcome, message } => {
+            Self::Rejected { outcome, failure } => {
                 recording.derived.phase = DerivedMcapPhase::Failed { outcome: *outcome };
-                recording.error = Some(message.clone());
+                recording.derived.failure = Some(failure.clone());
+                recording.failure = Some(RecordingLifecycleError::DerivedOutput(failure.clone()));
             }
             Self::Incomplete {
                 outcome,
-                derived_error,
-                ..
+                failure,
+                derived_failure,
             } => {
-                recording.raw.set_incomplete_outcome(*outcome);
-                if let Some(error) = derived_error {
-                    recording
-                        .derived
-                        .live_unavailable(DerivedMcapFailure::other(error.clone()));
+                if recording.raw.failure().is_none() {
+                    recording.raw.fail_finalization(failure.clone());
                 }
-                recording.error = derived_error.clone();
+                recording.raw.set_incomplete_outcome(*outcome);
+                match derived_failure {
+                    Some(derived) => recording.note_derived_failure(derived.clone()),
+                    None => recording.failure = None,
+                }
             }
         }
+    }
+}
+
+fn combine_derived_failures(
+    prior_failure: Option<&DerivedOutputFailure>,
+    finalize_failure: Option<&DerivedOutputFailure>,
+) -> Option<DerivedOutputFailure> {
+    match (prior_failure, finalize_failure) {
+        (Some(prior), Some(finalize)) if prior.message() == finalize.message() => {
+            Some(prior.clone())
+        }
+        (Some(prior), Some(finalize)) => Some(
+            prior.with_message(format!("{}; {}", prior.message(), finalize.message())),
+        ),
+        (Some(prior), None) => Some(prior.clone()),
+        (None, Some(finalize)) => Some(finalize.clone()),
+        (None, None) => None,
     }
 }
 
 pub(super) fn recording_finish(
     raw: RawTrialPhase,
     raw_outcome: wire::RecordingOutcome,
-    raw_error: Option<&str>,
-    prior_error: Option<&str>,
-    finalize_error: Option<&str>,
+    raw_failure: Option<&RawFinalizeFailure>,
+    prior_failure: Option<&DerivedOutputFailure>,
+    finalize_failure: Option<&DerivedOutputFailure>,
 ) -> RecordingFinish {
-    let derived_error = match (prior_error, finalize_error) {
-        (Some(prior), Some(finalize)) if prior == finalize => Some(prior.to_owned()),
-        (Some(prior), Some(finalize)) => Some(format!("{prior}; {finalize}")),
-        (Some(error), None) | (None, Some(error)) => Some(error.to_owned()),
-        (None, None) => None,
-    };
+    let derived_failure = combine_derived_failures(prior_failure, finalize_failure);
     match raw {
-        RawTrialPhase::Absent => match derived_error {
-            Some(message) => RecordingFinish::Rejected {
+        RawTrialPhase::Absent => match derived_failure {
+            Some(failure) => RecordingFinish::Rejected {
                 outcome: wire::RecordingOutcome::FailedIncomplete,
-                message,
+                failure,
             },
             None => RecordingFinish::Finalized {
-                derived_error: None,
+                derived_failure: None,
             },
         },
-        RawTrialPhase::Active => RecordingFinish::Continuing { derived_error },
-        RawTrialPhase::Complete => RecordingFinish::Finalized { derived_error },
+        RawTrialPhase::Active => RecordingFinish::Continuing { derived_failure },
+        RawTrialPhase::Complete => RecordingFinish::Finalized { derived_failure },
         RawTrialPhase::Incomplete => {
-            let raw_message = raw_error.map_or_else(
-                || "raw EVT3 evidence is incomplete".to_owned(),
-                str::to_owned,
-            );
-            let derived_error = derived_error.filter(|error| Some(error.as_str()) != raw_error);
-            let message = match &derived_error {
-                Some(derived) => format!("{raw_message}; derived event MCAP: {derived}"),
-                None => raw_message,
-            };
+            let failure = raw_failure.cloned().unwrap_or_else(|| {
+                RawFinalizeFailure::new(
+                    RawFinalizeFailureKind::IncompleteEvidence,
+                    wire::RecordingOutcome::FailedIncomplete,
+                    "raw EVT3 evidence is incomplete",
+                )
+            });
+            let derived_failure =
+                derived_failure.filter(|derived| derived.message() != failure.message());
             let outcome = match raw_outcome {
                 wire::RecordingOutcome::AbortedIncomplete => {
                     wire::RecordingOutcome::AbortedIncomplete
@@ -623,8 +652,8 @@ pub(super) fn recording_finish(
             };
             RecordingFinish::Incomplete {
                 outcome,
-                message,
-                derived_error,
+                failure,
+                derived_failure,
             }
         }
     }
@@ -634,13 +663,13 @@ pub(super) fn recording_finish(
 struct RecordingDiagnosticsKey {
     lifecycle: RecordingLifecycle,
     path: Option<String>,
-    error: Option<String>,
+    failure: Option<RecordingLifecycleError>,
     raw_phase: RawTrialPhase,
     raw_path: Option<String>,
     raw_outcome: wire::RecordingOutcome,
-    raw_error: Option<String>,
+    raw_failure: Option<RawFinalizeFailure>,
     derived_phase: DerivedMcapPhase,
-    derived_error: Option<String>,
+    derived_failure: Option<DerivedOutputFailure>,
     derived_path: Option<String>,
 }
 
@@ -649,13 +678,13 @@ impl RecordingDiagnosticsKey {
         Self {
             lifecycle: recording.lifecycle(),
             path: recording.path.clone(),
-            error: recording.error.clone(),
+            failure: recording.failure.clone(),
             raw_phase: recording.raw.phase(),
             raw_path: recording.raw.path().map(str::to_owned),
             raw_outcome: recording.raw.outcome(),
-            raw_error: recording.raw.error().map(str::to_owned),
+            raw_failure: recording.raw.failure().cloned(),
             derived_phase: recording.derived.phase,
-            derived_error: recording.derived.error.clone(),
+            derived_failure: recording.derived.failure.clone(),
             derived_path: recording.derived.path.clone(),
         }
     }
@@ -848,27 +877,59 @@ pub(super) fn recording_raw_phase(stats: &Arc<Mutex<StreamStats>>) -> RawTrialPh
 
 pub(super) fn raw_trial_snapshot(
     stats: &Arc<Mutex<StreamStats>>,
-) -> (RawTrialPhase, wire::RecordingOutcome, Option<String>) {
+) -> (
+    RawTrialPhase,
+    wire::RecordingOutcome,
+    Option<RawFinalizeFailure>,
+) {
     let stats = stats
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     (
         stats.recording.raw.phase(),
         stats.recording.raw.outcome(),
-        stats.recording.raw.error().map(str::to_owned),
+        stats.recording.raw.failure().cloned(),
     )
 }
 
 pub(super) fn recording_error_text(recording: &RecordingStats) -> Option<String> {
-    match (recording.raw.error(), recording.error.as_deref()) {
-        (Some(raw), Some(derived)) => Some(format!("{raw}; derived event MCAP: {derived}")),
+    let raw_error = recording.raw.failure().map(RawFinalizeFailure::message);
+    let derived_failure = match &recording.failure {
+        Some(RecordingLifecycleError::DerivedOutput(failure)) => Some(failure),
+        Some(_) => None,
+        None => recording.derived.failure.as_ref(),
+    };
+    let other_error = match &recording.failure {
+        Some(RecordingLifecycleError::DerivedOutput(_)) | None => None,
+        Some(failure) => Some(failure.message()),
+    };
+    match (raw_error, derived_failure) {
+        (Some(raw), Some(derived)) => {
+            Some(format!("{raw}; derived event MCAP: {}", derived.message()))
+        }
         (Some(raw), None) => Some(raw.to_owned()),
         (None, Some(derived)) if recording.raw.path().is_some() => {
-            Some(format!("derived event MCAP: {derived}"))
+            Some(format!("derived event MCAP: {}", derived.message()))
         }
-        (None, Some(error)) => Some(error.to_owned()),
-        (None, None) => None,
+        (None, Some(derived)) => Some(derived.message().to_owned()),
+        (None, None) => other_error.map(str::to_owned),
     }
+}
+
+pub(super) fn recording_primary_category(
+    recording: &RecordingStats,
+) -> Option<DiagnosticCategory> {
+    if let Some(raw) = recording.raw.failure() {
+        return Some(raw.category());
+    }
+    if let Some(failure) = &recording.failure {
+        return Some(failure.category());
+    }
+    recording
+        .derived
+        .failure
+        .as_ref()
+        .map(DerivedOutputFailure::category)
 }
 
 pub(super) fn recording_report(
@@ -889,6 +950,8 @@ pub(super) fn recording_report(
             .min(u64::MAX as usize) as u64,
         finalized: recording.finalized(),
         error: recording_error_text(recording),
+        error_category: recording_primary_category(recording)
+            .map(|category| category.as_str().to_owned()),
         outcome: recording.outcome(),
         raw_evidence: capture_protocol_core::RawEvidenceReport {
             phase: raw.wire_phase(),
@@ -898,6 +961,9 @@ pub(super) fn recording_report(
             blocks_admitted: raw.blocks_admitted(),
             finalized: raw.finalized(),
             error: raw.error().map(str::to_owned),
+            error_category: raw
+                .failure()
+                .map(|failure| failure.category().as_str().to_owned()),
         },
         derived_mcap: capture_protocol_core::DerivedMcapReport {
             phase: derived.phase.wire_phase(),
@@ -912,7 +978,11 @@ pub(super) fn recording_report(
             recovery_attempts: derived.recovery_attempts,
             derivation_elapsed_ms: derived.derivation_elapsed_ms,
             finalized: derived.is_complete(),
-            error: derived.error.clone(),
+            error: derived.error().map(str::to_owned),
+            error_category: derived
+                .failure
+                .as_ref()
+                .map(|failure| failure.category().as_str().to_owned()),
             piezo_samples_written: derived.piezo_samples_written,
         },
     }
@@ -943,6 +1013,6 @@ pub(super) fn recording_summary_text(recording: &RecordingStats) -> String {
         recording.derived.admission_failures,
         recording.derived.recovery_attempts,
         recording.derived.derivation_elapsed_ms,
-        recording.derived.error,
+        recording.derived.error(),
     )
 }

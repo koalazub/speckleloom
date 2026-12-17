@@ -334,7 +334,7 @@ fn pending_configuration_blocks_record_start_but_does_not_block_shutdown() {
 
     assert!(SessionStatus::Shutdown.is_stopping());
     assert!(
-        SessionStatus::Failed(NativeWorkerFailure::Other("worker is stopping".into()))
+        SessionStatus::Failed(NativeWorkerFailure::state("worker is stopping"))
             .is_stopping()
     );
     assert!(!SessionStatus::Running.is_stopping());
@@ -693,7 +693,9 @@ fn rejected_start_does_not_replace_an_active_or_failed_recording() {
             stats.recording = recording_with_lifecycle(lifecycle);
             stats.recording.path = Some("existing.mcap".into());
             stats.recording.derived.events_written = 19;
-            stats.recording.error = Some("original recording status".into());
+            stats.recording.failure = Some(RecordingLifecycleError::DerivedOutput(
+                DerivedOutputFailure::other("original recording status"),
+            ));
         }
         reject_recording_start(
             &stats,
@@ -701,7 +703,10 @@ fn rejected_start_does_not_replace_an_active_or_failed_recording() {
             &OutputBus::default(),
             Path::new("rejected.mcap"),
             false,
-            "start rejected",
+            &RecordingStartFailure::new(
+                RecordingStartFailureKind::CaptureAdmission,
+                "start rejected",
+            ),
         )
         .unwrap();
         let stats = stats.lock().unwrap();
@@ -709,7 +714,11 @@ fn rejected_start_does_not_replace_an_active_or_failed_recording() {
         assert_eq!(stats.recording.path.as_deref(), Some("existing.mcap"));
         assert_eq!(stats.recording.derived.events_written, 19);
         assert_eq!(
-            stats.recording.error.as_deref(),
+            stats
+                .recording
+                .failure
+                .as_ref()
+                .map(RecordingLifecycleError::message),
             Some("original recording status")
         );
     }
@@ -1345,7 +1354,7 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
         wire::RecordingOutcome::AbortedIncomplete
     );
     assert!(!recording.finalized());
-    assert_eq!(recording.error.as_deref(), Some(failure.as_str()));
+    assert_eq!(recording.error_text().as_deref(), Some(failure.as_str()));
 
     let packet = next_packet(&bus);
     let envelope = packet_envelope(&packet);

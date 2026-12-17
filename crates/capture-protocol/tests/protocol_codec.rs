@@ -87,6 +87,7 @@ fn diagnostics_report() -> DiagnosticsReport {
             queue_bytes: 4_096,
             finalized: false,
             error: None,
+            error_category: None,
             outcome: wire::RecordingOutcome::Unknown,
             raw_evidence: capture_protocol_core::RawEvidenceReport {
                 phase: wire::RawEvidencePhase::Recording,
@@ -96,6 +97,7 @@ fn diagnostics_report() -> DiagnosticsReport {
                 blocks_admitted: 12,
                 finalized: false,
                 error: None,
+                error_category: None,
             },
             derived_mcap: capture_protocol_core::DerivedMcapReport {
                 phase: wire::DerivedMcapPhase::Live,
@@ -111,6 +113,7 @@ fn diagnostics_report() -> DiagnosticsReport {
                 derivation_elapsed_ms: 0,
                 finalized: false,
                 error: None,
+                error_category: None,
                 piezo_samples_written: 5,
             },
         },
@@ -2008,6 +2011,33 @@ fn extension_hook_receives_unhandled_payloads_once() {
     );
     assert!(result.is_err());
     assert_eq!(calls, 1);
+}
+
+#[test]
+fn diagnostics_round_trip_preserves_recording_error_categories() {
+    let mut report = diagnostics_report();
+    report.recording.error = Some("raw failed".into());
+    report.recording.error_category = Some("recording_raw_finalize".into());
+    report.recording.raw_evidence.error = Some("raw failed".into());
+    report.recording.raw_evidence.error_category = Some("recording_raw_finalize".into());
+    report.recording.derived_mcap.error = Some("derived failed".into());
+    report.recording.derived_mcap.error_category = Some("recording_derived_output".into());
+    let packet = encode_diagnostics(&report).unwrap();
+    let CommonMessage::Diagnostics(decoded) = decode_size_prefixed(&packet, &mut 0).unwrap() else {
+        panic!("diagnostics expected");
+    };
+    assert_eq!(
+        decoded.recording.error_category.as_deref(),
+        Some("recording_raw_finalize")
+    );
+    assert_eq!(
+        decoded.recording.raw_evidence.error_category.as_deref(),
+        Some("recording_raw_finalize")
+    );
+    assert_eq!(
+        decoded.recording.derived_mcap.error_category.as_deref(),
+        Some("recording_derived_output")
+    );
 }
 
 fn configuration_state() -> configuration::ConfigurationState {

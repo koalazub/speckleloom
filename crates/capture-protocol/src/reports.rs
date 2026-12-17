@@ -56,6 +56,7 @@ pub struct RawEvidenceReport {
     pub blocks_admitted: u64,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +74,7 @@ pub struct DerivedMcapReport {
     pub derivation_elapsed_ms: u64,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
     pub piezo_samples_written: u64,
 }
 
@@ -94,6 +96,7 @@ pub struct RecordingReport {
     pub queue_bytes: u64,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
     pub outcome: wire::RecordingOutcome,
     pub raw_evidence: RawEvidenceReport,
     pub derived_mcap: DerivedMcapReport,

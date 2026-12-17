@@ -1545,23 +1545,59 @@ impl CommandState {
             }
         }
         if let Some(error) = recording_diagnostics.error.as_deref() {
-            if recording_diagnostics.phase == Some(RecordingPhase::Completed)
-                && recording_diagnostics.outcome == RecordingOutcome::Completed
-            {
+            let category = recording_diagnostics
+                .error_category
+                .as_deref()
+                .map(crate::session_diagnostics::DiagnosticCategory::from_wire);
+            let raw_failure = recording_diagnostics.raw_evidence.error.is_some()
+                || recording_diagnostics
+                    .raw_evidence
+                    .error_category
+                    .as_deref()
+                    .is_some_and(|category| {
+                        matches!(
+                            crate::session_diagnostics::DiagnosticCategory::from_wire(category),
+                            crate::session_diagnostics::DiagnosticCategory::RecordingRawFinalize
+                                | crate::session_diagnostics::DiagnosticCategory::RecordingAbort
+                        )
+                    });
+            let derived_only = !raw_failure
+                && (matches!(
+                    category,
+                    Some(crate::session_diagnostics::DiagnosticCategory::RecordingDerivedOutput)
+                ) || (recording_diagnostics.raw_evidence.path.is_some()
+                    && matches!(
+                        category,
+                        Some(
+                            crate::session_diagnostics::DiagnosticCategory::RecordingSubmit
+                                | crate::session_diagnostics::DiagnosticCategory::RecordingOverflow
+                                | crate::session_diagnostics::DiagnosticCategory::PiezoSpool
+                                | crate::session_diagnostics::DiagnosticCategory::RecordingFinish
+                        )
+                    ))
+                    || (recording_diagnostics.phase == Some(RecordingPhase::Completed)
+                        && recording_diagnostics.outcome == RecordingOutcome::Completed));
+            let start_rejected = matches!(
+                category,
+                Some(crate::session_diagnostics::DiagnosticCategory::RecordingStart)
+            ) || recording_diagnostics.phase == Some(RecordingPhase::Idle)
+                || (recording_diagnostics.phase == Some(RecordingPhase::Failed)
+                    && recording_diagnostics.outcome == RecordingOutcome::Rejected);
+            if derived_only {
                 self.set_notice(CommandNotice::warning(
                     NoticeTopic::Recording,
                     format!("Raw EVT3 recording saved. Derived MCAP unavailable: {error}"),
                 ));
+            } else if start_rejected {
+                self.latch_critical(
+                    NoticeTopic::Recording,
+                    &format!("Recording start rejected: {error}"),
+                );
             } else {
-                let category = if recording_diagnostics.phase == Some(RecordingPhase::Idle)
-                    || (recording_diagnostics.phase == Some(RecordingPhase::Failed)
-                        && recording_diagnostics.outcome == RecordingOutcome::Rejected)
-                {
-                    "Recording start rejected"
-                } else {
-                    "Recording backend failure"
-                };
-                self.latch_critical(NoticeTopic::Recording, &format!("{category}: {error}"));
+                self.latch_critical(
+                    NoticeTopic::Recording,
+                    &format!("Recording backend failure: {error}"),
+                );
             }
         }
         self.resolve_pending_on_terminal(observation.message);
@@ -2489,6 +2525,7 @@ mod tests {
                 queue_bytes: Some(0),
                 finalized: recording_phase == capture_protocol::wire::RecordingPhase::Completed,
                 error: None,
+                error_category: None,
                 outcome: capture_protocol::wire::RecordingOutcome::Unknown,
                 raw_evidence: Default::default(),
                 derived_mcap: Default::default(),
@@ -2697,5 +2734,59 @@ mod tests {
         assert_eq!(problem.severity, NoticeSeverity::Failure);
         assert_eq!(problem.topic, NoticeTopic::Preview);
         assert_eq!(problem.message, "worker busy");
+    }
+
+    #[test]
+    fn live_derived_failure_is_noncritical_while_raw_finalize_failure_is_trial_critical() {
+        use capture_protocol::wire::{
+            DerivedMcapPhase, RawEvidencePhase, RecordingOutcome, RecordingPhase,
+        };
+        let mut state = CommandState::default();
+        state.begin_source(capture_protocol::Source::Synthetic);
+        let mut live = snapshot(74, RecordingPhase::Recording, false);
+        {
+            let recording = &mut live.diagnostics.as_mut().unwrap().recording;
+            recording.path = Some("/scratch/live.mcap".into());
+            recording.error = Some("derived event MCAP: live MCAP write failed".into());
+            recording.error_category = Some("recording_submit".into());
+            recording.raw_evidence.phase = Some(RawEvidencePhase::Recording);
+            recording.raw_evidence.path = Some("/scratch/live.evt3".into());
+            recording.derived_mcap.phase = Some(DerivedMcapPhase::LiveUnavailable);
+            recording.derived_mcap.path = Some("/scratch/live.mcap".into());
+            recording.derived_mcap.error = Some("live MCAP write failed".into());
+            recording.derived_mcap.error_category = Some("recording_submit".into());
+        }
+        state.reconcile(&live);
+        assert!(!state.has_error(), "{:?}", state.message());
+        assert!(
+            state
+                .message()
+                .is_some_and(|message| message.contains("Derived MCAP unavailable")),
+            "{:?}",
+            state.message()
+        );
+
+        let mut raw = CommandState::default();
+        raw.begin_source(capture_protocol::Source::Synthetic);
+        let mut failed = snapshot(75, RecordingPhase::Failed, false);
+        {
+            let recording = &mut failed.diagnostics.as_mut().unwrap().recording;
+            recording.path = Some("/scratch/live.mcap".into());
+            recording.outcome = RecordingOutcome::FailedIncomplete;
+            recording.error = Some("raw finalize failed".into());
+            recording.error_category = Some("recording_raw_finalize".into());
+            recording.raw_evidence.phase = Some(RawEvidencePhase::Failed);
+            recording.raw_evidence.path = Some("/scratch/live.evt3".into());
+            recording.raw_evidence.error = Some("raw finalize failed".into());
+            recording.raw_evidence.error_category = Some("recording_raw_finalize".into());
+        }
+        raw.reconcile(&failed);
+        assert!(raw.has_error(), "{:?}", raw.message());
+        assert!(
+            raw.message()
+                .is_some_and(|message| message.contains("raw finalize failed")),
+            "{:?}",
+            raw.message()
+        );
     }
 }

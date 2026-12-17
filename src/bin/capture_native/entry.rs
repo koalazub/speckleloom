@@ -158,11 +158,15 @@ pub(super) fn main() -> ExitCode {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .acquisition
         .total_events;
-    let terminal_error = result.as_ref().err().map(ToString::to_string);
-    let terminal_category = result.as_ref().err().map_or(
-        DiagnosticCategory::NativeWorker,
-        NativeWorkerFailure::category,
-    );
+    let terminal_failure = result.as_ref().err().map(NativeWorkerFailure::terminal_failure);
+    let terminal_error = terminal_failure
+        .as_ref()
+        .map(|failure| failure.message().to_owned());
+    let terminal_category = terminal_failure
+        .as_ref()
+        .map_or(DiagnosticCategory::NativeWorker, |failure| {
+            failure.category()
+        });
     if let Some(error) = terminal_error.as_deref() {
         publish_error(&bus, terminal_category, error);
         eprintln!("{error}");

@@ -474,7 +474,7 @@ fn raw_admission_failure_is_visible_and_never_claims_completion() {
     let queued = queue.state.lock().unwrap();
     assert!(matches!(
         queued.items.front(),
-        Some(RecorderInput::Abort(reason)) if reason == &message
+        Some(RecorderInput::Abort(reason)) if reason == message.message()
     ));
     assert_eq!(queued.pending_control_operations, 1);
 }
@@ -618,27 +618,33 @@ fn raw_stop_rejects_complete_receipts_with_aborts_and_sink_loss_on_operator_abor
 
 #[test]
 fn raw_finalize_failure_is_trial_critical_while_derived_mcap_failure_is_not() {
+    let derived_failure = DerivedOutputFailure::finish("MCAP finalization failed");
     let derived_only = recording_finish(
         RawTrialPhase::Complete,
         wire::RecordingOutcome::Completed,
         None,
         None,
-        Some("MCAP finalization failed"),
+        Some(&derived_failure),
     );
     assert_eq!(
         derived_only,
         RecordingFinish::Finalized {
-            derived_error: Some("MCAP finalization failed".into()),
+            derived_failure: Some(derived_failure.clone()),
         }
     );
     assert!(derived_only.derived_failure());
     assert!(derived_only.failure_report().is_none());
 
+    let raw_failure_value = RawFinalizeFailure::new(
+        RawFinalizeFailureKind::IncompleteEvidence,
+        wire::RecordingOutcome::FailedIncomplete,
+        "raw EVT3 evidence is incomplete: pool exhausted",
+    );
     let raw_failure = recording_finish(
         RawTrialPhase::Incomplete,
         wire::RecordingOutcome::FailedIncomplete,
-        Some("raw EVT3 evidence is incomplete: pool exhausted"),
-        Some("MCAP finalization failed"),
+        Some(&raw_failure_value),
+        Some(&derived_failure),
         None,
     );
     assert!(!raw_failure.derived_failure());
@@ -652,7 +658,7 @@ fn raw_finalize_failure_is_trial_critical_while_derived_mcap_failure_is_not() {
             blocks_admitted: 0,
             blocks_written: 0,
             outcome: wire::RecordingOutcome::FailedIncomplete,
-            error: "raw EVT3 evidence is incomplete: pool exhausted".into(),
+            failure: raw_failure_value.clone(),
         },
         ..RecordingStats::default()
     };
@@ -665,19 +671,20 @@ fn raw_finalize_failure_is_trial_critical_while_derived_mcap_failure_is_not() {
     assert!(!recording.finalized());
     assert!(
         recording
-            .error
+            .error_text()
             .as_deref()
             .is_some_and(|error| error.contains("MCAP finalization failed"))
     );
 
+    let legacy_failure = DerivedOutputFailure::finish("writer failed");
     let legacy = recording_finish(
         RawTrialPhase::Absent,
         wire::RecordingOutcome::Unknown,
         None,
         None,
-        Some("writer failed"),
+        Some(&legacy_failure),
     );
-    assert_eq!(legacy.failure_report(), Some("writer failed"));
+    assert_eq!(legacy.failure_report().as_deref(), Some("writer failed"));
     assert!(!legacy.derived_failure());
     let mut recording = RecordingStats::default();
     legacy.apply(&mut recording);
@@ -707,7 +714,9 @@ fn diagnostics_report_raw_evidence_separately_from_derived_event_output() {
         bytes_written: 7_000,
         ..DerivedMcapStats::default()
     };
-    stats.recording.error = Some("MCAP writer failed".into());
+    stats.recording.failure = Some(RecordingLifecycleError::DerivedOutput(
+        DerivedOutputFailure::finish("MCAP writer failed"),
+    ));
     let packet = diagnostics_packet(&stats, 0, 1, 1).unwrap();
     let recording = packet_envelope(&packet)
         .payload_as_diagnostics()
@@ -980,7 +989,7 @@ fn real_writer_failure_latches_admission_and_reports_one_cause() {
     );
     let recording = stats.lock().unwrap().recording.clone();
     assert_eq!(recording.phase(), wire::RecordingPhase::Failed);
-    assert_eq!(recording.error.as_deref(), Some(failure.as_str()));
+    assert_eq!(recording.error_text().as_deref(), Some(failure.as_str()));
     assert!(!recording.finalized());
     assert!(recorder.is_none());
     assert_eq!(recording.path.as_deref(), path.to_str());
@@ -1184,4 +1193,211 @@ fn output_error_unwinds_through_worker_cleanup_and_finalizes_an_incomplete_recor
         queue.state.lock().unwrap().lifecycle,
         QueueLifecycle::Closed
     );
+}
+
+#[test]
+fn recording_lifecycle_errors_map_to_explicit_categories_and_scopes() {
+    use crate::diagnostic_category::DiagnosticCategory;
+    use native_recording::{NativeRecordingFailureKind, NativeRecordingFinalizeError};
+
+    let start = RecordingStartFailure::new(RecordingStartFailureKind::Destination, "exists");
+    assert_eq!(start.category(), DiagnosticCategory::RecordingStart);
+    assert_eq!(start.scope(), RecordingFailureScope::TrialCritical);
+
+    let raw_cancel = RawFinalizeFailure::new(
+        RawFinalizeFailureKind::OperatorAbort,
+        wire::RecordingOutcome::AbortedIncomplete,
+        "operator stopped",
+    );
+    assert_eq!(raw_cancel.category(), DiagnosticCategory::RecordingAbort);
+    let raw_failure = RawFinalizeFailure::new(
+        RawFinalizeFailureKind::AdmissionFailure,
+        wire::RecordingOutcome::FailedIncomplete,
+        "raw admission overflow",
+    );
+    assert_eq!(raw_failure.category(), DiagnosticCategory::RecordingRawFinalize);
+    assert_eq!(raw_failure.scope(), RecordingFailureScope::TrialCritical);
+
+    let disk_full_error = NativeRecordingFinalizeError::Failed {
+        message: "disk full".into(),
+    };
+    let disk_full = DerivedOutputFailure::from_finalize_error(&disk_full_error, "disk full");
+    assert_eq!(disk_full.category(), DiagnosticCategory::RecordingFinish);
+    assert_eq!(
+        disk_full.finalize_failure_kind(),
+        Some(NativeFinalizeFailureKind::Failed)
+    );
+    assert_eq!(disk_full.scope(), RecordingFailureScope::DerivedOnly);
+    let admission = DerivedOutputFailure::admission("live MCAP overflow");
+    assert_eq!(admission.category(), DiagnosticCategory::RecordingOverflow);
+    assert_eq!(
+        admission.native_failure_kind(),
+        Some(NativeRecordingFailureKind::Admission)
+    );
+    let submit = DerivedOutputFailure::submit("writer failed");
+    assert_eq!(submit.category(), DiagnosticCategory::RecordingSubmit);
+    let recovery = DerivedOutputFailure::recovery("raw derivation failed");
+    assert_eq!(recovery.category(), DiagnosticCategory::RecordingDerivedOutput);
+    assert_eq!(recovery.scope(), RecordingFailureScope::DerivedOnly);
+    let piezo = DerivedOutputFailure::piezo_spool("spool failed");
+    assert_eq!(piezo.category(), DiagnosticCategory::PiezoSpool);
+
+    let camera = CameraTerminalFailure::categorized(
+        DiagnosticCategory::CameraConfiguration,
+        "configuration rejected",
+    );
+    assert_eq!(camera.kind(), CameraTerminalFailureKind::Configuration);
+    assert_eq!(camera.category(), DiagnosticCategory::CameraConfiguration);
+    assert_eq!(camera.scope(), RecordingFailureScope::TrialCritical);
+    let wrapped = RecordingLifecycleError::from(camera);
+    assert_eq!(wrapped.category(), DiagnosticCategory::CameraConfiguration);
+    assert_eq!(wrapped.scope(), RecordingFailureScope::TrialCritical);
+}
+
+#[test]
+fn diagnostics_map_typed_lifecycle_failures_to_separate_protocol_fields() {
+    use crate::diagnostic_category::DiagnosticCategory;
+
+    let raw_failure = RawFinalizeFailure::new(
+        RawFinalizeFailureKind::AdmissionFailure,
+        wire::RecordingOutcome::FailedIncomplete,
+        "raw admission overflow",
+    );
+    let derived_failure = DerivedOutputFailure::submit("live MCAP submit failed");
+    let mut stats = StreamStats::default();
+    stats.recording.path = Some("trial.mcap".into());
+    stats.recording.raw = RawTrialState::Incomplete {
+        path: "trial.evt3".into(),
+        bytes_written: 0,
+        blocks_admitted: 0,
+        blocks_written: 0,
+        outcome: wire::RecordingOutcome::FailedIncomplete,
+        failure: raw_failure,
+    };
+    stats.recording.derived.phase = DerivedMcapPhase::LiveUnavailable;
+    stats.recording.derived.failure = Some(derived_failure.clone());
+    stats.recording.failure = Some(RecordingLifecycleError::DerivedOutput(derived_failure));
+    let packet = diagnostics_packet(&stats, 0, 1, 1).unwrap();
+    let recording = packet_envelope(&packet)
+        .payload_as_diagnostics()
+        .unwrap()
+        .recording()
+        .unwrap();
+    assert_eq!(recording.phase(), wire::RecordingPhase::Failed);
+    assert_eq!(recording.outcome(), wire::RecordingOutcome::FailedIncomplete);
+    assert_eq!(
+        recording.error_category(),
+        Some(DiagnosticCategory::RecordingRawFinalize.as_str())
+    );
+    assert_eq!(
+        recording.raw_evidence().unwrap().error_category(),
+        Some(DiagnosticCategory::RecordingRawFinalize.as_str())
+    );
+    assert_eq!(
+        recording.derived_mcap().unwrap().error_category(),
+        Some(DiagnosticCategory::RecordingSubmit.as_str())
+    );
+
+    let mut live = StreamStats::default();
+    live.recording.path = Some("trial.mcap".into());
+    live.recording.raw = RawTrialState::active("trial.evt3".into());
+    live.recording
+        .note_derived_failure(DerivedOutputFailure::submit("live MCAP write failed"));
+    let packet = diagnostics_packet(&live, 0, 1, 1).unwrap();
+    let recording = packet_envelope(&packet)
+        .payload_as_diagnostics()
+        .unwrap()
+        .recording()
+        .unwrap();
+    assert_eq!(recording.phase(), wire::RecordingPhase::Recording);
+    assert_eq!(recording.outcome(), wire::RecordingOutcome::Unknown);
+    assert_eq!(
+        recording.error_category(),
+        Some(DiagnosticCategory::RecordingSubmit.as_str())
+    );
+    assert_eq!(recording.raw_evidence().unwrap().error(), None);
+    assert_eq!(recording.raw_evidence().unwrap().error_category(), None);
+    assert_eq!(
+        recording.derived_mcap().unwrap().error_category(),
+        Some(DiagnosticCategory::RecordingSubmit.as_str())
+    );
+
+    let mut recovered = StreamStats::default();
+    recovered.recording.path = Some("trial.mcap".into());
+    recovered.recording.raw = RawTrialState::Complete {
+        path: "trial.evt3".into(),
+        bytes_written: 16,
+        blocks_admitted: 1,
+        blocks_written: 1,
+    };
+    let recovery_failure = DerivedOutputFailure::recovery("raw derivation failed");
+    recovered.recording.derived.derivation_failed(recovery_failure.clone());
+    recovered.recording.failure =
+        Some(RecordingLifecycleError::DerivedOutput(recovery_failure));
+    let packet = diagnostics_packet(&recovered, 0, 1, 1).unwrap();
+    let recording = packet_envelope(&packet)
+        .payload_as_diagnostics()
+        .unwrap()
+        .recording()
+        .unwrap();
+    assert_eq!(recording.phase(), wire::RecordingPhase::Completed);
+    assert_eq!(recording.outcome(), wire::RecordingOutcome::Completed);
+    assert!(recording.finalized());
+    assert_eq!(
+        recording.error_category(),
+        Some(DiagnosticCategory::RecordingDerivedOutput.as_str())
+    );
+    let raw = recording.raw_evidence().unwrap();
+    assert!(raw.finalized());
+    assert_eq!(raw.error(), None);
+    assert_eq!(raw.error_category(), None);
+    let derived = recording.derived_mcap().unwrap();
+    assert_eq!(derived.phase(), wire::DerivedMcapPhase::Unavailable);
+    assert_eq!(
+        derived.error_category(),
+        Some(DiagnosticCategory::RecordingDerivedOutput.as_str())
+    );
+}
+
+#[test]
+fn raw_finalize_failure_is_applied_before_derived_stop_is_queued() {
+    use crate::diagnostic_category::DiagnosticCategory;
+
+    let scratch = ScratchDirectory::new();
+    let destination = scratch.path().join("stop-ordering.mcap");
+    let session = RawRecordingSession::create(RawEvidenceInput {
+        recording_path: &destination,
+        info: &raw_test_info(),
+        model: &CameraModelId::new("prophesee_evk4"),
+        configuration: &raw_test_configuration(),
+        evt3_state: None,
+    })
+    .unwrap();
+    let stop = session.stop(
+        || true,
+        || (NativeRawSinkTelemetry::default(), None),
+        Some(RawAbort::Failure("raw finalize failed".into())),
+    );
+    let stats = Arc::new(Mutex::new(StreamStats::default()));
+    let queue = Arc::new(RecorderQueue::new());
+    let bus = Arc::new(OutputBus::default());
+    finish_raw_recording(stop, &stats, &queue, &bus);
+    let recording = stats.lock().unwrap().recording.clone();
+    let raw_failure = recording
+        .raw
+        .failure()
+        .expect("typed raw finalize failure");
+    assert_eq!(raw_failure.kind(), RawFinalizeFailureKind::ExecutionAbort);
+    assert_eq!(raw_failure.category(), DiagnosticCategory::RecordingRawFinalize);
+    assert_eq!(recording.phase(), wire::RecordingPhase::Failed);
+    assert_eq!(
+        recording.failure_scope(),
+        Some(RecordingFailureScope::TrialCritical)
+    );
+    let queued = queue.state.lock().unwrap();
+    assert_eq!(queued.pending_control_operations, 1);
+    assert!(matches!(
+        queued.items.front(),
+        Some(RecorderInput::Abort(message)) if message == "raw finalize failed"
+    ));
 }

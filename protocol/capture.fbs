@@ -298,6 +298,7 @@ table RawEvidenceDiagnostics {
   blocks_admitted:ulong;
   finalized:bool;
   error:string;
+  error_category:string;
 }
 
 table DerivedMcapDiagnostics {
@@ -314,6 +315,7 @@ table DerivedMcapDiagnostics {
   derivation_elapsed_ms:ulong;
   finalized:bool;
   error:string;
+  error_category:string;
   piezo_samples_written:ulong;
 }
 
@@ -326,6 +328,7 @@ table RecordingDiagnostics {
   queue_bytes:ulong;
   finalized:bool;
   error:string;
+  error_category:string;
   outcome:RecordingOutcome;
   raw_evidence:RawEvidenceDiagnostics;
   derived_mcap:DerivedMcapDiagnostics;

@@ -92,7 +92,7 @@ fn complete_raw_evidence_recovers_a_failed_live_mcap_losslessly() {
         stats
             .recording
             .derived
-            .live_unavailable(DerivedMcapFailure::admission(
+            .live_unavailable(DerivedOutputFailure::admission(
                 "live MCAP admission overflow",
             ));
     }
@@ -110,7 +110,7 @@ fn complete_raw_evidence_recovers_a_failed_live_mcap_losslessly() {
     assert_eq!(recording.derived.live_failures, 1);
     assert_eq!(recording.derived.admission_failures, 1);
     assert_eq!(recording.derived.recovery_attempts, 1);
-    assert!(recording.derived.error.is_none());
+    assert!(recording.derived.failure.is_none());
     assert_eq!(
         recording.derived.bytes_written,
         std::fs::metadata(&destination).unwrap().len()
@@ -163,7 +163,7 @@ fn recovery_failure_from_a_corrupt_piezo_spool_stays_visible() {
         stats
             .recording
             .derived
-            .live_unavailable(DerivedMcapFailure::admission(
+            .live_unavailable(DerivedOutputFailure::admission(
                 "live MCAP admission overflow",
             ));
     }
@@ -172,7 +172,7 @@ fn recovery_failure_from_a_corrupt_piezo_spool_stays_visible() {
     assert_eq!(recording.derived.phase, DerivedMcapPhase::Unavailable);
     assert!(
         recording
-            .error
+            .error_text()
             .as_deref()
             .is_some_and(|error| error.contains("Raw EVT3 evidence is complete")
                 && error.contains("Derived event MCAP unavailable"))
@@ -203,7 +203,7 @@ fn recovery_refuses_a_non_mcap_destination_without_touching_raw_evidence() {
         stats
             .recording
             .derived
-            .live_unavailable(DerivedMcapFailure::admission(
+            .live_unavailable(DerivedOutputFailure::admission(
                 "live MCAP admission overflow",
             ));
     }
@@ -215,8 +215,7 @@ fn recovery_refuses_a_non_mcap_destination_without_touching_raw_evidence() {
     assert!(
         recording
             .derived
-            .error
-            .as_deref()
+            .error()
             .is_some_and(|error| error.contains(".mcap destination"))
     );
     assert_eq!(std::fs::read(&raw_path).unwrap(), raw_before);
@@ -225,17 +224,18 @@ fn recovery_refuses_a_non_mcap_destination_without_touching_raw_evidence() {
 
 #[test]
 fn active_raw_evidence_keeps_recording_when_the_derived_mcap_fails() {
+    let prior_failure = DerivedOutputFailure::submit("MCAP admission overflow");
     let finish = recording_finish(
         RawTrialPhase::Active,
         wire::RecordingOutcome::Unknown,
         None,
-        Some("MCAP admission overflow"),
+        Some(&prior_failure),
         None,
     );
     assert_eq!(
         finish,
         RecordingFinish::Continuing {
-            derived_error: Some("MCAP admission overflow".into()),
+            derived_failure: Some(prior_failure),
         }
     );
     assert!(finish.derived_failure());
@@ -289,7 +289,11 @@ fn recording_phase_is_projected_from_the_raw_and_derived_artifacts() {
         blocks_admitted: 0,
         blocks_written: 0,
         outcome: wire::RecordingOutcome::FailedIncomplete,
-        error: "raw EVT3 evidence is incomplete".into(),
+        failure: RawFinalizeFailure::new(
+            RawFinalizeFailureKind::IncompleteEvidence,
+            wire::RecordingOutcome::FailedIncomplete,
+            "raw EVT3 evidence is incomplete",
+        ),
     };
     assert_eq!(recording.phase(), wire::RecordingPhase::Failed);
     assert_eq!(
@@ -432,7 +436,7 @@ fn raw_piezo_spool_survives_derived_start_failure_and_stop_recovers() {
     assert_eq!(recording.derived.triggers_written, 2);
     assert_eq!(recording.derived.piezo_samples_written, 4);
     assert_eq!(recording.derived.recovery_attempts, 1);
-    assert!(recording.derived.error.is_none());
+    assert!(recording.derived.failure.is_none());
     assert_eq!(recording.phase(), wire::RecordingPhase::Completed);
     assert!(!piezo_spool_path(&destination).exists());
 }
@@ -495,7 +499,7 @@ fn raw_piezo_spool_survives_writer_status_failure_and_stop_recovers() {
     assert_eq!(recording.derived.triggers_written, 2);
     assert_eq!(recording.derived.piezo_samples_written, 4);
     assert_eq!(recording.derived.recovery_attempts, 1);
-    assert!(recording.derived.error.is_none());
+    assert!(recording.derived.failure.is_none());
     assert_eq!(recording.phase(), wire::RecordingPhase::Completed);
     assert!(!piezo_spool_path(&destination).exists());
 }
@@ -566,7 +570,7 @@ fn raw_piezo_spool_survives_recorder_queue_abort_and_stop_recovers() {
     assert_eq!(recording.derived.triggers_written, 2);
     assert_eq!(recording.derived.piezo_samples_written, 8);
     assert_eq!(recording.derived.recovery_attempts, 1);
-    assert!(recording.derived.error.is_none());
+    assert!(recording.derived.failure.is_none());
     assert_eq!(recording.phase(), wire::RecordingPhase::Completed);
     assert!(!piezo_spool_path(&destination).exists());
     assert_eq!(queue.pending_bytes(), 0);

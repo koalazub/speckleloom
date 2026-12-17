@@ -298,7 +298,7 @@ impl CommandContext<'_> {
             }
             WorkerCommand::Fatal(message) => {
                 self.status
-                    .replace_failure(NativeWorkerFailure::Other(message));
+                    .replace_failure(NativeWorkerFailure::state(message));
                 return Ok(CommandAction::BreakCommands);
             }
         }
@@ -476,8 +476,10 @@ impl CommandContext<'_> {
                         let failed =
                             native_configuration::failed_state(request, &previous, error.clone());
                         publish_configuration_state(self.bus, &failed)?;
-                        self.status
-                            .replace_failure(NativeWorkerFailure::Other(error));
+                        self.status.replace_failure(NativeWorkerFailure::categorized(
+                            DiagnosticCategory::CameraConfiguration,
+                            error,
+                        ));
                         return Ok(CommandAction::ExitCameraLoop);
                     }
                 };
@@ -508,8 +510,9 @@ impl CommandContext<'_> {
                     native_configuration::failed_state(request, &previous, message.clone());
                 publish_configuration_state(self.bus, &failed)?;
                 publish_error(self.bus, category.clone(), &message);
-                self.status
-                    .replace_failure(NativeWorkerFailure::Categorized { category, message });
+                self.status.replace_failure(NativeWorkerFailure::categorized(
+                    category, message,
+                ));
                 return Ok(CommandAction::ExitCameraLoop);
             }
             self.camera_session.wake_cancel();
@@ -524,8 +527,10 @@ impl CommandContext<'_> {
                     let failed =
                         native_configuration::failed_state(request, &previous, message.clone());
                     publish_configuration_state(self.bus, &failed)?;
-                    self.status
-                        .replace_failure(NativeWorkerFailure::Other(message));
+                    self.status.replace_failure(NativeWorkerFailure::categorized(
+                        DiagnosticCategory::CameraConfiguration,
+                        message,
+                    ));
                     return Ok(CommandAction::ExitCameraLoop);
                 }
             };
@@ -594,6 +599,9 @@ pub(super) fn run_camera(
         accumulation_ms,
         target_fps: preview_fps,
         ..Default::default()
+    })
+    .map_err(|error| {
+        NativeWorkerFailure::categorized(DiagnosticCategory::CameraConfiguration, error)
     })?;
     let mut camera_session = CameraSession::open()?;
     let info = camera_session.info().clone();
@@ -703,7 +711,7 @@ pub(super) fn run_camera(
         'camera_loop: loop {
             recording.poll_raw_finalization(&stats, &recorder_queue, &bus);
             if let Some(error) = bus.output_error() {
-                status.replace_failure(NativeWorkerFailure::Other(error));
+                status.replace_failure(NativeWorkerFailure::state(error));
             }
             if recorder_queue.admission_failure().is_some()
                 || stats
@@ -756,9 +764,10 @@ pub(super) fn run_camera(
             if let Err(error) =
                 configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
             {
-                status.replace_failure(NativeWorkerFailure::Other(format!(
-                    "could not reconcile camera configuration: {error}"
-                )));
+                status.replace_failure(NativeWorkerFailure::categorized(
+                    DiagnosticCategory::CameraConfiguration,
+                    format!("could not reconcile camera configuration: {error}"),
+                ));
             }
             if status.is_running() {
                 loop {
@@ -802,9 +811,10 @@ pub(super) fn run_camera(
             if let Err(error) =
                 configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
             {
-                status.replace_failure(NativeWorkerFailure::Other(format!(
-                    "could not reconcile camera configuration: {error}"
-                )));
+                status.replace_failure(NativeWorkerFailure::categorized(
+                    DiagnosticCategory::CameraConfiguration,
+                    format!("could not reconcile camera configuration: {error}"),
+                ));
             }
             if status.is_stopping() {
                 break;
@@ -849,9 +859,12 @@ pub(super) fn run_camera(
                     if let Err(error) =
                         configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
                     {
-                        status.replace_failure(NativeWorkerFailure::Other(format!(
-                            "could not reconcile camera configuration after close: {error}"
-                        )));
+                        status.replace_failure(NativeWorkerFailure::categorized(
+                            DiagnosticCategory::CameraConfiguration,
+                            format!(
+                                "could not reconcile camera configuration after close: {error}"
+                            ),
+                        ));
                     }
                     if !configuration.pending_sensor.is_pending() {
                         break;
@@ -859,20 +872,20 @@ pub(super) fn run_camera(
                 }
                 Err(camera_error) => {
                     let category = camera_error.category;
-                    status.replace_failure(NativeWorkerFailure::Categorized {
-                        category: category.clone(),
-                        message: camera_error.message.clone(),
-                    });
+                    status.replace_failure(NativeWorkerFailure::categorized(
+                        category.clone(),
+                        camera_error.message.clone(),
+                    ));
                     if let Err(reconciliation_error) =
                         configuration.reconcile_submission(camera_session.camera_mut()?, &bus)
                     {
-                        status.replace_failure(NativeWorkerFailure::Categorized {
+                        status.replace_failure(NativeWorkerFailure::categorized(
                             category,
-                            message: format!(
+                            format!(
                                 "{}; configuration reconciliation failed: {reconciliation_error}",
                                 camera_error.message
                             ),
-                        });
+                        ));
                     }
                     if !configuration.pending_sensor.is_pending() {
                         break;
@@ -884,7 +897,7 @@ pub(super) fn run_camera(
     })();
 
     if let Err(error) = hot_pixel.cancel(&bus) {
-        status.record_failure(NativeWorkerFailure::Other(error));
+        status.record_failure(NativeWorkerFailure::state(error));
     }
     if let Err(error) = native_cleanup_owner::begin_cleanup() {
         status.record_failure(error.into());
@@ -935,6 +948,7 @@ pub(super) fn run_camera(
     };
     let recorder_error = raw_shutdown_failure
         .or(raw_join_failure)
+        .map(|failure| failure.message().to_owned())
         .or_else(|| status.failure_message());
     if let Err(error) = workers.finish(recorder_error) {
         status.record_failure(error.into());
@@ -966,7 +980,7 @@ pub(super) fn run_camera(
             }
         };
         if let Some(error) = finished.error.as_ref() {
-            status.record_failure(NativeWorkerFailure::Other(error.clone()));
+            status.record_failure(NativeWorkerFailure::state(error.clone()));
             publish_error(&bus, DiagnosticCategory::Visualization, error);
         }
         update_visualization_snapshot(&stats, &bus, &finished);

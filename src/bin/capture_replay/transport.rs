@@ -63,6 +63,7 @@ fn control_reader(sender: SyncSender<ControlEvent>) {
                     category: DiagnosticCategory::Control,
                     message: format!("control input failed: {error}"),
                     fatal: true,
+                    cause: None,
                 });
             }
         }

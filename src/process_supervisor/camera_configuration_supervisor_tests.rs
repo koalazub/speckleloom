@@ -55,6 +55,7 @@ fn diagnostics_with_recording_phase(phase: Option<RecordingPhase>) -> Diagnostic
             queue_bytes: None,
             finalized: false,
             error: None,
+            error_category: None,
             outcome: capture_protocol::wire::RecordingOutcome::Unknown,
             raw_evidence: Default::default(),
             derived_mcap: Default::default(),

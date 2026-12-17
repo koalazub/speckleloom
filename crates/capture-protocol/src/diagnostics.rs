@@ -82,6 +82,7 @@ pub struct RawEvidenceDiagnostics {
     pub blocks_admitted: Option<u64>,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,6 +100,7 @@ pub struct DerivedMcapDiagnostics {
     pub derivation_elapsed_ms: Option<u64>,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
     pub piezo_samples_written: Option<u64>,
 }
 
@@ -120,6 +122,7 @@ pub struct RecordingDiagnostics {
     pub queue_bytes: Option<u64>,
     pub finalized: bool,
     pub error: Option<String>,
+    pub error_category: Option<String>,
     pub outcome: wire::RecordingOutcome,
     pub raw_evidence: RawEvidenceDiagnostics,
     pub derived_mcap: DerivedMcapDiagnostics,
@@ -236,6 +239,8 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
             queue_bytes: recording.map(|value| value.queue_bytes()),
             finalized: recording.is_some_and(|value| value.finalized()),
             error: recording.and_then(|value| value.error().map(str::to_owned)),
+            error_category: recording
+                .and_then(|value| value.error_category().map(str::to_owned)),
             outcome: recording_outcome
                 .map(decode_wire_enum)
                 .transpose()?
@@ -248,6 +253,8 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
                 blocks_admitted: raw_evidence.map(|value| value.blocks_admitted()),
                 finalized: raw_evidence.is_some_and(|value| value.finalized()),
                 error: raw_evidence.and_then(|value| value.error().map(str::to_owned)),
+                error_category: raw_evidence
+                    .and_then(|value| value.error_category().map(str::to_owned)),
             },
             derived_mcap: DerivedMcapDiagnostics {
                 phase: derived_mcap_phase.map(decode_wire_enum).transpose()?,
@@ -263,6 +270,8 @@ pub fn decode_diagnostics(item: wire::Diagnostics<'_>) -> Result<Diagnostics, Pr
                 derivation_elapsed_ms: derived_mcap.map(|value| value.derivation_elapsed_ms()),
                 finalized: derived_mcap.is_some_and(|value| value.finalized()),
                 error: derived_mcap.and_then(|value| value.error().map(str::to_owned)),
+                error_category: derived_mcap
+                    .and_then(|value| value.error_category().map(str::to_owned)),
                 piezo_samples_written: derived_mcap.map(|value| value.piezo_samples_written()),
             },
         },

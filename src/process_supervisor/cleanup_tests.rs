@@ -13,6 +13,7 @@ fn recording(
         queue_bytes: Some(128),
         finalized,
         error: None,
+        error_category: None,
         outcome: capture_protocol::wire::RecordingOutcome::Unknown,
         raw_evidence: Default::default(),
         derived_mcap: Default::default(),

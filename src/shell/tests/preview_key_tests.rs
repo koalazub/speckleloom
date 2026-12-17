@@ -43,6 +43,7 @@ fn preview_snapshot(paused: bool, diagnostic_sequence: u64) -> Snapshot {
                 queue_bytes: None,
                 finalized: false,
                 error: None,
+                error_category: None,
                 outcome: capture_protocol::wire::RecordingOutcome::Unknown,
                 raw_evidence: Default::default(),
                 derived_mcap: Default::default(),

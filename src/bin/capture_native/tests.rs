@@ -23,6 +23,12 @@ use crate::{
         RecordingCamera, RecordingStart, finish_recording, queue_recording_start_typed,
         queue_recording_start_with_context, recorder_worker, reject_recording_start,
     },
+    recording_error::{
+        CameraTerminalFailure, CameraTerminalFailureKind, DerivedOutputFailure,
+        NativeFinalizeFailureKind, RawFinalizeFailure, RawFinalizeFailureKind,
+        RecordingFailureScope, RecordingLifecycleError, RecordingStartFailure,
+        RecordingStartFailureKind,
+    },
     rerun::*,
     runtime::RecordingRuntime,
     session::SessionStatus,
