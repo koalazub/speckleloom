@@ -14,7 +14,7 @@ use super::{
     state::StreamStats,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct DisplayCadence {
     core: DisplayCadenceCore,
     origin: Instant,

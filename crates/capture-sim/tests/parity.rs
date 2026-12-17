@@ -6,20 +6,19 @@ use std::io::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use app_service_core::{
-    Settings, SettingsStorage, SettingsStorageError, parse_settings, render_settings,
-    save_settings,
+    Settings, SettingsStorage, SettingsStorageError, parse_settings, render_settings, save_settings,
 };
 use capture_sim::{
     AppendOpen, ArtifactViolation, ClipLimits, ClipMode, ClipRequest, FinalizationErrorKind,
-    FinalizationExpectation, FinalizationOracle, FinalizationProtocol, MCAP_MAGIC,
-    MCAP_COMPLETION_ATTACHMENT_NAME, McapChannel, McapRecording, OutputHash, PiezoSample,
-    PiezoSpoolWriter, RECORDING_MARKER_CONTENT, REPLAY_INDEX_MAGIC, REPLAY_INDEX_VERSION,
-    RawEvt3Recording, RrdArtifactWriter, RrdOpen, STAGED_RRD_OUTPUT_NAME,
+    FinalizationExpectation, FinalizationOracle, FinalizationProtocol,
+    MCAP_COMPLETION_ATTACHMENT_NAME, MCAP_MAGIC, McapChannel, McapRecording, OutputHash,
+    PiezoSample, PiezoSpoolWriter, RECORDING_MARKER_CONTENT, REPLAY_INDEX_MAGIC,
+    REPLAY_INDEX_VERSION, RawEvt3Recording, RrdArtifactWriter, RrdOpen, STAGED_RRD_OUTPUT_NAME,
     STAGED_RRD_RECOVERY_NAME, ScenarioId, ScenarioPlan, SettingsDocument, SettingsStore, SimSeed,
     StagedRrdPublication, StagedRrdState, StorageError, StorageLimits, Vfs, VfsPath,
     clip_temporary_path, crc32, encode_mcap_artifact, encode_piezo_batch, encode_rrd_artifact,
@@ -29,21 +28,20 @@ use capture_sim::{
 };
 use mcap::Summary;
 use native_raw_evt3::{
-    HostReceipt, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer,
-    RecoveredRecording, RecoveryOutcome, encode_evidence_completion_record,
+    HostReceipt, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer, RecoveredRecording,
+    RecoveryOutcome, encode_evidence_completion_record,
 };
 use native_recording::{
     INCOMPLETE_MARKER_CONTENT, NativeDeviceInfo, NativeRecorder, NativeRecordingConfiguration,
-    recovery_marker_path, recording_marker_path,
+    recording_marker_path, recovery_marker_path,
 };
 use native_stream_types::{
-    NativeBatch, NativeEvent, NativeTrigger, PiezoBatch,
-    PiezoSample as ProductionPiezoSample, decode_piezo_batch,
-    encode_piezo_batch as encode_production_piezo_batch, mcap_contract,
+    NativeBatch, NativeEvent, NativeTrigger, PiezoBatch, PiezoSample as ProductionPiezoSample,
+    decode_piezo_batch, encode_piezo_batch as encode_production_piezo_batch, mcap_contract,
 };
 use prophesee_events::replay_index::{
-    ReplayIndexError, REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC as PRODUCTION_INDEX_MAGIC,
-    REPLAY_INDEX_VERSION as PRODUCTION_INDEX_VERSION, RrdOutput, RrdOutputError,
+    REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC as PRODUCTION_INDEX_MAGIC,
+    REPLAY_INDEX_VERSION as PRODUCTION_INDEX_VERSION, ReplayIndexError, RrdOutput, RrdOutputError,
     build_replay_index, inspect_replay_index,
 };
 use sha2::{Digest, Sha256};
@@ -55,10 +53,6 @@ mod protocol {
 #[allow(dead_code)]
 #[path = "../../../src/replay_clip.rs"]
 mod replay_clip;
-
-#[allow(dead_code)]
-#[path = "../../native-piezo/src/spool.rs"]
-mod production_spool;
 
 static NEXT_TREE: AtomicU64 = AtomicU64::new(1);
 static NEXT_SETTINGS_TEMP: AtomicU64 = AtomicU64::new(1);
@@ -164,10 +158,7 @@ fn real_write_new_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -232,10 +223,7 @@ impl SettingsStorage for RealSettingsStorage {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let sequence = NEXT_SETTINGS_TEMP.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(
-            ".settings-{}-{sequence}.tmp",
-            std::process::id()
-        ));
+        let temporary = parent.join(format!(".settings-{}-{sequence}.tmp", std::process::id()));
         let result = (|| -> Result<(), std::io::Error> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -301,7 +289,8 @@ fn parity_harness_detects_injected_drift() {
 }
 
 #[test]
-fn mcap_simulated_container_semantics_match_production_native_recorder_with_non_byte_identical_codecs() {
+fn mcap_simulated_container_semantics_match_production_native_recorder_with_non_byte_identical_codecs()
+ {
     let contract = [
         (McapChannel::Events, mcap_contract::EVENT_CHANNEL),
         (McapChannel::Triggers, mcap_contract::TRIGGER_CHANNEL),
@@ -391,7 +380,10 @@ fn mcap_simulated_container_semantics_match_production_native_recorder_with_non_
     assert_eq!(production_receipt.triggers_written, 1);
     assert_eq!(production_receipt.piezo_samples_written, 1);
     let production_bytes = fs::read(&production_path).unwrap();
-    assert_eq!(production_bytes.len() as u64, production_receipt.bytes_written);
+    assert_eq!(
+        production_bytes.len() as u64,
+        production_receipt.bytes_written
+    );
     assert_eq!(&production_bytes[..8], &MCAP_MAGIC[..]);
     let production_summary = Summary::read(&production_bytes)
         .unwrap()
@@ -483,12 +475,10 @@ fn mcap_simulated_container_semantics_match_production_native_recorder_with_non_
         ),
         Ok(())
     );
-    let expectation = FinalizationExpectation::new(
-        FinalizationProtocol::NativeRecordingMcap,
-        &simulated_path,
-    )
-    .with_marker(&marker_paths.marker)
-    .with_recovery(&marker_paths.recovery);
+    let expectation =
+        FinalizationExpectation::new(FinalizationProtocol::NativeRecordingMcap, &simulated_path)
+            .with_marker(&marker_paths.marker)
+            .with_recovery(&marker_paths.recovery);
     FinalizationOracle::verify(&vfs, &expectation).unwrap();
     vfs.crash();
     validate_mcap_path(&vfs, &simulated_path).unwrap();
@@ -642,7 +632,9 @@ fn raw_evt3_recording_parity_uses_production_codec_and_writer_bytes() {
     let production_receipt = writer.finish();
     let production_marker = match production_receipt.outcome {
         RawEvt3Outcome::Complete(marker) => marker,
-        RawEvt3Outcome::Incomplete(reason) => panic!("production raw writer incomplete: {reason:?}"),
+        RawEvt3Outcome::Incomplete(reason) => {
+            panic!("production raw writer incomplete: {reason:?}")
+        }
     };
     let production_bytes = fs::read(&real_path).unwrap();
     assert_eq!(
@@ -695,7 +687,10 @@ fn raw_evt3_recording_parity_uses_production_codec_and_writer_bytes() {
         .zip(production_recovered.blocks.iter())
     {
         assert_eq!(simulated_block.sequence, production_block.sequence);
-        assert_eq!(simulated_block.host_receipt_unix_ns, production_block.host_receipt_unix_ns);
+        assert_eq!(
+            simulated_block.host_receipt_unix_ns,
+            production_block.host_receipt_unix_ns
+        );
         assert_eq!(
             simulated_block.host_receipt_monotonic_ns,
             production_block.host_receipt_monotonic_ns
@@ -769,7 +764,10 @@ fn raw_evt3_recording_parity_uses_production_codec_and_writer_bytes() {
         ),
         Ok(())
     );
-    assert_ne!(receipt.marker.completed_unix_ns, production_marker.completed_unix_ns);
+    assert_ne!(
+        receipt.marker.completed_unix_ns,
+        production_marker.completed_unix_ns
+    );
     vfs.verify_invariants().unwrap();
 }
 
@@ -847,12 +845,9 @@ fn piezo_codec_matches_production_codec_and_production_spool_writer_bytes() {
     let real_recording = tree.resolve(&recording_path);
     fs::create_dir_all(real_recording.parent().unwrap()).unwrap();
     let real_spool = tree.resolve(&spool);
-    assert_eq!(
-        production_spool::spool_path(&real_recording),
-        real_spool
-    );
+    assert_eq!(native_piezo::spool_path(&real_recording), real_spool);
     let mut production_writer =
-        production_spool::PiezoSpoolWriter::create_new(&real_recording).unwrap();
+        native_piezo::PiezoSpoolWriter::create_new(&real_recording).unwrap();
     production_writer.append(&production_a).unwrap();
     production_writer.append(&production_b).unwrap();
     let production_receipt = production_writer.finish().unwrap();
@@ -886,11 +881,7 @@ fn piezo_codec_matches_production_codec_and_production_spool_writer_bytes() {
         Ok(())
     );
     assert_eq!(
-        check_parity_u64(
-            "piezo_spool.records",
-            receipt.records,
-            2
-        ),
+        check_parity_u64("piezo_spool.records", receipt.records, 2),
         Ok(())
     );
     assert_eq!(
@@ -921,7 +912,7 @@ fn piezo_codec_matches_production_codec_and_production_spool_writer_bytes() {
         ),
         Ok(())
     );
-    let production_summary = production_spool::read_spool(&real_spool).unwrap();
+    let production_summary = native_piezo::read_spool(&real_spool).unwrap();
     assert_eq!(
         check_parity_u64(
             "piezo_spool.production_summary.records",
@@ -962,13 +953,13 @@ fn piezo_codec_matches_production_codec_and_production_spool_writer_bytes() {
     let production_corrupt = tree.resolve(&p("corrupt.piezo.partial"));
     fs::write(&production_corrupt, &corrupt_file).unwrap();
     assert!(matches!(
-        production_spool::read_spool(&production_corrupt),
-        Err(production_spool::PiezoSpoolError::TruncatedPayload { .. })
+        native_piezo::read_spool(&production_corrupt),
+        Err(native_piezo::PiezoSpoolError::TruncatedPayload { .. })
     ));
     let existing_spool = tree.resolve(&p("existing.mcap.piezo.partial"));
     fs::write(&existing_spool, b"known-good").unwrap();
     let existing_recording = tree.resolve(&p("existing.mcap"));
-    assert!(production_spool::PiezoSpoolWriter::create_new(&existing_recording).is_err());
+    assert!(native_piezo::PiezoSpoolWriter::create_new(&existing_recording).is_err());
     assert_eq!(fs::read(&existing_spool).unwrap(), b"known-good");
     vfs.verify_invariants().unwrap();
 }
@@ -1020,8 +1011,7 @@ fn rrd_staged_publication_matches_production_rrd_output_and_simulated_envelope_b
     let production_bytes = output.commit().unwrap();
     assert_eq!(production_bytes, encoded.len() as u64);
     assert_eq!(fs::read(&real_destination).unwrap(), encoded);
-    let production_marker =
-        PathBuf::from(format!("{}.INCOMPLETE.txt", real_destination.display()));
+    let production_marker = PathBuf::from(format!("{}.INCOMPLETE.txt", real_destination.display()));
     assert!(!production_marker.exists());
     drop(output);
     assert!(!production_staging.exists());
@@ -1086,9 +1076,11 @@ fn rrd_staged_publication_matches_production_rrd_output_and_simulated_envelope_b
 
 #[test]
 fn settings_codec_and_atomic_publication_match_production_policy_and_real_file() {
-    let mut settings = Settings::default();
-    settings.output_dir = "/tmp/events".into();
-    settings.accumulation_ms = 50;
+    let mut settings = Settings {
+        output_dir: "/tmp/events".into(),
+        accumulation_ms: 50,
+        ..Default::default()
+    };
     let rendered = render_settings(&settings);
     assert!(parse_settings(&rendered).clean());
     let document = SettingsDocument::parse(rendered.as_bytes()).unwrap();
@@ -1117,10 +1109,7 @@ fn settings_codec_and_atomic_publication_match_production_policy_and_real_file()
         path: real_path.clone(),
     };
     save_settings(&storage, &settings).unwrap();
-    assert_eq!(
-        storage.read().unwrap().as_deref(),
-        Some(rendered.as_str())
-    );
+    assert_eq!(storage.read().unwrap().as_deref(), Some(rendered.as_str()));
     let disk_bytes = fs::read(&real_path).unwrap();
     assert_eq!(
         check_parity_bytes("settings_file", &virtual_bytes, &disk_bytes),
@@ -1234,7 +1223,11 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem() {
         .collect::<Vec<_>>();
     assert!(metadata.iter().any(|record| record.name == "bench"));
     assert!(metadata.iter().any(|record| record.name == "run_stats"));
-    assert!(metadata.iter().any(|record| record.name == "clip_provenance"));
+    assert!(
+        metadata
+            .iter()
+            .any(|record| record.name == "clip_provenance")
+    );
     assert_eq!(report.events, 200);
 
     let existing_path = tree.resolve(&p("existing.mcap"));
@@ -1314,10 +1307,7 @@ fn clip_export_publication_matches_production_writer_and_real_filesystem() {
         |_| Ok(()),
     )
     .unwrap();
-    assert_eq!(
-        simulated_receipt.bytes_written,
-        clip_bytes_sim.len() as u64
-    );
+    assert_eq!(simulated_receipt.bytes_written, clip_bytes_sim.len() as u64);
     assert_eq!(vfs.file_bytes(&output).unwrap(), clip_bytes_sim);
     assert!(vfs.symlink_metadata(&temporary).is_err());
     let expectation = FinalizationExpectation::new(FinalizationProtocol::ClipExport, &output)
@@ -1397,7 +1387,7 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
     assert_eq!(&index_bytes[..8], &PRODUCTION_INDEX_MAGIC[..]);
     assert_eq!(PRODUCTION_INDEX_MAGIC, REPLAY_INDEX_MAGIC);
     assert_eq!(PRODUCTION_INDEX_VERSION, REPLAY_INDEX_VERSION);
-    assert_eq!(PRODUCTION_INDEX_HEADER_BYTES, 140);
+    assert_eq!(REPLAY_INDEX_HEADER_BYTES, 140);
     assert_eq!(production_summary.header.version, 3);
     assert_eq!(production_summary.header.header_bytes as usize, 140);
     assert_eq!(
@@ -1426,20 +1416,23 @@ fn replay_index_production_codec_and_simulation_identity_parity_with_real_files(
         production_summary.header.sensor_start_us,
         report.sensor_start_us
     );
-    assert_eq!(production_summary.header.sensor_end_us, report.sensor_end_us);
+    assert_eq!(
+        production_summary.header.sensor_end_us,
+        report.sensor_end_us
+    );
     assert_eq!(
         production_summary.header.message_count,
         report.message_count
     );
-    assert_eq!(production_summary.header.chunk_count as usize, report.chunk_count);
+    assert_eq!(
+        production_summary.header.chunk_count as usize,
+        report.chunk_count
+    );
     assert_eq!(
         production_summary.header.entry_count as usize,
         report.entry_count
     );
-    assert_eq!(
-        production_summary.file_bytes,
-        index_bytes.len() as u64
-    );
+    assert_eq!(production_summary.file_bytes, index_bytes.len() as u64);
 
     let existing_index = tree.resolve(&p("existing.idx"));
     real_write_new_file(&existing_index, b"known-good").unwrap();
@@ -1567,7 +1560,10 @@ fn production_raw_evt3_evidence_rejects_preexisting_destination_without_overwrit
         Ok(_) => panic!("existing raw container must be rejected"),
         Err(error) => error,
     };
-    assert!(matches!(err, native_raw_evt3::RawEvt3Error::AlreadyExists(_)));
+    assert!(matches!(
+        err,
+        native_raw_evt3::RawEvt3Error::AlreadyExists(_)
+    ));
     assert_eq!(fs::read(&real_path).unwrap(), b"existing-evidence");
 }
 

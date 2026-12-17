@@ -1,4 +1,8 @@
 use super::*;
+use std::time::Duration;
+
+use capture_protocol_core::wire;
+use native_acquisition::{DisplayObjective, DisplayPolicy, DisplayReason, PolicyProvenance};
 use sha2::Digest;
 
 #[test]
@@ -196,7 +200,10 @@ fn native_display_median_history_resists_outliers_and_retains_only_nine_samples(
             now + Duration::from_millis(index * 20),
         );
     }
-    controller.observe(&batch(1_001, 2_000_000, 1_000), now + Duration::from_secs(30));
+    controller.observe(
+        &batch(1_001, 2_000_000, 1_000),
+        now + Duration::from_secs(30),
+    );
     assert_eq!(controller.applied().accumulation_ms, 5);
 }
 

@@ -356,8 +356,7 @@ impl CameraReconciler {
                 if self.pending_probe.is_some()
                     && matches!(
                         self.connection,
-                        CameraConnection::Opening { .. }
-                            | CameraConnection::Discovering { .. }
+                        CameraConnection::Opening { .. } | CameraConnection::Discovering { .. }
                     )
                 {
                     CameraReconcileAction::Noop
@@ -766,7 +765,7 @@ impl DisplayCall {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum CameraConfigurationState {
     #[default]
@@ -1368,7 +1367,10 @@ mod tests {
             MonoTime::from_nanoseconds(2),
             "prophesee",
         );
-        assert!(matches!(reconciler.connection(), crate::CameraConnection::Open { .. }));
+        assert!(matches!(
+            reconciler.connection(),
+            crate::CameraConnection::Open { .. }
+        ));
         let action = reconciler.trigger(
             CameraReconcileTrigger::HotplugDetach,
             MonoTime::from_nanoseconds(3),
@@ -1465,11 +1467,9 @@ mod tests {
 
     #[test]
     fn session_core_requires_fresh_reopen_and_rejects_identity_mismatch() {
-        use super::{
-            CameraSessionCore, CameraSessionState,
-        };
-        use crate::ports::CameraModelId;
+        use super::{CameraSessionCore, CameraSessionState};
         use crate::FailureCategory;
+        use crate::ports::CameraModelId;
         let mut session = CameraSessionCore::new();
         assert_eq!(session.begin_reopen(), Err(FailureCategory::CameraReopen));
         session.begin_open(Some("EVK-1".into()));

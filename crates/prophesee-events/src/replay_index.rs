@@ -803,7 +803,7 @@ impl ReplayIndexHeader {
                 minimum: INDEX_HEADER_BYTES,
             });
         }
-        if &bytes[..8] != &INDEX_MAGIC[..] {
+        if bytes[..8] != INDEX_MAGIC[..] {
             return Err(ReplayIndexError::InvalidMagic);
         }
         if bytes.len() < INDEX_HEADER_BYTES {
@@ -857,17 +857,13 @@ pub struct ReplayIndexFileSummary {
 
 pub fn inspect_replay_index(bytes: &[u8]) -> Result<ReplayIndexFileSummary, ReplayIndexError> {
     let header = ReplayIndexHeader::decode(bytes)?;
-    let entry_count =
-        usize::try_from(header.entry_count).map_err(|source| ReplayIndexError::IntegerConversion {
-            source,
-        })?;
+    let entry_count = usize::try_from(header.entry_count)
+        .map_err(|source| ReplayIndexError::IntegerConversion { source })?;
     let entries_len = entry_count
         .checked_mul(INDEX_ENTRY_BYTES)
         .ok_or(ReplayIndexError::SectionLengthOverflow)?;
-    let channel_count =
-        usize::try_from(header.channel_count).map_err(|source| ReplayIndexError::IntegerConversion {
-            source,
-        })?;
+    let channel_count = usize::try_from(header.channel_count)
+        .map_err(|source| ReplayIndexError::IntegerConversion { source })?;
     let channels_len = channel_count
         .checked_mul(INDEX_CHANNEL_BYTES)
         .ok_or(ReplayIndexError::SectionLengthOverflow)?;

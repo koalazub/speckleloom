@@ -1,8 +1,7 @@
 use crate::configuration::{
-    self, BiasField, ConfigurationState, DeviceSensorConfiguration, RecordingState,
-    SensorMaskField, TransportOptions, VisualizationSettings,
+    self, ConfigurationState, DeviceSensorConfiguration, SensorMaskField, TransportOptions,
+    VisualizationSettings,
 };
-use crate::wire;
 use native_camera::{NativeCamera, NativeConfigurationValidationError, NativeSensorConfiguration};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,10 +18,12 @@ pub fn session_generation() -> u64 {
     native_acquisition::session_generation_from_nanoseconds(unix_ns)
 }
 
+#[cfg(test)]
 fn next_session_generation_checked(previous: u64) -> Result<u64, ConfigurationError> {
     native_acquisition::next_session_generation(previous, session_generation())
 }
 
+#[cfg(test)]
 pub fn next_session_generation(previous: u64) -> Result<u64, String> {
     next_session_generation_checked(previous).map_err(String::from)
 }
@@ -122,10 +123,12 @@ pub fn evk3_hd_capabilities() -> Result<configuration::DeviceCapabilities, Strin
     evk3_hd_capabilities_checked().map_err(String::from)
 }
 
+#[cfg(test)]
 pub fn native_transport_options() -> TransportOptions {
     native_acquisition::native_transport_options()
 }
 
+#[cfg(test)]
 fn validate_visualization_settings_checked(
     settings: &VisualizationSettings,
 ) -> Result<(), ConfigurationError> {
@@ -185,15 +188,15 @@ pub fn reopened_configuration_state(
     native_acquisition::reopened_state_from_sensor(&configuration, previous, generation)
 }
 
-pub use native_acquisition::{
-    driver_call_returned_state, failed_state, pending_state, rejected_state,
-    unchanged_sensor_state,
-};
+#[cfg(test)]
+pub use native_acquisition::{driver_call_returned_state, unchanged_sensor_state};
+pub use native_acquisition::{failed_state, pending_state, rejected_state};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::configuration::RateLimiter;
+    use crate::configuration::{BiasField, RateLimiter, RecordingState};
+    use crate::wire;
 
     fn baseline_state() -> ConfigurationState {
         let sensor = DeviceSensorConfiguration::default();

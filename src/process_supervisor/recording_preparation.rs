@@ -32,10 +32,7 @@ impl RecordingPreparationPlan {
         )
     }
 
-    pub(super) fn preparation_step_enabled(
-        &self,
-        step: app_service_core::PreparationStep,
-    ) -> bool {
+    pub(super) fn preparation_step_enabled(&self, step: app_service_core::PreparationStep) -> bool {
         let requirements = self.preparation_requirements();
         match step {
             app_service_core::PreparationStep::CalibrateHotPixels => {
@@ -367,9 +364,8 @@ impl RecordingPreparation {
                 deadline,
             } => {
                 if self.is_active()
-                    || !plan.preparation_step_enabled(
-                        app_service_core::PreparationStep::DarkenDisplays,
-                    )
+                    || !plan
+                        .preparation_step_enabled(app_service_core::PreparationStep::DarkenDisplays)
                     || plan.validate().is_err()
                 {
                     return Err(invalid());
@@ -388,11 +384,9 @@ impl RecordingPreparation {
                 deadline,
             } => {
                 if self.is_active()
-                    || plan.preparation_step_enabled(
-                        app_service_core::PreparationStep::DarkenDisplays,
-                    )
-                    || !plan
-                        .preparation_step_enabled(app_service_core::PreparationStep::ArmBench)
+                    || plan
+                        .preparation_step_enabled(app_service_core::PreparationStep::DarkenDisplays)
+                    || !plan.preparation_step_enabled(app_service_core::PreparationStep::ArmBench)
                     || !generation.is_valid()
                     || plan.validate().is_err()
                 {
@@ -1371,7 +1365,9 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::RecordingPreparationPlan;
-    use app_service_core::{PreparationRequirements, PreparationStep, PreparationTracker, Settings};
+    use app_service_core::{
+        PreparationRequirements, PreparationStep, PreparationTracker, Settings,
+    };
 
     #[test]
     fn preparation_plan_requirements_match_shared_settings_and_tracker_order() {
@@ -1393,9 +1389,14 @@ mod tests {
         assert_eq!(requirements, settings.hardware_requirements().preparation());
         assert!(plan.requires_async_preparation());
         let mut tracker = PreparationTracker::new(requirements);
-        assert_eq!(tracker.next_step(), Some(PreparationStep::CalibrateHotPixels));
+        assert_eq!(
+            tracker.next_step(),
+            Some(PreparationStep::CalibrateHotPixels)
+        );
         assert!(plan.preparation_step_enabled(PreparationStep::CalibrateHotPixels));
-        tracker.complete(PreparationStep::CalibrateHotPixels).unwrap();
+        tracker
+            .complete(PreparationStep::CalibrateHotPixels)
+            .unwrap();
         assert_eq!(tracker.next_step(), Some(PreparationStep::DarkenDisplays));
         assert!(plan.preparation_step_enabled(PreparationStep::DarkenDisplays));
         tracker.complete(PreparationStep::DarkenDisplays).unwrap();

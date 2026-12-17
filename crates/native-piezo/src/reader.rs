@@ -11,17 +11,13 @@ use std::{
 
 pub(crate) use native_acquisition::PiezoLink;
 
-use native_acquisition::{
-    MonoTime, PiezoMachine, PiezoStepOutput, ReaderClock as CoreReaderClock,
-};
+use native_acquisition::{MonoTime, PiezoMachine, PiezoStepOutput, ReaderClock as CoreReaderClock};
 use native_stream_types::{PiezoBatch, PiezoSample};
 
-use crate::phase::{PiezoControl, PiezoPhase};
 #[cfg(test)]
 use crate::BATCH_CAPACITY;
-use crate::{
-    CHANNEL_CAPACITY, PiezoWake, READ_TIMEOUT, RECYCLE_CAPACITY, try_discover_piezo_port,
-};
+use crate::phase::{PiezoControl, PiezoPhase};
+use crate::{CHANNEL_CAPACITY, PiezoWake, READ_TIMEOUT, RECYCLE_CAPACITY, try_discover_piezo_port};
 
 const MIN_SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(1);
 
@@ -125,6 +121,7 @@ pub(crate) struct BatchBuffers {
     recycled: Option<Receiver<Vec<PiezoSample>>>,
 }
 
+#[cfg(test)]
 impl BatchBuffers {
     pub(crate) fn new() -> Self {
         Self {
@@ -142,10 +139,6 @@ impl BatchBuffers {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.ready.is_empty()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.ready.len()
     }
 
     #[cfg(test)]
@@ -261,7 +254,7 @@ where
     if let Err(error) = machine.connect(port, MonoTime::ZERO) {
         return fail(control, port, error.message);
     }
-    let mut recycled = recycled;
+    let recycled = recycled;
     loop {
         if let Some(receiver) = recycled.as_ref() {
             while let Ok(mut buffer) = receiver.try_recv() {

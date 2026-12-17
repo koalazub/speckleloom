@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 
 use app_service_core::{
-    AppService, AppServiceConfig, CommandRejection, CommandRequest, CommandSequence,
-    CommandSource, HardwareObservation, HardwarePresence, Notice, NoticeCode, NoticeSeverity,
-    NoticeSurface, NoticeTopic, PreparationStep, RecordingDestination, RecordingPhase,
-    ServiceCommand, ServiceEffect, ServiceInput, ServiceRejection, ServiceResult, ServiceSource,
-    ServiceStateView, SessionGeneration, SessionLifecycle, Settings, SettingsCommand, ThemeMode,
+    AppService, AppServiceConfig, CommandRejection, CommandRequest, CommandSequence, CommandSource,
+    HardwareObservation, HardwarePresence, Notice, NoticeCode, NoticeSeverity, NoticeSurface,
+    NoticeTopic, PreparationStep, RecordingDestination, RecordingPhase, ServiceCommand,
+    ServiceEffect, ServiceInput, ServiceRejection, ServiceResult, ServiceSource, ServiceStateView,
+    SessionGeneration, SessionLifecycle, Settings, SettingsCommand, ThemeMode,
 };
 
 use crate::clock::SimDuration;
@@ -182,11 +182,7 @@ impl Simulation for ServiceSimulation {
         let _ = writeln!(output, "steps={}", self.steps.len());
         let _ = writeln!(output, "wakes_scheduled={}", self.wakes_scheduled);
         let _ = writeln!(output, "wakes_fired={}", self.wakes_fired);
-        let _ = writeln!(
-            output,
-            "variant_generation_a={}",
-            self.variant.generation_a
-        );
+        let _ = writeln!(output, "variant_generation_a={}", self.variant.generation_a);
         let _ = writeln!(
             output,
             "variant_hardware_fault={}-{}",
@@ -310,7 +306,11 @@ impl Simulation for ServiceSimulation {
             "final_recording_phase={}",
             view.recording_phase.name()
         );
-        let _ = writeln!(output, "final_frozen_some={}", view.frozen_context.is_some());
+        let _ = writeln!(
+            output,
+            "final_frozen_some={}",
+            view.frozen_context.is_some()
+        );
         let _ = writeln!(output, "final_bridge_closed={}", view.bridge_closed);
         let _ = writeln!(output, "final_bridge_queue_len={}", view.bridge_queue_len);
         let _ = writeln!(output, "final_active_notices={}", view.active_notices);
@@ -443,21 +443,18 @@ impl ServiceOracle {
                 }
                 ServiceRejection::Preparation(_)
                 | ServiceRejection::Command(
-                    CommandRejection::PreparationRequired
-                    | CommandRejection::PreparationFailed,
+                    CommandRejection::PreparationRequired | CommandRejection::PreparationFailed,
                 ) => {
                     self.preparation_rejections = self.preparation_rejections.saturating_add(1);
                 }
                 ServiceRejection::BridgeIntent(_) => {
-                    self.bridge_intent_rejections =
-                        self.bridge_intent_rejections.saturating_add(1);
+                    self.bridge_intent_rejections = self.bridge_intent_rejections.saturating_add(1);
                 }
                 ServiceRejection::BridgeQueue(app_service_core::bridge::QueueRejection::Full) => {
                     self.bridge_full_rejections = self.bridge_full_rejections.saturating_add(1);
                 }
                 ServiceRejection::BridgeQueue(app_service_core::bridge::QueueRejection::Closed) => {
-                    self.bridge_closed_rejections =
-                        self.bridge_closed_rejections.saturating_add(1);
+                    self.bridge_closed_rejections = self.bridge_closed_rejections.saturating_add(1);
                 }
                 ServiceRejection::VoiceDisabled => {
                     self.voice_disabled_rejections =
@@ -904,11 +901,7 @@ impl ScriptBuilder {
         });
     }
 
-    fn admit_recording_start(
-        &mut self,
-        destination: RecordingDestination,
-        accepted: bool,
-    ) -> u64 {
+    fn admit_recording_start(&mut self, destination: RecordingDestination, accepted: bool) -> u64 {
         let sequence = self.next_sequence();
         if accepted {
             self.take_sequence();
@@ -1090,8 +1083,7 @@ fn build_script(seed: SimSeed) -> Result<(Vec<ServiceInput>, ServiceVariant), u3
     });
     builder.confirm(generation_a, settings_invalidated);
 
-    let destination_invalidated =
-        builder.admit_recording_start(destination_a_value.clone(), true);
+    let destination_invalidated = builder.admit_recording_start(destination_a_value.clone(), true);
     builder.confirm(generation_a, destination_invalidated);
     builder.push(ServiceInput::ObserveDestination { revision: 2 });
     builder.push(ServiceInput::ObserveDestination { revision: 1 });
@@ -1358,14 +1350,32 @@ mod tests {
             assert!(output_value(&output, "hardware_faults") > 0, "{output}");
             assert!(output_value(&output, "settings_rejections") > 0, "{output}");
             assert!(output_value(&output, "stale_rejections") > 0, "{output}");
-            assert!(output_value(&output, "preparation_rejections") > 0, "{output}");
-            assert!(output_value(&output, "preparation_failures") > 0, "{output}");
+            assert!(
+                output_value(&output, "preparation_rejections") > 0,
+                "{output}"
+            );
+            assert!(
+                output_value(&output, "preparation_failures") > 0,
+                "{output}"
+            );
             assert!(output_value(&output, "preparation_retries") > 0, "{output}");
-            assert!(output_value(&output, "bridge_intent_rejections") > 0, "{output}");
-            assert!(output_value(&output, "bridge_full_rejections") > 0, "{output}");
-            assert!(output_value(&output, "bridge_closed_rejections") > 0, "{output}");
+            assert!(
+                output_value(&output, "bridge_intent_rejections") > 0,
+                "{output}"
+            );
+            assert!(
+                output_value(&output, "bridge_full_rejections") > 0,
+                "{output}"
+            );
+            assert!(
+                output_value(&output, "bridge_closed_rejections") > 0,
+                "{output}"
+            );
             assert!(output_value(&output, "voice_ignored") > 0, "{output}");
-            assert!(output_value(&output, "voice_disabled_rejections") > 0, "{output}");
+            assert!(
+                output_value(&output, "voice_disabled_rejections") > 0,
+                "{output}"
+            );
             assert!(output_value(&output, "notice_dedups") > 0, "{output}");
             assert!(output_value(&output, "notice_dismissals") > 0, "{output}");
             assert!(output_value(&output, "notice_rejections") > 0, "{output}");

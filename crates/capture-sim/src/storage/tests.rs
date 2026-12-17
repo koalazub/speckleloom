@@ -1463,7 +1463,8 @@ fn accepted_artifacts_survive_crash_and_incomplete_or_orphan_states_are_rejected
 
     let rrd_path = p("out/final.rrd");
     let mut rrd = RrdArtifactWriter::create_new(&mut vfs, &rrd_path).unwrap();
-    rrd.append_payload(&mut vfs, b"rrd-durable-payload").unwrap();
+    rrd.append_payload(&mut vfs, b"rrd-durable-payload")
+        .unwrap();
     let rrd_receipt = rrd.finish(&mut vfs).unwrap();
     let rrd_bytes = vfs.file_bytes(&rrd_path).unwrap().to_vec();
     assert_eq!(rrd_receipt.file_bytes, rrd_bytes.len() as u64);
@@ -1481,8 +1482,7 @@ fn accepted_artifacts_survive_crash_and_incomplete_or_orphan_states_are_rejected
     assert_eq!(vfs.file_bytes(&rrd_path).unwrap(), rrd_bytes.as_slice());
 
     let recording_path = p("rec/crash-trial.mcap");
-    let mut raw =
-        RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720).unwrap();
+    let mut raw = RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720).unwrap();
     let raw_path = raw.path().clone();
     raw.admit_block(&mut vfs, 2_000, 500, &[1, 2, 3, 4])
         .unwrap();

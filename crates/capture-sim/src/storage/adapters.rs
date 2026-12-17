@@ -368,11 +368,7 @@ impl RawEvt3Recording {
             height,
         )
         .map_err(|violation| {
-            violation_error(
-                FinalizationStage::ReserveDestination,
-                violation,
-                &raw_path,
-            )
+            violation_error(FinalizationStage::ReserveDestination, violation, &raw_path)
         })?;
         let handle = vfs.create_new_file(&raw_path).map_err(|error| {
             destination_error(
@@ -2324,10 +2320,9 @@ pub fn export_clip(
         );
     }
     if let Err(storage_error) = vfs.sync_dir(&parent) {
-        let mut error =
-            FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
-                .with_destination(output)
-                .with_retained(temporary);
+        let mut error = FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
+            .with_destination(output)
+            .with_retained(temporary);
         error.publication_incomplete = true;
         return Err(error);
     }

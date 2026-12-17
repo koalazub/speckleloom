@@ -449,8 +449,10 @@ impl SupervisorMachine {
 
     fn schedule(&mut self, actor: ActorId, delay_ns: u64, event: SupervisorEvent) {
         let jitter = self.rng.below(2);
-        let deadline =
-            SimTime::from_nanoseconds(self.now_ns().saturating_add(delay_ns.saturating_add(jitter)));
+        let deadline = SimTime::from_nanoseconds(
+            self.now_ns()
+                .saturating_add(delay_ns.saturating_add(jitter)),
+        );
         if let Ok(id) = self.kernel.schedule(actor, WakeAt::new(deadline), event) {
             self.scheduled_wakes.push(id);
         }
@@ -1558,11 +1560,9 @@ mod tests {
         assert_ne!(first.commands, second.commands);
         let mut seen = std::collections::BTreeSet::new();
         for seed in 1..=8 {
-            let report = run_supervisor_simulation(&SupervisorSpec::new(
-                seed,
-                SupervisorFault::Baseline,
-            ))
-            .unwrap();
+            let report =
+                run_supervisor_simulation(&SupervisorSpec::new(seed, SupervisorFault::Baseline))
+                    .unwrap();
             let command_order = report
                 .commands
                 .iter()

@@ -6,8 +6,8 @@ use native_raw_evt3::{
     encode_evidence_block_record, encode_evidence_completion_record, encode_evidence_preamble,
 };
 use native_stream_types::{
-    PiezoBatch as ProductionPiezoBatch, PiezoSample as ProductionPiezoSample,
-    decode_piezo_batch, encode_piezo_batch as encode_production_piezo_batch,
+    PiezoBatch as ProductionPiezoBatch, PiezoSample as ProductionPiezoSample, decode_piezo_batch,
+    encode_piezo_batch as encode_production_piezo_batch,
 };
 
 pub const RAW_SOURCE_NAME: &str = "EVK4";
@@ -491,8 +491,7 @@ pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactVi
             })
             .collect(),
     };
-    encode_production_piezo_batch(&batch)
-        .map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)
+    encode_production_piezo_batch(&batch).map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)
 }
 
 pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> {
@@ -502,8 +501,8 @@ pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> 
             limit: PIEZO_MAX_RECORD_BYTES,
         });
     }
-    let batch = decode_piezo_batch(payload)
-        .map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?;
+    let batch =
+        decode_piezo_batch(payload).map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?;
     Ok(batch.samples.len() as u64)
 }
 

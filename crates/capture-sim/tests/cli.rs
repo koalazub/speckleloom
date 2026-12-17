@@ -353,12 +353,12 @@ fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
         fault: StorageFault::MarkerCleanupFailure,
     });
     let storage_fault_json = storage_fault_plan.canonical_json().unwrap();
-    let validate_fault = run_cli(&[
-        "validate-plan",
-        "--plan-json",
-        &storage_fault_json,
-    ]);
-    assert!(validate_fault.status.success(), "{}", stderr(&validate_fault));
+    let validate_fault = run_cli(&["validate-plan", "--plan-json", &storage_fault_json]);
+    assert!(
+        validate_fault.status.success(),
+        "{}",
+        stderr(&validate_fault)
+    );
     let validate_stdout = stdout(&validate_fault);
     assert_eq!(field(&validate_stdout, "scenario"), "storage_lifecycle");
     assert_eq!(field(&validate_stdout, "faults"), "storage_fault");

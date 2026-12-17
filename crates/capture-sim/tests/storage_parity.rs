@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use app_service_core::{Settings, render_settings};
 use capture_sim::{
     FinalizationExpectation, FinalizationOracle, FinalizationProtocol, FinalizationViolation,
-    McapRecording, PiezoSample, PiezoSpoolWriter, RECORDING_MARKER_CONTENT,
-    REPLAY_INDEX_MAGIC, REPLAY_INDEX_VERSION, Vfs, VfsPath, encode_piezo_batch, encode_raw_block_record,
+    McapRecording, PiezoSample, PiezoSpoolWriter, RECORDING_MARKER_CONTENT, REPLAY_INDEX_MAGIC,
+    REPLAY_INDEX_VERSION, Vfs, VfsPath, encode_piezo_batch, encode_raw_block_record,
     encode_raw_completion_record, encode_replay_index, recording_marker_paths,
     validate_replay_index, validate_settings_bytes,
 };
@@ -16,18 +16,15 @@ use native_raw_evt3::{
 };
 use native_recording::{
     INCOMPLETE_MARKER_CONTENT, NativeDeviceInfo, NativeRecorder, NativeRecordingConfiguration,
-    recovery_marker_path, recording_marker_path,
+    recording_marker_path, recovery_marker_path,
 };
 use native_stream_types::{
-    PiezoBatch, PiezoSample as ProductionPiezoSample, encode_piezo_batch as encode_production_piezo_batch,
+    PiezoBatch, PiezoSample as ProductionPiezoSample,
+    encode_piezo_batch as encode_production_piezo_batch,
 };
 use prophesee_events::replay_index::{
     REPLAY_INDEX_MAGIC as PRODUCTION_INDEX_MAGIC, build_replay_index, inspect_replay_index,
 };
-
-#[allow(dead_code)]
-#[path = "../../native-piezo/src/spool.rs"]
-mod production_spool;
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
 
@@ -129,15 +126,23 @@ fn injected_codec_and_byte_drift_is_detected_against_production_encoders() {
     );
     let mut drifted_block = simulated_block.clone();
     drifted_block[20] ^= 0x01;
-    let error = check_parity_bytes("raw_evt3.block", &drifted_block, &production_block).unwrap_err();
+    let error =
+        check_parity_bytes("raw_evt3.block", &drifted_block, &production_block).unwrap_err();
     assert_eq!(error.field, "raw_evt3.block");
     assert!(error.detail.contains("offset 20"));
     let shifted_sequence = encode_raw_block_record(1, 2_000, 500, &payload).unwrap();
-    let sequence_error =
-        check_parity_bytes("raw_evt3.block.sequence", &shifted_sequence, &production_block)
-            .unwrap_err();
+    let sequence_error = check_parity_bytes(
+        "raw_evt3.block.sequence",
+        &shifted_sequence,
+        &production_block,
+    )
+    .unwrap_err();
     assert_eq!(sequence_error.field, "raw_evt3.block.sequence");
-    assert!(sequence_error.detail.contains("simulated_bytes=56 production_bytes=56"));
+    assert!(
+        sequence_error
+            .detail
+            .contains("simulated_bytes=56 production_bytes=56")
+    );
 
     let simulated_completion = encode_raw_completion_record(1, 4, 3_000, 0x1234_5678);
     let production_completion = encode_evidence_completion_record(CompletionMarker {
@@ -170,14 +175,13 @@ fn injected_codec_and_byte_drift_is_detected_against_production_encoders() {
         host_mono_ns: 1_000_000,
     }];
     let sim_payload = encode_piezo_batch(&sim_samples).unwrap();
-    let production_payload = encode_production_piezo_batch(&production_batch(vec![
-        ProductionPiezoSample {
+    let production_payload =
+        encode_production_piezo_batch(&production_batch(vec![ProductionPiezoSample {
             device_us: 100,
             raw: 7,
             host_mono_ns: 1_000_000,
-        },
-    ]))
-    .unwrap();
+        }]))
+        .unwrap();
     assert_eq!(
         check_parity_bytes("piezo.payload", &sim_payload, &production_payload),
         Ok(())
@@ -205,11 +209,7 @@ fn injected_codec_and_byte_drift_is_detected_against_production_encoders() {
     let settings_error =
         check_parity_bytes("settings", &drifted_settings, &production_settings).unwrap_err();
     assert_eq!(settings_error.field, "settings");
-    assert!(
-        settings_error
-            .detail
-            .contains(&format!("offset {offset}"))
-    );
+    assert!(settings_error.detail.contains(&format!("offset {offset}")));
     assert!(validate_settings_bytes(&drifted_settings).is_err());
 }
 
@@ -254,7 +254,7 @@ fn injected_count_and_spool_byte_drift_is_detected_against_production_spool() {
         },
     ]);
     let mut production_writer =
-        production_spool::PiezoSpoolWriter::create_new(&real_recording).unwrap();
+        native_piezo::PiezoSpoolWriter::create_new(&real_recording).unwrap();
     production_writer.append(&production_samples).unwrap();
     let production_receipt = production_writer.finish().unwrap();
     let production_bytes = fs::read(&real_spool).unwrap();
@@ -277,9 +277,12 @@ fn injected_count_and_spool_byte_drift_is_detected_against_production_spool() {
         check_parity_bytes("piezo_spool", &simulated_bytes, &drifted_bytes).unwrap_err();
     assert_eq!(byte_drift.field, "piezo_spool");
     assert!(byte_drift.detail.contains("byte mismatch at offset"));
-    let count_drift =
-        check_parity_u64("piezo_spool.records", receipt.records + 1, production_receipt.records)
-            .unwrap_err();
+    let count_drift = check_parity_u64(
+        "piezo_spool.records",
+        receipt.records + 1,
+        production_receipt.records,
+    )
+    .unwrap_err();
     assert_eq!(count_drift.field, "piezo_spool.records");
     assert!(count_drift.detail.contains("simulated=2 production=1"));
     let payload_drift = check_parity_u64(
@@ -291,10 +294,14 @@ fn injected_count_and_spool_byte_drift_is_detected_against_production_spool() {
     assert_eq!(payload_drift.field, "piezo_spool.payload_bytes");
 
     let raw_corrupt = tree.path("rec/truncated.piezo.partial");
-    fs::write(&raw_corrupt, &production_bytes[..production_bytes.len() - 1]).unwrap();
+    fs::write(
+        &raw_corrupt,
+        &production_bytes[..production_bytes.len() - 1],
+    )
+    .unwrap();
     assert!(matches!(
-        production_spool::read_spool(&raw_corrupt),
-        Err(production_spool::PiezoSpoolError::TruncatedPayload { .. })
+        native_piezo::read_spool(&raw_corrupt),
+        Err(native_piezo::PiezoSpoolError::TruncatedPayload { .. })
     ));
     let sim_payload = encode_piezo_batch(&sim_samples).unwrap();
     let mut sim_corrupt = (sim_payload.len() as u32).to_le_bytes().to_vec();
@@ -336,11 +343,19 @@ fn injected_replay_index_count_and_crc_drift_is_detected_by_production_codec() {
     let index_bytes = fs::read(&index_path).unwrap();
     let summary = inspect_replay_index(&index_bytes).unwrap();
     assert_eq!(
-        check_parity_bytes("replay_index.magic", &index_bytes[..8], &PRODUCTION_INDEX_MAGIC[..]),
+        check_parity_bytes(
+            "replay_index.magic",
+            &index_bytes[..8],
+            &PRODUCTION_INDEX_MAGIC[..]
+        ),
         Ok(())
     );
     assert_eq!(
-        check_parity_bytes("replay_index.magic", &REPLAY_INDEX_MAGIC, &PRODUCTION_INDEX_MAGIC),
+        check_parity_bytes(
+            "replay_index.magic",
+            &REPLAY_INDEX_MAGIC,
+            &PRODUCTION_INDEX_MAGIC
+        ),
         Ok(())
     );
     assert_eq!(
@@ -386,8 +401,12 @@ fn injected_replay_index_count_and_crc_drift_is_detected_by_production_codec() {
     let mut drifted_magic = index_bytes[..8].to_vec();
     drifted_magic[0] ^= 0xff;
     assert!(
-        check_parity_bytes("replay_index.magic", &drifted_magic, &PRODUCTION_INDEX_MAGIC)
-            .is_err()
+        check_parity_bytes(
+            "replay_index.magic",
+            &drifted_magic,
+            &PRODUCTION_INDEX_MAGIC
+        )
+        .is_err()
     );
     let mut bad_crc = index_bytes.clone();
     let last = bad_crc.len() - 1;
@@ -401,11 +420,8 @@ fn injected_replay_index_count_and_crc_drift_is_detected_by_production_codec() {
     assert!(inspect_replay_index(&bad_header_len).is_err());
 
     let sim_payload = b"index-payload";
-    let sim_source_bytes = capture_sim::encode_mcap_artifact(&[(
-        capture_sim::McapChannel::Events,
-        100,
-        b"events",
-    )]);
+    let sim_source_bytes =
+        capture_sim::encode_mcap_artifact(&[(capture_sim::McapChannel::Events, 100, b"events")]);
     let mut vfs = Vfs::new(capture_sim::StorageLimits::new(1_000_000, 500_000, 64, 8)).unwrap();
     write_durable(&mut vfs, &p("source.mcap"), &sim_source_bytes);
     vfs.sync_dir(&VfsPath::root()).unwrap();
@@ -418,7 +434,8 @@ fn injected_replay_index_count_and_crc_drift_is_detected_by_production_codec() {
     )
     .unwrap();
     let simulated_index = vfs.file_bytes(&p("source.idx")).unwrap().to_vec();
-    let simulated_summary = capture_sim::validate_replay_index_path(&vfs, &p("source.idx")).unwrap();
+    let simulated_summary =
+        capture_sim::validate_replay_index_path(&vfs, &p("source.idx")).unwrap();
     assert_eq!(
         check_parity_bytes(
             "replay_index.magic",
@@ -447,9 +464,7 @@ fn injected_replay_index_count_and_crc_drift_is_detected_by_production_codec() {
     );
     let mut drifted_sim = simulated_index.clone();
     drifted_sim[40] ^= 0x01;
-    assert!(
-        check_parity_bytes("replay_index.layout", &drifted_sim, &simulated_index).is_err()
-    );
+    assert!(check_parity_bytes("replay_index.layout", &drifted_sim, &simulated_index).is_err());
     vfs.verify_invariants().unwrap();
 }
 
@@ -476,7 +491,7 @@ fn injected_durability_marker_and_link_drift_is_detected_by_oracle() {
 
     let tree = TempTree::new("marker-drift");
     let production_path = tree.path("session.mcap");
-    let mut recorder = NativeRecorder::start(
+    let recorder = NativeRecorder::start(
         &production_path,
         &NativeDeviceInfo {
             name: "marker-device".into(),

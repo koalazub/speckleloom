@@ -200,14 +200,10 @@ impl NativePreview {
         prepare_frame_pixels(pixels, cells)?;
         self.ensure_frame_memory(pixels.capacity())?;
         self.backend.render(&self.model, pixels.as_mut_slice())?;
-        let sensor =
-            SensorGeometry::new(self.model.sensor_width(), self.model.sensor_height()).map_err(
-                |error| {
-                    PreviewError::FrameContract(format!(
-                        "preview sensor geometry is invalid: {error}"
-                    ))
-                },
-            )?;
+        let sensor = SensorGeometry::new(self.model.sensor_width(), self.model.sensor_height())
+            .map_err(|error| {
+                PreviewError::FrameContract(format!("preview sensor geometry is invalid: {error}"))
+            })?;
         native_acquisition::validate_frame_contract(
             self.model.width(),
             self.model.height(),

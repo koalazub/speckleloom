@@ -1,19 +1,13 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use capture_protocol_core::configuration::VisualizationSettings;
-use capture_protocol_core::wire;
 use native_stream_types::NativeBatch;
 
 use native_acquisition::{
-    AppliedDisplay, AutomaticDisplayController as CoreAutomaticDisplayController, DisplayPolicyError,
-    MonoTime,
+    AutomaticDisplayController as CoreAutomaticDisplayController, DisplayPolicyError, MonoTime,
 };
 
-pub use native_acquisition::{
-    AdjustmentReason, AppliedWindow, AutomaticDisplayState, DisplayObjective, DisplayPolicy,
-    DisplayProvenance, DisplayReason, DisplayWindowBounds, ManualDisplay, PolicyProvenance,
-    display_cadence_for,
-};
+pub(super) use native_acquisition::AppliedDisplay;
 
 pub struct AutomaticDisplayController {
     core: CoreAutomaticDisplayController,

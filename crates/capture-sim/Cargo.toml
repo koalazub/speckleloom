@@ -28,4 +28,5 @@ sha2 = "=0.11.3"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"
 native-recording = { workspace = true }
+native-piezo = { workspace = true }
 prophesee-events = { workspace = true }

@@ -95,6 +95,7 @@ pub enum HotPixelGeometryError {
     DetectionProfile(#[from] HotPixelDetectionProfileError),
 }
 
+#[derive(Debug)]
 struct ActiveBaseline {
     generation: u64,
     start_sensor_time_us: u64,
@@ -123,6 +124,7 @@ impl PartialOrd for RankedPixel {
     }
 }
 
+#[derive(Debug)]
 pub struct HotPixelDetector {
     profile: HotPixelProfile,
     width: u32,
@@ -816,10 +818,9 @@ pub fn hot_pixel_baseline_metadata(
         HotPixelRecordingEvidence::Unavailable(_) => None,
     };
     let (status, missing_reason) = match source {
-        HotPixelRecordingEvidence::Available(report) => (
-            report.status.metadata_name().to_owned(),
-            "not_applicable",
-        ),
+        HotPixelRecordingEvidence::Available(report) => {
+            (report.status.metadata_name().to_owned(), "not_applicable")
+        }
         HotPixelRecordingEvidence::Unavailable(reason) => ("unavailable".to_owned(), reason),
     };
     BTreeMap::from([

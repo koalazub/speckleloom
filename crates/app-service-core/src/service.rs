@@ -2583,7 +2583,8 @@ mod tests {
     }
 
     #[test]
-    fn real_destination_calibration_settings_and_hardware_changes_invalidate_and_reject_stale_confirmation() {
+    fn real_destination_calibration_settings_and_hardware_changes_invalidate_and_reject_stale_confirmation()
+     {
         let mut service = running_service(7);
         let observed = service.handle(ServiceInput::ObserveDestination { revision: 2 });
         assert!(observed.is_ok());
@@ -2645,7 +2646,11 @@ mod tests {
         let started = recording_start(&mut service, 7);
         assert!(started.is_ok());
         assert_eq!(
-            service.recording().frozen_context().unwrap().destination_revision(),
+            service
+                .recording()
+                .frozen_context()
+                .unwrap()
+                .destination_revision(),
             3
         );
         let topology = service.handle(ServiceInput::ObserveHardware {
@@ -2665,21 +2670,27 @@ mod tests {
     #[test]
     fn source_scope_adopts_external_recording_and_reset_fences_stale_generation() {
         let mut service = AppService::new(Settings::default());
-        assert!(service
-            .handle(ServiceInput::ObserveSource {
-                source: crate::command::ServiceSource::Synthetic,
-            })
-            .is_ok());
-        assert!(!service
-            .reconcile_plan()
-            .requirements
-            .required_for(HardwareDomain::Camera));
-        assert!(service
-            .handle(ServiceInput::ObserveSession {
-                generation: SessionGeneration::new(4),
-                lifecycle: SessionLifecycle::Running,
-            })
-            .is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::ObserveSource {
+                    source: crate::command::ServiceSource::Synthetic,
+                })
+                .is_ok()
+        );
+        assert!(
+            !service
+                .reconcile_plan()
+                .requirements
+                .required_for(HardwareDomain::Camera)
+        );
+        assert!(
+            service
+                .handle(ServiceInput::ObserveSession {
+                    generation: SessionGeneration::new(4),
+                    lifecycle: SessionLifecycle::Running,
+                })
+                .is_ok()
+        );
         assert!(
             service
                 .handle(ServiceInput::ObserveRecordingActive {
@@ -2722,6 +2733,9 @@ mod tests {
             lifecycle: SessionLifecycle::Running,
         });
         assert!(fresh.is_ok());
-        assert_eq!(service.state_view().session_generation, SessionGeneration::new(1));
+        assert_eq!(
+            service.state_view().session_generation,
+            SessionGeneration::new(1)
+        );
     }
 }

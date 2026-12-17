@@ -282,7 +282,10 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
             assert!(output.contains("faults_applied=1"), "{case}: {output}");
             assert!(output.contains("faults_verified=1"), "{case}: {output}");
             assert!(
-                output.contains(&format!("fault={} recovered=1 durable_after=1", fault.name())),
+                output.contains(&format!(
+                    "fault={} recovered=1 durable_after=1",
+                    fault.name()
+                )),
                 "{case}: {output}"
             );
             assert!(output.contains("finalization_verified=true"));

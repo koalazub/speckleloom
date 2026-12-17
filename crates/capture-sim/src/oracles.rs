@@ -6,8 +6,8 @@ use crate::kernel::{ActorId, KernelCounters};
 use crate::plan::{RunLimits, StorageFault, TraceLimits};
 use crate::trace::{
     AcquisitionChannel, AcquisitionPreviewState, AcquisitionRecordingState, AcquisitionTraceEvent,
-    ReplayLifecycleState, ReplayOutputTraceEvent, ReplayTraceEvent, StorageTraceEvent, TraceEventKind,
-    TraceMetadata, TraceRecord, TraceStats,
+    ReplayLifecycleState, ReplayOutputTraceEvent, ReplayTraceEvent, StorageTraceEvent,
+    TraceEventKind, TraceMetadata, TraceRecord, TraceStats,
 };
 use native_acquisition::{
     RecordingLifecycle, RecordingOutcome, recording_lifecycle_transition_legal,
@@ -961,10 +961,9 @@ impl fmt::Display for OracleViolation {
                     formatter,
                     "storage open handles {handles} exceed limit {limit}"
                 ),
-                StorageViolation::AccountNodesExceeded { nodes, limit } => write!(
-                    formatter,
-                    "storage nodes {nodes} exceed limit {limit}"
-                ),
+                StorageViolation::AccountNodesExceeded { nodes, limit } => {
+                    write!(formatter, "storage nodes {nodes} exceed limit {limit}")
+                }
                 StorageViolation::HistoryTruncated { dropped } => {
                     write!(formatter, "storage history dropped {dropped} records")
                 }
@@ -1143,10 +1142,7 @@ impl OracleRegistry {
         record: &TraceRecord,
         context: &OracleContext<'_>,
     ) -> Result<(), OracleFailure> {
-        let Self {
-            oracles,
-            execution,
-        } = self;
+        let Self { oracles, execution } = self;
         for oracle in oracles.values_mut() {
             let id = oracle.id();
             let entry = execution.observe_calls.entry(id).or_insert(0);
@@ -1157,10 +1153,7 @@ impl OracleRegistry {
     }
 
     pub fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
-        let Self {
-            oracles,
-            execution,
-        } = self;
+        let Self { oracles, execution } = self;
         for oracle in oracles.values_mut() {
             let id = oracle.id();
             let entry = execution.finish_calls.entry(id).or_insert(0);
@@ -2902,10 +2895,7 @@ impl Oracle for StorageOracle {
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
         if self.saw_activity && !self.finalized {
-            return Err(storage_failure(
-                StorageViolation::MissingFinalize,
-                context,
-            ));
+            return Err(storage_failure(StorageViolation::MissingFinalize, context));
         }
         Ok(())
     }
@@ -3634,9 +3624,7 @@ mod tests {
     fn storage_oracle_detects_accounting_fault_and_finalization_violations() {
         use super::{StorageOracle, StorageViolation};
         use crate::plan::StorageFault;
-        use crate::trace::{
-            StorageTraceEvent, StorageTraceOutcome, StorageTracePhase,
-        };
+        use crate::trace::{StorageTraceEvent, StorageTraceOutcome, StorageTracePhase};
         let metadata = metadata();
         let limits = RunLimits {
             max_steps: 100,

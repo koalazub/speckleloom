@@ -30,10 +30,10 @@ pub use category::FailureCategory;
 pub use config::{
     BiasField, ConfigurationError, ConfigurationState, DeviceSensorConfiguration, RecordingState,
     RingConfiguration, SensorMaskField, TransportOptions, VisualizationSettings,
-    driver_call_returned_state, evk3_hd_capabilities, failed_state, initial_state_from_sensor,
-    native_transport_options, next_session_generation, pending_state, rejected_state,
-    reopened_state_from_sensor, session_generation_from_nanoseconds, unchanged_sensor_state,
-    validate_visualization_settings,
+    driver_call_returned_state, evk3_hd_capabilities, evk4_capabilities, failed_state,
+    initial_state_from_sensor, native_transport_options, next_session_generation, pending_state,
+    rejected_state, reopened_state_from_sensor, session_generation_from_nanoseconds,
+    unchanged_sensor_state, validate_visualization_settings,
 };
 pub use display_policy::{
     AdjustmentReason, AppliedDisplay, AppliedWindow, AutomaticDisplayController,
@@ -44,7 +44,8 @@ pub use display_policy::{
 pub use hot_pixel::{
     HotPixelBaselineReport, HotPixelBaselineStatus, HotPixelCandidate, HotPixelDetector,
     HotPixelEvidenceState, HotPixelGeometryError, HotPixelProfileState, HotPixelRecordingEvidence,
-    HotPixelRuntime, hot_pixel_baseline_metadata, hot_pixel_report_packet, rejected_hot_pixel_report,
+    HotPixelRuntime, hot_pixel_baseline_metadata, hot_pixel_report_packet,
+    rejected_hot_pixel_report,
 };
 pub use output::{
     DiagnosticsCoalescerCore, DiagnosticsCounters, DiagnosticsPriority, DiagnosticsScheduled,

@@ -3,20 +3,20 @@ use native_stream_types::{NativeBatch, SensorGeometry};
 
 use crate::diagnostic_category::DiagnosticCategory;
 
+use native_acquisition::HotPixelRuntime as CoreHotPixelRuntime;
 pub(super) use native_acquisition::{
     HotPixelBaselineReport as NativeHotPixelReport, HotPixelBaselineStatus as NativeHotPixelStatus,
-    HotPixelCandidate, HotPixelEvidenceState, HotPixelRecordingEvidence,
-    hot_pixel_baseline_metadata, rejected_hot_pixel_report,
+    HotPixelRecordingEvidence, hot_pixel_baseline_metadata, rejected_hot_pixel_report,
 };
-use native_acquisition::HotPixelRuntime as CoreHotPixelRuntime;
+#[cfg(test)]
+pub(super) use native_acquisition::{HotPixelCandidate, HotPixelEvidenceState};
 
 use super::output::{OutputBus, publish_error};
 
+#[cfg(test)]
 pub(super) type HotPixelBaselineEvidence = NativeHotPixelReport;
 
-pub(super) fn hot_pixel_report_packet(
-    report: &NativeHotPixelReport,
-) -> Result<Vec<u8>, String> {
+pub(super) fn hot_pixel_report_packet(report: &NativeHotPixelReport) -> Result<Vec<u8>, String> {
     native_acquisition::hot_pixel_report_packet(report)
         .map_err(|error| format!("could not encode the hot-pixel baseline report: {error}"))
 }

@@ -74,12 +74,13 @@ impl ControlDeliveryFailure {
     }
 }
 
+#[cfg(test)]
+use app_service_core::ServiceStateView;
 use app_service_core::{
     AppService, CommandRejection, CommandRequest, CommandSequence, CommandSource,
-    FrozenRecordingContext, HardwareObservation, Notice, NoticeCode, NoticeSurface,
-    RecordingError, ServiceEffect, ServiceInput, ServiceRejection, ServiceResult, ServiceSource,
-    ServiceStateView, SessionGeneration as CoreSessionGeneration,
-    SessionLifecycle as CoreSessionLifecycle,
+    FrozenRecordingContext, HardwareObservation, Notice, NoticeCode, NoticeSurface, RecordingError,
+    ServiceEffect, ServiceInput, ServiceRejection, ServiceResult, ServiceSource,
+    SessionGeneration as CoreSessionGeneration, SessionLifecycle as CoreSessionLifecycle,
 };
 pub use app_service_core::{NoticeSeverity, NoticeTopic};
 
@@ -1185,7 +1186,8 @@ impl CalibrationSignature {
             pre_mask_generation: record.map(|record| record.pre_mask_generation),
             applied_session_generation: record.map(|record| record.applied_session_generation),
             configuration_request_id: record.map(|record| record.configuration_request_id),
-            reopened_session_generation: record.and_then(|record| record.reopened_session_generation),
+            reopened_session_generation: record
+                .and_then(|record| record.reopened_session_generation),
             verification_floor_generation: record
                 .map(|record| record.verification_floor_generation),
             selected_slots: record.map_or(0, |record| record.selected_slots.len()),
@@ -1248,7 +1250,6 @@ impl CommandState {
                 pending_sequence,
             } = effect
             {
-                self.session.set_recording_context(None);
                 self.service_tickets.recording = None;
                 if let Some(recording) = self.session.recording_mut() {
                     let (next, _) = recording.cancel_pending();
@@ -1326,9 +1327,7 @@ impl CommandState {
                     Some(SessionLifecycle::Completed | SessionLifecycle::Error) => {
                         CommandTransitionError::SessionEnded
                     }
-                    Some(SessionLifecycle::Starting) | None => {
-                        CommandTransitionError::NotAttached
-                    }
+                    Some(SessionLifecycle::Starting) | None => CommandTransitionError::NotAttached,
                     Some(
                         SessionLifecycle::Idle
                         | SessionLifecycle::Running
@@ -1454,18 +1453,13 @@ impl CommandState {
         &mut self,
         snapshot: &crate::process_supervisor::RecordingPreparationSnapshot,
     ) {
-        use crate::process_supervisor::{
-            RecordingPreparationSnapshot, RecordingPreparationStage,
-        };
+        use crate::process_supervisor::{RecordingPreparationSnapshot, RecordingPreparationStage};
         use app_service_core::PreparationStep;
         let stage = snapshot.stage();
         if snapshot.is_active() {
             if matches!(
                 self.last_preparation_stage,
-                Some(
-                    RecordingPreparationStage::Failed
-                        | RecordingPreparationStage::Cancelled
-                )
+                Some(RecordingPreparationStage::Failed | RecordingPreparationStage::Cancelled)
             ) {
                 let _ = self.run_service(ServiceInput::PreparationRetry);
             }
@@ -1861,10 +1855,9 @@ impl CommandState {
         if let Some(rejection) = &result.rejection {
             return Err(self.map_service_rejection(rejection.clone()));
         }
-        let Some(ticket) = self.service_dispatch_ticket(
-            &result,
-            app_service_core::ServiceCommand::StartRecording,
-        ) else {
+        let Some(ticket) =
+            self.service_dispatch_ticket(&result, app_service_core::ServiceCommand::StartRecording)
+        else {
             return Err(CommandTransitionError::InvalidPhase);
         };
         let core = self.attached_core_mut()?;
@@ -1901,10 +1894,9 @@ impl CommandState {
         if let Some(rejection) = &result.rejection {
             return Err(self.map_service_rejection(rejection.clone()));
         }
-        let Some(ticket) = self.service_dispatch_ticket(
-            &result,
-            app_service_core::ServiceCommand::StopRecording,
-        ) else {
+        let Some(ticket) =
+            self.service_dispatch_ticket(&result, app_service_core::ServiceCommand::StopRecording)
+        else {
             return Err(CommandTransitionError::InvalidPhase);
         };
         let core = self.attached_core_mut()?;
@@ -2114,9 +2106,7 @@ impl CommandState {
                 }
             },
             ServiceCommand::StopRecording => match diagnostics.phase {
-                Some(RecordingPhase::Completed | RecordingPhase::Idle)
-                    if diagnostics.finalized =>
-                {
+                Some(RecordingPhase::Completed | RecordingPhase::Idle) if diagnostics.finalized => {
                     let _ = self.run_service(ServiceInput::ConfirmCommand {
                         generation: ticket.generation,
                         sequence: ticket.sequence,
@@ -2148,7 +2138,10 @@ impl CommandState {
             };
             self.observe_source(source);
         }
-        if let Some(raw_generation) = self.session.generation().filter(|generation| *generation > 0)
+        if let Some(raw_generation) = self
+            .session
+            .generation()
+            .filter(|generation| *generation > 0)
         {
             let generation = CoreSessionGeneration::new(raw_generation);
             let lifecycle = observation.phase.to_core();
@@ -3590,8 +3583,8 @@ mod tests {
     fn production_command_state_tracks_real_revisions_invalidates_and_rejects_stale_confirmation() {
         use app_service_core::{
             HardwareObservation, HardwarePresence, RecordingFailure,
-            RecordingPhase as CoreRecordingPhase,
-            SessionGeneration as CoreSessionGeneration, ThemeMode,
+            RecordingPhase as CoreRecordingPhase, SessionGeneration as CoreSessionGeneration,
+            ThemeMode,
         };
         use capture_protocol::wire::RecordingPhase;
         let mut state = CommandState::default();
@@ -3684,8 +3677,7 @@ mod tests {
         assert_eq!(frozen.settings_revision(), 2);
         assert_eq!(frozen.destination_revision(), 3);
         let mut confirmed = snapshot(81, RecordingPhase::Recording, false);
-        confirmed.diagnostics.as_mut().unwrap().recording.path =
-            Some("/scratch/three.mcap".into());
+        confirmed.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/three.mcap".into());
         state.reconcile(&confirmed);
         assert!(!state.recording_pending());
         assert!(state.service_state().frozen_context.is_some());

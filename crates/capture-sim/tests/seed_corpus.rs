@@ -708,9 +708,7 @@ fn storage_lifecycle_default_executes_finalization_recovery_and_accounting() {
         );
         assert_eq!(field(&output, "volatile_file_bytes"), "0");
         assert!(
-            field(&output, "peak_file_bytes")
-                .parse::<u64>()
-                .unwrap()
+            field(&output, "peak_file_bytes").parse::<u64>().unwrap()
                 >= field(&output, "total_file_bytes").parse::<u64>().unwrap()
         );
         assert!(field(&output, "crashes").parse::<u64>().unwrap() >= 1);

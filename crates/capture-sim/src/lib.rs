@@ -46,8 +46,8 @@ pub use trace::{
     PROTOCOL_SCHEMA_VERSION, ReplayCommandOutcome, ReplayDecodeFaultKind, ReplayExportTracePhase,
     ReplayFinalizationOutcome, ReplayLifecycleState, ReplayOperationTrace, ReplayOutputFailureKind,
     ReplayOutputTraceEvent, ReplayOutputTraceKind, ReplayTraceEvent, RequestRejection,
-    ResponseRejection, ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, StorageTraceEvent,
-    StorageTraceOutcome, StorageTracePhase, SupervisorTraceEvent, TRACE_SCHEMA_VERSION,
-    TraceArtifact, TraceBuffer, TraceError, TraceEventKind, TraceFooter, TraceMetadata,
-    TraceRecord, TraceStats, TraceStatus,
+    ResponseRejection, ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome,
+    StorageTraceEvent, StorageTraceOutcome, StorageTracePhase, SupervisorTraceEvent,
+    TRACE_SCHEMA_VERSION, TraceArtifact, TraceBuffer, TraceError, TraceEventKind, TraceFooter,
+    TraceMetadata, TraceRecord, TraceStats, TraceStatus,
 };

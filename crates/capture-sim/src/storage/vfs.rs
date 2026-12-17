@@ -1068,10 +1068,7 @@ impl Vfs {
             Some(_) => return Err(ResolveError::NotDirectory),
             None => return Err(ResolveError::NotFound),
         };
-        let child_id = *directory
-            .children
-            .get(name)
-            .ok_or(ResolveError::NotFound)?;
+        let child_id = *directory.children.get(name).ok_or(ResolveError::NotFound)?;
         if directory.durable_children.get(name) != Some(&child_id) {
             return Err(ResolveError::NotFound);
         }

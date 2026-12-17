@@ -1035,9 +1035,15 @@ dependencies = [
  "app-service-core",
  "capture-protocol",
  "event-filters",
+ "mcap",
+ "memmap2",
  "native-acquisition",
+ "native-piezo",
+ "native-raw-evt3",
+ "native-recording",
  "native-replay",
  "native-stream-types",
+ "prophesee-events",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4319,6 +4325,7 @@ version = "0.1.0"
 dependencies = [
  "capture-protocol",
  "native-stream-types",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4326,6 +4333,7 @@ name = "native-camera"
 version = "0.1.0"
 dependencies = [
  "capture-protocol",
+ "native-acquisition",
  "native-stream-types",
  "neuromorphic-drivers",
  "thiserror 2.0.21",
@@ -4343,6 +4351,7 @@ dependencies = [
 name = "native-piezo"
 version = "0.1.0"
 dependencies = [
+ "native-acquisition",
  "native-stream-types",
  "serialport",
 ]
@@ -4352,6 +4361,7 @@ name = "native-preview"
 version = "0.1.0"
 dependencies = [
  "metal",
+ "native-acquisition",
  "native-stream-types",
 ]
 

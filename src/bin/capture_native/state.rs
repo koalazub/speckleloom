@@ -384,7 +384,7 @@ pub(super) struct PreviewStats {
     pub(super) applied_generation: u64,
     pub(super) applied_settings:
         Option<capture_protocol_core::configuration::VisualizationSettings>,
-    pub(super) display_policy: Option<super::native_display_policy::AppliedDisplay>,
+    pub(super) display_policy: Option<native_acquisition::AppliedDisplay>,
     pub(super) error: Option<String>,
 }
 

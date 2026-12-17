@@ -149,6 +149,7 @@ impl CommandContext<'_> {
                     current,
                     pending_sensor,
                     pending_display,
+                    ..
                 } = &mut *self.configuration;
                 RecordingStart {
                     queue: self.recorder_queue.as_ref(),
@@ -343,16 +344,14 @@ impl CommandContext<'_> {
             .phase();
         let pending_recording_control = self.recorder_queue.has_pending_control_operations();
         let display_generation = self.preview_settings.generation.saturating_add(1);
-        let decision = self
-            .configuration
-            .apply_request_with_display_generation(
-                request.clone(),
-                reconnect,
-                self.recording.is_requested(),
-                recording_phase,
-                pending_recording_control,
-                display_generation,
-            );
+        let decision = self.configuration.apply_request_with_display_generation(
+            request.clone(),
+            reconnect,
+            self.recording.is_requested(),
+            recording_phase,
+            pending_recording_control,
+            display_generation,
+        );
         match decision {
             native_acquisition::CameraConfigurationDecision::Unavailable => {
                 publish_error(
@@ -437,19 +436,18 @@ impl CommandContext<'_> {
                 return Ok(CommandAction::Continue);
             }
             native_acquisition::CameraConfigurationDecision::BeginSensorApply => {
-                let sensor = match native_configuration::native_sensor_configuration(
-                    &request.requested,
-                ) {
-                    Ok(sensor) => sensor,
-                    Err(error) => {
-                        let _ = self.configuration.pending_sensor.take_pending();
-                        let rejected =
-                            native_configuration::rejected_state(request, &previous, error);
-                        publish_configuration_state(self.bus, &rejected)?;
-                        self.configuration.replace(rejected);
-                        return Ok(CommandAction::Continue);
-                    }
-                };
+                let sensor =
+                    match native_configuration::native_sensor_configuration(&request.requested) {
+                        Ok(sensor) => sensor,
+                        Err(error) => {
+                            let _ = self.configuration.pending_sensor.take_pending();
+                            let rejected =
+                                native_configuration::rejected_state(request, &previous, error);
+                            publish_configuration_state(self.bus, &rejected)?;
+                            self.configuration.replace(rejected);
+                            return Ok(CommandAction::Continue);
+                        }
+                    };
                 let Some(ticket) = self
                     .configuration
                     .pending_sensor
@@ -760,9 +758,11 @@ pub(super) fn run_camera(
                 );
             }
             reconcile_display_configuration_runtime(&mut configuration, &stats, &bus)?;
-            if let Err(error) =
-                reconcile_configuration_submission(camera_session.camera_mut()?, &mut configuration, &bus)
-            {
+            if let Err(error) = reconcile_configuration_submission(
+                camera_session.camera_mut()?,
+                &mut configuration,
+                &bus,
+            ) {
                 status.replace_failure(NativeWorkerFailure::categorized(
                     DiagnosticCategory::CameraConfiguration,
                     format!("could not reconcile camera configuration: {error}"),
@@ -807,9 +807,11 @@ pub(super) fn run_camera(
                     }
                 }
             }
-            if let Err(error) =
-                reconcile_configuration_submission(camera_session.camera_mut()?, &mut configuration, &bus)
-            {
+            if let Err(error) = reconcile_configuration_submission(
+                camera_session.camera_mut()?,
+                &mut configuration,
+                &bus,
+            ) {
                 status.replace_failure(NativeWorkerFailure::categorized(
                     DiagnosticCategory::CameraConfiguration,
                     format!("could not reconcile camera configuration: {error}"),

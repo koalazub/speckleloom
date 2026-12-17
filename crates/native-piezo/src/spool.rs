@@ -54,14 +54,19 @@ impl fmt::Display for PiezoSpoolError {
                 "piezo spool already exists and will not be overwritten: {}",
                 path.display()
             ),
-            Self::Encode { source } => write!(formatter, "cannot encode piezo spool batch: {source}"),
+            Self::Encode { source } => {
+                write!(formatter, "cannot encode piezo spool batch: {source}")
+            }
             Self::InvalidRecordSize { bytes, limit } => write!(
                 formatter,
                 "piezo spool record of {bytes} bytes exceeds the {limit}-byte limit"
             ),
             Self::Closed => formatter.write_str("piezo spool writer is closed"),
             Self::TruncatedHeader { offset } => {
-                write!(formatter, "piezo spool record header at byte {offset} is truncated")
+                write!(
+                    formatter,
+                    "piezo spool record header at byte {offset} is truncated"
+                )
             }
             Self::TruncatedPayload {
                 offset,
@@ -141,9 +146,7 @@ pub fn encode_spool_record(batch: &PiezoBatch) -> Result<Vec<u8>, PiezoSpoolErro
     if batch.samples.is_empty() {
         return Ok(Vec::new());
     }
-    let total = 28usize
-        .checked_add(batch.samples.len().saturating_mul(12))
-        .unwrap_or(usize::MAX);
+    let total = 28usize.saturating_add(batch.samples.len().saturating_mul(12));
     if total > MAX_PIEZO_SPOOL_RECORD_BYTES {
         return Err(PiezoSpoolError::InvalidRecordSize {
             bytes: total,
@@ -184,9 +187,7 @@ impl PiezoSpoolWriter {
             .open(&path)
             .map_err(|source| {
                 if source.kind() == io::ErrorKind::AlreadyExists {
-                    PiezoSpoolError::DestinationExists {
-                        path: path.clone(),
-                    }
+                    PiezoSpoolError::DestinationExists { path: path.clone() }
                 } else {
                     PiezoSpoolError::Io {
                         operation: "create piezo spool",
@@ -245,9 +246,7 @@ impl PiezoSpoolWriter {
                 source,
             })?;
         self.records = self.records.saturating_add(1);
-        self.payload_bytes = self
-            .payload_bytes
-            .saturating_add((record.len() - 4) as u64);
+        self.payload_bytes = self.payload_bytes.saturating_add((record.len() - 4) as u64);
         self.file_bytes = self.file_bytes.saturating_add(record.len() as u64);
         Ok(())
     }

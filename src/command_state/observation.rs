@@ -39,6 +39,5 @@ pub(super) struct SessionObservation<'a> {
     pub(super) message: &'a str,
     pub(super) session_errors_empty: bool,
     pub(super) diagnostics: Option<&'a Diagnostics>,
-    pub(super) hot_pixel_calibration:
-        &'a crate::process_supervisor::HotPixelCalibrationState,
+    pub(super) hot_pixel_calibration: &'a crate::process_supervisor::HotPixelCalibrationState,
 }

@@ -922,14 +922,12 @@ pub fn validate_frame_contract(
                     format!("preview frame geometry is invalid: {error}"),
                 )
             })?;
-    geometry
-        .validate_pixels(pixels.len())
-        .map_err(|error| {
-            PreviewFailure::new(
-                PreviewFailureKind::Frame,
-                format!("preview frame pixel count is invalid: {error}"),
-            )
-        })?;
+    geometry.validate_pixels(pixels.len()).map_err(|error| {
+        PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            format!("preview frame pixel count is invalid: {error}"),
+        )
+    })?;
     capture_protocol_core::validate_frame_pixels(pixels).map_err(|error| {
         PreviewFailure::new(
             PreviewFailureKind::Frame,

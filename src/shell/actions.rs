@@ -2802,8 +2802,9 @@ impl CaptureWindow {
                             self.pending_recording_path = None;
                             self.inline_name_edit.cancel();
                             self.output_path = output;
-                            self.command_state
-                                .observe_recording_preparation(&self.supervisor.recording_preparation());
+                            self.command_state.observe_recording_preparation(
+                                &self.supervisor.recording_preparation(),
+                            );
                             if self.supervisor.is_recording_preparation_active() {
                                 self.status = self
                                     .recording_preparation_status()

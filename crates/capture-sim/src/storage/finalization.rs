@@ -2566,9 +2566,11 @@ impl FinalizationOracle {
                 });
             }
             if !vfs.durable_path_reachable(artifact) {
-                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
-                    path: artifact.clone(),
-                });
+                return Err(
+                    FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                        path: artifact.clone(),
+                    },
+                );
             }
         } else {
             let metadata = match vfs.symlink_metadata(artifact) {
@@ -2604,9 +2606,11 @@ impl FinalizationOracle {
                 });
             }
             if !vfs.durable_path_reachable(artifact) {
-                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
-                    path: artifact.clone(),
-                });
+                return Err(
+                    FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                        path: artifact.clone(),
+                    },
+                );
             }
             if vfs.path_has_open_handle(artifact) {
                 return Err(FinalizationViolation::OpenHandleOnArtifact {
@@ -2689,9 +2693,11 @@ fn verify_crash_survival(
                 });
             }
             Err(error) if is_not_found(&error) => {
-                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
-                    path: artifact.clone(),
-                });
+                return Err(
+                    FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                        path: artifact.clone(),
+                    },
+                );
             }
             Err(error) => return Err(map_storage_violation(error)),
         }
@@ -2699,9 +2705,11 @@ fn verify_crash_survival(
         let metadata = match crashed.symlink_metadata(artifact) {
             Ok(metadata) => metadata,
             Err(error) if is_not_found(&error) => {
-                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
-                    path: artifact.clone(),
-                });
+                return Err(
+                    FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                        path: artifact.clone(),
+                    },
+                );
             }
             Err(error) => return Err(map_storage_violation(error)),
         };
@@ -2724,11 +2732,15 @@ fn verify_crash_survival(
             });
         }
         let live_bytes = vfs.file_bytes(artifact).map_err(map_storage_violation)?;
-        let crashed_bytes = crashed.file_bytes(artifact).map_err(map_storage_violation)?;
+        let crashed_bytes = crashed
+            .file_bytes(artifact)
+            .map_err(map_storage_violation)?;
         if live_bytes != crashed_bytes {
-            return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
-                path: artifact.clone(),
-            });
+            return Err(
+                FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                    path: artifact.clone(),
+                },
+            );
         }
     }
     if let Some(marker) = &expectation.marker {

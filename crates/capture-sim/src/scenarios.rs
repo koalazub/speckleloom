@@ -10,19 +10,19 @@ use crate::storage::{
     AppendOpen, ClipLimits, ClipMode, ClipRequest, DerivedMcapReservation, ExportDirectory,
     FaultOutcome, FaultPlan, FaultRule, FaultTrigger, FinalizationError, FinalizationErrorKind,
     FinalizationExpectation, FinalizationOracle, FinalizationProtocol, FinalizationStage,
-    FinalizationViolation, IoErrorClass, McapChannel, McapRecording, PiezoSample,
-    PiezoSpoolWriter, RawEvt3Recording, RecordingMarker, RecordingMarkerState, RrdArtifactWriter,
-    RrdOpen, RrdReservation, SettingsDocument, SettingsStore, StagedRrdPublication,
-    StorageAccounting, StorageError, StorageInvariantViolation, StorageLimits, StorageLimitsError,
-    StorageResource, TruncateOpen, Vfs, VfsOperation, VfsPath, clip_temporary_path,
-    encode_mcap_artifact, export_clip, quarantine_artifact, read_piezo_spool, recording_marker_paths,
-    validate_mcap_path, validate_raw_path, validate_replay_index_path, validate_rrd_path,
-    write_replay_index, write_rrd_artifact,
+    FinalizationViolation, IoErrorClass, McapChannel, McapRecording, PiezoSample, PiezoSpoolWriter,
+    RawEvt3Recording, RecordingMarker, RecordingMarkerState, RrdArtifactWriter, RrdOpen,
+    RrdReservation, SettingsDocument, SettingsStore, StagedRrdPublication, StorageAccounting,
+    StorageError, StorageInvariantViolation, StorageLimits, StorageLimitsError, StorageResource,
+    TruncateOpen, Vfs, VfsOperation, VfsPath, clip_temporary_path, encode_mcap_artifact,
+    export_clip, quarantine_artifact, read_piezo_spool, recording_marker_paths, validate_mcap_path,
+    validate_raw_path, validate_replay_index_path, validate_rrd_path, write_replay_index,
+    write_rrd_artifact,
 };
 use crate::supervisor::{SupervisorFault, SupervisorMachine, SupervisorReport, SupervisorSpec};
 use crate::trace::{
-    RequestRejection, ResponseRejection, StorageTraceEvent, StorageTraceOutcome,
-    StorageTracePhase, SupervisorTraceEvent, TraceEventKind,
+    RequestRejection, ResponseRejection, StorageTraceEvent, StorageTraceOutcome, StorageTracePhase,
+    SupervisorTraceEvent, TraceEventKind,
 };
 
 const CLIENT: ActorId = ActorId::new(1);
@@ -829,11 +829,7 @@ fn storage_rule(
     }
 }
 
-fn write_durable_file(
-    vfs: &mut Vfs,
-    path: &VfsPath,
-    bytes: &[u8],
-) -> Result<(), SimulationError> {
+fn write_durable_file(vfs: &mut Vfs, path: &VfsPath, bytes: &[u8]) -> Result<(), SimulationError> {
     let handle = vfs.create_new_file(path).map_err(storage_failure)?;
     vfs.write_all(handle, bytes).map_err(storage_failure)?;
     vfs.flush(handle).map_err(storage_failure)?;
@@ -895,8 +891,8 @@ fn append_mutation(vfs: &mut Vfs, source: &VfsPath) -> Result<(), FinalizationEr
 fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
     match fault {
         StorageFault::NoSpace => {
-            let mut vfs = Vfs::new(StorageLimits::new(16, 8, 8, 4))
-                .map_err(storage_limits_failure)?;
+            let mut vfs =
+                Vfs::new(StorageLimits::new(16, 8, 8, 4)).map_err(storage_limits_failure)?;
             let full = storage_path("full.bin")?;
             let digits: &[u8] = b"12345678";
             write_durable_file(&mut vfs, &full, digits)?;
@@ -935,8 +931,8 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
                     class: IoErrorClass::Uncategorized,
                 },
             )])?;
-            let mut vfs = Vfs::with_faults(storage_limits(), plan)
-                .map_err(storage_limits_failure)?;
+            let mut vfs =
+                Vfs::with_faults(storage_limits(), plan).map_err(storage_limits_failure)?;
             let keep = storage_path("keep.bin")?;
             write_durable_file(&mut vfs, &keep, KNOWN_GOOD)?;
             vfs.sync_dir(&VfsPath::root()).map_err(storage_failure)?;
@@ -974,8 +970,8 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
                 Some(short_path.clone()),
                 FaultOutcome::ShortWrite { accepted_bytes: 3 },
             )])?;
-            let mut vfs = Vfs::with_faults(storage_limits(), plan)
-                .map_err(storage_limits_failure)?;
+            let mut vfs =
+                Vfs::with_faults(storage_limits(), plan).map_err(storage_limits_failure)?;
             let keep = storage_path("keep-short.bin")?;
             write_durable_file(&mut vfs, &keep, KNOWN_GOOD)?;
             vfs.sync_dir(&VfsPath::root()).map_err(storage_failure)?;
@@ -1016,8 +1012,8 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
                 Some(before.clone()),
                 FaultOutcome::CrashBefore,
             )])?;
-            let mut vfs = Vfs::with_faults(storage_limits(), plan)
-                .map_err(storage_limits_failure)?;
+            let mut vfs =
+                Vfs::with_faults(storage_limits(), plan).map_err(storage_limits_failure)?;
             let handle = vfs.create_new_file(&before).map_err(storage_failure)?;
             vfs.write_all(handle, b"abc").map_err(storage_failure)?;
             vfs.flush(handle).map_err(storage_failure)?;
@@ -1039,8 +1035,8 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
                 Some(after.clone()),
                 FaultOutcome::CrashAfter,
             )])?;
-            let mut vfs = Vfs::with_faults(storage_limits(), plan)
-                .map_err(storage_limits_failure)?;
+            let mut vfs =
+                Vfs::with_faults(storage_limits(), plan).map_err(storage_limits_failure)?;
             let handle = vfs.create_new_file(&after).map_err(storage_failure)?;
             vfs.write_all(handle, b"xyz").map_err(storage_failure)?;
             vfs.flush(handle).map_err(storage_failure)?;
@@ -1062,8 +1058,7 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
         StorageFault::MarkerCleanupFailure => {
             let rec = storage_path("rec")?;
             let artifact = storage_path("rec/marker-test.mcap")?;
-            let marker_paths =
-                recording_marker_paths(&artifact).map_err(finalization_failure)?;
+            let marker_paths = recording_marker_paths(&artifact).map_err(finalization_failure)?;
             let plan = storage_fault_plan(vec![storage_rule(
                 VfsOperation::RemoveFile,
                 Some(marker_paths.marker.clone()),
@@ -1071,15 +1066,14 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
                     class: IoErrorClass::PermissionDenied,
                 },
             )])?;
-            let mut vfs = Vfs::with_faults(storage_limits(), plan)
-                .map_err(storage_limits_failure)?;
+            let mut vfs =
+                Vfs::with_faults(storage_limits(), plan).map_err(storage_limits_failure)?;
             vfs.create_dir(&rec).map_err(storage_failure)?;
             vfs.sync_dir(&VfsPath::root()).map_err(storage_failure)?;
             let handle = vfs.create_new_file(&artifact).map_err(storage_failure)?;
-            let mut marker = RecordingMarker::begin(&mut vfs, &artifact)
-                .map_err(finalization_failure)?;
-            vfs.write_all(handle, b"payload")
-                .map_err(storage_failure)?;
+            let mut marker =
+                RecordingMarker::begin(&mut vfs, &artifact).map_err(finalization_failure)?;
+            vfs.write_all(handle, b"payload").map_err(storage_failure)?;
             vfs.flush(handle).map_err(storage_failure)?;
             vfs.sync_file(handle).map_err(storage_failure)?;
             vfs.close(handle).map_err(storage_failure)?;
@@ -1148,8 +1142,7 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
             };
             storage_check(validation_failed, 1_261)?;
             let quarantine = storage_path("rec/stale.mcap.quarantine")?;
-            quarantine_artifact(&mut vfs, &corrupt, &quarantine)
-                .map_err(finalization_failure)?;
+            quarantine_artifact(&mut vfs, &corrupt, &quarantine).map_err(finalization_failure)?;
             storage_check(vfs.symlink_metadata(&corrupt).is_err(), 1_262)?;
             storage_check(
                 vfs.file_bytes(&quarantine).map_err(storage_failure)? == bytes.as_slice(),
@@ -1180,20 +1173,15 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
             vfs.create_dir(&clips).map_err(storage_failure)?;
             vfs.sync_dir(&VfsPath::root()).map_err(storage_failure)?;
             let source = storage_path("clips/mutate.mcap")?;
-            let source_bytes =
-                encode_mcap_artifact(&[(McapChannel::Events, 200, b"source")]);
+            let source_bytes = encode_mcap_artifact(&[(McapChannel::Events, 200, b"source")]);
             write_durable_file(&mut vfs, &source, &source_bytes)?;
             let clip_source = storage_path("clips/mutate-clip.mcap")?;
             write_durable_file(&mut vfs, &clip_source, &source_bytes)?;
             vfs.sync_dir(&clips).map_err(storage_failure)?;
             let output = storage_path("clips/mutate.idx")?;
-            let index_result = write_replay_index(
-                &mut vfs,
-                &source,
-                &output,
-                b"index",
-                |vfs| append_mutation(vfs, &source),
-            );
+            let index_result = write_replay_index(&mut vfs, &source, &output, b"index", |vfs| {
+                append_mutation(vfs, &source)
+            });
             let index_changed = match index_result {
                 Err(error) => matches!(&error.kind, FinalizationErrorKind::SourceChanged { .. }),
                 Ok(_) => false,
@@ -1236,10 +1224,7 @@ fn run_storage_fault(fault: StorageFault) -> Result<u64, SimulationError> {
                 1_274,
             )?;
             let source_len = vfs.file_bytes(&source).map_err(storage_failure)?.len();
-            let clip_source_len = vfs
-                .file_bytes(&clip_source)
-                .map_err(storage_failure)?
-                .len();
+            let clip_source_len = vfs.file_bytes(&clip_source).map_err(storage_failure)?.len();
             storage_check(
                 source_len > source_bytes.len() && clip_source_len > source_bytes.len(),
                 1_275,
@@ -1325,10 +1310,7 @@ impl StorageSimulation {
         }
     }
 
-    fn phase_prepare(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<(), SimulationError> {
+    fn phase_prepare(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
         let bytes = {
             let vfs = self
                 .vfs
@@ -1357,10 +1339,7 @@ impl StorageSimulation {
         )
     }
 
-    fn phase_raw_evt3(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<(), SimulationError> {
+    fn phase_raw_evt3(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
         let mut payload_a = [0_u8; 8];
         let mut payload_b = [0_u8; 6];
         self.rng.fill_bytes(&mut payload_a);
@@ -1373,14 +1352,9 @@ impl StorageSimulation {
                 .ok_or(SimulationError::Invariant { code: 902 })?;
             let recording_path = storage_path("rec/trial.mcap")?;
             let rec = storage_path("rec")?;
-            let mut recording = RawEvt3Recording::create(
-                vfs,
-                &recording_path,
-                1_000 + seed % 1_000,
-                1_280,
-                720,
-            )
-            .map_err(finalization_failure)?;
+            let mut recording =
+                RawEvt3Recording::create(vfs, &recording_path, 1_000 + seed % 1_000, 1_280, 720)
+                    .map_err(finalization_failure)?;
             let raw_path = recording.path().clone();
             recording
                 .admit_block(vfs, 2_000 + seed % 1_000, 500, &payload_a)
@@ -1419,10 +1393,8 @@ impl StorageSimulation {
                 .as_mut()
                 .ok_or(SimulationError::Invariant { code: 903 })?;
             let path = storage_path("rec/session.mcap")?;
-            let mut recording =
-                McapRecording::create(vfs, &path).map_err(finalization_failure)?;
-            let marker_paths =
-                recording_marker_paths(&path).map_err(finalization_failure)?;
+            let mut recording = McapRecording::create(vfs, &path).map_err(finalization_failure)?;
+            let marker_paths = recording_marker_paths(&path).map_err(finalization_failure)?;
             recording
                 .append_record(vfs, McapChannel::Events, 1_000 + seed % 1_000, b"events")
                 .map_err(finalization_failure)?;
@@ -1503,13 +1475,8 @@ impl StorageSimulation {
                 RrdReservation::reserve(vfs, &destination).map_err(finalization_failure)?;
             let marker = reservation.marker().clone();
             let recovery = reservation.recovery().clone();
-            let receipt = write_rrd_artifact(
-                vfs,
-                &destination,
-                b"rrd-payload",
-                RrdOpen::Existing,
-            )
-            .map_err(finalization_failure)?;
+            let receipt = write_rrd_artifact(vfs, &destination, b"rrd-payload", RrdOpen::Existing)
+                .map_err(finalization_failure)?;
             validate_rrd_path(vfs, &destination, 1_024).map_err(finalization_failure)?;
             reservation
                 .commit(vfs, |vfs| {
@@ -1545,9 +1512,8 @@ impl StorageSimulation {
             let destination = storage_path("out/staged.rrd")?;
             let staging = storage_path("out/.prophesee-rrd-sim")?;
             let out = storage_path("out")?;
-            let mut publication =
-                StagedRrdPublication::create(vfs, &destination, &staging, 1_024)
-                    .map_err(finalization_failure)?;
+            let mut publication = StagedRrdPublication::create(vfs, &destination, &staging, 1_024)
+                .map_err(finalization_failure)?;
             let staged = publication.staged_path().clone();
             let marker = publication.marker().clone();
             let recovery = publication.recovery().clone();
@@ -1653,10 +1619,8 @@ impl StorageSimulation {
                     && summary.file_bytes == receipt.file_bytes,
                 1_301,
             )?;
-            let expectation = FinalizationExpectation::new(
-                FinalizationProtocol::PiezoSpool,
-                &receipt.path,
-            );
+            let expectation =
+                FinalizationExpectation::new(FinalizationProtocol::PiezoSpool, &receipt.path);
             verify_expectation(vfs, &expectation)?;
             (receipt.file_bytes, receipt.records, expectation)
         };
@@ -1670,10 +1634,7 @@ impl StorageSimulation {
         )
     }
 
-    fn phase_settings(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<(), SimulationError> {
+    fn phase_settings(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
         let name = format!("settings-{}.conf", self.seed.value() % 11);
         let path = storage_path(&name)?;
         let (bytes, expectation) = {
@@ -1682,10 +1643,8 @@ impl StorageSimulation {
                 .as_mut()
                 .ok_or(SimulationError::Invariant { code: 909 })?;
             let mut store = SettingsStore::new(&path, 7);
-            let first = SettingsDocument::parse(
-                b"output_dir=/tmp/events\naccumulation_ms=50\n",
-            )
-            .map_err(finalization_failure)?;
+            let first = SettingsDocument::parse(b"output_dir=/tmp/events\naccumulation_ms=50\n")
+                .map_err(finalization_failure)?;
             store.save(vfs, &first).map_err(finalization_failure)?;
             let second = SettingsDocument::parse(b"output_dir=/tmp/second\n")
                 .map_err(finalization_failure)?;
@@ -1716,9 +1675,8 @@ impl StorageSimulation {
                 .ok_or(SimulationError::Invariant { code: 1_313 })?;
             let backup_bytes = vfs.file_bytes(&backup).map_err(storage_failure)?;
             storage_check(backup_bytes == corrupt, 1_314)?;
-            let expectation =
-                FinalizationExpectation::new(FinalizationProtocol::Settings, &path)
-                    .with_staging(&recovered.temporary);
+            let expectation = FinalizationExpectation::new(FinalizationProtocol::Settings, &path)
+                .with_staging(&recovered.temporary);
             verify_expectation(vfs, &expectation)?;
             (recovered.bytes_written, expectation)
         };
@@ -1743,10 +1701,9 @@ impl StorageSimulation {
                 .ok_or(SimulationError::Invariant { code: 910 })?;
             let source = storage_path("clips/source.mcap")?;
             let output = storage_path("clips/source.idx")?;
-            let receipt = write_replay_index(vfs, &source, &output, b"index-payload", |_vfs| {
-                Ok(())
-            })
-            .map_err(finalization_failure)?;
+            let receipt =
+                write_replay_index(vfs, &source, &output, b"index-payload", |_vfs| Ok(()))
+                    .map_err(finalization_failure)?;
             validate_replay_index_path(vfs, &output).map_err(finalization_failure)?;
             let expectation =
                 FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &output);
@@ -1776,8 +1733,8 @@ impl StorageSimulation {
             let source = storage_path("clips/source.mcap")?;
             let output = storage_path("clips/out.mcap")?;
             let clips = storage_path("clips")?;
-            let temporary = clip_temporary_path(&output, 42, temporary_seed)
-                .map_err(finalization_failure)?;
+            let temporary =
+                clip_temporary_path(&output, 42, temporary_seed).map_err(finalization_failure)?;
             let payload = encode_mcap_artifact(&[(McapChannel::Events, 50, b"clipped")]);
             let request = ClipRequest {
                 start_us: 0,
@@ -1977,10 +1934,7 @@ impl StorageSimulation {
             (accounting, nodes, vfs.limits())
         };
         self.accounting = Some(accounting);
-        self.state_hash = self
-            .vfs
-            .as_ref()
-            .map(|vfs| vfs.state_hash().to_hex());
+        self.state_hash = self.vfs.as_ref().map(|vfs| vfs.state_hash().to_hex());
         storage_event(
             context,
             StorageTraceEvent::Accounting {
@@ -2004,10 +1958,7 @@ impl StorageSimulation {
         )
     }
 
-    fn phase_finalize(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<(), SimulationError> {
+    fn phase_finalize(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
         let artifacts = self.expectations.len() as u64;
         let verified = self.crash_verified && self.accounting.is_some() && artifacts > 0;
         storage_check(verified, 1_341)?;
@@ -2173,11 +2124,7 @@ impl Simulation for StorageSimulation {
             accounting.map_or(0, |entry| entry.history_dropped)
         );
         for fault in &self.requested_faults {
-            let _ = writeln!(
-                output,
-                "fault={} recovered=1 durable_after=1",
-                fault.name()
-            );
+            let _ = writeln!(output, "fault={} recovered=1 durable_after=1", fault.name());
         }
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {

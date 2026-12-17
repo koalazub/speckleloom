@@ -21,9 +21,10 @@ use super::{
 
 pub(super) use native_acquisition::{
     CameraConfigurationDecision, CameraConfigurationRuntime as ConfigurationRuntime,
-    CameraConfigurationState, DisplayCall, PendingDisplayConfiguration,
-    PendingSensorConfiguration, SensorCall,
+    CameraConfigurationState, DisplayCall, SensorCall,
 };
+#[cfg(test)]
+pub(super) use native_acquisition::{PendingDisplayConfiguration, PendingSensorConfiguration};
 
 pub(super) fn reconcile_display_configuration_runtime(
     runtime: &mut ConfigurationRuntime,
@@ -69,7 +70,10 @@ pub(super) fn reconcile_configuration_submission(
 }
 
 fn reconcile_runtime_submission_result(
-    result: Result<Option<native_acquisition::CameraConfigurationSubmission>, NativeConfigurationError>,
+    result: Result<
+        Option<native_acquisition::CameraConfigurationSubmission>,
+        NativeConfigurationError,
+    >,
     camera_closed: bool,
     runtime: &mut ConfigurationRuntime,
     bus: &OutputBus,
@@ -102,7 +106,8 @@ fn reconcile_runtime_submission_result(
         },
         Ok(None) => Ok(()),
         Err(error) if camera_closed => {
-            let message = format!("camera acquisition closed before the SDK setter returned: {error}");
+            let message =
+                format!("camera acquisition closed before the SDK setter returned: {error}");
             if let Some(response) = runtime.fail_pending_submission(&message) {
                 publish_configuration_state(bus, &response)?;
             }
@@ -135,8 +140,12 @@ pub(super) fn publish_pending_failures(runtime: &mut ConfigurationRuntime, bus: 
     }
 }
 
+#[cfg(test)]
 pub(super) fn reconcile_configuration_submission_result(
-    result: Result<Option<native_acquisition::CameraConfigurationSubmission>, NativeConfigurationError>,
+    result: Result<
+        Option<native_acquisition::CameraConfigurationSubmission>,
+        NativeConfigurationError,
+    >,
     camera_closed: bool,
     pending: &mut SensorCall,
     current: &mut CameraConfigurationState,
@@ -151,6 +160,7 @@ pub(super) fn reconcile_configuration_submission_result(
     result
 }
 
+#[cfg(test)]
 pub(super) fn reconcile_display_call(
     pending: &mut DisplayCall,
     current: &mut CameraConfigurationState,

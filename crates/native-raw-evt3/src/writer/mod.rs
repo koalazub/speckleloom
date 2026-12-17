@@ -606,9 +606,11 @@ pub fn encode_evidence_block_record(
 }
 
 pub fn encode_evidence_completion_record(marker: CompletionMarker) -> Vec<u8> {
-    let mut record = Vec::with_capacity(crate::format::RECORD_HEADER_BYTES
-        + crate::format::COMPLETION_BODY_BYTES
-        + crate::format::RECORD_TRAILER_BYTES);
+    let mut record = Vec::with_capacity(
+        crate::format::RECORD_HEADER_BYTES
+            + crate::format::COMPLETION_BODY_BYTES
+            + crate::format::RECORD_TRAILER_BYTES,
+    );
     crate::format::encode_completion_record(&mut record, marker);
     record
 }

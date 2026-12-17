@@ -24,7 +24,6 @@ enum RawPayload {
     },
     Stopping {
         stop: RawRecordingStop,
-        native_epoch: NativeRawRecordingEpoch,
     },
     Finalizing(thread::JoinHandle<()>),
 }
@@ -98,7 +97,7 @@ impl RecordingRuntime {
                 native_epoch,
             }) => {
                 let stop = stop_raw_recording(camera, session, abort);
-                self.payload = Some(RawPayload::Stopping { stop, native_epoch });
+                self.payload = Some(RawPayload::Stopping { stop });
                 Some(native_epoch)
             }
             other => {
@@ -205,9 +204,8 @@ impl RecordingRuntime {
                 return None;
             }
         };
-        if self.core.raw_mut().detach().is_some() {
-            self.core.raw_mut().begin_finalization();
-        } else if matches!(self.core.raw().state(), RawSlotState::Stopping { .. }) {
+        let detached = self.core.raw_mut().detach().is_some();
+        if detached || matches!(self.core.raw().state(), RawSlotState::Stopping { .. }) {
             self.core.raw_mut().begin_finalization();
         }
         self.core.raw_mut().complete_finalization();

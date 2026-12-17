@@ -167,6 +167,7 @@ impl PlaybackShortcuts {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(test)]
     pub(crate) fn validate(&self) -> Result<(), String> {
         self.core.validate().map_err(|error| error.to_string())
     }

@@ -1,6 +1,8 @@
 use std::{process::ExitCode, sync::Arc, time::Duration};
 
-pub(crate) use capture_protocol_core::{configuration, wire};
+pub(crate) use capture_protocol_core::configuration;
+#[cfg(test)]
+pub(crate) use capture_protocol_core::wire;
 use prophesee_events::signals::SignalConfig;
 
 #[path = "../runtime_paths.rs"]
