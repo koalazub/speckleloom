@@ -114,22 +114,32 @@ pub fn decode_size_prefixed(
     capture_protocol_core::decode_message_ext(&envelope, bytes, last_sequence, decode_extension)
 }
 
+fn wrap_extension<T>(
+    payload_type: wire::Payload,
+    result: Result<T, String>,
+) -> Result<T, ProtocolError> {
+    result.map_err(|message| ProtocolError::Extension {
+        payload_type,
+        message,
+    })
+}
+
 fn decode_extension(
     payload_type: wire::Payload,
     envelope: &wire::Envelope<'_>,
 ) -> Result<Message, ProtocolError> {
     match payload_type {
-        wire::Payload::ReplayAnalysisReady => replay_wire::wrap_extension(
+        wire::Payload::ReplayAnalysisReady => wrap_extension(
             payload_type,
             crate::replay_analysis_wire::decode_ready_envelope(envelope),
         )
         .map(Message::ReplayAnalysisReady),
-        wire::Payload::ReplayAnalysisProgressEvent => replay_wire::wrap_extension(
+        wire::Payload::ReplayAnalysisProgressEvent => wrap_extension(
             payload_type,
             crate::replay_analysis_wire::decode_progress_envelope(envelope),
         )
         .map(Message::ReplayAnalysisProgressEvent),
-        wire::Payload::ReplayAnalysisResult => replay_wire::wrap_extension(
+        wire::Payload::ReplayAnalysisResult => wrap_extension(
             payload_type,
             crate::replay_analysis_wire::decode_result_envelope(envelope),
         )

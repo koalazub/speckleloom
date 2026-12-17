@@ -1028,6 +1028,9 @@ dependencies = [
 name = "capture-sim"
 version = "0.1.0"
 dependencies = [
+ "event-filters",
+ "native-replay",
+ "native-stream-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4352,6 +4355,9 @@ dependencies = [
 name = "native-replay"
 version = "0.1.0"
 dependencies = [
+ "capture-protocol",
+ "event-filters",
+ "flatbuffers",
  "mcap",
  "memmap2",
  "native-stream-types",

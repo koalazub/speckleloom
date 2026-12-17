@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use native_replay::NativeReplayReader;
 use native_replay::replay_core::{
     ReplayBatch, ReplayBatchStep, ReplayControlAction, ReplayControlEvent, ReplayCore,
     ReplayCoreInit, ReplayError, ReplayExportCompletion, ReplayExportRequest, ReplayFrame,
@@ -13,7 +14,6 @@ use native_replay::replay_core::{
 use native_replay::replay_protocol::{
     self as protocol, DeviceInfo, DiagnosticCategory, VisualizationSettings,
 };
-use native_replay::NativeReplayReader;
 use native_stream_types::{NativeBatch, PiezoSample};
 
 use super::{
@@ -123,11 +123,7 @@ impl ReplayPort for WorkerPorts<'_> {
 
     fn poll_index(&mut self) -> ReplayIndexPoll {
         let activity_changed = self.reader.poll_index();
-        let failure = self
-            .reader
-            .index_state()
-            .failure()
-            .map(str::to_owned);
+        let failure = self.reader.index_state().failure().map(str::to_owned);
         ReplayIndexPoll {
             failure,
             activity_changed,
@@ -161,8 +157,7 @@ impl ReplayPort for WorkerPorts<'_> {
         let reader = NativeReplayReader::open(Path::new(requested_path))
             .map_err(|error| error.to_string())?;
         let info = reader.info();
-        let source_path =
-            std::fs::canonicalize(&info.path).unwrap_or_else(|_| info.path.clone());
+        let source_path = std::fs::canonicalize(&info.path).unwrap_or_else(|_| info.path.clone());
         let source_label = source_path.to_string_lossy().into_owned();
         let probe = ReplayRelocationProbe {
             token: 1,
@@ -416,9 +411,7 @@ impl Worker {
             self.port_call(|core, ports| core.publish_due_diagnostics(ports, now))?;
             self.port_call(|core, ports| core.handle_loop_restart(ports, now))?;
             self.port_call(|core, ports| core.poll_export(ports))?;
-            if let Some(failure) =
-                self.port_call(|core, ports| core.poll_index_failure(ports))?
-            {
+            if let Some(failure) = self.port_call(|core, ports| core.poll_index_failure(ports))? {
                 let message = format!("replay index failed: {failure}");
                 self.port_call(|core, ports| {
                     core.fail(ports, DiagnosticCategory::Acquisition, &message)
@@ -467,14 +460,11 @@ impl Worker {
                     ReplayBatchStep::Staged => {
                         loop {
                             let now = self.now();
-                            let decision = self.port_call(|core, ports| {
-                                core.pacing_step(ports, now)
-                            })?;
+                            let decision =
+                                self.port_call(|core, ports| core.pacing_step(ports, now))?;
                             match decision {
                                 ReplayPacingDecision::Ready => {
-                                    self.port_call(|core, ports| {
-                                        core.finish_pacing(ports, now)
-                                    })?;
+                                    self.port_call(|core, ports| core.finish_pacing(ports, now))?;
                                     break;
                                 }
                                 ReplayPacingDecision::FrameDue => {
@@ -562,11 +552,12 @@ impl Worker {
     }
 
     #[cfg(test)]
-    fn handle_replay(&mut self, command: native_replay::replay_protocol::ReplayCommand) -> Result<(), String> {
+    fn handle_replay(
+        &mut self,
+        command: native_replay::replay_protocol::ReplayCommand,
+    ) -> Result<(), String> {
         let now = self.now();
-        self.port_call(|core, ports| {
-            core.handle_replay_command(ports, now, command)
-        })
+        self.port_call(|core, ports| core.handle_replay_command(ports, now, command))
     }
 
     #[cfg(test)]
@@ -575,9 +566,7 @@ impl Worker {
         request: native_replay::replay_protocol::DisplayConfigurationRequest,
     ) -> Result<(), String> {
         let now = self.now();
-        self.port_call(|core, ports| {
-            core.handle_configuration(ports, now, request)
-        })
+        self.port_call(|core, ports| core.handle_configuration(ports, now, request))
     }
 
     #[cfg(test)]
@@ -801,7 +790,10 @@ mod tests {
             .expect_err("preview reset failure must terminate");
         assert_preview_reset_failure(&error);
         assert_eq!(test.worker.core.timeline.cursor_us, cursor_before);
-        assert_eq!(test.worker.core.timeline.delivered_endpoint_us, delivered_before);
+        assert_eq!(
+            test.worker.core.timeline.delivered_endpoint_us,
+            delivered_before
+        );
         assert_eq!(
             test.worker.core.timeline.navigation_generation,
             navigation_before
@@ -908,7 +900,7 @@ mod tests {
         let mut scheduler = DiagnosticsScheduler::default();
         let mut published = 0_u64;
         for frame in 0..600_u64 {
-            let clock = ReplayTime::from_nanoseconds(start.nanoseconds() + frame * 4_166);
+            let clock = ReplayTime::from_nanoseconds(start.nanoseconds() + frame * 4_166_000);
             scheduler.request(clock, DiagnosticsPriority::Coalesced);
             while let Some(ticket) = scheduler.take(clock) {
                 scheduler.complete(clock, ticket);
@@ -995,9 +987,7 @@ mod tests {
         assert_eq!(during.requested, 201);
         assert!(during.coalesced >= 190, "{during:?}");
         assert!(during.published <= 3, "{during:?}");
-        test.worker
-            .flush_diagnostics()
-            .expect("flush diagnostics");
+        test.worker.flush_diagnostics().expect("flush diagnostics");
         let after = test.worker.core.diagnostics.counters();
         assert!(after.published > initial.published);
         assert!(after.published <= during.published + 1);
@@ -1029,11 +1019,9 @@ mod tests {
         let source_label = source_path.to_string_lossy().into_owned();
         let (wake, wake_receiver) = sync_channel(16);
         let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let (output, output_thread) = OutputBus::start_with(
-            wake,
-            CollectingWriter(std::sync::Arc::clone(&collected)),
-        )
-        .expect("output bus");
+        let (output, output_thread) =
+            OutputBus::start_with(wake, CollectingWriter(std::sync::Arc::clone(&collected)))
+                .expect("output bus");
         let mut worker = Worker::new(WorkerInit {
             reader,
             generation: 7,
@@ -1079,10 +1067,7 @@ mod tests {
             .clone();
         let mut cursor = std::io::Cursor::new(bytes);
         let mut messages = Vec::new();
-        loop {
-            let Some(packet) = protocol::read_packet(&mut cursor).expect("packet") else {
-                break;
-            };
+        while let Some(packet) = protocol::read_packet(&mut cursor).expect("packet") {
             messages.push(protocol::decode_worker_message(&packet).expect("worker message"));
         }
         let first = messages.first().expect("first message");

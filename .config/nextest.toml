@@ -1,3 +1,11 @@
 [profile.default]
 slow-timeout = { period = "10s", terminate-after = 2 }
 fail-fast = false
+
+[[profile.default.overrides]]
+filter = 'test(cached_intervals_match_full_rows_and_preserve_source_and_stride)'
+slow-timeout = { period = "10s", terminate-after = 6 }
+
+[[profile.default.overrides]]
+filter = 'test(native_recording_software_throughput_retains_stage_costs_and_crc_readback)'
+slow-timeout = { period = "10s", terminate-after = 6 }

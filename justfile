@@ -48,7 +48,7 @@ sim-replay seed="1" scenario="protocol_pipeline" expected_trace_hash="" expected
     let trace = (if ($env.expected_trace_hash | is-empty) { [] } else { [--expected-trace-hash $env.expected_trace_hash] }); let output = (if ($env.expected_output_hash | is-empty) { [] } else { [--expected-output-hash $env.expected_output_hash] }); cargo run -p capture-sim --locked --bin capture-sim -- replay --seed $env.seed --scenario $env.scenario ...$trace ...$output
 
 rust-lock:
-    cargo update --offline --package prophesee-gpui --package prophesee-events --package native-piezo --package native-instruments --package neuromorphic-drivers
+    cargo update --offline --package prophesee-gpui --package prophesee-events --package native-piezo --package native-instruments --package neuromorphic-drivers --package capture-sim --package native-replay
     cargo update --package anyhow --precise 1.0.104
     cargo update --manifest-path research/Cargo.toml --package anyhow --precise 1.0.104
 

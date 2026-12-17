@@ -228,6 +228,7 @@ impl DecodeError {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn cause(&self) -> Option<&DecodeErrorCause> {
         self.cause.as_ref()
     }

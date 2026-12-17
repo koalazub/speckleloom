@@ -1,4 +1,4 @@
-use capture_protocol_core::{ProtocolError, UnknownWireEnum, wire};
+use capture_protocol_core::{UnknownWireEnum, wire};
 use event_filters::{FilterKind, FilterSpec, MAX_FILTER_COUNT};
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
@@ -31,16 +31,6 @@ pub(crate) fn join_sensor_time_end(high: u64, low: u64) -> Result<u128, SensorTi
         return Err(SensorTimeBoundaryError::ExceedsExclusiveMaximum);
     }
     Ok((u128::from(high) << 64) | u128::from(low))
-}
-
-pub(crate) fn wrap_extension<T>(
-    payload_type: wire::Payload,
-    result: Result<T, String>,
-) -> Result<T, ProtocolError> {
-    result.map_err(|message| ProtocolError::Extension {
-        payload_type,
-        message,
-    })
 }
 
 pub(crate) fn encode_replay_packet(

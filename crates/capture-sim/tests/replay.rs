@@ -97,7 +97,8 @@ fn replay_fault_matrix_replays_identically_and_preserves_oracles() {
         );
         assert_eq!(second.outcome, RunOutcome::Passed);
         assert_eq!(
-            first.trace.bytes, second.trace.bytes,
+            first.trace.bytes,
+            second.trace.bytes,
             "fault {} trace differed",
             fault.name()
         );

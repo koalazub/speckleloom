@@ -1,6 +1,6 @@
 use super::preview::PreviewRuntime;
-use super::timeline::{ImmediateFrame, Playback, SourceState};
 use super::time::ReplayTime;
+use super::timeline::{ImmediateFrame, Playback, SourceState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayWaitKind {

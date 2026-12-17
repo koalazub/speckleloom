@@ -1,9 +1,9 @@
 #[cfg(test)]
 use std::time::Instant;
 
+pub(super) use native_replay::replay_core::ImmediateFrame;
 #[cfg(test)]
 use native_replay::replay_core::pacing_delay;
-pub(super) use native_replay::replay_core::ImmediateFrame;
 #[cfg(test)]
 pub(super) use native_replay::replay_core::{Playback, SourceState, TimelineState};
 

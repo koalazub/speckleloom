@@ -56,6 +56,7 @@ impl Default for EventRateWindow {
 }
 
 impl EventRateWindow {
+    #[allow(dead_code)]
     pub(super) fn reset(&mut self) {
         *self = Self::default();
     }

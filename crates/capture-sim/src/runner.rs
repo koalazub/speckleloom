@@ -717,10 +717,8 @@ impl<'a> ScenarioContext<'a> {
         let Some((index, spec)) = self.runtime.find_fault(target) else {
             return Ok(None);
         };
-        self.runtime.record(TraceEventKind::FaultInjected {
-            index,
-            fault: spec,
-        })?;
+        self.runtime
+            .record(TraceEventKind::FaultInjected { index, fault: spec })?;
         Ok(Some(spec))
     }
 }

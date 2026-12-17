@@ -9,9 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use native_replay::replay_core::{
-    ReplayClipMode, ReplayExportCompletion, ReplayExportRequest,
-};
+use native_replay::replay_core::{ReplayClipMode, ReplayExportCompletion, ReplayExportRequest};
 
 use crate::{
     output::OutputBus,
@@ -37,7 +35,10 @@ pub(super) struct ExportHandle {
     active: Option<ActiveExport>,
 }
 
-fn merge_export_results(completion: Result<(), String>, thread: Result<(), String>) -> Result<(), String> {
+fn merge_export_results(
+    completion: Result<(), String>,
+    thread: Result<(), String>,
+) -> Result<(), String> {
     match (completion, thread) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -249,9 +250,7 @@ impl ExportHandle {
         }
     }
 
-    pub(super) fn poll_export(
-        &mut self,
-    ) -> Result<Option<ReplayExportCompletion>, String> {
+    pub(super) fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, String> {
         let completion = {
             let Some(active) = self.active.as_mut() else {
                 return Ok(None);

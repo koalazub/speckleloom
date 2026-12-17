@@ -26,9 +26,9 @@ impl WaitPlan {
         match plan {
             CoreWaitPlan::Immediate => Self::Immediate,
             CoreWaitPlan::Idle => Self::Idle,
-            CoreWaitPlan::Until { deadline, .. } => Self::Until(
-                origin + Duration::from_nanos(deadline.nanoseconds()),
-            ),
+            CoreWaitPlan::Until { deadline, .. } => {
+                Self::Until(origin + Duration::from_nanos(deadline.nanoseconds()))
+            }
         }
     }
 }
@@ -80,10 +80,9 @@ pub(super) fn replay_wait_plan(
     match plan {
         CoreWaitPlan::Immediate => WaitPlan::Immediate,
         CoreWaitPlan::Idle => WaitPlan::Idle,
-        CoreWaitPlan::Until { deadline, .. } => WaitPlan::from_deadline(
-            now + Duration::from_nanos(deadline.nanoseconds()),
-            now,
-        ),
+        CoreWaitPlan::Until { deadline, .. } => {
+            WaitPlan::from_deadline(now + Duration::from_nanos(deadline.nanoseconds()), now)
+        }
     }
 }
 
@@ -100,10 +99,9 @@ pub(super) fn synthetic_wait_plan(
     match plan {
         CoreWaitPlan::Immediate => WaitPlan::Immediate,
         CoreWaitPlan::Idle => WaitPlan::Idle,
-        CoreWaitPlan::Until { deadline, .. } => WaitPlan::from_deadline(
-            now + Duration::from_nanos(deadline.nanoseconds()),
-            now,
-        ),
+        CoreWaitPlan::Until { deadline, .. } => {
+            WaitPlan::from_deadline(now + Duration::from_nanos(deadline.nanoseconds()), now)
+        }
     }
 }
 

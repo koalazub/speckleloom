@@ -1,36 +1,31 @@
-use std::{
-    path::PathBuf,
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 
 use event_filters::SensorTimeRange;
 use native_stream_types::{NativeEvent, NativeTrigger, PiezoSample};
 
+use crate::ReplayStepTargets;
+use crate::replay_protocol::wire;
 use crate::replay_protocol::{
     self as protocol, CommandKind, ConfigurationOutcome, ConfigurationStatePacket, ControlMessage,
-    DiagnosticCategory, DisplayConfigurationRequest, DeviceInfo, INITIAL_CONFIGURATION_REQUEST_ID,
+    DeviceInfo, DiagnosticCategory, DisplayConfigurationRequest, INITIAL_CONFIGURATION_REQUEST_ID,
     MAX_PLAYBACK_RATE, MIN_PLAYBACK_RATE, PlaybackSelection, ReplayCommand, ReplayDiagnostics,
     ReplayOperation, ReplaySnapshot, VisualizationSettings,
 };
-use crate::ReplayStepTargets;
-use crate::replay_protocol::wire;
 
-use super::{
-    DiagnosticsPriority, DiagnosticsScheduler, WakeCounters,
-};
 use super::export::{
     ReplayClipMode, ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest,
 };
 use super::filters::{FilterChange, FilterState};
 use super::preview::{PreviewRuntime, ReplayFrame, ReplayPreviewStats};
 use super::rate_window::{EventRateWindow, representative_window_report};
+use super::time::{ReplayTime, frame_interval};
 use super::timeline::{
     FrameDisposition, ImmediateFrame, Playback, PositionReset, SourceState, TimelineState,
 };
-use super::time::{ReplayTime, frame_interval};
 use super::wait::{
     ReplayWaitKind, ReplayWaitPlan, frame_due, preview_frame_pending, replay_wait_plan,
 };
+use super::{DiagnosticsPriority, DiagnosticsScheduler, WakeCounters};
 
 const MAX_REPLAY_ACCUMULATION_MS: u32 = 10_000;
 const MAX_PIEZO_BATCH_SAMPLES: usize = 1024;
@@ -411,8 +406,7 @@ impl ReplayCore {
     }
 
     pub fn playback_range(&self) -> (u64, u64) {
-        self.timeline
-            .playback_range(self.start_us, self.end_us)
+        self.timeline.playback_range(self.start_us, self.end_us)
     }
 
     pub fn active_playback_bounds(&self) -> (u64, u64) {
@@ -489,8 +483,7 @@ impl ReplayCore {
         self.timeline.delivered_endpoint_us = Some(reset.delivered_endpoint_us);
         self.timeline.source = SourceState::Active;
         self.immediate = reset.immediate;
-        self.timeline.navigation_generation =
-            self.timeline.navigation_generation.saturating_add(1);
+        self.timeline.navigation_generation = self.timeline.navigation_generation.saturating_add(1);
         self.rate_window.reset();
         self.timeline.reset_pacing(now);
         Ok(())
@@ -781,27 +774,33 @@ impl ReplayCore {
             operation,
         } = command;
         if generation != self.generation {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 generation,
                 request_id,
                 "replay session generation is stale",
             );
         }
         if source_generation != 0 && source_generation != self.generation {
-            return self.send_rejected(ports, generation, request_id, "replay source generation is stale");
+            return self.send_rejected(
+                ports,
+                generation,
+                request_id,
+                "replay source generation is stale",
+            );
         }
         let Some(input_path) = input_path.as_deref() else {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 generation,
                 request_id,
                 "replay request source path is missing",
             );
         };
         let canonical = ports.canonicalize_path(input_path);
-        if !matches!(&operation, ReplayOperation::RelocateSource)
-            && canonical != self.source_path
-        {
-            return self.send_rejected(ports,
+        if !matches!(&operation, ReplayOperation::RelocateSource) && canonical != self.source_path {
+            return self.send_rejected(
+                ports,
                 generation,
                 request_id,
                 "replay request source path does not match the active recording",
@@ -862,10 +861,9 @@ impl ReplayCore {
                 self.send_applied(ports, now, request_id, false)
             }
             ReplayOperation::SetRate { rate } => {
-                if !rate.is_finite()
-                    || !(MIN_PLAYBACK_RATE..=MAX_PLAYBACK_RATE).contains(&rate)
-                {
-                    return self.send_rejected(ports,
+                if !rate.is_finite() || !(MIN_PLAYBACK_RATE..=MAX_PLAYBACK_RATE).contains(&rate) {
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "playback rate is outside the supported range",
@@ -902,7 +900,8 @@ impl ReplayCore {
             ),
             ReplayOperation::SetInPoint { sensor_time_us } => {
                 if !(self.start_us..=self.end_us).contains(&sensor_time_us) {
-                    return self.send_rejected(ports,
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "sensor time is outside the indexed recording bounds",
@@ -911,7 +910,8 @@ impl ReplayCore {
                 let selection = match self.timeline.selection.with_in_point(sensor_time_us) {
                     Ok(selection) => selection,
                     Err(_) => {
-                        return self.send_rejected(ports,
+                        return self.send_rejected(
+                            ports,
                             generation,
                             request_id,
                             "in point must precede the exclusive out point",
@@ -919,11 +919,9 @@ impl ReplayCore {
                     }
                 };
                 if self.timeline.playback_loop && self.timeline.playback.is_playing() {
-                    let (start_us, end_us) = self.timeline.playback_range_with(
-                        selection,
-                        self.start_us,
-                        self.end_us,
-                    );
+                    let (start_us, end_us) =
+                        self.timeline
+                            .playback_range_with(selection, self.start_us, self.end_us);
                     if self.timeline.cursor_us < start_us
                         || self.timeline.cursor_us >= end_us
                         || self.timeline.source == SourceState::Exhausted
@@ -940,7 +938,8 @@ impl ReplayCore {
                 if !(u128::from(self.start_us) < end_us_exclusive
                     && end_us_exclusive <= u128::from(self.end_us) + 1)
                 {
-                    return self.send_rejected(ports,
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "exclusive out point is outside the sensor-time range",
@@ -953,7 +952,8 @@ impl ReplayCore {
                 {
                     Ok(selection) => selection,
                     Err(_) => {
-                        return self.send_rejected(ports,
+                        return self.send_rejected(
+                            ports,
                             generation,
                             request_id,
                             "exclusive out point must follow the in point",
@@ -961,11 +961,9 @@ impl ReplayCore {
                     }
                 };
                 if self.timeline.playback_loop && self.timeline.playback.is_playing() {
-                    let (start_us, end_us) = self.timeline.playback_range_with(
-                        selection,
-                        self.start_us,
-                        self.end_us,
-                    );
+                    let (start_us, end_us) =
+                        self.timeline
+                            .playback_range_with(selection, self.start_us, self.end_us);
                     if self.timeline.cursor_us < start_us
                         || self.timeline.cursor_us >= end_us
                         || self.timeline.source == SourceState::Exhausted
@@ -986,15 +984,17 @@ impl ReplayCore {
                     && u128::from(start_us) < end_us_exclusive
                     && end_us_exclusive <= u128::from(self.end_us) + 1)
                 {
-                    return self.send_rejected(ports,
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "half-open range must be nonempty and inside the indexed recording",
                     );
                 }
                 self.timeline.selection = protocol::PlaybackSelection::Committed(
-                    SensorTimeRange::new(start_us, end_us_exclusive)
-                        .map_err(|error| ReplayError::Command(format!("invalid replay range: {error}")))?,
+                    SensorTimeRange::new(start_us, end_us_exclusive).map_err(|error| {
+                        ReplayError::Command(format!("invalid replay range: {error}"))
+                    })?,
                 );
                 self.send_applied(ports, now, request_id, false)
             }
@@ -1006,15 +1006,17 @@ impl ReplayCore {
                     && u128::from(start_us) < end_us_exclusive
                     && end_us_exclusive <= u128::from(self.end_us) + 1)
                 {
-                    return self.send_rejected(ports,
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "half-open range must be nonempty and inside the indexed recording",
                     );
                 }
                 let selection = protocol::PlaybackSelection::Committed(
-                    SensorTimeRange::new(start_us, end_us_exclusive)
-                        .map_err(|error| ReplayError::Command(format!("invalid replay range: {error}")))?,
+                    SensorTimeRange::new(start_us, end_us_exclusive).map_err(|error| {
+                        ReplayError::Command(format!("invalid replay range: {error}"))
+                    })?,
                 );
                 self.validate_position_reset(ports)?;
                 self.timeline.selection = selection;
@@ -1025,7 +1027,8 @@ impl ReplayCore {
                 preserve_original_events,
             } => {
                 if !preserve_original_events {
-                    return self.send_rejected(ports,
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "replay filters cannot replace original source events",
@@ -1043,7 +1046,8 @@ impl ReplayCore {
                 preserve_original_events,
             } => {
                 if !preserve_original_events {
-                    return self.send_rejected(ports,
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "filter bypass cannot replace original source events",
@@ -1060,7 +1064,8 @@ impl ReplayCore {
                 preserve_original_events,
             } => {
                 if !preserve_original_events {
-                    return self.send_rejected(ports,
+                    return self.send_rejected(
+                        ports,
                         generation,
                         request_id,
                         "filter reset cannot replace original source events",
@@ -1112,14 +1117,16 @@ impl ReplayCore {
             targets.previous_us
         };
         if from_sensor_time_us != self.timeline.cursor_us || target != Some(to_sensor_time_us) {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "step source or target does not match the acknowledged timeline",
             );
         }
         let Some(target) = target else {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "step source or target does not match the acknowledged timeline",
@@ -1136,7 +1143,8 @@ impl ReplayCore {
         requested_path: &str,
     ) -> Result<(), ReplayError> {
         if self.export.is_active() {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "cannot relocate the replay source while a clip export is active",
@@ -1145,7 +1153,8 @@ impl ReplayCore {
         let probe = match ports.probe_relocation(requested_path) {
             Ok(probe) => probe,
             Err(error) => {
-                return self.send_rejected(ports,
+                return self.send_rejected(
+                    ports,
                     self.generation,
                     request_id,
                     &format!("replay source relocation failed: {error}"),
@@ -1159,7 +1168,8 @@ impl ReplayCore {
             || probe.end_us != self.end_us
         {
             ports.abort_relocation(token);
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "relocated recording does not match the active replay source",
@@ -1168,7 +1178,8 @@ impl ReplayCore {
         let cursor_us = self.timeline.cursor_us.clamp(self.start_us, self.end_us);
         if let Err(error) = ports.seek_relocation(token, cursor_us) {
             ports.abort_relocation(token);
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 &format!("replay seek failed: {error}"),
@@ -1192,7 +1203,8 @@ impl ReplayCore {
             return Err(error);
         }
         if let Err(error) = ports.commit_relocation(token) {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 &format!("replay source relocation failed: {error}"),
@@ -1213,7 +1225,8 @@ impl ReplayCore {
         acknowledged_us: u64,
     ) -> Result<(), ReplayError> {
         if !(self.start_us..=self.end_us).contains(&target_us) {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "sensor time is outside the indexed recording bounds",
@@ -1221,7 +1234,8 @@ impl ReplayCore {
         }
         self.validate_position_reset(ports)?;
         if let Err(error) = ports.seek(target_us) {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 &format!("replay seek failed: {error}"),
@@ -1250,7 +1264,8 @@ impl ReplayCore {
         let cursor_us = self.timeline.cursor_us;
         self.validate_position_reset(ports)?;
         if let Err(error) = ports.seek(cursor_us) {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 &format!("replay seek failed: {error}"),
@@ -1273,7 +1288,8 @@ impl ReplayCore {
             }
             Ok(false) => {}
             Err(error) => {
-                return self.send_rejected(ports,
+                return self.send_rejected(
+                    ports,
                     self.generation,
                     request_id,
                     &format!("replay read failed: {error}"),
@@ -1314,15 +1330,9 @@ impl ReplayCore {
         request_id: u64,
         message: &str,
     ) -> Result<(), ReplayError> {
-        let packet = protocol::replay_result(
-            generation,
-            request_id,
-            false,
-            false,
-            Some(message),
-            None,
-        )
-        .map_err(ReplayError::Protocol)?;
+        let packet =
+            protocol::replay_result(generation, request_id, false, false, Some(message), None)
+                .map_err(ReplayError::Protocol)?;
         ports.send_control(packet).map_err(ReplayError::Output)
     }
 
@@ -1340,28 +1350,32 @@ impl ReplayCore {
     ) -> Result<(), ReplayError> {
         self.poll_export(ports)?;
         if self.export.is_active() {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "another clip export is already in progress",
             );
         }
         let Some(output) = output_path.filter(|path| !path.is_empty()) else {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "clip export requires an output path",
             );
         };
         if source_generation != 0 && source_generation != self.generation {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "clip export source generation is stale",
             );
         }
         let Some(mode) = ReplayClipMode::from_wire(clip_mode) else {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "clip export mode is unknown",
@@ -1371,21 +1385,24 @@ impl ReplayCore {
             || end_us_exclusive <= u128::from(start_us)
             || end_us_exclusive > u128::from(self.end_us) + 1
         {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "clip range must be nonempty and inside the indexed recording",
             );
         }
         let Ok(end_us_exclusive) = u64::try_from(end_us_exclusive) else {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "clip range end exceeds the supported export sensor range",
             );
         };
         if mode == ReplayClipMode::FilteredDerived && requested_filters.is_empty() {
-            return self.send_rejected(ports,
+            return self.send_rejected(
+                ports,
                 self.generation,
                 request_id,
                 "filtered exports require at least one explicit filter",
@@ -1472,8 +1489,7 @@ impl ReplayCore {
 
     pub fn should_read_batch(&self) -> bool {
         self.timeline.source != SourceState::Exhausted
-            && (self.timeline.playback.is_playing()
-                || self.immediate == ImmediateFrame::Requested)
+            && (self.timeline.playback.is_playing() || self.immediate == ImmediateFrame::Requested)
     }
 
     pub fn begin_batch(
@@ -1630,10 +1646,7 @@ impl ReplayCore {
         match (base, self.diagnostics.pending_deadline()) {
             (ReplayWaitPlan::Immediate, _) => ReplayWaitPlan::Immediate,
             (plan, None) => plan,
-            (
-                ReplayWaitPlan::Until { deadline, kind },
-                Some(pending),
-            ) => {
+            (ReplayWaitPlan::Until { deadline, kind }, Some(pending)) => {
                 let chosen = deadline.min(pending);
                 if chosen <= now {
                     ReplayWaitPlan::Immediate
@@ -1661,9 +1674,9 @@ impl ReplayCore {
             self.batch
                 .events
                 .retain(|event| event.t_us >= playback_start_us && event.t_us <= playback_end_us);
-            self.batch
-                .triggers
-                .retain(|trigger| trigger.t_us >= playback_start_us && trigger.t_us <= playback_end_us);
+            self.batch.triggers.retain(|trigger| {
+                trigger.t_us >= playback_start_us && trigger.t_us <= playback_end_us
+            });
             self.batch.sensor_clock_us = self
                 .batch
                 .sensor_clock_us
@@ -1739,20 +1752,21 @@ impl ReplayCore {
             frame.sensor_clock_us = frame.sensor_clock_us.clamp(start_us, end_us);
         }
         let build_time = frame.build_time;
-        let packet = capture_protocol_core::encode_frame_packet(&capture_protocol_core::FramePacket {
-            sequence: frame.sequence,
-            width: frame.width,
-            height: frame.height,
-            sensor_width: frame.sensor_width,
-            sensor_height: frame.sensor_height,
-            sensor_clock_us: frame.sensor_clock_us,
-            pixels: &frame.pixels,
-        })
-        .map_err(|error| {
-            ReplayError::Protocol(format!(
-                "preview frame is outside the capture protocol bounds: {error}"
-            ))
-        })?;
+        let packet =
+            capture_protocol_core::encode_frame_packet(&capture_protocol_core::FramePacket {
+                sequence: frame.sequence,
+                width: frame.width,
+                height: frame.height,
+                sensor_width: frame.sensor_width,
+                sensor_height: frame.sensor_height,
+                sensor_clock_us: frame.sensor_clock_us,
+                pixels: &frame.pixels,
+            })
+            .map_err(|error| {
+                ReplayError::Protocol(format!(
+                    "preview frame is outside the capture protocol bounds: {error}"
+                ))
+            })?;
         ports.send_frame(packet).map_err(ReplayError::Output)?;
         self.emit_piezo(ports, frame.sensor_clock_us)?;
         self.processing_ms = build_time.as_secs_f64() * 1_000.0;

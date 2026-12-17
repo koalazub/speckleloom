@@ -4,18 +4,18 @@ use std::{
     time::Duration,
 };
 
+use native_replay::ReplayStepTargets;
 use native_replay::replay_core::{
-    OutputError, OutputLimits, OutputPacketKind, OutputQueue, ReplayBatch, ReplayControlAction,
-    ReplayControlEvent, ReplayCore, ReplayCoreInit, ReplayError, ReplayExportCompletion,
-    ReplayExportLifecycle, ReplayExportRequest, ReplayFrame, ReplayIndexPoll, ReplayPacingDecision,
-    ReplayPort, ReplayPreviewStats, ReplayRelocationProbe, ReplayTime, ReplayWaitKind,
-    ReplayWaitPlan,
+    OutputError, OutputLimits, OutputPacketKind, OutputQueue, ReplayBatch, ReplayBatchStep,
+    ReplayControlAction, ReplayControlEvent, ReplayCore, ReplayCoreInit, ReplayError,
+    ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest, ReplayFrame,
+    ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPreviewStats, ReplayRelocationProbe,
+    ReplayTime, ReplayWaitKind, ReplayWaitPlan,
 };
 use native_replay::replay_protocol::{
     self as protocol, DiagnosticCategory, ReplayCommand, ReplayOperation, VisualizationSettings,
     wire,
 };
-use native_replay::ReplayStepTargets;
 use native_stream_types::{NativeEvent, NativeTrigger};
 
 use crate::clock::{SimDuration, SimTime, WakeAt};
@@ -25,10 +25,9 @@ use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
 use crate::runner::{MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationError, SimulationEvent};
 use crate::scenarios::Simulation;
 use crate::trace::{
-    ReplayCommandOutcome, ReplayDecodeFaultKind, ReplayExportTracePhase,
-    ReplayFinalizationOutcome, ReplayLifecycleState, ReplayOperationTrace,
-    ReplayOutputFailureKind, ReplayOutputTraceEvent, ReplayOutputTraceKind, ReplayTraceEvent,
-    TraceEventKind,
+    ReplayCommandOutcome, ReplayDecodeFaultKind, ReplayExportTracePhase, ReplayFinalizationOutcome,
+    ReplayLifecycleState, ReplayOperationTrace, ReplayOutputFailureKind, ReplayOutputTraceEvent,
+    ReplayOutputTraceKind, ReplayTraceEvent, TraceEventKind,
 };
 
 const CLIENT: ActorId = ActorId::new(101);
@@ -116,7 +115,8 @@ impl SimSource {
                 .map(|(index, offset)| NativeEvent {
                     t_us: base.saturating_add(*offset),
                     x: ((batch_index * 7 + index * 3) % usize::try_from(width).unwrap_or(1)) as u16,
-                    y: ((batch_index * 5 + index * 2) % usize::try_from(height).unwrap_or(1)) as u16,
+                    y: ((batch_index * 5 + index * 2) % usize::try_from(height).unwrap_or(1))
+                        as u16,
                     on: index % 2 == 0,
                 })
                 .collect::<Vec<_>>();
@@ -218,11 +218,7 @@ struct SimPort {
 }
 
 impl SimPort {
-    fn new(
-        source: SimSource,
-        profile: OutputProfile,
-        accumulation_ms: u32,
-    ) -> Self {
+    fn new(source: SimSource, profile: OutputProfile, accumulation_ms: u32) -> Self {
         Self {
             source,
             output: OutputQueue::new(profile.limits()),
@@ -248,38 +244,35 @@ impl SimPort {
     }
 
     fn push_output_enqueued(&mut self, kind: ReplayOutputTraceKind, bytes: u64) {
-        self.pending_events
-            .push(ReplayTraceEvent::Output {
-                event: ReplayOutputTraceEvent::Enqueued {
-                    kind,
-                    bytes,
-                    control_count: self.output.queued_control_count() as u64,
-                    control_bytes: self.output.queued_control_bytes() as u64,
-                    frame_pending: self.output.has_frame(),
-                    piezo_pending: self.output.has_piezo(),
-                    dropped_frames: self.output.dropped_frames(),
-                },
-            });
+        self.pending_events.push(ReplayTraceEvent::Output {
+            event: ReplayOutputTraceEvent::Enqueued {
+                kind,
+                bytes,
+                control_count: self.output.queued_control_count() as u64,
+                control_bytes: self.output.queued_control_bytes() as u64,
+                frame_pending: self.output.has_frame(),
+                piezo_pending: self.output.has_piezo(),
+                dropped_frames: self.output.dropped_frames(),
+            },
+        });
     }
 
     fn push_output_discarded(&mut self) {
-        self.pending_events
-            .push(ReplayTraceEvent::Output {
-                event: ReplayOutputTraceEvent::Discarded {
-                    control_count: self.output.queued_control_count() as u64,
-                    control_bytes: self.output.queued_control_bytes() as u64,
-                    frame_pending: self.output.has_frame(),
-                    piezo_pending: self.output.has_piezo(),
-                    dropped_frames: self.output.dropped_frames(),
-                },
-            });
+        self.pending_events.push(ReplayTraceEvent::Output {
+            event: ReplayOutputTraceEvent::Discarded {
+                control_count: self.output.queued_control_count() as u64,
+                control_bytes: self.output.queued_control_bytes() as u64,
+                frame_pending: self.output.has_frame(),
+                piezo_pending: self.output.has_piezo(),
+                dropped_frames: self.output.dropped_frames(),
+            },
+        });
     }
 
     fn push_output_failure(&mut self, kind: ReplayOutputFailureKind) {
-        self.pending_events
-            .push(ReplayTraceEvent::Output {
-                event: ReplayOutputTraceEvent::Failed { failure: kind },
-            });
+        self.pending_events.push(ReplayTraceEvent::Output {
+            event: ReplayOutputTraceEvent::Failed { failure: kind },
+        });
     }
 
     fn output_failure_kind(error: &OutputError) -> ReplayOutputFailureKind {
@@ -368,8 +361,8 @@ impl ReplayPort for SimPort {
         if requested_path.contains("missing") {
             return Err("No such file or directory (os error 2)".to_owned());
         }
-        let mismatch = self.relocation_override.take().unwrap_or(false)
-            || requested_path.contains("mismatch");
+        let mismatch =
+            self.relocation_override.take().unwrap_or(false) || requested_path.contains("mismatch");
         let token = 1;
         let source_path = PathBuf::from(requested_path);
         let source_label = requested_path.to_owned();
@@ -440,15 +433,10 @@ impl ReplayPort for SimPort {
 
     fn preview_frame(&mut self) -> Result<ReplayFrame, String> {
         self.preview.frames_built = self.preview.frames_built.saturating_add(1);
-        let sensor_clock_us = self
-            .preview
-            .sensor_clock_us
-            .unwrap_or(self.source.start_us);
+        let sensor_clock_us = self.preview.sensor_clock_us.unwrap_or(self.source.start_us);
         self.last_frame_clock_us = sensor_clock_us;
-        let pixels = vec![
-            u8::try_from(self.preview.frames_built % 3).unwrap_or(0);
-            MAX_EXPORT_PIXELS
-        ];
+        let pixels =
+            vec![u8::try_from(self.preview.frames_built % 3).unwrap_or(0); MAX_EXPORT_PIXELS];
         self.preview.frame_pixel_bytes_built = self
             .preview
             .frame_pixel_bytes_built
@@ -461,9 +449,7 @@ impl ReplayPort for SimPort {
             sensor_height: self.source.height,
             sensor_clock_us,
             pixels,
-            build_time: Duration::from_micros(
-                200 + (self.preview.frames_built % 5) * 10,
-            ),
+            build_time: Duration::from_micros(200 + (self.preview.frames_built % 5) * 10),
         })
     }
 
@@ -506,7 +492,10 @@ impl ReplayPort for SimPort {
 
     fn cancel_export(&mut self) {
         self.export_cancelled = true;
-        self.cancelled_request_id = self.pending_export.as_ref().map(|request| request.request_id);
+        self.cancelled_request_id = self
+            .pending_export
+            .as_ref()
+            .map(|request| request.request_id);
     }
 
     fn join_export(&mut self) -> Result<(), String> {
@@ -537,8 +526,7 @@ impl ReplayPort for SimPort {
                 self.push_output_enqueued(ReplayOutputTraceKind::Control, bytes);
                 if let Some(message) = decoded {
                     if matches!(&message, &protocol::WorkerMessage::Diagnostics(_)) {
-                        self.pending_diagnostics =
-                            self.pending_diagnostics.saturating_add(1);
+                        self.pending_diagnostics = self.pending_diagnostics.saturating_add(1);
                     } else if matches!(&message, &protocol::WorkerMessage::ReplayResult { .. }) {
                         self.pending_worker_messages.push(message);
                     }
@@ -669,6 +657,17 @@ impl From<SimulationError> for SessionError {
 struct ActiveExportTask {
     request: ReplayExportRequest,
     fault: Option<ReplayFault>,
+}
+
+struct ReplaySessionSpec {
+    generation: u64,
+    source: SimSource,
+    output_profile: OutputProfile,
+    accumulation_ms: u32,
+    playback_loop: bool,
+    script: VecDeque<ScriptStep>,
+    start_time: SimTime,
+    initial_fault: Option<ReplayFault>,
 }
 
 struct ReplaySession {
@@ -892,10 +891,7 @@ fn session_a_script() -> VecDeque<ScriptStep> {
             },
         },
     );
-    add(
-        1_000_000,
-        ScriptAction::ExportCancel { request_id: 15 },
-    );
+    add(1_000_000, ScriptAction::ExportCancel { request_id: 15 });
     add(
         20_000_000,
         ScriptAction::Replay {
@@ -1035,9 +1031,7 @@ fn session_a_script() -> VecDeque<ScriptStep> {
         ScriptAction::Replay {
             request_id: 31,
             generation_delta: 0,
-            operation: ReplayOperation::Seek {
-                sensor_time_us: 0,
-            },
+            operation: ReplayOperation::Seek { sensor_time_us: 0 },
         },
     );
     add(
@@ -1096,9 +1090,7 @@ fn malformed_packet(kind: ReplayDecodeFaultKind) -> Result<Vec<u8>, String> {
             bytes.extend_from_slice(&[0_u8; 8]);
             Ok(bytes)
         }
-        ReplayDecodeFaultKind::UnknownEnum => {
-            protocol::encode_command(wire::CommandKind(250))
-        }
+        ReplayDecodeFaultKind::UnknownEnum => protocol::encode_command(wire::CommandKind(250)),
         ReplayDecodeFaultKind::UnsupportedPayload => {
             let mut bytes = 16_u32.to_le_bytes().to_vec();
             bytes.extend_from_slice(b"PCAP");
@@ -1109,16 +1101,17 @@ fn malformed_packet(kind: ReplayDecodeFaultKind) -> Result<Vec<u8>, String> {
 }
 
 impl ReplaySession {
-    fn new(
-        generation: u64,
-        source: SimSource,
-        output_profile: OutputProfile,
-        accumulation_ms: u32,
-        playback_loop: bool,
-        script: VecDeque<ScriptStep>,
-        start_time: SimTime,
-        initial_fault: Option<ReplayFault>,
-    ) -> Result<Self, String> {
+    fn new(spec: ReplaySessionSpec) -> Result<Self, String> {
+        let ReplaySessionSpec {
+            generation,
+            source,
+            output_profile,
+            accumulation_ms,
+            playback_loop,
+            script,
+            start_time,
+            initial_fault,
+        } = spec;
         let source_path_label = if generation == SESSION_A_GENERATION {
             "/sim/source-a.mcap".to_owned()
         } else {
@@ -1275,33 +1268,31 @@ impl ReplaySession {
         }
         let messages = std::mem::take(&mut self.port.pending_worker_messages);
         for message in messages {
-            match message {
-                protocol::WorkerMessage::ReplayResult {
-                    request_id,
-                    outcome,
-                    ..
-                } => {
-                    let outcome_trace = if outcome == wire::ReplayAnalysisOutcomeKind::Applied
-                        || outcome == wire::ReplayAnalysisOutcomeKind::Exported
-                    {
-                        ReplayCommandOutcome::Applied
-                    } else if outcome == wire::ReplayAnalysisOutcomeKind::Rejected {
-                        ReplayCommandOutcome::Rejected
-                    } else {
-                        ReplayCommandOutcome::Failed
-                    };
-                    if let Some(operation) = self.command_operations.get(&request_id).copied() {
-                        self.record_trace(
-                            context,
-                            ReplayTraceEvent::CommandOutcome {
-                                sequence: request_id,
-                                operation,
-                                outcome: outcome_trace,
-                            },
-                        )?;
-                    }
+            if let protocol::WorkerMessage::ReplayResult {
+                request_id,
+                outcome,
+                ..
+            } = message
+            {
+                let outcome_trace = if outcome == wire::ReplayAnalysisOutcomeKind::Applied
+                    || outcome == wire::ReplayAnalysisOutcomeKind::Exported
+                {
+                    ReplayCommandOutcome::Applied
+                } else if outcome == wire::ReplayAnalysisOutcomeKind::Rejected {
+                    ReplayCommandOutcome::Rejected
+                } else {
+                    ReplayCommandOutcome::Failed
+                };
+                if let Some(operation) = self.command_operations.get(&request_id).copied() {
+                    self.record_trace(
+                        context,
+                        ReplayTraceEvent::CommandOutcome {
+                            sequence: request_id,
+                            operation,
+                            outcome: outcome_trace,
+                        },
+                    )?;
                 }
-                _ => {}
             }
         }
         let pending_diagnostics = self.port.pending_diagnostics;
@@ -1378,12 +1369,10 @@ impl ReplaySession {
         result.map_err(|error| SessionError::Fatal(error.to_string()))
     }
 
-    fn emit_frame(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<(), SessionError> {
+    fn emit_frame(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SessionError> {
         let now = now_replay(context);
-        let immediate = self.core.immediate == native_replay::replay_core::ImmediateFrame::Requested;
+        let immediate =
+            self.core.immediate == native_replay::replay_core::ImmediateFrame::Requested;
         let interval_ns = u64::try_from(self.core.frame_interval.as_nanos()).unwrap_or(u64::MAX);
         self.step(context, |core, port| core.emit_frame(port, now))?;
         self.frames_emitted = self.frames_emitted.saturating_add(1);
@@ -1401,10 +1390,7 @@ impl ReplaySession {
         Ok(())
     }
 
-    fn run_pacing_loop(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<bool, SessionError> {
+    fn run_pacing_loop(&mut self, context: &mut ScenarioContext<'_>) -> Result<bool, SessionError> {
         loop {
             let now = now_replay(context);
             let decision = self.step(context, |core, port| core.pacing_step(port, now))?;
@@ -1431,7 +1417,9 @@ impl ReplaySession {
     fn pump_worker(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SessionError> {
         loop {
             let now = now_replay(context);
-            self.step(context, |core, port| core.publish_due_diagnostics(port, now))?;
+            self.step(context, |core, port| {
+                core.publish_due_diagnostics(port, now)
+            })?;
             let loop_before = self.core.should_loop_now();
             self.step(context, |core, port| core.handle_loop_restart(port, now))?;
             if loop_before {
@@ -1439,9 +1427,7 @@ impl ReplaySession {
                 self.record_trace(context, ReplayTraceEvent::LoopRestarted { start_us })?;
             }
             self.step(context, |core, port| core.poll_export(port))?;
-            if let Some(failure) =
-                self.step(context, |core, port| core.poll_index_failure(port))?
-            {
+            if let Some(failure) = self.step(context, |core, port| core.poll_index_failure(port))? {
                 let message = format!("replay index failed: {failure}");
                 self.step(context, |core, port| {
                     core.fail(port, DiagnosticCategory::Acquisition, &message)
@@ -1450,7 +1436,7 @@ impl ReplaySession {
                 return Ok(());
             }
             if let Some(error) = self.port.output.failed() {
-                self.core.last_error = Some(error);
+                self.core.last_error = Some(error.to_owned());
                 self.stopped = true;
                 return Ok(());
             }
@@ -1723,9 +1709,7 @@ impl ReplaySession {
                 None,
                 Err("clip export timed out".to_owned()),
             )
-        } else if fault == Some(ReplayFault::DiskFailure)
-            || output_path.contains("disk-failure")
-        {
+        } else if fault == Some(ReplayFault::DiskFailure) || output_path.contains("disk-failure") {
             (
                 ReplayExportTracePhase::Failed,
                 wire::ReplayAnalysisOutcomeKind::ExportFailed,
@@ -1751,19 +1735,14 @@ impl ReplaySession {
             message,
             receipt.as_ref(),
         )
-        .map_err(|error| SessionError::Fatal(error))?;
+        .map_err(SessionError::Fatal)?;
         let publish = self.port.send_control(packet);
         self.flush_port_events(context)?;
         let completion = match publish {
-            Ok(()) => ReplayExportCompletion {
-                request_id,
-                result,
-            },
+            Ok(()) => ReplayExportCompletion { request_id, result },
             Err(error) => ReplayExportCompletion {
                 request_id,
-                result: Err(format!(
-                    "cannot publish clip export result: {error}"
-                )),
+                result: Err(format!("cannot publish clip export result: {error}")),
             },
         };
         let delivery = ExportDelivery { completion, phase };
@@ -1811,10 +1790,10 @@ impl ReplaySession {
         }
         self.active_export = None;
         let now = now_replay(context);
-        if let Err(error) = self.core.finish_loop(&mut self.port, now) {
-            if self.final_error.is_none() {
-                self.final_error = Some(error.to_string());
-            }
+        if let Err(error) = self.core.finish_loop(&mut self.port, now)
+            && self.final_error.is_none()
+        {
+            self.final_error = Some(error.to_string());
         }
         self.flush_port_events(context)?;
         let active_export = self.core.export.request_id();
@@ -1858,7 +1837,9 @@ impl ReplaySession {
         };
         let publish = finished.map(|packet| self.port.send_control(packet));
         self.flush_port_events(context)?;
-        if let Some(Err(error)) = publish && self.final_error.is_none() {
+        if let Some(Err(error)) = publish
+            && self.final_error.is_none()
+        {
             self.final_error = Some(error);
         }
         let now = now_replay(context);
@@ -1880,14 +1861,9 @@ impl ReplaySession {
                     .unwrap_or_else(|| now.saturating_add(stall_timeout));
                 self.port.output.write_deadline(initial)
             }
-            _ => now.saturating_add(Duration::from_nanoseconds(
-                self.output_profile.wake_delay_ns(),
-            )),
+            _ => now.saturating_add(Duration::from_nanos(self.output_profile.wake_delay_ns())),
         };
-        self.schedule_output_wake(
-            context,
-            SimTime::from_nanoseconds(deadline.nanoseconds()),
-        )?;
+        self.schedule_output_wake(context, SimTime::from_nanoseconds(deadline.nanoseconds()))?;
         Ok(())
     }
 
@@ -1961,15 +1937,12 @@ impl ReplaySession {
                 self.port.source_read_error = Some("MCAP chunk decode failed".to_owned());
             }
             ReplayFault::IndexFailure => {
-                self.port.index_failure =
-                    Some("replay source changed during indexing".to_owned());
+                self.port.index_failure = Some("replay source changed during indexing".to_owned());
             }
             ReplayFault::RelocateFailure => {
                 self.port.relocation_override = Some(true);
             }
-            ReplayFault::DiskFailure
-            | ReplayFault::ExportTimeout
-            | ReplayFault::LateCompletion => {
+            ReplayFault::DiskFailure | ReplayFault::ExportTimeout | ReplayFault::LateCompletion => {
                 self.pending_export_fault = Some(fault);
             }
             ReplayFault::OutputQueueFull => {
@@ -2020,9 +1993,7 @@ impl ReplaySession {
                 let pending_delta = std::mem::take(&mut self.generation_delta);
                 let input_path = self.core.source_path.to_string_lossy().into_owned();
                 let command = ReplayCommand {
-                    generation: self.generation
-                        + generation_delta
-                        + pending_delta,
+                    generation: self.generation + generation_delta + pending_delta,
                     request_id,
                     source_generation: self.generation,
                     input_path: Some(input_path),
@@ -2039,8 +2010,7 @@ impl ReplaySession {
                 input_path,
             } => {
                 let operation_trace = ReplayOperationTrace::RelocateSource;
-                self.command_operations
-                    .insert(request_id, operation_trace);
+                self.command_operations.insert(request_id, operation_trace);
                 let command = ReplayCommand {
                     generation: self.generation,
                     request_id,
@@ -2162,10 +2132,7 @@ impl ReplaySimulation {
         Ok(message_id)
     }
 
-    fn flush_outbound(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<(), SimulationError> {
+    fn flush_outbound(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
         let dispatches = match self.session.as_mut() {
             Some(session) => std::mem::take(&mut session.outbound),
             None => Vec::new(),
@@ -2178,14 +2145,7 @@ impl ReplaySimulation {
                     message,
                 } => {
                     self.output_failures.insert((sequence, generation), message);
-                    self.send_kernel_message(
-                        context,
-                        OUTPUT,
-                        WORKER,
-                        sequence,
-                        generation,
-                        0,
-                    )?;
+                    self.send_kernel_message(context, OUTPUT, WORKER, sequence, generation, 0)?;
                 }
                 PendingDispatch::ExportCompletion {
                     sequence,
@@ -2194,24 +2154,14 @@ impl ReplaySimulation {
                 } => {
                     self.export_completions
                         .insert((sequence, generation), delivery);
-                    self.send_kernel_message(
-                        context,
-                        EXPORT,
-                        WORKER,
-                        sequence,
-                        generation,
-                        0,
-                    )?;
+                    self.send_kernel_message(context, EXPORT, WORKER, sequence, generation, 0)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn start_session(
-        &mut self,
-        context: &mut ScenarioContext<'_>,
-    ) -> Result<(), SimulationError> {
+    fn start_session(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
         let index = self.session_index;
         let now = context.now();
         let (generation, source, profile, loop_flag, script, initial_fault) = if index == 0 {
@@ -2251,19 +2201,19 @@ impl ReplaySimulation {
                 initial_fault,
             )
         };
-        if let Some(fault) = initial_fault {
+        if initial_fault.is_some() {
             self.total_faults_applied = self.total_faults_applied.saturating_add(1);
         }
-        let mut session = match ReplaySession::new(
+        let mut session = match ReplaySession::new(ReplaySessionSpec {
             generation,
             source,
-            profile,
-            50,
-            loop_flag,
+            output_profile: profile,
+            accumulation_ms: 50,
+            playback_loop: loop_flag,
             script,
-            now,
+            start_time: now,
             initial_fault,
-        ) {
+        }) {
             Ok(session) => session,
             Err(error) => {
                 self.done = true;
@@ -2451,12 +2401,7 @@ impl ReplaySimulation {
             let encoding_result = session.encode_script_action(step.action);
             let next_delay = session.script.front().map(|next| next.delay_ns);
             let fatal_error = encoding_result.as_ref().err().cloned();
-            (
-                session.generation,
-                encoding_result,
-                next_delay,
-                fatal_error,
-            )
+            (session.generation, encoding_result, next_delay, fatal_error)
         };
         if let Some(FaultSpec::Replay { .. }) = fault_spec {
             self.total_faults_applied = self.total_faults_applied.saturating_add(1);
@@ -2472,8 +2417,7 @@ impl ReplaySimulation {
             let jitter = self.script_rng.below(100_000);
             let delay = SimDuration::from_nanoseconds(delay_ns.saturating_add(jitter));
             let wake_at = context.wake_at_after(delay)?;
-            let wake_id =
-                context.schedule_wake(CLIENT, wake_at, WakeReason::ReplayClientStep)?;
+            let wake_id = context.schedule_wake(CLIENT, wake_at, WakeReason::ReplayClientStep)?;
             if let Some(session) = self.session.as_mut() {
                 if let Some(previous) = session.client_wake.take() {
                     let _ = context.cancel_wake(previous)?;
@@ -2487,25 +2431,18 @@ impl ReplaySimulation {
             let payload_bytes = packet.bytes.len() as u64;
             let command = packet.command;
             self.client_packets.insert((sequence, generation), packet);
-            if let Some((request_id, operation)) = command {
-                if let Some(session) = self.session.as_ref() {
-                    session.record_trace(
-                        context,
-                        ReplayTraceEvent::CommandSent {
-                            sequence: request_id,
-                            operation,
-                        },
-                    )?;
-                }
+            if let Some((request_id, operation)) = command
+                && let Some(session) = self.session.as_ref()
+            {
+                session.record_trace(
+                    context,
+                    ReplayTraceEvent::CommandSent {
+                        sequence: request_id,
+                        operation,
+                    },
+                )?;
             }
-            self.send_kernel_message(
-                context,
-                CLIENT,
-                WORKER,
-                sequence,
-                generation,
-                payload_bytes,
-            )?;
+            self.send_kernel_message(context, CLIENT, WORKER, sequence, generation, payload_bytes)?;
         }
         Ok(())
     }
@@ -2542,12 +2479,10 @@ impl ReplaySimulation {
                 let mut simulation_error = None;
                 let pump = {
                     if let Some(session) = self.session.as_mut() {
-                        session.decode_rejections =
-                            session.decode_rejections.saturating_add(1);
-                        match session.record_trace(
-                            context,
-                            ReplayTraceEvent::DecodeRejected { kind, fatal },
-                        ) {
+                        session.decode_rejections = session.decode_rejections.saturating_add(1);
+                        match session
+                            .record_trace(context, ReplayTraceEvent::DecodeRejected { kind, fatal })
+                        {
                             Ok(()) => {}
                             Err(error) => simulation_error = Some(error),
                         }
@@ -2566,8 +2501,7 @@ impl ReplaySimulation {
                 if let Some(error) = simulation_error {
                     return Err(error);
                 }
-                self.total_decode_rejections =
-                    self.total_decode_rejections.saturating_add(1);
+                self.total_decode_rejections = self.total_decode_rejections.saturating_add(1);
                 self.apply_pump_result(context, pump)?;
             }
         }
@@ -2762,9 +2696,9 @@ impl Simulation for ReplaySimulation {
         context: &mut ScenarioContext<'_>,
     ) -> Result<(), SimulationError> {
         match event {
-            SimulationEvent::Wake {
-                wake_id, actor, ..
-            } => self.handle_wake(context, wake_id, actor),
+            SimulationEvent::Wake { wake_id, actor, .. } => {
+                self.handle_wake(context, wake_id, actor)
+            }
             SimulationEvent::Message {
                 message_id,
                 from,
@@ -2772,14 +2706,7 @@ impl Simulation for ReplaySimulation {
                 sequence,
                 generation,
                 ..
-            } => self.handle_message(
-                context,
-                message_id,
-                from,
-                to,
-                sequence,
-                generation,
-            ),
+            } => self.handle_message(context, message_id, from, to, sequence, generation),
         }
     }
 
@@ -2792,17 +2719,14 @@ impl Simulation for ReplaySimulation {
         output.push_str("capture-sim-output 1\n");
         output.push_str("scenario=replay_worker\n");
         output.push_str(&format!("sessions={}\n", self.completed.len()));
-        output.push_str(&format!(
-            "faults_applied={}\n",
-            self.total_faults_applied
-        ));
+        output.push_str(&format!("faults_applied={}\n", self.total_faults_applied));
         output.push_str(&format!(
             "decode_rejections={}\n",
             self.total_decode_rejections
         ));
         for session in &self.completed {
             output.push_str(&format!(
-                "session generation={} outcome={} events={} triggers={} frames={} diagnostics={} dropped_frames={} exports_started={} exports_completed={} faults={} final_error={}\n",
+                "session generation={} outcome={} events={} triggers={} frames={} diagnostics={} dropped_frames={} exports_started={} exports_completed={} decode_rejections={} faults={} final_error={}\n",
                 session.generation,
                 session.outcome.name(),
                 session.total_events,
@@ -2812,6 +2736,7 @@ impl Simulation for ReplaySimulation {
                 session.dropped_frames,
                 session.exports_started,
                 session.exports_completed,
+                session.decode_rejections,
                 session.faults_applied,
                 session.final_error
             ));

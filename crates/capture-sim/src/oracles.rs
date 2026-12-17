@@ -1268,26 +1268,44 @@ fn replay_failure(violation: ReplayViolation, context: &OracleContext<'_>) -> Or
 }
 
 fn replay_transition_legal(from: ReplayLifecycleState, to: ReplayLifecycleState) -> bool {
-    match (from, to) {
+    matches!(
+        (from, to),
         (ReplayLifecycleState::Created, ReplayLifecycleState::Ready)
-        | (ReplayLifecycleState::Created, ReplayLifecycleState::Failed)
-        | (ReplayLifecycleState::Created, ReplayLifecycleState::Finalizing)
-        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Playing)
-        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Paused)
-        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Failed)
-        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Finalizing)
-        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Paused)
-        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Playing)
-        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Failed)
-        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Finalizing)
-        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Playing)
-        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Paused)
-        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Failed)
-        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Finalizing)
-        | (ReplayLifecycleState::Finalizing, ReplayLifecycleState::Finalized)
-        | (ReplayLifecycleState::Finalizing, ReplayLifecycleState::Failed) => true,
-        _ => false,
-    }
+            | (ReplayLifecycleState::Created, ReplayLifecycleState::Failed)
+            | (
+                ReplayLifecycleState::Created,
+                ReplayLifecycleState::Finalizing
+            )
+            | (ReplayLifecycleState::Ready, ReplayLifecycleState::Playing)
+            | (ReplayLifecycleState::Ready, ReplayLifecycleState::Paused)
+            | (ReplayLifecycleState::Ready, ReplayLifecycleState::Failed)
+            | (
+                ReplayLifecycleState::Ready,
+                ReplayLifecycleState::Finalizing
+            )
+            | (ReplayLifecycleState::Playing, ReplayLifecycleState::Paused)
+            | (ReplayLifecycleState::Playing, ReplayLifecycleState::Playing)
+            | (ReplayLifecycleState::Playing, ReplayLifecycleState::Failed)
+            | (
+                ReplayLifecycleState::Playing,
+                ReplayLifecycleState::Finalizing
+            )
+            | (ReplayLifecycleState::Paused, ReplayLifecycleState::Playing)
+            | (ReplayLifecycleState::Paused, ReplayLifecycleState::Paused)
+            | (ReplayLifecycleState::Paused, ReplayLifecycleState::Failed)
+            | (
+                ReplayLifecycleState::Paused,
+                ReplayLifecycleState::Finalizing
+            )
+            | (
+                ReplayLifecycleState::Finalizing,
+                ReplayLifecycleState::Finalized
+            )
+            | (
+                ReplayLifecycleState::Finalizing,
+                ReplayLifecycleState::Failed
+            )
+    )
 }
 
 #[derive(Debug, Default)]
@@ -2502,8 +2520,8 @@ mod tests {
     fn replay_oracle_rejects_illegal_lifecycle_cadence_queue_and_finalization() {
         use super::ReplayOracle;
         use crate::trace::{
-            ReplayLifecycleState, ReplayOutputTraceEvent, ReplayOutputTraceKind, ReplayTraceEvent,
-            ReplayOutputFailureKind,
+            ReplayLifecycleState, ReplayOutputFailureKind, ReplayOutputTraceEvent,
+            ReplayOutputTraceKind, ReplayTraceEvent,
         };
         let metadata = metadata();
         let limits = RunLimits {
@@ -2750,9 +2768,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             finalization_error.violation,
-            OracleViolation::Replay(super::ReplayViolation::FinalizationOutputFailed {
-                actor,
-            })
+            OracleViolation::Replay(super::ReplayViolation::FinalizationOutputFailed { actor })
         );
     }
 }
