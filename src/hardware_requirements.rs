@@ -44,10 +44,6 @@ impl HardwareRequirements {
             bench,
         }
     }
-
-    pub(crate) fn recording_preparation_enabled(self) -> bool {
-        self.calibrate_hot_pixels || self.bench.active()
-    }
 }
 
 #[cfg(test)]
@@ -69,11 +65,5 @@ mod tests {
             BenchRequirements::new(BenchInstrumentTargets::WavegenOnly, preset, false).active(),
             "wavegen alone is an active bench requirement"
         );
-        let requirements = HardwareRequirements::new(
-            false,
-            false,
-            BenchRequirements::new(BenchInstrumentTargets::None, preset, true),
-        );
-        assert!(requirements.recording_preparation_enabled());
     }
 }

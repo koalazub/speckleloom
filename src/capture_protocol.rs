@@ -11,6 +11,7 @@ pub use capture_protocol_core::{
 
 pub use capture_protocol_core::CommandKind as UiCommand;
 
+#[cfg(test)]
 use std::io::{self, Read};
 
 #[path = "capture_protocol/replay_wire.rs"]
@@ -91,6 +92,7 @@ impl From<CommonMessage> for Message {
     }
 }
 
+#[cfg(test)]
 pub fn read_message<R: Read>(
     reader: &mut R,
     last_sequence: &mut u64,

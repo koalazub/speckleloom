@@ -850,20 +850,22 @@ mod tests {
             HardwarePresence, HardwareReconcileCommand, HardwareRequirements, reconcile,
         };
         use native_instruments::BenchInstrumentTargets;
-        let mut settings = Settings::default();
-        settings.output_dir = PathBuf::from("/tmp/events");
-        settings.accumulation_ms = 120;
-        settings.default_source = DefaultSource::Replay;
-        settings.window_size = WindowSize::Compact;
-        settings.theme = ThemeMode::Light;
-        settings.developer_mode = true;
-        settings.voice_commands = false;
-        settings.darken_bench_displays = true;
-        settings.auto_setup_bench = true;
-        settings.auto_setup_camera_connect = false;
-        settings.auto_setup_hot_pixel_calibration = true;
-        settings.auto_setup_wavegen = true;
-        settings.auto_setup_scope = false;
+        let mut settings = Settings {
+            output_dir: PathBuf::from("/tmp/events"),
+            accumulation_ms: 120,
+            default_source: DefaultSource::Replay,
+            window_size: WindowSize::Compact,
+            theme: ThemeMode::Light,
+            developer_mode: true,
+            voice_commands: false,
+            darken_bench_displays: true,
+            auto_setup_bench: true,
+            auto_setup_camera_connect: false,
+            auto_setup_hot_pixel_calibration: true,
+            auto_setup_wavegen: true,
+            auto_setup_scope: false,
+            ..Default::default()
+        };
         settings
             .playback_shortcuts
             .replace(PlaybackAction::TogglePlayback, "shift-space")

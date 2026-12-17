@@ -544,8 +544,9 @@ impl Simulation for SupervisorProcessSimulation {
             None => SupervisorFault::Baseline,
         };
         let spec = SupervisorSpec::new(self.seed.value(), fault);
-        let report =
-            run_supervisor_simulation(&spec).map_err(|_| SimulationError::Invariant { code: 1 })?;
+        let report = run_supervisor_simulation(&spec)
+            .ok()
+            .ok_or(SimulationError::Invariant { code: 1 })?;
         Self::emit_report(context, &report)?;
         let first_at =
             context.wake_at_after(SimDuration::from_nanoseconds(SUPERVISOR_FIRST_WAKE_NS))?;

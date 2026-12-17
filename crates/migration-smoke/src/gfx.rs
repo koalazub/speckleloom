@@ -332,12 +332,12 @@ impl Compositor<crate::State> for Pattern {
                 Some(gpu) if !rune::is_headless() => {
                     let built = Arc::clone(&self.built);
                     std::thread::spawn(move || {
-                        if let Some(engine) = build_on(&gpu) {
-                            if !gpu.is_lost() {
-                                match built.lock() {
-                                    Ok(mut slot) => *slot = Some(engine),
-                                    Err(poisoned) => *poisoned.into_inner() = Some(engine),
-                                }
+                        if let Some(engine) = build_on(&gpu)
+                            && !gpu.is_lost()
+                        {
+                            match built.lock() {
+                                Ok(mut slot) => *slot = Some(engine),
+                                Err(poisoned) => *poisoned.into_inner() = Some(engine),
                             }
                         }
                     });
@@ -349,10 +349,10 @@ impl Compositor<crate::State> for Pattern {
             Ok(mut slot) => slot.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
-        if let Some(engine) = completed {
-            if Some(engine.key) == self.key {
-                self.engine = Some(engine);
-            }
+        if let Some(engine) = completed
+            && Some(engine.key) == self.key
+        {
+            self.engine = Some(engine);
         }
         let Some(engine) = self.engine.as_mut() else {
             return f.draw_ui();

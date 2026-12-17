@@ -114,22 +114,15 @@ impl PlaybackAction {
         app_service_core::PlaybackAction::from_config_key(value).map(Self::from_core)
     }
 
+    #[cfg(test)]
     pub(crate) fn index(self) -> usize {
         self.to_core().index()
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PlaybackShortcuts {
     core: CorePlaybackShortcuts,
-}
-
-impl Default for PlaybackShortcuts {
-    fn default() -> Self {
-        Self {
-            core: CorePlaybackShortcuts::default(),
-        }
-    }
 }
 
 impl From<CorePlaybackShortcuts> for PlaybackShortcuts {
@@ -147,6 +140,7 @@ impl PlaybackShortcuts {
         self.core.bindings(action.to_core())
     }
 
+    #[cfg(test)]
     pub(crate) fn set_bindings(
         &mut self,
         action: PlaybackAction,

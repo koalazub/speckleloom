@@ -1458,9 +1458,11 @@ mod tests {
 
     #[test]
     fn core_storage_seam_round_trip_and_failures_are_injectable() {
-        let mut settings = Settings::default();
-        settings.accumulation_ms = 80;
-        settings.output_dir = PathBuf::from("/tmp/events%\nfixture");
+        let settings = Settings {
+            accumulation_ms: 80,
+            output_dir: PathBuf::from("/tmp/events%\nfixture"),
+            ..Default::default()
+        };
         let storage = MemorySettingsStorage {
             contents: std::cell::RefCell::new(None),
             fail_read: false,
