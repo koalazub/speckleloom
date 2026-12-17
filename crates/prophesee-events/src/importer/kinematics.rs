@@ -9,7 +9,10 @@ use rerun::{
 use super::super::{DeviceGeometry, NativeEvent, NativeTrigger};
 use super::roi::SpatialRoi;
 use super::{SENSOR_MICROSECONDS, SENSOR_TIMELINE, times};
+use native_stream_types::{RERUN_PROJECTION_MAX_PIXELS, SensorGeometry, SensorGeometryBounds};
 
+const RERUN_PROJECTION_DEVICE_BOUNDS: SensorGeometryBounds =
+    SensorGeometryBounds::new(u32::MAX, RERUN_PROJECTION_MAX_PIXELS);
 const BASE_BIN_US: u64 = 1_000;
 const FALLBACK_SPAN_US: u64 = 5_000_000;
 const MAX_KINEMATIC_BINS: u64 = 60_000;
@@ -243,7 +246,7 @@ impl FrameAccumulator {
 }
 
 pub(super) struct KinematicsEngine {
-    geometry: DeviceGeometry,
+    geometry: SensorGeometry,
     analysis_region: SpatialRoi,
     patch_roi: SpatialRoi,
     bin_us: u64,
@@ -297,20 +300,27 @@ impl KinematicsEngine {
         duration_us: u64,
         events_total_estimate: Option<u64>,
     ) -> Result<Option<Self>, String> {
-        let pixels = (geometry.width as usize).saturating_mul(geometry.height as usize);
-        if geometry.width < 4
-            || geometry.height < 4
-            || pixels == 0
-            || pixels as u64 > native_stream_types::RERUN_PROJECTION_MAX_PIXELS
-        {
+        let sensor = match SensorGeometry::new_bounded(
+            geometry.width,
+            geometry.height,
+            RERUN_PROJECTION_DEVICE_BOUNDS,
+        ) {
+            Ok(sensor) => sensor,
+            Err(_) => return Ok(None),
+        };
+        if sensor.width() < 4 || sensor.height() < 4 {
             return Ok(None);
         }
-        let full_region = SpatialRoi::new(
-            0,
-            0,
-            u16::try_from(geometry.width).map_err(|_| "Sensor width exceeds u16.".to_owned())?,
-            u16::try_from(geometry.height).map_err(|_| "Sensor height exceeds u16.".to_owned())?,
-        )?;
+        let pixels = sensor
+            .pixel_count_usize()
+            .map_err(|error| error.to_string())?;
+        let Ok(sensor_width) = u16::try_from(sensor.width()) else {
+            return Err("Sensor width exceeds u16.".to_owned());
+        };
+        let Ok(sensor_height) = u16::try_from(sensor.height()) else {
+            return Err("Sensor height exceeds u16.".to_owned());
+        };
+        let full_region = SpatialRoi::new(0, 0, sensor_width, sensor_height)?;
         let analysis_region = if let Some(roi) = explicit_roi {
             roi.validate_against(geometry)?;
             roi
@@ -351,7 +361,7 @@ impl KinematicsEngine {
         };
         let tile_count = tile_cols * tile_rows;
         Ok(Some(Self {
-            geometry,
+            geometry: sensor,
             analysis_region,
             patch_roi,
             bin_us,
@@ -535,7 +545,7 @@ impl KinematicsEngine {
     fn receive_event(&mut self, rec: &RecordingStream, event: NativeEvent) -> Result<(), String> {
         let x = u32::from(event.x);
         let y = u32::from(event.y);
-        if x >= self.geometry.width || y >= self.geometry.height {
+        if x >= self.geometry.width() || y >= self.geometry.height() {
             return Ok(());
         }
         if !self.analysis_region.contains(event.x, event.y) {
@@ -579,7 +589,7 @@ impl KinematicsEngine {
             false,
         )?;
 
-        let w = self.geometry.width as usize;
+        let w = self.geometry.width() as usize;
         let pix_idx = y as usize * w + x as usize;
         let pol_code = if event.on { 2_u8 } else { 1_u8 };
         let prev_pol = self.last_pol[pix_idx];
@@ -641,7 +651,7 @@ impl KinematicsEngine {
             if let Some((vx, vy)) = estimate_sae_local_flow(
                 sae,
                 w,
-                self.geometry.height as usize,
+                self.geometry.height() as usize,
                 x as usize,
                 y as usize,
                 stamp_t,
@@ -866,7 +876,7 @@ impl KinematicsEngine {
 
         let pw = self.patch_roi.width_px() as usize;
         let ph = self.patch_roi.height_px() as usize;
-        let w = self.geometry.width as usize;
+        let w = self.geometry.width() as usize;
         let mut patch_on = vec![0_u64; pw * ph];
         let mut patch_off = vec![0_u64; pw * ph];
         for py in 0..ph {
@@ -916,7 +926,7 @@ impl KinematicsEngine {
                             && let Some((vx, vy)) = estimate_sae_local_flow(
                                 sae,
                                 w,
-                                self.geometry.height as usize,
+                                self.geometry.height() as usize,
                                 sx,
                                 sy,
                                 stamp,
@@ -1441,7 +1451,8 @@ impl KinematicsEngine {
         let evs_rate_mevs = self.total_events_in_region as f64 / duration_s / 1_000_000.0;
         let evs_raw_mb_s = evs_rate_mevs * 4.0;
         let frame_1000fps_mb_s =
-            f64::from(self.geometry.width) * f64::from(self.geometry.height) * 1000.0 / 1_000_000.0;
+            f64::from(self.geometry.width()) * f64::from(self.geometry.height()) * 1000.0
+                / 1_000_000.0;
         let bw_ratio = if evs_raw_mb_s > 1e-6 {
             frame_1000fps_mb_s / evs_raw_mb_s
         } else {
@@ -1461,8 +1472,8 @@ impl KinematicsEngine {
                 self.patch_roi.height_px(),
                 self.patch_roi.format_compact(),
                 evs_rate_mevs,
-                self.geometry.width,
-                self.geometry.height,
+                self.geometry.width(),
+                self.geometry.height(),
                 bw_ratio
             )),
         )
@@ -2651,5 +2662,34 @@ mod tests {
         for &d in &deriv {
             assert!((d - slope).abs() < 1e-9, "d={d}");
         }
+    }
+
+    #[test]
+    fn kinematics_engine_enforces_shared_rerun_projection_pixel_budget() {
+        let exact = KinematicsEngine::new(
+            DeviceGeometry {
+                width: 1920,
+                height: 1080,
+            },
+            None,
+            1_000_000,
+            None,
+        )
+        .unwrap();
+        let exact = exact.expect("exact projection pixel budget must be accepted");
+        assert_eq!(exact.geometry.pixel_count(), RERUN_PROJECTION_MAX_PIXELS);
+        assert!(
+            KinematicsEngine::new(
+                DeviceGeometry {
+                    width: 1920,
+                    height: 1081,
+                },
+                None,
+                1_000_000,
+                None,
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

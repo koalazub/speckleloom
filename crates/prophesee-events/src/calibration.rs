@@ -4,7 +4,9 @@ mod markers;
 
 use std::path::{Path, PathBuf};
 
-use native_stream_types::{HotPixelDetectionProfileError, HotPixelProfile, PixelMaskProfileError};
+use native_stream_types::{
+    HotPixelDetectionProfileError, HotPixelProfile, PixelMaskProfileError, SensorGeometry,
+};
 
 use crate::raw_evt3::{Evt3DecodeError, RawEvt3ReadError, RawEvt3Recording};
 
@@ -68,27 +70,29 @@ pub fn analyze_calibration_recording(
         });
     }
     let schedule = CalibrationSchedule::from_manifest(&recording.manifest)?;
-    let width = u16::try_from(profile.mask.sensor_width).map_err(|_| {
-        CalibrationAnalysisError::GeometryNotRepresentable {
-            width: profile.mask.sensor_width,
-            height: profile.mask.sensor_height,
-        }
-    })?;
-    let height = u16::try_from(profile.mask.sensor_height).map_err(|_| {
-        CalibrationAnalysisError::GeometryNotRepresentable {
-            width: profile.mask.sensor_width,
-            height: profile.mask.sensor_height,
-        }
-    })?;
-    let geometry = recording.header.geometry;
-    if geometry.width_px() != profile.mask.sensor_width
-        || geometry.height_px() != profile.mask.sensor_height
-    {
+    let profile_geometry = profile
+        .mask
+        .sensor_geometry()
+        .map_err(CalibrationProfileError::Mask)?;
+    let Ok(width) = u16::try_from(profile_geometry.width()) else {
+        return Err(CalibrationAnalysisError::GeometryNotRepresentable {
+            width: profile_geometry.width(),
+            height: profile_geometry.height(),
+        });
+    };
+    let Ok(height) = u16::try_from(profile_geometry.height()) else {
+        return Err(CalibrationAnalysisError::GeometryNotRepresentable {
+            width: profile_geometry.width(),
+            height: profile_geometry.height(),
+        });
+    };
+    let geometry: SensorGeometry = recording.header.geometry.into();
+    if geometry != profile_geometry {
         return Err(CalibrationAnalysisError::GeometryMismatch {
-            container_width: geometry.width_px(),
-            container_height: geometry.height_px(),
-            profile_width: profile.mask.sensor_width,
-            profile_height: profile.mask.sensor_height,
+            container_width: geometry.width(),
+            container_height: geometry.height(),
+            profile_width: profile_geometry.width(),
+            profile_height: profile_geometry.height(),
         });
     }
     let counts = accumulate::accumulate(recording, &schedule, width, height)?;

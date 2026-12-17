@@ -777,14 +777,15 @@ fn build_evk3_hd_device_capabilities(
         attribute.writable = false;
         attribute.change_mode = wire::ChangeMode::Unknown;
         attribute.readback_mode = wire::ReadbackMode::Unavailable;
-        attribute.default_value = default.map(CapabilityValue::Int16);
-        attribute.default_is_absent = default.is_none();
-        attribute.default_provenance = if default.is_some() {
-            wire::DefaultProvenance::DriverCompiledConfiguration
-        } else {
-            wire::DefaultProvenance::NoDefault
-        };
-        attribute.bounds = bounds;
+        attribute.set_default(
+            if default.is_some() {
+                wire::DefaultProvenance::DriverCompiledConfiguration
+            } else {
+                wire::DefaultProvenance::NoDefault
+            },
+            default.map(CapabilityValue::Int16),
+        )?;
+        attribute.set_bounds(bounds)?;
         attribute.dependency = Some(field.evk3_dependency().into());
     }
     for id in [
@@ -820,9 +821,7 @@ fn build_evk3_hd_device_capabilities(
                 "missing EVK4-only attribute",
             ))?;
         attribute.writable = false;
-        attribute.default_value = None;
-        attribute.default_is_absent = true;
-        attribute.default_provenance = wire::DefaultProvenance::NoDefault;
+        attribute.set_default(wire::DefaultProvenance::NoDefault, None)?;
         attribute.change_mode = wire::ChangeMode::Unknown;
         attribute.readback_mode = wire::ReadbackMode::Unavailable;
         attribute.dependency =
@@ -942,29 +941,6 @@ fn validate_device_capabilities_structure(
                 .is_some_and(|value| value.len() > 1024)
         {
             return Err(ConfigurationError::InvalidField("attribute type or length"));
-        }
-        if attribute.default_is_absent == attribute.default_value.is_some()
-            || (attribute.default_provenance == wire::DefaultProvenance::NoDefault
-                && !attribute.default_is_absent)
-        {
-            return Err(ConfigurationError::InvalidField(
-                "attribute default provenance",
-            ));
-        }
-        if attribute.bounds.knowledge == wire::ConstraintKnowledge::Known {
-            if attribute.bounds.minimum.is_some() != attribute.bounds.maximum.is_some() {
-                return Err(ConfigurationError::InvalidField(
-                    "incomplete attribute bounds",
-                ));
-            }
-        } else if (attribute.bounds.minimum.is_some()
-            || attribute.bounds.maximum.is_some()
-            || attribute.bounds.tuple_length != 0)
-            && attribute.bounds.knowledge != wire::ConstraintKnowledge::Known
-        {
-            return Err(ConfigurationError::InvalidField(
-                "unknown bounds contain values",
-            ));
         }
         if attribute.writable && attribute.change_mode == wire::ChangeMode::ReadOnly {
             return Err(ConfigurationError::InvalidField(

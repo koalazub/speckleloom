@@ -2394,28 +2394,250 @@ mod tests {
 
     #[test]
     fn attribute_and_mask_field_identities_cover_every_wire_attribute() {
-        for id in wire::AttributeId::ENUM_VALUES {
-            match AttributeKind::from_id(*id) {
-                Some(kind) => {
-                    assert_eq!(kind.attribute_id(), *id);
-                    assert!(!kind.label().is_empty());
-                    assert_ne!(kind.label(), "unknown bias");
-                }
-                None => assert_eq!(*id, wire::AttributeId::Unknown),
-            }
+        let attributes = [
+            (
+                wire::AttributeId::BiasPr,
+                AttributeKind::Bias(BiasField::Pr),
+                "pr",
+            ),
+            (
+                wire::AttributeId::BiasFo,
+                AttributeKind::Bias(BiasField::Fo),
+                "fo",
+            ),
+            (
+                wire::AttributeId::BiasHpf,
+                AttributeKind::Bias(BiasField::Hpf),
+                "hpf",
+            ),
+            (
+                wire::AttributeId::BiasDiffOn,
+                AttributeKind::Bias(BiasField::DiffOn),
+                "ON threshold bias (diff_on)",
+            ),
+            (
+                wire::AttributeId::BiasDiff,
+                AttributeKind::Bias(BiasField::Diff),
+                "diff",
+            ),
+            (
+                wire::AttributeId::BiasDiffOff,
+                AttributeKind::Bias(BiasField::DiffOff),
+                "OFF threshold bias (diff_off)",
+            ),
+            (
+                wire::AttributeId::BiasInv,
+                AttributeKind::Bias(BiasField::Inv),
+                "inv",
+            ),
+            (
+                wire::AttributeId::BiasRefr,
+                AttributeKind::Bias(BiasField::Refr),
+                "refr",
+            ),
+            (
+                wire::AttributeId::BiasReqpuy,
+                AttributeKind::Bias(BiasField::Reqpuy),
+                "reqpuy",
+            ),
+            (
+                wire::AttributeId::BiasReqpux,
+                AttributeKind::Bias(BiasField::Reqpux),
+                "reqpux",
+            ),
+            (
+                wire::AttributeId::BiasSendreqpdy,
+                AttributeKind::Bias(BiasField::Sendreqpdy),
+                "sendreqpdy",
+            ),
+            (
+                wire::AttributeId::BiasUnknown1,
+                AttributeKind::Bias(BiasField::Unknown1),
+                "unknown_1",
+            ),
+            (
+                wire::AttributeId::BiasUnknown2,
+                AttributeKind::Bias(BiasField::Unknown2),
+                "unknown_2",
+            ),
+            (
+                wire::AttributeId::XMask,
+                AttributeKind::Mask(MaskKind::X),
+                "X mask",
+            ),
+            (
+                wire::AttributeId::YMask,
+                AttributeKind::Mask(MaskKind::Y),
+                "Y mask",
+            ),
+            (
+                wire::AttributeId::PixelMask,
+                AttributeKind::Mask(MaskKind::Pixel),
+                "Pixel mask",
+            ),
+            (
+                wire::AttributeId::MaskIntersectionOnly,
+                AttributeKind::MaskIntersectionOnly,
+                "mask intersection only",
+            ),
+            (
+                wire::AttributeId::EnableExternalTrigger,
+                AttributeKind::EnableExternalTrigger,
+                "external trigger",
+            ),
+            (wire::AttributeId::Clock, AttributeKind::Clock, "clock"),
+            (
+                wire::AttributeId::RateLimiter,
+                AttributeKind::RateLimiter,
+                "rate limiter",
+            ),
+            (
+                wire::AttributeId::EnableOutput,
+                AttributeKind::EnableOutput,
+                "event output",
+            ),
+            (
+                wire::AttributeId::RingBufferLength,
+                AttributeKind::RingBufferLength,
+                "ring buffer length",
+            ),
+            (
+                wire::AttributeId::RingLength,
+                AttributeKind::RingLength,
+                "ring length",
+            ),
+            (
+                wire::AttributeId::ParallelSubmissions,
+                AttributeKind::ParallelSubmissions,
+                "parallel submissions",
+            ),
+            (
+                wire::AttributeId::IteratorTimeout,
+                AttributeKind::IteratorTimeout,
+                "iterator timeout",
+            ),
+            (
+                wire::AttributeId::RawPackets,
+                AttributeKind::RawPackets,
+                "raw packets",
+            ),
+            (
+                wire::AttributeId::SerialSelector,
+                AttributeKind::SerialSelector,
+                "serial selector",
+            ),
+            (
+                wire::AttributeId::AddressSelector,
+                AttributeKind::AddressSelector,
+                "address selector",
+            ),
+            (
+                wire::AttributeId::IteratorMaximumRawPackets,
+                AttributeKind::IteratorMaximumRawPackets,
+                "iterator maximum raw packets",
+            ),
+            (
+                wire::AttributeId::DeviceSerial,
+                AttributeKind::DeviceSerial,
+                "device serial",
+            ),
+            (
+                wire::AttributeId::SensorWidth,
+                AttributeKind::SensorWidth,
+                "sensor width",
+            ),
+            (
+                wire::AttributeId::SensorHeight,
+                AttributeKind::SensorHeight,
+                "sensor height",
+            ),
+            (
+                wire::AttributeId::DeviceName,
+                AttributeKind::DeviceName,
+                "device name",
+            ),
+            (
+                wire::AttributeId::Connection,
+                AttributeKind::Connection,
+                "connection",
+            ),
+            (
+                wire::AttributeId::TemperatureCelsius,
+                AttributeKind::TemperatureCelsius,
+                "temperature",
+            ),
+            (
+                wire::AttributeId::Illuminance,
+                AttributeKind::Illuminance,
+                "illuminance",
+            ),
+            (
+                wire::AttributeId::Backlog,
+                AttributeKind::Backlog,
+                "backlog",
+            ),
+            (
+                wire::AttributeId::Overflow,
+                AttributeKind::Overflow,
+                "overflow",
+            ),
+            (
+                wire::AttributeId::SystemTime,
+                AttributeKind::SystemTime,
+                "system time",
+            ),
+            (
+                wire::AttributeId::RawPacketsReceived,
+                AttributeKind::RawPacketsReceived,
+                "raw packets received",
+            ),
+            (
+                wire::AttributeId::DroppedPackets,
+                AttributeKind::DroppedPackets,
+                "dropped packets",
+            ),
+            (
+                wire::AttributeId::CurrentSensorTime,
+                AttributeKind::CurrentSensorTime,
+                "current sensor time",
+            ),
+            (
+                wire::AttributeId::ClearBacklog,
+                AttributeKind::ClearBacklog,
+                "clear backlog",
+            ),
+        ];
+        assert_eq!(attributes.len(), 43);
+        for (id, kind, label) in attributes {
+            assert_eq!(AttributeKind::from_id(id), Some(kind));
+            assert_eq!(kind.attribute_id(), id);
+            assert_eq!(kind.label(), label);
+            assert_eq!(attribute_label(id), Ok(label));
         }
         assert_eq!(AttributeKind::from_id(wire::AttributeId::Unknown), None);
-        for mask in MaskKind::ALL {
-            assert_eq!(MaskKind::from_attribute_id(mask.attribute_id()), Some(mask));
-            assert_eq!(mask.edit_target().mask_kind(), Some(mask));
-            assert!(!mask.label().is_empty());
-        }
-        assert_eq!(attribute_label(wire::AttributeId::XMask), Ok("X mask"));
-        assert_eq!(attribute_label(wire::AttributeId::BiasPr), Ok("pr"));
         assert_eq!(
             attribute_label(wire::AttributeId::Unknown),
             Err("Attribute 0 is not a recognized camera field.".into())
         );
+        for id in wire::AttributeId::ENUM_VALUES {
+            assert_eq!(
+                AttributeKind::from_id(*id).is_some(),
+                *id != wire::AttributeId::Unknown
+            );
+        }
+        let masks = [
+            (MaskKind::X, wire::AttributeId::XMask, "X mask"),
+            (MaskKind::Y, wire::AttributeId::YMask, "Y mask"),
+            (MaskKind::Pixel, wire::AttributeId::PixelMask, "Pixel mask"),
+        ];
+        assert_eq!(MaskKind::ALL.len(), masks.len());
+        for (mask, id, label) in masks {
+            assert_eq!(mask.attribute_id(), id);
+            assert_eq!(MaskKind::from_attribute_id(id), Some(mask));
+            assert_eq!(mask.edit_target().mask_kind(), Some(mask));
+            assert_eq!(mask.label(), label);
+            assert_eq!(attribute_label(id), Ok(label));
+        }
         for field in BiasField::ALL {
             assert!(!field.label().is_empty());
             assert_eq!(BiasField::from_attribute_id(field.id()), Some(field));

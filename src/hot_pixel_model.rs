@@ -402,7 +402,9 @@ pub(super) fn hot_pixel_start_reason(snapshot: &Snapshot) -> Option<String> {
             Some(crate::capture_protocol::Source::Synthetic) => {
                 "Hot-pixel checks need a live camera, not a synthetic preview.".into()
             }
-            _ => "Start a camera preview before checking hot pixels.".into(),
+            Some(crate::capture_protocol::Source::Camera) | None => {
+                "Start a camera preview before checking hot pixels.".into()
+            }
         });
     }
     if snapshot.phase == Phase::Error {

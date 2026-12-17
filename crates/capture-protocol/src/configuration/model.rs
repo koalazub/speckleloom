@@ -786,6 +786,62 @@ impl AttributeCapabilityDescriptor {
                 value.validate(field)?;
             }
         }
+        if self.default_is_absent != self.default_value.is_none() {
+            return Err(ConfigurationError::Field(FieldError::new(
+                FieldIdentity::DefaultValue,
+                FieldProblem::Invalid,
+            )));
+        }
+        if self.default_provenance == wire::DefaultProvenance::NoDefault && !self.default_is_absent
+        {
+            return Err(ConfigurationError::Field(FieldError::new(
+                FieldIdentity::DefaultProvenance,
+                FieldProblem::Invalid,
+            )));
+        }
+        match self.bounds.knowledge {
+            wire::ConstraintKnowledge::Known => {
+                if self.bounds.minimum.is_some() != self.bounds.maximum.is_some() {
+                    return Err(ConfigurationError::Field(FieldError::new(
+                        FieldIdentity::Bounds,
+                        FieldProblem::Invalid,
+                    )));
+                }
+            }
+            wire::ConstraintKnowledge::Unknown | wire::ConstraintKnowledge::NotApplicable => {
+                if self.bounds.minimum.is_some()
+                    || self.bounds.maximum.is_some()
+                    || self.bounds.tuple_length != 0
+                {
+                    return Err(ConfigurationError::Field(FieldError::new(
+                        FieldIdentity::Bounds,
+                        FieldProblem::Invalid,
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_default(
+        &mut self,
+        default_provenance: wire::DefaultProvenance,
+        default_value: Option<CapabilityValue>,
+    ) -> Result<(), ConfigurationError> {
+        let mut candidate = self.clone();
+        candidate.default_provenance = default_provenance;
+        candidate.default_is_absent = default_value.is_none();
+        candidate.default_value = default_value;
+        candidate.validate_values()?;
+        *self = candidate;
+        Ok(())
+    }
+
+    pub fn set_bounds(&mut self, bounds: CapabilityBounds) -> Result<(), ConfigurationError> {
+        let mut candidate = self.clone();
+        candidate.bounds = bounds;
+        candidate.validate_values()?;
+        *self = candidate;
         Ok(())
     }
 }

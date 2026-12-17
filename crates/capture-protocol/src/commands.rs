@@ -3,7 +3,7 @@ use std::num::NonZeroU64;
 use flatbuffers::FlatBufferBuilder;
 
 use crate::recording_context::{RecordingContext, RecordingContextCodecError};
-use crate::{ProtocolError, recording_context, wire};
+use crate::{ProtocolError, UnknownWireEnum, recording_context, wire};
 
 const MAX_RECORDING_PATH_BYTES: usize = 4096;
 
@@ -50,19 +50,7 @@ impl CommandKind {
     }
 
     pub fn from_wire(kind: wire::CommandKind) -> Option<Self> {
-        match kind {
-            wire::CommandKind::StartRecording => Some(Self::StartRecording),
-            wire::CommandKind::StopRecording => Some(Self::StopRecording),
-            wire::CommandKind::PausePreview => Some(Self::PausePreview),
-            wire::CommandKind::ResumePreview => Some(Self::ResumePreview),
-            wire::CommandKind::Shutdown => Some(Self::Shutdown),
-            wire::CommandKind::EnableRerun => Some(Self::EnableRerun),
-            wire::CommandKind::DisableRerun => Some(Self::DisableRerun),
-            wire::CommandKind::StartHotPixelBaseline => Some(Self::StartHotPixelBaseline),
-            wire::CommandKind::StopHotPixelBaseline => Some(Self::StopHotPixelBaseline),
-            wire::CommandKind::ReconnectPiezo => Some(Self::ReconnectPiezo),
-            _ => None,
-        }
+        Self::try_from(kind).ok()
     }
 
     pub fn label(self) -> &'static str {
@@ -78,6 +66,26 @@ impl CommandKind {
             Self::StopHotPixelBaseline => "Finish hot-pixel measurement",
             Self::ReconnectPiezo => "Reconnect piezo",
         }
+    }
+}
+
+impl TryFrom<wire::CommandKind> for CommandKind {
+    type Error = UnknownWireEnum;
+
+    fn try_from(kind: wire::CommandKind) -> Result<Self, Self::Error> {
+        let kind = crate::closed::CommandKind::try_from(kind)?;
+        Ok(match kind {
+            crate::closed::CommandKind::StartRecording => Self::StartRecording,
+            crate::closed::CommandKind::StopRecording => Self::StopRecording,
+            crate::closed::CommandKind::PausePreview => Self::PausePreview,
+            crate::closed::CommandKind::ResumePreview => Self::ResumePreview,
+            crate::closed::CommandKind::Shutdown => Self::Shutdown,
+            crate::closed::CommandKind::EnableRerun => Self::EnableRerun,
+            crate::closed::CommandKind::DisableRerun => Self::DisableRerun,
+            crate::closed::CommandKind::StartHotPixelBaseline => Self::StartHotPixelBaseline,
+            crate::closed::CommandKind::StopHotPixelBaseline => Self::StopHotPixelBaseline,
+            crate::closed::CommandKind::ReconnectPiezo => Self::ReconnectPiezo,
+        })
     }
 }
 

@@ -12,7 +12,10 @@ use super::super::{
 };
 use super::{MAX_DISPLAYED_EVENTS_PER_POLARITY, SENSOR_MICROSECONDS, SENSOR_TIMELINE, times};
 use crate::cancellation::Cancellation;
+use native_stream_types::{RERUN_PROJECTION_MAX_PIXELS, SensorGeometry, SensorGeometryBounds};
 
+const RERUN_PROJECTION_DEVICE_BOUNDS: SensorGeometryBounds =
+    SensorGeometryBounds::new(u32::MAX, RERUN_PROJECTION_MAX_PIXELS);
 const MAX_KYMOGRAPH_TIME_BINS: usize = 512;
 const MIN_KYMOGRAPH_BIN_US: u64 = 250;
 const MAX_KYMOGRAPH_BYTES: usize = 16 * 1024 * 1024;
@@ -1328,31 +1331,32 @@ impl RoiChannel {
 }
 
 pub(super) struct ContextMinimap {
-    geometry: DeviceGeometry,
+    geometry: SensorGeometry,
     on: Vec<u32>,
     off: Vec<u32>,
 }
 
 impl ContextMinimap {
     fn new(geometry: DeviceGeometry) -> Option<Self> {
-        let pixels = (geometry.width as usize).checked_mul(geometry.height as usize)?;
-        if pixels == 0 || pixels as u64 > native_stream_types::RERUN_PROJECTION_MAX_PIXELS {
-            return None;
-        }
+        let sensor = SensorGeometry::new_bounded(
+            geometry.width,
+            geometry.height,
+            RERUN_PROJECTION_DEVICE_BOUNDS,
+        )
+        .ok()?;
+        let pixels = sensor.pixel_count_usize().ok()?;
         Some(Self {
-            geometry,
+            geometry: sensor,
             on: vec![0; pixels],
             off: vec![0; pixels],
         })
     }
 
     fn push(&mut self, event: NativeEvent) {
-        let x = u32::from(event.x);
-        let y = u32::from(event.y);
-        if x >= self.geometry.width || y >= self.geometry.height {
+        if !self.geometry.contains(event.x, event.y) {
             return;
         }
-        let idx = (y * self.geometry.width + x) as usize;
+        let idx = (u32::from(event.y) * self.geometry.width() + u32::from(event.x)) as usize;
         if event.on {
             self.on[idx] = self.on[idx].saturating_add(1);
         } else {
@@ -1369,7 +1373,7 @@ impl ContextMinimap {
         let rgb = RoiKymograph::render_polarity_rgb(&self.on, &self.off);
         rec.log_static(
             "roi/context/activity",
-            &Image::from_rgb24(rgb, [self.geometry.width, self.geometry.height])
+            &Image::from_rgb24(rgb, [self.geometry.width(), self.geometry.height()])
                 .with_draw_order(0.0),
         )
         .map_err(|error| format!("Cannot log full-sensor ROI context minimap: {error}"))?;
@@ -1957,4 +1961,47 @@ fn build_cursor_times(start_us: u64, end_us: u64, step_us: u64) -> Vec<u64> {
         current = next;
     }
     times
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_minimap_enforces_shared_rerun_projection_pixel_budget() {
+        let exact = ContextMinimap::new(DeviceGeometry {
+            width: 1920,
+            height: 1080,
+        })
+        .expect("exact projection pixel budget must be accepted");
+        assert_eq!(exact.geometry.pixel_count(), RERUN_PROJECTION_MAX_PIXELS);
+        assert!(
+            ContextMinimap::new(DeviceGeometry {
+                width: 1920,
+                height: 1081,
+            })
+            .is_none()
+        );
+        assert!(
+            ContextMinimap::new(DeviceGeometry {
+                width: 2_073_600,
+                height: 1,
+            })
+            .is_some()
+        );
+        assert!(
+            ContextMinimap::new(DeviceGeometry {
+                width: 2_073_601,
+                height: 1,
+            })
+            .is_none()
+        );
+        assert!(
+            ContextMinimap::new(DeviceGeometry {
+                width: 0,
+                height: 1080,
+            })
+            .is_none()
+        );
+    }
 }

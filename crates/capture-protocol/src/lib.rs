@@ -19,12 +19,13 @@ pub mod wire {
     pub use crate::bindings::*;
     pub use crate::closed::{
         ApplyStatus, AttributeId, AttributeUnit, AttributeValueType, ChangeMode, ClockValue,
-        ConnectionKind, ConstraintKnowledge, ConstraintProvenance, DefaultProvenance,
-        DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance, DisplayAdjustmentReason,
-        DisplayMode, DisplayPreset, FeatureId, FeatureSupport, HotPixelBaselineStatus, PiezoPhase,
-        PixelMaskEncodingKind, PixelMaskSupport, RawEvidencePhase, ReadbackMode, RecordingOutcome,
-        RecordingPhase, SensorConfigurationPolicy, UnknownMetadataName, UnknownWireEnum,
-        ValueOrigin, VisualizationPhase, VisualizationSamplingPolicy,
+        ConnectionKind, ConstraintKnowledge, ConstraintProvenance, ContextValueState,
+        DefaultProvenance, DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance,
+        DisplayAdjustmentReason, DisplayMode, DisplayPreset, FeatureId, FeatureSupport,
+        HotPixelBaselineStatus, PiezoPhase, PixelMaskEncodingKind, PixelMaskSupport,
+        RawEvidencePhase, ReadbackMode, RecordingOutcome, RecordingPhase,
+        SensorConfigurationPolicy, Source, UnknownMetadataName, UnknownWireEnum, ValueOrigin,
+        VisualizationPhase, VisualizationSamplingPolicy,
     };
     pub mod raw {
         pub use crate::bindings::*;
@@ -36,12 +37,13 @@ pub(crate) mod wire {
     pub use crate::bindings::*;
     pub use crate::closed::{
         ApplyStatus, AttributeId, AttributeUnit, AttributeValueType, ChangeMode, ClockValue,
-        ConnectionKind, ConstraintKnowledge, ConstraintProvenance, DefaultProvenance,
-        DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance, DisplayAdjustmentReason,
-        DisplayMode, DisplayPreset, FeatureId, FeatureSupport, HotPixelBaselineStatus, PiezoPhase,
-        PixelMaskEncodingKind, PixelMaskSupport, RawEvidencePhase, ReadbackMode, RecordingOutcome,
-        RecordingPhase, SensorConfigurationPolicy, UnknownMetadataName, UnknownWireEnum,
-        ValueOrigin, VisualizationPhase, VisualizationSamplingPolicy,
+        ConnectionKind, ConstraintKnowledge, ConstraintProvenance, ContextValueState,
+        DefaultProvenance, DerivedMcapPhase, DeviceModel, DisplayAdjustmentProvenance,
+        DisplayAdjustmentReason, DisplayMode, DisplayPreset, FeatureId, FeatureSupport,
+        HotPixelBaselineStatus, PiezoPhase, PixelMaskEncodingKind, PixelMaskSupport,
+        RawEvidencePhase, ReadbackMode, RecordingOutcome, RecordingPhase,
+        SensorConfigurationPolicy, Source, UnknownMetadataName, UnknownWireEnum, ValueOrigin,
+        VisualizationPhase, VisualizationSamplingPolicy,
     };
     pub(crate) mod raw {
         pub use crate::bindings::*;

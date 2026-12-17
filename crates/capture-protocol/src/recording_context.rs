@@ -104,7 +104,13 @@ fn encode_text<'a>(
             Some(builder.create_string(value)),
         ),
     };
-    wire::ContextText::create(builder, &wire::ContextTextArgs { state, value })
+    wire::ContextText::create(
+        builder,
+        &wire::ContextTextArgs {
+            state: state.into(),
+            value,
+        },
+    )
 }
 
 fn encode_quantity<'a>(
@@ -128,7 +134,14 @@ fn encode_quantity<'a>(
             wire::ContextUnit(quantity.unit as u8),
         ),
     };
-    wire::ContextQuantity::create(builder, &wire::ContextQuantityArgs { state, value, unit })
+    wire::ContextQuantity::create(
+        builder,
+        &wire::ContextQuantityArgs {
+            state: state.into(),
+            value,
+            unit,
+        },
+    )
 }
 
 pub(crate) fn encode_context<'a>(
@@ -167,19 +180,32 @@ pub(crate) fn encode_context<'a>(
     Ok(wire::RecordingContext::create(builder, &args))
 }
 
+fn context_value_state(
+    state: wire::raw::ContextValueState,
+) -> Result<wire::ContextValueState, RecordingContextCodecError> {
+    wire::ContextValueState::try_from(state).map_err(|error| {
+        RecordingContextCodecError::Context(RecordingContextError::InvalidEnumDiscriminant {
+            enum_name: error.enum_name,
+            value: error.raw as u8,
+        })
+    })
+}
+
 fn decode_text(
     text: wire::ContextText<'_>,
 ) -> Result<ContextValue<String>, RecordingContextCodecError> {
     let value = text.value().unwrap_or_default();
-    match text.state() {
+    match context_value_state(text.state())? {
         wire::ContextValueState::Unknown if value.is_empty() => Ok(ContextValue::Unknown),
+        wire::ContextValueState::Unknown => Err(RecordingContextCodecError::InvalidTextValue),
         wire::ContextValueState::NotApplicable if value.is_empty() => {
             Ok(ContextValue::NotApplicable)
         }
+        wire::ContextValueState::NotApplicable => Err(RecordingContextCodecError::InvalidTextValue),
         wire::ContextValueState::Known if value.len() <= MAX_CONTEXT_TEXT_BYTES => {
             Ok(ContextValue::Known(value.into()))
         }
-        _ => Err(RecordingContextCodecError::InvalidTextValue),
+        wire::ContextValueState::Known => Err(RecordingContextCodecError::InvalidTextValue),
     }
 }
 
@@ -188,22 +214,25 @@ fn decode_quantity(
 ) -> Result<ContextValue<ContextQuantity>, RecordingContextCodecError> {
     let unit =
         ContextUnit::try_from(quantity.unit().0).map_err(RecordingContextCodecError::Context)?;
-    match quantity.state() {
+    match context_value_state(quantity.state())? {
         wire::ContextValueState::Unknown
             if quantity.value() == 0.0 && unit == ContextUnit::Unspecified =>
         {
             Ok(ContextValue::Unknown)
         }
+        wire::ContextValueState::Unknown => Err(RecordingContextCodecError::InvalidQuantityValue),
         wire::ContextValueState::NotApplicable
             if quantity.value() == 0.0 && unit == ContextUnit::Unspecified =>
         {
             Ok(ContextValue::NotApplicable)
         }
+        wire::ContextValueState::NotApplicable => {
+            Err(RecordingContextCodecError::InvalidQuantityValue)
+        }
         wire::ContextValueState::Known => Ok(ContextValue::Known(ContextQuantity {
             value: quantity.value(),
             unit,
         })),
-        _ => Err(RecordingContextCodecError::InvalidQuantityValue),
     }
 }
 
@@ -287,31 +316,31 @@ mod tests {
             (
                 wire::RecordingIntent(255),
                 wire::CommandKind::StartRecording,
-                wire::ContextValueState::Unknown,
+                wire::raw::ContextValueState::Unknown,
                 wire::ContextUnit::Unspecified,
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StopRecording,
-                wire::ContextValueState::Unknown,
+                wire::raw::ContextValueState::Unknown,
                 wire::ContextUnit::Unspecified,
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StartRecording,
-                wire::ContextValueState(255),
+                wire::raw::ContextValueState(255),
                 wire::ContextUnit::Unspecified,
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StartRecording,
-                wire::ContextValueState::Known,
+                wire::raw::ContextValueState::Known,
                 wire::ContextUnit(255),
             ),
             (
                 wire::RecordingIntent::Bench,
                 wire::CommandKind::StartRecording,
-                wire::ContextValueState::Unknown,
+                wire::raw::ContextValueState::Unknown,
                 wire::ContextUnit::Seconds,
             ),
         ] {
@@ -446,5 +475,39 @@ mod tests {
             decode_context(invalid),
             Err(RecordingContextCodecError::UnsupportedSchemaVersion)
         );
+    }
+
+    #[test]
+    fn typed_recording_context_reports_unknown_state_discriminants() {
+        let mut builder = FlatBufferBuilder::new();
+        let value = builder.create_string("value");
+        let text = wire::ContextText::create(
+            &mut builder,
+            &wire::ContextTextArgs {
+                state: wire::raw::ContextValueState(255),
+                value: Some(value),
+            },
+        );
+        builder.finish(text, None);
+        let text = flatbuffers::root::<wire::ContextText<'_>>(builder.finished_data()).unwrap();
+        let expected_error = || {
+            RecordingContextCodecError::Context(RecordingContextError::InvalidEnumDiscriminant {
+                enum_name: "ContextValueState",
+                value: 255,
+            })
+        };
+        assert_eq!(decode_text(text), Err(expected_error()));
+        let mut builder = FlatBufferBuilder::new();
+        let quantity = wire::ContextQuantity::create(
+            &mut builder,
+            &wire::ContextQuantityArgs {
+                state: wire::raw::ContextValueState(255),
+                ..Default::default()
+            },
+        );
+        builder.finish(quantity, None);
+        let quantity =
+            flatbuffers::root::<wire::ContextQuantity<'_>>(builder.finished_data()).unwrap();
+        assert_eq!(decode_quantity(quantity), Err(expected_error()));
     }
 }

@@ -123,6 +123,31 @@ macro_rules! closed_wire_metadata_names {
     };
 }
 
+closed_wire_enum!(Source, u8, [Camera = 0, Synthetic = 1, Replay = 2,]);
+
+closed_wire_enum!(
+    CommandKind,
+    u8,
+    [
+        StartRecording = 0,
+        StopRecording = 1,
+        PausePreview = 2,
+        ResumePreview = 3,
+        Shutdown = 4,
+        EnableRerun = 5,
+        DisableRerun = 6,
+        StartHotPixelBaseline = 7,
+        StopHotPixelBaseline = 8,
+        ReconnectPiezo = 9,
+    ]
+);
+
+closed_wire_enum!(
+    ContextValueState,
+    u8,
+    [Unknown = 0, NotApplicable = 1, Known = 2,]
+);
+
 closed_wire_enum!(
     RecordingPhase,
     u8,
@@ -784,5 +809,51 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn source_command_kind_and_context_state_convert_wire_discriminants_exhaustively() {
+        for value in Source::ALL {
+            assert_eq!(Source::try_from(value.wire()), Ok(*value));
+            assert_eq!(crate::bindings::Source::from(*value), value.wire());
+            assert_eq!(Source::from_raw(value.raw_value()), Some(*value));
+        }
+        assert_eq!(Source::from_raw(3), None);
+        assert_eq!(
+            Source::try_from(crate::bindings::Source(3)),
+            Err(UnknownWireEnum {
+                enum_name: "Source",
+                raw: 3,
+            })
+        );
+        for value in CommandKind::ALL {
+            assert_eq!(CommandKind::try_from(value.wire()), Ok(*value));
+            assert_eq!(crate::bindings::CommandKind::from(*value), value.wire());
+            assert_eq!(CommandKind::from_raw(value.raw_value()), Some(*value));
+        }
+        assert_eq!(CommandKind::from_raw(10), None);
+        assert_eq!(
+            CommandKind::try_from(crate::bindings::CommandKind(250)),
+            Err(UnknownWireEnum {
+                enum_name: "CommandKind",
+                raw: 250,
+            })
+        );
+        for value in ContextValueState::ALL {
+            assert_eq!(ContextValueState::try_from(value.wire()), Ok(*value));
+            assert_eq!(
+                crate::bindings::ContextValueState::from(*value),
+                value.wire()
+            );
+            assert_eq!(ContextValueState::from_raw(value.raw_value()), Some(*value));
+        }
+        assert_eq!(ContextValueState::from_raw(3), None);
+        assert_eq!(
+            ContextValueState::try_from(crate::bindings::ContextValueState(3)),
+            Err(UnknownWireEnum {
+                enum_name: "ContextValueState",
+                raw: 3,
+            })
+        );
     }
 }

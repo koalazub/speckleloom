@@ -21,6 +21,7 @@ use crate::checked_mmap::{CheckedMmapError, map_file};
 use native_stream_types::mcap_contract::{
     EVENT_CHANNEL, FRAME_CHANNEL, PIEZO_CHANNEL, RATE_CHANNEL, TRIGGER_CHANNEL,
 };
+use native_stream_types::{SensorGeometry, UINT16_SENSOR_BOUNDS};
 
 const EVENT_TOPIC: &str = EVENT_CHANNEL.topic;
 const TRIGGER_TOPIC: &str = TRIGGER_CHANNEL.topic;
@@ -162,9 +163,16 @@ impl From<std::num::TryFromIntError> for ReplayIndexError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Geometry {
-    width: u32,
-    height: u32,
+struct Geometry(SensorGeometry);
+
+impl Geometry {
+    fn width(self) -> u32 {
+        self.0.width()
+    }
+
+    fn height(self) -> u32 {
+        self.0.height()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,9 +406,10 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
         .ok_or("MCAP is missing run_stats metadata")?;
     let width = metadata_u32(run_stats, "sensor_width")?;
     let height = metadata_u32(run_stats, "sensor_height")?;
-    if width == 0 || height == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX) {
+    let Ok(geometry) = SensorGeometry::new_bounded(width, height, UINT16_SENSOR_BOUNDS) else {
         return Err("MCAP run_stats geometry is outside EVB1 bounds".into());
-    }
+    };
+    let geometry = Geometry(geometry);
     if let Some(bench) = metadata.get("bench") {
         for (key, value) in [("sensor_width", width), ("sensor_height", height)] {
             if let Some(encoded) = bench.get(key) {
@@ -416,7 +425,6 @@ fn inspect_source(mmap: &[u8], file_len: u64) -> Result<SourceInspection, Replay
             }
         }
     }
-    let geometry = Geometry { width, height };
     let expected_events = metadata_u64(run_stats, "events_total")?;
     let expected_triggers = metadata_u64(run_stats, "triggers_total")?;
     let mut channel_slots = BTreeMap::new();
@@ -1230,10 +1238,11 @@ fn decode_event_batch(
         } else {
             activity_off += 1;
         }
-        if u32::from(x) >= geometry.width || u32::from(y) >= geometry.height {
+        if u32::from(x) >= geometry.width() || u32::from(y) >= geometry.height() {
             return Err(format!(
                 "EVB1 event coordinate ({x}, {y}) exceeds device geometry {}x{}",
-                geometry.width, geometry.height
+                geometry.width(),
+                geometry.height()
             ));
         }
         if ordinal > 0 && delta < previous_delta {
@@ -1351,15 +1360,17 @@ fn validate_frame_batch(data: &[u8], geometry: Geometry) -> Result<(), String> {
     }
     let width = u16_at(data, 12, "FRM1 frame width")?;
     let height = u16_at(data, 14, "FRM1 frame height")?;
-    if width == 0
-        || height == 0
-        || u32::from(width) > geometry.width
-        || u32::from(height) > geometry.height
-    {
+    let Ok(frame) =
+        SensorGeometry::new_bounded(u32::from(width), u32::from(height), UINT16_SENSOR_BOUNDS)
+    else {
+        return Err("FRM1 frame geometry exceeds the device bounds".into());
+    };
+    if !frame.fits_within(geometry.0) {
         return Err("FRM1 frame geometry exceeds the device bounds".into());
     }
-    let expected_len = usize::from(width)
-        .checked_mul(usize::from(height))
+    let expected_len = frame
+        .pixel_count_usize()
+        .ok()
         .and_then(|pixels| pixels.checked_mul(3))
         .and_then(|bytes| bytes.checked_add(16))
         .ok_or("FRM1 frame payload length overflows usize")?;

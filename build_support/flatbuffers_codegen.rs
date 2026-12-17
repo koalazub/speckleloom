@@ -383,4 +383,95 @@ mod tests {
             Err("FlatBuffers Rust flags are empty".into())
         );
     }
+
+    #[test]
+    fn codegen_contract_reports_every_missing_and_duplicate_required_key() {
+        for key in ContractKey::ALL {
+            let prefix = format!("{}=", key.name());
+            let line = VALID
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .expect("fixture contains every required key");
+            let missing = VALID.replace(&format!("{line}\n"), "");
+            assert_eq!(
+                parse_contract(&missing),
+                Err(format!("missing FlatBuffers contract key {}", key.name()))
+            );
+            let duplicate = format!("{VALID}{line}\n");
+            assert_eq!(
+                parse_contract(&duplicate),
+                Err(format!("duplicate FlatBuffers contract key {}", key.name()))
+            );
+        }
+    }
+
+    #[test]
+    fn codegen_contract_rejects_traversal_in_every_path_field_and_edge_syntax() {
+        for invalid in [
+            "../outside.fbs",
+            "/absolute.fbs",
+            ".",
+            "protocol/../outside.fbs",
+            "..",
+        ] {
+            let schema = VALID.replace("schema=protocol/capture.fbs", &format!("schema={invalid}"));
+            assert_eq!(
+                parse_contract(&schema),
+                Err("FlatBuffers contract path schema must stay inside the repository".into())
+            );
+            for include in [invalid, &format!("protocol {invalid}")] {
+                let include_dirs =
+                    VALID.replace("include_dirs=protocol", &format!("include_dirs={include}"));
+                assert_eq!(
+                    parse_contract(&include_dirs),
+                    Err(
+                        "FlatBuffers contract path include_dirs must stay inside the repository"
+                            .into()
+                    )
+                );
+            }
+        }
+        let empty_schema = VALID.replace("schema=protocol/capture.fbs", "schema=");
+        assert_eq!(
+            parse_contract(&empty_schema),
+            Err("FlatBuffers contract path schema must stay inside the repository".into())
+        );
+        let empty_include = VALID.replace("include_dirs=protocol", "include_dirs=");
+        assert_eq!(
+            parse_contract(&empty_include),
+            Err("FlatBuffers include directories are empty".into())
+        );
+        assert_eq!(
+            parse_contract(
+                "version=25.12.19\nschema protocol/capture.fbs\ninclude_dirs=protocol\nrust_flags=--rust\n"
+            ),
+            Err("FlatBuffers contract lines must be key=value".into())
+        );
+        assert_eq!(
+            ContractKey::parse("mystery"),
+            Err("unknown FlatBuffers contract key mystery".into())
+        );
+        let whitespace = "\n version = 25.12.19 \r\n schema = protocol/capture.fbs \n include_dirs = protocol\tprotocol2 \n rust_flags = --rust --gen-all \n\n";
+        let contract = parse_contract(whitespace).unwrap();
+        assert_eq!(contract.version, "25.12.19");
+        assert_eq!(contract.schema, PathBuf::from("protocol/capture.fbs"));
+        assert_eq!(
+            contract.include_dirs,
+            vec![PathBuf::from("protocol"), PathBuf::from("protocol2")]
+        );
+        assert_eq!(contract.rust_flags, vec!["--rust", "--gen-all"]);
+        let whitespace_include = VALID.replace("include_dirs=protocol", "include_dirs=   ");
+        assert_eq!(
+            parse_contract(&whitespace_include),
+            Err("FlatBuffers include directories are empty".into())
+        );
+        let whitespace_flags = VALID.replace(
+            "rust_flags=--rust --filename-suffix _generated --gen-all",
+            "rust_flags=   ",
+        );
+        assert_eq!(
+            parse_contract(&whitespace_flags),
+            Err("FlatBuffers Rust flags are empty".into())
+        );
+    }
 }

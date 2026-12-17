@@ -307,7 +307,14 @@ fn command_kinds_and_labels_cover_every_wire_kind() {
         let spec = capture_protocol_core::CommandSpec::try_from(&decoded).unwrap();
         assert_eq!(spec.kind(), kind);
     }
-    assert_eq!(CommandKind::from_wire(wire::CommandKind(250)), None);
+    assert_eq!(CommandKind::from_wire(wire::raw::CommandKind(250)), None);
+    assert_eq!(
+        CommandKind::try_from(wire::raw::CommandKind(250)),
+        Err(capture_protocol_core::UnknownWireEnum {
+            enum_name: "CommandKind",
+            raw: 250,
+        })
+    );
 }
 
 #[test]
@@ -316,7 +323,7 @@ fn closed_command_spec_rejects_invalid_wire_combinations() {
     let command = wire::Command::create(
         &mut builder,
         &wire::CommandArgs {
-            kind: wire::CommandKind(250),
+            kind: wire::raw::CommandKind(250),
             ..Default::default()
         },
     );
@@ -633,6 +640,22 @@ fn closed_wire_enums_match_generated_discriminants_and_reject_unknown_values() {
     assert!(wire::RecordingPhase::try_from(wire::raw::RecordingPhase(6)).is_err());
     assert!(wire::AttributeId::try_from(wire::raw::AttributeId(44)).is_err());
     assert!(wire::ConnectionKind::try_from(wire::raw::ConnectionKind(8)).is_err());
+    assert_eq!(
+        wire::Source::try_from(wire::raw::Source(3)),
+        Err(capture_protocol_core::UnknownWireEnum {
+            enum_name: "Source",
+            raw: 3,
+        })
+    );
+    assert_eq!(
+        wire::ContextValueState::try_from(wire::raw::ContextValueState(3)),
+        Err(capture_protocol_core::UnknownWireEnum {
+            enum_name: "ContextValueState",
+            raw: 3,
+        })
+    );
+    verify!(wire::Source, wire::raw::Source);
+    verify!(wire::ContextValueState, wire::raw::ContextValueState);
     verify!(wire::RecordingPhase, wire::raw::RecordingPhase);
     verify!(wire::RecordingOutcome, wire::raw::RecordingOutcome);
     verify!(wire::RawEvidencePhase, wire::raw::RawEvidencePhase);
@@ -680,6 +703,36 @@ fn closed_wire_enums_match_generated_discriminants_and_reject_unknown_values() {
     verify!(
         wire::PixelMaskEncodingKind,
         wire::raw::PixelMaskEncodingKind
+    );
+}
+
+#[test]
+fn session_ready_decode_rejects_unknown_wire_source() {
+    let mut builder = FlatBufferBuilder::new();
+    let ready = wire::SessionReady::create(
+        &mut builder,
+        &wire::SessionReadyArgs {
+            source: wire::raw::Source(3),
+            ..Default::default()
+        },
+    );
+    let envelope = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: capture_protocol_core::PROTOCOL_VERSION,
+            payload_type: wire::Payload::SessionReady,
+            payload: Some(ready.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(envelope, Some("PCAP"));
+    assert_eq!(
+        decode_size_prefixed(builder.finished_data(), &mut 0),
+        Err(ProtocolError::UnknownEnum(
+            capture_protocol_core::UnknownWireEnum {
+                enum_name: "Source",
+                raw: 3,
+            }
+        ))
     );
 }
 
@@ -1070,12 +1123,12 @@ fn hot_pixel_baseline_report_rejects_inconsistent_or_unbounded_payloads() {
     );
 }
 
-fn wire_profile_tables<'a>(
+fn wire_profile_tables_raw<'a>(
     builder: &mut FlatBufferBuilder<'a>,
     mask: Option<(
         PixelMaskProfile,
-        wire::PixelMaskSupport,
-        wire::PixelMaskEncodingKind,
+        wire::raw::PixelMaskSupport,
+        wire::raw::PixelMaskEncodingKind,
         u32,
     )>,
     detection: Option<HotPixelDetectionProfile>,
@@ -1087,14 +1140,14 @@ fn wire_profile_tables<'a>(
         wire::PixelMaskProfile::create(
             builder,
             &wire::PixelMaskProfileArgs {
-                support: support.into(),
+                support,
                 width: profile.sensor_width,
                 height: profile.sensor_height,
                 maximum_entries: profile.maximum_entries as u32,
                 code_bits: profile.code_bits,
                 word_count: profile.word_count as u32,
                 word_bits: profile.word_bits,
-                encoding: encoding.into(),
+                encoding,
                 index_offset,
             },
         )
@@ -1134,8 +1187,29 @@ fn encode_report_with_profiles(
     detection: Option<HotPixelDetectionProfile>,
     mask_len: usize,
 ) -> Vec<u8> {
+    encode_report_with_raw_profiles(
+        report,
+        mask.map(|(profile, support, encoding, index_offset)| {
+            (profile, support.into(), encoding.into(), index_offset)
+        }),
+        detection,
+        mask_len,
+    )
+}
+
+fn encode_report_with_raw_profiles(
+    report: &HotPixelBaselineReport,
+    mask: Option<(
+        PixelMaskProfile,
+        wire::raw::PixelMaskSupport,
+        wire::raw::PixelMaskEncodingKind,
+        u32,
+    )>,
+    detection: Option<HotPixelDetectionProfile>,
+    mask_len: usize,
+) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::new();
-    let (mask_profile, detection_profile) = wire_profile_tables(&mut builder, mask, detection);
+    let (mask_profile, detection_profile) = wire_profile_tables_raw(&mut builder, mask, detection);
     let candidates =
         builder.create_vector::<flatbuffers::WIPOffset<wire::HotPixelCandidate<'_>>>(&[]);
     let pixel_mask = builder.create_vector(&vec![0_u64; mask_len]);
@@ -1166,6 +1240,40 @@ fn encode_report_with_profiles(
         value.as_union_value(),
     )
     .unwrap()
+}
+
+#[test]
+fn hot_pixel_baseline_report_decoder_propagates_unknown_profile_discriminants() {
+    let evk4 = EVK4_HOT_PIXEL_PROFILE;
+    let report = profile_report(HotPixelProfileState::Active(evk4), evk4.mask.word_count);
+    for (support, encoding, expected_enum) in [
+        (
+            wire::raw::PixelMaskSupport::Supported,
+            wire::raw::PixelMaskEncodingKind(250),
+            "PixelMaskEncodingKind",
+        ),
+        (
+            wire::raw::PixelMaskSupport(250),
+            wire::raw::PixelMaskEncodingKind::RowMajorCode,
+            "PixelMaskSupport",
+        ),
+    ] {
+        let packet = encode_report_with_raw_profiles(
+            &report,
+            Some((evk4.mask, support, encoding, 1)),
+            Some(evk4.detection),
+            evk4.mask.word_count,
+        );
+        assert_eq!(
+            decode_hot_pixel_baseline_report(&packet),
+            Err(ProtocolError::UnknownEnum(
+                capture_protocol_core::UnknownWireEnum {
+                    enum_name: expected_enum,
+                    raw: 250,
+                }
+            ))
+        );
+    }
 }
 
 #[test]

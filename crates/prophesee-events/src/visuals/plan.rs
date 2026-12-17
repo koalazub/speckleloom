@@ -1,12 +1,14 @@
 use std::time::Duration;
 
-use native_stream_types::NativeEvent;
+use native_stream_types::{NativeEvent, SensorGeometry, SensorGeometryBounds, SensorGeometryError};
 use rerun::RecordingStream;
 
 use crate::DeviceGeometry;
 
 pub const DEFAULT_VISUAL_SOFT_BUDGET_BYTES: u64 = 96 * 1024 * 1024;
 pub const MAX_VISUAL_PIXELS: u64 = 1_000_000;
+const VISUAL_PLAN_SENSOR_BOUNDS: SensorGeometryBounds =
+    SensorGeometryBounds::new(u32::MAX, MAX_VISUAL_PIXELS);
 pub const MAX_EVENT_FRAMES: u64 = 32;
 pub const MAX_SURFACE_FRAMES: u64 = 32;
 pub const MAX_MAP_FRAMES: u64 = 24;
@@ -91,18 +93,22 @@ impl VisualPlan {
         duration_us: u64,
         soft_budget_bytes: u64,
     ) -> Result<Self, String> {
-        if geometry.width == 0 || geometry.height == 0 {
-            return Err("visualization geometry is empty".into());
-        }
-        let pixels = u64::from(geometry.width)
-            .checked_mul(u64::from(geometry.height))
-            .ok_or_else(|| "visualization geometry overflows uint64 pixels".to_string())?;
-        if pixels > MAX_VISUAL_PIXELS {
-            return Err(format!(
-                "visualization geometry {}×{} has {pixels} pixels; bounded limit is {MAX_VISUAL_PIXELS}",
+        let sensor = SensorGeometry::new_bounded(
+            geometry.width,
+            geometry.height,
+            VISUAL_PLAN_SENSOR_BOUNDS,
+        )
+        .map_err(|error| match error {
+            SensorGeometryError::ZeroDimension { .. } => "visualization geometry is empty".into(),
+            SensorGeometryError::PixelCountExceeded {
+                pixels, max_pixels, ..
+            } => format!(
+                "visualization geometry {}×{} has {pixels} pixels; bounded limit is {max_pixels}",
                 geometry.width, geometry.height
-            ));
-        }
+            ),
+            SensorGeometryError::EdgeExceeded { .. }
+            | SensorGeometryError::PixelCountOverflow { .. } => error.to_string(),
+        })?;
         if soft_budget_bytes == 0 {
             return Err("visualization soft budget must be positive bytes".into());
         }
@@ -116,20 +122,20 @@ impl VisualPlan {
             duration_us.div_ceil(cadence_us) + 1
         };
         let surface_tau_us = (cadence_us / 2).clamp(10_000, 100_000);
-        let voxel_cell_size = geometry
-            .width
+        let width = sensor.width();
+        let height = sensor.height();
+        let voxel_cell_size = width
             .div_ceil(MAX_VOXEL_WIDTH)
-            .max(geometry.height.div_ceil(MAX_VOXEL_HEIGHT))
+            .max(height.div_ceil(MAX_VOXEL_HEIGHT))
             .max(1);
-        let voxel_width = geometry.width.div_ceil(voxel_cell_size);
-        let voxel_height = geometry.height.div_ceil(voxel_cell_size);
-        let map_cell_size = geometry
-            .width
+        let voxel_width = width.div_ceil(voxel_cell_size);
+        let voxel_height = height.div_ceil(voxel_cell_size);
+        let map_cell_size = width
             .div_ceil(MAX_MAP_WIDTH)
-            .max(geometry.height.div_ceil(MAX_MAP_HEIGHT))
+            .max(height.div_ceil(MAX_MAP_HEIGHT))
             .max(1);
-        let map_width = geometry.width.div_ceil(map_cell_size);
-        let map_height = geometry.height.div_ceil(map_cell_size);
+        let map_width = width.div_ceil(map_cell_size);
+        let map_height = height.div_ceil(map_cell_size);
         Ok(Self {
             cadence_us,
             frames_planned_max,

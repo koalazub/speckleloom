@@ -1861,7 +1861,7 @@ fn encode_session_ready(
     let ready = wire::SessionReady::create(
         &mut builder,
         &wire::SessionReadyArgs {
-            source,
+            source: source.into(),
             device: Some(device),
             sensor_clock_us: 0,
         },

@@ -53,8 +53,15 @@ pub fn encode_hot_pixel_baseline_report(
     validate_hot_pixel_report(report)?;
     let mut builder = FlatBufferBuilder::new();
     let (mask_profile, detection_profile) =
-        pixel_profile::build_profile_tables(&mut builder, report.profile)
-            .map_err(|_| ProtocolError::InvalidHotPixelReport)?;
+        pixel_profile::build_profile_tables(&mut builder, report.profile).map_err(|error| {
+            match error {
+                pixel_profile::PixelProfileError::UnknownEncoding(error)
+                | pixel_profile::PixelProfileError::UnknownSupport(error) => {
+                    ProtocolError::UnknownEnum(error)
+                }
+                _ => ProtocolError::InvalidHotPixelReport,
+            }
+        })?;
     let candidates = report
         .candidates
         .iter()
@@ -124,11 +131,15 @@ pub fn decode_hot_pixel_baseline_report(
             rate_hz: candidate.rate_hz(),
         })
         .collect::<Vec<_>>();
-    let Ok(profile) =
+    let profile =
         pixel_profile::decode_profile_state(value.mask_profile(), value.detection_profile())
-    else {
-        return Err(ProtocolError::InvalidHotPixelReport);
-    };
+            .map_err(|error| match error {
+                pixel_profile::PixelProfileError::UnknownEncoding(error)
+                | pixel_profile::PixelProfileError::UnknownSupport(error) => {
+                    ProtocolError::UnknownEnum(error)
+                }
+                _ => ProtocolError::InvalidHotPixelReport,
+            })?;
     let pixel_mask = value
         .pixel_mask()
         .ok_or(ProtocolError::InvalidHotPixelReport)?

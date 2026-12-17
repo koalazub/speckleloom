@@ -20,7 +20,7 @@ use crate::configuration::validation::{
     validate_configuration_state,
 };
 use crate::envelope;
-use crate::pixel_profile::{self, HotPixelProfileState};
+use crate::pixel_profile::{self, HotPixelProfileState, PixelProfileError};
 use crate::{ProtocolError, UnknownWireEnum, wire};
 
 fn enum_field<T, W>(field: FieldIdentity, value: W) -> Result<T, ConfigurationError>
@@ -654,7 +654,16 @@ pub fn decode_device_capabilities(
     }
     let profile_state =
         pixel_profile::decode_profile_state(table.mask_profile(), table.detection_profile())
-            .map_err(|_| ConfigurationError::InvalidField("hot-pixel profile"))?;
+            .map_err(|error| match error {
+                PixelProfileError::UnknownEncoding(error)
+                | PixelProfileError::UnknownSupport(error) => {
+                    ConfigurationError::Field(FieldError::new(
+                        FieldIdentity::HotPixelProfile,
+                        FieldProblem::UnknownEnum(error),
+                    ))
+                }
+                _ => ConfigurationError::InvalidField("hot-pixel profile"),
+            })?;
     if let HotPixelProfileState::Active(profile) = profile_state
         && (profile.mask.sensor_width != u32::from(table.width())
             || profile.mask.sensor_height != u32::from(table.height()))

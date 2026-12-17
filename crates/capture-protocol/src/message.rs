@@ -18,21 +18,33 @@ impl Source {
     }
 
     pub fn wire_source(self) -> wire::Source {
-        match self {
-            Self::Camera => wire::Source::Camera,
-            Self::Synthetic => wire::Source::Synthetic,
-            Self::Replay => wire::Source::Replay,
+        wire::Source::from(self)
+    }
+}
+
+impl From<Source> for wire::Source {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Camera => Self::Camera,
+            Source::Synthetic => Self::Synthetic,
+            Source::Replay => Self::Replay,
         }
     }
 }
 
-pub fn source_from_wire(source: wire::Source) -> Result<Source, ProtocolError> {
-    match source {
-        wire::Source::Camera => Ok(Source::Camera),
-        wire::Source::Synthetic => Ok(Source::Synthetic),
-        wire::Source::Replay => Ok(Source::Replay),
-        _ => Err(ProtocolError::UnknownUnion),
+impl From<wire::Source> for Source {
+    fn from(source: wire::Source) -> Self {
+        match source {
+            wire::Source::Camera => Self::Camera,
+            wire::Source::Synthetic => Self::Synthetic,
+            wire::Source::Replay => Self::Replay,
+        }
     }
+}
+
+pub fn source_from_wire(source: impl Into<wire::raw::Source>) -> Result<Source, ProtocolError> {
+    let source = wire::Source::try_from(source.into()).map_err(ProtocolError::UnknownEnum)?;
+    Ok(Source::from(source))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

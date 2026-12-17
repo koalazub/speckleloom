@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use native_stream_types::{SensorGeometry, SensorGeometryBounds, SensorGeometryError};
 use rerun::{Color, Image, RecordingStream, Scalars, SeriesLines, TextLog, datatypes::ColorModel};
 
 use super::super::{DeviceGeometry, NativeEvent};
@@ -10,7 +11,7 @@ const MAX_WIDTH: u32 = 160;
 const MAX_HEIGHT: u32 = 90;
 
 struct SpatialCells {
-    geometry: DeviceGeometry,
+    geometry: SensorGeometry,
     cell_size: u32,
     width: u32,
     height: u32,
@@ -21,19 +22,27 @@ struct SpatialCells {
 
 impl SpatialCells {
     fn new(geometry: DeviceGeometry) -> Result<Self, String> {
-        if geometry.width == 0 || geometry.height == 0 {
-            return Err("Recorded sensor geometry is empty.".into());
-        }
-        let cell_size = geometry
-            .width
+        let sensor = SensorGeometry::new_bounded(
+            geometry.width,
+            geometry.height,
+            SensorGeometryBounds::new(u32::MAX, u64::MAX),
+        )
+        .map_err(|error| match error {
+            SensorGeometryError::ZeroDimension { .. } => {
+                "Recorded sensor geometry is empty.".into()
+            }
+            other => format!("Recorded sensor geometry is invalid: {other}"),
+        })?;
+        let cell_size = sensor
+            .width()
             .div_ceil(MAX_WIDTH)
-            .max(geometry.height.div_ceil(MAX_HEIGHT))
+            .max(sensor.height().div_ceil(MAX_HEIGHT))
             .max(1);
-        let width = geometry.width.div_ceil(cell_size);
-        let height = geometry.height.div_ceil(cell_size);
+        let width = sensor.width().div_ceil(cell_size);
+        let height = sensor.height().div_ceil(cell_size);
         let cells = (width * height) as usize;
         Ok(Self {
-            geometry,
+            geometry: sensor,
             cell_size,
             width,
             height,
@@ -44,7 +53,7 @@ impl SpatialCells {
     }
 
     fn receive(&mut self, event: NativeEvent) -> Result<(), String> {
-        if u32::from(event.x) >= self.geometry.width || u32::from(event.y) >= self.geometry.height {
+        if !self.geometry.contains(event.x, event.y) {
             return Err("Event coordinates exceed the recorded sensor geometry.".into());
         }
         let index = (u32::from(event.y) / self.cell_size * self.width

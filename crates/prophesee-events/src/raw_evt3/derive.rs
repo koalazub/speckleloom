@@ -1498,7 +1498,7 @@ fn encode_device_attachment(header: &ContainerHeader) -> Result<Vec<u8>, Derivat
     let ready = wire::SessionReady::create(
         &mut builder,
         &wire::SessionReadyArgs {
-            source,
+            source: source.into(),
             device: Some(device),
             sensor_clock_us: 0,
         },

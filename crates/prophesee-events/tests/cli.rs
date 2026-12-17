@@ -474,7 +474,7 @@ fn device_attachment_bytes(width: u32, height: u32) -> Vec<u8> {
     let ready = prophesee_events::wire::SessionReady::create(
         &mut builder,
         &prophesee_events::wire::SessionReadyArgs {
-            source: prophesee_events::wire::Source::Synthetic,
+            source: prophesee_events::wire::Source::Synthetic.into(),
             device: Some(device),
             sensor_clock_us: 0,
         },

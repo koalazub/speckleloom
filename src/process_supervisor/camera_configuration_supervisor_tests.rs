@@ -3194,6 +3194,45 @@ fn wait_for_bench_failed(supervisor: &Supervisor) {
     }
 }
 
+fn install_test_bench_standby_proxied(
+    supervisor: &Supervisor,
+    instruments: native_instruments::BenchInstruments,
+    worker_updates: Receiver<native_instruments::BenchInstrumentsUpdate>,
+) -> (
+    Receiver<native_instruments::BenchInstrumentsUpdate>,
+    SyncSender<native_instruments::BenchInstrumentsUpdate>,
+) {
+    let (proxy_sender, proxy_receiver) = mpsc::sync_channel(32);
+    install_test_bench_standby(supervisor, instruments, proxy_receiver);
+    (worker_updates, proxy_sender)
+}
+
+fn wait_for_pumped_bench_setup_generation(
+    supervisor: &Supervisor,
+    worker_updates: &Receiver<native_instruments::BenchInstrumentsUpdate>,
+    proxy_sender: &SyncSender<native_instruments::BenchInstrumentsUpdate>,
+    minimum_generation: u64,
+) -> native_instruments::BenchInstrumentsUpdate {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let update = worker_updates
+            .recv_timeout(remaining)
+            .expect("bench worker update must arrive");
+        proxy_sender
+            .send(update)
+            .expect("bench proxy update channel must remain open");
+        let state = supervisor.pump_bench_state();
+        if state.setup_generation >= minimum_generation {
+            return state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bench setup generation {minimum_generation} was not observed"
+        );
+    }
+}
+
 fn wait_for_bench_setup_generation(
     supervisor: &Supervisor,
     minimum: u64,
@@ -4262,8 +4301,7 @@ fn wait_for_preparation_settled(supervisor: &Supervisor) -> RecordingPreparation
                 supervisor.bench_record_event(BenchEvent::UpdateObserved);
             }
         } else {
-            drop(receiver);
-            thread::sleep(Duration::from_millis(5));
+            panic!("bench updates receiver must be installed while preparation is active");
         }
     }
 }
@@ -5055,7 +5093,8 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
         )))),
         Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
     );
-    install_test_bench_standby(&harness.supervisor, instruments, updates);
+    let (worker_updates, proxy_sender) =
+        install_test_bench_standby_proxied(&harness.supervisor, instruments, updates);
     let preset = native_instruments::BenchPreset::default();
     let before = harness.supervisor.bench_state().updated_unix_ms;
     harness
@@ -5066,12 +5105,12 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
         native_instruments::BenchInstrumentTargets::Both
     );
     assert!(harness.supervisor.bench_auto_setup_enabled());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while harness.supervisor.pump_bench_state().setup_generation < 1 {
-        assert!(Instant::now() < deadline, "stage setup timed out");
-        thread::sleep(Duration::from_millis(5));
-    }
-    let state = harness.supervisor.bench_state();
+    let state = wait_for_pumped_bench_setup_generation(
+        &harness.supervisor,
+        &worker_updates,
+        &proxy_sender,
+        1,
+    );
     assert_ne!(state.updated_unix_ms, before);
     assert_eq!(
         state.applied_targets,
@@ -5085,6 +5124,7 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
         state.scope_setup,
         native_instruments::InstrumentSetupState::Staged { .. }
     ));
+    let setup_generation_before_off = state.setup_generation;
     let writes_before_off = wavegen_writes.lock().unwrap().len();
     harness
         .supervisor
@@ -5094,7 +5134,8 @@ fn set_bench_auto_setup_stages_selected_targets_and_never_disarms_when_turned_of
         native_instruments::BenchInstrumentTargets::None
     );
     assert!(!harness.supervisor.bench_auto_setup_enabled());
-    thread::sleep(Duration::from_millis(20));
+    let settled = harness.supervisor.pump_bench_state();
+    assert_eq!(settled.setup_generation, setup_generation_before_off);
     assert_eq!(wavegen_writes.lock().unwrap().len(), writes_before_off);
 }
 
@@ -5469,7 +5510,8 @@ fn pump_bench_state_advances_timestamp_after_worker_state_changes() {
         )))),
         Some(Box::new(StatefulScopeLink::new(Arc::clone(&scope_writes)))),
     );
-    install_test_bench_standby(&harness.supervisor, instruments, updates);
+    let (worker_updates, proxy_sender) =
+        install_test_bench_standby_proxied(&harness.supervisor, instruments, updates);
     let preset = native_instruments::BenchPreset::default();
     let before = harness.supervisor.bench_state();
     assert_eq!(before.updated_unix_ms, 0);
@@ -5477,15 +5519,13 @@ fn pump_bench_state_advances_timestamp_after_worker_state_changes() {
         .supervisor
         .set_bench_auto_setup(native_instruments::BenchInstrumentTargets::Both, preset);
     assert_eq!(harness.supervisor.bench_state().updated_unix_ms, 0);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let state = harness.supervisor.pump_bench_state();
-        if state.setup_generation >= 1 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "stage setup was not observed");
-        thread::sleep(Duration::from_millis(5));
-    }
+    let pumped = wait_for_pumped_bench_setup_generation(
+        &harness.supervisor,
+        &worker_updates,
+        &proxy_sender,
+        1,
+    );
+    assert!(pumped.setup_generation >= 1);
     let changed = harness.supervisor.bench_state();
     assert_ne!(changed.updated_unix_ms, before.updated_unix_ms);
     assert!(!wavegen_writes.lock().unwrap().is_empty() || !scope_writes.lock().unwrap().is_empty());

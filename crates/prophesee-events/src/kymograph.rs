@@ -1,4 +1,4 @@
-use native_stream_types::NativeEvent;
+use native_stream_types::{NativeEvent, SensorGeometry, SensorGeometryBounds, SensorGeometryError};
 use rerun::{Image, RecordingStream, TextLog};
 use std::mem::size_of;
 
@@ -20,13 +20,23 @@ pub(crate) struct KymographPlan {
 
 impl KymographPlan {
     pub(crate) fn new(duration_us: u64, width: u32, height: u32) -> Result<Self, String> {
-        let width =
-            usize::try_from(width).map_err(|_| "kymograph width exceeds usize".to_string())?;
-        let height =
-            usize::try_from(height).map_err(|_| "kymograph height exceeds usize".to_string())?;
-        if width == 0 || height == 0 {
-            return Err("kymograph geometry must be nonempty".into());
-        }
+        let sensor = SensorGeometry::new_bounded(
+            width,
+            height,
+            SensorGeometryBounds::new(u32::MAX, u64::MAX),
+        )
+        .map_err(|error| match error {
+            SensorGeometryError::ZeroDimension { .. } => {
+                "kymograph geometry must be nonempty".to_string()
+            }
+            other => other.to_string(),
+        })?;
+        let Ok(width) = usize::try_from(sensor.width()) else {
+            return Err("kymograph width exceeds usize".to_string());
+        };
+        let Ok(height) = usize::try_from(sensor.height()) else {
+            return Err("kymograph height exceeds usize".to_string());
+        };
         let bin_us = duration_us.div_ceil(MAX_TIME_BINS as u64).max(MIN_BIN_US);
         let time_bins = usize::try_from(duration_us.div_ceil(bin_us))
             .map_err(|_| "kymograph time-bin count overflows usize".to_string())?
