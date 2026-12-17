@@ -476,7 +476,7 @@ fn pending_configuration_failure_publish_latches_visible_output_failure() {
         }) => {
             assert_eq!(
                 category,
-                &crate::diagnostic_category::DiagnosticCategory::ConfigurationState
+                crate::diagnostic_category::DiagnosticCategory::ConfigurationState
             );
             assert!(message.contains("configuration submission"), "{message}");
             assert!(reason.contains("closed"), "{reason}");

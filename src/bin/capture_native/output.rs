@@ -616,7 +616,12 @@ pub(super) fn sha256_hex(packet: &[u8]) -> String {
     value
 }
 
-fn latch_report_failure(bus: &OutputBus, category: DiagnosticCategory, message: &str, reason: String) {
+fn latch_report_failure(
+    bus: &OutputBus,
+    category: DiagnosticCategory,
+    message: &str,
+    reason: String,
+) {
     bus.fail_output(OutputFailure::Report {
         category,
         message: message.chars().take(512).collect(),
@@ -650,12 +655,7 @@ pub(super) fn publish_configuration_state_or_report(
     if let Err(reason) =
         configuration_state_packet(state).and_then(|packet| bus.publish_critical(packet))
     {
-        latch_report_failure(
-            bus,
-            DiagnosticCategory::ConfigurationState,
-            message,
-            reason,
-        );
+        latch_report_failure(bus, DiagnosticCategory::ConfigurationState, message, reason);
     }
 }
 
