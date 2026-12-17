@@ -206,7 +206,11 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
     let expected_kinds = FAULT_KIND_NAMES.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(covered_kinds, expected_kinds);
     assert_eq!(
-        FAULT_KIND_NAMES.iter().copied().collect::<BTreeSet<_>>().len(),
+        FAULT_KIND_NAMES
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .len(),
         FAULT_KIND_NAMES.len()
     );
 }
@@ -222,7 +226,10 @@ fn replay_fault_matrix_covers_every_replay_fault_variant() {
             let plan = plan_with_fault(ScenarioId::ReplayWorker, spec);
             let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
             let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
-            let case = format!("replay fault {} ordinal {ordinal} seed {seed}", fault.name());
+            let case = format!(
+                "replay fault {} ordinal {ordinal} seed {seed}",
+                fault.name()
+            );
             assert_deterministic(&first, &second, &case);
             assert_eq!(
                 first.replay_command,

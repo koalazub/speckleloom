@@ -62,7 +62,10 @@ impl PiezoPhase {
             (&*self, &next),
             (Self::Absent, Self::Connecting { .. })
                 | (Self::Connecting { .. }, Self::Streaming { .. })
-                | (Self::Absent | Self::Connecting { .. } | Self::Streaming { .. }, Self::Failed { .. })
+                | (
+                    Self::Absent | Self::Connecting { .. } | Self::Streaming { .. },
+                    Self::Failed { .. }
+                )
                 | (_, Self::Absent)
                 | (Self::Failed { .. }, Self::Connecting { .. })
         );
@@ -70,7 +73,9 @@ impl PiezoPhase {
             *self = next;
             Ok(())
         } else {
-            Err(format!("invalid piezo phase transition from {self:?} to {next:?}"))
+            Err(format!(
+                "invalid piezo phase transition from {self:?} to {next:?}"
+            ))
         }
     }
 }
@@ -101,7 +106,10 @@ impl TickUnwrapper {
             self.offset = self.offset.saturating_add(TICKS_PERIOD_US);
         }
         self.previous = Some(ticks_us);
-        let output = self.offset.saturating_add(u64::from(ticks_us)).max(self.last_output);
+        let output = self
+            .offset
+            .saturating_add(u64::from(ticks_us))
+            .max(self.last_output);
         self.last_output = output;
         output
     }
@@ -284,9 +292,16 @@ impl PiezoMachine {
         self.failed.as_ref()
     }
 
-    pub fn connect(&mut self, port: impl Into<String>, now: MonoTime) -> Result<(), PiezoCoreError> {
+    pub fn connect(
+        &mut self,
+        port: impl Into<String>,
+        now: MonoTime,
+    ) -> Result<(), PiezoCoreError> {
         let port = port.into();
-        if let Err(error) = self.phase.transition(PiezoPhase::Connecting { port: port.clone() }) {
+        if let Err(error) = self
+            .phase
+            .transition(PiezoPhase::Connecting { port: port.clone() })
+        {
             let error = self.latch(&port, error);
             return Err(error);
         }
@@ -348,7 +363,8 @@ impl PiezoMachine {
                     return PiezoStep::failed(error);
                 }
                 if !self.handshake_written {
-                    if let Err(error) = link.write_all(b"\x03\x03\x04").and_then(|()| link.flush()) {
+                    if let Err(error) = link.write_all(b"\x03\x03\x04").and_then(|()| link.flush())
+                    {
                         let error = self.latch(
                             &port,
                             format!("cannot soft-reset piezo device {port}: {error}"),
@@ -582,7 +598,12 @@ mod tests {
         let mut machine = PiezoMachine::new();
         machine.connect("cu.test", clock.now()).unwrap();
         let _ = machine.poll(&mut link, &clock, 500);
-        assert_eq!(machine.phase(), &PiezoPhase::Streaming { port: "cu.test".into() });
+        assert_eq!(
+            machine.phase(),
+            &PiezoPhase::Streaming {
+                port: "cu.test".into()
+            }
+        );
         assert_eq!(link.writes, vec![b"\x03\x03\x04".to_vec(), b"s\n".to_vec()]);
         let _ = machine.poll(&mut link, &clock, 500);
         clock.0.set(BATCH_MAX_AGE.as_nanos() as u64);
@@ -598,7 +619,10 @@ mod tests {
         }
         machine.request_stop();
         let step = machine.poll(&mut link, &clock, 500);
-        assert!(matches!(step.output, PiezoStepOutput::Done(PiezoPhase::Absent)));
+        assert!(matches!(
+            step.output,
+            PiezoStepOutput::Done(PiezoPhase::Absent)
+        ));
         assert_eq!(link.writes.last().unwrap(), &b"\x03".to_vec());
     }
 

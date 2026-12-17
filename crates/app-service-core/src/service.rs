@@ -1,6 +1,6 @@
 use crate::bridge::{
-    BoundedCommandQueue, BridgeIntent, BridgeIntentError, BridgeQueuePolicy, MAX_BRIDGE_QUEUE_COMMANDS,
-    QueueRejection, VoiceIntent, bounded_display_transcript,
+    BoundedCommandQueue, BridgeIntent, BridgeIntentError, BridgeQueuePolicy,
+    MAX_BRIDGE_QUEUE_COMMANDS, QueueRejection, VoiceIntent, bounded_display_transcript,
 };
 use crate::command::{
     CommandRejection, CommandRequest, CommandSequence, CommandSource, ServiceCommand,
@@ -14,9 +14,9 @@ use crate::notification::{
     NoticeSeverity, NoticeSurface, NoticeTopic, NotificationCenter,
 };
 use crate::recording::{
-    ContextChange, ContextInvalidation, FrozenRecordingContext, InvalidationCause, PreparationError,
-    PreparationStep, PreparationTracker, RecordingDestination, RecordingError, RecordingPhase,
-    RecordingPolicy,
+    ContextChange, ContextInvalidation, FrozenRecordingContext, InvalidationCause,
+    PreparationError, PreparationStep, PreparationTracker, RecordingDestination, RecordingError,
+    RecordingPhase, RecordingPolicy,
 };
 use crate::settings::{Settings, SettingsCommand, SettingsError, SettingsPolicy};
 
@@ -557,9 +557,8 @@ impl AppService {
             self.preparation = PreparationTracker::new(self.requirements.preparation());
             self.recompute_hardware(&mut effects);
             if lifecycle.is_terminal()
-                && let Some(invalidation) = self
-                    .recording
-                    .observe_context(ContextChange::SessionEnded)
+                && let Some(invalidation) =
+                    self.recording.observe_context(ContextChange::SessionEnded)
             {
                 self.apply_invalidation(Some(invalidation), &mut effects);
             }
@@ -572,9 +571,7 @@ impl AppService {
         self.lifecycle = lifecycle;
         if lifecycle.is_terminal() {
             let had_recording_pending = self.recording.pending_sequence().is_some();
-            let invalidation = self
-                .recording
-                .observe_context(ContextChange::SessionEnded);
+            let invalidation = self.recording.observe_context(ContextChange::SessionEnded);
             self.apply_invalidation(invalidation, &mut effects);
             let had_pending = self.cancel_pending_slots();
             if had_recording_pending || had_pending {
@@ -653,9 +650,12 @@ impl AppService {
         };
         let mut effects = vec![ServiceEffect::SettingsChanged { revision }];
         self.requirements = self.settings.settings().hardware_requirements();
-        self.preparation.set_requirements(self.requirements.preparation());
+        self.preparation
+            .set_requirements(self.requirements.preparation());
         if self.recording.is_active() {
-            let invalidation = self.recording.observe_context(ContextChange::Settings(revision));
+            let invalidation = self
+                .recording
+                .observe_context(ContextChange::Settings(revision));
             self.apply_invalidation(invalidation, &mut effects);
         }
         self.recompute_hardware(&mut effects);
@@ -694,7 +694,9 @@ impl AppService {
         self.requirements = self.settings.settings().hardware_requirements();
         self.preparation = PreparationTracker::new(self.requirements.preparation());
         if self.recording.is_active() {
-            let invalidation = self.recording.observe_context(ContextChange::Settings(revision));
+            let invalidation = self
+                .recording
+                .observe_context(ContextChange::Settings(revision));
             self.apply_invalidation(invalidation, &mut effects);
         }
         self.recompute_hardware(&mut effects);
@@ -762,7 +764,10 @@ impl AppService {
             let phase = self.recording.phase().clone();
             match phase {
                 RecordingPhase::Starting { .. } => {
-                    match self.recording.reject_start(generation, sequence, reason.clone()) {
+                    match self
+                        .recording
+                        .reject_start(generation, sequence, reason.clone())
+                    {
                         Ok(_) => {
                             let mut effects = vec![ServiceEffect::CommandRejected {
                                 command: ServiceCommand::StartRecording,
@@ -778,7 +783,9 @@ impl AppService {
                             self.publish_effect(notice, NoticeSurface::Tray, &mut effects);
                             return ServiceResult::ok(effects);
                         }
-                        Err(error) => return ServiceResult::rejected(ServiceRejection::Recording(error)),
+                        Err(error) => {
+                            return ServiceResult::rejected(ServiceRejection::Recording(error));
+                        }
                     }
                 }
                 RecordingPhase::Stopping { .. } => {
@@ -798,7 +805,9 @@ impl AppService {
                             self.publish_effect(notice, NoticeSurface::Overlay, &mut effects);
                             return ServiceResult::ok(effects);
                         }
-                        Err(error) => return ServiceResult::rejected(ServiceRejection::Recording(error)),
+                        Err(error) => {
+                            return ServiceResult::rejected(ServiceRejection::Recording(error));
+                        }
                     }
                 }
                 other => {
@@ -813,12 +822,10 @@ impl AppService {
 
     fn unexpected_completion(&self, sequence: CommandSequence) -> ServiceResult {
         if sequence.raw() <= self.last_sequence {
-            ServiceResult::rejected(ServiceRejection::Command(
-                CommandRejection::StaleSequence {
-                    last: self.last_sequence,
-                    requested: sequence.raw(),
-                },
-            ))
+            ServiceResult::rejected(ServiceRejection::Command(CommandRejection::StaleSequence {
+                last: self.last_sequence,
+                requested: sequence.raw(),
+            }))
         } else {
             ServiceResult::rejected(ServiceRejection::UnknownCompletion { sequence })
         }
@@ -977,7 +984,10 @@ impl AppService {
                 NoticeSeverity::Warning,
                 command.topic(),
                 NoticeCode::CommandRejected,
-                format!("Command rejected: stale session generation {}.", generation.raw()),
+                format!(
+                    "Command rejected: stale session generation {}.",
+                    generation.raw()
+                ),
             )
             .with_detail(format!(
                 "requested generation {} does not match current generation {}",
@@ -1011,7 +1021,10 @@ impl AppService {
                 NoticeSeverity::Warning,
                 command.topic(),
                 NoticeCode::CommandRejected,
-                format!("Command rejected: worker session is {}.", self.lifecycle.name()),
+                format!(
+                    "Command rejected: worker session is {}.",
+                    self.lifecycle.name()
+                ),
             );
             return self.reject_with_notice(
                 ServiceRejection::Command(CommandRejection::SessionNotRunning {
@@ -1193,7 +1206,10 @@ impl AppService {
                     ServiceRejection::Command(CommandRejection::HardwareBlocked(domain)),
                     NoticeSeverity::Failure,
                     NoticeCode::HardwareBlocked,
-                    format!("Recording is blocked: {} hardware is missing.", domain.name()),
+                    format!(
+                        "Recording is blocked: {} hardware is missing.",
+                        domain.name()
+                    ),
                 ),
                 HardwareBlockReason::Ambiguous(domain) => (
                     ServiceRejection::Command(CommandRejection::HardwareAmbiguous(domain)),
@@ -1208,11 +1224,14 @@ impl AppService {
                     ServiceRejection::Command(CommandRejection::HardwareUnknown(domain)),
                     NoticeSeverity::Warning,
                     NoticeCode::HardwareBlocked,
-                    format!("Recording is blocked: {} hardware status is unknown.", domain.name()),
+                    format!(
+                        "Recording is blocked: {} hardware status is unknown.",
+                        domain.name()
+                    ),
                 ),
             };
-            let notice =
-                Notice::new(severity, NoticeTopic::Recording, code, message).with_detail(blocking.name());
+            let notice = Notice::new(severity, NoticeTopic::Recording, code, message)
+                .with_detail(blocking.name());
             return self.reject_with_notice(rejection, notice, NoticeSurface::Tray);
         }
         if !self.preparation.is_ready() {
@@ -1592,9 +1611,7 @@ impl AppService {
     fn preparation_failed(&mut self, step: PreparationStep, reason: String) -> ServiceResult {
         match self.preparation.fail(step, reason.clone()) {
             Ok(()) => {
-                let _ = self
-                    .recording
-                    .fail_preparation(step, reason.clone());
+                let _ = self.recording.fail_preparation(step, reason.clone());
                 let mut effects = vec![ServiceEffect::PreparationFailed { step }];
                 let notice = Notice::new(
                     NoticeSeverity::Failure,
@@ -1755,11 +1772,7 @@ mod tests {
         service
     }
 
-    fn typed_request(
-        service_sequence: u64,
-        generation: u64,
-        paused: bool,
-    ) -> ServiceInput {
+    fn typed_request(service_sequence: u64, generation: u64, paused: bool) -> ServiceInput {
         ServiceInput::AdmitCommand {
             request: CommandRequest::Preview {
                 sequence: CommandSequence::new(service_sequence),
@@ -1799,9 +1812,11 @@ mod tests {
         let busy = service.handle(typed_request(2, 7, false));
         assert_eq!(
             busy.rejection,
-            Some(ServiceRejection::Command(CommandRejection::AlreadyPending {
-                command: ServiceCommand::ResumePreview
-            }))
+            Some(ServiceRejection::Command(
+                CommandRejection::AlreadyPending {
+                    command: ServiceCommand::ResumePreview
+                }
+            ))
         );
         assert_eq!(service.state_view().last_sequence, 1);
         let settled = service.handle(ServiceInput::ConfirmCommand {
@@ -1809,10 +1824,12 @@ mod tests {
             sequence: CommandSequence::new(1),
         });
         assert!(settled.is_ok());
-        assert!(settled
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, ServiceEffect::CommandSettled { .. })));
+        assert!(
+            settled
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, ServiceEffect::CommandSettled { .. }))
+        );
         assert!(!service.state_view().preview_pending);
         let duplicate = service.handle(ServiceInput::ConfirmCommand {
             generation: SessionGeneration::new(7),
@@ -1840,15 +1857,19 @@ mod tests {
         let stale_generation = service.handle(typed_request(1, 6, true));
         assert_eq!(
             stale_generation.rejection,
-            Some(ServiceRejection::Command(CommandRejection::StaleGeneration {
-                current: SessionGeneration::new(7),
-                requested: SessionGeneration::new(6)
-            }))
+            Some(ServiceRejection::Command(
+                CommandRejection::StaleGeneration {
+                    current: SessionGeneration::new(7),
+                    requested: SessionGeneration::new(6)
+                }
+            ))
         );
         let zero_generation = service.handle(typed_request(1, 0, true));
         assert_eq!(
             zero_generation.rejection,
-            Some(ServiceRejection::Command(CommandRejection::InvalidGeneration))
+            Some(ServiceRejection::Command(
+                CommandRejection::InvalidGeneration
+            ))
         );
         let before = service.state_view();
         let stale_session = service.handle(ServiceInput::ObserveSession {
@@ -1873,9 +1894,11 @@ mod tests {
         let rejected = not_running.handle(typed_request(1, 3, false));
         assert_eq!(
             rejected.rejection,
-            Some(ServiceRejection::Command(CommandRejection::SessionNotRunning {
-                lifecycle: SessionLifecycle::Starting
-            }))
+            Some(ServiceRejection::Command(
+                CommandRejection::SessionNotRunning {
+                    lifecycle: SessionLifecycle::Starting
+                }
+            ))
         );
         assert!(service.handle(typed_request(1, 7, false)).is_ok());
         let stale_sequence = service.handle(typed_request(1, 7, true));
@@ -1905,10 +1928,12 @@ mod tests {
         });
         assert_eq!(
             stale_confirm.rejection,
-            Some(ServiceRejection::Command(CommandRejection::StaleGeneration {
-                current: SessionGeneration::new(7),
-                requested: SessionGeneration::new(6)
-            }))
+            Some(ServiceRejection::Command(
+                CommandRejection::StaleGeneration {
+                    current: SessionGeneration::new(7),
+                    requested: SessionGeneration::new(6)
+                }
+            ))
         );
         assert_eq!(service.recording().frozen_context(), Some(frozen));
         let confirmed = service.handle(ServiceInput::ConfirmCommand {
@@ -1939,11 +1964,13 @@ mod tests {
         });
         assert_eq!(
             second_stop.rejection,
-            Some(ServiceRejection::Recording(RecordingError::AlreadyPending {
-                phase: RecordingPhase::Stopping {
-                    destination: RecordingDestination::new("capture/trial").unwrap()
+            Some(ServiceRejection::Recording(
+                RecordingError::AlreadyPending {
+                    phase: RecordingPhase::Stopping {
+                        destination: RecordingDestination::new("capture/trial").unwrap()
+                    }
                 }
-            }))
+            ))
         );
         let rejected_stop = service.handle(ServiceInput::RejectCommand {
             generation: SessionGeneration::new(7),
@@ -1952,13 +1979,17 @@ mod tests {
         });
         assert!(rejected_stop.is_ok());
         assert!(service.recording().is_recording());
-        assert!(service.handle(ServiceInput::AdmitCommand {
-            request: CommandRequest::RecordingStop {
-                sequence: CommandSequence::new(3),
-                generation: SessionGeneration::new(7),
-                source: CommandSource::Ui,
-            },
-        }).is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::AdmitCommand {
+                    request: CommandRequest::RecordingStop {
+                        sequence: CommandSequence::new(3),
+                        generation: SessionGeneration::new(7),
+                        source: CommandSource::Ui,
+                    },
+                })
+                .is_ok()
+        );
         let invalidated = service.handle(ServiceInput::ObserveCalibration { revision: 2 });
         assert!(invalidated.is_ok());
         assert!(invalidated.effects.iter().any(|effect| matches!(
@@ -1972,10 +2003,12 @@ mod tests {
                 if *cause == InvalidationCause::CalibrationChanged
         ));
         assert_eq!(service.recording().frozen_context(), None);
-        assert!(invalidated
-            .effects
-            .iter()
-            .any(|effect| matches!(effect, ServiceEffect::NoticePublished { .. })));
+        assert!(
+            invalidated
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, ServiceEffect::NoticePublished { .. }))
+        );
         let stale_stop_confirm = service.handle(ServiceInput::ConfirmCommand {
             generation: SessionGeneration::new(7),
             sequence: CommandSequence::new(3),
@@ -1987,12 +2020,14 @@ mod tests {
     fn settings_change_while_recording_invalidates_context_and_revision_tracks() {
         let mut service = running_service(7);
         assert!(recording_start(&mut service, 7).is_ok());
-        assert!(service
-            .handle(ServiceInput::ConfirmCommand {
-                generation: SessionGeneration::new(7),
-                sequence: CommandSequence::new(1),
-            })
-            .is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::ConfirmCommand {
+                    generation: SessionGeneration::new(7),
+                    sequence: CommandSequence::new(1),
+                })
+                .is_ok()
+        );
         let before = service.state_view();
         let result = service.handle(ServiceInput::ApplySettings {
             commands: vec![
@@ -2000,7 +2035,10 @@ mod tests {
                 SettingsCommand::SetTheme(crate::settings::ThemeMode::Light),
             ],
         });
-        assert!(matches!(result.rejection, Some(ServiceRejection::Settings(_))));
+        assert!(matches!(
+            result.rejection,
+            Some(ServiceRejection::Settings(_))
+        ));
         assert_eq!(service.state_view(), before);
         let result = service.handle(ServiceInput::ApplySettings {
             commands: vec![
@@ -2024,7 +2062,9 @@ mod tests {
         let blocked = recording_start(&mut service, 7);
         assert_eq!(
             blocked.rejection,
-            Some(ServiceRejection::Command(CommandRejection::PreparationRequired))
+            Some(ServiceRejection::Command(
+                CommandRejection::PreparationRequired
+            ))
         );
     }
 
@@ -2053,9 +2093,9 @@ mod tests {
         let blocked = recording_start(&mut service, 7);
         assert_eq!(
             blocked.rejection,
-            Some(ServiceRejection::Command(CommandRejection::HardwareBlocked(
-                HardwareDomain::Camera
-            )))
+            Some(ServiceRejection::Command(
+                CommandRejection::HardwareBlocked(HardwareDomain::Camera)
+            ))
         );
         let ambiguous = HardwareObservation {
             camera: HardwarePresence::Ambiguous,
@@ -2072,9 +2112,9 @@ mod tests {
         let blocked = recording_start(&mut service, 7);
         assert_eq!(
             blocked.rejection,
-            Some(ServiceRejection::Command(CommandRejection::HardwareAmbiguous(
-                HardwareDomain::Camera
-            )))
+            Some(ServiceRejection::Command(
+                CommandRejection::HardwareAmbiguous(HardwareDomain::Camera)
+            ))
         );
         let unchanged = service.handle(ServiceInput::ObserveHardware {
             observation: ambiguous,
@@ -2092,15 +2132,17 @@ mod tests {
     #[test]
     fn preparation_requires_ordered_steps_and_failure_retry() {
         let mut service = running_service(7);
-        assert!(service
-            .handle(ServiceInput::ApplySettings {
-                commands: vec![
-                    SettingsCommand::SetAutoSetupBench(true),
-                    SettingsCommand::SetAutoSetupHotPixelCalibration(true),
-                    SettingsCommand::SetDarkenBenchDisplays(true),
-                ],
-            })
-            .is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::ApplySettings {
+                    commands: vec![
+                        SettingsCommand::SetAutoSetupBench(true),
+                        SettingsCommand::SetAutoSetupHotPixelCalibration(true),
+                        SettingsCommand::SetDarkenBenchDisplays(true),
+                    ],
+                })
+                .is_ok()
+        );
         let out_of_order = service.handle(ServiceInput::PreparationStep {
             step: crate::recording::PreparationStep::DarkenDisplays,
         });
@@ -2120,15 +2162,19 @@ mod tests {
         let blocked = recording_start(&mut service, 7);
         assert_eq!(
             blocked.rejection,
-            Some(ServiceRejection::Command(CommandRejection::PreparationFailed))
+            Some(ServiceRejection::Command(
+                CommandRejection::PreparationFailed
+            ))
         );
         let retry = service.handle(ServiceInput::PreparationRetry);
         assert!(retry.is_ok());
-        assert!(service
-            .handle(ServiceInput::PreparationStep {
-                step: crate::recording::PreparationStep::DarkenDisplays,
-            })
-            .is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::PreparationStep {
+                    step: crate::recording::PreparationStep::DarkenDisplays,
+                })
+                .is_ok()
+        );
         let last = service.handle(ServiceInput::PreparationStep {
             step: crate::recording::PreparationStep::ArmBench,
         });
@@ -2158,7 +2204,10 @@ mod tests {
             tool: "snapshot".into(),
             destination: None,
         });
-        assert_eq!(snapshot.effects, vec![ServiceEffect::BridgeSnapshotRequested]);
+        assert_eq!(
+            snapshot.effects,
+            vec![ServiceEffect::BridgeSnapshotRequested]
+        );
         let malformed = service.handle(ServiceInput::BridgeToolCall {
             tool: "unknown_tool".into(),
             destination: None,
@@ -2200,13 +2249,20 @@ mod tests {
         assert_eq!(service.state_view().bridge_queue_len, 1);
         let closed = service.handle(ServiceInput::BridgeClosed);
         assert!(closed.is_ok());
-        assert!(closed.effects.contains(&ServiceEffect::BridgeClosed { dropped: 1 }));
+        assert!(
+            closed
+                .effects
+                .contains(&ServiceEffect::BridgeClosed { dropped: 1 })
+        );
         assert!(service.state_view().bridge_closed);
         let after_close = service.handle(ServiceInput::BridgeToolCall {
             tool: "snapshot".into(),
             destination: None,
         });
-        assert_eq!(after_close.effects, vec![ServiceEffect::BridgeSnapshotRequested]);
+        assert_eq!(
+            after_close.effects,
+            vec![ServiceEffect::BridgeSnapshotRequested]
+        );
         let rejected = service.handle(ServiceInput::BridgeToolCall {
             tool: "start_rerun_stream".into(),
             destination: None,
@@ -2256,11 +2312,13 @@ mod tests {
                 ..
             } if destination.as_str() == "recordings"
         )));
-        assert!(service
-            .handle(ServiceInput::ApplySettings {
-                commands: vec![SettingsCommand::SetVoiceCommands(false)],
-            })
-            .is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::ApplySettings {
+                    commands: vec![SettingsCommand::SetVoiceCommands(false)],
+                })
+                .is_ok()
+        );
         let disabled = service.handle(ServiceInput::VoiceTranscript {
             transcript: "stop recording".into(),
         });
@@ -2282,9 +2340,7 @@ mod tests {
         });
         assert!(first.is_ok());
         let id = match &first.effects[0] {
-            ServiceEffect::NoticePublished {
-                id, placement, ..
-            } => {
+            ServiceEffect::NoticePublished { id, placement, .. } => {
                 assert_eq!(*placement, NoticePlacement::Overlay);
                 *id
             }
@@ -2300,7 +2356,10 @@ mod tests {
             .with_detail("devices 1 and 2"),
             surface: NoticeSurface::Diagnostics,
         });
-        assert_eq!(second.effects, vec![ServiceEffect::NoticeDeduplicated { id }]);
+        assert_eq!(
+            second.effects,
+            vec![ServiceEffect::NoticeDeduplicated { id }]
+        );
         let record = service.notices().record(id).unwrap();
         assert_eq!(record.severity, NoticeSeverity::Failure);
         assert_eq!(record.placement, NoticePlacement::SideTray);
@@ -2316,12 +2375,12 @@ mod tests {
             ),
             surface: NoticeSurface::Toolbar,
         });
-        assert!(matches!(
-            empty.rejection,
-            Some(ServiceRejection::Notice(_))
-        ));
+        assert!(matches!(empty.rejection, Some(ServiceRejection::Notice(_))));
         let dismissed = service.handle(ServiceInput::DismissNotice { id });
-        assert_eq!(dismissed.effects, vec![ServiceEffect::NoticeDismissed { id }]);
+        assert_eq!(
+            dismissed.effects,
+            vec![ServiceEffect::NoticeDismissed { id }]
+        );
         let missing = service.handle(ServiceInput::DismissNotice { id });
         assert_eq!(missing.rejection, Some(ServiceRejection::NoticeMissing(id)));
     }
@@ -2346,7 +2405,11 @@ mod tests {
         let stale_calibration = service.handle(ServiceInput::ObserveCalibration { revision: 1 });
         let current_calibration = service.state_view().calibration_revision;
         assert!(stale_calibration.rejection.is_none() || current_calibration == 1);
-        assert!(service.handle(ServiceInput::ObserveCalibration { revision: 3 }).is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::ObserveCalibration { revision: 3 })
+                .is_ok()
+        );
         let stale = service.handle(ServiceInput::ObserveCalibration { revision: 2 });
         assert_eq!(
             stale.rejection,

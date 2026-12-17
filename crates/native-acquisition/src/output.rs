@@ -99,7 +99,10 @@ impl DiagnosticsCoalescerCore {
                     pending.due_at = now;
                 }
             }
-            DiagnosticsSchedule::InFlight { generation, pending } => {
+            DiagnosticsSchedule::InFlight {
+                generation,
+                pending,
+            } => {
                 let generation = *generation;
                 match pending {
                     Some(pending) => {
@@ -151,8 +154,10 @@ impl DiagnosticsCoalescerCore {
     }
 
     pub fn complete(&mut self, now: MonoTime, ticket: DiagnosticsTicket) {
-        let DiagnosticsSchedule::InFlight { generation, pending } =
-            std::mem::replace(&mut self.schedule, DiagnosticsSchedule::Idle)
+        let DiagnosticsSchedule::InFlight {
+            generation,
+            pending,
+        } = std::mem::replace(&mut self.schedule, DiagnosticsSchedule::Idle)
         else {
             return;
         };
@@ -224,7 +229,9 @@ impl DiagnosticsCoalescerCore {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OutputFailure {
-    Write { detail: String },
+    Write {
+        detail: String,
+    },
     Report {
         category: FailureCategory,
         message: String,
@@ -347,8 +354,7 @@ impl OutputBusCore {
             let packet = capture_protocol_core::encode_session_error(category.as_str(), &bounded)
                 .map_err(|error| error.to_string())?;
             self.recording_failure = FailurePublication::Pending(packet);
-            self.diagnostics
-                .request(now, DiagnosticsPriority::Forced);
+            self.diagnostics.request(now, DiagnosticsPriority::Forced);
         }
         Ok(())
     }
@@ -437,7 +443,8 @@ impl OutputBusCore {
     }
 
     pub fn write_deadline(&self, initial: MonoTime) -> MonoTime {
-        self.drain_deadline.map_or(initial, |deadline| initial.min(deadline))
+        self.drain_deadline
+            .map_or(initial, |deadline| initial.min(deadline))
     }
 
     pub fn next_item(&mut self, now: MonoTime) -> Option<OutputItem> {
@@ -487,8 +494,13 @@ mod tests {
         let start = MonoTime::ZERO;
         coalescer.request(start, DiagnosticsPriority::Coalesced);
         assert!(coalescer.take(start).is_none());
-        coalescer.request(start + std::time::Duration::from_millis(20), DiagnosticsPriority::Forced);
-        let ticket = coalescer.take(start + std::time::Duration::from_millis(20)).unwrap();
+        coalescer.request(
+            start + std::time::Duration::from_millis(20),
+            DiagnosticsPriority::Forced,
+        );
+        let ticket = coalescer
+            .take(start + std::time::Duration::from_millis(20))
+            .unwrap();
         assert!(ticket.forced);
         assert_eq!(coalescer.counters().coalesced, 1);
         coalescer.complete(start + std::time::Duration::from_millis(20), ticket);
@@ -507,7 +519,10 @@ mod tests {
             "rerun stopped",
             MonoTime::ZERO,
         );
-        assert!(matches!(bus.output_failure(), Some(OutputFailure::Report { .. })));
+        assert!(matches!(
+            bus.output_failure(),
+            Some(OutputFailure::Report { .. })
+        ));
         assert_eq!(bus.lifecycle(), crate::queue::QueueLifecycle::Closed);
         let mut bus = OutputBusCore::default();
         bus.publish_frame(vec![2]);

@@ -2,9 +2,7 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use native_stream_types::{
-    NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch,
-};
+use native_stream_types::{NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch};
 
 use crate::ports::{CapturedBatch, RecordingStorageHandle};
 use crate::recording::RecordEpoch;
@@ -82,8 +80,7 @@ impl RecordingQueueEntry {
         storage: RecordingStorageHandle,
     ) -> Self {
         let path = path.into();
-        let configuration_bytes =
-            recorder_start_retained_bytes(&path, configuration);
+        let configuration_bytes = recorder_start_retained_bytes(&path, configuration);
         Self::Start {
             path,
             configuration_bytes,
@@ -117,7 +114,8 @@ impl RecordingQueueEntry {
     pub fn configuration_bytes(&self) -> usize {
         match self {
             Self::Start {
-                configuration_bytes, ..
+                configuration_bytes,
+                ..
             } => *configuration_bytes,
             _ => 0,
         }
@@ -620,7 +618,12 @@ impl RecordingQueueCore {
         let batch_total = self
             .items
             .iter()
-            .filter(|entry| matches!(entry, RecordingQueueEntry::Batch(_) | RecordingQueueEntry::Piezo(_)))
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    RecordingQueueEntry::Batch(_) | RecordingQueueEntry::Piezo(_)
+                )
+            })
             .map(RecordingQueueEntry::payload_bytes)
             .sum::<usize>();
         if batch_total != self.queued_bytes {
@@ -682,23 +685,16 @@ pub fn recorder_start_retained_bytes(
                         .saturating_add(item.2.capacity())
                 }),
         )
-        .saturating_add(
-            configuration
-                .metadata
-                .iter()
-                .fold(0usize, |bytes, item| {
-                    bytes
-                        .saturating_add(item.0.capacity())
-                        .saturating_add(item.1.capacity())
-                }),
-        )
+        .saturating_add(configuration.metadata.iter().fold(0usize, |bytes, item| {
+            bytes
+                .saturating_add(item.0.capacity())
+                .saturating_add(item.1.capacity())
+        }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        QueueLifecycle, RecordingQueueCore, RecordingQueueEntry, RecordingQueueLimits,
-    };
+    use super::{QueueLifecycle, RecordingQueueCore, RecordingQueueEntry, RecordingQueueLimits};
     use native_stream_types::{NativeEvent, PiezoBatch, PiezoSample};
     use std::sync::Arc;
 
@@ -757,7 +753,10 @@ mod tests {
         let expected = item.retained_bytes() + super::RECORDING_BATCH_HANDOFF_OVERHEAD;
         queue.push_batch(item).unwrap();
         assert_eq!(queue.queued_bytes(), expected);
-        assert_eq!(retained_bytes_for_batch(&batch(4)), batch(4).retained_bytes());
+        assert_eq!(
+            retained_bytes_for_batch(&batch(4)),
+            batch(4).retained_bytes()
+        );
         queue.verify_invariants().unwrap();
         let entry = queue.pop().unwrap();
         assert_eq!(entry.payload_bytes(), expected);

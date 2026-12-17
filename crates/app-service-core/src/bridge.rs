@@ -102,7 +102,10 @@ pub fn normalize_transcript(transcript: &str) -> String {
 }
 
 pub fn bounded_display_transcript(transcript: &str) -> String {
-    transcript.chars().take(DISPLAY_TRANSCRIPT_MAX_CHARS).collect()
+    transcript
+        .chars()
+        .take(DISPLAY_TRANSCRIPT_MAX_CHARS)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,7 +361,11 @@ mod tests {
             (VoiceIntent::StopRerunStream, "stop rerun stream"),
         ];
         for (intent, phrase) in expected {
-            assert_eq!(VoiceIntent::from_transcript(phrase), Some(intent), "{phrase}");
+            assert_eq!(
+                VoiceIntent::from_transcript(phrase),
+                Some(intent),
+                "{phrase}"
+            );
         }
         assert_eq!(
             VoiceIntent::from_transcript("  START   RECORDING!  "),
@@ -388,7 +395,11 @@ mod tests {
             "begin playback",
             "capture capture start recording",
         ] {
-            assert_eq!(VoiceIntent::from_transcript(transcript), None, "{transcript}");
+            assert_eq!(
+                VoiceIntent::from_transcript(transcript),
+                None,
+                "{transcript}"
+            );
         }
         assert_eq!(
             normalize_transcript("  Capture,   START\tTHE  Recording!! "),
@@ -427,7 +438,8 @@ mod tests {
             BridgeIntent::parse_tool_call("start_recording", None),
             Ok(expected)
         );
-        let destination = BridgeIntent::parse_tool_call("start_recording", Some(" trial/a ")).unwrap();
+        let destination =
+            BridgeIntent::parse_tool_call("start_recording", Some(" trial/a ")).unwrap();
         assert_eq!(
             destination,
             BridgeIntent::Command {
@@ -456,7 +468,10 @@ mod tests {
             Err(BridgeIntentError::InvalidDestination)
         );
         assert_eq!(BridgeIntentError::UnknownTool.name(), "unknown_tool");
-        assert_ne!(BridgeIntentError::UnknownTool.code(), BridgeIntentError::UnexpectedDestination.code());
+        assert_ne!(
+            BridgeIntentError::UnknownTool.code(),
+            BridgeIntentError::UnexpectedDestination.code()
+        );
     }
 
     #[test]
@@ -464,8 +479,14 @@ mod tests {
         let policy = BridgeQueuePolicy::new(2);
         assert_eq!(policy.capacity(), 2);
         assert_eq!(policy.admission(0, false), QueueDecision::Accept);
-        assert_eq!(policy.admission(2, false), QueueDecision::Reject(QueueRejection::Full));
-        assert_eq!(policy.admission(0, true), QueueDecision::Reject(QueueRejection::Closed));
+        assert_eq!(
+            policy.admission(2, false),
+            QueueDecision::Reject(QueueRejection::Full)
+        );
+        assert_eq!(
+            policy.admission(0, true),
+            QueueDecision::Reject(QueueRejection::Closed)
+        );
         assert_eq!(QueueRejection::Full.message(), "command queue full");
         assert_eq!(QueueRejection::Closed.message(), "bridge unavailable");
         assert_eq!(BridgeQueuePolicy::new(0).capacity(), 1);

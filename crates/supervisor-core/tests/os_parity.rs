@@ -4,8 +4,8 @@ use std::process::Command;
 
 use capture_protocol::{CommonMessage, Source};
 use supervisor_core::{
-    ExitStatus, FrameDecoder, Pid, ProcessEvent, ProcessPhase, ProcessTable, WakeSet,
-    SupervisorWake,
+    ExitStatus, FrameDecoder, Pid, ProcessEvent, ProcessPhase, ProcessTable, SupervisorWake,
+    WakeSet,
 };
 
 #[test]
@@ -56,7 +56,10 @@ fn real_process_exit_matches_typed_process_table_transitions() {
     assert!(raw_status.success());
     let mut table = ProcessTable::new();
     let tracked = table.spawn(1).unwrap();
-    assert_eq!(table.transition(tracked, ProcessEvent::Exec), Ok(ProcessPhase::Running));
+    assert_eq!(
+        table.transition(tracked, ProcessEvent::Exec),
+        Ok(ProcessPhase::Running)
+    );
     assert!(pid.0 > 0);
     assert_eq!(
         table.transition(tracked, ProcessEvent::Exit(status)),

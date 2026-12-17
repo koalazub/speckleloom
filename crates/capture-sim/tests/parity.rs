@@ -9,21 +9,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use capture_sim::{
     AppendOpen, ArtifactViolation, ClipLimits, ClipMode, ClipRequest, FinalizationErrorKind,
-    MCAP_MAGIC, McapChannel, McapRecording, OutputHash, PiezoSample, PiezoSpoolWriter, RECORDING_MARKER_CONTENT,
-    RawEvt3Recording, RrdOpen, RunOutcome, ScenarioId, ScenarioPlan, SettingsDocument,
-    SettingsStore, SimSeed, SourceIdentity, StorageError, StorageLimits, Vfs, VfsPath,
-    clip_temporary_path, crc32, encode_mcap_artifact, encode_mcap_footer, encode_mcap_header,
-    encode_mcap_record, encode_piezo_batch, encode_raw_block_record, encode_raw_completion_record,
-    encode_raw_header, encode_replay_index, encode_rrd_artifact, export_clip,
-    piezo_spool_path, read_piezo_spool, recording_marker_paths, run_scenario, settings_temp_path,
-    validate_mcap_artifact, validate_mcap_path, validate_piezo_payload, validate_raw_evidence,
-    validate_raw_path, validate_replay_index, validate_replay_index_path, validate_rrd_artifact,
-    validate_rrd_path, write_replay_index, write_rrd_artifact,
+    MCAP_MAGIC, McapChannel, McapRecording, OutputHash, PiezoSample, PiezoSpoolWriter,
+    RECORDING_MARKER_CONTENT, RawEvt3Recording, RrdOpen, RunOutcome, ScenarioId, ScenarioPlan,
+    SettingsDocument, SettingsStore, SimSeed, SourceIdentity, StorageError, StorageLimits, Vfs,
+    VfsPath, clip_temporary_path, crc32, encode_mcap_artifact, encode_mcap_footer,
+    encode_mcap_header, encode_mcap_record, encode_piezo_batch, encode_raw_block_record,
+    encode_raw_completion_record, encode_raw_header, encode_replay_index, encode_rrd_artifact,
+    export_clip, piezo_spool_path, read_piezo_spool, recording_marker_paths, run_scenario,
+    settings_temp_path, validate_mcap_artifact, validate_mcap_path, validate_piezo_payload,
+    validate_raw_evidence, validate_raw_path, validate_replay_index, validate_replay_index_path,
+    validate_rrd_artifact, validate_rrd_path, write_replay_index, write_rrd_artifact,
 };
 use native_replay::replay_protocol::{self as protocol};
 use native_stream_types::{
-    PiezoBatch, PiezoSample as ProductionPiezoSample, decode_piezo_batch, encode_piezo_batch as encode_production_piezo_batch,
-    mcap_contract,
+    PiezoBatch, PiezoSample as ProductionPiezoSample, decode_piezo_batch,
+    encode_piezo_batch as encode_production_piezo_batch, mcap_contract,
 };
 use sha2::{Digest, Sha256};
 
@@ -67,7 +67,11 @@ struct ParityDrift {
     detail: String,
 }
 
-fn check_parity_bytes(field: &'static str, simulated: &[u8], real: &[u8]) -> Result<(), ParityDrift> {
+fn check_parity_bytes(
+    field: &'static str,
+    simulated: &[u8],
+    real: &[u8],
+) -> Result<(), ParityDrift> {
     if simulated == real {
         return Ok(());
     }
@@ -123,7 +127,13 @@ fn p(input: &str) -> VfsPath {
 }
 
 fn fresh_vfs() -> Vfs {
-    Vfs::new(StorageLimits::new(8 * 1024 * 1024, 4 * 1024 * 1024, 256, 64)).unwrap()
+    Vfs::new(StorageLimits::new(
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+        256,
+        64,
+    ))
+    .unwrap()
 }
 
 fn vfs_write_durable(vfs: &mut Vfs, path: &VfsPath, bytes: &[u8]) {
@@ -243,7 +253,10 @@ fn mcap_channels_artifacts_and_recording_match_production_contract_and_real_file
     assert_eq!(summary.records, records.len() as u64);
     assert_eq!(
         summary.payload_bytes,
-        records.iter().map(|(_, _, payload)| payload.len() as u64).sum::<u64>()
+        records
+            .iter()
+            .map(|(_, _, payload)| payload.len() as u64)
+            .sum::<u64>()
     );
     assert_eq!(summary.file_bytes, artifact.len() as u64);
 
@@ -286,7 +299,10 @@ fn mcap_channels_artifacts_and_recording_match_production_contract_and_real_file
     assert_eq!(receipt.records, records.len() as u64);
     assert_eq!(
         receipt.payload_bytes,
-        records.iter().map(|(_, _, payload)| payload.len() as u64).sum::<u64>()
+        records
+            .iter()
+            .map(|(_, _, payload)| payload.len() as u64)
+            .sum::<u64>()
     );
     let virtual_recording = vfs.file_bytes(&recording_path).unwrap().to_vec();
     let tree = TempTree::new("mcap-recording");
@@ -307,7 +323,11 @@ fn mcap_channels_artifacts_and_recording_match_production_contract_and_real_file
     );
     let real_summary = validate_mcap_artifact(&real_recording).unwrap();
     assert_eq!(
-        check_parity_u64("mcap_recording.records", receipt.records, real_summary.records),
+        check_parity_u64(
+            "mcap_recording.records",
+            receipt.records,
+            real_summary.records
+        ),
         Ok(())
     );
     assert_eq!(
@@ -326,7 +346,10 @@ fn typed_storage_error_parity_for_missing_and_colliding_paths() {
     let mut vfs = fresh_vfs();
     let missing = p("missing.mcap");
     let missing_error = validate_mcap_path(&vfs, &missing).unwrap_err();
-    assert!(matches!(missing_error.kind, FinalizationErrorKind::StorageFailure));
+    assert!(matches!(
+        missing_error.kind,
+        FinalizationErrorKind::StorageFailure
+    ));
     assert!(matches!(
         &missing_error.cause,
         Some(StorageError::NotFound { .. })
@@ -344,7 +367,10 @@ fn typed_storage_error_parity_for_missing_and_colliding_paths() {
     let mcap_error = McapRecording::create(&mut vfs, &mcap_path)
         .err()
         .expect("existing destination");
-    assert!(matches!(mcap_error.kind, FinalizationErrorKind::DestinationExists));
+    assert!(matches!(
+        mcap_error.kind,
+        FinalizationErrorKind::DestinationExists
+    ));
     assert_eq!(vfs.file_bytes(&mcap_path).unwrap(), mcap_bytes.as_slice());
     let real_mcap_path = tree.resolve(&mcap_path);
     real_write_new_file(&real_mcap_path, &mcap_bytes).unwrap();
@@ -361,7 +387,10 @@ fn typed_storage_error_parity_for_missing_and_colliding_paths() {
     vfs_write_durable(&mut vfs, &rrd_path, &rrd_bytes);
     let rrd_error =
         write_rrd_artifact(&mut vfs, &rrd_path, b"other", RrdOpen::CreateNew).unwrap_err();
-    assert!(matches!(rrd_error.kind, FinalizationErrorKind::DestinationExists));
+    assert!(matches!(
+        rrd_error.kind,
+        FinalizationErrorKind::DestinationExists
+    ));
     assert_eq!(vfs.file_bytes(&rrd_path).unwrap(), rrd_bytes.as_slice());
     let real_rrd_path = tree.resolve(&rrd_path);
     real_write_new_file(&real_rrd_path, &rrd_bytes).unwrap();
@@ -415,19 +444,25 @@ fn raw_evt3_recording_parity_preserves_blocks_counts_and_completion_bytes() {
     let tree = TempTree::new("raw-evt3");
     let real_path = tree.resolve(&raw_path);
     let mut real_bytes = encode_raw_header(1_000, [0x5a; 16], 1_280, 720);
-    real_bytes
-        .extend_from_slice(&encode_raw_block_record(0, 2_000, 500, blocks[0]).unwrap());
-    real_bytes
-        .extend_from_slice(&encode_raw_block_record(1, 2_001, 600, blocks[1]).unwrap());
+    real_bytes.extend_from_slice(&encode_raw_block_record(0, 2_000, 500, blocks[0]).unwrap());
+    real_bytes.extend_from_slice(&encode_raw_block_record(1, 2_001, 600, blocks[1]).unwrap());
     real_bytes.extend_from_slice(&encode_raw_completion_record(2, 6, 3_000, payload_crc));
     real_write_new_file(&real_path, &real_bytes).unwrap();
     let disk_bytes = fs::read(&real_path).unwrap();
     assert_eq!(
-        check_parity_bytes("raw_evt3.header_prefix", &virtual_bytes[..36], &disk_bytes[..36]),
+        check_parity_bytes(
+            "raw_evt3.header_prefix",
+            &virtual_bytes[..36],
+            &disk_bytes[..36]
+        ),
         Ok(())
     );
     assert_eq!(
-        check_parity_bytes("raw_evt3.records_and_completion", &virtual_bytes[64..], &disk_bytes[64..]),
+        check_parity_bytes(
+            "raw_evt3.records_and_completion",
+            &virtual_bytes[64..],
+            &disk_bytes[64..]
+        ),
         Ok(())
     );
     assert_eq!(
@@ -442,7 +477,10 @@ fn raw_evt3_recording_parity_preserves_blocks_counts_and_completion_bytes() {
     assert_eq!(real_summary, summary);
     assert_eq!(receipt.marker.block_count, real_summary.blocks);
     assert_eq!(receipt.marker.payload_bytes, real_summary.payload_bytes);
-    assert_eq!(receipt.marker.completed_unix_ns, real_summary.completed_unix_ns);
+    assert_eq!(
+        receipt.marker.completed_unix_ns,
+        real_summary.completed_unix_ns
+    );
     assert_eq!(receipt.marker.payload_crc32, real_summary.payload_crc32);
     vfs.verify_invariants().unwrap();
 }
@@ -759,7 +797,10 @@ fn clip_export_parity_with_real_temp_hardlink_publication_and_collision() {
         |_| Ok(()),
     )
     .unwrap_err();
-    assert!(matches!(error.kind, FinalizationErrorKind::DestinationExists));
+    assert!(matches!(
+        error.kind,
+        FinalizationErrorKind::DestinationExists
+    ));
     assert_eq!(vfs.file_bytes(&existing).unwrap(), b"known-good");
     assert!(vfs.symlink_metadata(&temp_existing).is_err());
 
@@ -784,8 +825,7 @@ fn replay_index_identity_and_source_mutation_parity_with_real_files() {
     let source = p("idx/source.mcap");
     vfs_write_durable(&mut vfs, &source, &source_bytes);
     let output = p("idx/source.idx");
-    let receipt =
-        write_replay_index(&mut vfs, &source, &output, payload, |_| Ok(())).unwrap();
+    let receipt = write_replay_index(&mut vfs, &source, &output, payload, |_| Ok(())).unwrap();
     let virtual_index = vfs.file_bytes(&output).unwrap().to_vec();
     let summary = validate_replay_index_path(&vfs, &output).unwrap();
     assert_eq!(summary.payload_len, payload.len() as u64);
@@ -821,12 +861,8 @@ fn replay_index_identity_and_source_mutation_parity_with_real_files() {
     let mutated_source = p("idx/mutated.mcap");
     vfs_write_durable(&mut vfs, &mutated_source, &source_bytes);
     let mutated_output = p("idx/mutated.idx");
-    let mutation_error = write_replay_index(
-        &mut vfs,
-        &mutated_source,
-        &mutated_output,
-        payload,
-        |vfs| {
+    let mutation_error =
+        write_replay_index(&mut vfs, &mutated_source, &mutated_output, payload, |vfs| {
             let handle = vfs
                 .open_append_file(&mutated_source, AppendOpen::Existing)
                 .unwrap();
@@ -835,9 +871,8 @@ fn replay_index_identity_and_source_mutation_parity_with_real_files() {
             vfs.sync_file(handle).unwrap();
             vfs.close(handle).unwrap();
             Ok(())
-        },
-    )
-    .unwrap_err();
+        })
+        .unwrap_err();
     assert!(matches!(
         mutation_error.kind,
         FinalizationErrorKind::SourceChanged { .. }

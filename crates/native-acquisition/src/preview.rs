@@ -155,7 +155,10 @@ pub fn preview_transition_legal(from: PreviewLifecycleState, to: PreviewLifecycl
         (from, to),
         (
             PreviewLifecycleState::Idle,
-            PreviewLifecycleState::Idle | PreviewLifecycleState::Live | PreviewLifecycleState::Paused | PreviewLifecycleState::Failed
+            PreviewLifecycleState::Idle
+                | PreviewLifecycleState::Live
+                | PreviewLifecycleState::Paused
+                | PreviewLifecycleState::Failed
         ) | (
             PreviewLifecycleState::Live,
             PreviewLifecycleState::Live
@@ -617,7 +620,11 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
         })
     }
 
-    pub fn submit_batch(&mut self, batch: Arc<CapturedBatch>, now: MonoTime) -> PreviewSubmitOutcome {
+    pub fn submit_batch(
+        &mut self,
+        batch: Arc<CapturedBatch>,
+        now: MonoTime,
+    ) -> PreviewSubmitOutcome {
         let Some(settings) = self.state.settings().cloned() else {
             return PreviewSubmitOutcome::SkippedFailed;
         };
@@ -683,14 +690,14 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
         if let Some(work) = self.slot.take() {
             let changed = Some(work.settings.generation) != self.worker_generation;
             if changed {
-                let controller = match AutomaticDisplayController::new(work.settings.visualization())
-                {
-                    Ok(controller) => controller,
-                    Err(error) => {
-                        let failure = PreviewFailure::new(PreviewFailureKind::Settings, error);
-                        return self.fail_and_return(failure);
-                    }
-                };
+                let controller =
+                    match AutomaticDisplayController::new(work.settings.visualization()) {
+                        Ok(controller) => controller,
+                        Err(error) => {
+                            let failure = PreviewFailure::new(PreviewFailureKind::Settings, error);
+                            return self.fail_and_return(failure);
+                        }
+                    };
                 if let Err(failure) = self
                     .renderer
                     .configure(self.geometry, work.settings.accumulation_ms)
@@ -710,8 +717,7 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
                 self.dirty = false;
                 self.worker_generation = Some(work.settings.generation);
                 self.display_controller = Some(controller);
-                self.cadence
-                    .set_target_fps(work.settings.target_fps, now);
+                self.cadence.set_target_fps(work.settings.target_fps, now);
                 self.stats.accumulation_ms = applied.accumulation_ms;
                 self.stats.display_policy = Some(applied);
                 if work.settings.paused {
@@ -860,7 +866,9 @@ impl<R: PreviewRenderer> PreviewPipeline<R> {
         let generation = self
             .state
             .settings()
-            .map_or(self.stats.applied_generation, |settings| settings.generation);
+            .map_or(self.stats.applied_generation, |settings| {
+                settings.generation
+            });
         self.state = PreviewState::Failed {
             generation,
             failure: failure.clone(),
@@ -911,12 +919,14 @@ fn validate_frame(frame: &FrameImage, sensor: SensorGeometry) -> Result<(), Prev
             format!("preview frame geometry is invalid: {error}"),
         )
     })?;
-    geometry.validate_pixels(frame.pixels.len()).map_err(|error| {
-        PreviewFailure::new(
-            PreviewFailureKind::Frame,
-            format!("preview frame pixel count is invalid: {error}"),
-        )
-    })?;
+    geometry
+        .validate_pixels(frame.pixels.len())
+        .map_err(|error| {
+            PreviewFailure::new(
+                PreviewFailureKind::Frame,
+                format!("preview frame pixel count is invalid: {error}"),
+            )
+        })?;
     capture_protocol_core::validate_frame_pixels(&frame.pixels).map_err(|error| {
         PreviewFailure::new(
             PreviewFailureKind::Frame,

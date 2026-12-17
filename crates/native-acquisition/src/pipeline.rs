@@ -9,12 +9,12 @@ use crate::hot_pixel::HotPixelRuntime;
 use crate::ports::CapturedBatch;
 use crate::preview::{PreviewSettings, ReplaceLatestSlot, RetainedBytes};
 use crate::queue::RecordingQueueCore;
-use crate::recording::channel::{
-    ChannelHealth, ChannelId, ChannelRegistry, ChannelHealthState,
-};
+use crate::recording::channel::{ChannelHealth, ChannelHealthState, ChannelId, ChannelRegistry};
 use crate::recording::ledger::LosslessLedger;
-use crate::recording::mcap::{DerivedMcapPhase, DerivedOutputFailure, DerivedMcapStats};
-use crate::recording::raw::{RawFinalizeFailure, RawFinalizeFailureKind, RawTrialPhase, RawTrialState};
+use crate::recording::mcap::{DerivedMcapPhase, DerivedMcapStats, DerivedOutputFailure};
+use crate::recording::raw::{
+    RawFinalizeFailure, RawFinalizeFailureKind, RawTrialPhase, RawTrialState,
+};
 use crate::recording::{
     RecordEpoch, RecordingLifecycle, RecordingRuntimeCore, RecordingStartFailure,
     RecordingStartFailureKind, RecordingStats, validate_recording_destination,
@@ -165,7 +165,9 @@ impl RerunActor {
         if self.lifecycle != RerunLifecycle::Connected {
             return;
         }
-        self.sampled_events = self.sampled_events.saturating_add(batch.events.len() as u64);
+        self.sampled_events = self
+            .sampled_events
+            .saturating_add(batch.events.len() as u64);
         match self.batches.publish(batch) {
             Ok(Some(_)) => {
                 self.skipped_batches = self.skipped_batches.saturating_add(1);
@@ -209,13 +211,11 @@ impl RerunActor {
 
     fn refresh_queue_bytes(&mut self) {
         let counts = self.batches.counters();
-        self.queue_bytes = counts
-            .pending_bytes
-            .saturating_add(
-                self.piezo_pending
-                    .as_ref()
-                    .map_or(0, |batch| batch.retained_bytes()),
-            );
+        self.queue_bytes = counts.pending_bytes.saturating_add(
+            self.piezo_pending
+                .as_ref()
+                .map_or(0, |batch| batch.retained_bytes()),
+        );
     }
 }
 
@@ -263,16 +263,9 @@ pub enum BatchRouting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PiezoDrainOutcome {
     Ignored,
-    RawQueued {
-        epoch: RecordEpoch,
-        samples: u64,
-    },
-    DerivedQueued {
-        samples: u64,
-    },
-    RawQueueOverflow {
-        epoch: RecordEpoch,
-    },
+    RawQueued { epoch: RecordEpoch, samples: u64 },
+    DerivedQueued { samples: u64 },
+    RawQueueOverflow { epoch: RecordEpoch },
     DerivedQueueOverflow,
 }
 
@@ -426,8 +419,10 @@ impl AcquisitionCore {
             path: Some(recording_path.to_owned()),
             ..DerivedMcapStats::default()
         };
-        self.channels.reset_for_new_recording(ChannelId::RawEvidence);
-        self.channels.reset_for_new_recording(ChannelId::DerivedMcap);
+        self.channels
+            .reset_for_new_recording(ChannelId::RawEvidence);
+        self.channels
+            .reset_for_new_recording(ChannelId::DerivedMcap);
         self.channels.reset_for_new_recording(ChannelId::PiezoSpool);
         self.ledger.begin_trial(epoch);
         Ok(epoch)
@@ -443,11 +438,8 @@ impl AcquisitionCore {
     }
 
     pub fn note_preview_failure(&mut self, message: impl Into<String>) {
-        self.channels.latch_failure(
-            ChannelId::Preview,
-            FailureCategory::PreviewUpdate,
-            message,
-        );
+        self.channels
+            .latch_failure(ChannelId::Preview, FailureCategory::PreviewUpdate, message);
     }
 
     pub fn note_rerun_failure(&mut self, message: impl Into<String>) {
@@ -461,11 +453,8 @@ impl AcquisitionCore {
     }
 
     pub fn note_piezo_failure(&mut self, message: impl Into<String>) {
-        self.channels.latch_failure(
-            ChannelId::PiezoInput,
-            FailureCategory::Piezo,
-            message,
-        );
+        self.channels
+            .latch_failure(ChannelId::PiezoInput, FailureCategory::Piezo, message);
     }
 
     pub fn record_raw_block_admitted(&mut self, epoch: RecordEpoch, bytes: u64) {
@@ -488,12 +477,7 @@ impl AcquisitionCore {
         }
         self.runtime.deactivate_request();
         if complete && failure.is_none() {
-            let path = self
-                .stats
-                .raw
-                .path()
-                .map(str::to_owned)
-                .unwrap_or_default();
+            let path = self.stats.raw.path().map(str::to_owned).unwrap_or_default();
             self.stats.raw = RawTrialState::Complete {
                 path,
                 bytes_written,
@@ -737,9 +721,9 @@ mod tests {
     use crate::hot_pixel::HotPixelRuntime;
     use crate::ports::CapturedBatch;
     use crate::preview::PreviewSettings;
-    use crate::recording::mcap::DerivedOutputFailureKind;
-    use crate::recording::mcap::DerivedOutputFailure;
     use crate::recording::channel::ChannelId;
+    use crate::recording::mcap::DerivedOutputFailure;
+    use crate::recording::mcap::DerivedOutputFailureKind;
     use crate::time::MonoTime;
     use native_stream_types::{
         EVK4_HOT_PIXEL_PROFILE, NativeEvent, NativeTrigger, PiezoBatch, PiezoSample,
@@ -769,32 +753,51 @@ mod tests {
 
     #[test]
     fn route_batch_is_lossless_and_derived_failure_keeps_raw_active() {
-        let runtime = HotPixelRuntime::new(
-            capture_protocol_core::HotPixelProfileState::Active(EVK4_HOT_PIXEL_PROFILE),
-        )
+        let runtime = HotPixelRuntime::new(capture_protocol_core::HotPixelProfileState::Active(
+            EVK4_HOT_PIXEL_PROFILE,
+        ))
         .unwrap();
         let mut core = AcquisitionCore::new(runtime, PreviewSettings::default());
-        let epoch = core.begin_raw_recording("trial.mcap", "trial.evt3").unwrap();
-        core.queue.push_control(crate::queue::RecordingQueueEntry::Start {
-            path: "trial.mcap".into(),
-            configuration_bytes: 0,
-            storage: crate::ports::RecordingStorageHandle::new(1),
-        }).unwrap();
+        let epoch = core
+            .begin_raw_recording("trial.mcap", "trial.evt3")
+            .unwrap();
+        core.queue
+            .push_control(crate::queue::RecordingQueueEntry::Start {
+                path: "trial.mcap".into(),
+                configuration_bytes: 0,
+                storage: crate::ports::RecordingStorageHandle::new(1),
+            })
+            .unwrap();
         let _ = core.queue.pop();
         core.queue.complete_start_operation(true);
         let routed = core.route_batch(batch(100, 4), Some(epoch), MonoTime::ZERO);
-        assert!(matches!(routed, BatchRouting::Accepted { queued_for_recording: true, .. }));
+        assert!(matches!(
+            routed,
+            BatchRouting::Accepted {
+                queued_for_recording: true,
+                ..
+            }
+        ));
         assert_eq!(core.counters().total_events, 4);
-        assert_eq!(core.stats().raw.phase(), crate::recording::raw::RawTrialPhase::Active);
+        assert_eq!(
+            core.stats().raw.phase(),
+            crate::recording::raw::RawTrialPhase::Active
+        );
         core.note_derived_failure(DerivedOutputFailure::new(
             DerivedOutputFailureKind::AdmissionOverflow,
             "derived overflow",
         ));
         assert!(core.any_channel_failed(ChannelId::DerivedMcap));
         assert!(!core.any_channel_failed(ChannelId::RawEvidence));
-        assert_eq!(core.stats().raw.phase(), crate::recording::raw::RawTrialPhase::Active);
+        assert_eq!(
+            core.stats().raw.phase(),
+            crate::recording::raw::RawTrialPhase::Active
+        );
         let regression = core.route_batch(batch(50, 1), Some(epoch), MonoTime::ZERO);
-        assert!(matches!(regression, BatchRouting::RejectedClockRegression { .. }));
+        assert!(matches!(
+            regression,
+            BatchRouting::RejectedClockRegression { .. }
+        ));
         let piezo = Arc::new(PiezoBatch {
             samples: vec![PiezoSample {
                 device_us: 100,
@@ -809,8 +812,14 @@ mod tests {
         assert!(core.queue().raw_piezo_queued_bytes() > 0);
         core.complete_raw_recording(epoch, true, 1, 1, 32, None, MonoTime::ZERO);
         core.complete_derived_recording(epoch, 4, 1, 1, 128, None);
-        assert_eq!(core.stats().raw.phase(), crate::recording::raw::RawTrialPhase::Complete);
-        assert_eq!(core.stats().derived.phase, crate::recording::mcap::DerivedMcapPhase::Complete);
+        assert_eq!(
+            core.stats().raw.phase(),
+            crate::recording::raw::RawTrialPhase::Complete
+        );
+        assert_eq!(
+            core.stats().derived.phase,
+            crate::recording::mcap::DerivedMcapPhase::Complete
+        );
         let summary = core.ledger().verify_trial(epoch).unwrap();
         assert_eq!(summary.events_admitted, 4);
         assert_eq!(summary.triggers_admitted, 1);

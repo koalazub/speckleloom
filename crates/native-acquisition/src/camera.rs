@@ -25,7 +25,10 @@ pub struct CameraCatalog {
 }
 
 impl CameraCatalog {
-    pub fn new(provider: impl Into<String>, supported: Vec<(CameraModelId, CameraCapabilities)>) -> Self {
+    pub fn new(
+        provider: impl Into<String>,
+        supported: Vec<(CameraModelId, CameraCapabilities)>,
+    ) -> Self {
         Self {
             provider: provider.into(),
             supported,
@@ -138,8 +141,13 @@ pub enum CameraReconcileTrigger {
 pub enum CameraProbeOutcome {
     Enumerated(Vec<EnumeratedCamera>),
     EnumerationFailed(CameraDiscoveryError),
-    OpenSucceeded { identity: CameraIdentity },
-    OpenFailed { identity: CameraIdentity, failure: CameraOpenFailure },
+    OpenSucceeded {
+        identity: CameraIdentity,
+    },
+    OpenFailed {
+        identity: CameraIdentity,
+        failure: CameraOpenFailure,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,11 +345,7 @@ impl CameraReconciler {
         self.next_generation = self.next_generation.saturating_add(1);
         let generation = ReconcileGeneration::from_sequence(self.next_generation);
         if self.pending_probe.is_some() {
-            if let CameraConnection::Open {
-                identity,
-                ..
-            } = self.connection.clone()
-            {
+            if let CameraConnection::Open { identity, .. } = self.connection.clone() {
                 self.connection = CameraConnection::Discovering { generation };
                 return CameraReconcileAction::CloseCurrent {
                     reason: format!("topology changed for {identity}"),
@@ -397,11 +401,16 @@ impl CameraReconciler {
                             identity: identity.clone(),
                             attempt: 1,
                         };
-                        CameraReconcileAction::Open { generation, identity }
+                        CameraReconcileAction::Open {
+                            generation,
+                            identity,
+                        }
                     }
                     _ => {
-                        let candidates: Vec<CameraIdentity> =
-                            supported.iter().map(|device| device.identity(provider)).collect();
+                        let candidates: Vec<CameraIdentity> = supported
+                            .iter()
+                            .map(|device| device.identity(provider))
+                            .collect();
                         self.connection = CameraConnection::Ambiguous {
                             generation,
                             candidates: candidates.clone(),
@@ -414,9 +423,7 @@ impl CameraReconciler {
                 }
             }
             CameraProbeOutcome::OpenSucceeded { identity } => {
-                let generation = self
-                    .pending_probe
-                    .unwrap_or(generation);
+                let generation = self.pending_probe.unwrap_or(generation);
                 let _ = generation;
                 let current = match &self.connection {
                     CameraConnection::Opening { generation, .. } => *generation,
@@ -445,7 +452,8 @@ impl CameraReconciler {
                     let retry_at = now.saturating_add_duration(std::time::Duration::from_nanos(
                         self.retry_backoff_ns,
                     ));
-                    self.retry_backoff_ns = self.retry_backoff_ns.saturating_mul(2).min(8_000_000_000);
+                    self.retry_backoff_ns =
+                        self.retry_backoff_ns.saturating_mul(2).min(8_000_000_000);
                     self.connection = CameraConnection::RetryWait {
                         generation,
                         identity: identity.clone(),
@@ -528,7 +536,12 @@ impl CameraSessionCore {
         self.state = CameraSessionState::Opening { serial };
     }
 
-    pub fn open_succeeded(&mut self, info: native_stream_types::NativeDeviceInfo, model: CameraModelId, generation: u64) {
+    pub fn open_succeeded(
+        &mut self,
+        info: native_stream_types::NativeDeviceInfo,
+        model: CameraModelId,
+        generation: u64,
+    ) {
         let serial = info.serial.clone();
         self.state = CameraSessionState::Open {
             info,
@@ -554,9 +567,8 @@ impl CameraSessionCore {
 
     pub fn model(&self) -> Option<&CameraModelId> {
         match &self.state {
-            CameraSessionState::Open { model, .. } | CameraSessionState::Reopening { model, .. } => {
-                Some(model)
-            }
+            CameraSessionState::Open { model, .. }
+            | CameraSessionState::Reopening { model, .. } => Some(model),
             _ => None,
         }
     }
@@ -731,7 +743,10 @@ pub enum CameraConfigurationDecision {
     PendingCallOutstanding,
     TransportRequiresReopen,
     InvalidVisualization(String),
-    Rejected { category: FailureCategory, message: String },
+    Rejected {
+        category: FailureCategory,
+        message: String,
+    },
     Unchanged,
     BeginReopen,
     BeginSensorApply,
@@ -770,12 +785,10 @@ impl CameraConfigurationRuntime {
 
     pub fn recording_requires_reopen(&self) -> bool {
         self.quarantined
-            || self
-                .state()
-                .is_some_and(|state| {
-                    state.apply_status == wire::ApplyStatus::DriverCallReturned
-                        || state.applied.as_ref() != Some(&state.requested)
-                })
+            || self.state().is_some_and(|state| {
+                state.apply_status == wire::ApplyStatus::DriverCallReturned
+                    || state.applied.as_ref() != Some(&state.requested)
+            })
     }
 
     pub fn apply_request(
@@ -824,8 +837,8 @@ impl CameraConfigurationRuntime {
             };
         }
         if sensor_changed || reconnect {
-            let reason = record_start_block_reason(recording_requested, recording_phase)
-                .or_else(|| {
+            let reason =
+                record_start_block_reason(recording_requested, recording_phase).or_else(|| {
                     if pending_recording_control {
                         Some("recording control operations are pending")
                     } else {
@@ -845,11 +858,8 @@ impl CameraConfigurationRuntime {
                     Ok(capabilities) => capabilities,
                     Err(error) => {
                         let message = error.to_string();
-                        self.current.replace(rejected_state(
-                            request,
-                            &previous,
-                            message.clone(),
-                        ));
+                        self.current
+                            .replace(rejected_state(request, &previous, message.clone()));
                         return CameraConfigurationDecision::Rejected {
                             category: FailureCategory::CameraConfiguration,
                             message,
@@ -917,7 +927,9 @@ impl CameraConfigurationRuntime {
                 let Some(pending) = self.pending_sensor.pending() else {
                     return Ok(Some(CameraConfigurationDecision::Rejected {
                         category: FailureCategory::ConfigurationOrphanCompletion,
-                        message: "native camera returned a configuration ticket with no request owner".into(),
+                        message:
+                            "native camera returned a configuration ticket with no request owner"
+                                .into(),
                     }));
                 };
                 let matches = pending.ticket == submission.ticket
@@ -933,12 +945,17 @@ impl CameraConfigurationRuntime {
                 let Some(pending) = self.pending_sensor.take_pending() else {
                     return Ok(Some(CameraConfigurationDecision::Rejected {
                         category: FailureCategory::ConfigurationOrphanCompletion,
-                        message: "native camera returned a configuration ticket with no request owner".into(),
+                        message:
+                            "native camera returned a configuration ticket with no request owner"
+                                .into(),
                     }));
                 };
                 let response = match submission.status {
                     CameraConfigurationCallStatus::DriverCallReturned => {
-                        crate::config::driver_call_returned_state(pending.requested, &pending.previous)
+                        crate::config::driver_call_returned_state(
+                            pending.requested,
+                            &pending.previous,
+                        )
                     }
                     CameraConfigurationCallStatus::NotificationLost => {
                         self.quarantined = true;
@@ -957,11 +974,17 @@ impl CameraConfigurationRuntime {
         }
     }
 
-    pub fn reconcile_display(&mut self, applied_generation: u64, applied: Option<&VisualizationSettings>, error: Option<&str>) -> bool {
+    pub fn reconcile_display(
+        &mut self,
+        applied_generation: u64,
+        applied: Option<&VisualizationSettings>,
+        error: Option<&str>,
+    ) -> bool {
         let DisplayCall::Pending(pending) = &self.pending_display else {
             return false;
         };
-        let is_applied = applied_generation >= pending.generation && applied == Some(&pending.requested.visualization);
+        let is_applied = applied_generation >= pending.generation
+            && applied == Some(&pending.requested.visualization);
         if error.is_none() && !is_applied {
             return false;
         }
@@ -999,7 +1022,9 @@ pub fn record_start_block_reason(
     phase: wire::RecordingPhase,
 ) -> Option<&'static str> {
     if recording_freezes_sensor_configuration(recording_requested, phase) {
-        Some("trial-sensitive camera controls are locked while recording is starting, active, flushing or failed")
+        Some(
+            "trial-sensitive camera controls are locked while recording is starting, active, flushing or failed",
+        )
     } else {
         None
     }
@@ -1121,7 +1146,10 @@ mod tests {
             MonoTime::from_nanoseconds(1),
             "prophesee",
         );
-        assert!(matches!(action, CameraReconcileAction::RetryScheduled { .. }));
+        assert!(matches!(
+            action,
+            CameraReconcileAction::RetryScheduled { .. }
+        ));
         assert!(CameraFailureClass::Busy.is_retryable());
         let action = reconciler.complete_probe(
             generation,
@@ -1135,13 +1163,20 @@ mod tests {
     #[test]
     fn configuration_runtime_rejects_stale_generation_and_fences_tickets() {
         let mut runtime = CameraConfigurationRuntime::new();
-        let state = initial_state_from_sensor(&DeviceSensorConfiguration::default(), 7, 50, 120).unwrap();
+        let state =
+            initial_state_from_sensor(&DeviceSensorConfiguration::default(), 7, 50, 120).unwrap();
         runtime.replace(state.clone());
         let mut stale = state.clone();
         stale.request_id = 2;
         stale.session_generation = 6;
         assert_eq!(
-            runtime.apply_request(stale, false, false, capture_protocol_core::wire::RecordingPhase::Idle, false),
+            runtime.apply_request(
+                stale,
+                false,
+                false,
+                capture_protocol_core::wire::RecordingPhase::Idle,
+                false
+            ),
             CameraConfigurationDecision::StaleGeneration
         );
         assert!(runtime.begin_sensor_call(CameraConfigurationTicket::new(7, 2)));

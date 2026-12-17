@@ -1,10 +1,10 @@
 use std::fmt;
 
+use capture_protocol_core::configuration::{self, NATIVE_DRIVER_PROFILE};
 pub use capture_protocol_core::configuration::{
     BiasField, ConfigurationState, DeviceSensorConfiguration, RecordingState, RingConfiguration,
     SensorMaskField, TransportOptions, VisualizationSettings,
 };
-use capture_protocol_core::configuration::{self, NATIVE_DRIVER_PROFILE};
 use capture_protocol_core::wire;
 
 use crate::display_policy::DisplayPolicy;
@@ -109,10 +109,7 @@ pub fn session_generation_from_nanoseconds(unix_ns: u64) -> u64 {
     unix_ns.max(1)
 }
 
-pub fn next_session_generation(
-    previous: u64,
-    now_unix_ns: u64,
-) -> Result<u64, ConfigurationError> {
+pub fn next_session_generation(previous: u64, now_unix_ns: u64) -> Result<u64, ConfigurationError> {
     let minimum = previous
         .checked_add(1)
         .ok_or(ConfigurationError::SessionGenerationExhausted)?;
@@ -376,11 +373,12 @@ pub fn unchanged_sensor_state(
 mod tests {
     use super::{
         ConfigurationError, DeviceSensorConfiguration, configuration, driver_call_returned_state,
-        failed_state, initial_state_from_sensor, native_transport_options,
-        next_session_generation, pending_state, rejected_state, unchanged_sensor_state,
-        validate_visualization_settings,
+        failed_state, initial_state_from_sensor, native_transport_options, next_session_generation,
+        pending_state, rejected_state, unchanged_sensor_state, validate_visualization_settings,
     };
-    use capture_protocol_core::configuration::{ConfigurationState, RateLimiter, VisualizationSettings};
+    use capture_protocol_core::configuration::{
+        ConfigurationState, RateLimiter, VisualizationSettings,
+    };
     use capture_protocol_core::wire;
 
     fn baseline_state() -> ConfigurationState {
@@ -442,7 +440,10 @@ mod tests {
         assert_eq!(returned.acknowledged_request_id, 1);
         assert_eq!(returned.applied, previous.applied);
         assert_eq!(
-            configuration::encode_configuration_state(&returned).unwrap().len() > 0,
+            configuration::encode_configuration_state(&returned)
+                .unwrap()
+                .len()
+                > 0,
             true
         );
         let decoded = capture_protocol_core::configuration::decode_configuration_state(

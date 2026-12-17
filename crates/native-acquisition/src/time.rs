@@ -108,12 +108,12 @@ mod tests {
             Duration::ZERO
         );
         assert_eq!(
-            MonoTime::from_nanoseconds(100).saturating_duration_since(MonoTime::from_nanoseconds(40)),
+            MonoTime::from_nanoseconds(100)
+                .saturating_duration_since(MonoTime::from_nanoseconds(40)),
             Duration::from_nanos(60)
         );
         assert_eq!(
-            MonoDuration::from_nanoseconds(u64::MAX)
-                .checked_add(MonoDuration::from_nanoseconds(1)),
+            MonoDuration::from_nanoseconds(u64::MAX).checked_add(MonoDuration::from_nanoseconds(1)),
             None
         );
         assert_eq!(

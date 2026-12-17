@@ -79,7 +79,11 @@ pub mod channel {
             }
         }
 
-        pub fn failed(category: FailureCategory, message: impl Into<String>, generation: u64) -> Self {
+        pub fn failed(
+            category: FailureCategory,
+            message: impl Into<String>,
+            generation: u64,
+        ) -> Self {
             Self {
                 state: ChannelHealthState::Failed,
                 failure: Some(FailureRecord {
@@ -115,9 +119,7 @@ pub mod channel {
         }
 
         pub fn health(&self, channel: ChannelId) -> &ChannelHealth {
-            self.channels
-                .get(&channel)
-                .unwrap_or(&EMPTY_HEALTH)
+            self.channels.get(&channel).unwrap_or(&EMPTY_HEALTH)
         }
 
         pub fn is_failed(&self, channel: ChannelId) -> bool {
@@ -244,12 +246,12 @@ pub mod ledger {
 
         pub fn begin_trial(&mut self, epoch: RecordEpoch) {
             self.current_epoch = Some(epoch);
-            self.trials.entry(epoch.sequence()).or_insert_with(|| {
-                TrialLedger {
+            self.trials
+                .entry(epoch.sequence())
+                .or_insert_with(|| TrialLedger {
                     epoch: Some(epoch),
                     ..TrialLedger::default()
-                }
-            });
+                });
         }
 
         pub fn end_trial(&mut self) {
@@ -321,9 +323,15 @@ pub mod ledger {
         }
 
         pub fn verify_trial(&self, epoch: RecordEpoch) -> Result<LedgerSummary, LedgerViolation> {
-            let trial = self.trials.get(&epoch.sequence()).ok_or(LedgerViolation::MissingAdmittedData)?;
+            let trial = self
+                .trials
+                .get(&epoch.sequence())
+                .ok_or(LedgerViolation::MissingAdmittedData)?;
             let summary = trial.summary;
-            if trial.raw_complete && summary.raw_blocks_admitted != 0 && summary.events_admitted == 0 {
+            if trial.raw_complete
+                && summary.raw_blocks_admitted != 0
+                && summary.events_admitted == 0
+            {
                 return Err(LedgerViolation::MissingAdmittedData);
             }
             if trial.mcap_complete {
@@ -644,9 +652,9 @@ pub mod raw {
         pub fn path(&self) -> Option<&str> {
             match self {
                 Self::Absent => None,
-                Self::Active { path } | Self::Complete { path, .. } | Self::Incomplete { path, .. } => {
-                    Some(path)
-                }
+                Self::Active { path }
+                | Self::Complete { path, .. }
+                | Self::Incomplete { path, .. } => Some(path),
             }
         }
 
@@ -662,9 +670,12 @@ pub mod raw {
         pub fn blocks_admitted(&self) -> u64 {
             match self {
                 Self::Absent | Self::Active { .. } => 0,
-                Self::Complete { blocks_admitted, .. } | Self::Incomplete { blocks_admitted, .. } => {
-                    *blocks_admitted
+                Self::Complete {
+                    blocks_admitted, ..
                 }
+                | Self::Incomplete {
+                    blocks_admitted, ..
+                } => *blocks_admitted,
             }
         }
 
@@ -820,16 +831,28 @@ pub fn recording_lifecycle_transition_legal(
         (RecordingLifecycle::Idle, RecordingLifecycle::Idle)
             | (RecordingLifecycle::Idle, RecordingLifecycle::Starting)
             | (RecordingLifecycle::Starting, RecordingLifecycle::Recording)
-            | (RecordingLifecycle::Starting, RecordingLifecycle::Failed { .. })
+            | (
+                RecordingLifecycle::Starting,
+                RecordingLifecycle::Failed { .. }
+            )
             | (RecordingLifecycle::Recording, RecordingLifecycle::Recording)
             | (RecordingLifecycle::Recording, RecordingLifecycle::Flushing)
-            | (RecordingLifecycle::Recording, RecordingLifecycle::Failed { .. })
+            | (
+                RecordingLifecycle::Recording,
+                RecordingLifecycle::Failed { .. }
+            )
             | (RecordingLifecycle::Flushing, RecordingLifecycle::Completed)
-            | (RecordingLifecycle::Flushing, RecordingLifecycle::Failed { .. })
+            | (
+                RecordingLifecycle::Flushing,
+                RecordingLifecycle::Failed { .. }
+            )
             | (RecordingLifecycle::Completed, RecordingLifecycle::Idle)
             | (RecordingLifecycle::Completed, RecordingLifecycle::Starting)
             | (RecordingLifecycle::Failed { .. }, RecordingLifecycle::Idle)
-            | (RecordingLifecycle::Failed { .. }, RecordingLifecycle::Starting)
+            | (
+                RecordingLifecycle::Failed { .. },
+                RecordingLifecycle::Starting
+            )
     )
 }
 
@@ -1152,7 +1175,10 @@ pub fn recording_start_configuration(
     }
     let mut metadata = Vec::new();
     if let Some(state) = state {
-        metadata.push(("recording.session_generation".into(), state.session_generation.to_string()));
+        metadata.push((
+            "recording.session_generation".into(),
+            state.session_generation.to_string(),
+        ));
         metadata.push(("recording.request_id".into(), state.request_id.to_string()));
     }
     let mut attachments = Vec::new();
@@ -1184,10 +1210,7 @@ pub fn recording_start_configuration(
     })
 }
 
-pub fn recording_requires_reopen(
-    state: Option<&ConfigurationState>,
-    pending_sensor: bool,
-) -> bool {
+pub fn recording_requires_reopen(state: Option<&ConfigurationState>, pending_sensor: bool) -> bool {
     pending_sensor
         || state.is_some_and(|state| {
             state.apply_status == wire::ApplyStatus::DriverCallReturned
@@ -1198,9 +1221,9 @@ pub fn recording_requires_reopen(
 #[cfg(test)]
 mod tests {
     use super::{
-        RecordEpoch, RecordingLifecycle, RecordingRuntimeCore, RecordingStats,
-        RecordingStartFailure, RecordingStartFailureKind, RawSlotState,
-        recording_lifecycle_transition_legal, validate_recording_destination,
+        RawSlotState, RecordEpoch, RecordingLifecycle, RecordingRuntimeCore, RecordingStartFailure,
+        RecordingStartFailureKind, RecordingStats, recording_lifecycle_transition_legal,
+        validate_recording_destination,
     };
     use crate::recording::channel::{ChannelHealthState, ChannelId, ChannelRegistry};
     use crate::recording::ledger::LosslessLedger;
@@ -1233,13 +1256,24 @@ mod tests {
             },
             ..RecordingStats::default()
         };
-        assert_eq!(stats.phase(), capture_protocol_core::wire::RecordingPhase::Completed);
+        assert_eq!(
+            stats.phase(),
+            capture_protocol_core::wire::RecordingPhase::Completed
+        );
         stats.derived.phase = DerivedMcapPhase::LiveUnavailable;
         stats.derived.failure = Some(DerivedOutputFailure::finish("mcap failed"));
         assert_eq!(stats.raw.phase(), RawTrialPhase::Complete);
-        assert_eq!(stats.raw.outcome(), capture_protocol_core::wire::RecordingOutcome::Completed);
-        assert_eq!(stats.phase(), capture_protocol_core::wire::RecordingPhase::Flushing);
-        stats.derived.derivation_failed(DerivedOutputFailure::recovery("unavailable"));
+        assert_eq!(
+            stats.raw.outcome(),
+            capture_protocol_core::wire::RecordingOutcome::Completed
+        );
+        assert_eq!(
+            stats.phase(),
+            capture_protocol_core::wire::RecordingPhase::Flushing
+        );
+        stats
+            .derived
+            .derivation_failed(DerivedOutputFailure::recovery("unavailable"));
         assert_eq!(stats.lifecycle(), RecordingLifecycle::Completed);
         assert!(recording_lifecycle_transition_legal(
             RecordingLifecycle::Idle,

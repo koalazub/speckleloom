@@ -2,10 +2,10 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
+use capture_protocol_core::configuration::DeviceSensorConfiguration;
 use native_stream_types::{
     NativeDriverHealth, NativeEvent, NativeTrigger, PiezoBatch, SensorGeometry,
 };
-use capture_protocol_core::configuration::DeviceSensorConfiguration;
 
 use crate::category::FailureCategory;
 use crate::time::HostTime;
@@ -73,7 +73,11 @@ impl fmt::Display for CameraIdentity {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.selector {
             CameraSelector::Serial(serial) => {
-                write!(formatter, "{} {} serial {serial:?}", self.provider, self.model)
+                write!(
+                    formatter,
+                    "{} {} serial {serial:?}",
+                    self.provider, self.model
+                )
             }
             CameraSelector::UsbLocation {
                 bus_number,
@@ -124,7 +128,8 @@ pub struct CameraCapabilities {
 
 impl CameraCapabilities {
     pub fn sensor_geometry(self) -> Result<SensorGeometry, String> {
-        SensorGeometry::new(self.sensor_width, self.sensor_height).map_err(|error| error.to_string())
+        SensorGeometry::new(self.sensor_width, self.sensor_height)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -322,7 +327,11 @@ pub struct CapturedBatch {
 impl CapturedBatch {
     pub fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(self.events.capacity().saturating_mul(std::mem::size_of::<NativeEvent>()))
+            .saturating_add(
+                self.events
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<NativeEvent>()),
+            )
             .saturating_add(
                 self.triggers
                     .capacity()
@@ -332,10 +341,7 @@ impl CapturedBatch {
 }
 
 pub trait CameraDecoder {
-    fn decode(
-        &mut self,
-        block: &CameraBlock,
-    ) -> Result<Option<CapturedBatch>, AcquisitionFailure>;
+    fn decode(&mut self, block: &CameraBlock) -> Result<Option<CapturedBatch>, AcquisitionFailure>;
 
     fn evt3_state(&self) -> Option<Evt3StateSnapshot> {
         None

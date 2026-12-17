@@ -11,8 +11,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-const MAX_QUEUED_BRIDGE_COMMANDS: usize =
-    app_service_core::bridge::MAX_BRIDGE_QUEUE_COMMANDS;
+const MAX_QUEUED_BRIDGE_COMMANDS: usize = app_service_core::bridge::MAX_BRIDGE_QUEUE_COMMANDS;
 
 struct BoundedQueue<T> {
     entries: VecDeque<T>,

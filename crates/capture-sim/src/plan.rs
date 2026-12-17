@@ -36,11 +36,8 @@ pub enum ScenarioId {
 }
 
 impl ScenarioId {
-    pub const ALL: &'static [ScenarioId] = &[
-        Self::ProtocolPipeline,
-        Self::AppService,
-        Self::ReplayWorker,
-    ];
+    pub const ALL: &'static [ScenarioId] =
+        &[Self::ProtocolPipeline, Self::AppService, Self::ReplayWorker];
 
     pub const fn name(self) -> &'static str {
         match self {

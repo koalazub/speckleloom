@@ -328,7 +328,9 @@ pub fn reconcile(
                         HardwareDomain::WaveformGenerator => {
                             Some(HardwareReconcileCommand::ConfigureWavegen)
                         }
-                        HardwareDomain::Oscilloscope => Some(HardwareReconcileCommand::ConfigureScope),
+                        HardwareDomain::Oscilloscope => {
+                            Some(HardwareReconcileCommand::ConfigureScope)
+                        }
                         HardwareDomain::Camera
                         | HardwareDomain::WaveformGenerator
                         | HardwareDomain::Oscilloscope
@@ -339,8 +341,11 @@ pub fn reconcile(
                         None => (DomainDisposition::Ready, None),
                     }
                 }
-                HardwarePresence::Absent | HardwarePresence::Unknown | HardwarePresence::Ambiguous => {
-                    let reason = block_for(domain, presence).unwrap_or(HardwareBlockReason::Unknown(domain));
+                HardwarePresence::Absent
+                | HardwarePresence::Unknown
+                | HardwarePresence::Ambiguous => {
+                    let reason =
+                        block_for(domain, presence).unwrap_or(HardwareBlockReason::Unknown(domain));
                     let command = match (domain, presence) {
                         (HardwareDomain::Camera, HardwarePresence::Absent) => {
                             Some(HardwareReconcileCommand::ConnectCamera)
@@ -391,8 +396,8 @@ pub fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::{
-        HardwareBlockReason, HardwareDomain, HardwareObservation, HardwarePresence,
-        HardwareReconcileCommand, HardwareRequirements, DomainDisposition, reconcile,
+        DomainDisposition, HardwareBlockReason, HardwareDomain, HardwareObservation,
+        HardwarePresence, HardwareReconcileCommand, HardwareRequirements, reconcile,
     };
 
     fn all_available() -> HardwareObservation {
@@ -422,12 +427,17 @@ mod tests {
         let piezo = plan.status(HardwareDomain::Piezo).unwrap();
         assert!(!piezo.required);
         assert_eq!(piezo.disposition, DomainDisposition::OptionalStatus);
-        assert_eq!(
-            piezo.disposition,
-            DomainDisposition::OptionalStatus
+        assert_eq!(piezo.disposition, DomainDisposition::OptionalStatus);
+        assert!(
+            plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(
+                HardwareDomain::Piezo
+            ))
         );
-        assert!(plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(HardwareDomain::Piezo)));
-        assert!(!plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(HardwareDomain::Camera)));
+        assert!(
+            !plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(
+                HardwareDomain::Camera
+            ))
+        );
     }
 
     #[test]
@@ -439,7 +449,10 @@ mod tests {
         };
         let plan = reconcile(requirements, absent, 1);
         assert!(!plan.recording_ready());
-        assert_eq!(plan.blocking, Some(HardwareBlockReason::Missing(HardwareDomain::Camera)));
+        assert_eq!(
+            plan.blocking,
+            Some(HardwareBlockReason::Missing(HardwareDomain::Camera))
+        );
         assert!(plan.has_command(HardwareReconcileCommand::ConnectCamera));
         assert!(!plan.has_command(HardwareReconcileCommand::StartHotPixelCalibration));
 
@@ -448,32 +461,50 @@ mod tests {
             ..all_available()
         };
         let plan = reconcile(requirements, ambiguous, 2);
-        assert_eq!(plan.blocking, Some(HardwareBlockReason::Ambiguous(HardwareDomain::Camera)));
+        assert_eq!(
+            plan.blocking,
+            Some(HardwareBlockReason::Ambiguous(HardwareDomain::Camera))
+        );
         assert!(plan.has_command(HardwareReconcileCommand::ResolveCameraAmbiguity));
         let camera = plan.status(HardwareDomain::Camera).unwrap();
-        assert_eq!(camera.disposition, DomainDisposition::Blocked(HardwareBlockReason::Ambiguous(HardwareDomain::Camera)));
+        assert_eq!(
+            camera.disposition,
+            DomainDisposition::Blocked(HardwareBlockReason::Ambiguous(HardwareDomain::Camera))
+        );
 
         let unknown = HardwareObservation {
             camera: HardwarePresence::Unknown,
             ..all_available()
         };
         let plan = reconcile(requirements, unknown, 3);
-        assert_eq!(plan.blocking, Some(HardwareBlockReason::Unknown(HardwareDomain::Camera)));
+        assert_eq!(
+            plan.blocking,
+            Some(HardwareBlockReason::Unknown(HardwareDomain::Camera))
+        );
         assert!(plan.has_command(HardwareReconcileCommand::QueryCameraIdentity));
-        assert_eq!(HardwareBlockReason::Missing(HardwareDomain::Camera).name(), "missing");
-        assert_ne!(HardwareBlockReason::Missing(HardwareDomain::Camera).code(), HardwareBlockReason::Unknown(HardwareDomain::Camera).code());
+        assert_eq!(
+            HardwareBlockReason::Missing(HardwareDomain::Camera).name(),
+            "missing"
+        );
+        assert_ne!(
+            HardwareBlockReason::Missing(HardwareDomain::Camera).code(),
+            HardwareBlockReason::Unknown(HardwareDomain::Camera).code()
+        );
     }
 
     #[test]
     fn enabled_bench_requires_calibration_display_and_instruments_in_order() {
         let requirements = HardwareRequirements::new(true, true, true, true, true, true);
         assert!(requirements.recording_preparation_enabled());
-        assert_eq!(requirements.required_domains(), vec![
-            HardwareDomain::Camera,
-            HardwareDomain::Display,
-            HardwareDomain::WaveformGenerator,
-            HardwareDomain::Oscilloscope,
-        ]);
+        assert_eq!(
+            requirements.required_domains(),
+            vec![
+                HardwareDomain::Camera,
+                HardwareDomain::Display,
+                HardwareDomain::WaveformGenerator,
+                HardwareDomain::Oscilloscope,
+            ]
+        );
         let plan = reconcile(requirements, all_available(), 4);
         assert!(plan.recording_ready());
         assert_eq!(
@@ -502,14 +533,45 @@ mod tests {
             ..all_available()
         };
         let plan = reconcile(requirements, observation, 5);
-        assert_eq!(plan.blocking, Some(HardwareBlockReason::Missing(HardwareDomain::Display)));
-        assert!(!plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(HardwareDomain::Piezo)));
-        assert_eq!(plan.status(HardwareDomain::WaveformGenerator).unwrap().disposition, DomainDisposition::Blocked(HardwareBlockReason::Missing(HardwareDomain::WaveformGenerator)));
+        assert_eq!(
+            plan.blocking,
+            Some(HardwareBlockReason::Missing(HardwareDomain::Display))
+        );
+        assert!(
+            !plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(
+                HardwareDomain::Piezo
+            ))
+        );
+        assert_eq!(
+            plan.status(HardwareDomain::WaveformGenerator)
+                .unwrap()
+                .disposition,
+            DomainDisposition::Blocked(HardwareBlockReason::Missing(
+                HardwareDomain::WaveformGenerator
+            ))
+        );
         let disabled = HardwareRequirements::new(true, false, false, false, true, true);
         let plan = reconcile(disabled, HardwareObservation::default(), 6);
-        assert_eq!(plan.status(HardwareDomain::WaveformGenerator).unwrap().disposition, DomainDisposition::OptionalStatus);
-        assert_eq!(plan.status(HardwareDomain::Oscilloscope).unwrap().disposition, DomainDisposition::OptionalStatus);
-        assert!(plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(HardwareDomain::Piezo)));
-        assert_eq!(plan.blocking, Some(HardwareBlockReason::Unknown(HardwareDomain::Camera)));
+        assert_eq!(
+            plan.status(HardwareDomain::WaveformGenerator)
+                .unwrap()
+                .disposition,
+            DomainDisposition::OptionalStatus
+        );
+        assert_eq!(
+            plan.status(HardwareDomain::Oscilloscope)
+                .unwrap()
+                .disposition,
+            DomainDisposition::OptionalStatus
+        );
+        assert!(
+            plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(
+                HardwareDomain::Piezo
+            ))
+        );
+        assert_eq!(
+            plan.blocking,
+            Some(HardwareBlockReason::Unknown(HardwareDomain::Camera))
+        );
     }
 }

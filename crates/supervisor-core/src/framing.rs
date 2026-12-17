@@ -14,13 +14,22 @@ impl fmt::Display for FramingFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ChunkTooLarge { bytes, limit } => {
-                write!(formatter, "framing chunk of {bytes} bytes exceeds limit {limit}")
+                write!(
+                    formatter,
+                    "framing chunk of {bytes} bytes exceeds limit {limit}"
+                )
             }
             Self::BufferLimit { bytes, limit } => {
-                write!(formatter, "framing buffer of {bytes} bytes exceeds limit {limit}")
+                write!(
+                    formatter,
+                    "framing buffer of {bytes} bytes exceeds limit {limit}"
+                )
             }
             Self::Trail { remaining } => {
-                write!(formatter, "framing stream ended with {remaining} pending bytes")
+                write!(
+                    formatter,
+                    "framing stream ended with {remaining} pending bytes"
+                )
             }
             Self::Protocol(error) => write!(formatter, "framing protocol error: {error}"),
         }
@@ -72,8 +81,8 @@ impl FrameDecoder {
         let Some(prefix) = self.prefix() else {
             return Ok(None);
         };
-        let declared = capture_protocol::declared_packet_length(prefix)
-            .map_err(FramingFault::Protocol)?;
+        let declared =
+            capture_protocol::declared_packet_length(prefix).map_err(FramingFault::Protocol)?;
         let total = declared
             .checked_add(capture_protocol::ENVELOPE_PREFIX_BYTES)
             .ok_or(FramingFault::BufferLimit {

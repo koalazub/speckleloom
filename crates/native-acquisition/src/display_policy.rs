@@ -316,7 +316,9 @@ fn desired_accumulation(
         return Err(DisplayPolicyError::InvalidBounds);
     }
     let target_events = match objective {
-        DisplayObjective::TargetEventsPerWindow(target_events) if target_events > 0 => target_events,
+        DisplayObjective::TargetEventsPerWindow(target_events) if target_events > 0 => {
+            target_events
+        }
         DisplayObjective::TargetEventsPerWindow(_) => {
             return Err(DisplayPolicyError::InvalidObjective);
         }
@@ -447,11 +449,7 @@ impl AutomaticDisplayController {
         true
     }
 
-    pub fn observe(
-        &mut self,
-        batch: &CapturedBatch,
-        now: MonoTime,
-    ) -> Option<AppliedDisplay> {
+    pub fn observe(&mut self, batch: &CapturedBatch, now: MonoTime) -> Option<AppliedDisplay> {
         if self.settings.display_mode != wire::DisplayMode::Automatic {
             return None;
         }
@@ -475,6 +473,6 @@ impl AutomaticDisplayController {
     }
 }
 
-        pub fn display_cadence_for(target_fps: u16, now: MonoTime) -> DisplayCadenceCore {
-            DisplayCadenceCore::new(target_fps, now)
-        }
+pub fn display_cadence_for(target_fps: u16, now: MonoTime) -> DisplayCadenceCore {
+    DisplayCadenceCore::new(target_fps, now)
+}

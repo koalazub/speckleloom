@@ -191,7 +191,10 @@ impl CleanupOwner {
                 };
                 CleanupEffect::SignalProcessGroup(Signal::Interrupt)
             }
-            (CleanupStage::Interrupt { deadline_ns }, CleanupEvent::InterruptDeadline { now_ns }) => {
+            (
+                CleanupStage::Interrupt { deadline_ns },
+                CleanupEvent::InterruptDeadline { now_ns },
+            ) => {
                 if now_ns < deadline_ns {
                     return Err(CleanupError::DeadlineNotReached {
                         stage: self.stage,
@@ -216,7 +219,12 @@ impl CleanupOwner {
                 self.stage = CleanupStage::TimedOut;
                 CleanupEffect::TimedOut
             }
-            (CleanupStage::Graceful { .. } | CleanupStage::Interrupt { .. } | CleanupStage::Kill { .. }, CleanupEvent::WorkerExited)
+            (
+                CleanupStage::Graceful { .. }
+                | CleanupStage::Interrupt { .. }
+                | CleanupStage::Kill { .. },
+                CleanupEvent::WorkerExited,
+            )
             | (CleanupStage::Reaping, CleanupEvent::WorkerExited) => {
                 self.stage = CleanupStage::Reaping;
                 CleanupEffect::ReapProcesses
@@ -240,7 +248,9 @@ impl CleanupOwner {
         table: &mut ProcessTable,
         now_ns: u64,
     ) -> Result<Vec<(crate::Pid, crate::ExitStatus)>, CleanupError> {
-        let reaped = table.reap_all_exited().map_err(|_| CleanupError::LockPoisoned)?;
+        let reaped = table
+            .reap_all_exited()
+            .map_err(|_| CleanupError::LockPoisoned)?;
         if matches!(self.stage, CleanupStage::Reaping)
             && table.unreaped_pids().is_empty()
             && matches!(

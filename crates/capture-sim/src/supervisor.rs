@@ -114,14 +114,27 @@ impl SupervisorOutcome {
 pub enum SupervisorOracleError {
     UnresolvedCommand(u64),
     LeakedProcess(Pid),
-    QueueOverBound { queued: usize, notional: usize, peak: usize },
+    QueueOverBound {
+        queued: usize,
+        notional: usize,
+        peak: usize,
+    },
     StderrOverBound(usize),
-    FrameInvariant { detail: String },
+    FrameInvariant {
+        detail: String,
+    },
     CleanupNotTerminal(CleanupStage),
-    InvalidProcessPhase { pid: Pid, phase: ProcessPhase },
+    InvalidProcessPhase {
+        pid: Pid,
+        phase: ProcessPhase,
+    },
     TraceOverBound(usize),
     StaleCompletionCommitted,
-    NotificationInconsistent { signals: u64, takes: u64, notifications: u64 },
+    NotificationInconsistent {
+        signals: u64,
+        takes: u64,
+        notifications: u64,
+    },
     KernelInit,
 }
 
@@ -145,17 +158,22 @@ impl fmt::Display for SupervisorOracleError {
             }
             Self::FrameInvariant { detail } => write!(formatter, "framing invariant: {detail}"),
             Self::CleanupNotTerminal(stage) => {
-                write!(formatter, "cleanup ended in non-terminal stage {}", stage.label())
+                write!(
+                    formatter,
+                    "cleanup ended in non-terminal stage {}",
+                    stage.label()
+                )
             }
             Self::InvalidProcessPhase { pid, phase } => {
                 write!(formatter, "process {pid} ended in {}", phase.label())
             }
             Self::TraceOverBound(records) => {
-                write!(formatter, "trace has {records} records above limit {TRACE_LIMIT}")
+                write!(
+                    formatter,
+                    "trace has {records} records above limit {TRACE_LIMIT}"
+                )
             }
-            Self::StaleCompletionCommitted => {
-                formatter.write_str("stale completion was committed")
-            }
+            Self::StaleCompletionCommitted => formatter.write_str("stale completion was committed"),
             Self::NotificationInconsistent {
                 signals,
                 takes,
@@ -203,11 +221,7 @@ impl SupervisorSpec {
         Self {
             seed: SimSeed::new(seed),
             fault,
-            policy: CleanupPolicy::new(
-                DEFAULT_GRACEFUL_NS,
-                DEFAULT_INTERRUPT_NS,
-                DEFAULT_KILL_NS,
-            ),
+            policy: CleanupPolicy::new(DEFAULT_GRACEFUL_NS, DEFAULT_INTERRUPT_NS, DEFAULT_KILL_NS),
         }
     }
 }
@@ -352,7 +366,10 @@ impl SupervisorMachine {
                 capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
                 capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
             ),
-            supervisor_decoder: FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536),
+            supervisor_decoder: FrameDecoder::new(
+                capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
+                65536,
+            ),
             worker_decoder: FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536),
             process: None,
             pgid: None,
@@ -408,12 +425,8 @@ impl SupervisorMachine {
         if self.trace.len() >= TRACE_LIMIT {
             return;
         }
-        self.trace.push(format!(
-            "{}|{}|{}",
-            self.now_ns(),
-            kind,
-            detail.as_ref()
-        ));
+        self.trace
+            .push(format!("{}|{}|{}", self.now_ns(), kind, detail.as_ref()));
     }
 
     fn schedule(&mut self, actor: ActorId, delay_ns: u64, event: SupervisorEvent) {
@@ -424,10 +437,11 @@ impl SupervisorMachine {
     }
 
     fn schedule_at(&mut self, actor: ActorId, deadline_ns: u64, event: SupervisorEvent) {
-        if let Ok(id) = self
-            .kernel
-            .schedule(actor, WakeAt::new(SimTime::from_nanoseconds(deadline_ns)), event)
-        {
+        if let Ok(id) = self.kernel.schedule(
+            actor,
+            WakeAt::new(SimTime::from_nanoseconds(deadline_ns)),
+            event,
+        ) {
             self.scheduled_wakes.push(id);
         }
     }
@@ -494,9 +508,16 @@ impl SupervisorMachine {
             .map(|record| record.sequence)
             .collect();
         for sequence in failed {
-            if let Some(record) = self.commands.iter_mut().find(|record| record.sequence == sequence) {
+            if let Some(record) = self
+                .commands
+                .iter_mut()
+                .find(|record| record.sequence == sequence)
+            {
                 record.result = Some(Err(ControlWriteFault::Closed));
-                self.trace("command_result", format!("{sequence}:worker_failed_before_delivery"));
+                self.trace(
+                    "command_result",
+                    format!("{sequence}:worker_failed_before_delivery"),
+                );
             }
         }
     }
@@ -548,7 +569,11 @@ impl SupervisorMachine {
                 self.trace("control_enqueue", kind.label());
                 if matches!(self.spec.fault, SupervisorFault::StalledControl) {
                     self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
-                    self.schedule(SUPERVISOR, CONTROL_TIMEOUT_NS, SupervisorEvent::ControlDeadline);
+                    self.schedule(
+                        SUPERVISOR,
+                        CONTROL_TIMEOUT_NS,
+                        SupervisorEvent::ControlDeadline,
+                    );
                 } else {
                     self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
                 }
@@ -573,7 +598,8 @@ impl SupervisorMachine {
         let now = self.now_ns();
         match self.control.poll_write(capacity, now) {
             Ok(WriteProgress::Complete { written }) => {
-                let chunk = self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
+                let chunk =
+                    self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
                 self.outbound_offset += written;
                 self.feed_worker_control(&chunk);
                 let kind = self
@@ -593,7 +619,8 @@ impl SupervisorMachine {
                 self.submit_next_command();
             }
             Ok(WriteProgress::Partial { written, remaining }) => {
-                let chunk = self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
+                let chunk =
+                    self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
                 self.outbound_offset += written;
                 self.feed_worker_control(&chunk);
                 self.trace("control_partial", format!("{written}/{remaining}"));
@@ -680,13 +707,19 @@ impl SupervisorMachine {
             return;
         }
         let fault_chunk = match self.spec.fault {
-            SupervisorFault::TruncatedFrame if self.ready_received && self.protocol_error.is_none() => {
+            SupervisorFault::TruncatedFrame
+                if self.ready_received && self.protocol_error.is_none() =>
+            {
                 Some(vec![0x10, 0x00, 0x00])
             }
-            SupervisorFault::OversizedFrame if self.ready_received && self.protocol_error.is_none() => {
+            SupervisorFault::OversizedFrame
+                if self.ready_received && self.protocol_error.is_none() =>
+            {
                 Some(vec![0xff, 0xff, 0xff, 0xff])
             }
-            SupervisorFault::MalformedFrame if self.ready_received && self.protocol_error.is_none() => {
+            SupervisorFault::MalformedFrame
+                if self.ready_received && self.protocol_error.is_none() =>
+            {
                 let mut bytes = vec![8, 0, 0, 0];
                 bytes.extend_from_slice(&[0u8; 8]);
                 Some(bytes)
@@ -786,8 +819,12 @@ impl SupervisorMachine {
                         self.trace("finished_accepted", format!("events={total_events}"));
                         match self.consider_reply(self.generation, sequence) {
                             ReplyDisposition::Duplicate => {
-                                self.duplicate_rejections = self.duplicate_rejections.saturating_add(1);
-                                self.trace("duplicate_reply_rejected", format!("sequence={sequence}"));
+                                self.duplicate_rejections =
+                                    self.duplicate_rejections.saturating_add(1);
+                                self.trace(
+                                    "duplicate_reply_rejected",
+                                    format!("sequence={sequence}"),
+                                );
                             }
                             _ => {}
                         }
@@ -820,7 +857,9 @@ impl SupervisorMachine {
         if sequence == 0 || sequence > self.reply_sequence {
             return ReplyDisposition::StaleGeneration;
         }
-        if self.last_accepted_reply == Some(sequence) || sequence < self.last_accepted_reply.unwrap_or(0) {
+        if self.last_accepted_reply == Some(sequence)
+            || sequence < self.last_accepted_reply.unwrap_or(0)
+        {
             return ReplyDisposition::Duplicate;
         }
         self.last_accepted_reply = Some(sequence);
@@ -858,8 +897,8 @@ impl SupervisorMachine {
             }
             let kind = CommandKind::Shutdown;
             self.accept_command(kind);
-            let bytes = capture_protocol::encode_command(kind, "", 0)
-                .unwrap_or_else(|_| Vec::new());
+            let bytes =
+                capture_protocol::encode_command(kind, "", 0).unwrap_or_else(|_| Vec::new());
             let shutdown_now = self.now_ns();
             match self.control.enqueue(&bytes, shutdown_now) {
                 Ok(()) => {
@@ -937,11 +976,9 @@ impl SupervisorMachine {
                     CleanupEffect::SignalProcessGroup(signal) => {
                         if let Some(pgid) = self.pgid {
                             if matches!(signal, Signal::Interrupt) {
-                                let members = self.table.deliver_signal_to_group(pgid, Signal::Interrupt);
-                                self.trace(
-                                    "group_interrupt",
-                                    format!("{}members", members.len()),
-                                );
+                                let members =
+                                    self.table.deliver_signal_to_group(pgid, Signal::Interrupt);
+                                self.trace("group_interrupt", format!("{}members", members.len()));
                                 if !self.worker_ignores_interrupt {
                                     self.terminate_members(pgid, Signal::Interrupt);
                                 }
@@ -955,7 +992,9 @@ impl SupervisorMachine {
                         self.fail_unresolved_commands();
                         self.mark_complete();
                     }
-                    CleanupEffect::SendShutdown | CleanupEffect::Complete | CleanupEffect::Rejected => {}
+                    CleanupEffect::SendShutdown
+                    | CleanupEffect::Complete
+                    | CleanupEffect::Rejected => {}
                 }
             }
             Err(error) => {
@@ -970,7 +1009,10 @@ impl SupervisorMachine {
 
     fn terminate_members(&mut self, pgid: Pid, signal: Signal) {
         let members = self.table.terminate_group(pgid, signal);
-        self.trace("group_terminate", format!("{}:{}", signal.name(), members.len()));
+        self.trace(
+            "group_terminate",
+            format!("{}:{}", signal.name(), members.len()),
+        );
         if let Some(worker) = self.process
             && !self.exit_notified
             && self
@@ -1138,7 +1180,9 @@ impl SupervisorMachine {
     fn handle_cleanup_deadline(&mut self, event: SupervisorEvent) {
         let now = self.now_ns();
         let cleanup_event = match event {
-            SupervisorEvent::CleanupGracefulDeadline => CleanupEvent::GracefulDeadline { now_ns: now },
+            SupervisorEvent::CleanupGracefulDeadline => {
+                CleanupEvent::GracefulDeadline { now_ns: now }
+            }
             SupervisorEvent::CleanupInterruptDeadline => {
                 CleanupEvent::InterruptDeadline { now_ns: now }
             }
@@ -1153,7 +1197,11 @@ impl SupervisorMachine {
             return;
         }
         let now = self.now_ns();
-        if self.control.deadline_ns().is_some_and(|deadline| now >= deadline) {
+        if self
+            .control
+            .deadline_ns()
+            .is_some_and(|deadline| now >= deadline)
+        {
             match self.control.poll_write(0, now) {
                 Err(error) => {
                     let kind = self
@@ -1179,7 +1227,10 @@ impl SupervisorMachine {
     }
 
     fn run(mut self) -> SupervisorReport {
-        self.trace("spec", format!("{}:{}", self.spec.seed.value(), self.spec.fault.name()));
+        self.trace(
+            "spec",
+            format!("{}:{}", self.spec.seed.value(), self.spec.fault.name()),
+        );
         self.start_worker();
         while let Ok(Some(wake)) = self.kernel.pop_next() {
             self.steps = self.steps.saturating_add(1);
@@ -1350,7 +1401,9 @@ impl SupervisorReport {
     }
 }
 
-pub fn run_supervisor_simulation(spec: &SupervisorSpec) -> Result<SupervisorReport, SupervisorOracleError> {
+pub fn run_supervisor_simulation(
+    spec: &SupervisorSpec,
+) -> Result<SupervisorReport, SupervisorOracleError> {
     let report = SupervisorMachine::new(spec.clone())?.run();
     report.verify()?;
     Ok(report)
@@ -1405,11 +1458,19 @@ mod tests {
                 let first = run_supervisor_simulation(&spec).unwrap();
                 let second = run_supervisor_simulation(&spec).unwrap();
                 assert_eq!(first.trace_hash, second.trace_hash, "{fault:?} seed {seed}");
-                assert_eq!(first.output_hash, second.output_hash, "{fault:?} seed {seed}");
+                assert_eq!(
+                    first.output_hash, second.output_hash,
+                    "{fault:?} seed {seed}"
+                );
                 assert_eq!(first.trace, second.trace);
                 assert_eq!(first.commands, second.commands);
                 assert!(first.trace.len() <= TRACE_LIMIT);
-                assert!(first.commands.iter().all(|command| command.result.is_some()));
+                assert!(
+                    first
+                        .commands
+                        .iter()
+                        .all(|command| command.result.is_some())
+                );
                 assert_eq!(first.notifications, first.wake_takes);
                 if !first.poisoned {
                     assert!(matches!(
@@ -1437,55 +1498,99 @@ mod tests {
 
     #[test]
     fn crash_signal_and_hang_end_in_typed_outcomes() {
-        let crash = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildCrash)).unwrap();
+        let crash = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildCrash))
+            .unwrap();
         assert_eq!(crash.outcome, SupervisorOutcome::Crashed);
         assert_eq!(crash.cleanup_escalations, 0);
-        let signal = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildSignal)).unwrap();
+        let signal =
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildSignal))
+                .unwrap();
         assert_eq!(signal.outcome, SupervisorOutcome::Signaled);
-        let hang = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildHang)).unwrap();
+        let hang =
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildHang)).unwrap();
         assert_eq!(hang.outcome, SupervisorOutcome::Escalated);
         assert_eq!(hang.cleanup_escalations, 1);
         assert!(hang.virtual_time_ns >= DEFAULT_GRACEFUL_NS);
-        let escalation = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::CleanupEscalation)).unwrap();
+        let escalation =
+            run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::CleanupEscalation))
+                .unwrap();
         assert_eq!(escalation.outcome, SupervisorOutcome::Escalated);
         assert_eq!(escalation.cleanup_escalations, 2);
         assert!(escalation.virtual_time_ns >= DEFAULT_GRACEFUL_NS + DEFAULT_INTERRUPT_NS);
         assert_eq!(
-            escalation.cleanup_effects.iter().filter(|effect| effect.starts_with("signal_group")).count(),
+            escalation
+                .cleanup_effects
+                .iter()
+                .filter(|effect| effect.starts_with("signal_group"))
+                .count(),
             2
         );
     }
 
     #[test]
     fn grandchild_is_reaped_and_protocol_faults_surface() {
-        let grandchild = run_supervisor_simulation(&SupervisorSpec::new(3, SupervisorFault::GrandchildLeak)).unwrap();
+        let grandchild =
+            run_supervisor_simulation(&SupervisorSpec::new(3, SupervisorFault::GrandchildLeak))
+                .unwrap();
         assert_eq!(grandchild.outcome, SupervisorOutcome::Completed);
         assert!(grandchild.process_reaped >= 2);
-        assert!(grandchild.trace.iter().any(|entry| entry.contains("lingering_group_signal")));
+        assert!(
+            grandchild
+                .trace
+                .iter()
+                .any(|entry| entry.contains("lingering_group_signal"))
+        );
         for fault in [
             SupervisorFault::TruncatedFrame,
             SupervisorFault::OversizedFrame,
             SupervisorFault::MalformedFrame,
         ] {
             let report = run_supervisor_simulation(&SupervisorSpec::new(9, fault)).unwrap();
-            assert_eq!(report.outcome, SupervisorOutcome::ProtocolFailed, "{fault:?}");
+            assert_eq!(
+                report.outcome,
+                SupervisorOutcome::ProtocolFailed,
+                "{fault:?}"
+            );
             assert!(report.protocol_failures > 0, "{fault:?}");
-            assert!(report.commands.iter().all(|command| command.result.is_some()));
+            assert!(
+                report
+                    .commands
+                    .iter()
+                    .all(|command| command.result.is_some())
+            );
         }
     }
 
     #[test]
     fn control_and_poison_faults_are_typed() {
-        let stalled = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::StalledControl)).unwrap();
+        let stalled =
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::StalledControl))
+                .unwrap();
         assert_eq!(stalled.outcome, SupervisorOutcome::ControlFailed);
-        assert!(stalled.trace.iter().any(|entry| entry.contains("control_timeout")));
-        let broken = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::BrokenPipe)).unwrap();
+        assert!(
+            stalled
+                .trace
+                .iter()
+                .any(|entry| entry.contains("control_timeout"))
+        );
+        let broken =
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::BrokenPipe))
+                .unwrap();
         assert_eq!(broken.outcome, SupervisorOutcome::ControlFailed);
-        assert!(broken.commands.iter().any(|command| matches!(command.result, Some(Err(ControlWriteFault::BrokenPipe)))));
-        let poisoned = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::PoisonedLock)).unwrap();
+        assert!(
+            broken
+                .commands
+                .iter()
+                .any(|command| matches!(command.result, Some(Err(ControlWriteFault::BrokenPipe))))
+        );
+        let poisoned =
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::PoisonedLock))
+                .unwrap();
         assert_eq!(poisoned.outcome, SupervisorOutcome::Quarantined);
         assert!(poisoned.poisoned);
-        let slow = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::SlowConsumer)).unwrap();
+        let slow =
+            run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::SlowConsumer))
+                .unwrap();
         assert!(slow.stdout_rejected_bytes > 0);
         assert!(slow.stdout_peak_bytes <= STDOUT_CAPACITY);
     }
@@ -1500,10 +1605,14 @@ mod tests {
         let mut messages = Vec::new();
         decoder.feed(&combined[..2], &mut messages).unwrap();
         assert!(messages.is_empty());
-        decoder.feed(&combined[2..ready.len() + 3], &mut messages).unwrap();
+        decoder
+            .feed(&combined[2..ready.len() + 3], &mut messages)
+            .unwrap();
         assert_eq!(messages.len(), 1);
         assert!(matches!(messages[0], CommonMessage::Ready { .. }));
-        decoder.feed(&combined[ready.len() + 3..], &mut messages).unwrap();
+        decoder
+            .feed(&combined[ready.len() + 3..], &mut messages)
+            .unwrap();
         assert_eq!(messages.len(), 2);
         assert!(matches!(messages[1], CommonMessage::Finished { .. }));
         assert_eq!(decoder.decoded_frames(), 2);
@@ -1511,17 +1620,28 @@ mod tests {
 
         let mut truncated = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
         truncated.feed(&[1, 0, 0], &mut messages).unwrap();
-        assert_eq!(truncated.finish(), Err(FramingFault::Trail { remaining: 3 }));
+        assert_eq!(
+            truncated.finish(),
+            Err(FramingFault::Trail { remaining: 3 })
+        );
 
         let mut oversized = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
-        let fault = oversized.feed(&[0xff, 0xff, 0xff, 0xff], &mut messages).unwrap_err();
-        assert!(matches!(fault, FramingFault::Protocol(capture_protocol::ProtocolError::TooLarge)));
+        let fault = oversized
+            .feed(&[0xff, 0xff, 0xff, 0xff], &mut messages)
+            .unwrap_err();
+        assert!(matches!(
+            fault,
+            FramingFault::Protocol(capture_protocol::ProtocolError::TooLarge)
+        ));
 
         let mut malformed = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
         let mut packet = vec![8, 0, 0, 0];
         packet.extend_from_slice(&[0u8; 8]);
         let fault = malformed.feed(&packet, &mut messages).unwrap_err();
-        assert!(matches!(fault, FramingFault::Protocol(capture_protocol::ProtocolError::InvalidFlatbuffer(_))));
+        assert!(matches!(
+            fault,
+            FramingFault::Protocol(capture_protocol::ProtocolError::InvalidFlatbuffer(_))
+        ));
     }
 
     #[test]
@@ -1529,15 +1649,36 @@ mod tests {
         let mut pipe = ControlPipeCore::new(100, 64, 64);
         pipe.enqueue(b"abcdefghij", 10).unwrap();
         assert_eq!(pipe.deadline_ns(), Some(110));
-        assert_eq!(pipe.poll_write(4, 10), Ok(WriteProgress::Partial { written: 4, remaining: 6 }));
-        assert_eq!(pipe.poll_write(0, 20), Ok(WriteProgress::WouldBlock { remaining: 6 }));
-        assert_eq!(pipe.poll_write(6, 30), Ok(WriteProgress::Complete { written: 6 }));
+        assert_eq!(
+            pipe.poll_write(4, 10),
+            Ok(WriteProgress::Partial {
+                written: 4,
+                remaining: 6
+            })
+        );
+        assert_eq!(
+            pipe.poll_write(0, 20),
+            Ok(WriteProgress::WouldBlock { remaining: 6 })
+        );
+        assert_eq!(
+            pipe.poll_write(6, 30),
+            Ok(WriteProgress::Complete { written: 6 })
+        );
         assert_eq!(pipe.total_written(), 10);
         assert_eq!(pipe.completed_packets(), 1);
-        assert_eq!(pipe.enqueue(&[0u8; 65], 40), Err(ControlWriteFault::Oversized { bytes: 65, limit: 64 }));
+        assert_eq!(
+            pipe.enqueue(&[0u8; 65], 40),
+            Err(ControlWriteFault::Oversized {
+                bytes: 65,
+                limit: 64
+            })
+        );
 
         pipe.enqueue(b"stalled", 50).unwrap();
-        assert_eq!(pipe.poll_write(0, 149), Ok(WriteProgress::WouldBlock { remaining: 7 }));
+        assert_eq!(
+            pipe.poll_write(0, 149),
+            Ok(WriteProgress::WouldBlock { remaining: 7 })
+        );
         assert_eq!(pipe.poll_write(0, 150), Err(ControlWriteFault::TimedOut));
         assert!(pipe.is_closed());
         assert_eq!(pipe.enqueue(b"x", 160), Err(ControlWriteFault::Closed));
@@ -1551,7 +1692,10 @@ mod tests {
     fn cleanup_deadlines_escalate_in_order() {
         let policy = CleanupPolicy::new(10, 20, 30);
         let mut owner = CleanupOwner::new(policy);
-        assert_eq!(owner.apply(CleanupEvent::Request { now_ns: 5 }, 5), Ok(CleanupEffect::SendShutdown));
+        assert_eq!(
+            owner.apply(CleanupEvent::Request { now_ns: 5 }, 5),
+            Ok(CleanupEffect::SendShutdown)
+        );
         assert_eq!(owner.stage(), CleanupStage::Graceful { deadline_ns: 15 });
         assert!(matches!(
             owner.apply(CleanupEvent::GracefulDeadline { now_ns: 14 }, 14),
@@ -1572,12 +1716,24 @@ mod tests {
             Ok(CleanupEffect::TimedOut)
         );
         assert_eq!(owner.stage(), CleanupStage::TimedOut);
-        assert_eq!(owner.apply(CleanupEvent::WorkerExited, 66), Err(CleanupError::InvalidTransition { stage: CleanupStage::TimedOut, event: "worker_exited" }));
+        assert_eq!(
+            owner.apply(CleanupEvent::WorkerExited, 66),
+            Err(CleanupError::InvalidTransition {
+                stage: CleanupStage::TimedOut,
+                event: "worker_exited"
+            })
+        );
 
         let mut poisoned = CleanupOwner::new(policy);
-        assert_eq!(poisoned.apply(CleanupEvent::LockPoisoned, 0), Err(CleanupError::LockPoisoned));
+        assert_eq!(
+            poisoned.apply(CleanupEvent::LockPoisoned, 0),
+            Err(CleanupError::LockPoisoned)
+        );
         assert_eq!(poisoned.stage(), CleanupStage::Poisoned);
-        assert_eq!(poisoned.apply(CleanupEvent::Request { now_ns: 1 }, 1), Err(CleanupError::LockPoisoned));
+        assert_eq!(
+            poisoned.apply(CleanupEvent::Request { now_ns: 1 }, 1),
+            Err(CleanupError::LockPoisoned)
+        );
     }
 
     #[test]
@@ -1585,16 +1741,28 @@ mod tests {
         let mut table = ProcessTable::new();
         let worker = table.spawn(1).unwrap();
         let child = table.spawn_descendant(worker, 1).unwrap();
-        assert_eq!(table.transition(worker, ProcessEvent::Exec), Ok(ProcessPhase::Running));
+        assert_eq!(
+            table.transition(worker, ProcessEvent::Exec),
+            Ok(ProcessPhase::Running)
+        );
         assert!(table.transition(worker, ProcessEvent::Reap).is_err());
-        assert_eq!(table.transition(child, ProcessEvent::Exec), Ok(ProcessPhase::Running));
-        assert_eq!(table.transition(worker, ProcessEvent::Exit(ExitStatus::Code(0))), Ok(ProcessPhase::Exited(ExitStatus::Code(0))));
+        assert_eq!(
+            table.transition(child, ProcessEvent::Exec),
+            Ok(ProcessPhase::Running)
+        );
+        assert_eq!(
+            table.transition(worker, ProcessEvent::Exit(ExitStatus::Code(0))),
+            Ok(ProcessPhase::Exited(ExitStatus::Code(0)))
+        );
         let reaped = table.reap(worker).unwrap();
         assert_eq!(reaped, ExitStatus::Code(0));
         assert!(table.transition(worker, ProcessEvent::Reap).is_err());
         let killed = table.terminate_group(worker, Signal::Kill);
         assert_eq!(killed, vec![child]);
-        assert_eq!(table.record(child).unwrap().phase, ProcessPhase::Exited(ExitStatus::Signal(Signal::Kill)));
+        assert_eq!(
+            table.record(child).unwrap().phase,
+            ProcessPhase::Exited(ExitStatus::Signal(Signal::Kill))
+        );
         let reaped_all = table.reap_all_exited().unwrap();
         assert_eq!(reaped_all.len(), 1);
         assert!(table.unreaped_pids().is_empty());

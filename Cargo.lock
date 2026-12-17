@@ -206,6 +206,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "app-service-core"
+version = "0.1.0"
+
+[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1028,12 +1032,15 @@ dependencies = [
 name = "capture-sim"
 version = "0.1.0"
 dependencies = [
+ "app-service-core",
+ "capture-protocol",
  "event-filters",
  "native-replay",
  "native-stream-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "supervisor-core",
 ]
 
 [[package]]
@@ -4297,6 +4304,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-acquisition"
+version = "0.1.0"
+dependencies = [
+ "capture-protocol",
+ "native-recording",
+ "native-stream-types",
+]
+
+[[package]]
 name = "native-camera"
 version = "0.1.0"
 dependencies = [
@@ -5516,6 +5532,7 @@ name = "prophesee-gpui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "app-service-core",
  "capture-protocol",
  "event-filters",
  "flatbuffers",
@@ -5525,6 +5542,7 @@ dependencies = [
  "libc",
  "mcap",
  "memmap2",
+ "native-acquisition",
  "native-camera",
  "native-instruments",
  "native-piezo",
@@ -5542,6 +5560,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "supervisor-core",
  "tempfile",
  "tokio",
  "unicode-segmentation",
@@ -7878,6 +7897,13 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "supervisor-core"
+version = "0.1.0"
+dependencies = [
+ "capture-protocol",
+]
 
 [[package]]
 name = "svgtypes"

@@ -167,7 +167,10 @@ impl ProcessTable {
 
     fn allocate(&mut self) -> Result<Pid, ProcessError> {
         let pid = Pid(self.next_pid);
-        self.next_pid = self.next_pid.checked_add(1).ok_or(ProcessError::UnknownProcess(pid))?;
+        self.next_pid = self
+            .next_pid
+            .checked_add(1)
+            .ok_or(ProcessError::UnknownProcess(pid))?;
         Ok(pid)
     }
 
@@ -187,12 +190,12 @@ impl ProcessTable {
         Ok(pid)
     }
 
-    pub fn spawn_descendant(
-        &mut self,
-        parent: Pid,
-        generation: u64,
-    ) -> Result<Pid, ProcessError> {
-        let pgid = self.records.get(&parent).ok_or(ProcessError::UnknownProcess(parent))?.pgid;
+    pub fn spawn_descendant(&mut self, parent: Pid, generation: u64) -> Result<Pid, ProcessError> {
+        let pgid = self
+            .records
+            .get(&parent)
+            .ok_or(ProcessError::UnknownProcess(parent))?
+            .pgid;
         let pid = self.allocate()?;
         self.records.insert(
             pid,
@@ -213,7 +216,10 @@ impl ProcessTable {
         pid: Pid,
         event: ProcessEvent,
     ) -> Result<ProcessPhase, ProcessError> {
-        let record = self.records.get_mut(&pid).ok_or(ProcessError::UnknownProcess(pid))?;
+        let record = self
+            .records
+            .get_mut(&pid)
+            .ok_or(ProcessError::UnknownProcess(pid))?;
         let next = match (record.phase, event) {
             (ProcessPhase::Spawning, ProcessEvent::Exec) => ProcessPhase::Running,
             (ProcessPhase::Spawning, ProcessEvent::ExecFailed) => {
@@ -247,7 +253,11 @@ impl ProcessTable {
             Some(_) => {
                 return Err(ProcessError::InvalidTransition {
                     pid,
-                    phase: self.records.get(&pid).map(|record| record.phase).unwrap_or(ProcessPhase::Spawning),
+                    phase: self
+                        .records
+                        .get(&pid)
+                        .map(|record| record.phase)
+                        .unwrap_or(ProcessPhase::Spawning),
                     event: ProcessEvent::Reap.name(),
                 });
             }
@@ -307,7 +317,9 @@ impl ProcessTable {
     pub fn live_pids(&self) -> Vec<Pid> {
         self.records
             .values()
-            .filter(|record| record.phase.is_live() || matches!(record.phase, ProcessPhase::Exited(_)))
+            .filter(|record| {
+                record.phase.is_live() || matches!(record.phase, ProcessPhase::Exited(_))
+            })
             .map(|record| record.pid)
             .collect()
     }

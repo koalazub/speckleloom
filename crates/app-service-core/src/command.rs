@@ -262,9 +262,7 @@ impl CommandRequest {
                 destination: destination.clone(),
             },
             Self::RecordingStop {
-                generation,
-                source,
-                ..
+                generation, source, ..
             } => Self::RecordingStop {
                 sequence,
                 generation: *generation,
@@ -331,7 +329,9 @@ impl CommandRejection {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommandRequest, CommandSequence, CommandSource, ServiceCommand, SessionGeneration};
+    use super::{
+        CommandRequest, CommandSequence, CommandSource, ServiceCommand, SessionGeneration,
+    };
 
     #[test]
     fn tool_names_round_trip_for_every_command() {
@@ -372,10 +372,7 @@ mod tests {
             destination: crate::recording::RecordingDestination::new("capture").unwrap(),
         };
         assert_eq!(recording.command(), ServiceCommand::StartRecording);
-        assert_eq!(
-            recording.destination().unwrap().as_str(),
-            "capture"
-        );
+        assert_eq!(recording.destination().unwrap().as_str(), "capture");
         let rewound = request.with_sequence(CommandSequence::new(4));
         assert_eq!(rewound.sequence(), CommandSequence::new(4));
         assert_eq!(rewound.command(), ServiceCommand::PausePreview);

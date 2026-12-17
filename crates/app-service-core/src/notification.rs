@@ -33,12 +33,7 @@ pub enum NoticeTopic {
 }
 
 impl NoticeTopic {
-    pub const ALL: [Self; 4] = [
-        Self::Preview,
-        Self::Recording,
-        Self::Rerun,
-        Self::Session,
-    ];
+    pub const ALL: [Self; 4] = [Self::Preview, Self::Recording, Self::Rerun, Self::Session];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -420,7 +415,12 @@ mod tests {
         NoticePublishError, NoticeSeverity, NoticeSurface, NoticeTopic, NotificationCenter,
     };
 
-    fn notice(severity: NoticeSeverity, topic: NoticeTopic, code: NoticeCode, message: &str) -> Notice {
+    fn notice(
+        severity: NoticeSeverity,
+        topic: NoticeTopic,
+        code: NoticeCode,
+        message: &str,
+    ) -> Notice {
         Notice::new(severity, topic, code, message)
     }
 
@@ -568,7 +568,10 @@ mod tests {
         assert!(matches!(republished, NoticeAdmission::Published(next) if next != id));
         assert_eq!(center.dismiss(id), NoticeActionOutcome::Missing(id));
         let next_id = republished.id();
-        assert_eq!(center.dismiss(next_id), NoticeActionOutcome::Applied(next_id));
+        assert_eq!(
+            center.dismiss(next_id),
+            NoticeActionOutcome::Applied(next_id)
+        );
         assert_eq!(center.max_active_seen(), 1);
     }
 }

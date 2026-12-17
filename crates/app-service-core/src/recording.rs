@@ -236,12 +236,17 @@ pub struct PreparationFailure {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreparationError {
-    AlreadyCompleted { step: PreparationStep },
+    AlreadyCompleted {
+        step: PreparationStep,
+    },
     UnexpectedStep {
         expected: Option<PreparationStep>,
         actual: PreparationStep,
     },
-    Failed { step: PreparationStep, reason: String },
+    Failed {
+        step: PreparationStep,
+        reason: String,
+    },
     NotRequired,
 }
 
@@ -304,19 +309,21 @@ impl PreparationTracker {
         }
         let expected = self.requirements.next_step(self.progress);
         if expected != Some(step) {
-            return Err(PreparationError::UnexpectedStep { expected, actual: step });
+            return Err(PreparationError::UnexpectedStep {
+                expected,
+                actual: step,
+            });
         }
         self.progress.mark(step)
     }
 
-    pub fn fail(
-        &mut self,
-        step: PreparationStep,
-        reason: String,
-    ) -> Result<(), PreparationError> {
+    pub fn fail(&mut self, step: PreparationStep, reason: String) -> Result<(), PreparationError> {
         let expected = self.next_step();
         if expected != Some(step) {
-            return Err(PreparationError::UnexpectedStep { expected, actual: step });
+            return Err(PreparationError::UnexpectedStep {
+                expected,
+                actual: step,
+            });
         }
         self.failed = Some(PreparationFailure { step, reason });
         Ok(())
@@ -387,18 +394,10 @@ impl RecordingFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordingPhase {
     Idle,
-    Starting {
-        destination: RecordingDestination,
-    },
-    Recording {
-        destination: RecordingDestination,
-    },
-    Stopping {
-        destination: RecordingDestination,
-    },
-    Completed {
-        destination: RecordingDestination,
-    },
+    Starting { destination: RecordingDestination },
+    Recording { destination: RecordingDestination },
+    Stopping { destination: RecordingDestination },
+    Completed { destination: RecordingDestination },
     Failed(RecordingFailure),
 }
 
@@ -510,7 +509,9 @@ impl fmt::Display for RecordingError {
                 formatter.write_str("the recording completion has a stale sequence")
             }
             Self::MissingPending => formatter.write_str("no recording command is pending"),
-            Self::MissingFrozenContext => formatter.write_str("the frozen recording context is missing"),
+            Self::MissingFrozenContext => {
+                formatter.write_str("the frozen recording context is missing")
+            }
             Self::ContextInvalidated(_) => {
                 formatter.write_str("the frozen recording context was invalidated")
             }
@@ -668,9 +669,7 @@ impl RecordingPolicy {
         sequence: CommandSequence,
     ) -> Result<FrozenRecordingContext, RecordingError> {
         self.match_pending(PendingKind::Start, generation, sequence)?;
-        let frozen = self
-            .frozen
-            .ok_or(RecordingError::MissingFrozenContext)?;
+        let frozen = self.frozen.ok_or(RecordingError::MissingFrozenContext)?;
         let destination = match &self.phase {
             RecordingPhase::Starting { destination } => destination.clone(),
             phase => {
@@ -716,9 +715,7 @@ impl RecordingPolicy {
                 });
             }
         };
-        let frozen = self
-            .frozen
-            .ok_or(RecordingError::MissingFrozenContext)?;
+        let frozen = self.frozen.ok_or(RecordingError::MissingFrozenContext)?;
         if frozen.session_generation() != generation {
             return Err(RecordingError::StaleGeneration {
                 expected: frozen.session_generation(),
@@ -860,11 +857,11 @@ mod tests {
                     destination(),
                 )
                 .unwrap_err(),
-                RecordingError::AlreadyPending {
-                    phase: RecordingPhase::Starting {
-                        destination: destination(),
-                    }
+            RecordingError::AlreadyPending {
+                phase: RecordingPhase::Starting {
+                    destination: destination(),
                 }
+            }
         );
         let frozen = policy
             .confirm_start(generation, CommandSequence::new(1))
@@ -954,10 +951,7 @@ mod tests {
             })
         ));
         assert!(!policy.is_active());
-        assert_eq!(
-            policy.observe_context(ContextChange::Settings(10)),
-            None
-        );
+        assert_eq!(policy.observe_context(ContextChange::Settings(10)), None);
     }
 
     #[test]
@@ -1067,9 +1061,16 @@ mod tests {
         tracker
             .complete(PreparationStep::CalibrateHotPixels)
             .unwrap();
-        assert_eq!(tracker.complete(PreparationStep::CalibrateHotPixels), Err(PreparationError::AlreadyCompleted { step: PreparationStep::CalibrateHotPixels }));
+        assert_eq!(
+            tracker.complete(PreparationStep::CalibrateHotPixels),
+            Err(PreparationError::AlreadyCompleted {
+                step: PreparationStep::CalibrateHotPixels
+            })
+        );
         tracker.complete(PreparationStep::DarkenDisplays).unwrap();
-        tracker.fail(PreparationStep::ArmBench, "scope unavailable".into()).unwrap();
+        tracker
+            .fail(PreparationStep::ArmBench, "scope unavailable".into())
+            .unwrap();
         assert!(!tracker.is_ready());
         assert_eq!(tracker.next_step(), None);
         assert_eq!(
@@ -1090,10 +1091,7 @@ mod tests {
     #[test]
     fn preparation_failure_marks_recording_failed_only_when_idle() {
         let mut policy = RecordingPolicy::new();
-        assert!(policy.fail_preparation(
-            PreparationStep::CalibrateHotPixels,
-            "sensor busy".into()
-        ));
+        assert!(policy.fail_preparation(PreparationStep::CalibrateHotPixels, "sensor busy".into()));
         assert!(matches!(
             policy.phase(),
             RecordingPhase::Failed(RecordingFailure::PreparationFailed { .. })
@@ -1106,9 +1104,8 @@ mod tests {
                 destination(),
             )
             .unwrap();
-        assert!(!policy.fail_preparation(
-            PreparationStep::CalibrateHotPixels,
-            "sensor busy".into()
-        ));
+        assert!(
+            !policy.fail_preparation(PreparationStep::CalibrateHotPixels, "sensor busy".into())
+        );
     }
 }

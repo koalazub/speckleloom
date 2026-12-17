@@ -32,14 +32,23 @@ impl fmt::Display for ControlWriteFault {
                 write!(formatter, "control packet of {bytes} bytes exceeds {limit}")
             }
             Self::Busy { queued_bytes } => {
-                write!(formatter, "control pipe already owns {queued_bytes} queued bytes")
+                write!(
+                    formatter,
+                    "control pipe already owns {queued_bytes} queued bytes"
+                )
             }
             Self::Closed => formatter.write_str("control pipe is closed"),
             Self::BrokenPipe => formatter.write_str("control reader disconnected"),
             Self::TimedOut => formatter.write_str("control packet delivery timed out"),
             Self::WriteZero => formatter.write_str("control pipe stopped accepting bytes"),
-            Self::QueueFull { queued_bytes, limit } => {
-                write!(formatter, "control queue of {queued_bytes} bytes exceeds {limit}")
+            Self::QueueFull {
+                queued_bytes,
+                limit,
+            } => {
+                write!(
+                    formatter,
+                    "control queue of {queued_bytes} bytes exceeds {limit}"
+                )
             }
         }
     }
@@ -141,7 +150,11 @@ impl ControlPipeCore {
         self.peer_closed = true;
     }
 
-    pub fn poll_write(&mut self, capacity: usize, now_ns: u64) -> Result<WriteProgress, ControlWriteFault> {
+    pub fn poll_write(
+        &mut self,
+        capacity: usize,
+        now_ns: u64,
+    ) -> Result<WriteProgress, ControlWriteFault> {
         if self.closed {
             return Err(ControlWriteFault::Closed);
         }

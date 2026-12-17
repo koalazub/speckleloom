@@ -11,13 +11,9 @@ use app_service_core::{
 use crate::clock::SimDuration;
 use crate::kernel::{ActorId, WakeId, WakeReason};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
-use crate::runner::{
-    MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationError, SimulationEvent,
-};
+use crate::runner::{MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationError, SimulationEvent};
 use crate::scenarios::Simulation;
-use crate::trace::{
-    ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, TraceEventKind,
-};
+use crate::trace::{ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, TraceEventKind};
 
 const SERVICE_ACTOR: ActorId = ActorId::new(301);
 const MIN_STEP_DELAY_NS: u64 = 1_500;
@@ -121,7 +117,8 @@ impl Simulation for ServiceSimulation {
                 let tag = input_tag(&input);
                 let result = self.service.handle(input);
                 let post = self.service.state_view();
-                self.oracle.observe_step(&result, &pre, &post, &self.service)?;
+                self.oracle
+                    .observe_step(&result, &pre, &post, &self.service)?;
                 let trace_event = summarize_step(step_index, tag, &result, &post);
                 context.record_event(TraceEventKind::Service {
                     actor: SERVICE_ACTOR,
@@ -140,12 +137,12 @@ impl Simulation for ServiceSimulation {
                 }
                 Ok(())
             }
-            SimulationEvent::Message {
-                message_id, to, ..
-            } => Err(SimulationError::UnexpectedMessage {
-                actor: to,
-                message_id,
-            }),
+            SimulationEvent::Message { message_id, to, .. } => {
+                Err(SimulationError::UnexpectedMessage {
+                    actor: to,
+                    message_id,
+                })
+            }
         }
     }
 
@@ -172,7 +169,11 @@ impl Simulation for ServiceSimulation {
             self.oracle.notice_publications
         );
         let _ = writeln!(output, "notice_dedups={}", self.oracle.notice_dedups);
-        let _ = writeln!(output, "notice_dismissals={}", self.oracle.notice_dismissals);
+        let _ = writeln!(
+            output,
+            "notice_dismissals={}",
+            self.oracle.notice_dismissals
+        );
         let _ = writeln!(output, "checks={}", self.oracle.checks);
         let _ = writeln!(
             output,
@@ -186,7 +187,11 @@ impl Simulation for ServiceSimulation {
             view.calibration_revision
         );
         let _ = writeln!(output, "final_settings_revision={}", view.settings_revision);
-        let _ = writeln!(output, "final_hardware_generation={}", view.hardware_generation);
+        let _ = writeln!(
+            output,
+            "final_hardware_generation={}",
+            view.hardware_generation
+        );
         let _ = writeln!(
             output,
             "final_recording_phase={}",
@@ -279,7 +284,10 @@ impl ServiceOracle {
             invariant(post.calibration_revision == pre.calibration_revision, 17)?;
         } else if post.session_generation != pre.session_generation {
             invariant(post.last_sequence == 0, 18)?;
-            invariant(post.session_generation.raw() > pre.session_generation.raw(), 19)?;
+            invariant(
+                post.session_generation.raw() > pre.session_generation.raw(),
+                19,
+            )?;
         } else {
             invariant(post.last_sequence >= pre.last_sequence, 20)?;
         }
@@ -290,7 +298,10 @@ impl ServiceOracle {
         }
         if let Some(frozen) = post.frozen_context {
             invariant(frozen.session_generation() == post.session_generation, 23)?;
-            invariant(frozen.calibration_revision() == post.calibration_revision, 24)?;
+            invariant(
+                frozen.calibration_revision() == post.calibration_revision,
+                24,
+            )?;
             invariant(frozen.settings_revision() == post.settings_revision, 25)?;
             invariant(frozen.destination_revision() == 1, 26)?;
         }
@@ -309,15 +320,15 @@ impl ServiceOracle {
                     invariant(pre.preview_pending || pre.rerun_pending, 33)?;
                     self.settlements = self.settlements.saturating_add(1);
                 }
-                ServiceEffect::RecordingStarted { destination, frozen } => {
+                ServiceEffect::RecordingStarted {
+                    destination,
+                    frozen,
+                } => {
                     recording_started = true;
                     invariant(pre.recording_phase.is_pending(), 34)?;
                     invariant(pre.frozen_context == Some(*frozen), 35)?;
                     invariant(post.frozen_context == Some(*frozen), 36)?;
-                    invariant(
-                        frozen.session_generation() == post.session_generation,
-                        37,
-                    )?;
+                    invariant(frozen.session_generation() == post.session_generation, 37)?;
                     invariant(
                         frozen.calibration_revision() == post.calibration_revision,
                         38,
@@ -633,12 +644,27 @@ fn command_request(
 fn build_script(seed: SimSeed) -> Result<Vec<ServiceInput>, u32> {
     let destination =
         RecordingDestination::new(format!("sim/trial-{}", seed.value() % 11)).map_err(|_| 89)?;
-    let preview_first = command_request(1, SESSION_A, CommandSource::Ui, ServiceCommand::PausePreview)
-        .map_err(|_| 90)?;
-    let duplicate_preview = command_request(2, SESSION_A, CommandSource::Ui, ServiceCommand::ResumePreview)
-        .map_err(|_| 91)?;
-    let stale_sequence_preview = command_request(1, SESSION_A, CommandSource::Ui, ServiceCommand::ResumePreview)
-        .map_err(|_| 92)?;
+    let preview_first = command_request(
+        1,
+        SESSION_A,
+        CommandSource::Ui,
+        ServiceCommand::PausePreview,
+    )
+    .map_err(|_| 90)?;
+    let duplicate_preview = command_request(
+        2,
+        SESSION_A,
+        CommandSource::Ui,
+        ServiceCommand::ResumePreview,
+    )
+    .map_err(|_| 91)?;
+    let stale_sequence_preview = command_request(
+        1,
+        SESSION_A,
+        CommandSource::Ui,
+        ServiceCommand::ResumePreview,
+    )
+    .map_err(|_| 92)?;
     let recording_start = |sequence: u64, generation: u64| ServiceInput::AdmitCommand {
         request: CommandRequest::RecordingStart {
             sequence: CommandSequence::new(sequence),
@@ -840,8 +866,8 @@ fn build_script(seed: SimSeed) -> Result<Vec<ServiceInput>, u32> {
 mod tests {
     use super::{build_script, input_tag};
     use crate::plan::{ScenarioId, ScenarioPlan};
-    use crate::runner::{RunOutcome, run_scenario};
     use crate::rng::SimSeed;
+    use crate::runner::{RunOutcome, run_scenario};
 
     #[test]
     fn app_service_scenario_replays_seed_exactly_and_preserves_invariants() {
@@ -871,7 +897,10 @@ mod tests {
             assert!(!output.contains("dispatches=0"), "{output}");
             assert!(!output.contains("notice_dedups=0"), "{output}");
             let trace = String::from_utf8(first.trace.bytes.clone()).expect("utf8 trace");
-            assert!(trace.contains("service actor=301 step=0 input=session outcome=hardware_reconciled"));
+            assert!(
+                trace
+                    .contains("service actor=301 step=0 input=session outcome=hardware_reconciled")
+            );
             assert!(trace.contains("outcome=dispatched"));
             assert!(trace.contains("outcome=rejected"));
             assert!(trace.contains("outcome=recording_started"));

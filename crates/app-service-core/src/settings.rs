@@ -850,7 +850,10 @@ pub fn render_settings(settings: &Settings) -> String {
         "default_source={}\n",
         settings.default_source.config_value()
     ));
-    output.push_str(&format!("window_size={}\n", settings.window_size.config_value()));
+    output.push_str(&format!(
+        "window_size={}\n",
+        settings.window_size.config_value()
+    ));
     output.push_str(&format!("voice_commands={}\n", settings.voice_commands));
     output.push_str(&format!("developer_mode={}\n", settings.developer_mode));
     output.push_str(&format!(
@@ -866,7 +869,10 @@ pub fn render_settings(settings: &Settings) -> String {
         "auto_setup_hot_pixel_calibration={}\n",
         settings.auto_setup_hot_pixel_calibration
     ));
-    output.push_str(&format!("auto_setup_wavegen={}\n", settings.auto_setup_wavegen));
+    output.push_str(&format!(
+        "auto_setup_wavegen={}\n",
+        settings.auto_setup_wavegen
+    ));
     output.push_str(&format!("auto_setup_scope={}\n", settings.auto_setup_scope));
     for (key, value) in settings.playback_shortcuts.config_pairs() {
         output.push_str(&format!("{key}={value}\n"));
@@ -956,7 +962,10 @@ pub fn parse_settings(text: &str) -> SettingsLoadOutcome {
                 continue;
             }
             let bindings = value.split(';').map(str::to_owned).collect::<Vec<_>>();
-            if let Err(reason) = settings.playback_shortcuts.set_bindings_for_load(action, bindings) {
+            if let Err(reason) = settings
+                .playback_shortcuts
+                .set_bindings_for_load(action, bindings)
+            {
                 shortcuts_valid = false;
                 issues.push(SettingsIssue::InvalidShortcut {
                     key: key.to_owned(),
@@ -1221,14 +1230,25 @@ mod tests {
             )),
             Some(PlaybackAction::TogglePlayback)
         );
-        assert!(shortcuts.replace(PlaybackAction::TogglePlayback, "left").is_err());
-        assert!(shortcuts.replace(PlaybackAction::TogglePlayback, "not a shortcut").is_err());
+        assert!(
+            shortcuts
+                .replace(PlaybackAction::TogglePlayback, "left")
+                .is_err()
+        );
+        assert!(
+            shortcuts
+                .replace(PlaybackAction::TogglePlayback, "not a shortcut")
+                .is_err()
+        );
         assert_eq!(normalize_binding(" CMD-Shift-A ").unwrap(), "shift-cmd-a");
         assert_eq!(binding_label("shift-space"), "⇧Space");
         assert!(shortcuts.validate().is_ok());
         for (index, action) in super::PLAYBACK_ACTIONS.into_iter().enumerate() {
             assert_eq!(action.index(), index);
-            assert_eq!(PlaybackAction::from_config_key(action.config_key()), Some(action));
+            assert_eq!(
+                PlaybackAction::from_config_key(action.config_key()),
+                Some(action)
+            );
         }
     }
 
@@ -1270,7 +1290,9 @@ mod tests {
         let empty = settings.apply_commands(&[SettingsCommand::SetOutputDir("  ".into())]);
         assert_eq!(empty, Err(SettingsError::EmptyOutputDirectory));
         let mut shortcuts = PlaybackShortcuts::default();
-        shortcuts.set_bindings(PlaybackAction::SeekBackward, Vec::new()).unwrap_err();
+        shortcuts
+            .set_bindings(PlaybackAction::SeekBackward, Vec::new())
+            .unwrap_err();
         let requirements = updated.hardware_requirements();
         assert!(requirements.auto_connect_camera);
         let bench = settings
@@ -1281,10 +1303,16 @@ mod tests {
             ])
             .unwrap();
         assert!(bench.recording_preparation_enabled());
-        assert!(bench.hardware_requirements().recording_preparation_enabled());
+        assert!(
+            bench
+                .hardware_requirements()
+                .recording_preparation_enabled()
+        );
         let mut policy = SettingsPolicy::new(settings);
         let revision = policy.revision();
-        let next = policy.apply(&[SettingsCommand::SetTheme(ThemeMode::System)]).unwrap();
+        let next = policy
+            .apply(&[SettingsCommand::SetTheme(ThemeMode::System)])
+            .unwrap();
         assert_eq!(next, revision + 1);
         assert_eq!(policy.revision(), next);
         let rejected = policy.apply(&[SettingsCommand::SetAccumulationMs(0)]);
@@ -1331,19 +1359,39 @@ mod tests {
         let outcome = parse_settings(text);
         assert!(outcome.recovered_corrupt);
         assert!(!outcome.clean());
-        assert!(outcome.issues.iter().any(|issue| matches!(issue, SettingsIssue::UnknownKey { key, .. } if key == "unknown_key")));
+        assert!(outcome.issues.iter().any(
+            |issue| matches!(issue, SettingsIssue::UnknownKey { key, .. } if key == "unknown_key")
+        ));
         assert!(outcome.issues.iter().any(|issue| matches!(issue, SettingsIssue::LegacyKey { from, to, .. } if from == "auto_connect_camera" && to == "auto_setup_camera_connect")));
-        assert!(outcome.issues.iter().any(|issue| matches!(issue, SettingsIssue::InvalidValue { key, .. } if key == "theme")));
+        assert!(outcome.issues.iter().any(
+            |issue| matches!(issue, SettingsIssue::InvalidValue { key, .. } if key == "theme")
+        ));
         assert!(outcome.issues.iter().any(|issue| matches!(issue, SettingsIssue::InvalidValue { key, .. } if key == "accumulation_ms")));
         assert!(outcome.issues.iter().any(|issue| matches!(issue, SettingsIssue::DuplicateKey { key, .. } if key == "voice_commands")));
-        assert!(outcome.issues.iter().any(|issue| matches!(issue, SettingsIssue::MalformedLine { .. })));
-        assert!(outcome.issues.iter().any(|issue| matches!(issue, SettingsIssue::InvalidShortcut { .. })));
+        assert!(
+            outcome
+                .issues
+                .iter()
+                .any(|issue| matches!(issue, SettingsIssue::MalformedLine { .. }))
+        );
+        assert!(
+            outcome
+                .issues
+                .iter()
+                .any(|issue| matches!(issue, SettingsIssue::InvalidShortcut { .. }))
+        );
         assert_eq!(outcome.settings.theme, ThemeMode::Dark);
-        assert_eq!(outcome.settings.accumulation_ms, super::DEFAULT_ACCUMULATION_MS);
+        assert_eq!(
+            outcome.settings.accumulation_ms,
+            super::DEFAULT_ACCUMULATION_MS
+        );
         assert!(!outcome.settings.auto_setup_camera_connect);
         assert!(!outcome.settings.voice_commands);
         assert_eq!(outcome.settings.output_dir, "recordings");
-        assert_eq!(outcome.settings.playback_shortcuts, PlaybackShortcuts::default());
+        assert_eq!(
+            outcome.settings.playback_shortcuts,
+            PlaybackShortcuts::default()
+        );
         assert!(outcome.settings.validate().is_ok());
     }
 
@@ -1367,14 +1415,22 @@ mod tests {
                 ..Settings::default()
             },
         );
-        assert!(matches!(invalid_save, Err(SettingsSaveError::Invalid(SettingsError::AccumulationOutOfRange(0)))));
+        assert!(matches!(
+            invalid_save,
+            Err(SettingsSaveError::Invalid(
+                SettingsError::AccumulationOutOfRange(0)
+            ))
+        ));
         let broken = MemoryStorage {
             value: RefCell::new(Some("theme=dark\n".into())),
             fail_read: true,
             fail_write: true,
             writes: RefCell::new(Vec::new()),
         };
-        assert_eq!(load_settings(&broken), Err(SettingsStorageError::Read("unreadable".into())));
+        assert_eq!(
+            load_settings(&broken),
+            Err(SettingsStorageError::Read("unreadable".into()))
+        );
         let failing = MemoryStorage {
             value: RefCell::new(None),
             fail_read: false,
@@ -1383,7 +1439,9 @@ mod tests {
         };
         assert_eq!(
             save_settings(&failing, &settings),
-            Err(SettingsSaveError::Storage(SettingsStorageError::Write("disk full".into())))
+            Err(SettingsSaveError::Storage(SettingsStorageError::Write(
+                "disk full".into()
+            )))
         );
         assert_eq!(settings.theme, ThemeMode::Dark);
     }

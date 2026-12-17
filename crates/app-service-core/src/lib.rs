@@ -24,10 +24,10 @@ pub use notification::{
     NotificationCenter,
 };
 pub use recording::{
-    ContextChange, ContextInvalidation, FrozenRecordingContext, InvalidationCause, PreparationError,
-    PreparationFailure, PreparationProgress, PreparationRequirements, PreparationStep,
-    PreparationTracker, RecordingDestination, RecordingError, RecordingFailure, RecordingPhase,
-    RecordingPolicy,
+    ContextChange, ContextInvalidation, FrozenRecordingContext, InvalidationCause,
+    PreparationError, PreparationFailure, PreparationProgress, PreparationRequirements,
+    PreparationStep, PreparationTracker, RecordingDestination, RecordingError, RecordingFailure,
+    RecordingPhase, RecordingPolicy,
 };
 pub use service::{
     AppService, AppServiceConfig, ServiceEffect, ServiceInput, ServiceRejection, ServiceResult,
@@ -37,7 +37,7 @@ pub use settings::{
     DEFAULT_ACCUMULATION_MS, KeyModifiers, MAX_ACCUMULATION_MS, MIN_ACCUMULATION_MS,
     PLAYBACK_ACTIONS, PlaybackAction, PlaybackShortcuts, Settings, SettingsCommand, SettingsError,
     SettingsIssue, SettingsLoadOutcome, SettingsPolicy, SettingsSaveError, SettingsStorage,
-    SettingsStorageError, ShortcutKey, ThemeMode, WindowSize, binding_label,
-    escape_setting_value, is_modifier_key, load_settings, normalize_binding, parse_settings,
-    render_settings, save_settings, unescape_setting_value,
+    SettingsStorageError, ShortcutKey, ThemeMode, WindowSize, binding_label, escape_setting_value,
+    is_modifier_key, load_settings, normalize_binding, parse_settings, render_settings,
+    save_settings, unescape_setting_value,
 };

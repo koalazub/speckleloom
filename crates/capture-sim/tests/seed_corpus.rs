@@ -304,17 +304,17 @@ fn seed_corpus_cli_runs_and_replays_every_scenario_across_seeds() {
             assert_eq!(value["seed"].as_u64(), Some(seed));
             assert_eq!(value["scenario"].as_str(), Some(scenario.name()));
             assert_eq!(value["config_sha256"].as_str(), Some(config_hex.as_str()));
-            assert_eq!(value["trace_sha256"].as_str(), Some(api_trace_hash.as_str()));
+            assert_eq!(
+                value["trace_sha256"].as_str(),
+                Some(api_trace_hash.as_str())
+            );
             assert_eq!(
                 value["output_sha256"].as_str(),
                 Some(api_output_hash.as_str())
             );
             assert_eq!(value["steps"].as_u64(), Some(api.steps));
             assert_eq!(fs::read(&trace_path).unwrap(), api.trace.bytes);
-            assert_eq!(
-                sha256_hex(&fs::read(&trace_path).unwrap()),
-                api_trace_hash
-            );
+            assert_eq!(sha256_hex(&fs::read(&trace_path).unwrap()), api_trace_hash);
 
             let trace_hash = value["trace_sha256"].as_str().unwrap();
             let output_hash = value["output_sha256"].as_str().unwrap();
@@ -500,7 +500,10 @@ fn trace_output_step_and_time_limits_are_bounded_and_typed() {
         );
         assert_report_invariants(&pending_report, &pending_plan, SimSeed::new(5));
         assert!(first.output.len() <= MAX_RUN_OUTPUT_BYTES);
-        assert_eq!(first.metadata.trace_schema_version, capture_sim::TRACE_SCHEMA_VERSION);
+        assert_eq!(
+            first.metadata.trace_schema_version,
+            capture_sim::TRACE_SCHEMA_VERSION
+        );
         assert_eq!(
             first.metadata.protocol_schema_version,
             capture_sim::PROTOCOL_SCHEMA_VERSION
@@ -558,7 +561,10 @@ fn failure_seed_minimization_labels_and_replays_exact_trace() {
     let (minimized, label) = minimize_seed(&plan, original_seed).expect("failing seed");
     assert_eq!(label, "oracle:liveness:liveness.stalled");
     assert!(minimized < original_seed);
-    assert_eq!(minimize_seed(&plan, original_seed), Some((minimized, label.clone())));
+    assert_eq!(
+        minimize_seed(&plan, original_seed),
+        Some((minimized, label.clone()))
+    );
 
     let first = run_scenario(SimSeed::new(minimized), &plan).unwrap();
     let second = run_scenario(SimSeed::new(minimized), &plan).unwrap();
@@ -598,8 +604,14 @@ fn failure_seed_minimization_labels_and_replays_exact_trace() {
     assert!(run_stdout.contains("status=failed"));
     assert!(run_stdout.contains("failure=oracle"));
     assert_eq!(field(&run_stdout, "seed"), seed_text);
-    assert_eq!(field(&run_stdout, "trace_sha256"), first.trace.hash.to_hex());
-    assert_eq!(field(&run_stdout, "output_sha256"), first.output_hash.to_hex());
+    assert_eq!(
+        field(&run_stdout, "trace_sha256"),
+        first.trace.hash.to_hex()
+    );
+    assert_eq!(
+        field(&run_stdout, "output_sha256"),
+        first.output_hash.to_hex()
+    );
     assert_eq!(field(&run_stdout, "replay_command"), first.replay_command);
     let trace_hash = field(&run_stdout, "trace_sha256");
     let output_hash = field(&run_stdout, "output_sha256");

@@ -29,7 +29,9 @@ impl HotPixelBaselineStatus {
             Self::Cancelled => wire::HotPixelBaselineStatus::Cancelled,
             Self::RejectedStaleGeneration => wire::HotPixelBaselineStatus::RejectedStaleGeneration,
             Self::RejectedAlreadyRunning => wire::HotPixelBaselineStatus::RejectedAlreadyRunning,
-            Self::RejectedUnknownGeneration => wire::HotPixelBaselineStatus::RejectedUnknownGeneration,
+            Self::RejectedUnknownGeneration => {
+                wire::HotPixelBaselineStatus::RejectedUnknownGeneration
+            }
             Self::RejectedNotIdle => wire::HotPixelBaselineStatus::RejectedNotIdle,
             Self::RejectedGeometry => wire::HotPixelBaselineStatus::RejectedGeometry,
         }
@@ -89,7 +91,10 @@ impl std::fmt::Display for HotPixelGeometryError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OutsideSensorBounds { width, height } => {
-                write!(formatter, "hot-pixel geometry {width}x{height} is outside sensor bounds")
+                write!(
+                    formatter,
+                    "hot-pixel geometry {width}x{height} is outside sensor bounds"
+                )
             }
             Self::Overflow => formatter.write_str("hot-pixel geometry overflows"),
             Self::InvalidProfile(message) => formatter.write_str(message),
@@ -150,10 +155,20 @@ impl HotPixelDetector {
 
     pub fn start_unanchored(&mut self, generation: u64) -> HotPixelBaselineReport {
         if generation == 0 || generation <= self.last_generation {
-            return self.empty_report(HotPixelBaselineStatus::RejectedStaleGeneration, generation, 0, 0);
+            return self.empty_report(
+                HotPixelBaselineStatus::RejectedStaleGeneration,
+                generation,
+                0,
+                0,
+            );
         }
         if self.active.is_some() {
-            return self.empty_report(HotPixelBaselineStatus::RejectedAlreadyRunning, generation, 0, 0);
+            return self.empty_report(
+                HotPixelBaselineStatus::RejectedAlreadyRunning,
+                generation,
+                0,
+                0,
+            );
         }
         self.counts.fill(0);
         self.active = Some(ActiveBaseline {
@@ -173,7 +188,8 @@ impl HotPixelDetector {
         };
         if !active.anchored {
             active.anchored = true;
-            active.start_sensor_time_us = events.first().map_or(sensor_clock_us, |event| event.t_us);
+            active.start_sensor_time_us =
+                events.first().map_or(sensor_clock_us, |event| event.t_us);
             active.end_sensor_time_us = events
                 .last()
                 .map_or(sensor_clock_us, |event| event.t_us)
@@ -231,7 +247,9 @@ impl HotPixelDetector {
         let window_duration_us = active
             .end_sensor_time_us
             .saturating_sub(active.start_sensor_time_us);
-        if active.sampled_event_count < self.profile.detection.minimum_events || window_duration_us == 0 {
+        if active.sampled_event_count < self.profile.detection.minimum_events
+            || window_duration_us == 0
+        {
             let mut report = self.empty_report(
                 HotPixelBaselineStatus::Completed,
                 active.generation,
@@ -252,7 +270,8 @@ impl HotPixelDetector {
             sorted.get(middle).copied().unwrap_or(0) as f64
         };
         let median_rate_hz = median_count / seconds;
-        let threshold_rate_hz = median_rate_hz * f64::from(self.profile.detection.median_multiplier);
+        let threshold_rate_hz =
+            median_rate_hz * f64::from(self.profile.detection.median_multiplier);
         let threshold_count = median_count * f64::from(self.profile.detection.median_multiplier);
         let mut candidates = Vec::new();
         let mut qualifying = 0u64;
@@ -384,7 +403,9 @@ impl HotPixelRuntime {
     pub fn new(profile: HotPixelProfileState) -> Result<Self, String> {
         let mut evidence = HotPixelEvidenceState::default();
         let detector = match profile.active() {
-            Some(profile) => Some(HotPixelDetector::new(profile).map_err(|error| error.to_string())?),
+            Some(profile) => {
+                Some(HotPixelDetector::new(profile).map_err(|error| error.to_string())?)
+            }
             None => {
                 if !profile.is_legacy() {
                     evidence.invalidate("unsupported_pixel_mask_profile");
@@ -417,20 +438,36 @@ impl HotPixelRuntime {
         self.evidence.recording_evidence()
     }
 
-    pub fn start_baseline(&mut self, recording_requested: bool, generation: u64) -> HotPixelBaselineReport {
+    pub fn start_baseline(
+        &mut self,
+        recording_requested: bool,
+        generation: u64,
+    ) -> HotPixelBaselineReport {
         if recording_requested {
-            return rejected_report(self.profile, generation, HotPixelBaselineStatus::RejectedNotIdle);
+            return rejected_report(
+                self.profile,
+                generation,
+                HotPixelBaselineStatus::RejectedNotIdle,
+            );
         }
         match self.detector.as_mut() {
             Some(detector) => detector.start_unanchored(generation),
-            None => rejected_report(self.profile, generation, HotPixelBaselineStatus::RejectedGeometry),
+            None => rejected_report(
+                self.profile,
+                generation,
+                HotPixelBaselineStatus::RejectedGeometry,
+            ),
         }
     }
 
     pub fn stop_baseline(&mut self, generation: u64) -> HotPixelBaselineReport {
         let report = match self.detector.as_mut() {
             Some(detector) => detector.finish(generation),
-            None => rejected_report(self.profile, generation, HotPixelBaselineStatus::RejectedGeometry),
+            None => rejected_report(
+                self.profile,
+                generation,
+                HotPixelBaselineStatus::RejectedGeometry,
+            ),
         };
         if report.status == HotPixelBaselineStatus::Completed {
             self.evidence.evidence = Some(report.clone());
@@ -493,7 +530,8 @@ fn rejected_report(
 }
 
 pub fn hot_pixel_report_packet(report: &HotPixelBaselineReport) -> Result<Vec<u8>, String> {
-    let profile = if report.mask_profile.support() == native_stream_types::PixelMaskSupport::Supported
+    let profile = if report.mask_profile.support()
+        == native_stream_types::PixelMaskSupport::Supported
         && report.status != HotPixelBaselineStatus::RejectedGeometry
     {
         capture_protocol_core::HotPixelProfileState::Active(HotPixelProfile {
@@ -538,18 +576,24 @@ pub fn hot_pixel_report_packet(report: &HotPixelBaselineReport) -> Result<Vec<u8
     .map_err(|error| format!("could not encode the hot-pixel baseline report: {error}"))
 }
 
-pub fn hot_pixel_baseline_metadata(evidence: HotPixelRecordingEvidence) -> BTreeMap<String, String> {
+pub fn hot_pixel_baseline_metadata(
+    evidence: HotPixelRecordingEvidence,
+) -> BTreeMap<String, String> {
     let (status, missing_reason) = match evidence {
-        HotPixelRecordingEvidence::Available(status) => {
-            (status.metadata_name().to_owned(), "not_applicable".to_owned())
-        }
+        HotPixelRecordingEvidence::Available(status) => (
+            status.metadata_name().to_owned(),
+            "not_applicable".to_owned(),
+        ),
         HotPixelRecordingEvidence::Unavailable(reason) => {
             ("unavailable".to_owned(), reason.to_owned())
         }
     };
     BTreeMap::from([
         ("hot_pixel_baseline_status".to_owned(), status),
-        ("hot_pixel_baseline_missing_reason".to_owned(), missing_reason),
+        (
+            "hot_pixel_baseline_missing_reason".to_owned(),
+            missing_reason,
+        ),
     ])
 }
 
@@ -567,7 +611,10 @@ mod tests {
             detector.start_unanchored(0).status,
             HotPixelBaselineStatus::RejectedStaleGeneration
         );
-        assert_eq!(detector.start_unanchored(1).status, HotPixelBaselineStatus::Running);
+        assert_eq!(
+            detector.start_unanchored(1).status,
+            HotPixelBaselineStatus::Running
+        );
         let events = (0..500)
             .map(|index| NativeEvent {
                 t_us: index * 10,
