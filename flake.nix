@@ -109,8 +109,9 @@
       };
       cargoLockPackages = (builtins.fromTOML (builtins.readFile (rustSource + "/Cargo.lock"))).package;
       cargoVendorPackages = builtins.filter (package: package ? source) cargoLockPackages;
+      runeSourcePrefix = "git+${runePin.url}?rev=${runePin.rev}#${runePin.rev}";
       runePackages = builtins.filter (
-        package: (package ? source) && lib.hasPrefix "git+${runePin.url}" package.source
+        package: (package ? source) && package.source == runeSourcePrefix
       ) cargoLockPackages;
       runeVersions = lib.listToAttrs (
         map (package: {
@@ -118,8 +119,7 @@
           value = package.version;
         }) runePackages
       );
-      runeVendorFor =
-        package: if lib.hasPrefix "git+${runePin.url}" package.source then runeVendor else cargoVendor;
+      runeVendorFor = package: if package.source == runeSourcePrefix then runeVendor else cargoVendor;
       gpuiPackage = lib.findFirst (
         package: package.name == "gpui" && package ? source
       ) null cargoLockPackages;
@@ -135,7 +135,7 @@
           ''
             mkdir -p "$out"
             ${lib.concatMapStringsSep "\n" (package: ''
-              cp -a ${cargoVendor}/${package.name}-${package.version} "$out/${package.name}-${package.version}"
+              cp -RL ${cargoVendor}/${package.name}-${package.version} "$out/${package.name}-${package.version}"
               chmod -R u+w "$out/${package.name}-${package.version}"
             '') runePackages}
             nu --no-config-file ${./tools/rune-vendor-patch.nu} "$out" ${lib.escapeShellArg (builtins.toJSON runeVersions)}
@@ -167,6 +167,7 @@
         inherit cargoDeps;
         preBuild = ''
           export RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=/build --remap-path-prefix=${rustSource}=/source"
+          export RUNE_REQUIRE_PRECOMPILED_SHADERS=1
         '';
         cargoBuildFlags = [ "--workspace" ];
         buildInputs = [

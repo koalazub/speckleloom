@@ -104,8 +104,8 @@ rune-smoke-headless: rune-pin-check
     cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- --tree target/rune-smoke-gpu.json --scene on --settle
 
 rune-smoke-window: rune-pin-check
-    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "2000" } { cargo run -p migration-smoke --locked --bin rune-smoke -- }
-    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "2000" } { cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- }
+    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "5000" } { cargo run -p migration-smoke --locked --bin rune-smoke -- }
+    with-env { RUNE_SMOKE_NATIVE_WINDOW: "1", RUNE_SMOKE_QUIT_MS: "5000" } { cargo run -p migration-smoke --locked --bin rune-gpu-smoke -- }
 
 rune-smoke-self-check: rune-pin-check
     with-env { RUNE_SMOKE_SELF_CHECK: "1" } { cargo run -p migration-smoke --locked --bin rune-smoke -- }

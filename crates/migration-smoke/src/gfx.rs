@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::SmokeProbe;
 use rune::compose::{Compositor, DeviceKey, Frame, GpuHandle};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub const SLOT: u32 = 1;
 pub const WIDTH: f32 = 320.0;
@@ -310,11 +312,15 @@ pub struct Pattern {
     built: Arc<Mutex<Option<Engine>>>,
     engine: Option<Engine>,
     time: f32,
+    probe: Option<Arc<SmokeProbe>>,
 }
 
 impl Pattern {
-    pub fn new() -> Pattern {
-        Pattern::default()
+    pub fn new(probe: Option<Arc<SmokeProbe>>) -> Pattern {
+        Pattern {
+            probe,
+            ..Pattern::default()
+        }
     }
 }
 
@@ -331,18 +337,39 @@ impl Compositor<crate::State> for Pattern {
             match f.gpu_handle() {
                 Some(gpu) if !rune::is_headless() => {
                     let built = Arc::clone(&self.built);
+                    let probe = self.probe.clone();
                     std::thread::spawn(move || {
-                        if let Some(engine) = build_on(&gpu)
-                            && !gpu.is_lost()
-                        {
-                            match built.lock() {
+                        match catch_unwind(AssertUnwindSafe(|| build_on(&gpu))) {
+                            Ok(Some(engine)) if !gpu.is_lost() => match built.lock() {
                                 Ok(mut slot) => *slot = Some(engine),
                                 Err(poisoned) => *poisoned.into_inner() = Some(engine),
+                            },
+                            Ok(Some(_)) => {
+                                if let Some(probe) = &probe {
+                                    probe.fail(
+                                        "GPU device was lost before the pattern engine was ready",
+                                    );
+                                }
+                            }
+                            Ok(None) => {
+                                if let Some(probe) = &probe {
+                                    probe.fail("GPU pattern engine could not be built");
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(probe) = &probe {
+                                    probe.fail("GPU pattern engine panicked during initialization");
+                                }
                             }
                         }
                     });
                 }
-                _ => self.engine = Some(build(f.device, f.device_key())),
+                _ => {
+                    self.engine = Some(build(f.device, f.device_key()));
+                    if let Some(probe) = &self.probe {
+                        probe.built();
+                    }
+                }
             }
         }
         let completed = match self.built.lock() {
@@ -353,6 +380,9 @@ impl Compositor<crate::State> for Pattern {
             && Some(engine.key) == self.key
         {
             self.engine = Some(engine);
+            if let Some(probe) = &self.probe {
+                probe.built();
+            }
         }
         let Some(engine) = self.engine.as_mut() else {
             return f.draw_ui();
@@ -393,6 +423,9 @@ impl Compositor<crate::State> for Pattern {
             pass.set_immediates(0, bytemuck::cast_slice(&place));
             pass.draw(0..4, 0..1);
         });
+        if let Some(probe) = &self.probe {
+            probe.presented();
+        }
     }
 
     fn release_gpu(&mut self) {

@@ -33,9 +33,11 @@ def dependency-tables [manifest: record, label: string] {
         }
     }
     let patch = ($manifest | get -o patch | default {})
-    let crates_io = ($patch | get -o "crates-io" | default {})
-    for key in ($crates_io | columns) {
-        $rows = ($rows | append { where: "patch.crates-io", key: $key, spec: ($crates_io | get $key) })
+    for table_name in ($patch | columns) {
+        let table = ($patch | get $table_name)
+        for key in ($table | columns) {
+            $rows = ($rows | append { where: $"patch.($table_name)", key: $key, spec: ($table | get $key) })
+        }
     }
     $rows
 }
@@ -73,7 +75,7 @@ for manifest in $manifests {
     for row in (dependency-tables $manifest.table $manifest.label) {
         let keys = (record-keys $row.spec)
         let name = if ("package" in $keys) { $row.spec.package } else { $row.key }
-        let is_patch = $row.where == "patch.crates-io"
+        let is_patch = ($row.where | str starts-with "patch.")
         let inherited = ("workspace" in $keys) and ($row.spec.workspace == true)
         if $inherited {
             continue
@@ -137,23 +139,30 @@ if not ($lock_path | path exists) {
     mut rune_sources = []
     for package in $packages {
         let name = ($package | get -o name | default "")
+        let version = ($package | get -o version | default "")
         let source = ($package | get -o source | default "")
+        let rune_crate = (is-rune-crate $name)
         if ($source | str starts-with "git+") {
             let without_prefix = ($source | str replace --regex '^git\+' '')
-            let parts = ($without_prefix | split row "#")
-            let url_part = ($parts | first | split row "?" | first)
-            let url = (normalize-url $url_part)
-            let commit = ($parts | last)
+            let hash_parts = ($without_prefix | split row "#")
+            let before_hash = ($hash_parts | first)
+            let commit = if (($hash_parts | length) > 1) { ($hash_parts | last) } else { "" }
+            let query_parts = ($before_hash | split row "?")
+            let url = (normalize-url ($query_parts | first))
+            let query = if (($query_parts | length) > 1) { ($query_parts | skip 1 | str join "?") } else { "" }
             if $url == $expected_url {
-                $rune_sources = ($rune_sources | append { name: $name, version: ($package | get -o version | default ""), commit: $commit })
+                $rune_sources = ($rune_sources | append { name: $name, version: $version, commit: $commit, query: $query })
+                if $query != $"rev=($expected_rev)" {
+                    $problems = ($problems | append $"Cargo.lock: ($name) source query '($query)' does not pin rev=($expected_rev)")
+                }
+                if $commit != $expected_rev {
+                    $problems = ($problems | append $"Cargo.lock: ($name) resolves to ($commit), not ($expected_rev)")
+                }
+            } else if $rune_crate {
+                $problems = ($problems | append $"Cargo.lock: ($name) resolves from foreign Rune git source ($url)")
             }
-        } else if (is-rune-crate $name) and ($name != "rune-ui") {
-            if not ($source | is-empty) {
-                $problems = ($problems | append $"Cargo.lock: ($name) resolves from ($source), not the Rune git URL")
-            }
-        }
-        if $name == "rune" and $source == "" {
-            $problems = ($problems | append "Cargo.lock: rune resolves outside the pinned git source")
+        } else if $rune_crate {
+            $problems = ($problems | append $"Cargo.lock: ($name) resolves from ($source), not the pinned Rune git source")
         }
     }
     if ($rune_sources | is-empty) {
@@ -162,11 +171,6 @@ if not ($lock_path | path exists) {
         let commits = ($rune_sources | get commit | uniq)
         if ($commits | length) > 1 {
             $problems = ($problems | append $"Cargo.lock: Rune crates resolve to multiple commits: ($commits | str join ', ')")
-        }
-        for commit in $commits {
-            if $commit != $expected_rev {
-                $problems = ($problems | append $"Cargo.lock: Rune resolves to ($commit), not ($expected_rev)")
-            }
         }
         let primary = ($rune_sources | where name == "rune")
         if ($primary | is-empty) {
@@ -181,10 +185,8 @@ if not ($lock_path | path exists) {
     let patch_table = ($lock | get -o patch | default {})
     let unused = ($patch_table | get -o unused | default [])
     for entry in $unused {
-        let name = ($entry | get -o name | default "")
-        if (is-rune-crate $name) or ($name in $wanted_patches) {
-            $problems = ($problems | append $"Cargo.lock: unused patch entry for ($name)")
-        }
+        let name = ($entry | get -o name | default "<unknown>")
+        $problems = ($problems | append $"Cargo.lock: unused patch entry for ($name)")
     }
 }
 

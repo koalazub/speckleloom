@@ -2,9 +2,11 @@
 
 mod smoke;
 
+use rune::AppHandle;
 use rune::tok::{self, motion, type_};
 use rune::{App, AppSpec, Cx, El, Runtime, col, el, text};
 use std::fmt;
+use std::time::Duration;
 
 #[derive(Default)]
 struct State {
@@ -87,6 +89,13 @@ fn self_check() -> Result<(), SmokeFailure> {
     Ok(())
 }
 
+fn schedule_auto_quit<S: 'static>(handle: AppHandle<S>, delay_ms: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        handle.quit();
+    });
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var_os("RUNE_SMOKE_SELF_CHECK").is_some() {
         self_check()?;
@@ -95,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let app = App::new(spec());
     if let Some(delay) = smoke::native_window_quit_delay_ms() {
-        smoke::schedule_auto_quit(app.handle(), delay);
+        schedule_auto_quit(app.handle(), delay);
     }
     app.run();
     Ok(())
