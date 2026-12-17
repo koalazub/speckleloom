@@ -312,6 +312,7 @@ fn exercise(scenario: &str) {
     if scenario == "graceful" {
         assert!(status.success(), "{status}; log={log:?}");
         assert!(!marker.exists());
+        assert!(!recording_completion::recovery_marker_path(&fixture.path).exists());
         assert!(
             log.iter()
                 .any(|line| line.contains("fixture-finalization-receipt"))

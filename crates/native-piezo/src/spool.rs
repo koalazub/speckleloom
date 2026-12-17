@@ -160,10 +160,12 @@ pub fn encode_spool_record(batch: &PiezoBatch) -> Result<Vec<u8>, PiezoSpoolErro
             limit: MAX_PIEZO_SPOOL_RECORD_BYTES,
         });
     }
-    let length = u32::try_from(payload.len()).map_err(|_| PiezoSpoolError::InvalidRecordSize {
-        bytes: payload.len(),
-        limit: MAX_PIEZO_SPOOL_RECORD_BYTES,
-    })?;
+    let length = u32::try_from(payload.len())
+        .ok()
+        .ok_or(PiezoSpoolError::InvalidRecordSize {
+            bytes: payload.len(),
+            limit: MAX_PIEZO_SPOOL_RECORD_BYTES,
+        })?;
     let mut record = Vec::with_capacity(4 + payload.len());
     record.extend_from_slice(&length.to_le_bytes());
     record.extend_from_slice(&payload);

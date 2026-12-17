@@ -889,12 +889,12 @@ fn native_display_pure_rate_math_and_typed_policy_errors_are_total() {
         AutomaticDisplayController::new(settings(wire::DisplayPreset::Balanced, 50)).unwrap();
     assert!(controller.observe(&batch(2, 0, 0), now).is_none());
     assert_eq!(controller.applied().accumulation_ms, 50);
-    let settings = VisualizationSettings {
+    let invalid_settings = VisualizationSettings {
         accumulation_ms: 0,
         ..Default::default()
     };
     assert!(matches!(
-        AutomaticDisplayController::try_new(settings),
+        AutomaticDisplayController::try_new(invalid_settings),
         Err(DisplayPolicyError::InvalidSettings(_))
     ));
     let mut fixed_rate = settings(wire::DisplayPreset::Balanced, 50);

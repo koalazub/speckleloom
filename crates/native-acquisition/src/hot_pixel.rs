@@ -153,7 +153,8 @@ impl HotPixelDetector {
             })?;
         let pixels = geometry
             .pixel_count_usize()
-            .map_err(|_| HotPixelGeometryError::Overflow)?;
+            .ok()
+            .ok_or(HotPixelGeometryError::Overflow)?;
         profile.mask.validate()?;
         profile.detection.validate()?;
         Ok(Self {

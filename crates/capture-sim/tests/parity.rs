@@ -1000,6 +1000,7 @@ fn rrd_staged_publication_matches_production_rrd_output_and_simulated_envelope_b
 
     let tree = TempTree::new("rrd-production");
     let real_destination = tree.resolve(&destination);
+    fs::create_dir_all(real_destination.parent().unwrap()).unwrap();
     let mut output = RrdOutput::create(&real_destination, 1024).unwrap();
     let production_staging = output.path().parent().unwrap().to_path_buf();
     assert_eq!(

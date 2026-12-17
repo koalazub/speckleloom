@@ -9,22 +9,21 @@ use native_acquisition::{
     AcquisitionCore, AcquisitionFailure, AcquisitionFailureKind, BATCH_MAX_AGE, BatchRouting,
     CameraBlock, CameraCatalog, CameraConfigurationCallStatus, CameraConfigurationDecision,
     CameraConfigurationRuntime, CameraConfigurationSubmission, CameraConfigurationTicket,
-    CameraDecoder, CameraDiscoveryError, CameraModelId, CameraOpenErrorKind, CameraOpenFailure,
-    CameraProbeOutcome, CameraReconcileAction, CameraReconcileTrigger, CameraReconciler,
-    CameraRuntime, CameraRuntimeEvent, CameraSerial, CameraSessionCore, CameraUsbSpeed,
-    CapturedBatch, ChannelId, DerivedOutputFailure, DerivedOutputFailureKind,
-    DeviceSensorConfiguration, EnumeratedCamera, FailureCategory, FrameImage, HostTime,
-    HotPixelBaselineStatus, HotPixelProfileState, HotPixelRecordingEvidence, HotPixelRuntime,
-    LedgerSummary, McapStorageReceipt, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, PiezoDrainOutcome,
-    PiezoLink, PiezoMachine, PiezoPhase, PiezoStepOutput, PreviewPipeline, PreviewRenderer,
-    PreviewSettings, PreviewWorkerOutput, RECORDING_BATCH_HANDOFF_OVERHEAD,
+    CameraDecoder, CameraDeviceEnumerator, CameraDiscoveryError, CameraModelId,
+    CameraOpenErrorKind, CameraOpenFailure, CameraProbeOutcome, CameraReconcileAction,
+    CameraReconcileTrigger, CameraReconciler, CameraRuntime, CameraRuntimeEvent, CameraSerial,
+    CameraSessionCore, CameraUsbSpeed, CapturedBatch, ChannelId, DerivedOutputFailure,
+    DerivedOutputFailureKind, DeviceSensorConfiguration, EnumeratedCamera, FailureCategory,
+    FrameImage, HostTime, HotPixelBaselineStatus, HotPixelProfileState, HotPixelRecordingEvidence,
+    HotPixelRuntime, LedgerSummary, McapStorageReceipt, MonoTime, PREVIEW_SLOT_BYTES_LIMIT,
+    PiezoDrainOutcome, PiezoLink, PiezoMachine, PiezoPhase, PiezoStepOutput, PreviewPipeline,
+    PreviewRenderer, PreviewSettings, PreviewWorkerOutput, RECORDING_BATCH_HANDOFF_OVERHEAD,
     RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt, RawRecordingCompletion, RawStorageAbort,
-    RawStorageReceipt, RawTrialPhase, ReaderClock, ReaderWaiter, RecordEpoch,
-    RecordingQueueCore, RecordingQueueEntry, RecordingQueueLimits, RecordingStartFailureKind,
-    RecordingStorage, RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest,
-    ReplaceLatestSlot, RerunCommand, RerunLifecycle, default_evk4_capabilities,
-    hot_pixel_report_packet, initial_state_from_sensor, recording_start_configuration,
-    reopened_state_from_sensor,
+    RawStorageReceipt, RawTrialPhase, ReaderClock, ReaderWaiter, RecordEpoch, RecordingQueueCore,
+    RecordingQueueEntry, RecordingQueueLimits, RecordingStartFailureKind, RecordingStorage,
+    RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest, ReplaceLatestSlot,
+    RerunCommand, RerunLifecycle, default_evk4_capabilities, hot_pixel_report_packet,
+    initial_state_from_sensor, recording_start_configuration, reopened_state_from_sensor,
 };
 use native_stream_types::{
     EVK4_HOT_PIXEL_PROFILE, MAX_NATIVE_BATCH_EVENTS, NativeDeviceInfo, NativeDriverHealth,
@@ -225,14 +224,15 @@ impl SimCameraRuntime {
             received_monotonic_ns,
             EPOCH_UNIX_BASE_NS.saturating_add(received_monotonic_ns),
         );
-        self.events.push_back(CameraRuntimeEvent::Block(CameraBlock {
-            bytes,
-            received,
-            first_after_overflow: false,
-            backlog_packets,
-            oldest_block_age_us,
-            dropped_packets,
-        }));
+        self.events
+            .push_back(CameraRuntimeEvent::Block(CameraBlock {
+                bytes,
+                received,
+                first_after_overflow: false,
+                backlog_packets,
+                oldest_block_age_us,
+                dropped_packets,
+            }));
     }
 
     fn generate_events(
@@ -271,8 +271,7 @@ impl SimCameraRuntime {
     ) {
         if health_enabled {
             let backlog_packets = self.rng.below(4);
-            let oldest_block_age_us =
-                250_u64.saturating_add(self.rng.below(4).saturating_mul(250));
+            let oldest_block_age_us = 250_u64.saturating_add(self.rng.below(4).saturating_mul(250));
             self.push_camera_block(
                 events,
                 triggers,
@@ -805,10 +804,7 @@ fn storage_failure(operation: &'static str, error: FinalizationError) -> Recordi
     RecordingStorageError::new(operation, error.to_string())
 }
 
-fn parse_vfs_path(
-    value: &str,
-    operation: &'static str,
-) -> Result<VfsPath, RecordingStorageError> {
+fn parse_vfs_path(value: &str, operation: &'static str) -> Result<VfsPath, RecordingStorageError> {
     match VfsPath::parse(value) {
         Ok(path) => Ok(path),
         Err(error) => Err(RecordingStorageError::new(operation, error.to_string())),
@@ -847,8 +843,7 @@ fn encode_native_events(events: &[NativeEvent]) -> Vec<u8> {
 }
 
 fn encode_native_triggers(triggers: &[NativeTrigger]) -> Vec<u8> {
-    let mut payload =
-        Vec::with_capacity(8_usize.saturating_add(triggers.len().saturating_mul(10)));
+    let mut payload = Vec::with_capacity(8_usize.saturating_add(triggers.len().saturating_mul(10)));
     payload.extend_from_slice(b"TRG1");
     payload.extend_from_slice(&(triggers.len() as u32).to_le_bytes());
     for trigger in triggers {
@@ -915,9 +910,7 @@ impl VfsRecordingStorage {
         let Some((_, record)) = self.recordings.iter().next() else {
             return Ok(());
         };
-        if raw_complete
-            && crate::storage::validate_raw_path(&self.vfs, &record.raw_path).is_err()
-        {
+        if raw_complete && crate::storage::validate_raw_path(&self.vfs, &record.raw_path).is_err() {
             return Err(SimulationError::Invariant { code: 252 });
         }
         if derived_complete
@@ -1005,9 +998,8 @@ impl RecordingStorage for VfsRecordingStorage {
             Ok(_) => {
                 record.raw_blocks_admitted = record.raw_blocks_admitted.saturating_add(1);
                 record.raw_blocks_written = record.raw_blocks_written.saturating_add(1);
-                record.raw_bytes_written = record
-                    .raw_bytes_written
-                    .saturating_add(bytes.len() as u64);
+                record.raw_bytes_written =
+                    record.raw_bytes_written.saturating_add(bytes.len() as u64);
                 Ok(())
             }
             Err(error) => Err(storage_failure("admit_raw_block", error)),
@@ -1105,9 +1097,8 @@ impl RecordingStorage for VfsRecordingStorage {
             };
             match append {
                 Ok(()) => {
-                    record.mcap_events = record
-                        .mcap_events
-                        .saturating_add(batch.events.len() as u64);
+                    record.mcap_events =
+                        record.mcap_events.saturating_add(batch.events.len() as u64);
                 }
                 Err(error) => return Err(storage_failure("submit_mcap_batch", error)),
             }
@@ -1170,9 +1161,7 @@ impl RecordingStorage for VfsRecordingStorage {
         };
         match append {
             Ok(()) => {
-                record.mcap_piezo = record
-                    .mcap_piezo
-                    .saturating_add(batch.samples.len() as u64);
+                record.mcap_piezo = record.mcap_piezo.saturating_add(batch.samples.len() as u64);
                 Ok(())
             }
             Err(error) => Err(storage_failure("submit_mcap_piezo", error)),
@@ -1785,10 +1774,7 @@ impl AcquisitionSimulation {
     }
 
     fn poll_camera(&mut self, now_ns: u64) -> SimCameraPoll {
-        let now = HostTime::from_nanoseconds(
-            now_ns,
-            EPOCH_UNIX_BASE_NS.saturating_add(now_ns),
-        );
+        let now = HostTime::from_nanoseconds(now_ns, EPOCH_UNIX_BASE_NS.saturating_add(now_ns));
         match self.camera_runtime.poll_event(now) {
             CameraRuntimeEvent::Block(block) => match self.camera_decoder.decode(&block) {
                 Ok(Some(batch)) => SimCameraPoll::Batch(Arc::new(batch)),
@@ -2779,10 +2765,7 @@ impl AcquisitionSimulation {
                 },
             )?;
             self.camera_runtime.fail_next_configuration = true;
-            match self
-                .camera_runtime
-                .update_configuration(&invalid.requested)
-            {
+            match self.camera_runtime.update_configuration(&invalid.requested) {
                 Err(failure) => {
                     let _ = failure.category();
                 }
@@ -2800,9 +2783,13 @@ impl AcquisitionSimulation {
             stale_generation.session_generation = SESSION_GENERATION.saturating_sub(1);
             stale_generation.requested.enable_external_trigger =
                 !stale_generation.requested.enable_external_trigger;
-            let stale_decision =
-                self.config
-                    .apply_request(stale_generation.clone(), false, false, idle_phase, false);
+            let stale_decision = self.config.apply_request(
+                stale_generation.clone(),
+                false,
+                false,
+                idle_phase,
+                false,
+            );
             if !matches!(stale_decision, CameraConfigurationDecision::StaleGeneration) {
                 return Err(SimulationError::Invariant { code: 106 });
             }

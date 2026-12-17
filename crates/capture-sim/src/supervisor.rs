@@ -752,6 +752,8 @@ impl SupervisorMachine {
         };
         if let Some(chunk) = fault_chunk {
             self.protocol_failures = self.protocol_failures.saturating_add(1);
+            self.supervisor_decoder =
+                FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
             self.trace("worker_emit_fault", self.spec.fault.name());
             if let Err(error) = self.stdout_queue.push(&chunk) {
                 self.slow_consumer_error = true;
@@ -1327,17 +1329,17 @@ impl SupervisorMachine {
         if self.poisoned {
             return SupervisorOutcome::Quarantined;
         }
-        if self.protocol_error.is_some() {
-            return SupervisorOutcome::ProtocolFailed;
-        }
-        if self.control_failure {
-            return SupervisorOutcome::ControlFailed;
-        }
         if self.worker_signaled {
             return SupervisorOutcome::Signaled;
         }
         if self.worker_crashed {
             return SupervisorOutcome::Crashed;
+        }
+        if self.protocol_error.is_some() {
+            return SupervisorOutcome::ProtocolFailed;
+        }
+        if self.control_failure {
+            return SupervisorOutcome::ControlFailed;
         }
         if self.cleanup.escalations() > 0 {
             return SupervisorOutcome::Escalated;

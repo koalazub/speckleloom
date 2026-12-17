@@ -1,6 +1,7 @@
+#[cfg(test)]
+use crate::configuration::TransportOptions;
 use crate::configuration::{
-    self, ConfigurationState, DeviceSensorConfiguration, SensorMaskField, TransportOptions,
-    VisualizationSettings,
+    self, ConfigurationState, DeviceSensorConfiguration, SensorMaskField, VisualizationSettings,
 };
 use native_camera::{NativeCamera, NativeConfigurationValidationError, NativeSensorConfiguration};
 use std::time::{SystemTime, UNIX_EPOCH};

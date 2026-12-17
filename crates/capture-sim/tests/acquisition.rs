@@ -105,7 +105,12 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
         assert_eq!(field(&output, "preview_failures_recovered"), "0");
         assert_eq!(field(&output, "rerun_skipped_batches"), "0");
         assert_eq!(field(&output, "rerun_failures_recovered"), "0");
-        assert!(field(&output, "rerun_sampled_events").parse::<u64>().unwrap() > 0);
+        assert!(
+            field(&output, "rerun_sampled_events")
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
         let admitted_events: u64 = field(&output, "admitted_events").parse().unwrap();
         let admitted_triggers: u64 = field(&output, "admitted_triggers").parse().unwrap();
         let admitted_piezo: u64 = field(&output, "admitted_piezo").parse().unwrap();
@@ -138,8 +143,18 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
         assert_eq!(field(&output, "storage_injected_faults"), "0");
         assert_eq!(field(&output, "storage_open_handles"), "0");
         assert!(field(&output, "storage_operations").parse::<u64>().unwrap() > 0);
-        assert!(field(&output, "camera_decoded_blocks").parse::<u64>().unwrap() > 0);
-        assert!(field(&output, "camera_polled_events").parse::<u64>().unwrap() > 0);
+        assert!(
+            field(&output, "camera_decoded_blocks")
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            field(&output, "camera_polled_events")
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
         assert!(
             field(&output, "camera_configuration_updates")
                 .parse::<u64>()
@@ -149,7 +164,12 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
         assert!(field(&output, "piezo_waits").parse::<u64>().unwrap() > 0);
         assert!(field(&output, "piezo_waited_ns").parse::<u64>().unwrap() > 0);
         assert!(field(&output, "piezo_link_writes").parse::<u64>().unwrap() >= 3);
-        assert!(field(&output, "piezo_spool_samples").parse::<u64>().unwrap() > 0);
+        assert!(
+            field(&output, "piezo_spool_samples")
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
         assert_eq!(field(&output, "queue_pending_bytes"), "0");
         assert_eq!(field(&output, "queue_items"), "0");
 
@@ -245,16 +265,23 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
         let report = assert_deterministic(9, &plan);
         let output = String::from_utf8(report.output.clone()).unwrap();
         let trace = String::from_utf8(report.trace.bytes.clone()).unwrap();
-        assert_ne!(output, baseline_output, "fault {} did not change output", fault.name());
-        assert_ne!(trace, baseline_trace, "fault {} did not change trace", fault.name());
+        assert_ne!(
+            output,
+            baseline_output,
+            "fault {} did not change output",
+            fault.name()
+        );
+        assert_ne!(
+            trace,
+            baseline_trace,
+            "fault {} did not change trace",
+            fault.name()
+        );
         assert_eq!(field(&output, "faults_applied"), "1");
         assert_eq!(field(&output, "faults_observed"), "1");
         assert_eq!(field(&output, "faults_recovered"), "1");
         assert!(trace.contains("fault_injected kind=acquisition_fault"));
-        assert!(trace.contains(&format!(
-            "event=fault fault={} recovered=1",
-            fault.name()
-        )));
+        assert!(trace.contains(&format!("event=fault fault={} recovered=1", fault.name())));
         assert_eq!(trace.matches("event=fault ").count(), 1);
         assert_eq!(field(&output, "storage_open_handles"), "0");
         let storage_fault = matches!(

@@ -21,10 +21,12 @@ use super::{
 
 pub(super) use native_acquisition::{
     CameraConfigurationDecision, CameraConfigurationRuntime as ConfigurationRuntime,
-    CameraConfigurationState, DisplayCall, SensorCall,
+    CameraConfigurationState, SensorCall,
 };
 #[cfg(test)]
-pub(super) use native_acquisition::{PendingDisplayConfiguration, PendingSensorConfiguration};
+pub(super) use native_acquisition::{
+    DisplayCall, PendingDisplayConfiguration, PendingSensorConfiguration,
+};
 
 pub(super) fn reconcile_display_configuration_runtime(
     runtime: &mut ConfigurationRuntime,

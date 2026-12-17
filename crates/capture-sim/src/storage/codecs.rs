@@ -116,11 +116,15 @@ pub fn encode_raw_header(
         RAW_SOURCE_NAME,
         RAW_SOURCE_SERIAL,
     )
-    .map_err(|_| ArtifactViolation::RawHeaderInvalid)?;
-    let geometry =
-        SensorGeometry::new(width, height).map_err(|_| ArtifactViolation::RawHeaderInvalid)?;
+    .ok()
+    .ok_or(ArtifactViolation::RawHeaderInvalid)?;
+    let geometry = SensorGeometry::new(width, height)
+        .ok()
+        .ok_or(ArtifactViolation::RawHeaderInvalid)?;
     let spec = RawEvt3Spec::new(source, geometry, created_unix_ns, session_id);
-    encode_evidence_preamble(&spec).map_err(|_| ArtifactViolation::RawHeaderInvalid)
+    encode_evidence_preamble(&spec)
+        .ok()
+        .ok_or(ArtifactViolation::RawHeaderInvalid)
 }
 
 pub fn encode_raw_block_record(
@@ -491,7 +495,9 @@ pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactVi
             })
             .collect(),
     };
-    encode_production_piezo_batch(&batch).map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)
+    encode_production_piezo_batch(&batch)
+        .ok()
+        .ok_or(ArtifactViolation::PiezoSpoolPayloadInvalid)
 }
 
 pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> {
@@ -501,8 +507,9 @@ pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> 
             limit: PIEZO_MAX_RECORD_BYTES,
         });
     }
-    let batch =
-        decode_piezo_batch(payload).map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?;
+    let batch = decode_piezo_batch(payload)
+        .ok()
+        .ok_or(ArtifactViolation::PiezoSpoolPayloadInvalid)?;
     Ok(batch.samples.len() as u64)
 }
 

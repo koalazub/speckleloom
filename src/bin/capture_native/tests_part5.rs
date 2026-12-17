@@ -942,9 +942,8 @@ fn recording_runtime_adapter_matches_core_membership_gating() {
                 );
             }
         }
-        assert_eq!(
-            adapter.accepts_membership(Some(native_camera::NativeRawMembership::Unrecorded)),
-            false
+        assert!(
+            !adapter.accepts_membership(Some(native_camera::NativeRawMembership::Unrecorded))
         );
     }
     assert_eq!(adapter.accepts_membership(None), core.accepts_membership(None));

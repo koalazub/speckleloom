@@ -159,7 +159,8 @@ fn injected_codec_and_byte_drift_is_detected_against_production_encoders() {
         ),
         Ok(())
     );
-    let drifted_completion = encode_raw_completion_record(2, 4, 3_000, 0x1234_5678);
+    let mut drifted_completion = production_completion.clone();
+    drifted_completion[16] ^= 0x01;
     let completion_error = check_parity_bytes(
         "raw_evt3.completion",
         &drifted_completion,
@@ -189,7 +190,7 @@ fn injected_codec_and_byte_drift_is_detected_against_production_encoders() {
     let drifted_samples = [PiezoSample {
         device_us: 100,
         raw: 8,
-        host_mono_ns: 1_000_001,
+        host_mono_ns: 1_000_000,
     }];
     let drifted_payload = encode_piezo_batch(&drifted_samples).unwrap();
     let piezo_error =
