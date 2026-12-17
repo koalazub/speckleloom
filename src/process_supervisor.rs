@@ -48,6 +48,7 @@ pub use notifications::*;
 pub use recording_preparation::*;
 pub use replay::*;
 pub use snapshot::*;
+pub use supervisor_core::{SupervisorWake as WakeReason, WakeSet as WakeState};
 pub use worker::*;
 
 use control_pipe::ControlPipe;

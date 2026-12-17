@@ -9,6 +9,7 @@ members = [
     ".",
     "crates/capture-sim",
     "crates/capture-protocol",
+    "crates/supervisor-core",
     "crates/native-stream-types",
     "crates/native-acquisition",
     "crates/native-camera",
@@ -53,6 +54,7 @@ rmcp = { version = "=3.13.0", default-features = false, features = ["macros", "s
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.11.3"
+supervisor-core = { path = "crates/supervisor-core" }
 rerun = { version = "=0.43.2", default-features = false, features = ["sdk"] }
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 unicode-segmentation = "=1.13.3"

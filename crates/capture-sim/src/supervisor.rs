@@ -1,0 +1,1615 @@
+use std::collections::VecDeque;
+use std::fmt;
+
+use capture_protocol::{CommandKind, CommonMessage, Source};
+use sha2::{Digest, Sha256};
+use supervisor_core::{
+    CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage, ControlPipeCore,
+    ControlWriteFault, ExitStatus, FrameDecoder, Pid, ProcessEvent, ProcessPhase, ProcessTable,
+    Signal, SupervisorWake, WakeSet, WriteProgress,
+};
+
+use crate::clock::{SimClock, SimTime, WakeAt};
+use crate::kernel::{ActorId, SimKernel, WakeId};
+use crate::rng::SimSeed;
+
+const SUPERVISOR: ActorId = ActorId::new(1);
+const WORKER: ActorId = ActorId::new(2);
+const CLEANUP: ActorId = ActorId::new(3);
+const MAX_STEPS: u32 = 2000;
+const TRACE_LIMIT: usize = 2048;
+const STDOUT_CAPACITY: usize = 1024;
+const STDERR_LIMIT: usize = 4096;
+const CONTROL_TIMEOUT_NS: u64 = 50;
+const WORKER_STEP_NS: u64 = 2;
+const WORKER_CRASH_DELAY_NS: u64 = 1;
+const DEFAULT_GRACEFUL_NS: u64 = 1000;
+const DEFAULT_INTERRUPT_NS: u64 = 500;
+const DEFAULT_KILL_NS: u64 = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupervisorFault {
+    Baseline,
+    ChildCrash,
+    ChildHang,
+    ChildSignal,
+    GrandchildLeak,
+    BrokenPipe,
+    StalledControl,
+    TruncatedFrame,
+    OversizedFrame,
+    MalformedFrame,
+    StaleReply,
+    CleanupEscalation,
+    PoisonedLock,
+    SlowConsumer,
+}
+
+impl SupervisorFault {
+    pub const ALL: [Self; 14] = [
+        Self::Baseline,
+        Self::ChildCrash,
+        Self::ChildHang,
+        Self::ChildSignal,
+        Self::GrandchildLeak,
+        Self::BrokenPipe,
+        Self::StalledControl,
+        Self::TruncatedFrame,
+        Self::OversizedFrame,
+        Self::MalformedFrame,
+        Self::StaleReply,
+        Self::CleanupEscalation,
+        Self::PoisonedLock,
+        Self::SlowConsumer,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::ChildCrash => "child_crash",
+            Self::ChildHang => "child_hang",
+            Self::ChildSignal => "child_signal",
+            Self::GrandchildLeak => "grandchild_leak",
+            Self::BrokenPipe => "broken_pipe",
+            Self::StalledControl => "stalled_control",
+            Self::TruncatedFrame => "truncated_frame",
+            Self::OversizedFrame => "oversized_frame",
+            Self::MalformedFrame => "malformed_frame",
+            Self::StaleReply => "stale_reply",
+            Self::CleanupEscalation => "cleanup_escalation",
+            Self::PoisonedLock => "poisoned_lock",
+            Self::SlowConsumer => "slow_consumer",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupervisorOutcome {
+    Completed,
+    ProtocolFailed,
+    Crashed,
+    Signaled,
+    Stopped,
+    Escalated,
+    ControlFailed,
+    Quarantined,
+}
+
+impl SupervisorOutcome {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::ProtocolFailed => "protocol_failed",
+            Self::Crashed => "crashed",
+            Self::Signaled => "signaled",
+            Self::Stopped => "stopped",
+            Self::Escalated => "escalated",
+            Self::ControlFailed => "control_failed",
+            Self::Quarantined => "quarantined",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SupervisorOracleError {
+    UnresolvedCommand(u64),
+    LeakedProcess(Pid),
+    QueueOverBound { queued: usize, notional: usize, peak: usize },
+    StderrOverBound(usize),
+    FrameInvariant { detail: String },
+    CleanupNotTerminal(CleanupStage),
+    InvalidProcessPhase { pid: Pid, phase: ProcessPhase },
+    TraceOverBound(usize),
+    StaleCompletionCommitted,
+    NotificationInconsistent { signals: u64, takes: u64, notifications: u64 },
+    KernelInit,
+}
+
+impl fmt::Display for SupervisorOracleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnresolvedCommand(sequence) => {
+                write!(formatter, "accepted command {sequence} has no typed result")
+            }
+            Self::LeakedProcess(pid) => write!(formatter, "process {pid} was not reaped"),
+            Self::QueueOverBound {
+                queued,
+                notional,
+                peak,
+            } => write!(
+                formatter,
+                "stdout queue {queued} bytes (peak {peak}) exceeds actual bound {notional}"
+            ),
+            Self::StderrOverBound(bytes) => {
+                write!(formatter, "stderr retained {bytes} bytes exceeds limit")
+            }
+            Self::FrameInvariant { detail } => write!(formatter, "framing invariant: {detail}"),
+            Self::CleanupNotTerminal(stage) => {
+                write!(formatter, "cleanup ended in non-terminal stage {}", stage.label())
+            }
+            Self::InvalidProcessPhase { pid, phase } => {
+                write!(formatter, "process {pid} ended in {}", phase.label())
+            }
+            Self::TraceOverBound(records) => {
+                write!(formatter, "trace has {records} records above limit {TRACE_LIMIT}")
+            }
+            Self::StaleCompletionCommitted => {
+                formatter.write_str("stale completion was committed")
+            }
+            Self::NotificationInconsistent {
+                signals,
+                takes,
+                notifications,
+            } => write!(
+                formatter,
+                "wake signals {signals}, takes {takes}, notifications {notifications} inconsistent"
+            ),
+            Self::KernelInit => formatter.write_str("simulation kernel configuration is invalid"),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorOracleError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupervisorEvent {
+    Exec,
+    WorkerCrash,
+    WorkerOutput,
+    ControlWrite,
+    ControlDeadline,
+    ChildExitNotification,
+    CleanupGracefulDeadline,
+    CleanupInterruptDeadline,
+    CleanupKillDeadline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandRecord {
+    pub sequence: u64,
+    pub kind: CommandKind,
+    pub result: Option<Result<(), ControlWriteFault>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupervisorSpec {
+    pub seed: SimSeed,
+    pub fault: SupervisorFault,
+    pub policy: CleanupPolicy,
+}
+
+impl SupervisorSpec {
+    pub fn new(seed: u64, fault: SupervisorFault) -> Self {
+        Self {
+            seed: SimSeed::new(seed),
+            fault,
+            policy: CleanupPolicy::new(
+                DEFAULT_GRACEFUL_NS,
+                DEFAULT_INTERRUPT_NS,
+                DEFAULT_KILL_NS,
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupervisorReport {
+    pub seed: SimSeed,
+    pub fault: SupervisorFault,
+    pub outcome: SupervisorOutcome,
+    pub trace: Vec<String>,
+    pub trace_hash: String,
+    pub output_hash: String,
+    pub commands: Vec<CommandRecord>,
+    pub cleanup_stages: Vec<CleanupStage>,
+    pub cleanup_effects: Vec<String>,
+    pub cleanup_escalations: u32,
+    pub virtual_time_ns: u64,
+    pub steps: u32,
+    pub protocol_failures: u64,
+    pub stale_rejections: u64,
+    pub duplicate_rejections: u64,
+    pub wake_signals: u64,
+    pub wake_takes: u64,
+    pub notifications: u64,
+    pub stdout_peak_bytes: usize,
+    pub stdout_rejected_bytes: u64,
+    pub stderr_bytes: usize,
+    pub stderr_dropped: u64,
+    pub process_reaped: usize,
+    pub poisoned: bool,
+    pub slow_consumer_latched: bool,
+    pub session_errors: Vec<String>,
+}
+
+pub fn hash_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+struct BoundedByteQueue {
+    capacity: usize,
+    bytes: VecDeque<u8>,
+    peak: usize,
+    rejected_bytes: u64,
+}
+
+impl BoundedByteQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            bytes: VecDeque::new(),
+            peak: 0,
+            rejected_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) -> Result<(), usize> {
+        if self.bytes.len() + chunk.len() > self.capacity {
+            self.rejected_bytes = self.rejected_bytes.saturating_add(chunk.len() as u64);
+            return Err(chunk.len());
+        }
+        self.bytes.extend(chunk.iter().copied());
+        self.peak = self.peak.max(self.bytes.len());
+        Ok(())
+    }
+
+    fn drain(&mut self) -> Vec<u8> {
+        self.bytes.drain(..).collect()
+    }
+}
+
+struct SupervisorMachine {
+    spec: SupervisorSpec,
+    kernel: SimKernel<SupervisorEvent>,
+    table: ProcessTable,
+    cleanup: CleanupOwner,
+    control: ControlPipeCore,
+    supervisor_decoder: FrameDecoder,
+    worker_decoder: FrameDecoder,
+    process: Option<Pid>,
+    pgid: Option<Pid>,
+    generation: u64,
+    next_command_sequence: u64,
+    commands: Vec<CommandRecord>,
+    command_kinds: VecDeque<CommandKind>,
+    outbound: Vec<u8>,
+    outbound_offset: usize,
+    active_command: bool,
+    stdout_queue: BoundedByteQueue,
+    stderr: String,
+    stderr_dropped: u64,
+    worker_pending_output: Vec<u8>,
+    worker_output_offset: usize,
+    worker_output_scheduled: bool,
+    worker_expected_exit: Option<ExitStatus>,
+    worker_ignores_interrupt: bool,
+    exit_notified: bool,
+    finished_received: bool,
+    ready_received: bool,
+    protocol_error: Option<String>,
+    protocol_failures: u64,
+    stale_rejections: u64,
+    duplicate_rejections: u64,
+    reply_sequence: u64,
+    last_accepted_reply: Option<u64>,
+    stale_prefix: bool,
+    scheduled_wakes: Vec<WakeId>,
+    completed_at_ns: Option<u64>,
+    cleanup_stages: Vec<CleanupStage>,
+    cleanup_effects: Vec<String>,
+    cleanup_started: bool,
+    cleanup_finished: bool,
+    poisoned: bool,
+    slow_consumer_error: bool,
+    wake_set: WakeSet,
+    wake_signals: u64,
+    wake_takes: u64,
+    notifications: u64,
+    session_errors: Vec<String>,
+    trace: Vec<String>,
+    steps: u32,
+    complete: bool,
+}
+
+impl SupervisorMachine {
+    fn new(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
+        let clock = SimClock::new(SimTime::ZERO);
+        let kernel = SimKernel::new(clock, 128).map_err(|_| SupervisorOracleError::KernelInit)?;
+        let cleanup = CleanupOwner::new(spec.policy);
+        Ok(Self {
+            spec,
+            kernel,
+            table: ProcessTable::new(),
+            cleanup,
+            control: ControlPipeCore::new(
+                CONTROL_TIMEOUT_NS,
+                capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
+                capture_protocol::MAX_ENVELOPE_PACKET_BYTES,
+            ),
+            supervisor_decoder: FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536),
+            worker_decoder: FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536),
+            process: None,
+            pgid: None,
+            generation: 1,
+            next_command_sequence: 1,
+            commands: Vec::new(),
+            command_kinds: VecDeque::new(),
+            outbound: Vec::new(),
+            outbound_offset: 0,
+            active_command: false,
+            stdout_queue: BoundedByteQueue::new(STDOUT_CAPACITY),
+            stderr: String::new(),
+            stderr_dropped: 0,
+            worker_pending_output: Vec::new(),
+            worker_output_offset: 0,
+            worker_output_scheduled: false,
+            worker_expected_exit: None,
+            worker_ignores_interrupt: false,
+            exit_notified: false,
+            finished_received: false,
+            ready_received: false,
+            protocol_error: None,
+            protocol_failures: 0,
+            stale_rejections: 0,
+            duplicate_rejections: 0,
+            reply_sequence: 0,
+            last_accepted_reply: None,
+            stale_prefix: matches!(spec.fault, SupervisorFault::StaleReply),
+            scheduled_wakes: Vec::new(),
+            completed_at_ns: None,
+            cleanup_stages: vec![CleanupStage::Idle],
+            cleanup_effects: Vec::new(),
+            cleanup_started: false,
+            cleanup_finished: false,
+            poisoned: false,
+            slow_consumer_error: false,
+            wake_set: WakeSet::new(),
+            wake_signals: 0,
+            wake_takes: 0,
+            notifications: 0,
+            session_errors: Vec::new(),
+            trace: Vec::new(),
+            steps: 0,
+            complete: false,
+        })
+    }
+
+    fn now_ns(&self) -> u64 {
+        self.kernel.now().nanoseconds()
+    }
+
+    fn trace(&mut self, kind: &str, detail: impl AsRef<str>) {
+        if self.trace.len() >= TRACE_LIMIT {
+            return;
+        }
+        self.trace.push(format!(
+            "{}|{}|{}",
+            self.now_ns(),
+            kind,
+            detail.as_ref()
+        ));
+    }
+
+    fn schedule(&mut self, actor: ActorId, delay_ns: u64, event: SupervisorEvent) {
+        let deadline = SimTime::from_nanoseconds(self.now_ns().saturating_add(delay_ns));
+        if let Ok(id) = self.kernel.schedule(actor, WakeAt::new(deadline), event) {
+            self.scheduled_wakes.push(id);
+        }
+    }
+
+    fn schedule_at(&mut self, actor: ActorId, deadline_ns: u64, event: SupervisorEvent) {
+        if let Ok(id) = self
+            .kernel
+            .schedule(actor, WakeAt::new(SimTime::from_nanoseconds(deadline_ns)), event)
+        {
+            self.scheduled_wakes.push(id);
+        }
+    }
+
+    fn mark_complete(&mut self) {
+        self.cleanup_finished = true;
+        self.complete = true;
+        if self.completed_at_ns.is_none() {
+            self.completed_at_ns = Some(self.now_ns());
+        }
+        for id in self.scheduled_wakes.drain(..) {
+            let _ = self.kernel.cancel(id);
+        }
+    }
+
+    fn signal_wake(&mut self, reason: SupervisorWake) {
+        if self.wake_set.signal(reason) {
+            self.wake_signals = self.wake_signals.saturating_add(1);
+        }
+    }
+
+    fn take_wakes(&mut self, context: &str) {
+        if let Some(reasons) = self.wake_set.take() {
+            self.wake_takes = self.wake_takes.saturating_add(1);
+            self.notifications = self.notifications.saturating_add(1);
+            self.trace("wake", format!("{context}:0x{reasons:02x}"));
+        }
+    }
+
+    fn accept_command(&mut self, kind: CommandKind) {
+        let sequence = self.next_command_sequence;
+        self.next_command_sequence = self.next_command_sequence.saturating_add(1);
+        self.commands.push(CommandRecord {
+            sequence,
+            kind,
+            result: None,
+        });
+        self.trace("command_accept", format!("{sequence}:{}", kind.label()));
+    }
+
+    fn resolve_command(&mut self, kind: CommandKind, result: Result<(), ControlWriteFault>) {
+        let resolved_sequence = self
+            .commands
+            .iter_mut()
+            .find(|record| record.result.is_none() && record.kind == kind)
+            .map(|record| {
+                record.result = Some(result);
+                record.sequence
+            });
+        if let Some(sequence) = resolved_sequence {
+            let detail = match result {
+                Ok(()) => "delivered".to_owned(),
+                Err(error) => format!("failed:{}", error.name()),
+            };
+            self.trace("command_result", format!("{sequence}:{detail}"));
+        }
+    }
+
+    fn fail_unresolved_commands(&mut self) {
+        let failed: Vec<u64> = self
+            .commands
+            .iter()
+            .filter(|record| record.result.is_none())
+            .map(|record| record.sequence)
+            .collect();
+        for sequence in failed {
+            if let Some(record) = self.commands.iter_mut().find(|record| record.sequence == sequence) {
+                record.result = Some(Err(ControlWriteFault::Closed));
+                self.trace("command_result", format!("{sequence}:worker_failed_before_delivery"));
+            }
+        }
+    }
+
+    fn push_stderr(&mut self, text: &str) {
+        for character in text.chars().chain(std::iter::once('\n')) {
+            if self.stderr.len() + character.len_utf8() > STDERR_LIMIT {
+                self.stderr_dropped = self.stderr_dropped.saturating_add(1);
+                continue;
+            }
+            self.stderr.push(character);
+        }
+    }
+
+    fn emit_worker_bytes(&mut self, bytes: &[u8]) {
+        self.worker_pending_output.extend_from_slice(bytes);
+        if !self.worker_output_scheduled {
+            self.worker_output_scheduled = true;
+            self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::WorkerOutput);
+        }
+    }
+
+    fn submit_next_command(&mut self) {
+        if self.active_command {
+            return;
+        }
+        let Some(kind) = self.command_kinds.pop_front() else {
+            if !self.cleanup_started {
+                let protocol_failure = self.protocol_error.is_some();
+                self.begin_stop(true, protocol_failure);
+            }
+            return;
+        };
+        self.accept_command(kind);
+        let bytes = match capture_protocol::encode_command(kind, "", 0) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.protocol_error = Some(format!("command encoding failed: {error}"));
+                self.resolve_command(kind, Err(ControlWriteFault::WriteZero));
+                return;
+            }
+        };
+        let now = self.now_ns();
+        match self.control.enqueue(&bytes, now) {
+            Ok(()) => {
+                self.outbound = bytes;
+                self.outbound_offset = 0;
+                self.active_command = true;
+                self.trace("control_enqueue", kind.label());
+                if matches!(self.spec.fault, SupervisorFault::StalledControl) {
+                    self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
+                    self.schedule(SUPERVISOR, CONTROL_TIMEOUT_NS, SupervisorEvent::ControlDeadline);
+                } else {
+                    self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
+                }
+            }
+            Err(error) => {
+                self.resolve_command(kind, Err(error));
+                self.submit_next_command();
+            }
+        }
+    }
+
+    fn poll_control_write(&mut self) {
+        if !self.active_command {
+            self.submit_next_command();
+            return;
+        }
+        let capacity = if matches!(self.spec.fault, SupervisorFault::StalledControl) {
+            0
+        } else {
+            7
+        };
+        let now = self.now_ns();
+        match self.control.poll_write(capacity, now) {
+            Ok(WriteProgress::Complete { written }) => {
+                let chunk = self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
+                self.outbound_offset += written;
+                self.feed_worker_control(&chunk);
+                let kind = self
+                    .commands
+                    .iter()
+                    .rev()
+                    .find(|record| record.result.is_none())
+                    .map(|record| record.kind);
+                if let Some(kind) = kind {
+                    self.resolve_command(kind, Ok(()));
+                }
+                self.active_command = false;
+                self.outbound.clear();
+                self.outbound_offset = 0;
+                self.trace("control_delivered", format!("{}bytes", written));
+                self.signal_wake(SupervisorWake::Control);
+                self.submit_next_command();
+            }
+            Ok(WriteProgress::Partial { written, remaining }) => {
+                let chunk = self.outbound[self.outbound_offset..self.outbound_offset + written].to_vec();
+                self.outbound_offset += written;
+                self.feed_worker_control(&chunk);
+                self.trace("control_partial", format!("{written}/{remaining}"));
+                self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
+            }
+            Ok(WriteProgress::WouldBlock { remaining }) => {
+                self.trace("control_would_block", format!("{remaining}"));
+                self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
+            }
+            Err(error) => {
+                let kind = self
+                    .commands
+                    .iter()
+                    .rev()
+                    .find(|record| record.result.is_none())
+                    .map(|record| record.kind);
+                if let Some(kind) = kind {
+                    self.resolve_command(kind, Err(error));
+                }
+                self.active_command = false;
+                self.outbound.clear();
+                self.outbound_offset = 0;
+                self.trace("control_fault", error.name());
+                self.signal_wake(SupervisorWake::Control);
+                self.submit_next_command();
+            }
+        }
+    }
+
+    fn feed_worker_control(&mut self, chunk: &[u8]) {
+        let mut messages = Vec::new();
+        if let Err(error) = self.worker_decoder.feed(chunk, &mut messages) {
+            self.protocol_failures = self.protocol_failures.saturating_add(1);
+            self.trace("worker_control_frame_fault", error.to_string());
+            return;
+        }
+        for message in messages {
+            match message {
+                CommonMessage::Command(command) => {
+                    self.trace("worker_command", command.kind.label());
+                    match command.kind {
+                        CommandKind::Shutdown => self.worker_receives_shutdown(),
+                        _ => {}
+                    }
+                }
+                other => {
+                    self.trace("worker_unexpected_kind", message_kind(&other));
+                    self.protocol_error = Some(format!(
+                        "worker control pipe received {}",
+                        message_kind(&other)
+                    ));
+                }
+            }
+        }
+    }
+
+    fn worker_receives_shutdown(&mut self) {
+        match self.spec.fault {
+            SupervisorFault::ChildHang | SupervisorFault::CleanupEscalation => {
+                self.trace("worker_shutdown_ignored", self.spec.fault.name());
+            }
+            SupervisorFault::ChildCrash | SupervisorFault::ChildSignal => {}
+            _ => {
+                if !self.finished_received {
+                    self.finished_received = true;
+                    if let Ok(bytes) = capture_protocol::encode_session_finished(0, 0.0, None) {
+                        self.emit_worker_bytes(&bytes);
+                    }
+                }
+                self.worker_expected_exit = Some(ExitStatus::Code(0));
+                self.trace("worker_shutdown_ack", "finished");
+            }
+        }
+    }
+
+    fn handle_worker_output(&mut self) {
+        self.worker_output_scheduled = false;
+        if self.worker_output_offset >= self.worker_pending_output.len() {
+            self.worker_pending_output.clear();
+            self.worker_output_offset = 0;
+            if let Some(status) = self.worker_expected_exit.take() {
+                self.worker_exit(status);
+            }
+            return;
+        }
+        let fault_chunk = match self.spec.fault {
+            SupervisorFault::TruncatedFrame if self.ready_received && self.protocol_error.is_none() => {
+                Some(vec![0x10, 0x00, 0x00])
+            }
+            SupervisorFault::OversizedFrame if self.ready_received && self.protocol_error.is_none() => {
+                Some(vec![0xff, 0xff, 0xff, 0xff])
+            }
+            SupervisorFault::MalformedFrame if self.ready_received && self.protocol_error.is_none() => {
+                let mut bytes = vec![8, 0, 0, 0];
+                bytes.extend_from_slice(&[0u8; 8]);
+                Some(bytes)
+            }
+            _ => None,
+        };
+        if let Some(chunk) = fault_chunk {
+            self.protocol_failures = self.protocol_failures.saturating_add(1);
+            self.trace("worker_emit_fault", self.spec.fault.name());
+            if let Err(error) = self.stdout_queue.push(&chunk) {
+                self.slow_consumer_error = true;
+                self.trace("stdout_queue_full", format!("{error}"));
+            }
+            self.drain_stdout();
+            self.begin_stop(false, true);
+            self.worker_pending_output.clear();
+            self.worker_output_offset = 0;
+            return;
+        }
+        let remaining = self.worker_pending_output.len() - self.worker_output_offset;
+        let take = remaining.min(5);
+        let chunk = self.worker_pending_output
+            [self.worker_output_offset..self.worker_output_offset + take]
+            .to_vec();
+        self.worker_output_offset += take;
+        match self.stdout_queue.push(&chunk) {
+            Ok(()) => {
+                self.trace("worker_chunk", format!("{take}bytes"));
+                self.drain_stdout();
+            }
+            Err(bytes) => {
+                self.slow_consumer_error = true;
+                self.trace("stdout_queue_full", format!("{bytes}bytes"));
+            }
+        }
+        if self.worker_output_offset >= self.worker_pending_output.len() {
+            self.worker_pending_output.clear();
+            self.worker_output_offset = 0;
+            if let Some(status) = self.worker_expected_exit.take() {
+                self.worker_exit(status);
+            }
+        } else if !self.worker_output_scheduled {
+            self.worker_output_scheduled = true;
+            self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::WorkerOutput);
+        }
+    }
+
+    fn drain_stdout(&mut self) {
+        let drained = self.stdout_queue.drain();
+        if drained.is_empty() {
+            return;
+        }
+        let mut messages = Vec::new();
+        match self.supervisor_decoder.feed(&drained, &mut messages) {
+            Ok(()) => {
+                for message in messages {
+                    self.accept_supervisor_message(message);
+                }
+            }
+            Err(error) => {
+                self.protocol_failures = self.protocol_failures.saturating_add(1);
+                self.protocol_error = Some(error.to_string());
+                self.trace("supervisor_frame_fault", error.to_string());
+                self.signal_wake(SupervisorWake::StdoutEof);
+                self.begin_stop(false, true);
+            }
+        }
+    }
+
+    fn accept_supervisor_message(&mut self, message: CommonMessage) {
+        match message {
+            CommonMessage::Ready { source, .. } => {
+                self.ready_received = true;
+                self.trace("supervisor_ready", source.label());
+                self.signal_wake(SupervisorWake::StdoutState);
+            }
+            CommonMessage::Finished {
+                total_events,
+                error,
+                ..
+            } => {
+                self.finished_received = true;
+                self.reply_sequence = self.reply_sequence.saturating_add(1);
+                let sequence = self.reply_sequence;
+                if self.stale_prefix {
+                    self.stale_prefix = false;
+                    match self.consider_reply(0, sequence) {
+                        ReplyDisposition::StaleGeneration => {
+                            self.stale_rejections = self.stale_rejections.saturating_add(1);
+                            self.trace("stale_reply_rejected", "generation=0");
+                        }
+                        _ => {}
+                    }
+                }
+                match self.consider_reply(self.generation, sequence) {
+                    ReplyDisposition::Accepted => {
+                        self.trace("finished_accepted", format!("events={total_events}"));
+                        match self.consider_reply(self.generation, sequence) {
+                            ReplyDisposition::Duplicate => {
+                                self.duplicate_rejections = self.duplicate_rejections.saturating_add(1);
+                                self.trace("duplicate_reply_rejected", format!("sequence={sequence}"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    ReplyDisposition::StaleGeneration | ReplyDisposition::Duplicate => {
+                        self.stale_rejections = self.stale_rejections.saturating_add(1);
+                    }
+                }
+                if let Some(error) = error {
+                    self.session_errors.push(error);
+                }
+                self.signal_wake(SupervisorWake::StdoutState);
+            }
+            CommonMessage::Error { category, message } => {
+                self.session_errors.push(format!("{category}:{message}"));
+                self.signal_wake(SupervisorWake::StdoutState);
+            }
+            other => {
+                let kind = message_kind(&other);
+                self.trace("supervisor_message", kind);
+                self.signal_wake(SupervisorWake::StdoutState);
+            }
+        }
+    }
+
+    fn consider_reply(&mut self, generation: u64, sequence: u64) -> ReplyDisposition {
+        if generation != self.generation {
+            return ReplyDisposition::StaleGeneration;
+        }
+        if sequence == 0 || sequence > self.reply_sequence {
+            return ReplyDisposition::StaleGeneration;
+        }
+        if self.last_accepted_reply == Some(sequence) || sequence < self.last_accepted_reply.unwrap_or(0) {
+            return ReplyDisposition::Duplicate;
+        }
+        self.last_accepted_reply = Some(sequence);
+        ReplyDisposition::Accepted
+    }
+
+    fn begin_stop(&mut self, operator_stop: bool, protocol_failure: bool) {
+        if self.cleanup_started {
+            return;
+        }
+        self.cleanup_started = true;
+        self.signal_wake(SupervisorWake::Shutdown);
+        self.take_wakes("stop_request");
+        if matches!(self.spec.fault, SupervisorFault::PoisonedLock) {
+            self.poison_cleanup();
+            return;
+        }
+        let request_now = self.now_ns();
+        match self.cleanup.apply(
+            CleanupEvent::Request {
+                now_ns: request_now,
+            },
+            request_now,
+        ) {
+            Ok(effect) => self.record_effect(effect),
+            Err(error) => {
+                self.cleanup_effects.push(format!("error:{}", error));
+                self.worker_ignores_interrupt = true;
+            }
+        }
+        let _ = operator_stop;
+        if !protocol_failure {
+            if matches!(self.spec.fault, SupervisorFault::BrokenPipe) {
+                self.control.peer_closed();
+            }
+            let kind = CommandKind::Shutdown;
+            self.accept_command(kind);
+            let bytes = capture_protocol::encode_command(kind, "", 0)
+                .unwrap_or_else(|_| Vec::new());
+            let shutdown_now = self.now_ns();
+            match self.control.enqueue(&bytes, shutdown_now) {
+                Ok(()) => {
+                    self.outbound = bytes;
+                    self.outbound_offset = 0;
+                    self.active_command = true;
+                    self.schedule(WORKER, WORKER_STEP_NS, SupervisorEvent::ControlWrite);
+                }
+                Err(error) => {
+                    self.resolve_command(kind, Err(error));
+                    self.trace("shutdown_delivery_failed", error.name());
+                }
+            }
+        }
+        self.schedule_cleanup_deadline();
+    }
+
+    fn schedule_cleanup_deadline(&mut self) {
+        let Some(deadline) = self.cleanup.stage().deadline_ns() else {
+            return;
+        };
+        let event = match self.cleanup.stage() {
+            CleanupStage::Graceful { .. } => SupervisorEvent::CleanupGracefulDeadline,
+            CleanupStage::Interrupt { .. } => SupervisorEvent::CleanupInterruptDeadline,
+            CleanupStage::Kill { .. } => SupervisorEvent::CleanupKillDeadline,
+            _ => return,
+        };
+        let actor = if matches!(self.cleanup.stage(), CleanupStage::Graceful { .. }) {
+            SUPERVISOR
+        } else {
+            CLEANUP
+        };
+        self.schedule_at(actor, deadline, event);
+    }
+
+    fn poison_cleanup(&mut self) {
+        let now = self.now_ns();
+        if let Err(error) = self.cleanup.apply(CleanupEvent::LockPoisoned, now) {
+            self.poisoned = true;
+            self.cleanup_effects.push(format!("error:{}", error));
+            self.trace("cleanup_poisoned", error.to_string());
+        }
+        if let Some(pgid) = self.pgid {
+            let members = self.table.terminate_group(pgid, Signal::Kill);
+            self.trace("group_kill", format!("{}members", members.len()));
+            let reaped = self.table.reap_all_exited().unwrap_or_default();
+            for (pid, status) in reaped {
+                self.trace("reaped", format!("{pid}:{}", exit_label(status)));
+            }
+        }
+        self.fail_unresolved_commands();
+        self.mark_complete();
+    }
+
+    fn record_effect(&mut self, effect: CleanupEffect) {
+        self.cleanup_stages.push(self.cleanup.stage());
+        let label = match effect {
+            CleanupEffect::SendShutdown => "send_shutdown".to_owned(),
+            CleanupEffect::SignalProcessGroup(signal) => format!("signal_group:{}", signal.name()),
+            CleanupEffect::ReapProcesses => "reap_processes".to_owned(),
+            CleanupEffect::Complete => "complete".to_owned(),
+            CleanupEffect::TimedOut => "timed_out".to_owned(),
+            CleanupEffect::Rejected => "rejected".to_owned(),
+        };
+        self.cleanup_effects.push(label.clone());
+        self.trace("cleanup_effect", label);
+    }
+
+    fn cleanup_event(&mut self, event: CleanupEvent) {
+        let now = self.now_ns();
+        match self.cleanup.apply(event, now) {
+            Ok(effect) => {
+                self.record_effect(effect);
+                match effect {
+                    CleanupEffect::SignalProcessGroup(signal) => {
+                        if let Some(pgid) = self.pgid {
+                            if matches!(signal, Signal::Interrupt) {
+                                let members = self.table.deliver_signal_to_group(pgid, Signal::Interrupt);
+                                self.trace(
+                                    "group_interrupt",
+                                    format!("{}members", members.len()),
+                                );
+                                if !self.worker_ignores_interrupt {
+                                    self.terminate_members(pgid, Signal::Interrupt);
+                                }
+                            } else {
+                                self.terminate_members(pgid, signal);
+                            }
+                        }
+                    }
+                    CleanupEffect::ReapProcesses => self.reap_processes(),
+                    CleanupEffect::TimedOut => {
+                        self.fail_unresolved_commands();
+                        self.mark_complete();
+                    }
+                    CleanupEffect::SendShutdown | CleanupEffect::Complete | CleanupEffect::Rejected => {}
+                }
+            }
+            Err(error) => {
+                self.cleanup_effects.push(format!("error:{}", error));
+                self.trace("cleanup_error", error.to_string());
+            }
+        }
+        if !self.cleanup_finished {
+            self.schedule_cleanup_deadline();
+        }
+    }
+
+    fn terminate_members(&mut self, pgid: Pid, signal: Signal) {
+        let members = self.table.terminate_group(pgid, signal);
+        self.trace("group_terminate", format!("{}:{}", signal.name(), members.len()));
+        if let Some(worker) = self.process
+            && !self.exit_notified
+            && self
+                .table
+                .record(worker)
+                .is_some_and(|record| matches!(record.phase, ProcessPhase::Exited(_)))
+        {
+            self.schedule(SUPERVISOR, 1, SupervisorEvent::ChildExitNotification);
+        }
+    }
+
+    fn worker_exit(&mut self, status: ExitStatus) {
+        let Some(pid) = self.process else {
+            return;
+        };
+        if self
+            .table
+            .record(pid)
+            .is_some_and(|record| record.phase.is_live())
+        {
+            let _ = self.table.transition(pid, ProcessEvent::Exit(status));
+            self.trace("worker_exit", exit_label(status));
+            if !self.exit_notified {
+                self.schedule(SUPERVISOR, 1, SupervisorEvent::ChildExitNotification);
+            }
+        }
+    }
+
+    fn handle_child_exit(&mut self) {
+        self.exit_notified = true;
+        self.signal_wake(SupervisorWake::ChildExit);
+        self.take_wakes("child_exit");
+        if !self.cleanup_started {
+            self.begin_stop(false, self.protocol_error.is_some());
+            return;
+        }
+        if self.poisoned {
+            self.fail_unresolved_commands();
+            self.mark_complete();
+            return;
+        }
+        if let Some(pgid) = self.pgid {
+            let live = self.table.deliver_signal_to_group(pgid, Signal::Interrupt);
+            if !live.is_empty() {
+                self.trace("lingering_group_signal", format!("{}members", live.len()));
+                self.terminate_members(pgid, Signal::Interrupt);
+            }
+        }
+        self.cleanup_event(CleanupEvent::WorkerExited);
+    }
+
+    fn reap_processes(&mut self) {
+        match self.table.reap_all_exited() {
+            Ok(reaped) => {
+                for (pid, status) in reaped {
+                    self.trace("reaped", format!("{pid}:{}", exit_label(status)));
+                }
+            }
+            Err(error) => {
+                self.cleanup_effects.push(format!("reap_error:{}", error));
+            }
+        }
+        let unreaped = self.table.unreaped_pids();
+        if unreaped.is_empty() {
+            if !self.poisoned {
+                self.cleanup_event(CleanupEvent::ReapComplete);
+            }
+            self.fail_unresolved_commands();
+            self.mark_complete();
+        } else {
+            self.trace("unreaped_pids", format!("{}", unreaped.len()));
+        }
+    }
+
+    fn start_worker(&mut self) {
+        let pid = match self.table.spawn(self.generation) {
+            Ok(pid) => pid,
+            Err(error) => {
+                self.protocol_error = Some(error.to_string());
+                self.complete = true;
+                return;
+            }
+        };
+        self.process = Some(pid);
+        self.pgid = Some(pid);
+        self.trace("worker_spawn", format!("pid={pid}"));
+        if matches!(self.spec.fault, SupervisorFault::GrandchildLeak) {
+            match self.table.spawn_descendant(pid, self.generation) {
+                Ok(descendant) => {
+                    self.trace("grandchild_spawn", format!("pid={descendant}"));
+                    let _ = self.table.transition(descendant, ProcessEvent::Exec);
+                }
+                Err(error) => self.trace("grandchild_error", error.to_string()),
+            }
+        }
+        self.schedule(SUPERVISOR, WORKER_STEP_NS, SupervisorEvent::Exec);
+    }
+
+    fn handle_exec(&mut self) {
+        let Some(pid) = self.process else {
+            return;
+        };
+        if self.table.transition(pid, ProcessEvent::Exec).is_err() {
+            self.protocol_error = Some("worker exec transition failed".into());
+            self.complete = true;
+            return;
+        }
+        self.trace("worker_exec", format!("pid={pid}"));
+        match self.spec.fault {
+            SupervisorFault::ChildHang => {
+                self.worker_ignores_interrupt = false;
+            }
+            SupervisorFault::CleanupEscalation => {
+                self.worker_ignores_interrupt = true;
+            }
+            SupervisorFault::ChildCrash => {
+                self.schedule(WORKER, WORKER_CRASH_DELAY_NS, SupervisorEvent::WorkerCrash);
+            }
+            SupervisorFault::ChildSignal => {
+                self.schedule(WORKER, WORKER_CRASH_DELAY_NS, SupervisorEvent::WorkerCrash);
+            }
+            _ => {}
+        }
+        if matches!(self.spec.fault, SupervisorFault::SlowConsumer) {
+            let burst = vec![b'x'; STDOUT_CAPACITY + 1];
+            match self.stdout_queue.push(&burst) {
+                Ok(()) => {}
+                Err(bytes) => {
+                    self.slow_consumer_error = true;
+                    self.trace("stdout_queue_full", format!("{bytes}bytes"));
+                }
+            }
+        }
+        if let Ok(ready) = capture_protocol::encode_session_ready(Source::Synthetic, None, 0) {
+            self.emit_worker_bytes(&ready);
+        }
+        if let Ok(error) = capture_protocol::encode_session_error("protocol", "simulated warning") {
+            self.emit_worker_bytes(&error);
+        }
+        self.push_stderr("worker started");
+        self.signal_wake(SupervisorWake::StdoutState);
+        self.take_wakes("exec");
+        self.ready_received = false;
+        self.after_ready_commands();
+    }
+
+    fn after_ready_commands(&mut self) {
+        self.command_kinds.clear();
+        self.command_kinds.push_back(CommandKind::PausePreview);
+        self.command_kinds.push_back(CommandKind::ResumePreview);
+        self.submit_next_command();
+    }
+
+    fn handle_worker_crash(&mut self) {
+        let status = if matches!(self.spec.fault, SupervisorFault::ChildSignal) {
+            ExitStatus::Signal(Signal::Kill)
+        } else {
+            ExitStatus::Code(1)
+        };
+        self.trace("worker_crash", exit_label(status));
+        self.worker_exit(status);
+        self.begin_stop(false, false);
+    }
+
+    fn handle_cleanup_deadline(&mut self, event: SupervisorEvent) {
+        let now = self.now_ns();
+        let cleanup_event = match event {
+            SupervisorEvent::CleanupGracefulDeadline => CleanupEvent::GracefulDeadline { now_ns: now },
+            SupervisorEvent::CleanupInterruptDeadline => {
+                CleanupEvent::InterruptDeadline { now_ns: now }
+            }
+            SupervisorEvent::CleanupKillDeadline => CleanupEvent::KillDeadline { now_ns: now },
+            _ => return,
+        };
+        self.cleanup_event(cleanup_event);
+    }
+
+    fn handle_control_deadline(&mut self) {
+        if !self.active_command {
+            return;
+        }
+        let now = self.now_ns();
+        if self.control.deadline_ns().is_some_and(|deadline| now >= deadline) {
+            match self.control.poll_write(0, now) {
+                Err(error) => {
+                    let kind = self
+                        .commands
+                        .iter()
+                        .rev()
+                        .find(|record| record.result.is_none())
+                        .map(|record| record.kind);
+                    if let Some(kind) = kind {
+                        self.resolve_command(kind, Err(error));
+                    }
+                    self.active_command = false;
+                    self.outbound.clear();
+                    self.outbound_offset = 0;
+                    self.trace("control_timeout", error.name());
+                    self.signal_wake(SupervisorWake::Control);
+                    self.take_wakes("control_timeout");
+                    self.begin_stop(true, false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run(mut self) -> SupervisorReport {
+        self.trace("spec", format!("{}:{}", self.spec.seed.value(), self.spec.fault.name()));
+        self.start_worker();
+        while let Ok(Some(wake)) = self.kernel.pop_next() {
+            self.steps = self.steps.saturating_add(1);
+            if self.steps > MAX_STEPS {
+                self.trace("step_limit", "exceeded");
+                break;
+            }
+            let event = *wake.payload();
+            self.trace("event", event_name(event));
+            match event {
+                SupervisorEvent::Exec => self.handle_exec(),
+                SupervisorEvent::WorkerCrash => self.handle_worker_crash(),
+                SupervisorEvent::WorkerOutput => self.handle_worker_output(),
+                SupervisorEvent::ControlWrite => self.poll_control_write(),
+                SupervisorEvent::ControlDeadline => self.handle_control_deadline(),
+                SupervisorEvent::ChildExitNotification => self.handle_child_exit(),
+                SupervisorEvent::CleanupGracefulDeadline
+                | SupervisorEvent::CleanupInterruptDeadline
+                | SupervisorEvent::CleanupKillDeadline => self.handle_cleanup_deadline(event),
+            }
+            if self.complete {
+                break;
+            }
+        }
+        if !self.complete && self.cleanup_finished {
+            self.complete = true;
+        }
+        if !self.cleanup_finished && self.poisoned {
+            self.complete = true;
+        }
+        self.finish_report()
+    }
+
+    fn outcome(&self) -> SupervisorOutcome {
+        if self.poisoned {
+            return SupervisorOutcome::Quarantined;
+        }
+        if self.protocol_error.is_some() {
+            return SupervisorOutcome::ProtocolFailed;
+        }
+        match self.spec.fault {
+            SupervisorFault::ChildCrash => SupervisorOutcome::Crashed,
+            SupervisorFault::ChildSignal => SupervisorOutcome::Signaled,
+            SupervisorFault::BrokenPipe | SupervisorFault::StalledControl => {
+                SupervisorOutcome::ControlFailed
+            }
+            SupervisorFault::ChildHang | SupervisorFault::CleanupEscalation => {
+                SupervisorOutcome::Escalated
+            }
+            _ if self.cleanup.escalations() > 0 => SupervisorOutcome::Escalated,
+            _ => SupervisorOutcome::Completed,
+        }
+    }
+
+    fn finish_report(mut self) -> SupervisorReport {
+        if matches!(self.spec.fault, SupervisorFault::TruncatedFrame)
+            && self.supervisor_decoder.pending_bytes() > 0
+            && self.protocol_error.is_none()
+        {
+            if let Err(error) = self.supervisor_decoder.finish() {
+                self.protocol_failures = self.protocol_failures.saturating_add(1);
+                self.protocol_error = Some(error.to_string());
+                self.trace("supervisor_frame_eof_fault", error.to_string());
+            }
+        }
+        if !self.cleanup_started {
+            let protocol_failure = self.protocol_error.is_some();
+            self.begin_stop(false, protocol_failure);
+        }
+        self.fail_unresolved_commands();
+        let outcome = self.outcome();
+        let trace_bytes = self.trace.join("\n").into_bytes();
+        let trace_hash = hash_hex(&trace_bytes);
+        let mut output = Vec::new();
+        output.extend_from_slice(outcome.name().as_bytes());
+        output.push(b'\n');
+        for command in &self.commands {
+            let label = match command.result {
+                Some(Ok(())) => "ok".to_owned(),
+                Some(Err(error)) => error.name().to_owned(),
+                None => "unresolved".to_owned(),
+            };
+            output.extend_from_slice(
+                format!("{}:{}:{label}\n", command.sequence, command.kind.label()).as_bytes(),
+            );
+        }
+        output.extend_from_slice(trace_bytes.as_slice());
+        let output_hash = hash_hex(&output);
+        SupervisorReport {
+            seed: self.spec.seed,
+            fault: self.spec.fault,
+            outcome,
+            trace: self.trace,
+            trace_hash,
+            output_hash,
+            commands: self.commands,
+            cleanup_stages: self.cleanup_stages,
+            cleanup_effects: self.cleanup_effects,
+            cleanup_escalations: self.cleanup.escalations(),
+            virtual_time_ns: self.completed_at_ns.unwrap_or_else(|| self.now_ns()),
+            steps: self.steps,
+            protocol_failures: self.protocol_failures,
+            stale_rejections: self.stale_rejections,
+            duplicate_rejections: self.duplicate_rejections,
+            wake_signals: self.wake_signals,
+            wake_takes: self.wake_takes,
+            notifications: self.notifications,
+            stdout_peak_bytes: self.stdout_queue.peak,
+            stdout_rejected_bytes: self.stdout_queue.rejected_bytes,
+            stderr_bytes: self.stderr.len(),
+            stderr_dropped: self.stderr_dropped,
+            process_reaped: self.table.reaped_count(),
+            poisoned: self.poisoned,
+            slow_consumer_latched: self.slow_consumer_error,
+            session_errors: self.session_errors,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyDisposition {
+    Accepted,
+    StaleGeneration,
+    Duplicate,
+}
+
+impl SupervisorReport {
+    pub fn verify(&self) -> Result<(), SupervisorOracleError> {
+        for command in &self.commands {
+            if command.result.is_none() {
+                return Err(SupervisorOracleError::UnresolvedCommand(command.sequence));
+            }
+        }
+        if !self.poisoned && !matches!(self.cleanup_stages.last(), Some(CleanupStage::Complete)) {
+            let stage = self
+                .cleanup_stages
+                .last()
+                .copied()
+                .unwrap_or(CleanupStage::Idle);
+            if !matches!(stage, CleanupStage::TimedOut) {
+                return Err(SupervisorOracleError::CleanupNotTerminal(stage));
+            }
+        }
+        if self.trace.len() > TRACE_LIMIT {
+            return Err(SupervisorOracleError::TraceOverBound(self.trace.len()));
+        }
+        if self.stdout_peak_bytes > STDOUT_CAPACITY {
+            return Err(SupervisorOracleError::QueueOverBound {
+                queued: self.stdout_peak_bytes,
+                notional: STDOUT_CAPACITY,
+                peak: self.stdout_peak_bytes,
+            });
+        }
+        if self.stderr_bytes > STDERR_LIMIT {
+            return Err(SupervisorOracleError::StderrOverBound(self.stderr_bytes));
+        }
+        if self.wake_takes > self.wake_signals || self.notifications != self.wake_takes {
+            return Err(SupervisorOracleError::NotificationInconsistent {
+                signals: self.wake_signals,
+                takes: self.wake_takes,
+                notifications: self.notifications,
+            });
+        }
+        if self.stale_rejections == 0 && self.fault == SupervisorFault::StaleReply {
+            return Err(SupervisorOracleError::StaleCompletionCommitted);
+        }
+        Ok(())
+    }
+}
+
+pub fn run_supervisor_simulation(spec: &SupervisorSpec) -> Result<SupervisorReport, SupervisorOracleError> {
+    let report = SupervisorMachine::new(spec.clone())?.run();
+    report.verify()?;
+    Ok(report)
+}
+
+fn message_kind(message: &CommonMessage) -> &'static str {
+    match message {
+        CommonMessage::Devices(_) => "devices",
+        CommonMessage::Ready { .. } => "ready",
+        CommonMessage::Diagnostics(_) => "diagnostics",
+        CommonMessage::Frame(_) => "frame",
+        CommonMessage::Error { .. } => "error",
+        CommonMessage::Finished { .. } => "finished",
+        CommonMessage::DeviceCapabilities(_) => "device_capabilities",
+        CommonMessage::ConfigurationState(_) => "configuration_state",
+        CommonMessage::Command(_) => "command",
+        CommonMessage::Piezo(_) => "piezo",
+    }
+}
+
+fn exit_label(status: ExitStatus) -> String {
+    match status {
+        ExitStatus::Code(code) => format!("code:{code}"),
+        ExitStatus::Signal(signal) => format!("signal:{}", signal.name()),
+    }
+}
+
+fn event_name(event: SupervisorEvent) -> &'static str {
+    match event {
+        SupervisorEvent::Exec => "exec",
+        SupervisorEvent::WorkerCrash => "worker_crash",
+        SupervisorEvent::WorkerOutput => "worker_output",
+        SupervisorEvent::ControlWrite => "control_write",
+        SupervisorEvent::ControlDeadline => "control_deadline",
+        SupervisorEvent::ChildExitNotification => "child_exit_notification",
+        SupervisorEvent::CleanupGracefulDeadline => "cleanup_graceful_deadline",
+        SupervisorEvent::CleanupInterruptDeadline => "cleanup_interrupt_deadline",
+        SupervisorEvent::CleanupKillDeadline => "cleanup_kill_deadline",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use supervisor_core::{CleanupError, ControlPipeCore, FramingFault, WriteProgress};
+
+    #[test]
+    fn fault_matrix_is_deterministic_and_invariant_clean() {
+        for fault in SupervisorFault::ALL {
+            for seed in 1..=4 {
+                let spec = SupervisorSpec::new(seed, fault);
+                let first = run_supervisor_simulation(&spec).unwrap();
+                let second = run_supervisor_simulation(&spec).unwrap();
+                assert_eq!(first.trace_hash, second.trace_hash, "{fault:?} seed {seed}");
+                assert_eq!(first.output_hash, second.output_hash, "{fault:?} seed {seed}");
+                assert_eq!(first.trace, second.trace);
+                assert_eq!(first.commands, second.commands);
+                assert!(first.trace.len() <= TRACE_LIMIT);
+                assert!(first.commands.iter().all(|command| command.result.is_some()));
+                assert_eq!(first.notifications, first.wake_takes);
+                if !first.poisoned {
+                    assert!(matches!(
+                        first.cleanup_stages.last(),
+                        Some(CleanupStage::Complete) | Some(CleanupStage::TimedOut)
+                    ));
+                }
+                assert!(first.steps > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_runs_replay_exact_trace_and_output() {
+        let spec = SupervisorSpec::new(77, SupervisorFault::StaleReply);
+        let first = run_supervisor_simulation(&spec).unwrap();
+        let replay = run_supervisor_simulation(&spec).unwrap();
+        assert_eq!(first.trace_hash, replay.trace_hash);
+        assert_eq!(first.output_hash, replay.output_hash);
+        assert_eq!(first.stale_rejections, 1);
+        assert_eq!(first.duplicate_rejections, 1);
+        assert_eq!(first.outcome, SupervisorOutcome::Completed);
+        assert!(first.cleanup_escalations == 0);
+    }
+
+    #[test]
+    fn crash_signal_and_hang_end_in_typed_outcomes() {
+        let crash = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildCrash)).unwrap();
+        assert_eq!(crash.outcome, SupervisorOutcome::Crashed);
+        assert_eq!(crash.cleanup_escalations, 0);
+        let signal = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildSignal)).unwrap();
+        assert_eq!(signal.outcome, SupervisorOutcome::Signaled);
+        let hang = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::ChildHang)).unwrap();
+        assert_eq!(hang.outcome, SupervisorOutcome::Escalated);
+        assert_eq!(hang.cleanup_escalations, 1);
+        assert!(hang.virtual_time_ns >= DEFAULT_GRACEFUL_NS);
+        let escalation = run_supervisor_simulation(&SupervisorSpec::new(1, SupervisorFault::CleanupEscalation)).unwrap();
+        assert_eq!(escalation.outcome, SupervisorOutcome::Escalated);
+        assert_eq!(escalation.cleanup_escalations, 2);
+        assert!(escalation.virtual_time_ns >= DEFAULT_GRACEFUL_NS + DEFAULT_INTERRUPT_NS);
+        assert_eq!(
+            escalation.cleanup_effects.iter().filter(|effect| effect.starts_with("signal_group")).count(),
+            2
+        );
+    }
+
+    #[test]
+    fn grandchild_is_reaped_and_protocol_faults_surface() {
+        let grandchild = run_supervisor_simulation(&SupervisorSpec::new(3, SupervisorFault::GrandchildLeak)).unwrap();
+        assert_eq!(grandchild.outcome, SupervisorOutcome::Completed);
+        assert!(grandchild.process_reaped >= 2);
+        assert!(grandchild.trace.iter().any(|entry| entry.contains("lingering_group_signal")));
+        for fault in [
+            SupervisorFault::TruncatedFrame,
+            SupervisorFault::OversizedFrame,
+            SupervisorFault::MalformedFrame,
+        ] {
+            let report = run_supervisor_simulation(&SupervisorSpec::new(9, fault)).unwrap();
+            assert_eq!(report.outcome, SupervisorOutcome::ProtocolFailed, "{fault:?}");
+            assert!(report.protocol_failures > 0, "{fault:?}");
+            assert!(report.commands.iter().all(|command| command.result.is_some()));
+        }
+    }
+
+    #[test]
+    fn control_and_poison_faults_are_typed() {
+        let stalled = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::StalledControl)).unwrap();
+        assert_eq!(stalled.outcome, SupervisorOutcome::ControlFailed);
+        assert!(stalled.trace.iter().any(|entry| entry.contains("control_timeout")));
+        let broken = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::BrokenPipe)).unwrap();
+        assert_eq!(broken.outcome, SupervisorOutcome::ControlFailed);
+        assert!(broken.commands.iter().any(|command| matches!(command.result, Some(Err(ControlWriteFault::BrokenPipe)))));
+        let poisoned = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::PoisonedLock)).unwrap();
+        assert_eq!(poisoned.outcome, SupervisorOutcome::Quarantined);
+        assert!(poisoned.poisoned);
+        let slow = run_supervisor_simulation(&SupervisorSpec::new(4, SupervisorFault::SlowConsumer)).unwrap();
+        assert!(slow.stdout_rejected_bytes > 0);
+        assert!(slow.stdout_peak_bytes <= STDOUT_CAPACITY);
+    }
+
+    #[test]
+    fn framing_handles_partial_multiple_and_faults() {
+        let ready = capture_protocol::encode_session_ready(Source::Synthetic, None, 0).unwrap();
+        let finished = capture_protocol::encode_session_finished(3, 0.25, None).unwrap();
+        let mut decoder = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let mut combined = ready.clone();
+        combined.extend_from_slice(&finished);
+        let mut messages = Vec::new();
+        decoder.feed(&combined[..2], &mut messages).unwrap();
+        assert!(messages.is_empty());
+        decoder.feed(&combined[2..ready.len() + 3], &mut messages).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(messages[0], CommonMessage::Ready { .. }));
+        decoder.feed(&combined[ready.len() + 3..], &mut messages).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(messages[1], CommonMessage::Finished { .. }));
+        assert_eq!(decoder.decoded_frames(), 2);
+        decoder.finish().unwrap();
+
+        let mut truncated = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        truncated.feed(&[1, 0, 0], &mut messages).unwrap();
+        assert_eq!(truncated.finish(), Err(FramingFault::Trail { remaining: 3 }));
+
+        let mut oversized = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let fault = oversized.feed(&[0xff, 0xff, 0xff, 0xff], &mut messages).unwrap_err();
+        assert!(matches!(fault, FramingFault::Protocol(capture_protocol::ProtocolError::TooLarge)));
+
+        let mut malformed = FrameDecoder::new(capture_protocol::MAX_ENVELOPE_PACKET_BYTES, 65536);
+        let mut packet = vec![8, 0, 0, 0];
+        packet.extend_from_slice(&[0u8; 8]);
+        let fault = malformed.feed(&packet, &mut messages).unwrap_err();
+        assert!(matches!(fault, FramingFault::Protocol(capture_protocol::ProtocolError::InvalidFlatbuffer(_))));
+    }
+
+    #[test]
+    fn control_pipe_partial_write_and_timeout_close_stream() {
+        let mut pipe = ControlPipeCore::new(100, 64, 64);
+        pipe.enqueue(b"abcdefghij", 10).unwrap();
+        assert_eq!(pipe.deadline_ns(), Some(110));
+        assert_eq!(pipe.poll_write(4, 10), Ok(WriteProgress::Partial { written: 4, remaining: 6 }));
+        assert_eq!(pipe.poll_write(0, 20), Ok(WriteProgress::WouldBlock { remaining: 6 }));
+        assert_eq!(pipe.poll_write(6, 30), Ok(WriteProgress::Complete { written: 6 }));
+        assert_eq!(pipe.total_written(), 10);
+        assert_eq!(pipe.completed_packets(), 1);
+        assert_eq!(pipe.enqueue(&[0u8; 65], 40), Err(ControlWriteFault::Oversized { bytes: 65, limit: 64 }));
+
+        pipe.enqueue(b"stalled", 50).unwrap();
+        assert_eq!(pipe.poll_write(0, 149), Ok(WriteProgress::WouldBlock { remaining: 7 }));
+        assert_eq!(pipe.poll_write(0, 150), Err(ControlWriteFault::TimedOut));
+        assert!(pipe.is_closed());
+        assert_eq!(pipe.enqueue(b"x", 160), Err(ControlWriteFault::Closed));
+
+        let mut broken = ControlPipeCore::new(100, 64, 64);
+        broken.peer_closed();
+        assert_eq!(broken.enqueue(b"x", 0), Err(ControlWriteFault::BrokenPipe));
+    }
+
+    #[test]
+    fn cleanup_deadlines_escalate_in_order() {
+        let policy = CleanupPolicy::new(10, 20, 30);
+        let mut owner = CleanupOwner::new(policy);
+        assert_eq!(owner.apply(CleanupEvent::Request { now_ns: 5 }, 5), Ok(CleanupEffect::SendShutdown));
+        assert_eq!(owner.stage(), CleanupStage::Graceful { deadline_ns: 15 });
+        assert!(matches!(
+            owner.apply(CleanupEvent::GracefulDeadline { now_ns: 14 }, 14),
+            Err(CleanupError::DeadlineNotReached { .. })
+        ));
+        assert_eq!(
+            owner.apply(CleanupEvent::GracefulDeadline { now_ns: 15 }, 15),
+            Ok(CleanupEffect::SignalProcessGroup(Signal::Interrupt))
+        );
+        assert_eq!(owner.stage(), CleanupStage::Interrupt { deadline_ns: 35 });
+        assert_eq!(
+            owner.apply(CleanupEvent::InterruptDeadline { now_ns: 35 }, 35),
+            Ok(CleanupEffect::SignalProcessGroup(Signal::Kill))
+        );
+        assert_eq!(owner.stage(), CleanupStage::Kill { deadline_ns: 65 });
+        assert_eq!(
+            owner.apply(CleanupEvent::KillDeadline { now_ns: 65 }, 65),
+            Ok(CleanupEffect::TimedOut)
+        );
+        assert_eq!(owner.stage(), CleanupStage::TimedOut);
+        assert_eq!(owner.apply(CleanupEvent::WorkerExited, 66), Err(CleanupError::InvalidTransition { stage: CleanupStage::TimedOut, event: "worker_exited" }));
+
+        let mut poisoned = CleanupOwner::new(policy);
+        assert_eq!(poisoned.apply(CleanupEvent::LockPoisoned, 0), Err(CleanupError::LockPoisoned));
+        assert_eq!(poisoned.stage(), CleanupStage::Poisoned);
+        assert_eq!(poisoned.apply(CleanupEvent::Request { now_ns: 1 }, 1), Err(CleanupError::LockPoisoned));
+    }
+
+    #[test]
+    fn process_table_enforces_transitions_and_group_signals() {
+        let mut table = ProcessTable::new();
+        let worker = table.spawn(1).unwrap();
+        let child = table.spawn_descendant(worker, 1).unwrap();
+        assert_eq!(table.transition(worker, ProcessEvent::Exec), Ok(ProcessPhase::Running));
+        assert!(table.transition(worker, ProcessEvent::Reap).is_err());
+        assert_eq!(table.transition(child, ProcessEvent::Exec), Ok(ProcessPhase::Running));
+        assert_eq!(table.transition(worker, ProcessEvent::Exit(ExitStatus::Code(0))), Ok(ProcessPhase::Exited(ExitStatus::Code(0))));
+        let reaped = table.reap(worker).unwrap();
+        assert_eq!(reaped, ExitStatus::Code(0));
+        assert!(table.transition(worker, ProcessEvent::Reap).is_err());
+        let killed = table.terminate_group(worker, Signal::Kill);
+        assert_eq!(killed, vec![child]);
+        assert_eq!(table.record(child).unwrap().phase, ProcessPhase::Exited(ExitStatus::Signal(Signal::Kill)));
+        let reaped_all = table.reap_all_exited().unwrap();
+        assert_eq!(reaped_all.len(), 1);
+        assert!(table.unreaped_pids().is_empty());
+    }
+
+    #[test]
+    fn wake_coalescing_bounds_notification_takes() {
+        let mut wakes = WakeSet::new();
+        assert!(wakes.signal(SupervisorWake::StdoutState));
+        assert!(!wakes.signal(SupervisorWake::StdoutState));
+        assert!(wakes.signal(SupervisorWake::Stderr));
+        let combined = wakes.take().unwrap();
+        assert!(SupervisorWake::StdoutState.present(combined));
+        assert!(SupervisorWake::Stderr.present(combined));
+        assert!(wakes.take().is_none());
+        assert_eq!(SimTime::from_nanoseconds(0).nanoseconds(), 0);
+    }
+}

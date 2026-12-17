@@ -8,6 +8,7 @@ mod rng;
 mod runner;
 mod scenarios;
 mod storage;
+pub mod supervisor;
 mod trace;
 
 pub use clock::{ClockError, SimClock, SimDuration, SimTime, WakeAt};

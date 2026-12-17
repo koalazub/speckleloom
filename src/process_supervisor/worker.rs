@@ -3,23 +3,6 @@ use super::*;
 pub const STDERR_LIMIT: usize = 4096;
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy)]
-pub enum WakeReason {
-    StdoutState = 1,
-    StdoutEof = 2,
-    Stderr = 4,
-    StderrEof = 8,
-    Control = 16,
-    ChildExit = 32,
-    Shutdown = 64,
-    StopWatchdog = 128,
-}
-
-#[derive(Default)]
-pub struct WakeState {
-    pending: u16,
-}
-
 #[derive(Default)]
 pub struct EventLatch {
     state: Mutex<WakeState>,
@@ -28,12 +11,16 @@ pub struct EventLatch {
 
 impl EventLatch {
     pub(super) fn signal(&self, reason: WakeReason) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.pending |= reason as u16;
-        self.changed.notify_one();
+        let changed = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.signal(reason)
+        };
+        if changed {
+            self.changed.notify_one();
+        }
     }
 
     pub(super) fn wait(&self, timeout: Option<Duration>) -> Option<u16> {
@@ -41,32 +28,25 @@ impl EventLatch {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.pending == 0 {
+        if state.is_empty() {
             state = match timeout {
                 Some(timeout) => {
                     let (state, result) = self
                         .changed
-                        .wait_timeout_while(state, timeout, |state| state.pending == 0)
+                        .wait_timeout_while(state, timeout, |state| state.is_empty())
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if result.timed_out() && state.pending == 0 {
+                    if result.timed_out() && state.is_empty() {
                         return None;
                     }
                     state
                 }
                 None => self
                     .changed
-                    .wait_while(state, |state| state.pending == 0)
+                    .wait_while(state, |state| state.is_empty())
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
             };
         }
-        let reasons = std::mem::take(&mut state.pending);
-        Some(reasons)
-    }
-}
-
-impl WakeReason {
-    pub(super) fn present(self, reasons: u16) -> bool {
-        reasons & self as u16 != 0
+        state.take()
     }
 }
 
