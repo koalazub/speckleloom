@@ -135,4 +135,92 @@ mod tests {
         ));
         assert!(!output.exists());
     }
+
+    fn clip_fixture(directory: &std::path::Path) -> std::path::PathBuf {
+        let input = directory.join("source.mcap");
+        write_fixture(
+            &input,
+            &FixtureConfig {
+                events: 6_000,
+                events_per_message: 1_000,
+                trigger_interval_us: 150,
+                start_us: 0,
+                width: 320,
+                height: 240,
+                chunk_size_bytes: 64 * 1024,
+                indexed: true,
+                message_indexes: true,
+                device_attachment: None,
+            },
+        )
+        .expect("fixture");
+        input
+    }
+
+    fn partial_files(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+        fs::read_dir(directory)
+            .expect("directory entries")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "partial"))
+            .collect()
+    }
+
+    #[test]
+    fn export_clip_refuses_overwrite_and_removes_only_its_temporary_file() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let input = clip_fixture(directory.path());
+        let output = directory.path().join("existing.mcap");
+        fs::write(&output, b"known-good-clip").expect("existing clip");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let error = export_clip(
+            &input,
+            &output,
+            0,
+            2_000,
+            ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |_| {},
+        )
+        .expect_err("existing output must not be overwritten");
+        assert!(matches!(error, ClipError::Rejected(_)));
+        assert_eq!(fs::read(&output).expect("preserved output"), b"known-good-clip");
+        assert!(partial_files(directory.path()).is_empty());
+    }
+
+    #[test]
+    fn export_clip_rejects_mutated_source_before_publication() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let input = clip_fixture(directory.path());
+        let output = directory.path().join("mutated.mcap");
+        let replacement = directory.path().join("replacement.mcap");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut replaced = false;
+        let error = export_clip(
+            &input,
+            &output,
+            0,
+            2_000,
+            ClipMode::OriginalEvents,
+            &[],
+            1,
+            &cancel,
+            |progress| {
+                if !replaced && progress.input_events > 0 {
+                    replaced = true;
+                    fs::copy(&input, &replacement).expect("source copy");
+                    fs::rename(&replacement, &input).expect("replace source inode");
+                }
+            },
+        )
+        .expect_err("mutated source must not be published");
+        assert!(replaced);
+        assert!(matches!(
+            error,
+            ClipError::Rejected(message) if message.contains("changed during clip export")
+        ));
+        assert!(!output.exists());
+        assert!(partial_files(directory.path()).is_empty());
+    }
 }

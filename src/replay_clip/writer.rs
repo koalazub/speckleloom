@@ -134,10 +134,43 @@ pub fn export_clip(
         applied_filters_json.clone(),
         &mut progress,
     );
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    match result {
+        Ok(receipt) => Ok(receipt),
+        Err(error) => match fs::remove_file(&temporary) {
+            Ok(()) => Err(error),
+            Err(cleanup) if cleanup.kind() == std::io::ErrorKind::NotFound => Err(error),
+            Err(cleanup) => Err(ClipError::Rejected(format!(
+                "{error}; cannot remove clip temporary file: {cleanup}"
+            ))),
+        },
     }
-    result
+}
+
+fn verify_source_identity(input: &Path, expected: &ClipInputIdentity) -> Result<(), ClipError> {
+    let metadata = fs::metadata(input).map_err(rejected)?;
+    let modified_ns = u64::try_from(metadata.mtime())
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1_000_000_000))
+        .and_then(|seconds| {
+            u64::try_from(metadata.mtime_nsec())
+                .ok()
+                .and_then(|nanos| seconds.checked_add(nanos))
+        })
+        .ok_or_else(|| {
+            ClipError::Rejected(
+                "MCAP input modification time is outside the supported range".into(),
+            )
+        })?;
+    if metadata.dev() != expected.device
+        || metadata.ino() != expected.inode
+        || metadata.size() != expected.size_bytes
+        || modified_ns != expected.modified_ns
+    {
+        return Err(ClipError::Rejected(
+            "MCAP input changed during clip export; refusing to publish the clip".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -171,7 +204,11 @@ fn write_clip(
         .then(|| EventFilterPipeline::new(width, height, filters.to_vec()))
         .transpose()
         .map_err(ClipError::Rejected)?;
-    let file = File::create(temporary).map_err(rejected)?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary)
+        .map_err(rejected)?;
     let options = WriteOptions::new()
         .profile("")
         .library("Prophesee Capture Clip Export")
@@ -325,14 +362,17 @@ fn write_clip(
     if cancel.load(Ordering::Acquire) {
         return Err(ClipError::Cancelled);
     }
+    verify_source_identity(input, identity)?;
     fs::hard_link(temporary, output).map_err(rejected)?;
     let output_file_bytes = fs::metadata(output).map_err(rejected)?.len();
-    if let Some(parent) = output.parent()
-        && let Ok(directory) = File::open(parent)
-    {
-        let _ = directory.sync_all();
-    }
-    let _ = fs::remove_file(temporary);
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(rejected)?;
+    fs::remove_file(temporary).map_err(rejected)?;
     Ok(ClipReceipt {
         input_identity: identity.clone(),
         output_path: output.to_path_buf(),

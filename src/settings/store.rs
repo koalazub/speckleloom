@@ -21,6 +21,106 @@ use super::model::{
 static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug)]
+struct SettingsStorageFailure {
+    operation: &'static str,
+    source: io::Error,
+    cleanup: Option<io::Error>,
+}
+
+impl SettingsStorageFailure {
+    fn new(operation: &'static str, source: io::Error) -> Self {
+        Self {
+            operation,
+            source,
+            cleanup: None,
+        }
+    }
+
+    fn with_cleanup(mut self, cleanup: io::Result<()>) -> Self {
+        if let Err(error) = cleanup
+            && self.cleanup.is_none()
+        {
+            self.cleanup = Some(error);
+        }
+        self
+    }
+
+    fn directory(operation: &'static str, path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::File::open(parent)?.sync_all()
+    }
+
+    fn remove_temporary(path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn create_temporary(path: &Path) -> Result<(PathBuf, fs::File), Self> {
+        for _ in 0..64 {
+            let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(file) => return Ok((temp, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(source) => return Err(Self::new("create temporary settings", source)),
+            }
+        }
+        Err(Self::new(
+            "create temporary settings",
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "all temporary settings names are already in use",
+            ),
+        ))
+    }
+
+    fn write_atomic(path: &Path, body: &[u8]) -> Result<(), Self> {
+        let (temp, mut file) = Self::create_temporary(path)?;
+        let write_result = file
+            .write_all(body)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(source) = write_result {
+            let failure = Self::new("write settings", source)
+                .with_cleanup(Self::remove_temporary(&temp))
+                .with_cleanup(Self::directory("sync settings directory", path));
+            return Err(failure);
+        }
+        if let Err(source) = fs::rename(&temp, path) {
+            let failure = Self::new("replace settings", source)
+                .with_cleanup(Self::remove_temporary(&temp))
+                .with_cleanup(Self::directory("sync settings directory", path));
+            return Err(failure);
+        }
+        if let Err(source) = Self::directory("sync settings directory", path) {
+            return Err(Self::new("sync settings directory", source));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for SettingsStorageFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "Could not {}: {}", self.operation, self.source)?;
+        if let Some(cleanup) = &self.cleanup {
+            write!(formatter, "; cleanup failed: {cleanup}")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SettingsStore {
     shared: Arc<Mutex<Settings>>,
@@ -978,6 +1078,12 @@ impl Settings {
         preserved
             .flush()
             .map_err(|error| format!("Could not flush damaged-preferences backup: {error}"))?;
+        preserved
+            .sync_all()
+            .map_err(|error| format!("Could not sync damaged-preferences backup: {error}"))?;
+        drop(preserved);
+        SettingsStorageFailure::directory("sync damaged-preferences backup", &backup)
+            .map_err(|error| format!("Could not sync damaged-preferences backup: {error}"))?;
         self.write_to_unlocked(path)?;
         Ok(backup)
     }
@@ -1001,10 +1107,21 @@ impl Settings {
         for (action, bindings) in self.playback_shortcuts.config_pairs() {
             body.push_str(&format!("{CONFIG_SHORTCUT_PREFIX}{action}={bindings}\n"));
         }
-        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), sequence));
-        fs::write(&temp, body).map_err(|e| format!("Could not write settings: {e}"))?;
-        fs::rename(&temp, path).map_err(|e| format!("Could not replace settings: {e}"))
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(
+                    "Could not replace settings: destination is a symbolic link.".to_string(),
+                );
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                return Err("Could not replace settings: destination is a directory.".to_string());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not inspect settings destination: {error}")),
+        }
+        SettingsStorageFailure::write_atomic(path, body.as_bytes())
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -1187,5 +1304,90 @@ mod tests {
         fs::write(&path, reversed.join("\n")).unwrap();
         let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
         assert_eq!(loaded, custom);
+    }
+
+    #[test]
+    fn atomic_settings_save_preserves_prior_file_without_temporary_leftovers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.conf");
+        Settings::default().save_to(&path).unwrap();
+        let updated = Settings::default()
+            .apply_commands(&[SettingsCommand::SetAccumulationMs(80)])
+            .unwrap();
+        updated.save_to(&path).unwrap();
+        let loaded = Settings::load_outcome_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.accumulation_ms, 80);
+        let names = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![std::ffi::OsString::from("preferences.conf")]);
+    }
+
+    #[test]
+    fn corrupt_lossy_preferences_require_explicit_durable_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("corrupt.conf");
+        let original = b"output_dir=/captures\naccumulation_ms=50\nfit_to_window=true\n\xff\xfe\n";
+        fs::write(&path, original).unwrap();
+        assert!(matches!(
+            Settings::load_outcome_from(&path),
+            Err(SettingsLoadError::Read { .. })
+        ));
+        assert!(Settings::default().save_to(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let backup = Settings::default().recover_to(&path).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(
+            Settings::load_outcome_from(&path).unwrap(),
+            Some(Settings::default())
+        );
+        assert!(Settings::default().recover_to(&path).is_err());
+        let leftovers = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn settings_save_rejects_symlink_and_directory_destinations_without_touching_them() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.conf");
+        Settings::default().save_to(&target).unwrap();
+        let known_good = fs::read(&target).unwrap();
+        let link = directory.path().join("link.conf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Settings::default().save_to(&link).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), known_good);
+        let destination = directory.path().join("destination.conf");
+        fs::create_dir(&destination).unwrap();
+        assert!(Settings::default().save_to(&destination).is_err());
+        assert!(destination.is_dir());
+        let dangling = directory.path().join("dangling.conf");
+        std::os::unix::fs::symlink(directory.path().join("missing"), &dangling).unwrap();
+        assert!(Settings::default().save_to(&dangling).is_err());
+        assert_eq!(
+            fs::read_link(&dangling).unwrap(),
+            directory.path().join("missing")
+        );
+        assert!(!directory.path().join("missing").exists());
+    }
+
+    #[test]
+    fn settings_save_failure_before_rename_leaves_existing_preferences_untouched() {
+        let directory = tempfile::tempdir().unwrap();
+        let file_parent = directory.path().join("not-a-directory");
+        fs::write(&file_parent, b"keep").unwrap();
+        let path = file_parent.join("settings.conf");
+        assert!(Settings::default().save_to(&path).is_err());
+        assert_eq!(fs::read(&file_parent).unwrap(), b"keep");
+        let names = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec![std::ffi::OsString::from("not-a-directory")]);
     }
 }

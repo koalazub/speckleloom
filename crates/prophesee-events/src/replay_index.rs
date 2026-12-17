@@ -4,7 +4,7 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     mem,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -123,6 +123,8 @@ pub enum ReplayIndexError {
         #[source]
         source: std::num::TryFromIntError,
     },
+    #[error("replay index destination already exists; refusing to overwrite {destination}")]
+    DestinationExists { destination: PathBuf },
     #[error("cannot create replay index output: {source}")]
     CreateOutput {
         #[source]
@@ -798,15 +800,52 @@ fn write_index_file(output: &Path, index: IndexFile<'_>) -> Result<(), ReplayInd
         channels.extend_from_slice(&channel_id.to_le_bytes());
         channels.extend_from_slice(&count.to_le_bytes());
     }
-    let mut file =
-        File::create(output).map_err(|source| ReplayIndexError::CreateOutput { source })?;
-    file.write_all(&header)
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|source| {
+            if source.kind() == std::io::ErrorKind::AlreadyExists {
+                ReplayIndexError::DestinationExists {
+                    destination: output.to_path_buf(),
+                }
+            } else {
+                ReplayIndexError::CreateOutput { source }
+            }
+        })?;
+    let cleanup = |primary: ReplayIndexError| match fs::remove_file(output) {
+        Ok(()) => primary,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => primary,
+        Err(error) => ReplayIndexError::Detail {
+            message: format!("{primary}; cannot remove incomplete replay index: {error}"),
+        },
+    };
+    let write_result = file
+        .write_all(&header)
         .and_then(|()| file.write_all(&entries))
         .and_then(|()| file.write_all(&channels))
         .and_then(|()| file.write_all(&activity))
-        .map_err(|source| ReplayIndexError::WriteOutput { source })?;
-    file.sync_all()
-        .map_err(|source| ReplayIndexError::SyncOutput { source })?;
+        .map_err(|source| ReplayIndexError::WriteOutput { source });
+    let sync_result = if write_result.is_ok() {
+        file.sync_all()
+            .map_err(|source| ReplayIndexError::SyncOutput { source })
+    } else {
+        Ok(())
+    };
+    drop(file);
+    if let Err(error) = write_result {
+        return Err(cleanup(error));
+    }
+    if let Err(error) = sync_result {
+        return Err(cleanup(error));
+    }
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Err(source) = File::open(parent).and_then(|directory| directory.sync_all()) {
+        return Err(cleanup(ReplayIndexError::SyncOutput { source }));
+    }
     Ok(())
 }
 

@@ -180,3 +180,64 @@ fn replay_index_schema_mismatch_is_typed_and_publishes_nothing() {
     assert_eq!(*expected, "EVB1");
     assert!(!index.exists());
 }
+
+fn write_replay_index_source(source: &std::path::Path) {
+    let device = NativeDeviceInfo {
+        name: "activity-fixture".into(),
+        serial: "replay-index-test".into(),
+        width: 4,
+        height: 3,
+    };
+    let configuration = NativeRecordingConfiguration {
+        attachments: Vec::new(),
+        metadata: vec![("source_kind".into(), "synthetic".into())],
+    };
+    let mut recorder =
+        NativeRecorder::start(source, &device, Some(&configuration)).expect("start recorder");
+    recorder
+        .submit(Arc::new(NativeBatch {
+            events: vec![NativeEvent {
+                t_us: 0,
+                x: 0,
+                y: 0,
+                on: true,
+            }],
+            triggers: Vec::new(),
+            sensor_clock_us: 0,
+            received_at: Instant::now(),
+            health: None,
+        }))
+        .expect("submit events");
+    recorder.finish().expect("finish recording");
+}
+
+#[test]
+fn replay_index_refuses_to_overwrite_existing_destination() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let source = directory.path().join("source.mcap");
+    let index = directory.path().join("source.idx");
+    write_replay_index_source(&source);
+    fs::write(&index, b"known-good-index").expect("existing index fixture");
+    let error = build_replay_index(&source, &index).expect_err("existing index must not be replaced");
+    assert!(matches!(
+        &error,
+        ReplayIndexError::DestinationExists { destination } if destination == &index
+    ));
+    assert_eq!(fs::read(&index).expect("preserved index"), b"known-good-index");
+}
+
+#[test]
+fn replay_index_writes_durable_exclusive_output_with_no_temporary_files() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let source = directory.path().join("source.mcap");
+    let index = directory.path().join("source.idx");
+    write_replay_index_source(&source);
+    build_replay_index(&source, &index).expect("build replay index");
+    let entries = fs::read_dir(directory.path())
+        .expect("directory entries")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert!(entries.iter().any(|name| name == "source.idx"));
+    assert!(entries.iter().any(|name| name == "source.mcap"));
+}

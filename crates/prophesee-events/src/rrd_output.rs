@@ -573,4 +573,29 @@ mod tests {
         assert!(!destination.exists());
         assert_eq!(output.commit().unwrap(), 12);
     }
+
+    #[test]
+    fn real_rerun_writer_commits_through_reservation_and_refuses_overwrite() {
+        let scratch = tempfile::tempdir().unwrap();
+        let destination = scratch.path().join("native.rrd");
+        let mut output = RrdOutput::create(&destination, 16 * 1024 * 1024).unwrap();
+        let rec = rerun::RecordingStreamBuilder::new("rrd_output_parity")
+            .save(output.path())
+            .unwrap();
+        rec.log_static("probe", &rerun::TextLog::new("durable marker parity"))
+            .unwrap();
+        rec.flush_with_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(rec);
+        let bytes = output.commit().unwrap();
+        assert!(bytes > 0);
+        assert!(destination.is_file());
+        assert!(!output.marker.exists());
+        assert!(!output.recovery.exists());
+        assert!(matches!(
+            RrdOutput::create(&destination, 1024),
+            Err(RrdOutputError::DestinationExists { .. })
+        ));
+        assert_eq!(fs::metadata(&destination).unwrap().len(), bytes);
+    }
 }
