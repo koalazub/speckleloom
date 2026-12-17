@@ -2739,6 +2739,7 @@ impl CaptureWindow {
             return Err(message);
         }
         let snapshot = self.supervisor.snapshot();
+        self.sync_command_service(&snapshot);
         if !matches!(snapshot.phase, Phase::Running) || !self.command_state.recording_can_start() {
             let message = "Start the preview before recording.".to_owned();
             self.command_state.reject_recording(&message);
@@ -2790,6 +2791,7 @@ impl CaptureWindow {
                     preset: bench.preset,
                 };
                 if plan.requires_async_preparation() {
+                    self.command_state.retry_preparation();
                     let context = RecordingPreparationContext {
                         destination: output_path.clone(),
                         accumulation_ms: prefs.accumulation_ms(),
@@ -2800,6 +2802,8 @@ impl CaptureWindow {
                             self.pending_recording_path = None;
                             self.inline_name_edit.cancel();
                             self.output_path = output;
+                            self.command_state
+                                .observe_recording_preparation(&self.supervisor.recording_preparation());
                             if self.supervisor.is_recording_preparation_active() {
                                 self.status = self
                                     .recording_preparation_status()
@@ -2807,17 +2811,22 @@ impl CaptureWindow {
                                 self.arm_recording_preparation_deadline(cx);
                                 self.arm_calibrated_recording_deadline(cx);
                                 Ok("recording preparation started".into())
-                            } else if let Err(error) =
-                                self.command_state.request_recording_start(output_path)
-                            {
-                                let message = format!(
-                                    "Recording command was not queued: {error}. Try again."
-                                );
-                                self.command_state.reject_recording(&message);
-                                self.status = message.clone();
-                                Err(message)
                             } else {
-                                Ok("recording start requested".into())
+                                let snapshot = self.supervisor.snapshot();
+                                self.sync_command_service(&snapshot);
+                                self.command_state.complete_preparation_ready();
+                                if let Err(error) =
+                                    self.command_state.request_recording_start(output_path)
+                                {
+                                    let message = format!(
+                                        "Recording command was not queued: {error}. Try again."
+                                    );
+                                    self.command_state.reject_recording(&message);
+                                    self.status = message.clone();
+                                    Err(message)
+                                } else {
+                                    Ok("recording start requested".into())
+                                }
                             }
                         }
                         Err(error) => {
@@ -3422,6 +3431,7 @@ impl CaptureWindow {
 
     pub(crate) fn advance_recording_preparation(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let before = self.supervisor.recording_preparation();
+        self.command_state.observe_recording_preparation(&before);
         let prepared_destination = match &before {
             RecordingPreparationSnapshot::CalibratingHotPixels { destination }
             | RecordingPreparationSnapshot::DarkeningDisplays { destination }
@@ -3434,12 +3444,16 @@ impl CaptureWindow {
         };
         if before.is_active() {
             let after = self.supervisor.advance_recording_preparation();
+            self.command_state.observe_recording_preparation(&after);
             self.arm_recording_preparation_deadline(cx);
             self.arm_calibrated_recording_deadline(cx);
             if before != after {
                 match &after {
                     RecordingPreparationSnapshot::Idle => {
                         if let Some(destination) = prepared_destination {
+                            let snapshot = self.supervisor.snapshot();
+                            self.sync_command_service(&snapshot);
+                            self.command_state.complete_preparation_ready();
                             if let Err(error) =
                                 self.command_state.request_recording_start(destination)
                             {
@@ -3509,6 +3523,8 @@ impl CaptureWindow {
     pub(crate) fn cancel_recording_preparation(&mut self, cx: &mut Context<'_, Self>) {
         match self.supervisor.cancel_recording_preparation() {
             Ok(()) => {
+                self.command_state
+                    .observe_recording_preparation(&self.supervisor.recording_preparation());
                 self.recording_preparation_deadline = None;
                 self.calibrated_recording_deadline = None;
                 self.calibrated_recording_deadline_generation = None;
@@ -3537,6 +3553,8 @@ impl CaptureWindow {
     }
 
     pub(crate) fn stop_recording(&mut self, cx: &mut Context<'_, Self>) {
+        let snapshot = self.supervisor.snapshot();
+        self.sync_command_service(&snapshot);
         if self.command_state.recording_phase()
             != Some(capture_protocol::wire::RecordingPhase::Recording)
             || self.command_state.recording_pending()
@@ -3844,7 +3862,106 @@ impl CaptureWindow {
         cx.notify();
     }
 
+    fn command_service_hardware_observation(
+        &self,
+        snapshot: &Snapshot,
+    ) -> app_service_core::HardwareObservation {
+        use app_service_core::{HardwareObservation, HardwarePresence};
+        use native_instruments::{InstrumentDisplayState, InstrumentSetupState};
+        let camera = if snapshot.source == Some(Source::Camera) && snapshot.camera_ready {
+            HardwarePresence::Available
+        } else {
+            match self.camera_discovery.state() {
+                camera_discovery::CameraDiscoveryState::Detected(_) => {
+                    match self.camera_discovery.state().supported_count() {
+                        0 => HardwarePresence::Absent,
+                        1 => HardwarePresence::Available,
+                        _ => HardwarePresence::Ambiguous,
+                    }
+                }
+                camera_discovery::CameraDiscoveryState::NotFound => HardwarePresence::Absent,
+                camera_discovery::CameraDiscoveryState::Unknown
+                | camera_discovery::CameraDiscoveryState::Searching
+                | camera_discovery::CameraDiscoveryState::Failed(_) => HardwarePresence::Unknown,
+            }
+        };
+        let bench = cached_bench_state(&self.supervisor);
+        let wavegen = match &bench.wavegen_setup {
+            InstrumentSetupState::Staged { .. } | InstrumentSetupState::Armed { .. } => {
+                HardwarePresence::Available
+            }
+            InstrumentSetupState::Unreachable | InstrumentSetupState::Failed { .. } => {
+                HardwarePresence::Absent
+            }
+            InstrumentSetupState::Idle => HardwarePresence::Unknown,
+        };
+        let scope = match &bench.scope_setup {
+            InstrumentSetupState::Staged { .. } | InstrumentSetupState::Armed { .. } => {
+                HardwarePresence::Available
+            }
+            InstrumentSetupState::Unreachable | InstrumentSetupState::Failed { .. } => {
+                HardwarePresence::Absent
+            }
+            InstrumentSetupState::Idle => HardwarePresence::Unknown,
+        };
+        let display = match (&bench.wavegen_display, &bench.scope_display) {
+            (InstrumentDisplayState::Unreachable | InstrumentDisplayState::Failed { .. }, _)
+            | (_, InstrumentDisplayState::Unreachable | InstrumentDisplayState::Failed { .. }) => {
+                HardwarePresence::Absent
+            }
+            (
+                InstrumentDisplayState::DarkConfirmed | InstrumentDisplayState::BlankedConfirmed,
+                _,
+            )
+            | (
+                _,
+                InstrumentDisplayState::DarkConfirmed | InstrumentDisplayState::BlankedConfirmed,
+            ) => HardwarePresence::Available,
+            (InstrumentDisplayState::Unknown, InstrumentDisplayState::Unknown) => {
+                HardwarePresence::Unknown
+            }
+        };
+        HardwareObservation {
+            camera,
+            piezo: HardwarePresence::Unknown,
+            oscilloscope: scope,
+            waveform_generator: wavegen,
+            display,
+        }
+    }
+
+    pub(crate) fn sync_command_service(&mut self, snapshot: &Snapshot) {
+        let preferences = self
+            .preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        self.command_state.sync_preferences(&preferences);
+        let source = snapshot
+            .source
+            .unwrap_or_else(|| self.source_mode.session_source());
+        self.command_state.observe_source(match source {
+            Source::Camera => app_service_core::ServiceSource::Camera,
+            Source::Synthetic => app_service_core::ServiceSource::Synthetic,
+            Source::Replay => app_service_core::ServiceSource::Replay,
+        });
+        let hardware = self.command_service_hardware_observation(snapshot);
+        self.command_state.observe_hardware(hardware);
+        let destination = self.pending_recording_path.clone().or_else(|| {
+            if self.output_path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(self.output_path.clone())
+            }
+        });
+        self.command_state
+            .observe_destination(destination.map(|path| path.display().to_string()));
+        self.command_state
+            .observe_recording_preparation(&self.supervisor.recording_preparation());
+    }
+
     pub(crate) fn sync_replay_panel(&mut self, snapshot: &Snapshot, cx: &mut Context<'_, Self>) {
+        self.sync_command_service(snapshot);
         let (export_directory, playback_shortcuts, developer_mode) = match self.preferences.lock() {
             Ok(settings) => (
                 settings.output_dir().to_path_buf(),

@@ -24,6 +24,7 @@ fn observe_snapshot(snapshot: &Snapshot) -> SessionObservation<'_> {
         message: &snapshot.message,
         session_errors_empty: snapshot.session_errors.is_empty(),
         diagnostics: snapshot.diagnostics.as_ref(),
+        hot_pixel_calibration: &snapshot.hot_pixel_calibration,
     }
 }
 

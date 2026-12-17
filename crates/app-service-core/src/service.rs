@@ -4,7 +4,7 @@ use crate::bridge::{
 };
 use crate::command::{
     CommandRejection, CommandRequest, CommandSequence, CommandSource, ServiceCommand,
-    SessionGeneration, SessionLifecycle,
+    ServiceSource, SessionGeneration, SessionLifecycle,
 };
 use crate::hardware::{
     HardwareBlockReason, HardwareObservation, HardwareRequirements, ReconcilePlan, reconcile,
@@ -65,8 +65,17 @@ pub enum ServiceInput {
         generation: SessionGeneration,
         lifecycle: SessionLifecycle,
     },
+    ObserveSource {
+        source: ServiceSource,
+    },
     ObserveCalibration {
         revision: u64,
+    },
+    ObserveDestination {
+        revision: u64,
+    },
+    ObserveRecordingActive {
+        destination: RecordingDestination,
     },
     ObserveHardware {
         observation: HardwareObservation,
@@ -117,6 +126,7 @@ pub enum ServiceInput {
     DismissNotice {
         id: u64,
     },
+    ResetSession,
     BridgeClosed,
 }
 
@@ -206,6 +216,10 @@ pub enum ServiceRejection {
         current: SessionGeneration,
         observed: SessionGeneration,
     },
+    StaleDestination {
+        current: u64,
+        observed: u64,
+    },
     Notice(NoticePublishError),
     NoticeMissing(u64),
     Settings(SettingsError),
@@ -231,6 +245,7 @@ impl ServiceRejection {
             Self::Settings(_) => 67,
             Self::UnknownCompletion { .. } => 68,
             Self::InvalidInput => 69,
+            Self::StaleDestination { .. } => 70,
         }
     }
 
@@ -249,6 +264,7 @@ impl ServiceRejection {
             Self::Settings(_) => "settings",
             Self::UnknownCompletion { .. } => "unknown_completion",
             Self::InvalidInput => "invalid_input",
+            Self::StaleDestination { .. } => "stale_destination",
         }
     }
 }
@@ -283,8 +299,10 @@ impl ServiceResult {
 pub struct ServiceStateView {
     pub session_generation: SessionGeneration,
     pub lifecycle: SessionLifecycle,
+    pub source: ServiceSource,
     pub calibration_revision: u64,
     pub settings_revision: u64,
+    pub destination_revision: u64,
     pub hardware_generation: u64,
     pub hardware_blocking: Option<HardwareBlockReason>,
     pub hardware_ready: bool,
@@ -302,6 +320,7 @@ pub struct ServiceStateView {
 pub struct AppService {
     session_generation: SessionGeneration,
     lifecycle: SessionLifecycle,
+    source: ServiceSource,
     calibration_revision: u64,
     destination_revision: u64,
     settings: SettingsPolicy,
@@ -331,8 +350,9 @@ impl AppService {
         Self {
             session_generation: SessionGeneration::default(),
             lifecycle: SessionLifecycle::Detached,
+            source: ServiceSource::Camera,
             calibration_revision: 1,
-            destination_revision: config.destination_revision,
+            destination_revision: config.destination_revision.max(1),
             settings: SettingsPolicy::new(settings),
             requirements,
             hardware_observation: None,
@@ -353,8 +373,10 @@ impl AppService {
         ServiceStateView {
             session_generation: self.session_generation,
             lifecycle: self.lifecycle,
+            source: self.source,
             calibration_revision: self.calibration_revision,
             settings_revision: self.settings.revision(),
+            destination_revision: self.destination_revision,
             hardware_generation: self.reconcile_plan.generation,
             hardware_blocking: self.reconcile_plan.blocking,
             hardware_ready: self.reconcile_plan.recording_ready(),
@@ -508,6 +530,96 @@ impl AppService {
         preview || rerun
     }
 
+    fn effective_requirements(&self) -> HardwareRequirements {
+        let mut requirements = self.settings.settings().hardware_requirements();
+        match self.source {
+            ServiceSource::Camera => {}
+            ServiceSource::Synthetic => {
+                requirements.auto_connect_camera = false;
+                requirements.calibrate_hot_pixels = false;
+            }
+            ServiceSource::Replay => {
+                requirements = HardwareRequirements::default();
+            }
+        }
+        requirements
+    }
+
+    fn observe_source(&mut self, source: ServiceSource) -> ServiceResult {
+        if self.source == source {
+            return ServiceResult::ok(Vec::new());
+        }
+        self.source = source;
+        let mut effects = Vec::new();
+        if self.recording.is_active() {
+            let invalidation = self
+                .recording
+                .observe_context(ContextChange::HardwareTopology);
+            self.apply_invalidation(invalidation, &mut effects);
+        }
+        self.requirements = self.effective_requirements();
+        self.preparation
+            .set_requirements(self.requirements.preparation());
+        self.recompute_hardware(&mut effects);
+        ServiceResult::ok(effects)
+    }
+
+    fn observe_destination(&mut self, revision: u64) -> ServiceResult {
+        if revision == self.destination_revision {
+            return ServiceResult::ok(Vec::new());
+        }
+        if revision < self.destination_revision {
+            return ServiceResult::rejected(ServiceRejection::StaleDestination {
+                current: self.destination_revision,
+                observed: revision,
+            });
+        }
+        self.destination_revision = revision;
+        let mut effects = Vec::new();
+        let invalidation = self
+            .recording
+            .observe_context(ContextChange::Destination(revision));
+        self.apply_invalidation(invalidation, &mut effects);
+        ServiceResult::ok(effects)
+    }
+
+    fn observe_recording_active(&mut self, destination: RecordingDestination) -> ServiceResult {
+        if !self.session_generation.is_valid() || !self.lifecycle.is_running() {
+            return ServiceResult::ok(Vec::new());
+        }
+        if self.recording.is_active() || self.recording.pending_sequence().is_some() {
+            return ServiceResult::ok(Vec::new());
+        }
+        let frozen = FrozenRecordingContext::new(
+            self.session_generation,
+            self.calibration_revision,
+            self.settings.revision(),
+            self.destination_revision,
+        );
+        if self
+            .recording
+            .observe_active(self.session_generation, frozen, destination)
+            .is_err()
+        {
+            return ServiceResult::ok(Vec::new());
+        }
+        ServiceResult::ok(Vec::new())
+    }
+
+    fn reset_session(&mut self) -> ServiceResult {
+        let mut effects = Vec::new();
+        let invalidation = self
+            .recording
+            .observe_context(ContextChange::Session(SessionGeneration::default()));
+        self.apply_invalidation(invalidation, &mut effects);
+        self.cancel_pending_slots();
+        self.session_generation = SessionGeneration::default();
+        self.lifecycle = SessionLifecycle::Detached;
+        self.last_sequence = 0;
+        self.preparation = PreparationTracker::new(self.requirements.preparation());
+        ServiceResult::ok(effects)
+    }
+
     fn observe_session(
         &mut self,
         generation: SessionGeneration,
@@ -649,7 +761,7 @@ impl AppService {
             }
         };
         let mut effects = vec![ServiceEffect::SettingsChanged { revision }];
-        self.requirements = self.settings.settings().hardware_requirements();
+        self.requirements = self.effective_requirements();
         self.preparation
             .set_requirements(self.requirements.preparation());
         if self.recording.is_active() {
@@ -677,6 +789,23 @@ impl AppService {
                 NoticeSurface::Tray,
             );
         }
+        if settings == *self.settings.settings() {
+            if !recovered_corrupt {
+                return ServiceResult::ok(Vec::new());
+            }
+            let mut effects = Vec::new();
+            self.publish_effect(
+                Notice::new(
+                    NoticeSeverity::Warning,
+                    NoticeTopic::Session,
+                    NoticeCode::SettingsRecovered,
+                    "Settings recovered from invalid persisted data.",
+                ),
+                NoticeSurface::Tray,
+                &mut effects,
+            );
+            return ServiceResult::ok(effects);
+        }
         let revision = self.settings.replace(settings);
         let mut effects = vec![ServiceEffect::SettingsChanged { revision }];
         if recovered_corrupt {
@@ -691,7 +820,7 @@ impl AppService {
                 &mut effects,
             );
         }
-        self.requirements = self.settings.settings().hardware_requirements();
+        self.requirements = self.effective_requirements();
         self.preparation = PreparationTracker::new(self.requirements.preparation());
         if self.recording.is_active() {
             let invalidation = self
@@ -1689,7 +1818,12 @@ impl AppService {
                 generation,
                 lifecycle,
             } => self.observe_session(generation, lifecycle),
+            ServiceInput::ObserveSource { source } => self.observe_source(source),
             ServiceInput::ObserveCalibration { revision } => self.observe_calibration(revision),
+            ServiceInput::ObserveDestination { revision } => self.observe_destination(revision),
+            ServiceInput::ObserveRecordingActive { destination } => {
+                self.observe_recording_active(destination)
+            }
             ServiceInput::ObserveHardware { observation } => self.observe_hardware(observation),
             ServiceInput::ApplySettings { commands } => self.apply_settings(&commands),
             ServiceInput::LoadSettings {
@@ -1721,6 +1855,7 @@ impl AppService {
             ServiceInput::PreparationRetry => self.preparation_retry(),
             ServiceInput::PublishNotice { notice, surface } => self.publish_notice(notice, surface),
             ServiceInput::DismissNotice { id } => self.dismiss_notice(id),
+            ServiceInput::ResetSession => self.reset_session(),
             ServiceInput::BridgeClosed => self.bridge_closed(),
         }
     }
@@ -2445,5 +2580,148 @@ mod tests {
             ended_command.rejection,
             Some(ServiceRejection::Command(CommandRejection::SessionEnded))
         );
+    }
+
+    #[test]
+    fn real_destination_calibration_settings_and_hardware_changes_invalidate_and_reject_stale_confirmation() {
+        let mut service = running_service(7);
+        let observed = service.handle(ServiceInput::ObserveDestination { revision: 2 });
+        assert!(observed.is_ok());
+        assert_eq!(service.state_view().destination_revision, 2);
+        let stale = service.handle(ServiceInput::ObserveDestination { revision: 1 });
+        assert_eq!(
+            stale.rejection,
+            Some(ServiceRejection::StaleDestination {
+                current: 2,
+                observed: 1
+            })
+        );
+        assert!(recording_start(&mut service, 7).is_ok());
+        let frozen = service.recording().frozen_context().unwrap();
+        assert_eq!(frozen.destination_revision(), 2);
+        assert_eq!(frozen.calibration_revision(), 1);
+        assert_eq!(frozen.settings_revision(), 1);
+        let invalidated = service.handle(ServiceInput::ObserveCalibration { revision: 2 });
+        assert!(invalidated.effects.iter().any(|effect| matches!(
+            effect,
+            ServiceEffect::ContextInvalidated { cause, pending_sequence, .. }
+                if *cause == InvalidationCause::CalibrationChanged
+                    && *pending_sequence == Some(CommandSequence::new(1))
+        )));
+        assert_eq!(service.recording().frozen_context(), None);
+        let stale_confirmation = service.handle(ServiceInput::ConfirmCommand {
+            generation: SessionGeneration::new(7),
+            sequence: CommandSequence::new(1),
+        });
+        assert!(stale_confirmation.rejection.is_some());
+
+        let settings = service.handle(ServiceInput::ApplySettings {
+            commands: vec![SettingsCommand::SetTheme(crate::settings::ThemeMode::Light)],
+        });
+        assert!(settings.is_ok());
+        assert_eq!(service.state_view().settings_revision, 2);
+        let started = recording_start(&mut service, 7);
+        assert!(started.is_ok());
+        let frozen = service.recording().frozen_context().unwrap();
+        assert_eq!(frozen.calibration_revision(), 2);
+        assert_eq!(frozen.settings_revision(), 2);
+        assert_eq!(frozen.destination_revision(), 2);
+        assert!(
+            service
+                .handle(ServiceInput::ConfirmCommand {
+                    generation: SessionGeneration::new(7),
+                    sequence: CommandSequence::new(2),
+                })
+                .is_ok()
+        );
+        let destination = service.handle(ServiceInput::ObserveDestination { revision: 3 });
+        assert!(destination.effects.iter().any(|effect| matches!(
+            effect,
+            ServiceEffect::ContextInvalidated { cause, .. }
+                if *cause == InvalidationCause::DestinationChanged
+        )));
+        assert_eq!(service.recording().frozen_context(), None);
+
+        let started = recording_start(&mut service, 7);
+        assert!(started.is_ok());
+        assert_eq!(
+            service.recording().frozen_context().unwrap().destination_revision(),
+            3
+        );
+        let topology = service.handle(ServiceInput::ObserveHardware {
+            observation: HardwareObservation {
+                piezo: HardwarePresence::Absent,
+                ..available_hardware()
+            },
+        });
+        assert!(topology.effects.iter().any(|effect| matches!(
+            effect,
+            ServiceEffect::ContextInvalidated { cause, .. }
+                if *cause == InvalidationCause::HardwareTopologyChanged
+        )));
+        assert_eq!(service.recording().frozen_context(), None);
+    }
+
+    #[test]
+    fn source_scope_adopts_external_recording_and_reset_fences_stale_generation() {
+        let mut service = AppService::new(Settings::default());
+        assert!(service
+            .handle(ServiceInput::ObserveSource {
+                source: crate::command::ServiceSource::Synthetic,
+            })
+            .is_ok());
+        assert!(!service
+            .reconcile_plan()
+            .requirements
+            .required_for(HardwareDomain::Camera));
+        assert!(service
+            .handle(ServiceInput::ObserveSession {
+                generation: SessionGeneration::new(4),
+                lifecycle: SessionLifecycle::Running,
+            })
+            .is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::ObserveRecordingActive {
+                    destination: RecordingDestination::new("capture/external").unwrap(),
+                })
+                .is_ok()
+        );
+        assert!(service.recording().is_recording());
+        let frozen = service.recording().frozen_context().unwrap();
+        assert_eq!(frozen.session_generation(), SessionGeneration::new(4));
+        let stop = service.handle(ServiceInput::AdmitCommand {
+            request: CommandRequest::RecordingStop {
+                sequence: CommandSequence::new(1),
+                generation: SessionGeneration::new(4),
+                source: CommandSource::Ui,
+            },
+        });
+        assert!(stop.is_ok());
+        assert!(
+            service
+                .handle(ServiceInput::ConfirmCommand {
+                    generation: SessionGeneration::new(4),
+                    sequence: CommandSequence::new(1),
+                })
+                .is_ok()
+        );
+        assert!(matches!(
+            service.state_view().recording_phase,
+            RecordingPhase::Completed { .. }
+        ));
+        let reset = service.handle(ServiceInput::ResetSession);
+        assert!(reset.is_ok());
+        assert_eq!(
+            service.state_view().session_generation,
+            SessionGeneration::default()
+        );
+        assert_eq!(service.state_view().lifecycle, SessionLifecycle::Detached);
+        let fresh = service.handle(ServiceInput::ObserveSession {
+            generation: SessionGeneration::new(1),
+            lifecycle: SessionLifecycle::Running,
+        });
+        assert!(fresh.is_ok());
+        assert_eq!(service.state_view().session_generation, SessionGeneration::new(1));
     }
 }

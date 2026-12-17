@@ -75,8 +75,11 @@ impl ControlDeliveryFailure {
 }
 
 use app_service_core::{
-    CommandSequence, ContextChange, FrozenRecordingContext, InvalidationCause, Notice, NoticeCode,
-    SessionGeneration as CoreSessionGeneration,
+    AppService, CommandRejection, CommandRequest, CommandSequence, CommandSource,
+    FrozenRecordingContext, HardwareObservation, Notice, NoticeCode, NoticeSurface,
+    RecordingError, ServiceEffect, ServiceInput, ServiceRejection, ServiceResult, ServiceSource,
+    ServiceStateView, SessionGeneration as CoreSessionGeneration,
+    SessionLifecycle as CoreSessionLifecycle,
 };
 pub use app_service_core::{NoticeSeverity, NoticeTopic};
 
@@ -929,29 +932,8 @@ impl SessionCore {
         }
     }
 
-    fn freeze_recording_context(&mut self) {
-        let Some(raw_generation) = self.generation.get() else {
-            return;
-        };
-        if self.frozen_recording_context.is_none() {
-            self.frozen_recording_context = Some(FrozenRecordingContext::new(
-                CoreSessionGeneration::new(raw_generation),
-                1,
-                1,
-                1,
-            ));
-        }
-    }
-
-    fn clear_recording_context(&mut self) {
-        self.frozen_recording_context = None;
-    }
-
-    fn invalidate_recording_context(&mut self, change: ContextChange) -> Option<InvalidationCause> {
-        let frozen = self.frozen_recording_context?;
-        let cause = frozen.drift(change)?;
-        self.frozen_recording_context = None;
-        Some(cause)
+    fn set_recording_context(&mut self, context: Option<FrozenRecordingContext>) {
+        self.frozen_recording_context = context;
     }
 
     fn with_resolved(
@@ -1134,24 +1116,6 @@ impl WorkerSession {
         self.core_mut().map(|core| &mut core.rerun)
     }
 
-    fn freeze_recording_context(&mut self) {
-        if let Some(core) = self.core_mut() {
-            core.freeze_recording_context();
-        }
-    }
-
-    fn clear_recording_context(&mut self) {
-        if let Some(core) = self.core_mut() {
-            core.clear_recording_context();
-        }
-    }
-
-    fn recording_context_tracked(&self) -> bool {
-        self.recording().is_some_and(|recording| {
-            recording.pending() || recording.report().is_some_and(RecordingReport::active)
-        })
-    }
-
     fn cancel_preview(&mut self) -> bool {
         let Some(preview) = self.preview_mut() else {
             return false;
@@ -1180,20 +1144,393 @@ impl WorkerSession {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServiceTicket {
+    generation: CoreSessionGeneration,
+    sequence: CommandSequence,
+    command: app_service_core::ServiceCommand,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ServiceTickets {
+    preview: Option<ServiceTicket>,
+    rerun: Option<ServiceTicket>,
+    recording: Option<ServiceTicket>,
+}
+
+impl ServiceTickets {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CalibrationSignature {
+    status: crate::process_supervisor::HotPixelCalibrationStatus,
+    pre_mask_generation: Option<u64>,
+    applied_session_generation: Option<u64>,
+    configuration_request_id: Option<u64>,
+    reopened_session_generation: Option<u64>,
+    verification_floor_generation: Option<u64>,
+    selected_slots: usize,
+    applied_mask_words: Vec<u64>,
+    post_mask_generation: Option<u64>,
+}
+
+impl CalibrationSignature {
+    fn from_state(state: &crate::process_supervisor::HotPixelCalibrationState) -> Self {
+        let record = state.record();
+        Self {
+            status: state.status(),
+            pre_mask_generation: record.map(|record| record.pre_mask_generation),
+            applied_session_generation: record.map(|record| record.applied_session_generation),
+            configuration_request_id: record.map(|record| record.configuration_request_id),
+            reopened_session_generation: record.and_then(|record| record.reopened_session_generation),
+            verification_floor_generation: record
+                .map(|record| record.verification_floor_generation),
+            selected_slots: record.map_or(0, |record| record.selected_slots.len()),
+            applied_mask_words: record
+                .map(|record| record.applied_mask_words.clone())
+                .unwrap_or_default(),
+            post_mask_generation: state
+                .current_post_mask_report()
+                .map(|report| report.generation),
+        }
+    }
+}
+
 pub struct CommandState {
     session: WorkerSession,
     status: CommandStatus,
+    service: AppService,
+    service_tickets: ServiceTickets,
+    last_core_settings: app_service_core::Settings,
+    last_calibration: Option<CalibrationSignature>,
+    calibration_revision: u64,
+    last_destination: Option<String>,
+    destination_revision: u64,
+    last_preparation_stage: Option<crate::process_supervisor::RecordingPreparationStage>,
+}
+
+impl Default for CommandState {
+    fn default() -> Self {
+        Self {
+            session: WorkerSession::default(),
+            status: CommandStatus::default(),
+            service: AppService::new(app_service_core::Settings::default()),
+            service_tickets: ServiceTickets::default(),
+            last_core_settings: app_service_core::Settings::default(),
+            last_calibration: None,
+            calibration_revision: 1,
+            last_destination: None,
+            destination_revision: 1,
+            last_preparation_stage: None,
+        }
+    }
 }
 
 impl CommandState {
-    pub fn begin_source(&mut self, source: Source) {
-        *self = Self {
-            session: WorkerSession::Starting {
-                source: SessionSource::Selected(source),
-            },
-            ..Self::default()
+    #[cfg(test)]
+    pub(crate) fn service(&self) -> &AppService {
+        &self.service
+    }
+
+    #[cfg(test)]
+    pub(crate) fn service_state(&self) -> ServiceStateView {
+        self.service.state_view()
+    }
+
+    fn apply_service_result(&mut self, result: &ServiceResult) {
+        for effect in &result.effects {
+            if let ServiceEffect::ContextInvalidated {
+                cause,
+                destination,
+                pending_sequence,
+            } = effect
+            {
+                self.session.set_recording_context(None);
+                self.service_tickets.recording = None;
+                if let Some(recording) = self.session.recording_mut() {
+                    let (next, _) = recording.cancel_pending();
+                    *recording = next;
+                }
+                let detail = destination
+                    .as_ref()
+                    .map(|destination| destination.as_str().to_owned())
+                    .unwrap_or_else(|| "no active destination".to_owned());
+                let message = match pending_sequence {
+                    Some(sequence) => format!(
+                        "Recording context invalidated: {}. Pending command {} cancelled.",
+                        cause.name(),
+                        sequence.raw()
+                    ),
+                    None => format!("Recording context invalidated: {}.", cause.name()),
+                };
+                self.set_status_notice(
+                    CommandNotice::failure(NoticeTopic::Recording, message).with_detail(detail),
+                );
+            }
+        }
+        self.sync_recording_context_from_service();
+    }
+
+    fn run_service(&mut self, input: ServiceInput) -> ServiceResult {
+        let result = self.service.handle(input);
+        self.apply_service_result(&result);
+        result
+    }
+
+    fn sync_recording_context_from_service(&mut self) {
+        let frozen = self.service.state_view().frozen_context;
+        if let Some(core) = self.session.core_mut() {
+            core.set_recording_context(frozen);
+        }
+    }
+
+    fn service_dispatch_ticket(
+        &self,
+        result: &ServiceResult,
+        expected: app_service_core::ServiceCommand,
+    ) -> Option<ServiceTicket> {
+        result.effects.iter().find_map(|effect| match effect {
+            ServiceEffect::Dispatch {
+                generation,
+                sequence,
+                command,
+                ..
+            } if *command == expected => Some(ServiceTicket {
+                generation: *generation,
+                sequence: *sequence,
+                command: *command,
+            }),
+            _ => None,
+        })
+    }
+
+    fn map_service_rejection(&self, rejection: ServiceRejection) -> CommandTransitionError {
+        match rejection {
+            ServiceRejection::Command(CommandRejection::AlreadyPending { .. }) => {
+                CommandTransitionError::AlreadyPending
+            }
+            ServiceRejection::Recording(RecordingError::AlreadyPending { .. }) => {
+                CommandTransitionError::AlreadyPending
+            }
+            ServiceRejection::Command(CommandRejection::SessionEnded) => {
+                CommandTransitionError::SessionEnded
+            }
+            ServiceRejection::Command(CommandRejection::InvalidGeneration) => {
+                CommandTransitionError::NotAttached
+            }
+            ServiceRejection::Command(CommandRejection::StaleGeneration { .. }) => {
+                match self.session.phase() {
+                    Some(SessionLifecycle::Completed | SessionLifecycle::Error) => {
+                        CommandTransitionError::SessionEnded
+                    }
+                    Some(SessionLifecycle::Starting) | None => {
+                        CommandTransitionError::NotAttached
+                    }
+                    Some(
+                        SessionLifecycle::Idle
+                        | SessionLifecycle::Running
+                        | SessionLifecycle::Stopping,
+                    ) => CommandTransitionError::InvalidPhase,
+                }
+            }
+            ServiceRejection::Command(CommandRejection::SessionNotRunning { lifecycle }) => {
+                match lifecycle {
+                    CoreSessionLifecycle::Completed | CoreSessionLifecycle::Failed => {
+                        CommandTransitionError::SessionEnded
+                    }
+                    CoreSessionLifecycle::Detached | CoreSessionLifecycle::Starting => {
+                        CommandTransitionError::NotAttached
+                    }
+                    CoreSessionLifecycle::Running | CoreSessionLifecycle::Stopping => {
+                        CommandTransitionError::InvalidPhase
+                    }
+                }
+            }
+            _ => CommandTransitionError::InvalidPhase,
+        }
+    }
+
+    pub(crate) fn sync_core_settings(&mut self, settings: app_service_core::Settings) {
+        if self.last_core_settings == settings {
+            return;
+        }
+        self.last_core_settings = settings.clone();
+        let _ = self.run_service(ServiceInput::LoadSettings {
+            settings: Box::new(settings),
+            recovered_corrupt: false,
+        });
+    }
+
+    pub(crate) fn sync_preferences(&mut self, preferences: &crate::settings::Settings) {
+        self.sync_core_settings(preferences.core_settings());
+    }
+
+    pub(crate) fn observe_source(&mut self, source: ServiceSource) {
+        let _ = self.run_service(ServiceInput::ObserveSource { source });
+    }
+
+    pub(crate) fn observe_hardware(&mut self, observation: HardwareObservation) {
+        let _ = self.run_service(ServiceInput::ObserveHardware { observation });
+    }
+
+    pub(crate) fn observe_destination(&mut self, destination: Option<String>) {
+        let Some(destination) = destination
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        else {
+            return;
         };
+        if self.last_destination.is_none() {
+            self.last_destination = Some(destination);
+            self.destination_revision = 1;
+            let _ = self.run_service(ServiceInput::ObserveDestination {
+                revision: self.destination_revision,
+            });
+            return;
+        }
+        if self.last_destination.as_deref() == Some(destination.as_str()) {
+            return;
+        }
+        self.last_destination = Some(destination);
+        self.destination_revision = self.destination_revision.wrapping_add(1).max(1);
+        let revision = self.destination_revision;
+        let _ = self.run_service(ServiceInput::ObserveDestination { revision });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_calibration_revision(&mut self, revision: u64) {
+        let result = self.run_service(ServiceInput::ObserveCalibration { revision });
+        if result.rejection.is_none() {
+            self.calibration_revision = revision;
+        }
+    }
+
+    fn observe_calibration_state(
+        &mut self,
+        state: &crate::process_supervisor::HotPixelCalibrationState,
+    ) {
+        let signature = CalibrationSignature::from_state(state);
+        if self.last_calibration.is_none() {
+            self.last_calibration = Some(signature);
+            return;
+        }
+        if self.last_calibration.as_ref() == Some(&signature) {
+            return;
+        }
+        self.last_calibration = Some(signature);
+        let revision = self.calibration_revision.wrapping_add(1).max(1);
+        let result = self.run_service(ServiceInput::ObserveCalibration { revision });
+        if result.rejection.is_none() {
+            self.calibration_revision = revision;
+        }
+    }
+
+    fn complete_all_preparation(&mut self) {
+        let _ = self.run_service(ServiceInput::PreparationRetry);
+        loop {
+            let next = self.service.preparation().next_step();
+            let Some(step) = next else {
+                break;
+            };
+            let result = self.run_service(ServiceInput::PreparationStep { step });
+            if result.rejection.is_some() {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn retry_preparation(&mut self) {
+        let _ = self.run_service(ServiceInput::PreparationRetry);
+    }
+
+    pub(crate) fn complete_preparation_ready(&mut self) {
+        self.complete_all_preparation();
+    }
+
+    pub(crate) fn observe_recording_preparation(
+        &mut self,
+        snapshot: &crate::process_supervisor::RecordingPreparationSnapshot,
+    ) {
+        use crate::process_supervisor::{
+            RecordingPreparationSnapshot, RecordingPreparationStage,
+        };
+        use app_service_core::PreparationStep;
+        let stage = snapshot.stage();
+        if snapshot.is_active() {
+            if matches!(
+                self.last_preparation_stage,
+                Some(
+                    RecordingPreparationStage::Failed
+                        | RecordingPreparationStage::Cancelled
+                )
+            ) {
+                let _ = self.run_service(ServiceInput::PreparationRetry);
+            }
+            self.last_preparation_stage = Some(stage);
+            return;
+        }
+        let previous = self.last_preparation_stage.replace(stage);
+        match snapshot {
+            RecordingPreparationSnapshot::Idle => {
+                if previous.is_some_and(|previous| previous.is_active()) {
+                    self.complete_all_preparation();
+                }
+            }
+            RecordingPreparationSnapshot::Failed { stage, message } => {
+                let step = match stage {
+                    RecordingPreparationStage::CalibratingHotPixels => {
+                        Some(PreparationStep::CalibrateHotPixels)
+                    }
+                    RecordingPreparationStage::DarkeningDisplays => {
+                        Some(PreparationStep::DarkenDisplays)
+                    }
+                    RecordingPreparationStage::ArmingBench => Some(PreparationStep::ArmBench),
+                    RecordingPreparationStage::Idle
+                    | RecordingPreparationStage::Failed
+                    | RecordingPreparationStage::Cancelled => None,
+                };
+                if let Some(step) = step {
+                    let _ = self.run_service(ServiceInput::PreparationRetry);
+                    loop {
+                        let next = self.service.preparation().next_step();
+                        match next {
+                            Some(next) if next != step => {
+                                let result =
+                                    self.run_service(ServiceInput::PreparationStep { step: next });
+                                if result.rejection.is_some() {
+                                    break;
+                                }
+                            }
+                            Some(_) => {
+                                let _ = self.run_service(ServiceInput::PreparationFailed {
+                                    step,
+                                    reason: message.clone(),
+                                });
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            RecordingPreparationSnapshot::Cancelled { .. } => {}
+            RecordingPreparationSnapshot::CalibratingHotPixels { .. }
+            | RecordingPreparationSnapshot::DarkeningDisplays { .. }
+            | RecordingPreparationSnapshot::ArmingBench { .. } => {}
+        }
+    }
+
+    pub fn begin_source(&mut self, source: Source) {
+        let _ = self.service.handle(ServiceInput::ResetSession);
+        self.service_tickets.clear();
+        self.last_preparation_stage = None;
+        self.session = WorkerSession::Starting {
+            source: SessionSource::Selected(source),
+        };
+        self.status = CommandStatus::Clear;
     }
 
     pub fn source_generation(&self) -> Option<u64> {
@@ -1396,10 +1733,37 @@ impl CommandState {
         }
     }
 
-    fn set_notice(&mut self, notice: CommandNotice) {
+    fn set_status_notice(&mut self, notice: CommandNotice) {
         if !matches!(&self.status, CommandStatus::Critical(_)) {
             self.status = CommandStatus::Notice(notice);
         }
+    }
+
+    fn set_notice(&mut self, notice: CommandNotice) {
+        self.set_status_notice(notice);
+        let published = match &self.status {
+            CommandStatus::Notice(notice) => Some(notice.notice.clone()),
+            CommandStatus::Clear | CommandStatus::Critical(_) => None,
+        };
+        if let Some(notice) = published {
+            let _ = self.service.handle(ServiceInput::PublishNotice {
+                notice,
+                surface: NoticeSurface::Toolbar,
+            });
+        }
+    }
+
+    fn publish_critical_service_notice(&mut self, topic: NoticeTopic, message: &str) {
+        let notice = Notice::new(
+            NoticeSeverity::Failure,
+            topic,
+            NoticeCode::SessionRejected,
+            message,
+        );
+        let _ = self.service.handle(ServiceInput::PublishNotice {
+            notice,
+            surface: NoticeSurface::Diagnostics,
+        });
     }
 
     pub fn request_preview(&mut self, paused: bool) -> Result<(), CommandTransitionError> {
@@ -1407,8 +1771,35 @@ impl CommandState {
             .session
             .diagnostics_sequence()
             .unwrap_or(CommandSequence::new(0));
+        let next_preview = {
+            let core = self.attached_core_mut()?;
+            core.preview.request(paused, sequence)?
+        };
+        let generation = self.service.state_view().session_generation;
+        let service_sequence =
+            CommandSequence::new(self.service.state_view().last_sequence.saturating_add(1));
+        let command = if paused {
+            app_service_core::ServiceCommand::PausePreview
+        } else {
+            app_service_core::ServiceCommand::ResumePreview
+        };
+        let result = self.run_service(ServiceInput::AdmitCommand {
+            request: CommandRequest::Preview {
+                sequence: service_sequence,
+                generation,
+                source: CommandSource::Ui,
+                paused,
+            },
+        });
+        if let Some(rejection) = &result.rejection {
+            return Err(self.map_service_rejection(rejection.clone()));
+        }
+        let Some(ticket) = self.service_dispatch_ticket(&result, command) else {
+            return Err(CommandTransitionError::InvalidPhase);
+        };
         let core = self.attached_core_mut()?;
-        core.preview = core.preview.request(paused, sequence)?;
+        core.preview = next_preview;
+        self.service_tickets.preview = Some(ticket);
         self.set_notice(CommandNotice::progress(
             NoticeTopic::Preview,
             if paused {
@@ -1421,6 +1812,13 @@ impl CommandState {
     }
 
     pub fn reject_preview(&mut self, error: &str) {
+        if let Some(ticket) = self.service_tickets.preview.take() {
+            let _ = self.run_service(ServiceInput::RejectCommand {
+                generation: ticket.generation,
+                sequence: ticket.sequence,
+                reason: error.to_owned(),
+            });
+        }
         if let Some(preview) = self.session.preview_mut() {
             *preview = preview.reject();
         }
@@ -1438,9 +1836,41 @@ impl CommandState {
             .session
             .diagnostics_sequence()
             .unwrap_or(CommandSequence::new(0));
+        let next_recording = {
+            let core = self.attached_core_mut()?;
+            core.recording.request_start(path.clone(), sequence)?
+        };
+        self.observe_destination(Some(path.clone()));
+        let generation = self.service.state_view().session_generation;
+        let service_sequence =
+            CommandSequence::new(self.service.state_view().last_sequence.saturating_add(1));
+        let destination = match app_service_core::RecordingDestination::new(path) {
+            Ok(destination) => destination,
+            Err(error) => {
+                return Err(self.map_service_rejection(ServiceRejection::Recording(error)));
+            }
+        };
+        let result = self.run_service(ServiceInput::AdmitCommand {
+            request: CommandRequest::RecordingStart {
+                sequence: service_sequence,
+                generation,
+                source: CommandSource::Ui,
+                destination,
+            },
+        });
+        if let Some(rejection) = &result.rejection {
+            return Err(self.map_service_rejection(rejection.clone()));
+        }
+        let Some(ticket) = self.service_dispatch_ticket(
+            &result,
+            app_service_core::ServiceCommand::StartRecording,
+        ) else {
+            return Err(CommandTransitionError::InvalidPhase);
+        };
         let core = self.attached_core_mut()?;
-        core.recording = core.recording.request_start(path, sequence)?;
-        core.freeze_recording_context();
+        core.recording = next_recording;
+        self.service_tickets.recording = Some(ticket);
+        self.sync_recording_context_from_service();
         self.set_notice(CommandNotice::progress(
             NoticeTopic::Recording,
             "Starting recording. Waiting for confirmation.",
@@ -1453,9 +1883,33 @@ impl CommandState {
             .session
             .diagnostics_sequence()
             .unwrap_or(CommandSequence::new(0));
+        let next_recording = {
+            let core = self.attached_core_mut()?;
+            core.recording.request_stop(path.clone(), sequence)?
+        };
+        self.observe_destination(Some(path));
+        let generation = self.service.state_view().session_generation;
+        let service_sequence =
+            CommandSequence::new(self.service.state_view().last_sequence.saturating_add(1));
+        let result = self.run_service(ServiceInput::AdmitCommand {
+            request: CommandRequest::RecordingStop {
+                sequence: service_sequence,
+                generation,
+                source: CommandSource::Ui,
+            },
+        });
+        if let Some(rejection) = &result.rejection {
+            return Err(self.map_service_rejection(rejection.clone()));
+        }
+        let Some(ticket) = self.service_dispatch_ticket(
+            &result,
+            app_service_core::ServiceCommand::StopRecording,
+        ) else {
+            return Err(CommandTransitionError::InvalidPhase);
+        };
         let core = self.attached_core_mut()?;
-        core.recording = core.recording.request_stop(path, sequence)?;
-        core.freeze_recording_context();
+        core.recording = next_recording;
+        self.service_tickets.recording = Some(ticket);
         self.set_notice(CommandNotice::progress(
             NoticeTopic::Recording,
             "Saving recording. Waiting for confirmation.",
@@ -1464,14 +1918,17 @@ impl CommandState {
     }
 
     fn sync_recording_context(&mut self) {
-        if self.session.recording_context_tracked() {
-            self.session.freeze_recording_context();
-        } else {
-            self.session.clear_recording_context();
-        }
+        self.sync_recording_context_from_service();
     }
 
     pub fn reject_recording(&mut self, error: &str) {
+        if let Some(ticket) = self.service_tickets.recording.take() {
+            let _ = self.run_service(ServiceInput::RejectCommand {
+                generation: ticket.generation,
+                sequence: ticket.sequence,
+                reason: error.to_owned(),
+            });
+        }
         if let Some(recording) = self.session.recording_mut() {
             *recording = recording.reject();
         }
@@ -1490,8 +1947,35 @@ impl CommandState {
             .session
             .diagnostics_sequence()
             .unwrap_or(CommandSequence::new(0));
+        let next_rerun = {
+            let core = self.attached_core_mut()?;
+            core.rerun.request(connected, sequence)?
+        };
+        let generation = self.service.state_view().session_generation;
+        let service_sequence =
+            CommandSequence::new(self.service.state_view().last_sequence.saturating_add(1));
+        let command = if connected {
+            app_service_core::ServiceCommand::StartRerunStream
+        } else {
+            app_service_core::ServiceCommand::StopRerunStream
+        };
+        let result = self.run_service(ServiceInput::AdmitCommand {
+            request: CommandRequest::Rerun {
+                sequence: service_sequence,
+                generation,
+                source: CommandSource::Ui,
+                enable: connected,
+            },
+        });
+        if let Some(rejection) = &result.rejection {
+            return Err(self.map_service_rejection(rejection.clone()));
+        }
+        let Some(ticket) = self.service_dispatch_ticket(&result, command) else {
+            return Err(CommandTransitionError::InvalidPhase);
+        };
         let core = self.attached_core_mut()?;
-        core.rerun = core.rerun.request(connected, sequence)?;
+        core.rerun = next_rerun;
+        self.service_tickets.rerun = Some(ticket);
         self.set_notice(CommandNotice::progress(
             NoticeTopic::Rerun,
             if connected {
@@ -1504,6 +1988,13 @@ impl CommandState {
     }
 
     pub fn reject_rerun(&mut self, error: &str) {
+        if let Some(ticket) = self.service_tickets.rerun.take() {
+            let _ = self.run_service(ServiceInput::RejectCommand {
+                generation: ticket.generation,
+                sequence: ticket.sequence,
+                reason: error.to_owned(),
+            });
+        }
         if let Some(rerun) = self.session.rerun_mut() {
             *rerun = rerun.reject();
         }
@@ -1527,6 +2018,40 @@ impl CommandState {
             | UiCommand::StopHotPixelBaseline
             | UiCommand::ReconnectPiezo => NoticeTopic::Session,
         };
+        let reason = failure.cause.to_string();
+        match failure.command {
+            UiCommand::PausePreview | UiCommand::ResumePreview => {
+                if let Some(ticket) = self.service_tickets.preview.take() {
+                    let _ = self.run_service(ServiceInput::RejectCommand {
+                        generation: ticket.generation,
+                        sequence: ticket.sequence,
+                        reason,
+                    });
+                }
+            }
+            UiCommand::StartRecording | UiCommand::StopRecording => {
+                if let Some(ticket) = self.service_tickets.recording.take() {
+                    let _ = self.run_service(ServiceInput::RejectCommand {
+                        generation: ticket.generation,
+                        sequence: ticket.sequence,
+                        reason,
+                    });
+                }
+            }
+            UiCommand::EnableRerun | UiCommand::DisableRerun => {
+                if let Some(ticket) = self.service_tickets.rerun.take() {
+                    let _ = self.run_service(ServiceInput::RejectCommand {
+                        generation: ticket.generation,
+                        sequence: ticket.sequence,
+                        reason,
+                    });
+                }
+            }
+            UiCommand::Shutdown
+            | UiCommand::StartHotPixelBaseline
+            | UiCommand::StopHotPixelBaseline
+            | UiCommand::ReconnectPiezo => {}
+        }
         let pending = match failure.command {
             UiCommand::PausePreview | UiCommand::ResumePreview => self.session.cancel_preview(),
             UiCommand::StartRecording | UiCommand::StopRecording => self.session.cancel_recording(),
@@ -1562,6 +2087,82 @@ impl CommandState {
         self.sync_recording_context();
     }
 
+    fn settle_recording_service_ticket(
+        &mut self,
+        ticket: ServiceTicket,
+        diagnostics: &capture_protocol::RecordingDiagnostics,
+    ) {
+        use app_service_core::ServiceCommand;
+        match ticket.command {
+            ServiceCommand::StartRecording => match diagnostics.phase {
+                Some(RecordingPhase::Recording) => {
+                    let _ = self.run_service(ServiceInput::ConfirmCommand {
+                        generation: ticket.generation,
+                        sequence: ticket.sequence,
+                    });
+                }
+                _ => {
+                    let reason = diagnostics
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "worker rejected recording start".to_owned());
+                    let _ = self.run_service(ServiceInput::RejectCommand {
+                        generation: ticket.generation,
+                        sequence: ticket.sequence,
+                        reason,
+                    });
+                }
+            },
+            ServiceCommand::StopRecording => match diagnostics.phase {
+                Some(RecordingPhase::Completed | RecordingPhase::Idle)
+                    if diagnostics.finalized =>
+                {
+                    let _ = self.run_service(ServiceInput::ConfirmCommand {
+                        generation: ticket.generation,
+                        sequence: ticket.sequence,
+                    });
+                }
+                Some(RecordingPhase::Failed) => {
+                    let reason = diagnostics
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "worker rejected recording stop".to_owned());
+                    let _ = self.run_service(ServiceInput::RejectCommand {
+                        generation: ticket.generation,
+                        sequence: ticket.sequence,
+                        reason,
+                    });
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn sync_service_observation(&mut self, observation: &SessionObservation<'_>) {
+        if let Some(source) = observation.source {
+            let source = match source {
+                Source::Camera => ServiceSource::Camera,
+                Source::Synthetic => ServiceSource::Synthetic,
+                Source::Replay => ServiceSource::Replay,
+            };
+            self.observe_source(source);
+        }
+        if let Some(raw_generation) = self.session.generation().filter(|generation| *generation > 0)
+        {
+            let generation = CoreSessionGeneration::new(raw_generation);
+            let lifecycle = observation.phase.to_core();
+            let result = self.run_service(ServiceInput::ObserveSession {
+                generation,
+                lifecycle,
+            });
+            if observation.phase.is_terminal() || result.rejection.is_some() {
+                self.service_tickets.clear();
+            }
+        }
+        self.observe_calibration_state(observation.hot_pixel_calibration);
+    }
+
     fn observe_session(
         &mut self,
         observation: SessionObservation<'_>,
@@ -1570,6 +2171,7 @@ impl CommandState {
         if !self.reconcile_session(&observation) {
             return;
         }
+        self.sync_service_observation(&observation);
         if observation.session_errors_empty && observation.phase == SessionLifecycle::Error {
             self.latch_critical(NoticeTopic::Session, observation.message);
         }
@@ -1587,7 +2189,21 @@ impl CommandState {
 
         let diagnostic_sequence = CommandSequence::new(diagnostics.diagnostic_sequence);
         let recording_diagnostics = &diagnostics.recording;
-        if let Some(phase) = recording_diagnostics.phase
+        let recording_pending_before = self
+            .session
+            .recording()
+            .is_some_and(|recording| recording.pending());
+        let service_invalidated = matches!(
+            &self.service.state_view().recording_phase,
+            app_service_core::RecordingPhase::Failed(
+                app_service_core::RecordingFailure::Invalidated { .. }
+            )
+        );
+        let stale_recording_report = service_invalidated
+            && !recording_pending_before
+            && recording_diagnostics.phase == Some(RecordingPhase::Recording);
+        if !stale_recording_report
+            && let Some(phase) = recording_diagnostics.phase
             && let Some(recording) = self.session.recording_mut()
         {
             let current = std::mem::take(recording);
@@ -1606,12 +2222,33 @@ impl CommandState {
                 self.set_notice(notice);
             }
         }
+        let recording_pending_after = self
+            .session
+            .recording()
+            .is_some_and(|recording| recording.pending());
+        if recording_pending_before && !recording_pending_after {
+            if let Some(ticket) = self.service_tickets.recording.take() {
+                self.settle_recording_service_ticket(ticket, recording_diagnostics);
+            }
+        } else if self.service_tickets.recording.is_none()
+            && matches!(recording_diagnostics.phase, Some(RecordingPhase::Recording))
+            && let Some(path) = recording_diagnostics.path.as_deref()
+            && let Ok(destination) = app_service_core::RecordingDestination::new(path)
+        {
+            let _ = self.run_service(ServiceInput::ObserveRecordingActive { destination });
+        }
         self.sync_recording_context();
 
+        let preview_pending_before = self
+            .session
+            .preview()
+            .is_some_and(|preview| preview.pending());
+        let mut preview_acknowledged = false;
         if let Some(preview) = self.session.preview_mut() {
             let (next, acknowledged) =
                 preview.confirmed(diagnostics.preview.paused, diagnostic_sequence);
             *preview = next;
+            preview_acknowledged = acknowledged;
             if acknowledged {
                 self.set_notice(CommandNotice::progress(
                     NoticeTopic::Preview,
@@ -1623,22 +2260,42 @@ impl CommandState {
                 ));
             }
         }
+        if preview_pending_before
+            && preview_acknowledged
+            && let Some(ticket) = self.service_tickets.preview.take()
+        {
+            let _ = self.run_service(ServiceInput::ConfirmCommand {
+                generation: ticket.generation,
+                sequence: ticket.sequence,
+            });
+        }
 
         if let Some(phase) = diagnostics.visualization.phase
             && let Some(rerun) = self.session.rerun_mut()
         {
             let current = *rerun;
+            let rerun_pending_before = current.pending();
             let (next, notice, critical) = current.observe(
                 phase,
                 diagnostic_sequence,
                 diagnostics.visualization.error.as_deref(),
             );
             *rerun = next;
+            let rerun_pending_after = next.pending();
             if let Some(notice) = notice {
                 self.set_notice(notice);
             }
             if let Some(critical) = critical {
                 self.latch_critical(NoticeTopic::Rerun, &critical);
+            }
+            if rerun_pending_before
+                && !rerun_pending_after
+                && let Some(ticket) = self.service_tickets.rerun.take()
+            {
+                let _ = self.run_service(ServiceInput::ConfirmCommand {
+                    generation: ticket.generation,
+                    sequence: ticket.sequence,
+                });
             }
         }
         if let Some(error) = recording_diagnostics.error.as_deref() {
@@ -1779,7 +2436,6 @@ impl CommandState {
         let WorkerSession::Terminal(core) = &mut self.session else {
             return;
         };
-        let _ = core.invalidate_recording_context(ContextChange::SessionEnded);
         let (next_preview, preview_pending) = core.preview.cancel_pending();
         core.preview = next_preview;
         let (next_recording, recording_pending) = core.recording.cancel_pending();
@@ -1793,6 +2449,8 @@ impl CommandState {
             self.set_notice(CommandNotice::failure(NoticeTopic::Session, message));
             self.latch_critical(NoticeTopic::Session, session_message);
         }
+        self.service_tickets.clear();
+        self.sync_recording_context_from_service();
     }
 
     fn latch_critical(&mut self, topic: NoticeTopic, message: &str) {
@@ -1815,6 +2473,7 @@ impl CommandState {
                 });
             }
         }
+        self.publish_critical_service_notice(topic, message);
     }
 }
 
@@ -2925,6 +3584,130 @@ mod tests {
             "{:?}",
             raw.message()
         );
+    }
+
+    #[test]
+    fn production_command_state_tracks_real_revisions_invalidates_and_rejects_stale_confirmation() {
+        use app_service_core::{
+            HardwareObservation, HardwarePresence, RecordingFailure,
+            RecordingPhase as CoreRecordingPhase,
+            SessionGeneration as CoreSessionGeneration, ThemeMode,
+        };
+        use capture_protocol::wire::RecordingPhase;
+        let mut state = CommandState::default();
+        assert!(state.service().notices().all_layout_neutral());
+        let settings = app_service_core::Settings::default();
+        state.sync_core_settings(settings.clone());
+        state.reconcile(&snapshot(81, RecordingPhase::Idle, false));
+        state.observe_destination(Some("/scratch/one.mcap".into()));
+        state
+            .request_recording_start("/scratch/one.mcap".into())
+            .unwrap();
+        let frozen = state
+            .session
+            .core()
+            .expect("attached core")
+            .frozen_recording_context
+            .expect("frozen start context");
+        assert_eq!(frozen.session_generation(), CoreSessionGeneration::new(81));
+        assert_eq!(frozen.calibration_revision(), 1);
+        assert_eq!(frozen.settings_revision(), 1);
+        assert_eq!(frozen.destination_revision(), 1);
+        let mut changed = settings;
+        changed.theme = ThemeMode::Light;
+        state.sync_core_settings(changed);
+        assert!(
+            state
+                .session
+                .core()
+                .expect("attached core")
+                .frozen_recording_context
+                .is_none()
+        );
+        assert!(!state.recording_pending());
+        assert!(matches!(
+            &state.service_state().recording_phase,
+            CoreRecordingPhase::Failed(RecordingFailure::Invalidated { .. })
+        ));
+        let mut stale = snapshot(81, RecordingPhase::Recording, false);
+        stale.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/one.mcap".into());
+        state.reconcile(&stale);
+        assert!(
+            state
+                .session
+                .core()
+                .expect("attached core")
+                .frozen_recording_context
+                .is_none()
+        );
+        assert!(matches!(
+            &state.service_state().recording_phase,
+            CoreRecordingPhase::Failed(RecordingFailure::Invalidated { .. })
+        ));
+        state.observe_destination(Some("/scratch/two.mcap".into()));
+        state
+            .request_recording_start("/scratch/two.mcap".into())
+            .unwrap();
+        let frozen = state
+            .session
+            .core()
+            .expect("attached core")
+            .frozen_recording_context
+            .expect("frozen after real settings and destination changes");
+        assert_eq!(frozen.settings_revision(), 2);
+        assert_eq!(frozen.destination_revision(), 2);
+        state.observe_calibration_revision(2);
+        assert!(
+            state
+                .session
+                .core()
+                .expect("attached core")
+                .frozen_recording_context
+                .is_none()
+        );
+        assert!(!state.recording_pending());
+        assert!(matches!(
+            &state.service_state().recording_phase,
+            CoreRecordingPhase::Failed(RecordingFailure::Invalidated { .. })
+        ));
+        state.observe_destination(Some("/scratch/three.mcap".into()));
+        state
+            .request_recording_start("/scratch/three.mcap".into())
+            .unwrap();
+        let frozen = state
+            .session
+            .core()
+            .expect("attached core")
+            .frozen_recording_context
+            .expect("frozen after calibration change");
+        assert_eq!(frozen.calibration_revision(), 2);
+        assert_eq!(frozen.settings_revision(), 2);
+        assert_eq!(frozen.destination_revision(), 3);
+        let mut confirmed = snapshot(81, RecordingPhase::Recording, false);
+        confirmed.diagnostics.as_mut().unwrap().recording.path =
+            Some("/scratch/three.mcap".into());
+        state.reconcile(&confirmed);
+        assert!(!state.recording_pending());
+        assert!(state.service_state().frozen_context.is_some());
+        state.observe_hardware(HardwareObservation {
+            piezo: HardwarePresence::Available,
+            ..HardwareObservation::default()
+        });
+        assert!(
+            state
+                .session
+                .core()
+                .expect("attached core")
+                .frozen_recording_context
+                .is_none()
+        );
+        assert!(matches!(
+            &state.service_state().recording_phase,
+            CoreRecordingPhase::Failed(RecordingFailure::Invalidated {
+                cause: app_service_core::InvalidationCause::HardwareTopologyChanged,
+                ..
+            })
+        ));
     }
 
     #[test]

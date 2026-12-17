@@ -113,6 +113,24 @@ pub enum SessionLifecycle {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ServiceSource {
+    #[default]
+    Camera,
+    Synthetic,
+    Replay,
+}
+
+impl ServiceSource {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Synthetic => "synthetic",
+            Self::Replay => "replay",
+        }
+    }
+}
+
 impl SessionLifecycle {
     pub const fn is_running(self) -> bool {
         matches!(self, Self::Running)

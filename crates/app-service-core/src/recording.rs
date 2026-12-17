@@ -804,6 +804,36 @@ impl RecordingPolicy {
         })
     }
 
+    pub fn observe_active(
+        &mut self,
+        generation: SessionGeneration,
+        context: FrozenRecordingContext,
+        destination: RecordingDestination,
+    ) -> Result<(), RecordingError> {
+        if self.pending.is_some() || self.phase.is_pending() {
+            return Err(RecordingError::AlreadyPending {
+                phase: self.phase.clone(),
+            });
+        }
+        if !matches!(
+            self.phase,
+            RecordingPhase::Idle | RecordingPhase::Completed { .. }
+        ) {
+            return Err(RecordingError::InvalidPhase {
+                phase: self.phase.clone(),
+            });
+        }
+        if context.session_generation() != generation {
+            return Err(RecordingError::StaleGeneration {
+                expected: context.session_generation(),
+                actual: generation,
+            });
+        }
+        self.frozen = Some(context);
+        self.phase = RecordingPhase::Recording { destination };
+        Ok(())
+    }
+
     pub fn fail_preparation(&mut self, step: PreparationStep, reason: String) -> bool {
         if self.pending.is_some() || self.phase.is_active() {
             return false;

@@ -12,7 +12,7 @@ pub use bridge::{
 };
 pub use command::{
     CommandRejection, CommandRequest, CommandSequence, CommandSource, ServiceCommand,
-    SessionGeneration, SessionLifecycle,
+    ServiceSource, SessionGeneration, SessionLifecycle,
 };
 pub use hardware::{
     DomainDisposition, DomainStatus, HardwareBlockReason, HardwareDomain, HardwareObservation,

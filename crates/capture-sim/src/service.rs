@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 
 use app_service_core::{
-    AppService, AppServiceConfig, CommandRequest, CommandSequence, CommandSource,
-    HardwareObservation, HardwarePresence, Notice, NoticeCode, NoticeSeverity, NoticeSurface,
-    NoticeTopic, PreparationStep, RecordingDestination, RecordingPhase, ServiceCommand,
-    ServiceEffect, ServiceInput, ServiceResult, ServiceStateView, SessionGeneration,
-    SessionLifecycle, Settings, SettingsCommand, ThemeMode,
+    AppService, AppServiceConfig, CommandRejection, CommandRequest, CommandSequence,
+    CommandSource, HardwareObservation, HardwarePresence, Notice, NoticeCode, NoticeSeverity,
+    NoticeSurface, NoticeTopic, PreparationStep, RecordingDestination, RecordingPhase,
+    ServiceCommand, ServiceEffect, ServiceInput, ServiceRejection, ServiceResult, ServiceSource,
+    ServiceStateView, SessionGeneration, SessionLifecycle, Settings, SettingsCommand, ThemeMode,
 };
 
 use crate::clock::SimDuration;
@@ -18,10 +18,32 @@ use crate::trace::{ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, Tr
 const SERVICE_ACTOR: ActorId = ActorId::new(301);
 const MIN_STEP_DELAY_NS: u64 = 1_500;
 const STEP_DELAY_JITTER_NS: u64 = 6_000;
-const BRIDGE_CAPACITY: usize = 2;
-const NOTICE_CAPACITY: usize = 32;
-const SESSION_A: u64 = 7;
-const SESSION_B: u64 = 8;
+const INVALIDATION_CAUSE_MASK: u32 = 0b11_1111;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServiceVariant {
+    generation_a: u64,
+    hardware_fault_domain: &'static str,
+    hardware_fault_presence: &'static str,
+    bridge_capacity: usize,
+    notice_capacity: usize,
+    preparation_failure: &'static str,
+    malformed_bridge_tool: &'static str,
+}
+
+impl Default for ServiceVariant {
+    fn default() -> Self {
+        Self {
+            generation_a: 7,
+            hardware_fault_domain: "camera",
+            hardware_fault_presence: "absent",
+            bridge_capacity: 2,
+            notice_capacity: 64,
+            preparation_failure: "calibrate_hot_pixels",
+            malformed_bridge_tool: "unknown_tool",
+        }
+    }
+}
 
 pub(crate) struct ServiceSimulation {
     rng: DetRng,
@@ -32,28 +54,29 @@ pub(crate) struct ServiceSimulation {
     wakes_fired: u64,
     service: AppService,
     oracle: ServiceOracle,
+    variant: ServiceVariant,
     complete: bool,
     script_error: Option<u32>,
 }
 
 impl ServiceSimulation {
     pub(crate) fn new(seed: SimSeed) -> Self {
-        let rng = RngStream::new(seed, RngDomain::Protocol, SERVICE_ACTOR, 0).generator();
-        let (steps, script_error) = match build_script(seed) {
-            Ok(steps) => (steps, None),
-            Err(code) => (Vec::new(), Some(code)),
+        let wake_rng = RngStream::new(seed, RngDomain::Protocol, SERVICE_ACTOR, 0).generator();
+        let (steps, variant, script_error) = match build_script(seed) {
+            Ok((steps, variant)) => (steps, variant, None),
+            Err(code) => (Vec::new(), ServiceVariant::default(), Some(code)),
         };
         let service = AppService::with_config(
             Settings::default(),
             AppServiceConfig {
-                bridge_capacity: BRIDGE_CAPACITY,
-                notice_capacity: NOTICE_CAPACITY,
+                bridge_capacity: variant.bridge_capacity,
+                notice_capacity: variant.notice_capacity,
                 destination_revision: 1,
             },
         );
-        let oracle = ServiceOracle::new(steps.len() as u64);
+        let oracle = ServiceOracle::new(steps.len() as u64, variant);
         Self {
-            rng,
+            rng: wake_rng,
             steps,
             next_step: 0,
             pending_wake: None,
@@ -61,6 +84,7 @@ impl ServiceSimulation {
             wakes_fired: 0,
             service,
             oracle,
+            variant,
             complete: false,
             script_error,
         }
@@ -158,11 +182,89 @@ impl Simulation for ServiceSimulation {
         let _ = writeln!(output, "steps={}", self.steps.len());
         let _ = writeln!(output, "wakes_scheduled={}", self.wakes_scheduled);
         let _ = writeln!(output, "wakes_fired={}", self.wakes_fired);
+        let _ = writeln!(
+            output,
+            "variant_generation_a={}",
+            self.variant.generation_a
+        );
+        let _ = writeln!(
+            output,
+            "variant_hardware_fault={}-{}",
+            self.variant.hardware_fault_domain, self.variant.hardware_fault_presence
+        );
+        let _ = writeln!(
+            output,
+            "variant_bridge_capacity={}",
+            self.variant.bridge_capacity
+        );
+        let _ = writeln!(
+            output,
+            "variant_notice_capacity={}",
+            self.variant.notice_capacity
+        );
+        let _ = writeln!(
+            output,
+            "variant_preparation_failure={}",
+            self.variant.preparation_failure
+        );
+        let _ = writeln!(
+            output,
+            "variant_malformed_bridge_tool={}",
+            self.variant.malformed_bridge_tool
+        );
         let _ = writeln!(output, "rejected={}", self.oracle.rejected);
         let _ = writeln!(output, "dispatches={}", self.oracle.dispatches);
         let _ = writeln!(output, "settlements={}", self.oracle.settlements);
         let _ = writeln!(output, "confirmations={}", self.oracle.confirmations);
         let _ = writeln!(output, "invalidations={}", self.oracle.invalidations);
+        let _ = writeln!(
+            output,
+            "invalidation_causes={}",
+            self.oracle.invalidation_causes
+        );
+        let _ = writeln!(output, "hardware_faults={}", self.oracle.hardware_faults);
+        let _ = writeln!(
+            output,
+            "settings_rejections={}",
+            self.oracle.settings_rejections
+        );
+        let _ = writeln!(output, "stale_rejections={}", self.oracle.stale_rejections);
+        let _ = writeln!(
+            output,
+            "preparation_rejections={}",
+            self.oracle.preparation_rejections
+        );
+        let _ = writeln!(
+            output,
+            "preparation_failures={}",
+            self.oracle.preparation_failures
+        );
+        let _ = writeln!(
+            output,
+            "preparation_retries={}",
+            self.oracle.preparation_retries
+        );
+        let _ = writeln!(
+            output,
+            "bridge_intent_rejections={}",
+            self.oracle.bridge_intent_rejections
+        );
+        let _ = writeln!(
+            output,
+            "bridge_full_rejections={}",
+            self.oracle.bridge_full_rejections
+        );
+        let _ = writeln!(
+            output,
+            "bridge_closed_rejections={}",
+            self.oracle.bridge_closed_rejections
+        );
+        let _ = writeln!(output, "voice_ignored={}", self.oracle.voice_ignored);
+        let _ = writeln!(
+            output,
+            "voice_disabled_rejections={}",
+            self.oracle.voice_disabled_rejections
+        );
         let _ = writeln!(
             output,
             "notice_publications={}",
@@ -174,6 +276,11 @@ impl Simulation for ServiceSimulation {
             "notice_dismissals={}",
             self.oracle.notice_dismissals
         );
+        let _ = writeln!(
+            output,
+            "notice_rejections={}",
+            self.oracle.notice_rejections
+        );
         let _ = writeln!(output, "checks={}", self.oracle.checks);
         let _ = writeln!(
             output,
@@ -181,12 +288,18 @@ impl Simulation for ServiceSimulation {
             view.session_generation.raw()
         );
         let _ = writeln!(output, "final_lifecycle={}", view.lifecycle.name());
+        let _ = writeln!(output, "final_source={}", view.source.name());
         let _ = writeln!(
             output,
             "final_calibration_revision={}",
             view.calibration_revision
         );
         let _ = writeln!(output, "final_settings_revision={}", view.settings_revision);
+        let _ = writeln!(
+            output,
+            "final_destination_revision={}",
+            view.destination_revision
+        );
         let _ = writeln!(
             output,
             "final_hardware_generation={}",
@@ -197,6 +310,7 @@ impl Simulation for ServiceSimulation {
             "final_recording_phase={}",
             view.recording_phase.name()
         );
+        let _ = writeln!(output, "final_frozen_some={}", view.frozen_context.is_some());
         let _ = writeln!(output, "final_bridge_closed={}", view.bridge_closed);
         let _ = writeln!(output, "final_bridge_queue_len={}", view.bridge_queue_len);
         let _ = writeln!(output, "final_active_notices={}", view.active_notices);
@@ -237,28 +351,58 @@ fn invariant(condition: bool, code: u32) -> Result<(), SimulationError> {
 
 struct ServiceOracle {
     expected_wakes: u64,
+    variant: ServiceVariant,
     dispatches: u64,
     settlements: u64,
     confirmations: u64,
     invalidations: u64,
+    invalidation_causes: u32,
+    hardware_faults: u64,
+    settings_rejections: u64,
+    stale_rejections: u64,
+    preparation_rejections: u64,
+    preparation_failures: u64,
+    preparation_retries: u64,
+    bridge_intent_rejections: u64,
+    bridge_full_rejections: u64,
+    bridge_closed_rejections: u64,
+    bridge_closes: u64,
+    voice_ignored: u64,
+    voice_disabled_rejections: u64,
     notice_publications: u64,
     notice_dedups: u64,
     notice_dismissals: u64,
+    notice_rejections: u64,
     rejected: u64,
     checks: u64,
 }
 
 impl ServiceOracle {
-    fn new(expected_wakes: u64) -> Self {
+    fn new(expected_wakes: u64, variant: ServiceVariant) -> Self {
         Self {
             expected_wakes,
+            variant,
             dispatches: 0,
             settlements: 0,
             confirmations: 0,
             invalidations: 0,
+            invalidation_causes: 0,
+            hardware_faults: 0,
+            settings_rejections: 0,
+            stale_rejections: 0,
+            preparation_rejections: 0,
+            preparation_failures: 0,
+            preparation_retries: 0,
+            bridge_intent_rejections: 0,
+            bridge_full_rejections: 0,
+            bridge_closed_rejections: 0,
+            bridge_closes: 0,
+            voice_ignored: 0,
+            voice_disabled_rejections: 0,
             notice_publications: 0,
             notice_dedups: 0,
             notice_dismissals: 0,
+            notice_rejections: 0,
             rejected: 0,
             checks: 0,
         }
@@ -273,8 +417,57 @@ impl ServiceOracle {
     ) -> Result<(), SimulationError> {
         self.checks = self.checks.saturating_add(1);
         invariant(service.notices().all_layout_neutral(), 10)?;
-        if result.rejection.is_some() {
+        if let Some(rejection) = &result.rejection {
             self.rejected = self.rejected.saturating_add(1);
+            match rejection {
+                ServiceRejection::Settings(_) => {
+                    self.settings_rejections = self.settings_rejections.saturating_add(1);
+                }
+                ServiceRejection::Command(
+                    CommandRejection::HardwareBlocked(_)
+                    | CommandRejection::HardwareAmbiguous(_)
+                    | CommandRejection::HardwareUnknown(_),
+                ) => {
+                    self.hardware_faults = self.hardware_faults.saturating_add(1);
+                }
+                ServiceRejection::Command(
+                    CommandRejection::StaleGeneration { .. }
+                    | CommandRejection::StaleSequence { .. }
+                    | CommandRejection::InvalidGeneration,
+                )
+                | ServiceRejection::StaleSession { .. }
+                | ServiceRejection::StaleCalibration { .. }
+                | ServiceRejection::StaleDestination { .. }
+                | ServiceRejection::UnknownCompletion { .. } => {
+                    self.stale_rejections = self.stale_rejections.saturating_add(1);
+                }
+                ServiceRejection::Preparation(_)
+                | ServiceRejection::Command(
+                    CommandRejection::PreparationRequired
+                    | CommandRejection::PreparationFailed,
+                ) => {
+                    self.preparation_rejections = self.preparation_rejections.saturating_add(1);
+                }
+                ServiceRejection::BridgeIntent(_) => {
+                    self.bridge_intent_rejections =
+                        self.bridge_intent_rejections.saturating_add(1);
+                }
+                ServiceRejection::BridgeQueue(app_service_core::bridge::QueueRejection::Full) => {
+                    self.bridge_full_rejections = self.bridge_full_rejections.saturating_add(1);
+                }
+                ServiceRejection::BridgeQueue(app_service_core::bridge::QueueRejection::Closed) => {
+                    self.bridge_closed_rejections =
+                        self.bridge_closed_rejections.saturating_add(1);
+                }
+                ServiceRejection::VoiceDisabled => {
+                    self.voice_disabled_rejections =
+                        self.voice_disabled_rejections.saturating_add(1);
+                }
+                ServiceRejection::Notice(_) => {
+                    self.notice_rejections = self.notice_rejections.saturating_add(1);
+                }
+                _ => {}
+            }
             invariant(post.last_sequence == pre.last_sequence, 11)?;
             invariant(post.recording_phase == pre.recording_phase, 12)?;
             invariant(post.frozen_context == pre.frozen_context, 13)?;
@@ -282,6 +475,7 @@ impl ServiceOracle {
             invariant(post.hardware_generation == pre.hardware_generation, 15)?;
             invariant(post.settings_revision == pre.settings_revision, 16)?;
             invariant(post.calibration_revision == pre.calibration_revision, 17)?;
+            invariant(post.destination_revision == pre.destination_revision, 27)?;
         } else if post.session_generation != pre.session_generation {
             invariant(post.last_sequence == 0, 18)?;
             invariant(
@@ -303,12 +497,17 @@ impl ServiceOracle {
                 24,
             )?;
             invariant(frozen.settings_revision() == post.settings_revision, 25)?;
-            invariant(frozen.destination_revision() == 1, 26)?;
+            invariant(
+                frozen.destination_revision() == post.destination_revision,
+                26,
+            )?;
         }
         let mut dispatched = false;
         let mut recording_started = false;
         let mut recording_stopped = false;
         let mut invalidated = false;
+        let mut notices_published_this_step = 0_u32;
+        let mut notices_dedup_this_step = 0_u32;
         for effect in &result.effects {
             match effect {
                 ServiceEffect::Dispatch { sequence, .. } => {
@@ -375,9 +574,12 @@ impl ServiceOracle {
                         47,
                     )?;
                     self.invalidations = self.invalidations.saturating_add(1);
+                    self.invalidation_causes |= 1_u32 << (cause.code().saturating_sub(1));
                 }
                 ServiceEffect::NoticePublished { placement, .. } => {
                     invariant(!placement.layout_shift(), 48)?;
+                    notices_published_this_step += 1;
+                    invariant(notices_published_this_step == 1, 77)?;
                     invariant(
                         post.active_notices == pre.active_notices.saturating_add(1),
                         49,
@@ -385,6 +587,8 @@ impl ServiceOracle {
                     self.notice_publications = self.notice_publications.saturating_add(1);
                 }
                 ServiceEffect::NoticeDeduplicated { id } => {
+                    notices_dedup_this_step += 1;
+                    invariant(notices_dedup_this_step == 1, 78)?;
                     invariant(post.active_notices == pre.active_notices, 50)?;
                     invariant(service.notices().record(*id).is_some(), 51)?;
                     self.notice_dedups = self.notice_dedups.saturating_add(1);
@@ -404,15 +608,24 @@ impl ServiceOracle {
                     invariant(*revision > pre.settings_revision, 55)?;
                     invariant(post.settings_revision == *revision, 56)?;
                 }
+                ServiceEffect::PreparationFailed { .. } => {
+                    self.preparation_failures = self.preparation_failures.saturating_add(1);
+                }
+                ServiceEffect::PreparationRetried => {
+                    self.preparation_retries = self.preparation_retries.saturating_add(1);
+                }
+                ServiceEffect::VoiceIgnored { .. } => {
+                    self.voice_ignored = self.voice_ignored.saturating_add(1);
+                }
+                ServiceEffect::BridgeClosed { dropped } => {
+                    self.bridge_closes = self.bridge_closes.saturating_add(1);
+                    invariant(*dropped == self.variant.bridge_capacity, 79)?;
+                }
                 ServiceEffect::CommandRejected { .. }
                 | ServiceEffect::CommandQueued { .. }
-                | ServiceEffect::BridgeClosed { .. }
                 | ServiceEffect::BridgeSnapshotRequested
-                | ServiceEffect::VoiceIgnored { .. }
                 | ServiceEffect::NoticeRejected { .. }
-                | ServiceEffect::PreparationAdvanced { .. }
-                | ServiceEffect::PreparationFailed { .. }
-                | ServiceEffect::PreparationRetried => {}
+                | ServiceEffect::PreparationAdvanced { .. } => {}
             }
         }
         if dispatched {
@@ -439,10 +652,24 @@ impl ServiceOracle {
         invariant(self.dispatches > 0, 65)?;
         invariant(self.settlements > 0, 66)?;
         invariant(self.confirmations > 0, 67)?;
-        invariant(self.invalidations >= 2, 68)?;
+        invariant(self.invalidations >= 6, 68)?;
+        invariant(self.invalidation_causes == INVALIDATION_CAUSE_MASK, 80)?;
+        invariant(self.hardware_faults > 0, 81)?;
+        invariant(self.settings_rejections > 0, 82)?;
+        invariant(self.stale_rejections > 0, 83)?;
+        invariant(self.preparation_rejections > 0, 84)?;
+        invariant(self.preparation_failures > 0, 85)?;
+        invariant(self.preparation_retries > 0, 86)?;
+        invariant(self.bridge_intent_rejections > 0, 87)?;
+        invariant(self.bridge_full_rejections > 0, 88)?;
+        invariant(self.bridge_closed_rejections > 0, 89)?;
+        invariant(self.bridge_closes == 1, 90)?;
+        invariant(self.voice_ignored > 0, 91)?;
+        invariant(self.voice_disabled_rejections > 0, 92)?;
         invariant(self.notice_publications > 0, 69)?;
         invariant(self.notice_dedups > 0, 70)?;
         invariant(self.notice_dismissals > 0, 71)?;
+        invariant(self.notice_rejections > 0, 93)?;
         invariant(self.rejected > 0, 72)?;
         invariant(service.notices().all_layout_neutral(), 73)?;
         invariant(
@@ -463,7 +690,12 @@ impl ServiceOracle {
 
 fn input_tag(input: &ServiceInput) -> ServiceTraceInput {
     match input {
-        ServiceInput::ObserveSession { .. } => ServiceTraceInput::Session,
+        ServiceInput::ObserveSession { .. } | ServiceInput::ResetSession => {
+            ServiceTraceInput::Session
+        }
+        ServiceInput::ObserveSource { .. }
+        | ServiceInput::ObserveDestination { .. }
+        | ServiceInput::ObserveRecordingActive { .. } => ServiceTraceInput::Settings,
         ServiceInput::ObserveCalibration { .. } => ServiceTraceInput::Calibration,
         ServiceInput::ObserveHardware { .. } => ServiceTraceInput::Hardware,
         ServiceInput::ApplySettings { .. } | ServiceInput::LoadSettings { .. } => {
@@ -598,285 +830,506 @@ fn available_hardware() -> HardwareObservation {
     }
 }
 
-fn command_request(
-    sequence: u64,
+fn faulty_hardware(domain: &'static str, presence: HardwarePresence) -> HardwareObservation {
+    let mut observation = available_hardware();
+    match domain {
+        "camera" => observation.camera = presence,
+        "display" => observation.display = presence,
+        "wavegen" => observation.waveform_generator = presence,
+        _ => observation.oscilloscope = presence,
+    }
+    observation
+}
+
+fn presence_name(presence: HardwarePresence) -> &'static str {
+    presence.name()
+}
+
+fn destination(value: &str, code: u32) -> Result<RecordingDestination, u32> {
+    RecordingDestination::new(value).ok().ok_or(code)
+}
+
+struct ScriptBuilder {
+    steps: Vec<ServiceInput>,
+    next_sequence: u64,
     generation: u64,
-    source: CommandSource,
-    command: ServiceCommand,
-) -> Result<CommandRequest, u32> {
-    let sequence = CommandSequence::new(sequence);
-    let generation = SessionGeneration::new(generation);
-    match command {
-        ServiceCommand::PausePreview => Ok(CommandRequest::Preview {
-            sequence,
+}
+
+impl ScriptBuilder {
+    fn new(generation: u64) -> Self {
+        Self {
+            steps: Vec::new(),
+            next_sequence: 1,
             generation,
-            source,
-            paused: true,
-        }),
-        ServiceCommand::ResumePreview => Ok(CommandRequest::Preview {
-            sequence,
-            generation,
-            source,
-            paused: false,
-        }),
-        ServiceCommand::StartRerunStream => Ok(CommandRequest::Rerun {
-            sequence,
-            generation,
-            source,
-            enable: true,
-        }),
-        ServiceCommand::StopRerunStream => Ok(CommandRequest::Rerun {
-            sequence,
-            generation,
-            source,
-            enable: false,
-        }),
-        ServiceCommand::StartRecording => Err(88),
-        ServiceCommand::StopRecording => Ok(CommandRequest::RecordingStop {
-            sequence,
-            generation,
-            source,
-        }),
+        }
+    }
+
+    fn push(&mut self, input: ServiceInput) {
+        self.steps.push(input);
+    }
+
+    fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    fn take_sequence(&mut self) -> u64 {
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1);
+        sequence
+    }
+
+    fn observe_session(&mut self, generation: u64, lifecycle: SessionLifecycle) {
+        if generation != self.generation {
+            self.generation = generation;
+            self.next_sequence = 1;
+        }
+        self.push(ServiceInput::ObserveSession {
+            generation: SessionGeneration::new(generation),
+            lifecycle,
+        });
+    }
+
+    fn confirm(&mut self, generation: u64, sequence: u64) {
+        self.push(ServiceInput::ConfirmCommand {
+            generation: SessionGeneration::new(generation),
+            sequence: CommandSequence::new(sequence),
+        });
+    }
+
+    fn reject(&mut self, generation: u64, sequence: u64, reason: &str) {
+        self.push(ServiceInput::RejectCommand {
+            generation: SessionGeneration::new(generation),
+            sequence: CommandSequence::new(sequence),
+            reason: reason.to_owned(),
+        });
+    }
+
+    fn admit_recording_start(
+        &mut self,
+        destination: RecordingDestination,
+        accepted: bool,
+    ) -> u64 {
+        let sequence = self.next_sequence();
+        if accepted {
+            self.take_sequence();
+        }
+        self.push(ServiceInput::AdmitCommand {
+            request: CommandRequest::RecordingStart {
+                sequence: CommandSequence::new(sequence),
+                generation: SessionGeneration::new(self.generation),
+                source: CommandSource::Ui,
+                destination,
+            },
+        });
+        sequence
+    }
+
+    fn admit_recording_stop(&mut self, accepted: bool) -> u64 {
+        let sequence = self.next_sequence();
+        if accepted {
+            self.take_sequence();
+        }
+        self.push(ServiceInput::AdmitCommand {
+            request: CommandRequest::RecordingStop {
+                sequence: CommandSequence::new(sequence),
+                generation: SessionGeneration::new(self.generation),
+                source: CommandSource::Ui,
+            },
+        });
+        sequence
+    }
+
+    fn drain_accepted(&mut self) {
+        self.push(ServiceInput::DrainBridgeQueue);
+        self.take_sequence();
+    }
+
+    fn complete_preparation(&mut self) {
+        self.push(ServiceInput::PreparationStep {
+            step: PreparationStep::CalibrateHotPixels,
+        });
+        self.push(ServiceInput::PreparationStep {
+            step: PreparationStep::DarkenDisplays,
+        });
+        self.push(ServiceInput::PreparationStep {
+            step: PreparationStep::ArmBench,
+        });
     }
 }
 
-fn build_script(seed: SimSeed) -> Result<Vec<ServiceInput>, u32> {
-    let destination = RecordingDestination::new(format!("sim/trial-{}", seed.value() % 11))
-        .ok()
-        .ok_or(89_u32)?;
-    let preview_first = command_request(
-        1,
-        SESSION_A,
-        CommandSource::Ui,
-        ServiceCommand::PausePreview,
-    )
-    .ok()
-    .ok_or(90_u32)?;
-    let duplicate_preview = command_request(
-        2,
-        SESSION_A,
-        CommandSource::Ui,
-        ServiceCommand::ResumePreview,
-    )
-    .ok()
-    .ok_or(91_u32)?;
-    let stale_sequence_preview = command_request(
-        1,
-        SESSION_A,
-        CommandSource::Ui,
-        ServiceCommand::ResumePreview,
-    )
-    .ok()
-    .ok_or(92_u32)?;
-    let recording_start = |sequence: u64, generation: u64| ServiceInput::AdmitCommand {
+fn build_script(seed: SimSeed) -> Result<(Vec<ServiceInput>, ServiceVariant), u32> {
+    let mut rng = RngStream::new(seed, RngDomain::Service, SERVICE_ACTOR, 0).generator();
+    let generation_a = 7 + rng.below(5);
+    let generation_b = generation_a + 1;
+    let generation_c = generation_a + 2;
+    let hardware_fault_domain = match seed.value() % 4 {
+        0 => "camera",
+        1 => "display",
+        2 => "wavegen",
+        _ => "scope",
+    };
+    let presence = match seed.value() % 3 {
+        0 => HardwarePresence::Absent,
+        1 => HardwarePresence::Ambiguous,
+        _ => HardwarePresence::Unknown,
+    };
+    let hardware_fault_presence = presence_name(presence);
+    let bridge_capacity = 1 + (seed.value() as usize % 3);
+    let notice_capacity = 64 + rng.below(8) as usize;
+    let preparation_failure = if seed.value() % 2 == 0 {
+        "calibrate_hot_pixels"
+    } else {
+        "darken_displays"
+    };
+    let malformed_bridge_tool = match seed.value() % 4 {
+        0 => "unknown_tool",
+        1 => "restart_recording",
+        2 => "start",
+        _ => "",
+    };
+    let destination_suffix = seed.value() % 97;
+    let destination_a = format!("sim/trial-{destination_suffix}");
+    let destination_b = format!("sim/bridge-{destination_suffix}");
+    let variant = ServiceVariant {
+        generation_a,
+        hardware_fault_domain,
+        hardware_fault_presence,
+        bridge_capacity,
+        notice_capacity,
+        preparation_failure,
+        malformed_bridge_tool,
+    };
+    let destination_a_value = destination(&destination_a, 89)?;
+    let mut builder = ScriptBuilder::new(generation_a);
+
+    builder.observe_session(generation_a, SessionLifecycle::Running);
+    builder.push(ServiceInput::ObserveSource {
+        source: ServiceSource::Camera,
+    });
+    builder.push(ServiceInput::ObserveHardware {
+        observation: available_hardware(),
+    });
+    builder.push(ServiceInput::ApplySettings {
+        commands: vec![
+            SettingsCommand::SetAutoSetupBench(true),
+            SettingsCommand::SetAutoSetupHotPixelCalibration(true),
+            SettingsCommand::SetDarkenBenchDisplays(true),
+            SettingsCommand::SetAutoSetupWavegen(true),
+            SettingsCommand::SetAutoSetupScope(true),
+        ],
+    });
+    builder.push(ServiceInput::ObserveHardware {
+        observation: faulty_hardware(hardware_fault_domain, presence),
+    });
+    let hardware_blocked_sequence = builder.next_sequence();
+    builder.push(ServiceInput::AdmitCommand {
         request: CommandRequest::RecordingStart {
-            sequence: CommandSequence::new(sequence),
-            generation: SessionGeneration::new(generation),
+            sequence: CommandSequence::new(hardware_blocked_sequence),
+            generation: SessionGeneration::new(generation_a),
             source: CommandSource::Ui,
-            destination: destination.clone(),
+            destination: destination_a_value.clone(),
         },
-    };
-    let recording_stop = |sequence: u64| ServiceInput::AdmitCommand {
-        request: CommandRequest::RecordingStop {
-            sequence: CommandSequence::new(sequence),
-            generation: SessionGeneration::new(SESSION_A),
+    });
+    builder.push(ServiceInput::ObserveHardware {
+        observation: available_hardware(),
+    });
+    let preparation_blocked_sequence = builder.next_sequence();
+    builder.push(ServiceInput::AdmitCommand {
+        request: CommandRequest::RecordingStart {
+            sequence: CommandSequence::new(preparation_blocked_sequence),
+            generation: SessionGeneration::new(generation_a),
             source: CommandSource::Ui,
+            destination: destination_a_value.clone(),
         },
-    };
-    let steps = vec![
-        ServiceInput::ObserveSession {
-            generation: SessionGeneration::new(SESSION_A),
-            lifecycle: SessionLifecycle::Running,
-        },
-        ServiceInput::ObserveHardware {
-            observation: available_hardware(),
-        },
-        ServiceInput::AdmitCommand {
-            request: preview_first,
-        },
-        ServiceInput::AdmitCommand {
-            request: duplicate_preview,
-        },
-        ServiceInput::ConfirmCommand {
-            generation: SessionGeneration::new(6),
-            sequence: CommandSequence::new(1),
-        },
-        ServiceInput::ConfirmCommand {
-            generation: SessionGeneration::new(SESSION_A),
-            sequence: CommandSequence::new(1),
-        },
-        ServiceInput::AdmitCommand {
-            request: stale_sequence_preview,
-        },
-        recording_start(2, SESSION_A),
-        ServiceInput::ConfirmCommand {
-            generation: SessionGeneration::new(SESSION_A),
-            sequence: CommandSequence::new(2),
-        },
-        recording_stop(3),
-        ServiceInput::RejectCommand {
-            generation: SessionGeneration::new(SESSION_A),
-            sequence: CommandSequence::new(3),
-            reason: "worker busy".into(),
-        },
-        recording_stop(4),
-        ServiceInput::ConfirmCommand {
-            generation: SessionGeneration::new(SESSION_A),
-            sequence: CommandSequence::new(4),
-        },
-        ServiceInput::ObserveCalibration { revision: 3 },
-        ServiceInput::ObserveCalibration { revision: 2 },
-        ServiceInput::ObserveCalibration { revision: 3 },
-        ServiceInput::ApplySettings {
-            commands: vec![
-                SettingsCommand::SetAccumulationMs(0),
-                SettingsCommand::SetTheme(ThemeMode::Light),
-            ],
-        },
-        ServiceInput::ApplySettings {
-            commands: vec![
-                SettingsCommand::SetAutoSetupBench(true),
-                SettingsCommand::SetAutoSetupHotPixelCalibration(true),
-                SettingsCommand::SetDarkenBenchDisplays(true),
-                SettingsCommand::SetAutoSetupWavegen(true),
-                SettingsCommand::SetAutoSetupScope(true),
-            ],
-        },
-        ServiceInput::PreparationStep {
-            step: PreparationStep::DarkenDisplays,
-        },
-        ServiceInput::PreparationStep {
+    });
+    builder.push(ServiceInput::PreparationStep {
+        step: PreparationStep::DarkenDisplays,
+    });
+    if preparation_failure == "calibrate_hot_pixels" {
+        builder.push(ServiceInput::PreparationFailed {
             step: PreparationStep::CalibrateHotPixels,
-        },
-        ServiceInput::PreparationFailed {
+            reason: "sensor busy".into(),
+        });
+        builder.push(ServiceInput::PreparationRetry);
+        builder.complete_preparation();
+    } else {
+        builder.push(ServiceInput::PreparationStep {
+            step: PreparationStep::CalibrateHotPixels,
+        });
+        builder.push(ServiceInput::PreparationFailed {
             step: PreparationStep::DarkenDisplays,
             reason: "display unreachable".into(),
-        },
-        recording_start(5, SESSION_A),
-        ServiceInput::PreparationRetry,
-        ServiceInput::PreparationStep {
+        });
+        builder.push(ServiceInput::PreparationRetry);
+        builder.push(ServiceInput::PreparationStep {
             step: PreparationStep::DarkenDisplays,
-        },
-        ServiceInput::PreparationStep {
+        });
+        builder.push(ServiceInput::PreparationStep {
             step: PreparationStep::ArmBench,
-        },
-        recording_start(5, SESSION_A),
-        ServiceInput::ConfirmCommand {
-            generation: SessionGeneration::new(SESSION_A),
-            sequence: CommandSequence::new(5),
-        },
-        ServiceInput::ObserveCalibration { revision: 4 },
-        ServiceInput::ConfirmCommand {
-            generation: SessionGeneration::new(SESSION_A),
-            sequence: CommandSequence::new(5),
-        },
-        recording_start(6, SESSION_A),
-        ServiceInput::ObserveSession {
-            generation: SessionGeneration::new(6),
-            lifecycle: SessionLifecycle::Running,
-        },
-        ServiceInput::ObserveSession {
-            generation: SessionGeneration::new(SESSION_B),
-            lifecycle: SessionLifecycle::Running,
-        },
-        ServiceInput::PreparationStep {
-            step: PreparationStep::CalibrateHotPixels,
-        },
-        ServiceInput::PreparationStep {
-            step: PreparationStep::DarkenDisplays,
-        },
-        ServiceInput::PreparationStep {
-            step: PreparationStep::ArmBench,
-        },
-        ServiceInput::VoiceTranscript {
-            transcript: "please start recording now".into(),
-        },
-        ServiceInput::VoiceTranscript {
-            transcript: "Capture, start recording!".into(),
-        },
-        ServiceInput::DrainBridgeQueue,
-        ServiceInput::BridgeToolCall {
-            tool: "snapshot".into(),
-            destination: None,
-        },
-        ServiceInput::BridgeToolCall {
+        });
+    }
+
+    let rejected_start = builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.reject(generation_a, rejected_start, "worker busy");
+    let started = builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.confirm(generation_a, started);
+    let stopped = builder.admit_recording_stop(true);
+    builder.confirm(generation_a, stopped);
+    builder.confirm(generation_a, stopped);
+
+    let calibration_pending = builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.push(ServiceInput::ObserveCalibration { revision: 2 });
+    builder.push(ServiceInput::ObserveCalibration { revision: 1 });
+    builder.confirm(generation_a, calibration_pending);
+    builder.complete_preparation();
+
+    let settings_invalidated = builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.confirm(generation_a, settings_invalidated);
+    builder.push(ServiceInput::ApplySettings {
+        commands: vec![SettingsCommand::SetTheme(ThemeMode::Light)],
+    });
+    builder.confirm(generation_a, settings_invalidated);
+
+    let destination_invalidated =
+        builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.confirm(generation_a, destination_invalidated);
+    builder.push(ServiceInput::ObserveDestination { revision: 2 });
+    builder.push(ServiceInput::ObserveDestination { revision: 1 });
+    builder.confirm(generation_a, destination_invalidated);
+
+    let hardware_invalidated = builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.confirm(generation_a, hardware_invalidated);
+    let mut piezo_changed = available_hardware();
+    piezo_changed.piezo = HardwarePresence::Absent;
+    builder.push(ServiceInput::ObserveHardware {
+        observation: piezo_changed,
+    });
+    builder.confirm(generation_a, hardware_invalidated);
+    builder.push(ServiceInput::ObserveHardware {
+        observation: available_hardware(),
+    });
+
+    let session_invalidated = builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.observe_session(generation_b, SessionLifecycle::Running);
+    builder.push(ServiceInput::ConfirmCommand {
+        generation: SessionGeneration::new(generation_a),
+        sequence: CommandSequence::new(session_invalidated),
+    });
+    builder.push(ServiceInput::ObserveSession {
+        generation: SessionGeneration::new(generation_a),
+        lifecycle: SessionLifecycle::Running,
+    });
+    builder.complete_preparation();
+
+    let ended = builder.admit_recording_start(destination_a_value.clone(), true);
+    builder.confirm(generation_b, ended);
+    builder.observe_session(generation_b, SessionLifecycle::Completed);
+    builder.push(ServiceInput::SubmitCommand {
+        command: ServiceCommand::PausePreview,
+        source: CommandSource::Mcp,
+    });
+
+    builder.observe_session(generation_c, SessionLifecycle::Running);
+    builder.push(ServiceInput::ApplySettings {
+        commands: vec![
+            SettingsCommand::SetAccumulationMs(0),
+            SettingsCommand::SetTheme(ThemeMode::System),
+        ],
+    });
+    let corrupt_text = format!(
+        "theme=neon\naccumulation_ms={}\nauto_connect_camera=false\nunknown_key=1\noutput_dir=\nno_equals_line\n",
+        5_000 + seed.value() % 97
+    );
+    let corrupt = app_service_core::parse_settings(&corrupt_text);
+    builder.push(ServiceInput::LoadSettings {
+        settings: Box::new(corrupt.settings),
+        recovered_corrupt: true,
+    });
+    let legacy = app_service_core::parse_settings(
+        "auto_connect_camera=true\nshortcut.toggle_playback=space;k\n",
+    );
+    let legacy_recovered = legacy.recovered_corrupt;
+    builder.push(ServiceInput::LoadSettings {
+        settings: Box::new(legacy.settings),
+        recovered_corrupt: legacy_recovered,
+    });
+    builder.push(ServiceInput::LoadSettings {
+        settings: Box::new(Settings {
+            accumulation_ms: 0,
+            ..Settings::default()
+        }),
+        recovered_corrupt: false,
+    });
+
+    builder.push(ServiceInput::VoiceTranscript {
+        transcript: "please start recording now".into(),
+    });
+    builder.push(ServiceInput::VoiceTranscript {
+        transcript: "Capture, pause preview".into(),
+    });
+    builder.drain_accepted();
+    builder.confirm(generation_c, 1);
+    builder.push(ServiceInput::ApplySettings {
+        commands: vec![SettingsCommand::SetVoiceCommands(false)],
+    });
+    builder.push(ServiceInput::VoiceTranscript {
+        transcript: "stop recording".into(),
+    });
+    builder.push(ServiceInput::ApplySettings {
+        commands: vec![SettingsCommand::SetVoiceCommands(true)],
+    });
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: malformed_bridge_tool.into(),
+        destination: None,
+    });
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "pause_preview".into(),
+        destination: Some("trial".into()),
+    });
+    let invalid_destination = match rng.below(3) {
+        0 => " ",
+        1 => "a\nb",
+        _ => "a\0b",
+    };
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "start_recording".into(),
+        destination: Some(invalid_destination.into()),
+    });
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "snapshot".into(),
+        destination: None,
+    });
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "start_recording".into(),
+        destination: Some(destination_b),
+    });
+    if bridge_capacity >= 2 {
+        builder.push(ServiceInput::BridgeToolCall {
             tool: "pause_preview".into(),
             destination: None,
-        },
-        ServiceInput::BridgeToolCall {
-            tool: "resume_preview".into(),
-            destination: None,
-        },
-        ServiceInput::BridgeToolCall {
-            tool: "stop_rerun_stream".into(),
-            destination: None,
-        },
-        ServiceInput::DrainBridgeQueue,
-        ServiceInput::BridgeClosed,
-        ServiceInput::BridgeToolCall {
-            tool: "snapshot".into(),
-            destination: None,
-        },
-        ServiceInput::BridgeToolCall {
+        });
+    }
+    if bridge_capacity >= 3 {
+        builder.push(ServiceInput::BridgeToolCall {
             tool: "start_rerun_stream".into(),
             destination: None,
-        },
-        ServiceInput::VoiceTranscript {
-            transcript: "stop recording".into(),
-        },
-        ServiceInput::DrainBridgeQueue,
-        ServiceInput::ApplySettings {
-            commands: vec![SettingsCommand::SetVoiceCommands(false)],
-        },
-        ServiceInput::LoadSettings {
-            settings: Box::new(Settings::default()),
-            recovered_corrupt: true,
-        },
-        ServiceInput::PublishNotice {
-            notice: Notice::new(
-                NoticeSeverity::Warning,
-                NoticeTopic::Session,
-                NoticeCode::HardwareAmbiguous,
-                "Two cameras match",
-            ),
-            surface: NoticeSurface::Toolbar,
-        },
-        ServiceInput::PublishNotice {
-            notice: Notice::new(
-                NoticeSeverity::Failure,
-                NoticeTopic::Session,
-                NoticeCode::HardwareAmbiguous,
-                "Two cameras match",
-            )
-            .with_detail("devices 1 and 2"),
-            surface: NoticeSurface::Diagnostics,
-        },
-        ServiceInput::DismissNotice { id: 1 },
-        ServiceInput::PublishNotice {
+        });
+    }
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "stop_recording".into(),
+        destination: None,
+    });
+    let mut bridge_drain_sequences = Vec::with_capacity(bridge_capacity);
+    for _ in 0..bridge_capacity {
+        let sequence = builder.next_sequence();
+        builder.drain_accepted();
+        bridge_drain_sequences.push(sequence);
+    }
+    for sequence in bridge_drain_sequences {
+        builder.confirm(generation_c, sequence);
+    }
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "stop_recording".into(),
+        destination: None,
+    });
+    let bridge_stop_sequence = builder.next_sequence();
+    builder.drain_accepted();
+    builder.confirm(generation_c, bridge_stop_sequence);
+    for index in 0..bridge_capacity {
+        let tool = match index % 3 {
+            0 => "pause_preview",
+            1 => "resume_preview",
+            _ => "start_rerun_stream",
+        };
+        builder.push(ServiceInput::BridgeToolCall {
+            tool: tool.into(),
+            destination: None,
+        });
+    }
+    builder.push(ServiceInput::BridgeClosed);
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "snapshot".into(),
+        destination: None,
+    });
+    builder.push(ServiceInput::BridgeToolCall {
+        tool: "start_rerun_stream".into(),
+        destination: None,
+    });
+    builder.push(ServiceInput::BridgeClosed);
+
+    let ambiguous = Notice::new(
+        NoticeSeverity::Warning,
+        NoticeTopic::Session,
+        NoticeCode::HardwareAmbiguous,
+        "Two cameras match",
+    );
+    builder.push(ServiceInput::PublishNotice {
+        notice: ambiguous,
+        surface: NoticeSurface::Toolbar,
+    });
+    builder.push(ServiceInput::PublishNotice {
+        notice: Notice::new(
+            NoticeSeverity::Failure,
+            NoticeTopic::Session,
+            NoticeCode::HardwareAmbiguous,
+            "Two cameras match",
+        )
+        .with_detail("devices 1 and 2"),
+        surface: NoticeSurface::Diagnostics,
+    });
+    builder.push(ServiceInput::DismissNotice { id: 1 });
+    builder.push(ServiceInput::DismissNotice { id: 1 });
+    builder.push(ServiceInput::PublishNotice {
+        notice: Notice::new(
+            NoticeSeverity::Progress,
+            NoticeTopic::Preview,
+            NoticeCode::CommandPending,
+            " ",
+        ),
+        surface: NoticeSurface::Toolbar,
+    });
+    for index in 0..(notice_capacity + 8) {
+        builder.push(ServiceInput::PublishNotice {
             notice: Notice::new(
                 NoticeSeverity::Progress,
-                NoticeTopic::Preview,
+                NoticeTopic::Session,
                 NoticeCode::CommandPending,
-                " ",
+                format!("Flood notice {index}"),
             ),
             surface: NoticeSurface::Toolbar,
-        },
-    ];
-    Ok(steps)
+        });
+    }
+    Ok((builder.steps, variant))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_script, input_tag};
-    use crate::plan::{ScenarioId, ScenarioPlan};
+    use super::{SERVICE_ACTOR, build_script, input_tag};
+    use crate::plan::{FaultSpec, ScenarioId, ScenarioPlan};
     use crate::rng::SimSeed;
     use crate::runner::{RunOutcome, run_scenario};
+
+    fn output_value(output: &str, key: &str) -> u64 {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("missing numeric field {key} in output:\n{output}"))
+    }
+
+    fn output_text(output: &str, key: &str) -> String {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("missing field {key} in output:\n{output}"))
+    }
 
     #[test]
     fn app_service_scenario_replays_seed_exactly_and_preserves_invariants() {
         let plan = ScenarioPlan::default_for(ScenarioId::AppService);
         plan.validate().unwrap();
-        for seed in [1_u64, 2, 3, 4] {
+        for seed in [1_u64, 2, 3, 4, 7, 42, 99, 1024] {
             let first = run_scenario(SimSeed::new(seed), &plan).expect("first run");
             let second = run_scenario(SimSeed::new(seed), &plan).expect("second run");
             assert_eq!(
@@ -894,11 +1347,31 @@ mod tests {
             assert!(output.contains("scenario=app_service"), "{output}");
             assert!(output.contains("oracle_violations=0"), "{output}");
             assert!(output.contains("layout_neutral=true"), "{output}");
-            assert!(output.contains("final_session_generation=8"), "{output}");
             assert!(output.contains("final_bridge_closed=true"), "{output}");
-            assert!(output.contains("invalidations=2"), "{output}");
-            assert!(!output.contains("dispatches=0"), "{output}");
-            assert!(!output.contains("notice_dedups=0"), "{output}");
+            assert!(output.contains("final_lifecycle=running"), "{output}");
+            assert_eq!(
+                output_value(&output, "invalidation_causes"),
+                0b11_1111,
+                "{output}"
+            );
+            assert!(output_value(&output, "invalidations") >= 6, "{output}");
+            assert!(output_value(&output, "hardware_faults") > 0, "{output}");
+            assert!(output_value(&output, "settings_rejections") > 0, "{output}");
+            assert!(output_value(&output, "stale_rejections") > 0, "{output}");
+            assert!(output_value(&output, "preparation_rejections") > 0, "{output}");
+            assert!(output_value(&output, "preparation_failures") > 0, "{output}");
+            assert!(output_value(&output, "preparation_retries") > 0, "{output}");
+            assert!(output_value(&output, "bridge_intent_rejections") > 0, "{output}");
+            assert!(output_value(&output, "bridge_full_rejections") > 0, "{output}");
+            assert!(output_value(&output, "bridge_closed_rejections") > 0, "{output}");
+            assert!(output_value(&output, "voice_ignored") > 0, "{output}");
+            assert!(output_value(&output, "voice_disabled_rejections") > 0, "{output}");
+            assert!(output_value(&output, "notice_dedups") > 0, "{output}");
+            assert!(output_value(&output, "notice_dismissals") > 0, "{output}");
+            assert!(output_value(&output, "notice_rejections") > 0, "{output}");
+            assert!(output_value(&output, "dispatches") > 0, "{output}");
+            assert!(output_value(&output, "settlements") > 0, "{output}");
+            assert!(output_value(&output, "confirmations") > 0, "{output}");
             let trace = String::from_utf8(first.trace.bytes.clone()).expect("utf8 trace");
             assert!(
                 trace
@@ -910,22 +1383,110 @@ mod tests {
             assert!(trace.contains("outcome=recording_stopped"));
             assert!(trace.contains("outcome=context_invalidated"));
             assert!(trace.contains("outcome=notice_deduplicated"));
+            assert!(trace.contains("outcome=voice_ignored"));
+            assert!(trace.contains("outcome=preparation_failed"));
+            assert!(trace.contains("outcome=bridge_closed"));
             assert!(trace.contains("wake_fired"));
         }
     }
 
     #[test]
     fn app_service_script_is_bounded_and_seeded() {
-        let first = build_script(SimSeed::new(1)).unwrap();
-        let second = build_script(SimSeed::new(1)).unwrap();
-        let third = build_script(SimSeed::new(2)).unwrap();
-        assert_eq!(first.len(), 54);
-        assert_eq!(first.len(), second.len());
+        let (first, first_variant) = build_script(SimSeed::new(1)).unwrap();
+        let (second, second_variant) = build_script(SimSeed::new(1)).unwrap();
+        let (third, third_variant) = build_script(SimSeed::new(2)).unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.len(), third.len());
+        assert_eq!(first_variant, second_variant);
         assert_ne!(first, third);
+        assert_ne!(first_variant, third_variant);
+        assert!(first.len() > 80 && first.len() < 512);
+        assert!(third.len() > 80 && third.len() < 512);
         for input in &first {
             let _ = input_tag(input);
         }
+        let mut domains = std::collections::BTreeSet::new();
+        let mut presences = std::collections::BTreeSet::new();
+        let mut capacities = std::collections::BTreeSet::new();
+        let mut failures = std::collections::BTreeSet::new();
+        let mut tools = std::collections::BTreeSet::new();
+        for seed in 1..=24 {
+            let (_, variant) = build_script(SimSeed::new(seed)).unwrap();
+            domains.insert(variant.hardware_fault_domain);
+            presences.insert(variant.hardware_fault_presence);
+            capacities.insert(variant.bridge_capacity);
+            failures.insert(variant.preparation_failure);
+            tools.insert(variant.malformed_bridge_tool);
+        }
+        assert_eq!(domains.len(), 4, "{domains:?}");
+        assert_eq!(presences.len(), 3, "{presences:?}");
+        assert_eq!(capacities.len(), 3, "{capacities:?}");
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(tools.len() >= 3, "{tools:?}");
+    }
+
+    #[test]
+    fn app_service_scenario_covers_seeded_variants_without_invariant_drift() {
+        let plan = ScenarioPlan::default_for(ScenarioId::AppService);
+        for seed in 1..=12 {
+            let seeded = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            assert_eq!(
+                seeded.outcome,
+                RunOutcome::Passed,
+                "seed {seed}: {}",
+                seeded.render_report()
+            );
+            let output = String::from_utf8(seeded.output).unwrap();
+            let expected_generation = output_value(&output, "variant_generation_a") + 2;
+            assert_eq!(
+                output_value(&output, "final_session_generation"),
+                expected_generation
+            );
+            assert_eq!(
+                output_value(&output, "steps") as usize,
+                build_script(SimSeed::new(seed)).unwrap().0.len()
+            );
+            assert_eq!(output_text(&output, "final_lifecycle"), "running");
+            assert_eq!(output_value(&output, "final_calibration_revision"), 2);
+            assert_eq!(output_value(&output, "final_destination_revision"), 2);
+            assert!(output_value(&output, "final_settings_revision") >= 5);
+            assert_eq!(output_text(&output, "final_recording_phase"), "completed");
+            assert_eq!(output_text(&output, "final_frozen_some"), "false");
+            assert_eq!(output_value(&output, "final_bridge_queue_len"), 0);
+            assert_eq!(output_text(&output, "layout_neutral"), "true");
+        }
+    }
+
+    #[test]
+    fn app_service_wake_faults_are_deterministic_and_typed() {
+        let plan = ScenarioPlan::default_for(ScenarioId::AppService);
+        let mut delayed_plan = plan.clone();
+        delayed_plan.faults.push(FaultSpec::DelayWake {
+            actor: SERVICE_ACTOR,
+            ordinal: 1,
+            delay_ns: 1_234,
+        });
+        let first = run_scenario(SimSeed::new(7), &delayed_plan).unwrap();
+        let second = run_scenario(SimSeed::new(7), &delayed_plan).unwrap();
+        assert_eq!(first.outcome, RunOutcome::Passed);
+        assert_eq!(second.outcome, RunOutcome::Passed);
+        assert_eq!(first.trace.bytes, second.trace.bytes);
+        assert_eq!(first.output, second.output);
+        let trace = String::from_utf8(first.trace.bytes).unwrap();
+        assert!(trace.contains("fault_injected kind=delay_wake"));
+        assert!(trace.contains("actor=301"));
+
+        let mut stalled_plan = plan;
+        stalled_plan.faults.push(FaultSpec::StallWake {
+            actor: SERVICE_ACTOR,
+            ordinal: 1,
+        });
+        let stalled_first = run_scenario(SimSeed::new(7), &stalled_plan).unwrap();
+        let stalled_second = run_scenario(SimSeed::new(7), &stalled_plan).unwrap();
+        assert!(!stalled_first.passed());
+        assert_eq!(stalled_first.outcome, stalled_second.outcome);
+        assert_eq!(stalled_first.trace.bytes, stalled_second.trace.bytes);
+        let trace = String::from_utf8(stalled_first.trace.bytes).unwrap();
+        assert!(trace.contains("fault_injected kind=stall_wake"));
+        assert!(trace.contains("actor=301"));
     }
 }

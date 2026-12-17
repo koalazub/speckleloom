@@ -21,7 +21,15 @@ impl BenchRequirements {
     }
 
     pub(crate) fn active(self) -> bool {
-        self.darken_displays || !self.targets.is_empty()
+        app_service_core::HardwareRequirements::new(
+            false,
+            false,
+            self.darken_displays,
+            true,
+            self.targets.includes_wavegen(),
+            self.targets.includes_scope(),
+        )
+        .recording_preparation_enabled()
     }
 }
 

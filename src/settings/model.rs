@@ -502,9 +502,22 @@ impl Settings {
         if self.output_dir.as_os_str().is_empty() {
             return Err(SettingsValidationError::EmptyOutputDirectory);
         }
-        self.playback_shortcuts
-            .validate()
-            .map_err(SettingsValidationError::PlaybackShortcuts)?;
+        let mut core = self.core_settings();
+        core.output_dir = "recordings".to_owned();
+        if let Err(error) = core.validate() {
+            return Err(match error {
+                app_service_core::SettingsError::AccumulationOutOfRange(value) => {
+                    SettingsValidationError::AccumulationMs(value)
+                }
+                app_service_core::SettingsError::PlaybackShortcuts(message) => {
+                    SettingsValidationError::PlaybackShortcuts(message)
+                }
+                app_service_core::SettingsError::EmptyOutputDirectory
+                | app_service_core::SettingsError::InvalidOutputDirectory => {
+                    SettingsValidationError::EmptyOutputDirectory
+                }
+            });
+        }
         self.bench_preset
             .validate()
             .map_err(SettingsValidationError::BenchPreset)?;

@@ -12,7 +12,7 @@ pub(super) enum SessionLifecycle {
 }
 
 impl SessionLifecycle {
-    const fn to_core(self) -> CoreSessionLifecycle {
+    pub(super) const fn to_core(self) -> CoreSessionLifecycle {
         match self {
             Self::Idle => CoreSessionLifecycle::Detached,
             Self::Starting => CoreSessionLifecycle::Starting,
@@ -39,4 +39,6 @@ pub(super) struct SessionObservation<'a> {
     pub(super) message: &'a str,
     pub(super) session_errors_empty: bool,
     pub(super) diagnostics: Option<&'a Diagnostics>,
+    pub(super) hot_pixel_calibration:
+        &'a crate::process_supervisor::HotPixelCalibrationState,
 }

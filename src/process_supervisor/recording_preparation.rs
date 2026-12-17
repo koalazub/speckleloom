@@ -24,8 +24,30 @@ impl RecordingPreparationPlan {
         validate_bench_preset_for_targets(self.instrument_targets, &self.preset)
     }
 
+    pub(super) fn preparation_requirements(&self) -> app_service_core::PreparationRequirements {
+        app_service_core::PreparationRequirements::new(
+            self.calibrate_hot_pixels,
+            self.darken_displays,
+            !self.instrument_targets.is_empty(),
+        )
+    }
+
+    pub(super) fn preparation_step_enabled(
+        &self,
+        step: app_service_core::PreparationStep,
+    ) -> bool {
+        let requirements = self.preparation_requirements();
+        match step {
+            app_service_core::PreparationStep::CalibrateHotPixels => {
+                requirements.calibrate_hot_pixels
+            }
+            app_service_core::PreparationStep::DarkenDisplays => requirements.darken_displays,
+            app_service_core::PreparationStep::ArmBench => requirements.arm_bench,
+        }
+    }
+
     pub fn requires_async_preparation(&self) -> bool {
-        self.calibrate_hot_pixels || self.darken_displays || !self.instrument_targets.is_empty()
+        self.preparation_requirements().any()
     }
 }
 
@@ -323,7 +345,9 @@ impl RecordingPreparation {
                 deadline,
             } => {
                 if self.is_active()
-                    || !plan.calibrate_hot_pixels
+                    || !plan.preparation_step_enabled(
+                        app_service_core::PreparationStep::CalibrateHotPixels,
+                    )
                     || plan.validate().is_err()
                     || deadline < calibration_started_at
                 {
@@ -342,7 +366,12 @@ impl RecordingPreparation {
                 plan,
                 deadline,
             } => {
-                if self.is_active() || !plan.darken_displays || plan.validate().is_err() {
+                if self.is_active()
+                    || !plan.preparation_step_enabled(
+                        app_service_core::PreparationStep::DarkenDisplays,
+                    )
+                    || plan.validate().is_err()
+                {
                     return Err(invalid());
                 }
                 *self = Self::DarkeningDisplays {
@@ -359,8 +388,11 @@ impl RecordingPreparation {
                 deadline,
             } => {
                 if self.is_active()
-                    || plan.darken_displays
-                    || plan.instrument_targets.is_empty()
+                    || plan.preparation_step_enabled(
+                        app_service_core::PreparationStep::DarkenDisplays,
+                    )
+                    || !plan
+                        .preparation_step_enabled(app_service_core::PreparationStep::ArmBench)
                     || !generation.is_valid()
                     || plan.validate().is_err()
                 {
@@ -1333,5 +1365,54 @@ impl Supervisor {
             }
             Err(error) => self.fail_prepared_recording(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecordingPreparationPlan;
+    use app_service_core::{PreparationRequirements, PreparationStep, PreparationTracker, Settings};
+
+    #[test]
+    fn preparation_plan_requirements_match_shared_settings_and_tracker_order() {
+        let plan = RecordingPreparationPlan {
+            calibrate_hot_pixels: true,
+            darken_displays: true,
+            instrument_targets: native_instruments::BenchInstrumentTargets::Both,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        let settings = Settings {
+            auto_setup_bench: true,
+            auto_setup_hot_pixel_calibration: true,
+            darken_bench_displays: true,
+            auto_setup_wavegen: true,
+            auto_setup_scope: true,
+            ..Settings::default()
+        };
+        let requirements = plan.preparation_requirements();
+        assert_eq!(requirements, settings.hardware_requirements().preparation());
+        assert!(plan.requires_async_preparation());
+        let mut tracker = PreparationTracker::new(requirements);
+        assert_eq!(tracker.next_step(), Some(PreparationStep::CalibrateHotPixels));
+        assert!(plan.preparation_step_enabled(PreparationStep::CalibrateHotPixels));
+        tracker.complete(PreparationStep::CalibrateHotPixels).unwrap();
+        assert_eq!(tracker.next_step(), Some(PreparationStep::DarkenDisplays));
+        assert!(plan.preparation_step_enabled(PreparationStep::DarkenDisplays));
+        tracker.complete(PreparationStep::DarkenDisplays).unwrap();
+        assert_eq!(tracker.next_step(), Some(PreparationStep::ArmBench));
+        assert!(plan.preparation_step_enabled(PreparationStep::ArmBench));
+        tracker.complete(PreparationStep::ArmBench).unwrap();
+        assert!(tracker.is_ready());
+        let empty = RecordingPreparationPlan {
+            calibrate_hot_pixels: false,
+            darken_displays: false,
+            instrument_targets: native_instruments::BenchInstrumentTargets::None,
+            preset: native_instruments::BenchPreset::default(),
+        };
+        assert_eq!(
+            empty.preparation_requirements(),
+            PreparationRequirements::default()
+        );
+        assert!(!empty.requires_async_preparation());
     }
 }

@@ -1,6 +1,6 @@
 use super::{BridgeCommand, BridgeCommandOutcome};
 use app_service_core::ServiceCommand;
-use app_service_core::bridge::{BridgeQueuePolicy, QueueDecision};
+use app_service_core::bridge::{BoundedCommandQueue, BridgeQueuePolicy};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -39,29 +39,26 @@ impl BridgeCommand {
 }
 
 struct PendingBridgeCommand {
-    command: BridgeCommand,
     responder: Sender<BridgeCommandOutcome>,
 }
 
 struct CommandQueueState {
-    entries: VecDeque<PendingBridgeCommand>,
-    policy: BridgeQueuePolicy,
+    queue: BoundedCommandQueue,
+    responders: VecDeque<Sender<BridgeCommandOutcome>>,
     generation: u64,
     next_waiter: u64,
     wakers: HashMap<u64, Waker>,
-    closed: bool,
 }
 
 impl Default for CommandQueueState {
     fn default() -> Self {
         let policy = BridgeQueuePolicy::default();
         Self {
-            entries: VecDeque::with_capacity(policy.capacity()),
-            policy,
+            queue: BoundedCommandQueue::new(policy),
+            responders: VecDeque::with_capacity(policy.capacity()),
             generation: 0,
             next_waiter: 0,
             wakers: HashMap::new(),
-            closed: false,
         }
     }
 }
@@ -107,27 +104,29 @@ impl BridgeCommandQueue {
         let (responder, receiver) = mpsc::channel();
         let (rejected, wakers) = {
             let mut state = lock_command_queue(&self.inner);
-            match state.policy.admission(state.entries.len(), state.closed) {
-                QueueDecision::Reject(rejection) => (
+            match state
+                .queue
+                .enqueue(command.into(), app_service_core::CommandSource::Mcp, None)
+            {
+                Err(rejection) => (
                     Some((
-                        PendingBridgeCommand { command, responder },
-                        rejection.message(),
+                        PendingBridgeCommand { responder },
+                        command,
+                        rejection.message().to_owned(),
                     )),
                     Vec::new(),
                 ),
-                QueueDecision::Accept => {
-                    state
-                        .entries
-                        .push_back(PendingBridgeCommand { command, responder });
+                Ok(()) => {
+                    state.responders.push_back(responder);
                     (None, state.signal_waiters())
                 }
             }
         };
-        if let Some((rejected, message)) = rejected {
+        if let Some((rejected, command, message)) = rejected {
             let _ = rejected.responder.send(BridgeCommandOutcome {
-                command: rejected.command,
+                command,
                 accepted: false,
-                message: message.to_owned(),
+                message,
             });
         }
         for waker in wakers {
@@ -138,9 +137,11 @@ impl BridgeCommandQueue {
 
     pub(crate) fn take_next(&self) -> Option<BridgeQueuedCommand> {
         let mut state = lock_command_queue(&self.inner);
-        state.entries.pop_front().map(|entry| BridgeQueuedCommand {
-            command: entry.command,
-            responder: entry.responder,
+        let queued = state.queue.pop()?;
+        let responder = state.responders.pop_front()?;
+        Some(BridgeQueuedCommand {
+            command: BridgeCommand::from_core(queued.command),
+            responder,
         })
     }
 
@@ -157,21 +158,23 @@ impl BridgeCommandQueue {
     pub(crate) fn close(&self) {
         let (drained, wakers, message) = {
             let mut state = lock_command_queue(&self.inner);
-            if state.closed {
+            if state.queue.is_closed() {
                 (Vec::new(), Vec::new(), "")
             } else {
-                state.closed = true;
+                let dropped = state.queue.close();
+                let message = state.queue.policy().close_message();
                 let mut drained = Vec::new();
-                while let Some(entry) = state.entries.pop_front() {
-                    drained.push(entry);
+                for queued in dropped {
+                    if let Some(responder) = state.responders.pop_front() {
+                        drained.push((BridgeCommand::from_core(queued.command), responder));
+                    }
                 }
-                let message = state.policy.close_message();
                 (drained, state.signal_waiters(), message)
             }
         };
-        for entry in drained {
-            let _ = entry.responder.send(BridgeCommandOutcome {
-                command: entry.command,
+        for (command, responder) in drained {
+            let _ = responder.send(BridgeCommandOutcome {
+                command,
                 accepted: false,
                 message: message.to_owned(),
             });
@@ -182,7 +185,7 @@ impl BridgeCommandQueue {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        lock_command_queue(&self.inner).closed
+        lock_command_queue(&self.inner).queue.is_closed()
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -217,7 +220,7 @@ impl Future for BridgeQueueWait {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let mut state = lock_command_queue(&this.queue.inner);
-        if state.closed || state.generation != this.observed {
+        if state.queue.is_closed() || state.generation != this.observed {
             state.wakers.remove(&this.waiter);
             this.complete = true;
             return Poll::Ready(());
