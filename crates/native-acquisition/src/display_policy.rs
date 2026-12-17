@@ -75,8 +75,8 @@ impl From<DisplayPolicyError> for String {
 }
 
 impl DisplayPolicy {
-    pub fn for_preset(preset: wire::DisplayPreset) -> Result<Self, String> {
-        Self::try_for_preset(preset).map_err(String::from)
+    pub fn for_preset(preset: wire::DisplayPreset) -> Result<Self, DisplayPolicyError> {
+        Self::try_for_preset(preset)
     }
 
     pub fn try_for_preset(preset: wire::DisplayPreset) -> Result<Self, DisplayPolicyError> {
@@ -365,8 +365,8 @@ pub struct AutomaticDisplayController {
 }
 
 impl AutomaticDisplayController {
-    pub fn new(settings: VisualizationSettings) -> Result<Self, String> {
-        Self::try_new(settings).map_err(String::from)
+    pub fn new(settings: VisualizationSettings) -> Result<Self, DisplayPolicyError> {
+        Self::try_new(settings)
     }
 
     pub fn try_new(settings: VisualizationSettings) -> Result<Self, DisplayPolicyError> {

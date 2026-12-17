@@ -319,9 +319,11 @@ impl RecordingQueueCore {
         self.raw_fatal_failure.take()
     }
 
-    pub fn push_control(&mut self, entry: RecordingQueueEntry) -> Result<(), String> {
+    pub fn push_control(&mut self, entry: RecordingQueueEntry) -> Result<(), QueueError> {
         if !entry.is_control() {
-            return Err("recording batches require byte-accounted admission".into());
+            return Err(QueueError::new(
+                "recording batches require byte-accounted admission",
+            ));
         }
         let entry = match entry {
             RecordingQueueEntry::Abort(error) => {
@@ -330,17 +332,19 @@ impl RecordingQueueCore {
             other => other,
         };
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err("recording queue is closed".into());
+            return Err(QueueError::new("recording queue is closed"));
         }
         if entry.is_start()
             && let Some(error) = self.admission_failure.message()
         {
-            return Err(format!(
+            return Err(QueueError::new(format!(
                 "recording start rejected after queue failure: {error}"
-            ));
+            )));
         }
         if entry.is_start() && self.recording_start_reserved {
-            return Err("a recording start is already pending or active".into());
+            return Err(QueueError::new(
+                "a recording start is already pending or active",
+            ));
         }
         let configuration_bytes = entry.configuration_bytes();
         if configuration_bytes
@@ -349,10 +353,12 @@ impl RecordingQueueCore {
                 .start_configuration_bytes
                 .saturating_sub(self.queued_configuration_bytes)
         {
-            return Err("recording start snapshots exceed the bounded queue budget".into());
+            return Err(QueueError::new(
+                "recording start snapshots exceed the bounded queue budget",
+            ));
         }
         if self.items.len() >= self.limits.max_items {
-            return Err("recording queue item capacity is full".into());
+            return Err(QueueError::new("recording queue item capacity is full"));
         }
         let terminal_after_failure = self.admission_failure.message().is_some()
             && matches!(
@@ -362,7 +368,7 @@ impl RecordingQueueCore {
             && self.pending_control_operations
                 < self.limits.control_limit + self.limits.failure_reserve;
         if self.pending_control_operations >= self.limits.control_limit && !terminal_after_failure {
-            return Err("recording control queue is full".into());
+            return Err(QueueError::new("recording control queue is full"));
         }
         if entry.is_control() {
             self.pending_control_operations = self.pending_control_operations.saturating_add(1);
@@ -377,12 +383,16 @@ impl RecordingQueueCore {
         Ok(())
     }
 
-    fn push_accounted(&mut self, entry: RecordingQueueEntry, bytes: usize) -> Result<(), String> {
+    fn push_accounted(
+        &mut self,
+        entry: RecordingQueueEntry,
+        bytes: usize,
+    ) -> Result<(), QueueError> {
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err("recording queue is closed".into());
+            return Err(QueueError::new("recording queue is closed"));
         }
         if let Some(error) = self.admission_failure.message() {
-            return Err(error.to_owned());
+            return Err(QueueError::new(error));
         }
         if bytes > self.limits.pending_bytes
             || self.queued_bytes.saturating_add(bytes) > self.limits.pending_bytes
@@ -396,7 +406,7 @@ impl RecordingQueueCore {
                 .push_back(RecordingQueueEntry::Abort(error.clone()));
             self.pending_control_operations = self.pending_control_operations.saturating_add(1);
             self.overflow_aborts = self.overflow_aborts.saturating_add(1);
-            return Err(error);
+            return Err(QueueError::new(error));
         }
         if self.items.len() >= self.limits.max_items {
             let error = format!(
@@ -408,7 +418,7 @@ impl RecordingQueueCore {
                 .push_back(RecordingQueueEntry::Abort(error.clone()));
             self.pending_control_operations = self.pending_control_operations.saturating_add(1);
             self.overflow_aborts = self.overflow_aborts.saturating_add(1);
-            return Err(error);
+            return Err(QueueError::new(error));
         }
         self.queued_bytes = self.queued_bytes.saturating_add(bytes);
         self.high_water_queued_bytes = self.high_water_queued_bytes.max(self.queued_bytes);
@@ -416,14 +426,14 @@ impl RecordingQueueCore {
         Ok(())
     }
 
-    pub fn push_batch(&mut self, batch: Arc<CapturedBatch>) -> Result<(), String> {
+    pub fn push_batch(&mut self, batch: Arc<CapturedBatch>) -> Result<(), QueueError> {
         let bytes = batch
             .retained_bytes()
             .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
         self.push_accounted(RecordingQueueEntry::Batch(batch), bytes)
     }
 
-    pub fn push_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), String> {
+    pub fn push_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), QueueError> {
         let bytes = batch
             .retained_bytes()
             .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
@@ -434,26 +444,26 @@ impl RecordingQueueCore {
         &mut self,
         epoch: RecordEpoch,
         batch: Arc<PiezoBatch>,
-    ) -> Result<(), String> {
+    ) -> Result<(), QueueError> {
         let bytes = batch
             .retained_bytes()
             .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err("recording queue is closed".into());
+            return Err(QueueError::new("recording queue is closed"));
         }
         if bytes > self.limits.raw_piezo_bytes
             || self.raw_piezo_queued_bytes.saturating_add(bytes) > self.limits.raw_piezo_bytes
         {
-            return Err(format!(
+            return Err(QueueError::new(format!(
                 "raw piezo spool pending data exceeded its {}-byte budget",
                 self.limits.raw_piezo_bytes
-            ));
+            )));
         }
         if self.items.len() >= self.limits.max_items {
-            return Err(format!(
+            return Err(QueueError::new(format!(
                 "raw piezo spool pending data exceeded its {}-item count bound",
                 self.limits.max_items
-            ));
+            )));
         }
         self.raw_piezo_queued_bytes = self.raw_piezo_queued_bytes.saturating_add(bytes);
         self.high_water_raw_piezo_bytes = self
@@ -596,24 +606,24 @@ impl RecordingQueueCore {
         }
     }
 
-    pub fn verify_invariants(&self) -> Result<(), String> {
+    pub fn verify_invariants(&self) -> Result<(), QueueError> {
         if self.queued_bytes > self.limits.pending_bytes {
-            return Err(format!(
+            return Err(QueueError::new(format!(
                 "queued bytes {} exceed limit {}",
                 self.queued_bytes, self.limits.pending_bytes
-            ));
+            )));
         }
         if self.raw_piezo_queued_bytes > self.limits.raw_piezo_bytes {
-            return Err(format!(
+            return Err(QueueError::new(format!(
                 "raw piezo bytes {} exceed limit {}",
                 self.raw_piezo_queued_bytes, self.limits.raw_piezo_bytes
-            ));
+            )));
         }
         if self.queued_configuration_bytes > self.limits.start_configuration_bytes {
-            return Err("queued configuration bytes exceed limit".into());
+            return Err(QueueError::new("queued configuration bytes exceed limit"));
         }
         if self.items.len() > self.limits.max_items {
-            return Err("queue item count exceeds limit".into());
+            return Err(QueueError::new("queue item count exceeds limit"));
         }
         let batch_total = self
             .items
@@ -627,10 +637,10 @@ impl RecordingQueueCore {
             .map(RecordingQueueEntry::payload_bytes)
             .sum::<usize>();
         if batch_total != self.queued_bytes {
-            return Err(format!(
+            return Err(QueueError::new(format!(
                 "queued payload accounting mismatch: expected {batch_total}, recorded {}",
                 self.queued_bytes
-            ));
+            )));
         }
         let raw_total = self
             .items
@@ -639,10 +649,10 @@ impl RecordingQueueCore {
             .map(RecordingQueueEntry::payload_bytes)
             .sum::<usize>();
         if raw_total != self.raw_piezo_queued_bytes {
-            return Err(format!(
+            return Err(QueueError::new(format!(
                 "raw piezo accounting mismatch: expected {raw_total}, recorded {}",
                 self.raw_piezo_queued_bytes
-            ));
+            )));
         }
         Ok(())
     }

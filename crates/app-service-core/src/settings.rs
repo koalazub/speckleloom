@@ -11,6 +11,27 @@ const KEYSTROKE_PARSE_EXPECTED_MESSAGE: &str = "Expected a sequence of modifiers
 const CONFIG_SHORTCUT_PREFIX: &str = "shortcut.";
 const DEFAULT_OUTPUT_DIR: &str = "recordings";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShortcutError {
+    message: String,
+}
+
+impl ShortcutError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ShortcutError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ShortcutError {}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct KeyModifiers {
     pub control: bool,
@@ -44,9 +65,12 @@ impl ShortcutKey {
         }
     }
 
-    pub fn parse(source: &str) -> Result<Self, String> {
-        let invalid =
-            || format!("Invalid keystroke \"{source}\". {KEYSTROKE_PARSE_EXPECTED_MESSAGE}");
+    pub fn parse(source: &str) -> Result<Self, ShortcutError> {
+        let invalid = || {
+            ShortcutError::new(format!(
+                "Invalid keystroke \"{source}\". {KEYSTROKE_PARSE_EXPECTED_MESSAGE}"
+            ))
+        };
         let mut modifiers = KeyModifiers::NONE;
         let mut key = None;
         let mut components = source.split('-').peekable();
@@ -195,20 +219,22 @@ fn display_key(key: &str) -> String {
     }
 }
 
-pub fn normalize_binding(value: &str) -> Result<String, String> {
+pub fn normalize_binding(value: &str) -> Result<String, ShortcutError> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err("Enter a shortcut.".into());
+        return Err(ShortcutError::new("Enter a shortcut."));
     }
     let keystroke = ShortcutKey::parse(trimmed)?;
     if is_modifier_key(&keystroke.key) {
-        return Err("Add a non-modifier key to the shortcut.".into());
+        return Err(ShortcutError::new(
+            "Add a non-modifier key to the shortcut.",
+        ));
     }
     if !valid_key(&keystroke.key) {
-        return Err(format!(
+        return Err(ShortcutError::new(format!(
             "{} is not a supported shortcut key.",
             keystroke.key
-        ));
+        )));
     }
     Ok(keystroke.config_binding())
 }
@@ -402,7 +428,7 @@ impl PlaybackShortcuts {
         &mut self,
         action: PlaybackAction,
         bindings: Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ShortcutError> {
         let mut candidate = self.clone();
         candidate.set_bindings_for_load(action, bindings)?;
         candidate.validate()?;
@@ -414,7 +440,7 @@ impl PlaybackShortcuts {
         &mut self,
         action: PlaybackAction,
         bindings: Vec<String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), ShortcutError> {
         let normalized = bindings
             .into_iter()
             .map(|binding| normalize_binding(&binding))
@@ -423,24 +449,27 @@ impl PlaybackShortcuts {
         Ok(())
     }
 
-    pub fn replace(&mut self, action: PlaybackAction, binding: &str) -> Result<(), String> {
+    pub fn replace(&mut self, action: PlaybackAction, binding: &str) -> Result<(), ShortcutError> {
         self.set_bindings(action, vec![binding.to_owned()])
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), ShortcutError> {
         let mut seen: Vec<(String, PlaybackAction)> = Vec::new();
         for action in PLAYBACK_ACTIONS {
             let bindings = self.bindings(action);
             if bindings.is_empty() {
-                return Err(format!("{} needs a shortcut.", action.label()));
+                return Err(ShortcutError::new(format!(
+                    "{} needs a shortcut.",
+                    action.label()
+                )));
             }
             for binding in bindings {
                 let normalized = normalize_binding(binding)?;
                 if seen.iter().any(|(existing, _)| existing == &normalized) {
-                    return Err(format!(
+                    return Err(ShortcutError::new(format!(
                         "{} is assigned more than once.",
                         binding_label(&normalized)
-                    ));
+                    )));
                 }
                 seen.push((normalized, action));
             }
@@ -614,7 +643,7 @@ impl Settings {
         }
         self.playback_shortcuts
             .validate()
-            .map_err(SettingsError::PlaybackShortcuts)?;
+            .map_err(|error| SettingsError::PlaybackShortcuts(error.to_string()))?;
         Ok(())
     }
 
@@ -662,13 +691,15 @@ impl Settings {
             SettingsCommand::SetAutoSetupWavegen(value) => self.auto_setup_wavegen = *value,
             SettingsCommand::SetAutoSetupScope(value) => self.auto_setup_scope = *value,
             SettingsCommand::SetPlaybackShortcuts(value) => {
-                value.validate().map_err(SettingsError::PlaybackShortcuts)?;
+                value
+                    .validate()
+                    .map_err(|error| SettingsError::PlaybackShortcuts(error.to_string()))?;
                 self.playback_shortcuts = (**value).clone();
             }
             SettingsCommand::ReplaceShortcut { action, binding } => {
                 self.playback_shortcuts
                     .replace(*action, binding)
-                    .map_err(SettingsError::PlaybackShortcuts)?;
+                    .map_err(|error| SettingsError::PlaybackShortcuts(error.to_string()))?;
             }
         }
         Ok(())
@@ -819,7 +850,7 @@ pub fn escape_setting_value(value: &str) -> String {
     escaped
 }
 
-pub fn unescape_setting_value(value: &str) -> Result<String, String> {
+pub fn unescape_setting_value(value: &str) -> Result<String, ShortcutError> {
     let mut unescaped = String::with_capacity(value.len());
     let mut characters = value.chars();
     while let Some(character) = characters.next() {
@@ -832,8 +863,8 @@ pub fn unescape_setting_value(value: &str) -> Result<String, String> {
             Some('n') => unescaped.push('\n'),
             Some('r') => unescaped.push('\r'),
             Some('0') => unescaped.push('\0'),
-            Some(other) => return Err(format!("invalid escape \\{other}")),
-            None => return Err("trailing escape".to_owned()),
+            Some(other) => return Err(ShortcutError::new(format!("invalid escape \\{other}"))),
+            None => return Err(ShortcutError::new("trailing escape")),
         }
     }
     Ok(unescaped)
@@ -969,7 +1000,7 @@ pub fn parse_settings(text: &str) -> SettingsLoadOutcome {
                 shortcuts_valid = false;
                 issues.push(SettingsIssue::InvalidShortcut {
                     key: key.to_owned(),
-                    reason,
+                    reason: reason.to_string(),
                 });
             }
             continue;
@@ -980,7 +1011,7 @@ pub fn parse_settings(text: &str) -> SettingsLoadOutcome {
                 Err(reason) => issues.push(SettingsIssue::InvalidValue {
                     line,
                     key: key.to_owned(),
-                    value: reason,
+                    value: reason.to_string(),
                 }),
             },
             "accumulation_ms" => match value.parse::<u32>() {

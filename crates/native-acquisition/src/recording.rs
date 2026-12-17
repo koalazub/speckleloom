@@ -1122,18 +1122,65 @@ impl RecordingRuntimeCore {
     }
 }
 
-pub fn validate_recording_destination(path: &str) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingConfigurationError {
+    EmptyDestination,
+    Evt3Destination,
+    MissingMcapExtension,
+    ReopenRequired,
+    PendingConfiguration,
+    UnconfiguredReopen,
+    Configuration(String),
+    PacketTooLarge,
+    Protocol(capture_protocol_core::configuration::ConfigurationError),
+}
+
+impl std::fmt::Display for RecordingConfigurationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyDestination => formatter.write_str("recording destination path is empty"),
+            Self::Evt3Destination => formatter.write_str(
+                "the recording destination already uses the raw EVT3 evidence extension; choose an MCAP destination",
+            ),
+            Self::MissingMcapExtension => {
+                formatter.write_str("the recording destination must use the .mcap extension")
+            }
+            Self::ReopenRequired => formatter.write_str(
+                "Recording is blocked after an unverified live sensor update. Use Reconnect camera to re-establish the requested settings before recording.",
+            ),
+            Self::PendingConfiguration => {
+                formatter.write_str("camera configuration request has not returned")
+            }
+            Self::UnconfiguredReopen => formatter.write_str(
+                "recording requires a completed configured camera reopen after a live SDK submission",
+            ),
+            Self::Configuration(message) => formatter.write_str(message),
+            Self::PacketTooLarge => {
+                formatter.write_str("recording configuration packet exceeds the 4 MiB envelope limit")
+            }
+            Self::Protocol(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for RecordingConfigurationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protocol(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub fn validate_recording_destination(path: &str) -> Result<(), RecordingConfigurationError> {
     if path.is_empty() {
-        return Err("recording destination path is empty".into());
+        return Err(RecordingConfigurationError::EmptyDestination);
     }
     if path.to_ascii_lowercase().ends_with(".evt3") {
-        return Err(
-            "the recording destination already uses the raw EVT3 evidence extension; choose an MCAP destination"
-                .into(),
-        );
+        return Err(RecordingConfigurationError::Evt3Destination);
     }
     if !path.to_ascii_lowercase().ends_with(".mcap") {
-        return Err("the recording destination must use the .mcap extension".into());
+        return Err(RecordingConfigurationError::MissingMcapExtension);
     }
     Ok(())
 }
@@ -1144,30 +1191,24 @@ pub fn recording_start_configuration(
     state: Option<&ConfigurationState>,
     capabilities_packet: Option<&[u8]>,
     recording_requires_reopen: bool,
-) -> Result<NativeRecordingConfiguration, String> {
+) -> Result<NativeRecordingConfiguration, RecordingConfigurationError> {
     validate_recording_destination(path)?;
     if recording_requires_reopen {
-        return Err(
-            "Recording is blocked after an unverified live sensor update. Use Reconnect camera to re-establish the requested settings before recording."
-                .into(),
-        );
+        return Err(RecordingConfigurationError::ReopenRequired);
     }
     if pending_sensor {
-        return Err("camera configuration request has not returned".into());
+        return Err(RecordingConfigurationError::PendingConfiguration);
     }
     if let Some(state) = state
         && (state.apply_status == wire::ApplyStatus::DriverCallReturned
             || state.applied.as_ref() != Some(&state.requested))
     {
-        return Err(
-            "recording requires a completed configured camera reopen after a live SDK submission"
-                .into(),
-        );
+        return Err(RecordingConfigurationError::UnconfiguredReopen);
     }
     if let Some(state) = state
         && let Some(error) = state.error.as_ref()
     {
-        return Err(error.clone());
+        return Err(RecordingConfigurationError::Configuration(error.clone()));
     }
     let mut metadata = Vec::new();
     if let Some(state) = state {
@@ -1180,9 +1221,9 @@ pub fn recording_start_configuration(
     let mut attachments = Vec::new();
     if let Some(state) = state {
         let packet = capture_protocol_core::configuration::encode_configuration_state(state)
-            .map_err(|error| error.to_string())?;
+            .map_err(RecordingConfigurationError::Protocol)?;
         if capture_protocol_core::validate_packet_size(&packet).is_err() {
-            return Err("recording configuration packet exceeds the 4 MiB envelope limit".into());
+            return Err(RecordingConfigurationError::PacketTooLarge);
         }
         attachments.push((
             "configuration-state.pcapmsg".to_owned(),
@@ -1192,7 +1233,7 @@ pub fn recording_start_configuration(
     }
     if let Some(packet) = capabilities_packet {
         if capture_protocol_core::validate_packet_size(packet).is_err() {
-            return Err("recording configuration packet exceeds the 4 MiB envelope limit".into());
+            return Err(RecordingConfigurationError::PacketTooLarge);
         }
         attachments.push((
             "device-capabilities.pcapmsg".to_owned(),

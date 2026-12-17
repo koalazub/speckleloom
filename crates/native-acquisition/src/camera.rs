@@ -3,7 +3,8 @@ use capture_protocol_core::wire;
 
 use crate::category::FailureCategory;
 use crate::config::{
-    next_session_generation, pending_state, rejected_state, validate_visualization_settings,
+    ConfigurationError, next_session_generation, pending_state, rejected_state,
+    validate_visualization_settings,
 };
 use crate::ports::CameraOpenErrorKind;
 
@@ -722,6 +723,21 @@ impl CameraConfigurationState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CameraConfigurationSubmissionError {
+    Worker(String),
+}
+
+impl std::fmt::Display for CameraConfigurationSubmissionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Worker(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CameraConfigurationSubmissionError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CameraConfigurationDecision {
     Unavailable,
     StaleGeneration,
@@ -903,7 +919,7 @@ impl CameraConfigurationRuntime {
     pub fn reconcile_submission(
         &mut self,
         submission: Result<Option<CameraConfigurationSubmission>, String>,
-    ) -> Result<Option<CameraConfigurationDecision>, String> {
+    ) -> Result<Option<CameraConfigurationDecision>, CameraConfigurationSubmissionError> {
         match submission {
             Ok(Some(submission)) => {
                 let Some(pending) = self.pending_sensor.pending() else {
@@ -952,7 +968,7 @@ impl CameraConfigurationRuntime {
                 Ok(Some(CameraConfigurationDecision::Unchanged))
             }
             Ok(None) => Ok(None),
-            Err(error) => Err(error),
+            Err(error) => Err(CameraConfigurationSubmissionError::Worker(error)),
         }
     }
 
@@ -989,9 +1005,9 @@ impl CameraConfigurationRuntime {
         true
     }
 
-    pub fn next_generation(&self, now_unix_ns: u64) -> Result<u64, String> {
+    pub fn next_generation(&self, now_unix_ns: u64) -> Result<u64, ConfigurationError> {
         let previous = self.state().map_or(0, |state| state.session_generation);
-        next_session_generation(previous, now_unix_ns).map_err(String::from)
+        next_session_generation(previous, now_unix_ns)
     }
 
     pub fn replace(&mut self, state: ConfigurationState) {

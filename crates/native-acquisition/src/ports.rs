@@ -127,9 +127,10 @@ pub struct CameraCapabilities {
 }
 
 impl CameraCapabilities {
-    pub fn sensor_geometry(self) -> Result<SensorGeometry, String> {
+    pub fn sensor_geometry(
+        self,
+    ) -> Result<SensorGeometry, native_stream_types::SensorGeometryError> {
         SensorGeometry::new(self.sensor_width, self.sensor_height)
-            .map_err(|error| error.to_string())
     }
 }
 

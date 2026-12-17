@@ -642,28 +642,32 @@ fn command_request(
 
 fn build_script(seed: SimSeed) -> Result<Vec<ServiceInput>, u32> {
     let destination = RecordingDestination::new(format!("sim/trial-{}", seed.value() % 11))
-        .map_err(|_| 89_u32)?;
+        .ok()
+        .ok_or(89_u32)?;
     let preview_first = command_request(
         1,
         SESSION_A,
         CommandSource::Ui,
         ServiceCommand::PausePreview,
     )
-    .map_err(|_| 90_u32)?;
+    .ok()
+    .ok_or(90_u32)?;
     let duplicate_preview = command_request(
         2,
         SESSION_A,
         CommandSource::Ui,
         ServiceCommand::ResumePreview,
     )
-    .map_err(|_| 91_u32)?;
+    .ok()
+    .ok_or(91_u32)?;
     let stale_sequence_preview = command_request(
         1,
         SESSION_A,
         CommandSource::Ui,
         ServiceCommand::ResumePreview,
     )
-    .map_err(|_| 92_u32)?;
+    .ok()
+    .ok_or(92_u32)?;
     let recording_start = |sequence: u64, generation: u64| ServiceInput::AdmitCommand {
         request: CommandRequest::RecordingStart {
             sequence: CommandSequence::new(sequence),

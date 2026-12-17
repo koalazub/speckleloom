@@ -37,7 +37,7 @@ pub use settings::{
     DEFAULT_ACCUMULATION_MS, KeyModifiers, MAX_ACCUMULATION_MS, MIN_ACCUMULATION_MS,
     PLAYBACK_ACTIONS, PlaybackAction, PlaybackShortcuts, Settings, SettingsCommand, SettingsError,
     SettingsIssue, SettingsLoadOutcome, SettingsPolicy, SettingsSaveError, SettingsStorage,
-    SettingsStorageError, ShortcutKey, ThemeMode, WindowSize, binding_label, escape_setting_value,
-    is_modifier_key, load_settings, normalize_binding, parse_settings, render_settings,
-    save_settings, unescape_setting_value,
+    SettingsStorageError, ShortcutError, ShortcutKey, ThemeMode, WindowSize, binding_label,
+    escape_setting_value, is_modifier_key, load_settings, normalize_binding, parse_settings,
+    render_settings, save_settings, unescape_setting_value,
 };

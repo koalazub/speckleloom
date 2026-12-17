@@ -354,7 +354,10 @@ struct SupervisorMachine {
 impl SupervisorMachine {
     fn new(spec: SupervisorSpec) -> Result<Self, SupervisorOracleError> {
         let clock = SimClock::new(SimTime::ZERO);
-        let kernel = SimKernel::new(clock, 128).map_err(|_| SupervisorOracleError::KernelInit)?;
+        let kernel = match SimKernel::new(clock, 128) {
+            Ok(kernel) => kernel,
+            Err(_) => return Err(SupervisorOracleError::KernelInit),
+        };
         let cleanup = CleanupOwner::new(spec.policy);
         let stale_prefix = matches!(spec.fault, SupervisorFault::StaleReply);
         Ok(Self {

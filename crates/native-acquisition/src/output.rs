@@ -9,6 +9,32 @@ pub const OUTPUT_CONTROL_LIMIT: usize = 32;
 pub const DIAGNOSTICS_MIN_INTERVAL: Duration = Duration::from_millis(150);
 pub const CLEANUP_BUDGET: Duration = Duration::from_secs(4);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputPublishError {
+    Closed,
+    ControlQueueFull,
+    Protocol(capture_protocol_core::ProtocolError),
+}
+
+impl std::fmt::Display for OutputPublishError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("worker output is closed"),
+            Self::ControlQueueFull => formatter.write_str("worker output control queue is full"),
+            Self::Protocol(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for OutputPublishError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protocol(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagnosticsPriority {
     Coalesced,
@@ -345,26 +371,26 @@ impl OutputBusCore {
         category: FailureCategory,
         message: &str,
         now: MonoTime,
-    ) -> Result<(), String> {
+    ) -> Result<(), OutputPublishError> {
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err("worker output is closed".into());
+            return Err(OutputPublishError::Closed);
         }
         if matches!(self.recording_failure, FailurePublication::None) {
             let bounded = message.chars().take(512).collect::<String>();
             let packet = capture_protocol_core::encode_session_error(category.as_str(), &bounded)
-                .map_err(|error| error.to_string())?;
+                .map_err(OutputPublishError::Protocol)?;
             self.recording_failure = FailurePublication::Pending(packet);
             self.diagnostics.request(now, DiagnosticsPriority::Forced);
         }
         Ok(())
     }
 
-    pub fn publish_critical(&mut self, packet: Vec<u8>) -> Result<(), String> {
+    pub fn publish_critical(&mut self, packet: Vec<u8>) -> Result<(), OutputPublishError> {
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err("worker output is closed".into());
+            return Err(OutputPublishError::Closed);
         }
         if self.critical.len() >= self.limits.control_limit {
-            return Err("worker output control queue is full".into());
+            return Err(OutputPublishError::ControlQueueFull);
         }
         self.critical.push_back(packet);
         Ok(())
@@ -373,21 +399,25 @@ impl OutputBusCore {
     pub fn publish_error(&mut self, category: FailureCategory, message: &str, now: MonoTime) {
         let bounded = message.chars().take(512).collect::<String>();
         let result = capture_protocol_core::encode_session_error(category.as_str(), &bounded)
-            .map_err(|error| error.to_string())
+            .map_err(OutputPublishError::Protocol)
             .and_then(|packet| self.publish_critical(packet));
         match result {
             Ok(()) => self.diagnostics.request(now, DiagnosticsPriority::Forced),
             Err(reason) => self.fail_output(OutputFailure::Report {
                 category,
                 message: bounded,
-                reason,
+                reason: reason.to_string(),
             }),
         }
     }
 
-    pub fn publish_terminal(&mut self, packet: Vec<u8>, now: MonoTime) -> Result<(), String> {
+    pub fn publish_terminal(
+        &mut self,
+        packet: Vec<u8>,
+        now: MonoTime,
+    ) -> Result<(), OutputPublishError> {
         if self.lifecycle == QueueLifecycle::Closed {
-            return Err("worker output is closed".into());
+            return Err(OutputPublishError::Closed);
         }
         self.frame = None;
         self.piezo = None;

@@ -102,6 +102,7 @@ pub enum CleanupError {
         deadline_ns: u64,
     },
     LockPoisoned,
+    Process(crate::process::ProcessError),
 }
 
 impl fmt::Display for CleanupError {
@@ -122,6 +123,7 @@ impl fmt::Display for CleanupError {
                 stage.label()
             ),
             Self::LockPoisoned => formatter.write_str("cleanup owner lock is poisoned"),
+            Self::Process(error) => write!(formatter, "cleanup process reap failed: {error}"),
         }
     }
 }
@@ -248,9 +250,7 @@ impl CleanupOwner {
         table: &mut ProcessTable,
         now_ns: u64,
     ) -> Result<Vec<(crate::Pid, crate::ExitStatus)>, CleanupError> {
-        let reaped = table
-            .reap_all_exited()
-            .map_err(|_| CleanupError::LockPoisoned)?;
+        let reaped = table.reap_all_exited().map_err(CleanupError::Process)?;
         if matches!(self.stage, CleanupStage::Reaping)
             && table.unreaped_pids().is_empty()
             && matches!(

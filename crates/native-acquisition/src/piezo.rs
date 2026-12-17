@@ -56,8 +56,28 @@ pub enum PiezoPhase {
     Failed { port: String, message: String },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PiezoTransitionError {
+    InvalidTransition { from: String, to: String },
+}
+
+impl std::fmt::Display for PiezoTransitionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTransition { from, to } => {
+                write!(
+                    formatter,
+                    "invalid piezo phase transition from {from} to {to}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PiezoTransitionError {}
+
 impl PiezoPhase {
-    pub fn transition(&mut self, next: Self) -> Result<(), String> {
+    pub fn transition(&mut self, next: Self) -> Result<(), PiezoTransitionError> {
         let allowed = matches!(
             (&*self, &next),
             (Self::Absent, Self::Connecting { .. })
@@ -73,9 +93,10 @@ impl PiezoPhase {
             *self = next;
             Ok(())
         } else {
-            Err(format!(
-                "invalid piezo phase transition from {self:?} to {next:?}"
-            ))
+            Err(PiezoTransitionError::InvalidTransition {
+                from: format!("{self:?}"),
+                to: format!("{next:?}"),
+            })
         }
     }
 }
@@ -302,7 +323,7 @@ impl PiezoMachine {
             .phase
             .transition(PiezoPhase::Connecting { port: port.clone() })
         {
-            let error = self.latch(&port, error);
+            let error = self.latch(&port, error.to_string());
             return Err(error);
         }
         self.port = Some(port);
@@ -401,7 +422,7 @@ impl PiezoMachine {
                             .phase
                             .transition(PiezoPhase::Streaming { port: port.clone() })
                         {
-                            let error = self.latch(&port, error);
+                            let error = self.latch(&port, error.to_string());
                             return PiezoStep::failed(error);
                         }
                         if let Err(error) = link.write_all(b"s\n").and_then(|()| link.flush()) {

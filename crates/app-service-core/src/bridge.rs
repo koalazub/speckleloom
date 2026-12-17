@@ -174,10 +174,10 @@ impl BridgeIntent {
                 };
                 if command == ServiceCommand::StartRecording {
                     let destination = match destination {
-                        Some(value) => Some(
-                            RecordingDestination::new(value)
-                                .map_err(|_| BridgeIntentError::InvalidDestination)?,
-                        ),
+                        Some(value) => match RecordingDestination::new(value) {
+                            Ok(destination) => Some(destination),
+                            Err(_) => return Err(BridgeIntentError::InvalidDestination),
+                        },
                         None => None,
                     };
                     Ok(Self::Command {

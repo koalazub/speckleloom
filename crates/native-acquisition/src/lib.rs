@@ -15,9 +15,9 @@ mod time;
 pub use camera::{
     CONFIGURATION_COMPLETION_TIMEOUT_NS, CameraCapabilities, CameraCatalog,
     CameraConfigurationCallStatus, CameraConfigurationDecision, CameraConfigurationRuntime,
-    CameraConfigurationState, CameraConfigurationSubmission, CameraConfigurationTicket,
-    CameraConnection, CameraDeviceEnumerator, CameraDiscoveryError, CameraFailureClass,
-    CameraIdentity, CameraModelId, CameraProbeOutcome, CameraReconcileAction,
+    CameraConfigurationState, CameraConfigurationSubmission, CameraConfigurationSubmissionError,
+    CameraConfigurationTicket, CameraConnection, CameraDeviceEnumerator, CameraDiscoveryError,
+    CameraFailureClass, CameraIdentity, CameraModelId, CameraProbeOutcome, CameraReconcileAction,
     CameraReconcileTrigger, CameraReconciler, CameraSelector, CameraSessionCore,
     CameraSessionState, CameraSupport, CameraTopology, CameraUsbSpeed, DiscoveredCamera,
     DisplayCall, EnumeratedCamera, PendingDisplayConfiguration, PendingSensorConfiguration,
@@ -47,13 +47,14 @@ pub use hot_pixel::{
 };
 pub use output::{
     DiagnosticsCoalescerCore, DiagnosticsCounters, DiagnosticsPriority, DiagnosticsScheduled,
-    DiagnosticsTicket, OutputBusCore, OutputFailure, OutputItem, OutputLimits,
+    DiagnosticsTicket, OutputBusCore, OutputFailure, OutputItem, OutputLimits, OutputPublishError,
 };
 pub use piezo::{
     BATCH_CAPACITY, BATCH_MAX_AGE, BatchBuffers, CHANNEL_CAPACITY, LineBuffer, PiezoCore,
     PiezoCoreError, PiezoLink, PiezoMachine, PiezoPhase, PiezoStep, PiezoStepOutput,
-    READ_BUFFER_BYTES, READ_TIMEOUT, READY_TIMEOUT, RECYCLE_CAPACITY, ReaderClock, ReaderWaiter,
-    SystemReaderClock, TICKS_PERIOD_US, TickUnwrapper, parse_sample_line,
+    PiezoTransitionError, READ_BUFFER_BYTES, READ_TIMEOUT, READY_TIMEOUT, RECYCLE_CAPACITY,
+    ReaderClock, ReaderWaiter, SystemReaderClock, TICKS_PERIOD_US, TickUnwrapper,
+    parse_sample_line,
 };
 pub use pipeline::{
     AcquisitionCore, AcquisitionCounters, BatchRouting, DIAGNOSTIC_INTERVAL_US, PiezoDrainOutcome,
@@ -95,9 +96,9 @@ pub use recording::raw::{
     RawAbortReason, RawFinalizeFailure, RawFinalizeFailureKind, RawTrialPhase, RawTrialState,
 };
 pub use recording::{
-    RawRecordingSlot, RawSlotState, RecordEpoch, RecordingLifecycle, RecordingRequestState,
-    RecordingRuntimeCore, RecordingStartFailure, RecordingStartFailureKind, RecordingStats,
-    RecordingStatsProjection, recording_lifecycle_transition_legal, recording_requires_reopen,
-    recording_start_configuration, validate_recording_destination,
+    RawRecordingSlot, RawSlotState, RecordEpoch, RecordingConfigurationError, RecordingLifecycle,
+    RecordingRequestState, RecordingRuntimeCore, RecordingStartFailure, RecordingStartFailureKind,
+    RecordingStats, RecordingStatsProjection, recording_lifecycle_transition_legal,
+    recording_requires_reopen, recording_start_configuration, validate_recording_destination,
 };
 pub use time::{HostClock, HostTime, MonoDuration, MonoTime};

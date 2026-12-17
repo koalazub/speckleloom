@@ -398,8 +398,8 @@ impl AcquisitionCore {
         recording_path: &str,
         raw_path: &str,
     ) -> Result<RecordEpoch, RecordingStartFailure> {
-        validate_recording_destination(recording_path).map_err(|message| {
-            RecordingStartFailure::new(RecordingStartFailureKind::Destination, message)
+        validate_recording_destination(recording_path).map_err(|error| {
+            RecordingStartFailure::new(RecordingStartFailureKind::Destination, error.to_string())
         })?;
         if self.runtime.raw_is_finalizing() {
             return Err(RecordingStartFailure::new(
@@ -616,7 +616,7 @@ impl AcquisitionCore {
                         self.channels.latch_failure(
                             ChannelId::DerivedMcap,
                             FailureCategory::RecordingOverflow,
-                            error,
+                            error.to_string(),
                         );
                     }
                     self.note_derived_failure(DerivedOutputFailure::new(
@@ -662,6 +662,7 @@ impl AcquisitionCore {
                     PiezoDrainOutcome::RawQueued { epoch, samples }
                 }
                 Err(error) => {
+                    let error = error.to_string();
                     self.queue.request_raw_fatal_failure(error.clone());
                     self.channels.latch_failure(
                         ChannelId::PiezoSpool,

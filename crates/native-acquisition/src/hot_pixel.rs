@@ -136,13 +136,15 @@ impl HotPixelDetector {
             profile.mask.sensor_height,
             native_stream_types::PREVIEW_SENSOR_BOUNDS,
         )
-        .map_err(|_| HotPixelGeometryError::OutsideSensorBounds {
+        .ok()
+        .ok_or(HotPixelGeometryError::OutsideSensorBounds {
             width: profile.mask.sensor_width,
             height: profile.mask.sensor_height,
         })?;
         let pixels = geometry
             .pixel_count_usize()
-            .map_err(|_| HotPixelGeometryError::Overflow)?;
+            .ok()
+            .ok_or(HotPixelGeometryError::Overflow)?;
         Ok(Self {
             profile,
             width: geometry.width(),
@@ -404,12 +406,10 @@ pub struct HotPixelRuntime {
 }
 
 impl HotPixelRuntime {
-    pub fn new(profile: HotPixelProfileState) -> Result<Self, String> {
+    pub fn new(profile: HotPixelProfileState) -> Result<Self, HotPixelGeometryError> {
         let mut evidence = HotPixelEvidenceState::default();
         let detector = match profile.active() {
-            Some(profile) => {
-                Some(HotPixelDetector::new(profile).map_err(|error| error.to_string())?)
-            }
+            Some(profile) => Some(HotPixelDetector::new(profile)?),
             None => {
                 if !profile.is_legacy() {
                     evidence.invalidate("unsupported_pixel_mask_profile");
@@ -533,7 +533,9 @@ fn rejected_report(
     }
 }
 
-pub fn hot_pixel_report_packet(report: &HotPixelBaselineReport) -> Result<Vec<u8>, String> {
+pub fn hot_pixel_report_packet(
+    report: &HotPixelBaselineReport,
+) -> Result<Vec<u8>, capture_protocol_core::ProtocolError> {
     let profile = if report.mask_profile.support()
         == native_stream_types::PixelMaskSupport::Supported
         && report.status != HotPixelBaselineStatus::RejectedGeometry
@@ -577,7 +579,6 @@ pub fn hot_pixel_report_packet(report: &HotPixelBaselineReport) -> Result<Vec<u8
             pixel_mask: report.pixel_mask.clone(),
         },
     )
-    .map_err(|error| format!("could not encode the hot-pixel baseline report: {error}"))
 }
 
 pub fn hot_pixel_baseline_metadata(
