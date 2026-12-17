@@ -161,7 +161,10 @@ mod tests {
         fs::read_dir(directory)
             .expect("directory entries")
             .map(|entry| entry.expect("entry").path())
-            .filter(|path| path.extension().is_some_and(|extension| extension == "partial"))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "partial")
+            })
             .collect()
     }
 
@@ -185,7 +188,10 @@ mod tests {
         )
         .expect_err("existing output must not be overwritten");
         assert!(matches!(error, ClipError::Rejected(_)));
-        assert_eq!(fs::read(&output).expect("preserved output"), b"known-good-clip");
+        assert_eq!(
+            fs::read(&output).expect("preserved output"),
+            b"known-good-clip"
+        );
         assert!(partial_files(directory.path()).is_empty());
     }
 

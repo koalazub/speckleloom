@@ -218,12 +218,16 @@ fn replay_index_refuses_to_overwrite_existing_destination() {
     let index = directory.path().join("source.idx");
     write_replay_index_source(&source);
     fs::write(&index, b"known-good-index").expect("existing index fixture");
-    let error = build_replay_index(&source, &index).expect_err("existing index must not be replaced");
+    let error =
+        build_replay_index(&source, &index).expect_err("existing index must not be replaced");
     assert!(matches!(
         &error,
         ReplayIndexError::DestinationExists { destination } if destination == &index
     ));
-    assert_eq!(fs::read(&index).expect("preserved index"), b"known-good-index");
+    assert_eq!(
+        fs::read(&index).expect("preserved index"),
+        b"known-good-index"
+    );
 }
 
 #[test]

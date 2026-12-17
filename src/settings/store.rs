@@ -46,7 +46,7 @@ impl SettingsStorageFailure {
         self
     }
 
-    fn directory(operation: &'static str, path: &Path) -> io::Result<()> {
+    fn directory(path: &Path) -> io::Result<()> {
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -95,16 +95,16 @@ impl SettingsStorageFailure {
         if let Err(source) = write_result {
             let failure = Self::new("write settings", source)
                 .with_cleanup(Self::remove_temporary(&temp))
-                .with_cleanup(Self::directory("sync settings directory", path));
+                .with_cleanup(Self::directory(path));
             return Err(failure);
         }
         if let Err(source) = fs::rename(&temp, path) {
             let failure = Self::new("replace settings", source)
                 .with_cleanup(Self::remove_temporary(&temp))
-                .with_cleanup(Self::directory("sync settings directory", path));
+                .with_cleanup(Self::directory(path));
             return Err(failure);
         }
-        if let Err(source) = Self::directory("sync settings directory", path) {
+        if let Err(source) = Self::directory(path) {
             return Err(Self::new("sync settings directory", source));
         }
         Ok(())
@@ -1082,7 +1082,7 @@ impl Settings {
             .sync_all()
             .map_err(|error| format!("Could not sync damaged-preferences backup: {error}"))?;
         drop(preserved);
-        SettingsStorageFailure::directory("sync damaged-preferences backup", &backup)
+        SettingsStorageFailure::directory(&backup)
             .map_err(|error| format!("Could not sync damaged-preferences backup: {error}"))?;
         self.write_to_unlocked(path)?;
         Ok(backup)
@@ -1360,7 +1360,12 @@ mod tests {
         let link = directory.path().join("link.conf");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(Settings::default().save_to(&link).is_err());
-        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read(&target).unwrap(), known_good);
         let destination = directory.path().join("destination.conf");
         fs::create_dir(&destination).unwrap();
