@@ -41,7 +41,6 @@ use native_camera::{
     NativeEvt3State, NativeRawAdmissionFailure, NativeRawAdmissionFailureKind,
     NativeRawBlockReceipt, NativeRawSinkTelemetry, NativeTransportTelemetry,
 };
-use native_preview::{LatestSlot, RetainedBytes};
 use native_raw_evt3::{
     AdmissionError, AttachmentKind, IncompleteReason, RawEvt3Outcome, RawEvt3PoolConfig,
     RawEvt3Receipt, RawEvt3Writer, SensorClockStartMicros, SourceKind, SourceModel,
@@ -70,3 +69,4 @@ include!("tests_part2.rs");
 include!("tests_part3.rs");
 include!("tests_part4.rs");
 include!("tests_part5.rs");
+include!("tests_part6.rs");

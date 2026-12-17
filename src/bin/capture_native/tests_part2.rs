@@ -627,7 +627,6 @@ fn rejected_recording_start_preserves_stream_state_and_creates_no_file() {
         assert_eq!(preview_settings.accumulation_ms, 50);
         assert_eq!(preview_settings.generation, 8);
         assert!(!preview_settings.paused);
-        assert_eq!(bus.state.lock().unwrap().frame, Some(vec![1, 2, 3]));
         let snapshot = stats.lock().unwrap();
         assert_eq!(snapshot.acquisition.sensor_clock_us, 987_654);
         assert_eq!(snapshot.acquisition.total_events, 345);
@@ -1368,10 +1367,7 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
         "duplicate failure",
     )
     .unwrap();
-    assert_eq!(
-        bus.state.lock().unwrap().critical.len(),
-        OUTPUT_CONTROL_LIMIT
-    );
+    assert!(bus.publish_critical(vec![0]).is_err());
     assert!(bus.publish_terminal(finished_packet(0, 0.0, None).unwrap()).is_ok());
     bus.close();
     let mut ordinary_packets = 0;

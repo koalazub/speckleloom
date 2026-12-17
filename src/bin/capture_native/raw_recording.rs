@@ -1,6 +1,5 @@
 use std::{
-    fs::{File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -22,7 +21,7 @@ use native_raw_evt3::{
     RawEvt3Writer, SensorClockStartMicros, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
 };
 use native_recording::NativeRecordingConfiguration;
-use native_stream_types::{NativeDeviceInfo, PiezoBatch, encode_piezo_batch};
+use native_stream_types::{NativeDeviceInfo, PiezoBatch};
 use prophesee_events::raw_evt3::{checkpoint_sidecar_path, derive_raw_evt3_container_with_piezo};
 use sha2::{Digest, Sha256};
 
@@ -53,99 +52,97 @@ pub(super) fn raw_evidence_path(recording_path: &Path) -> Result<PathBuf, String
 }
 
 pub(super) fn piezo_spool_path(recording_path: &Path) -> PathBuf {
-    let mut path = recording_path.as_os_str().to_os_string();
-    path.push(".piezo.partial");
-    PathBuf::from(path)
+    native_piezo::spool_path(recording_path)
+}
+
+fn try_remove_piezo_spool(recording_path: &Path) -> Result<(), String> {
+    let path = piezo_spool_path(recording_path);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "cannot inspect piezo spool {}: {error}",
+            path.display()
+        )),
+        Ok(_) => native_piezo::PiezoSpoolWriter::open(recording_path)
+            .and_then(|writer| writer.discard())
+            .map_err(|error| error.to_string()),
+    }
 }
 
 pub(super) fn remove_piezo_spool(recording_path: &Path) {
-    let _ = std::fs::remove_file(piezo_spool_path(recording_path));
+    let _ = try_remove_piezo_spool(recording_path);
 }
 
-struct SpoolFile {
-    file: File,
+pub(super) struct PiezoSpoolWriter {
+    inner: native_piezo::PiezoSpoolWriter,
     #[cfg(test)]
     sync_failure: Option<String>,
 }
 
-impl SpoolFile {
-    fn sync_all(&self) -> io::Result<()> {
-        #[cfg(test)]
-        if let Some(message) = &self.sync_failure {
-            return Err(io::Error::other(message.clone()));
-        }
-        self.file.sync_all()
-    }
-}
-
-impl Write for SpoolFile {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.file.write(buffer)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-pub(super) struct PiezoSpoolWriter {
-    path: PathBuf,
-    writer: BufWriter<SpoolFile>,
-}
-
 impl PiezoSpoolWriter {
+    fn from_inner(inner: native_piezo::PiezoSpoolWriter) -> Self {
+        Self {
+            inner,
+            #[cfg(test)]
+            sync_failure: None,
+        }
+    }
+
     pub(super) fn open(recording_path: &Path) -> Result<Self, String> {
         let path = piezo_spool_path(recording_path);
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|error| format!("cannot open piezo spool {}: {error}", path.display()))?;
-        Ok(Self {
-            path,
-            writer: BufWriter::new(SpoolFile {
-                file,
-                #[cfg(test)]
-                sync_failure: None,
-            }),
-        })
+        native_piezo::PiezoSpoolWriter::open(recording_path)
+            .map(Self::from_inner)
+            .map_err(|error| match error {
+                native_piezo::PiezoSpoolError::Io { source, .. } => {
+                    format!("cannot open piezo spool {}: {source}", path.display())
+                }
+                other => format!("cannot open piezo spool {}: {other}", path.display()),
+            })
+    }
+
+    fn create_new(recording_path: &Path) -> Result<Self, String> {
+        let path = piezo_spool_path(recording_path);
+        native_piezo::PiezoSpoolWriter::create_new(recording_path)
+            .map(Self::from_inner)
+            .map_err(|error| match error {
+                native_piezo::PiezoSpoolError::Io { source, .. } => {
+                    format!("cannot create piezo spool {}: {source}", path.display())
+                }
+                other => format!("cannot create piezo spool {}: {other}", path.display()),
+            })
     }
 
     #[cfg(test)]
     pub(super) fn inject_sync_failure(&mut self, message: &str) {
-        self.writer.get_mut().sync_failure = Some(message.to_owned());
+        self.sync_failure = Some(message.to_owned());
     }
 
     pub(super) fn append(&mut self, batch: &PiezoBatch) -> Result<(), String> {
-        if batch.samples.is_empty() {
-            return Ok(());
+        self.inner.append(batch).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn finish(self) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(message) = self.sync_failure.as_deref() {
+            return Err(format!("cannot finalize piezo spool: {message}"));
         }
-        let encoded = encode_piezo_batch(batch)
-            .map_err(|error| format!("cannot encode piezo spool batch: {error}"))?;
-        let length = u32::try_from(encoded.len())
-            .map_err(|_| "piezo spool record exceeds uint32".to_owned())?;
-        self.writer
-            .write_all(&length.to_le_bytes())
-            .and_then(|()| self.writer.write_all(&encoded))
-            .map_err(|error| format!("cannot write piezo spool: {error}"))
+        self.inner
+            .finish()
+            .map(|_| ())
+            .map_err(|error| match error {
+                native_piezo::PiezoSpoolError::Io { source, .. } => {
+                    format!("cannot finalize piezo spool: {source}")
+                }
+                other => format!("cannot finalize piezo spool: {other}"),
+            })
     }
 
-    pub(super) fn finish(mut self) -> Result<(), String> {
-        self.writer
-            .flush()
-            .and_then(|()| self.writer.get_ref().sync_all())
-            .map_err(|error| format!("cannot finalize piezo spool: {error}"))
+    pub(super) fn preserve(self) -> Result<(), String> {
+        self.inner.preserve().map_err(|error| error.to_string())
     }
 
-    pub(super) fn preserve(self) {
-        let PiezoSpoolWriter { writer, .. } = self;
-        drop(writer);
-    }
-
-    pub(super) fn discard(self) {
-        let PiezoSpoolWriter { path, writer } = self;
-        drop(writer);
-        let _ = std::fs::remove_file(path);
+    pub(super) fn discard(self) -> Result<(), String> {
+        self.inner.discard().map_err(|error| error.to_string())
     }
 }
 
@@ -416,7 +413,7 @@ impl NativeRawBlockSink for RawEvt3BlockSink {
 
 pub(super) struct RawRecordingPreparation {
     raw_path: PathBuf,
-    spool_path: Option<PathBuf>,
+    spool: Option<PiezoSpoolWriter>,
     writer: Option<RawEvt3Writer>,
 }
 
@@ -439,27 +436,20 @@ impl RawRecordingPreparation {
     ) -> Result<Self, String> {
         let (raw_path, base_spec) = raw_evt3_spec_for(request, None)?;
         raw_destination_available(&raw_path)?;
-        let spool_path = piezo_spool_path(request.recording_path);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&spool_path)
-            .map_err(|error| {
-                format!(
-                    "cannot create piezo spool {}: {error}",
-                    spool_path.display()
-                )
-            })?;
+        let spool = PiezoSpoolWriter::create_new(request.recording_path)?;
         let writer = match RawEvt3Writer::prepare(&raw_path, base_spec, pool) {
             Ok(writer) => writer,
             Err(error) => {
-                let _ = std::fs::remove_file(&spool_path);
-                return Err(error.to_string());
+                let mut message = error.to_string();
+                if let Err(cleanup) = spool.discard() {
+                    message = format!("{message}; {cleanup}");
+                }
+                return Err(message);
             }
         };
         Ok(Self {
             raw_path,
-            spool_path: Some(spool_path),
+            spool: Some(spool),
             writer: Some(writer),
         })
     }
@@ -476,7 +466,7 @@ impl RawRecordingPreparation {
         let writer = writer
             .start(sensor_clock_start, evt3_initial_state)
             .map_err(|error| error.to_string())?;
-        self.spool_path = None;
+        self.spool = None;
         Ok(RawRecordingSession {
             path: self.raw_path.clone(),
             writer: Arc::new(Mutex::new(Some(writer))),
@@ -486,8 +476,8 @@ impl RawRecordingPreparation {
 
 impl Drop for RawRecordingPreparation {
     fn drop(&mut self) {
-        if let Some(path) = self.spool_path.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(spool) = self.spool.take() {
+            let _ = spool.discard();
         }
     }
 }
@@ -503,24 +493,18 @@ impl RawRecordingSession {
         let recording_path = input.recording_path;
         let (raw_path, spec) = raw_evt3_spec(input)?;
         raw_destination_available(&raw_path)?;
-        let spool_path = piezo_spool_path(recording_path);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&spool_path)
-            .map_err(|error| {
-                format!(
-                    "cannot create piezo spool {}: {error}",
-                    spool_path.display()
-                )
-            })?;
+        let spool = PiezoSpoolWriter::create_new(recording_path)?;
         let writer = match RawEvt3Writer::create(&raw_path, spec, RawEvt3PoolConfig::default()) {
             Ok(writer) => writer,
             Err(error) => {
-                let _ = std::fs::remove_file(&spool_path);
-                return Err(error.to_string());
+                let mut message = error.to_string();
+                if let Err(cleanup) = spool.discard() {
+                    message = format!("{message}; {cleanup}");
+                }
+                return Err(message);
             }
         };
+        drop(spool);
         Ok(Self {
             path: raw_path,
             writer: Arc::new(Mutex::new(Some(writer))),

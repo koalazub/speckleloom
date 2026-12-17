@@ -6,7 +6,6 @@ use std::{
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{recording_context, wire};
 use native_camera::{NativeCamera, NativeRawRecordingEpoch};
-use native_preview::LatestSlot;
 use native_recording::{NativeRecorder, NativeRecordingPhase};
 use native_stream_types::NativeDeviceInfo;
 
@@ -14,7 +13,7 @@ use super::{
     camera_configuration::{CameraConfigurationState, SensorCall, recording_start_configuration},
     hot_pixel::HotPixelRecordingEvidence,
     output::OutputBus,
-    preview::{PreviewInput, PreviewSettings, update_preview_slot},
+    preview::{LatestSlot, PreviewInput, PreviewSettings, update_preview_slot},
     raw_recording::{
         PiezoSpoolWriter, RawAbort, RawRecordingPreparation, RawRecordingRequest, apply_raw_stop,
         complete_derived_recovery, recording_destination_available, remove_piezo_spool,
@@ -168,8 +167,10 @@ fn transition_piezo_spool(
     match raw_spool_transition(stats) {
         RawSpoolTransition::KeepOpen => None,
         RawSpoolTransition::Discard => {
-            if let Some(spool) = spool.take() {
-                spool.discard();
+            if let Some(spool) = spool.take()
+                && let Err(error) = spool.discard()
+            {
+                return Some(DerivedOutputFailure::piezo_spool(error));
             }
             None
         }
@@ -178,7 +179,7 @@ fn transition_piezo_spool(
 }
 
 fn record_piezo_spool_failure(
-    message: String,
+    mut message: String,
     spool: &mut Option<PiezoSpoolWriter>,
     spool_failure: &mut Option<DerivedOutputFailure>,
     derived_suspended: &mut bool,
@@ -186,8 +187,10 @@ fn record_piezo_spool_failure(
     queue: &RecorderQueue,
     bus: &OutputBus,
 ) {
-    if let Some(spool) = spool.take() {
-        spool.preserve();
+    if let Some(spool) = spool.take()
+        && let Err(error) = spool.preserve()
+    {
+        message = format!("{message}; {error}");
     }
     let raw_phase = recording_raw_phase(stats);
     let failure = DerivedOutputFailure::piezo_spool(message.clone());
@@ -414,7 +417,7 @@ pub(super) fn recorder_worker(
                             derived_suspended = true;
                         } else {
                             if let Some(spool) = piezo_spool.take() {
-                                spool.discard();
+                                let _ = spool.discard();
                             }
                             if report {
                                 publish_recording_failure(&bus, failure.category(), &message);

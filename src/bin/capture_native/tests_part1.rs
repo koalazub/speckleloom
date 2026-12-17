@@ -154,11 +154,11 @@ fn recording_phase_change_forces_diagnostics_publication() {
         recording.path = Some("forced-transition.mcap".into());
     });
     assert_eq!(bus.diagnostics_counters().requested, 1);
-    assert!(bus.diagnostics_pending_forced());
     let ticket = match bus.wait_next() {
         Some(OutputItem::Diagnostics(ticket)) => ticket,
         _ => panic!("recording phase change did not publish diagnostics"),
     };
+    assert!(ticket.forced);
     bus.complete_diagnostics(ticket);
     let counters = bus.diagnostics_counters();
     assert_eq!(counters.published, 1);
@@ -174,7 +174,11 @@ fn recording_progress_update_does_not_force_diagnostics_publication() {
         recording.derived.bytes_written = 8192;
     });
     assert_eq!(bus.diagnostics_counters().requested, 1);
-    assert!(!bus.diagnostics_pending_forced());
+    let Some(OutputItem::Diagnostics(ticket)) = bus.wait_next_timeout(Duration::ZERO) else {
+        panic!("coalesced recording progress did not publish diagnostics");
+    };
+    assert!(!ticket.forced);
+    bus.complete_diagnostics(ticket);
 }
 
 fn native_rerun_snapshot(generation: u64) -> native_rerun::Snapshot {
@@ -220,7 +224,14 @@ fn visualization_snapshot_progress_requests_one_publication() {
     advanced.queue_bytes = 2048;
     update_visualization_snapshot(&stats, &bus, &advanced);
     assert_eq!(bus.diagnostics_counters().requested, 2);
-    assert!(!bus.diagnostics_pending_forced());
+    match bus.wait_next_timeout(Duration::from_millis(1)) {
+        Some(OutputItem::Diagnostics(ticket)) => {
+            assert!(!ticket.forced);
+            bus.complete_diagnostics(ticket);
+        }
+        Some(OutputItem::Packet(_)) => panic!("unexpected packet after visualization progress"),
+        None => {}
+    }
 }
 
 #[test]

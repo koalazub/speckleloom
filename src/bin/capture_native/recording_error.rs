@@ -15,15 +15,7 @@ pub(super) enum RecordingFailureScope {
     DerivedOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecordingStartFailureKind {
-    CameraConfiguration,
-    RecordingPhase,
-    Destination,
-    RawEvidence,
-    DerivedStart,
-    CaptureAdmission,
-}
+pub(super) use native_acquisition::RecordingStartFailureKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RecordingStartFailure {
@@ -63,17 +55,7 @@ impl fmt::Display for RecordingStartFailure {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RawFinalizeFailureKind {
-    OperatorAbort,
-    ExecutionAbort,
-    AdmissionFailure,
-    SinkDetached,
-    WriterUnavailable,
-    IncompleteEvidence,
-    FinalizationPanic,
-    PiezoSpool,
-}
+pub(super) use native_acquisition::RawFinalizeFailureKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RawFinalizeFailure {
@@ -174,15 +156,7 @@ impl NativeFinalizeFailureKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DerivedOutputFailureKind {
-    Start,
-    Submit,
-    AdmissionOverflow,
-    Finalize,
-    Recovery,
-    PiezoSpool,
-}
+pub(super) use native_acquisition::DerivedOutputFailureKind;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DerivedOutputFailure {

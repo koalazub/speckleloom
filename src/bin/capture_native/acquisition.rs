@@ -4,9 +4,9 @@ use std::{
 };
 
 use capture_protocol_core::wire;
+use native_acquisition::{AcquisitionFailure, AcquisitionFailureKind, DIAGNOSTIC_INTERVAL_US};
 use native_camera::{NativeAcquisitionError, NativeCameraRead, NativeRawMembership};
 use native_piezo::{PiezoPhase, PiezoReader};
-use native_preview::LatestSlot;
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, PiezoBatch};
 
 use crate::diagnostic_category::DiagnosticCategory;
@@ -15,7 +15,7 @@ use super::{
     hot_pixel::HotPixelRuntime,
     native_rerun,
     output::OutputBus,
-    preview::{PreviewInput, PreviewSettings, update_preview_slot},
+    preview::{LatestSlot, PreviewInput, PreviewSettings, update_preview_slot},
     recorder_queue::RecorderQueue,
     runtime::RecordingRuntime,
     state::{StreamStats, publish_recording_failure, record_batch_stats},
@@ -43,16 +43,22 @@ impl CameraReadFailure {
 }
 
 pub(super) fn acquisition_category(error: &NativeAcquisitionError) -> DiagnosticCategory {
-    match error {
-        NativeAcquisitionError::Driver { .. } | NativeAcquisitionError::TransportOverflow => {
-            DiagnosticCategory::CameraRead
+    let kind = match error {
+        NativeAcquisitionError::Driver { .. } => AcquisitionFailureKind::Driver,
+        NativeAcquisitionError::TransportOverflow => AcquisitionFailureKind::TransportOverflow,
+        NativeAcquisitionError::PacketExceedsDriverBuffer { .. } => {
+            AcquisitionFailureKind::PacketExceedsDriverBuffer
         }
-        NativeAcquisitionError::PacketExceedsDriverBuffer { .. }
-        | NativeAcquisitionError::PacketUnaligned { .. }
-        | NativeAcquisitionError::ConversionExceededBatchLimit
-        | NativeAcquisitionError::DecodedQueueOverflow { .. } => DiagnosticCategory::CameraDecode,
-        NativeAcquisitionError::Configuration(_) => DiagnosticCategory::CameraConfiguration,
-    }
+        NativeAcquisitionError::PacketUnaligned { .. } => AcquisitionFailureKind::PacketUnaligned,
+        NativeAcquisitionError::ConversionExceededBatchLimit => {
+            AcquisitionFailureKind::ConversionExceededBatchLimit
+        }
+        NativeAcquisitionError::DecodedQueueOverflow { .. } => {
+            AcquisitionFailureKind::DecodedQueueOverflow
+        }
+        NativeAcquisitionError::Configuration(_) => AcquisitionFailureKind::Configuration,
+    };
+    DiagnosticCategory::from_wire(AcquisitionFailure::new(kind, "").category().as_str())
 }
 
 pub(super) struct CameraReadPipeline<'a> {
@@ -128,7 +134,7 @@ impl CameraReadPipeline<'_> {
         if batch
             .sensor_clock_us
             .saturating_sub(*self.last_diagnostic_clock_us)
-            >= 100_000
+            >= DIAGNOSTIC_INTERVAL_US
         {
             *self.last_diagnostic_clock_us = batch.sensor_clock_us;
             self.bus.request_diagnostics();

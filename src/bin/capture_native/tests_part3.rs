@@ -1090,18 +1090,24 @@ fn asynchronous_last_batch_failure_wakes_the_bridge_without_another_command() {
             )
         })
     };
-    let state = bus.state.lock().unwrap();
-    let (state, timeout) = bus
-        .changed
-        .wait_timeout_while(state, Duration::from_secs(5), |state| {
-            matches!(state.recording_failure, FailurePublication::None)
-        })
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut failure_packet = None;
+    while Instant::now() < deadline {
+        match bus.wait_next_timeout(Duration::from_millis(50)) {
+            Some(OutputItem::Packet(packet)) => {
+                if packet_envelope(&packet).payload_type() == wire::Payload::SessionError {
+                    failure_packet = Some(packet);
+                    break;
+                }
+            }
+            Some(OutputItem::Diagnostics(ticket)) => bus.complete_diagnostics(ticket),
+            None => {}
+        }
+    }
     assert!(
-        !timeout.timed_out(),
+        failure_packet.is_some(),
         "asynchronous writer failure must wake the idle bridge"
     );
-    drop(state);
     assert_eq!(
         stats.lock().unwrap().recording.phase(),
         wire::RecordingPhase::Failed

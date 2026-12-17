@@ -1,8 +1,7 @@
 use std::{
-    collections::VecDeque,
     io,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
     thread,
@@ -11,6 +10,12 @@ use std::{
 
 use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::configuration;
+use native_acquisition::{
+    FailureCategory, MonoTime, OutputBusCore, OutputFailure as CoreOutputFailure, OutputLimits,
+};
+pub(super) use native_acquisition::{
+    DiagnosticsCounters, DiagnosticsPriority, DiagnosticsTicket, OutputItem, QueueLifecycle,
+};
 use native_stream_types::{NativeDeviceInfo, NativePreviewFrame};
 use sha2::{Digest, Sha256};
 
@@ -21,215 +26,138 @@ use super::{
     unix_lifecycle,
 };
 
-pub(super) enum OutputItem {
-    Packet(Vec<u8>),
-    Diagnostics(DiagnosticsTicket),
+fn failure_category(category: &DiagnosticCategory) -> Option<FailureCategory> {
+    Some(match category {
+        DiagnosticCategory::CameraUnavailable => FailureCategory::CameraUnavailable,
+        DiagnosticCategory::CameraBusy => FailureCategory::CameraBusy,
+        DiagnosticCategory::CameraPermission => FailureCategory::CameraPermission,
+        DiagnosticCategory::CameraRead => FailureCategory::CameraRead,
+        DiagnosticCategory::CameraDecode => FailureCategory::CameraDecode,
+        DiagnosticCategory::CameraConfiguration => FailureCategory::CameraConfiguration,
+        DiagnosticCategory::CameraUnsupported => FailureCategory::CameraUnsupported,
+        DiagnosticCategory::CameraOpen => FailureCategory::CameraOpen,
+        DiagnosticCategory::CameraReopen => FailureCategory::CameraReopen,
+        DiagnosticCategory::RecordingStart => FailureCategory::RecordingStart,
+        DiagnosticCategory::RecordingStop => FailureCategory::RecordingStop,
+        DiagnosticCategory::RecordingSubmit => FailureCategory::RecordingSubmit,
+        DiagnosticCategory::RecordingFinish => FailureCategory::RecordingFinish,
+        DiagnosticCategory::RecordingOverflow => FailureCategory::RecordingOverflow,
+        DiagnosticCategory::RecordingAbort => FailureCategory::RecordingAbort,
+        DiagnosticCategory::RecordingRawFinalize => FailureCategory::RecordingRawFinalize,
+        DiagnosticCategory::RecordingDerivedOutput => FailureCategory::RecordingDerivedOutput,
+        DiagnosticCategory::RecordingDerivedStop => FailureCategory::RecordingDerivedStop,
+        DiagnosticCategory::Piezo => FailureCategory::Piezo,
+        DiagnosticCategory::PiezoReconnect => FailureCategory::PiezoReconnect,
+        DiagnosticCategory::PiezoSpool => FailureCategory::PiezoSpool,
+        DiagnosticCategory::PreviewInit => FailureCategory::PreviewInit,
+        DiagnosticCategory::PreviewSettings => FailureCategory::PreviewSettings,
+        DiagnosticCategory::PreviewUpdate => FailureCategory::PreviewUpdate,
+        DiagnosticCategory::PreviewFrame => FailureCategory::PreviewFrame,
+        DiagnosticCategory::Visualization => FailureCategory::Visualization,
+        DiagnosticCategory::HotPixel => FailureCategory::HotPixel,
+        DiagnosticCategory::HotPixelProfile => FailureCategory::HotPixelProfile,
+        DiagnosticCategory::ConfigurationUnavailable => FailureCategory::ConfigurationUnavailable,
+        DiagnosticCategory::ConfigurationStale => FailureCategory::ConfigurationStale,
+        DiagnosticCategory::ConfigurationSubmission => FailureCategory::ConfigurationSubmission,
+        DiagnosticCategory::ConfigurationOrphanCompletion => {
+            FailureCategory::ConfigurationOrphanCompletion
+        }
+        DiagnosticCategory::ConfigurationStaleCompletion => {
+            FailureCategory::ConfigurationStaleCompletion
+        }
+        DiagnosticCategory::ConfigurationState => FailureCategory::ConfigurationState,
+        DiagnosticCategory::UnsupportedControl => FailureCategory::UnsupportedControl,
+        DiagnosticCategory::Control => FailureCategory::Control,
+        DiagnosticCategory::Acquisition => FailureCategory::Acquisition,
+        DiagnosticCategory::NativeWorker => FailureCategory::NativeWorker,
+        DiagnosticCategory::Other(value) => FailureCategory::parse_wire(value)?,
+        _ => return None,
+    })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DiagnosticsPriority {
-    Coalesced,
-    Forced,
+fn failure_category_or_native_worker(category: &DiagnosticCategory) -> FailureCategory {
+    failure_category(category).unwrap_or(FailureCategory::NativeWorker)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct DiagnosticsCounters {
-    pub(super) requested: u64,
-    pub(super) published: u64,
-    pub(super) coalesced: u64,
-    pub(super) forced: u64,
+fn diagnostic_category(category: FailureCategory) -> DiagnosticCategory {
+    DiagnosticCategory::from_wire(category.as_str())
 }
 
-impl DiagnosticsCounters {
-    pub(super) fn render(&self) -> String {
-        format!(
-            "diagnostics_requested={} diagnostics_published={} diagnostics_coalesced={} diagnostics_forced={}",
-            self.requested, self.published, self.coalesced, self.forced
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct DiagnosticsTicket {
-    pub(super) generation: u64,
-    pub(super) forced: bool,
-}
-
-struct PendingDiagnostics {
-    forced: bool,
-    due_at: Instant,
-}
-
-#[derive(Default)]
-enum DiagnosticsSchedule {
-    #[default]
-    Idle,
-    Pending(PendingDiagnostics),
-    InFlight {
-        generation: u64,
-        pending: Option<PendingDiagnostics>,
-    },
-}
-
-#[derive(Default)]
-pub(super) struct DiagnosticsCoalescer {
-    schedule: DiagnosticsSchedule,
-    requested_generation: u64,
-    last_published: Option<Instant>,
-    counters: DiagnosticsCounters,
-}
-
-impl DiagnosticsCoalescer {
-    pub(super) fn request(&mut self, now: Instant, priority: DiagnosticsPriority) {
-        self.requested_generation = self.requested_generation.saturating_add(1);
-        self.counters.requested = self.counters.requested.saturating_add(1);
-        let forced = priority == DiagnosticsPriority::Forced;
-        match &mut self.schedule {
-            DiagnosticsSchedule::Idle => {
-                self.schedule = DiagnosticsSchedule::Pending(PendingDiagnostics {
-                    forced,
-                    due_at: if forced { now } else { self.open_at(now) },
-                });
-            }
-            DiagnosticsSchedule::Pending(pending) => {
-                self.counters.coalesced = self.counters.coalesced.saturating_add(1);
-                if forced {
-                    pending.forced = true;
-                    pending.due_at = now;
-                }
-            }
-            DiagnosticsSchedule::InFlight {
-                generation,
-                pending,
-            } => {
-                let generation = *generation;
-                match pending {
-                    Some(pending) => {
-                        self.counters.coalesced = self.counters.coalesced.saturating_add(1);
-                        if forced {
-                            pending.forced = true;
-                            pending.due_at = now;
-                        }
-                    }
-                    None => {
-                        self.schedule = DiagnosticsSchedule::InFlight {
-                            generation,
-                            pending: Some(PendingDiagnostics {
-                                forced,
-                                due_at: now,
-                            }),
-                        };
-                    }
-                }
-            }
+impl From<OutputFailure> for CoreOutputFailure {
+    fn from(failure: OutputFailure) -> Self {
+        match failure {
+            OutputFailure::Write { detail } => Self::Write { detail },
+            OutputFailure::Report {
+                category,
+                message,
+                reason,
+            } => Self::Report {
+                category: failure_category_or_native_worker(&category),
+                message,
+                reason,
+            },
         }
     }
+}
 
-    fn open_at(&self, now: Instant) -> Instant {
-        self.last_published.map_or(now, |previous| {
-            previous
-                .checked_add(super::DIAGNOSTICS_MIN_INTERVAL)
-                .unwrap_or(now)
-                .max(now)
-        })
+impl From<CoreOutputFailure> for OutputFailure {
+    fn from(failure: CoreOutputFailure) -> Self {
+        match failure {
+            CoreOutputFailure::Write { detail } => Self::Write { detail },
+            CoreOutputFailure::Report {
+                category,
+                message,
+                reason,
+            } => Self::Report {
+                category: diagnostic_category(category),
+                message,
+                reason,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) struct DiagnosticsCoalescer {
+    core: native_acquisition::DiagnosticsCoalescerCore,
+    origin: Instant,
+}
+
+#[cfg(test)]
+impl Default for DiagnosticsCoalescer {
+    fn default() -> Self {
+        Self {
+            core: native_acquisition::DiagnosticsCoalescerCore::new(),
+            origin: Instant::now(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl DiagnosticsCoalescer {
+    fn monotonic_at(&self, now: Instant) -> MonoTime {
+        let nanos = now
+            .checked_duration_since(self.origin)
+            .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        MonoTime::from_nanoseconds(nanos)
+    }
+
+    pub(super) fn request(&mut self, now: Instant, priority: DiagnosticsPriority) {
+        self.core.request(self.monotonic_at(now), priority);
     }
 
     pub(super) fn take(&mut self, now: Instant) -> Option<DiagnosticsTicket> {
-        let DiagnosticsSchedule::Pending(pending) = &self.schedule else {
-            return None;
-        };
-        if now < pending.due_at {
-            return None;
-        }
-        let ticket = DiagnosticsTicket {
-            generation: self.requested_generation,
-            forced: pending.forced,
-        };
-        self.schedule = DiagnosticsSchedule::InFlight {
-            generation: ticket.generation,
-            pending: None,
-        };
-        Some(ticket)
+        self.core.take(self.monotonic_at(now))
     }
 
     pub(super) fn complete(&mut self, now: Instant, ticket: DiagnosticsTicket) {
-        let DiagnosticsSchedule::InFlight {
-            generation,
-            pending,
-        } = std::mem::take(&mut self.schedule)
-        else {
-            return;
-        };
-        if generation != ticket.generation {
-            return;
-        }
-        self.counters.published = self.counters.published.saturating_add(1);
-        if ticket.forced {
-            self.counters.forced = self.counters.forced.saturating_add(1);
-        }
-        self.last_published = Some(now);
-        self.schedule = match pending {
-            Some(mut pending) => {
-                if !pending.forced {
-                    pending.due_at = self.open_at(now);
-                }
-                DiagnosticsSchedule::Pending(pending)
-            }
-            None => DiagnosticsSchedule::Idle,
-        };
-    }
-
-    fn next_deadline(&self, now: Instant) -> Option<Instant> {
-        let due_at = match &self.schedule {
-            DiagnosticsSchedule::Idle => None,
-            DiagnosticsSchedule::Pending(pending) => Some(pending.due_at),
-            DiagnosticsSchedule::InFlight { pending, .. } => {
-                pending.as_ref().map(|pending| pending.due_at)
-            }
-        }?;
-        (due_at > now).then_some(due_at)
-    }
-
-    pub(super) fn flush(&mut self, now: Instant) {
-        match &mut self.schedule {
-            DiagnosticsSchedule::Pending(pending) => pending.due_at = now,
-            DiagnosticsSchedule::InFlight {
-                pending: Some(pending),
-                ..
-            } => pending.due_at = now,
-            DiagnosticsSchedule::Idle | DiagnosticsSchedule::InFlight { pending: None, .. } => {}
-        }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.schedule = DiagnosticsSchedule::Idle;
+        self.core.complete(self.monotonic_at(now), ticket);
     }
 
     pub(super) fn counters(&self) -> DiagnosticsCounters {
-        self.counters
+        self.core.counters()
     }
-
-    #[cfg(test)]
-    pub(super) fn pending_forced(&self) -> bool {
-        match &self.schedule {
-            DiagnosticsSchedule::Pending(pending) => pending.forced,
-            DiagnosticsSchedule::InFlight {
-                pending: Some(pending),
-                ..
-            } => pending.forced,
-            DiagnosticsSchedule::Idle | DiagnosticsSchedule::InFlight { pending: None, .. } => {
-                false
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-pub(super) enum FailurePublication {
-    #[default]
-    None,
-    Pending(Vec<u8>),
-    Reported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -259,36 +187,64 @@ impl OutputFailure {
     }
 }
 
-#[derive(Default)]
-pub(super) struct OutputState {
-    pub(super) critical: VecDeque<Vec<u8>>,
-    pub(super) recording_failure: FailurePublication,
-    diagnostics: DiagnosticsCoalescer,
-    pub(super) frame: Option<Vec<u8>>,
-    piezo: Option<Vec<u8>>,
-    terminal: Option<Vec<u8>>,
-    output_failure: Option<OutputFailure>,
-    drain_deadline: Option<Instant>,
-    lifecycle: QueueLifecycle,
+pub(super) struct OutputBusState {
+    core: OutputBusCore,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum QueueLifecycle {
-    #[default]
-    Open,
-    Closed,
-}
-
-#[derive(Default)]
 pub(super) struct OutputBus {
-    pub(super) state: Mutex<OutputState>,
+    pub(super) state: Mutex<OutputBusState>,
     pub(super) changed: Condvar,
     wake: Mutex<Option<super::SessionWake>>,
     session_generation: AtomicU64,
     diagnostic_sequence: AtomicU64,
+    origin: Instant,
+}
+
+impl Default for OutputBus {
+    fn default() -> Self {
+        let limits = OutputLimits {
+            control_limit: super::OUTPUT_CONTROL_LIMIT,
+            diagnostics_min_interval: super::DIAGNOSTICS_MIN_INTERVAL,
+            cleanup_budget: super::native_cleanup_owner::CLEANUP_BUDGET,
+        };
+        Self {
+            state: Mutex::new(OutputBusState {
+                core: OutputBusCore::new(limits),
+            }),
+            changed: Condvar::new(),
+            wake: Mutex::new(None),
+            session_generation: AtomicU64::new(0),
+            diagnostic_sequence: AtomicU64::new(0),
+            origin: Instant::now(),
+        }
+    }
 }
 
 impl OutputBus {
+    fn lock_state(&self) -> MutexGuard<'_, OutputBusState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn monotonic_at(&self, now: Instant) -> MonoTime {
+        let nanos = now
+            .checked_duration_since(self.origin)
+            .map(|duration| u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        MonoTime::from_nanoseconds(nanos)
+    }
+
+    fn monotonic_now(&self) -> MonoTime {
+        self.monotonic_at(Instant::now())
+    }
+
+    fn instant_at(&self, time: MonoTime) -> Instant {
+        self.origin
+            .checked_add(Duration::from_nanos(time.nanoseconds()))
+            .unwrap_or(self.origin)
+    }
+
     pub(super) fn set_wake(&self, wake: super::SessionWake) {
         *self
             .wake
@@ -319,23 +275,20 @@ impl OutputBus {
     }
 
     pub(super) fn fail_output(&self, failure: OutputFailure) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.output_failure.get_or_insert(failure);
-        state.lifecycle = QueueLifecycle::Closed;
+        {
+            let mut state = self.lock_state();
+            state.core.fail_output(failure.into());
+        }
         self.changed.notify_all();
-        drop(state);
         self.wake_session();
     }
 
     pub(super) fn output_failure(&self) -> Option<OutputFailure> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .output_failure
-            .clone()
+        self.lock_state()
+            .core
+            .output_failure()
+            .cloned()
+            .map(OutputFailure::from)
     }
 
     pub(super) fn output_error(&self) -> Option<String> {
@@ -343,18 +296,18 @@ impl OutputBus {
     }
 
     fn write_deadline(&self, initial: Instant) -> Instant {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain_deadline
-            .map_or(initial, |deadline| initial.min(deadline))
+        let state = self.lock_state();
+        let initial_mono = self.monotonic_at(initial);
+        let deadline = state.core.write_deadline(initial_mono);
+        if deadline == initial_mono {
+            initial
+        } else {
+            self.instant_at(deadline)
+        }
     }
 
     pub(super) fn clear_frame(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .frame = None;
+        self.lock_state().core.clear_frame();
     }
 
     pub(super) fn publish_recording_failure(
@@ -362,57 +315,45 @@ impl OutputBus {
         category: DiagnosticCategory,
         message: &str,
     ) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return Err("worker output is closed".into());
-        }
-        if matches!(state.recording_failure, FailurePublication::None) {
-            let bounded = message.chars().take(512).collect::<String>();
-            let packet = error_packet(category, &bounded)?;
-            state.recording_failure = FailurePublication::Pending(packet);
-            state
-                .diagnostics
-                .request(Instant::now(), DiagnosticsPriority::Forced);
+        let now = self.monotonic_now();
+        let (result, changed) = {
+            let mut state = self.lock_state();
+            let requested_before = state.core.diagnostics_counters().requested;
+            let result = state.core.publish_recording_failure(
+                failure_category_or_native_worker(&category),
+                message,
+                now,
+            );
+            let changed = state.core.diagnostics_counters().requested != requested_before;
+            (result, changed)
+        };
+        if result.is_ok() && changed {
             self.changed.notify_one();
         }
-        Ok(())
+        result.map_err(|error| error.to_string())
     }
 
     pub(super) fn publish_critical(&self, packet: Vec<u8>) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return Err("worker output is closed".into());
+        let result = { self.lock_state().core.publish_critical(packet) };
+        match result {
+            Ok(()) => {
+                self.changed.notify_one();
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
         }
-        if state.critical.len() >= super::OUTPUT_CONTROL_LIMIT {
-            return Err("worker output control queue is full".into());
-        }
-        state.critical.push_back(packet);
-        self.changed.notify_one();
-        Ok(())
     }
 
     pub(super) fn publish_terminal(&self, packet: Vec<u8>) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return Err("worker output is closed".into());
+        let now = self.monotonic_now();
+        let result = { self.lock_state().core.publish_terminal(packet, now) };
+        match result {
+            Ok(()) => {
+                self.changed.notify_all();
+                Ok(())
+            }
+            Err(error) => Err(error.to_string()),
         }
-        state.frame = None;
-        state.piezo = None;
-        state.diagnostics.clear();
-        state.terminal = Some(packet);
-        state.lifecycle = QueueLifecycle::Closed;
-        state.drain_deadline = Some(Instant::now() + super::native_cleanup_owner::CLEANUP_BUDGET);
-        self.changed.notify_all();
-        Ok(())
     }
 
     pub(super) fn request_diagnostics(&self) {
@@ -424,117 +365,78 @@ impl OutputBus {
     }
 
     fn request_diagnostics_with(&self, priority: DiagnosticsPriority) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return;
+        let now = self.monotonic_now();
+        {
+            let mut state = self.lock_state();
+            if state.core.lifecycle() == QueueLifecycle::Closed {
+                return;
+            }
+            match priority {
+                DiagnosticsPriority::Coalesced => state.core.request_diagnostics(now),
+                DiagnosticsPriority::Forced => state.core.force_diagnostics(now),
+            }
         }
-        state.diagnostics.request(Instant::now(), priority);
         self.changed.notify_one();
     }
 
     pub(super) fn complete_diagnostics(&self, ticket: DiagnosticsTicket) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.diagnostics.complete(Instant::now(), ticket);
+        let now = self.monotonic_now();
+        self.lock_state().core.complete_diagnostics(now, ticket);
     }
 
     pub(super) fn diagnostics_counters(&self) -> DiagnosticsCounters {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .diagnostics
-            .counters()
-    }
-
-    #[cfg(test)]
-    pub(super) fn diagnostics_pending_forced(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .diagnostics
-            .pending_forced()
+        self.lock_state().core.diagnostics_counters()
     }
 
     pub(super) fn publish_frame(&self, packet: Vec<u8>) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return false;
-        }
-        let replaced = state.frame.replace(packet).is_some();
+        let replaced = {
+            let mut state = self.lock_state();
+            if state.core.lifecycle() == QueueLifecycle::Closed {
+                return false;
+            }
+            state.core.publish_frame(packet)
+        };
         self.changed.notify_one();
         replaced
     }
 
     pub(super) fn publish_piezo(&self, packet: Vec<u8>) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.lifecycle == QueueLifecycle::Closed {
-            return false;
-        }
-        let replaced = state.piezo.replace(packet).is_some();
+        let replaced = {
+            let mut state = self.lock_state();
+            if state.core.lifecycle() == QueueLifecycle::Closed {
+                return false;
+            }
+            state.core.publish_piezo(packet)
+        };
         self.changed.notify_one();
         replaced
     }
 
     pub(super) fn close(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.lifecycle = QueueLifecycle::Closed;
-        state
-            .drain_deadline
-            .get_or_insert_with(|| Instant::now() + super::native_cleanup_owner::CLEANUP_BUDGET);
+        let now = self.monotonic_now();
+        {
+            let mut state = self.lock_state();
+            state.core.close(now);
+        }
         self.changed.notify_all();
     }
 
     pub(super) fn wait_next(&self) -> Option<OutputItem> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock_state();
         loop {
-            if let FailurePublication::Pending(packet) = &state.recording_failure {
-                let packet = packet.clone();
-                state.recording_failure = FailurePublication::Reported;
-                return Some(OutputItem::Packet(packet));
+            let now = self.monotonic_now();
+            if let Some(item) = state.core.next_item(now) {
+                return Some(item);
             }
-            if let Some(packet) = state.critical.pop_front() {
-                return Some(OutputItem::Packet(packet));
-            }
-            if let Some(packet) = state.terminal.take() {
-                return Some(OutputItem::Packet(packet));
-            }
-            if let Some(packet) = state.frame.take() {
-                return Some(OutputItem::Packet(packet));
-            }
-            if let Some(packet) = state.piezo.take() {
-                return Some(OutputItem::Packet(packet));
-            }
-            let now = Instant::now();
-            if state.lifecycle == QueueLifecycle::Closed {
-                state.diagnostics.flush(now);
-            }
-            if let Some(ticket) = state.diagnostics.take(now) {
-                return Some(OutputItem::Diagnostics(ticket));
-            }
-            if state.lifecycle == QueueLifecycle::Closed {
+            if state.core.lifecycle() == QueueLifecycle::Closed {
                 return None;
             }
-            let deadline = state.diagnostics.next_deadline(now);
+            let deadline = state.core.next_deadline(now);
             state = match deadline {
                 Some(deadline) => {
-                    let timeout = deadline.saturating_duration_since(now);
+                    let timeout = self
+                        .instant_at(deadline)
+                        .saturating_duration_since(Instant::now());
                     self.changed
                         .wait_timeout(state, timeout)
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -545,6 +447,72 @@ impl OutputBus {
                     .wait(state)
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
             };
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_next_timeout(&self, timeout: Duration) -> Option<OutputItem> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock_state();
+        loop {
+            let now_instant = Instant::now();
+            let now = self.monotonic_at(now_instant);
+            if let Some(item) = state.core.next_item(now) {
+                return Some(item);
+            }
+            if state.core.lifecycle() == QueueLifecycle::Closed {
+                return None;
+            }
+            if now_instant >= deadline {
+                return None;
+            }
+            let mut wake_at = deadline;
+            if let Some(deadline) = state.core.next_deadline(now) {
+                let diagnostic_deadline = self.instant_at(deadline);
+                if diagnostic_deadline < wake_at {
+                    wake_at = diagnostic_deadline;
+                }
+            }
+            let remaining = wake_at.saturating_duration_since(now_instant);
+            let (next_state, _) = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next_state;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lifecycle(&self) -> QueueLifecycle {
+        self.lock_state().core.lifecycle()
+    }
+
+    pub(super) fn publish_error(&self, category: DiagnosticCategory, message: &str) {
+        let bounded = message.chars().take(512).collect::<String>();
+        let Some(core_category) = failure_category(&category) else {
+            match error_packet(category.clone(), &bounded)
+                .and_then(|packet| self.publish_critical(packet))
+            {
+                Ok(()) => self.force_diagnostics(),
+                Err(reason) => latch_report_failure(self, category, &bounded, reason),
+            }
+            return;
+        };
+        let now = self.monotonic_now();
+        let (failed, diagnostics_changed) = {
+            let mut state = self.lock_state();
+            let requested_before = state.core.diagnostics_counters().requested;
+            state.core.publish_error(core_category, &bounded, now);
+            let failed = state.core.output_failure().is_some();
+            let diagnostics_changed =
+                state.core.diagnostics_counters().requested != requested_before;
+            (failed, diagnostics_changed)
+        };
+        if failed {
+            self.changed.notify_all();
+            self.wake_session();
+        } else if diagnostics_changed {
+            self.changed.notify_one();
         }
     }
 }
@@ -630,11 +598,7 @@ fn latch_report_failure(
 }
 
 pub(super) fn publish_error(bus: &OutputBus, category: DiagnosticCategory, message: &str) {
-    let bounded = message.chars().take(512).collect::<String>();
-    match error_packet(category.clone(), &bounded).and_then(|packet| bus.publish_critical(packet)) {
-        Ok(()) => bus.force_diagnostics(),
-        Err(reason) => latch_report_failure(bus, category, &bounded, reason),
-    }
+    bus.publish_error(category, message);
 }
 
 pub(super) fn publish_configuration_state(
@@ -877,13 +841,7 @@ mod tests {
         let error = bus.output_error().expect("operator-visible output error");
         assert!(error.contains("recording_stop"), "{error}");
         assert!(error.contains("stop failed"), "{error}");
-        assert_eq!(
-            bus.state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .lifecycle,
-            QueueLifecycle::Closed
-        );
+        assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
         assert!(bus.publish_critical(vec![1, 2, 3, 4, 5, 6, 7, 8]).is_err());
     }
 
@@ -907,13 +865,7 @@ mod tests {
             }
             other => panic!("unexpected output failure {other:?}"),
         }
-        assert_eq!(
-            bus.state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .lifecycle,
-            QueueLifecycle::Closed
-        );
+        assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
         publish_error(&bus, DiagnosticCategory::RecordingStop, "later failure");
         assert_eq!(bus.output_failure(), Some(failure));
     }
@@ -934,12 +886,26 @@ mod tests {
         );
         let error = bus.output_error().expect("operator-visible output error");
         assert!(error.contains("broken pipe"), "{error}");
-        assert_eq!(
-            bus.state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .lifecycle,
-            QueueLifecycle::Closed
-        );
+        assert_eq!(bus.lifecycle(), QueueLifecycle::Closed);
+    }
+
+    #[test]
+    fn output_bus_adapter_wakes_waiters_and_preserves_ordering() {
+        let bus = OutputBus::default();
+        bus.publish_critical(vec![1]);
+        bus.publish_frame(vec![2]);
+        bus.publish_piezo(vec![3]);
+        assert!(matches!(
+            bus.wait_next_timeout(Duration::ZERO),
+            Some(OutputItem::Packet(packet)) if packet == vec![1]
+        ));
+        assert!(matches!(
+            bus.wait_next_timeout(Duration::ZERO),
+            Some(OutputItem::Packet(packet)) if packet == vec![2]
+        ));
+        assert!(matches!(
+            bus.wait_next_timeout(Duration::ZERO),
+            Some(OutputItem::Packet(packet)) if packet == vec![3]
+        ));
     }
 }

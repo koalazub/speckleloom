@@ -337,7 +337,7 @@ fn display_acknowledgement_waits_for_actual_preview_settings_application() {
         CameraConfigurationState::Available(native_configuration::pending_state(requested, &previous));
     reconcile_display_call(&mut pending, &mut current, &stats, &bus).unwrap();
     assert!(pending.is_pending());
-    assert!(bus.state.lock().unwrap().critical.is_empty());
+    assert!(bus.wait_next_timeout(Duration::ZERO).is_none());
     let worker = {
         let input = Arc::clone(&input);
         let stats = Arc::clone(&stats);

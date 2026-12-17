@@ -8,7 +8,6 @@ use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{configuration, wire};
 use native_camera::{NativeCamera, NativeCameraRead};
 use native_piezo::{PiezoBatch, PiezoReader};
-use native_preview::LatestSlot;
 use native_stream_types::{NativeDeviceInfo, SensorGeometry};
 
 use super::{
@@ -25,7 +24,9 @@ use super::{
         OutputBus, device_capabilities_packet, publish_configuration_state, publish_error,
         ready_packet, transport_summary_text,
     },
-    preview::{PreviewInput, PreviewSettings, preview_worker, update_preview_slot},
+    preview::{
+        LatestSlot, PreviewInput, PreviewSettings, preview_worker, update_preview_slot,
+    },
     raw_recording::RawAbort,
     raw_recording::native_raw_admission_message,
     recorder_queue::{RecorderInput, RecorderQueue},

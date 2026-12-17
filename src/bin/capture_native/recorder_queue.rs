@@ -4,30 +4,17 @@ use std::{
     sync::{Condvar, Mutex},
 };
 
+use native_acquisition::AdmissionFailure as CoreAdmissionFailure;
 use native_camera::NativeRawRecordingEpoch;
-use native_stream_types::{
-    MAX_NATIVE_RECORDING_BYTES, NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration,
-    PiezoBatch,
+use native_stream_types::{NativeBatch, NativeDeviceInfo, NativeRecordingConfiguration, PiezoBatch};
+
+pub(super) use native_acquisition::{
+    RAW_PIEZO_PENDING_BYTES_LIMIT, RECORDER_ERROR_BYTES_LIMIT, RECORDER_QUEUE_CAPACITY,
+    RECORDER_QUEUE_CONTROL_LIMIT, RECORDER_QUEUE_FAILURE_RESERVE,
+    RECORDER_QUEUE_FIXED_RESERVE_BYTES, RECORDER_START_CONFIGURATION_BYTES_LIMIT,
+    RECORDING_BATCH_HANDOFF_OVERHEAD, RECORDING_PENDING_BYTES_LIMIT,
 };
-
 use super::output::QueueLifecycle;
-
-pub(super) const RECORDING_PENDING_BYTES_LIMIT: usize = MAX_NATIVE_RECORDING_BYTES / 4;
-pub(super) const RAW_PIEZO_PENDING_BYTES_LIMIT: usize = RECORDING_PENDING_BYTES_LIMIT / 8;
-pub(super) const RECORDER_START_CONFIGURATION_BYTES_LIMIT: usize = MAX_NATIVE_RECORDING_BYTES / 4;
-pub(super) const RECORDER_QUEUE_CONTROL_LIMIT: usize = 64;
-pub(super) const RECORDER_QUEUE_FAILURE_RESERVE: usize = 3;
-pub(super) const RECORDING_BATCH_HANDOFF_OVERHEAD: usize =
-    2 * std::mem::size_of::<RecorderInput>() + 2 * std::mem::size_of::<usize>();
-pub(super) const RECORDER_ERROR_BYTES_LIMIT: usize = 1024;
-pub(super) const RECORDER_QUEUE_CAPACITY: usize = RECORDING_PENDING_BYTES_LIMIT
-    / (std::mem::size_of::<NativeBatch>() + RECORDING_BATCH_HANDOFF_OVERHEAD)
-    + RECORDER_QUEUE_CONTROL_LIMIT
-    + RECORDER_QUEUE_FAILURE_RESERVE
-    + 1;
-pub(super) const RECORDER_QUEUE_FIXED_RESERVE_BYTES: usize = std::mem::size_of::<RecorderQueue>()
-    + (RECORDER_QUEUE_CONTROL_LIMIT + RECORDER_QUEUE_FAILURE_RESERVE + 4)
-        * RECORDER_ERROR_BYTES_LIMIT;
 
 pub(super) enum RecorderInput {
     Start(PathBuf, NativeRecordingConfiguration),
@@ -49,61 +36,57 @@ pub(super) enum RecorderItem {
     WriterStatus,
 }
 
-#[derive(Clone, Debug)]
-pub(super) enum AdmissionFailure {
-    None,
-    Pending(String),
-    Reported(String),
+pub(super) type AdmissionFailure = CoreAdmissionFailure;
+
+fn admission_message(failure: &AdmissionFailure) -> Option<&str> {
+    match failure {
+        AdmissionFailure::None => None,
+        AdmissionFailure::Pending(message) | AdmissionFailure::Reported(message) => Some(message),
+    }
 }
 
-impl AdmissionFailure {
-    fn message(&self) -> Option<&str> {
-        match self {
-            Self::None => None,
-            Self::Pending(message) | Self::Reported(message) => Some(message),
+fn admission_report(failure: &mut AdmissionFailure, error: String) -> (String, bool) {
+    match failure {
+        AdmissionFailure::None => {
+            let message = bounded_recording_error(error);
+            *failure = AdmissionFailure::Reported(message.clone());
+            (message, true)
         }
-    }
-
-    fn report(&mut self, error: String) -> (String, bool) {
-        match self {
-            Self::None => {
-                let message = bounded_recording_error(error);
-                *self = Self::Reported(message.clone());
-                (message, true)
-            }
-            Self::Pending(message) => {
-                let message = message.clone();
-                *self = Self::Reported(message.clone());
-                (message, true)
-            }
-            Self::Reported(message) => (message.clone(), false),
+        AdmissionFailure::Pending(message) => {
+            let message = message.clone();
+            *failure = AdmissionFailure::Reported(message.clone());
+            (message, true)
         }
+        AdmissionFailure::Reported(message) => (message.clone(), false),
     }
+}
 
-    fn take_unreported(&mut self) -> Option<String> {
-        match self {
-            Self::Pending(message) => {
-                let message = message.clone();
-                *self = Self::Reported(message.clone());
-                Some(message)
-            }
-            Self::None | Self::Reported(_) => None,
+fn admission_take_unreported(failure: &mut AdmissionFailure) -> Option<String> {
+    match failure {
+        AdmissionFailure::Pending(message) => {
+            let message = message.clone();
+            *failure = AdmissionFailure::Reported(message.clone());
+            Some(message)
         }
+        AdmissionFailure::None | AdmissionFailure::Reported(_) => None,
     }
+}
 
-    fn ensure(&mut self, error: String) -> String {
-        match self {
-            Self::None => {
-                let message = bounded_recording_error(error);
-                *self = Self::Pending(message.clone());
-                message
-            }
-            Self::Pending(message) | Self::Reported(message) => message.clone(),
+fn admission_ensure(failure: &mut AdmissionFailure, error: String) -> String {
+    match failure {
+        AdmissionFailure::None => {
+            let message = bounded_recording_error(error);
+            *failure = AdmissionFailure::Pending(message.clone());
+            message
+        }
+        AdmissionFailure::Pending(message) | AdmissionFailure::Reported(message) => {
+            message.clone()
         }
     }
 }
 
 pub(super) struct RecorderQueueState {
+    pub(super) core: native_acquisition::RecordingQueueCore,
     pub(super) items: VecDeque<RecorderInput>,
     pub(super) queued_bytes: usize,
     pub(super) raw_piezo_queued_bytes: usize,
@@ -111,7 +94,6 @@ pub(super) struct RecorderQueueState {
     pub(super) recording_start_reserved: bool,
     pub(super) pending_control_operations: usize,
     pub(super) admission_failure: AdmissionFailure,
-    pub(super) raw_fatal_failure: Option<String>,
     writer_status_pending: bool,
     pub(super) lifecycle: QueueLifecycle,
 }
@@ -123,8 +105,13 @@ pub(super) struct RecorderQueue {
 
 impl RecorderQueue {
     pub(super) fn new() -> Self {
+        let limits = native_acquisition::RecordingQueueLimits {
+            max_items: 0,
+            ..native_acquisition::RecordingQueueLimits::default_limits()
+        };
         Self {
             state: Mutex::new(RecorderQueueState {
+                core: native_acquisition::RecordingQueueCore::with_limits(limits),
                 items: VecDeque::with_capacity(RECORDER_QUEUE_CAPACITY),
                 queued_bytes: 0,
                 raw_piezo_queued_bytes: 0,
@@ -132,7 +119,6 @@ impl RecorderQueue {
                 recording_start_reserved: false,
                 pending_control_operations: 0,
                 admission_failure: AdmissionFailure::None,
-                raw_fatal_failure: None,
                 writer_status_pending: false,
                 lifecycle: QueueLifecycle::Open,
             }),
@@ -145,17 +131,15 @@ impl RecorderQueue {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.raw_fatal_failure.is_none() {
-            state.raw_fatal_failure = Some(bounded_recording_error(message));
-        }
+        state.core.request_raw_fatal_failure(message);
     }
 
     pub(super) fn take_raw_fatal_failure(&self) -> Option<String> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .raw_fatal_failure
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.core.take_raw_fatal_failure()
     }
 
     pub(super) fn push_control(&self, input: RecorderInput) -> Result<(), String> {
@@ -174,7 +158,7 @@ impl RecorderQueue {
             return Err("recording queue is closed".into());
         }
         if matches!(&input, RecorderInput::Start(..))
-            && let Some(error) = state.admission_failure.message()
+            && let Some(error) = admission_message(&state.admission_failure)
         {
             return Err(format!(
                 "recording start rejected after queue failure: {error}"
@@ -189,19 +173,18 @@ impl RecorderQueue {
             }
             _ => 0,
         };
+        let limits = state.core.limits();
         if configuration_bytes
-            > RECORDER_START_CONFIGURATION_BYTES_LIMIT
+            > limits
+                .start_configuration_bytes
                 .saturating_sub(state.queued_configuration_bytes)
         {
             return Err("recording start snapshots exceed the bounded queue budget".into());
         }
-        let terminal_after_failure = state.admission_failure.message().is_some()
+        let terminal_after_failure = admission_message(&state.admission_failure).is_some()
             && matches!(&input, RecorderInput::Stop | RecorderInput::Shutdown)
-            && state.pending_control_operations
-                < RECORDER_QUEUE_CONTROL_LIMIT + RECORDER_QUEUE_FAILURE_RESERVE;
-        if state.pending_control_operations >= RECORDER_QUEUE_CONTROL_LIMIT
-            && !terminal_after_failure
-        {
+            && state.pending_control_operations < limits.control_limit + limits.failure_reserve;
+        if state.pending_control_operations >= limits.control_limit && !terminal_after_failure {
             return Err("recording control queue is full".into());
         }
         if matches!(
@@ -232,15 +215,16 @@ impl RecorderQueue {
         if state.lifecycle == QueueLifecycle::Closed {
             return Err("recording queue is closed".into());
         }
-        if let Some(error) = state.admission_failure.message() {
+        if let Some(error) = admission_message(&state.admission_failure) {
             return Err(error.to_owned());
         }
-        if bytes > RECORDING_PENDING_BYTES_LIMIT
-            || state.queued_bytes.saturating_add(bytes) > RECORDING_PENDING_BYTES_LIMIT
+        let limits = state.core.limits();
+        if bytes > limits.pending_bytes
+            || state.queued_bytes.saturating_add(bytes) > limits.pending_bytes
         {
             let error = format!(
                 "lossless recording pending data exceeded its {}-byte budget",
-                RECORDING_PENDING_BYTES_LIMIT
+                limits.pending_bytes
             );
             state.admission_failure = AdmissionFailure::Pending(error.clone());
             state.items.push_back(RecorderInput::Abort(error.clone()));
@@ -283,11 +267,13 @@ impl RecorderQueue {
         if state.lifecycle == QueueLifecycle::Closed {
             return Err("recording queue is closed".into());
         }
-        if bytes > RAW_PIEZO_PENDING_BYTES_LIMIT
-            || state.raw_piezo_queued_bytes.saturating_add(bytes) > RAW_PIEZO_PENDING_BYTES_LIMIT
+        let limits = state.core.limits();
+        if bytes > limits.raw_piezo_bytes
+            || state.raw_piezo_queued_bytes.saturating_add(bytes) > limits.raw_piezo_bytes
         {
             return Err(format!(
-                "raw piezo spool pending data exceeded its {RAW_PIEZO_PENDING_BYTES_LIMIT}-byte budget"
+                "raw piezo spool pending data exceeded its {}-byte budget",
+                limits.raw_piezo_bytes
             ));
         }
         state.raw_piezo_queued_bytes = state.raw_piezo_queued_bytes.saturating_add(bytes);
@@ -313,8 +299,10 @@ impl RecorderQueue {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        RECORDING_PENDING_BYTES_LIMIT
-            .saturating_add(RAW_PIEZO_PENDING_BYTES_LIMIT)
+        let limits = state.core.limits();
+        limits
+            .pending_bytes
+            .saturating_add(limits.raw_piezo_bytes)
             .saturating_add(state.queued_configuration_bytes)
             .saturating_add(
                 state
@@ -393,26 +381,25 @@ impl RecorderQueue {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let result = state.admission_failure.report(error);
+        let result = admission_report(&mut state.admission_failure, error);
         self.changed.notify_all();
         result
     }
 
     pub(super) fn take_unreported_failure(&self) -> Option<String> {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .admission_failure
-            .take_unreported()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        admission_take_unreported(&mut state.admission_failure)
     }
 
     pub(super) fn admission_failure(&self) -> Option<String> {
-        self.state
+        let state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .admission_failure
-            .message()
-            .map(str::to_owned)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        admission_message(&state.admission_failure).map(str::to_owned)
     }
 
     #[cfg(test)]
@@ -434,7 +421,9 @@ impl RecorderQueue {
             return;
         }
         let terminal = match error {
-            Some(error) => RecorderInput::Abort(state.admission_failure.ensure(error)),
+            Some(error) => {
+                RecorderInput::Abort(admission_ensure(&mut state.admission_failure, error))
+            }
             None => RecorderInput::Shutdown,
         };
         state.items.push_back(terminal);
@@ -468,45 +457,15 @@ impl RecorderQueue {
 }
 
 pub(super) fn bounded_recording_error(error: String) -> String {
-    let mut length = error.len().min(RECORDER_ERROR_BYTES_LIMIT);
-    while !error.is_char_boundary(length) {
-        length -= 1;
-    }
-    error[..length].to_owned()
+    native_acquisition::bounded_recording_error(error)
 }
 
 pub(super) fn recorder_start_retained_bytes(
     path: &PathBuf,
     configuration: &NativeRecordingConfiguration,
 ) -> usize {
-    std::mem::size_of::<NativeRecordingConfiguration>()
-        .saturating_add(path.capacity())
-        .saturating_add(
-            configuration
-                .attachments
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(String, String, Vec<u8>)>()),
-        )
-        .saturating_add(
-            configuration
-                .metadata
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(String, String)>()),
-        )
-        .saturating_add(
-            configuration
-                .attachments
-                .iter()
-                .fold(0usize, |bytes, item| {
-                    bytes
-                        .saturating_add(item.0.capacity())
-                        .saturating_add(item.1.capacity())
-                        .saturating_add(item.2.capacity())
-                }),
-        )
-        .saturating_add(configuration.metadata.iter().fold(0usize, |bytes, item| {
-            bytes
-                .saturating_add(item.0.capacity())
-                .saturating_add(item.1.capacity())
-        }))
+    native_acquisition::recorder_start_retained_bytes(
+        path.to_string_lossy().as_ref(),
+        configuration,
+    )
 }

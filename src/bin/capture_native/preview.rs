@@ -1,11 +1,13 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
 use crate::diagnostic_category::DiagnosticCategory;
-use native_acquisition::{DisplayCadenceCore, MonoTime};
-use native_preview::{LatestSlot, NativePreview, PreviewFrameBuffer, RetainedBytes};
+use native_acquisition::{
+    DisplayCadenceCore, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, ReplaceLatestSlot, SlotError,
+};
+use native_preview::{LatestSlotCounters, NativePreview, PreviewFrameBuffer};
 use native_stream_types::{NativeBatch, SensorGeometry};
 
 use super::{
@@ -71,13 +73,122 @@ pub(super) struct PreviewInput {
     pub(super) settings: PreviewSettings,
 }
 
-impl RetainedBytes for PreviewInput {
+impl native_acquisition::RetainedBytes for PreviewInput {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>().saturating_add(
             self.batch
                 .as_ref()
                 .map_or(0, |batch| batch.retained_bytes()),
         )
+    }
+}
+
+struct SlotState<T: native_acquisition::RetainedBytes> {
+    slot: ReplaceLatestSlot<T>,
+    waiting_consumers: usize,
+}
+
+pub(super) struct LatestSlot<T: native_acquisition::RetainedBytes> {
+    state: Mutex<SlotState<T>>,
+    changed: Condvar,
+}
+
+impl<T: native_acquisition::RetainedBytes> Default for LatestSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: native_acquisition::RetainedBytes> LatestSlot<T> {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState {
+                slot: ReplaceLatestSlot::new(PREVIEW_SLOT_BYTES_LIMIT),
+                waiting_consumers: 0,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, SlotState<T>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn publish(&self, item: T) -> Result<Option<T>, SlotError> {
+        let mut state = self.lock_state();
+        let result = state.slot.publish(item);
+        if result.is_ok() {
+            self.changed.notify_one();
+        }
+        result
+    }
+
+    #[cfg(test)]
+    pub(super) fn take(&self) -> Option<T> {
+        let item = self.lock_state().slot.take();
+        if item.is_some() {
+            self.changed.notify_all();
+        }
+        item
+    }
+
+    pub(super) fn wait_take(&self) -> Option<T> {
+        let mut state = self.lock_state();
+        state.waiting_consumers = state.waiting_consumers.saturating_add(1);
+        self.changed.notify_all();
+        loop {
+            if let Some(item) = state.slot.take() {
+                state.waiting_consumers = state.waiting_consumers.saturating_sub(1);
+                self.changed.notify_all();
+                return Some(item);
+            }
+            if state.slot.is_closed() {
+                state.waiting_consumers = state.waiting_consumers.saturating_sub(1);
+                self.changed.notify_all();
+                return None;
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    pub(super) fn wait_take_timeout(&self, timeout: Duration) -> Option<T> {
+        let mut state = self.lock_state();
+        state.waiting_consumers = state.waiting_consumers.saturating_add(1);
+        self.changed.notify_all();
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                !state.slot.has_pending() && !state.slot.is_closed()
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.waiting_consumers = state.waiting_consumers.saturating_sub(1);
+        let item = state.slot.take();
+        self.changed.notify_all();
+        item
+    }
+
+    pub(super) fn close(&self) {
+        self.lock_state().slot.close();
+        self.changed.notify_all();
+    }
+
+    pub(super) fn counters(&self) -> LatestSlotCounters {
+        let state = self.lock_state();
+        let counters = state.slot.counters();
+        LatestSlotCounters {
+            publications: counters.publications,
+            replacements: counters.replacements,
+            takes: counters.takes,
+            pending_items: counters.pending_items,
+            pending_bytes: counters.pending_bytes,
+            waiting_consumers: state.waiting_consumers,
+            closed: counters.closed,
+        }
     }
 }
 
