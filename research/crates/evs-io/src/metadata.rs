@@ -238,7 +238,10 @@ pub(crate) fn recording_context_metadata(
         .map_err(|error| TrialIoError::InvalidMeta(error.to_string()))
 }
 
-pub(crate) fn device_attachment_payload(meta: &TrialMeta, geometry: SensorGeometry) -> Vec<u8> {
+pub(crate) fn device_attachment_payload(
+    meta: &TrialMeta,
+    geometry: SensorGeometry,
+) -> Result<Vec<u8>, TrialIoError> {
     let sensor = meta.sensor.as_ref();
     let name = sensor
         .and_then(|sensor| sensor.name.clone())
@@ -258,12 +261,18 @@ pub(crate) fn device_attachment_payload(meta: &TrialMeta, geometry: SensorGeomet
         height: u32::from(geometry.height),
         error: None,
     };
-    let ready = encode_session_ready(source, Some(&descriptor), 0).expect("device attachment");
-    ready
+    Ok(encode_session_ready(source, Some(&descriptor), 0)?)
 }
 
-pub(crate) fn completion_attachment_payload(events_total: u64, elapsed_seconds: f64) -> Vec<u8> {
-    encode_session_finished(events_total, elapsed_seconds, None).expect("completion attachment")
+pub(crate) fn completion_attachment_payload(
+    events_total: u64,
+    elapsed_seconds: f64,
+) -> Result<Vec<u8>, TrialIoError> {
+    Ok(encode_session_finished(
+        events_total,
+        elapsed_seconds,
+        None,
+    )?)
 }
 
 pub(crate) fn parse_device_attachment(data: &[u8]) -> Result<DeviceIdentity, TrialIoError> {

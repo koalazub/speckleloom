@@ -362,6 +362,8 @@ pub enum TrialIoError {
     Batch(#[from] BatchError),
     #[error("invalid trial metadata: {0}")]
     InvalidMeta(String),
+    #[error("attachment protocol: {0}")]
+    AttachmentProtocol(#[from] capture_protocol_core::ProtocolError),
     #[error("output already exists: {0}")]
     OutputExists(String),
     #[error("output path aliases an input or profile file: {0}")]
@@ -442,7 +444,7 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
             recording_context_metadata(meta)?,
         )?;
         let log_time = wall_clock_nanos();
-        let device_payload = device_attachment_payload(meta, geometry);
+        let device_payload = device_attachment_payload(meta, geometry)?;
         writer
             .attach(&mcap::Attachment {
                 log_time,
@@ -601,7 +603,7 @@ impl TrialWriter<std::io::BufWriter<std::fs::File>> {
         md.insert("json".into(), stats_json.to_string());
         write_named_metadata(&mut self.writer, RUN_STATS_METADATA_NAME, md)?;
         let completion =
-            completion_attachment_payload(self.events_total, self.started.elapsed().as_secs_f64());
+            completion_attachment_payload(self.events_total, self.started.elapsed().as_secs_f64())?;
         let log_time = wall_clock_nanos();
         self.writer
             .attach(&mcap::Attachment {
