@@ -8,6 +8,9 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+capture-protocol = { path = "../capture-protocol" }
+event-filters = { path = "../event-filters" }
+flatbuffers = "=25.12.19"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"
 native-stream-types = { path = "../native-stream-types" }

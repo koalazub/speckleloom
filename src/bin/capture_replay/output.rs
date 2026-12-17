@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     io,
     os::fd::RawFd,
     sync::{
@@ -11,31 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use native_replay::replay_core::{OutputQueue, ReplayTime};
+
 use super::transport::ControlEvent;
 
-const OUTPUT_QUEUE_LIMIT: usize = 64;
-const OUTPUT_CONTROL_BYTE_LIMIT: usize = 1024 * 1024;
-const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(3);
-const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct OutputLimits {
-    pub(super) control_count_limit: usize,
-    pub(super) control_byte_limit: usize,
-    pub(super) stall_timeout: Duration,
-    pub(super) drain_timeout: Duration,
-}
-
-impl Default for OutputLimits {
-    fn default() -> Self {
-        Self {
-            control_count_limit: OUTPUT_QUEUE_LIMIT,
-            control_byte_limit: OUTPUT_CONTROL_BYTE_LIMIT,
-            stall_timeout: OUTPUT_STALL_TIMEOUT,
-            drain_timeout: OUTPUT_DRAIN_TIMEOUT,
-        }
-    }
-}
+pub(super) use native_replay::replay_core::OutputLimits;
 
 pub(super) trait IntoControlPacket {
     fn into_control_packet(self) -> Vec<u8>;
@@ -67,63 +46,53 @@ pub(super) struct OutputBus {
 struct OutputShared {
     state: Mutex<OutputState>,
     changed: Condvar,
-    limits: OutputLimits,
+    origin: Instant,
     owners: AtomicUsize,
 }
 
-#[derive(Default)]
 struct OutputState {
-    control: VecDeque<Vec<u8>>,
-    control_bytes: usize,
-    frame: Option<Vec<u8>>,
-    piezo: Option<Vec<u8>>,
-    closed: bool,
-    failed: Option<String>,
-    dropped_frames: u64,
-    drain_deadline: Option<Instant>,
-}
-
-enum OutputTarget {
-    Descriptor(RawFd),
-    #[cfg(test)]
-    Stream(Box<dyn std::io::Write + Send>),
+    queue: OutputQueue,
 }
 
 impl OutputShared {
     fn new(limits: OutputLimits) -> Self {
         Self {
-            state: Mutex::new(OutputState::default()),
+            state: Mutex::new(OutputState {
+                queue: OutputQueue::new(limits),
+            }),
             changed: Condvar::new(),
-            limits,
+            origin: Instant::now(),
             owners: AtomicUsize::new(1),
         }
     }
 
-    fn write_deadline(&self, initial: Instant) -> Instant {
+    fn lock(&self) -> std::sync::MutexGuard<'_, OutputState> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain_deadline
-            .map_or(initial, |deadline| initial.min(deadline))
+    }
+
+    fn core_time(&self, instant: Instant) -> ReplayTime {
+        ReplayTime::from_duration_saturating(instant.saturating_duration_since(self.origin))
+    }
+
+    fn instant_at(&self, time: ReplayTime) -> Instant {
+        self.origin + Duration::from_nanos(time.nanoseconds())
+    }
+
+    fn write_deadline(&self, initial: Instant) -> Instant {
+        let state = self.lock();
+        let initial_core = self.core_time(initial);
+        self.instant_at(state.queue.write_deadline(initial_core))
     }
 
     fn wait_next_packet(&self) -> Option<Vec<u8>> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self.lock();
         loop {
-            if let Some(packet) = state.control.pop_front() {
-                state.control_bytes = state.control_bytes.saturating_sub(packet.len());
-                return Some(packet);
+            if let Some(packet) = state.queue.next_packet() {
+                return Some(packet.bytes);
             }
-            if let Some(packet) = state.frame.take() {
-                return Some(packet);
-            }
-            if let Some(packet) = state.piezo.take() {
-                return Some(packet);
-            }
-            if state.closed {
+            if state.queue.is_closed() {
                 return None;
             }
             state = self
@@ -180,110 +149,56 @@ impl OutputBus {
 
     pub(super) fn send_control<P: IntoControlPacket>(&self, packet: P) -> Result<(), String> {
         let packet = packet.into_control_packet();
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(error) = &state.failed {
-            return Err(error.clone());
-        }
-        if state.closed {
-            return Err("protocol output is closed".to_owned());
-        }
-        if state.control.len() >= self.shared.limits.control_count_limit {
-            return Err("protocol control output queue is full".to_owned());
-        }
-        if state.control_bytes.saturating_add(packet.len()) > self.shared.limits.control_byte_limit
-        {
-            return Err("protocol control output byte limit exceeded".to_owned());
-        }
-        state.control_bytes = state.control_bytes.saturating_add(packet.len());
-        state.control.push_back(packet);
+        let mut state = self.shared.lock();
+        state
+            .queue
+            .enqueue_control(packet)
+            .map_err(|error| error.to_string())?;
         drop(state);
         self.shared.changed.notify_one();
         Ok(())
     }
 
     pub(super) fn send_frame(&self, packet: Vec<u8>) -> Result<(), String> {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(error) = &state.failed {
-            return Err(error.clone());
-        }
-        if state.closed {
-            return Err("protocol output is closed".to_owned());
-        }
-        if state.frame.is_some() {
-            state.dropped_frames = state.dropped_frames.saturating_add(1);
-        }
-        state.frame = Some(packet);
+        let mut state = self.shared.lock();
+        state
+            .queue
+            .offer_frame(packet)
+            .map_err(|error| error.to_string())?;
         drop(state);
         self.shared.changed.notify_one();
         Ok(())
     }
 
     pub(super) fn send_piezo(&self, packet: Vec<u8>) -> Result<(), String> {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(error) = &state.failed {
-            return Err(error.clone());
-        }
-        if state.closed {
-            return Err("protocol output is closed".to_owned());
-        }
-        state.piezo = Some(packet);
+        let mut state = self.shared.lock();
+        state
+            .queue
+            .offer_piezo(packet)
+            .map_err(|error| error.to_string())?;
         drop(state);
         self.shared.changed.notify_one();
         Ok(())
     }
 
     pub(super) fn discard_frame(&self) {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.frame.take().is_some() {
-            state.dropped_frames = state.dropped_frames.saturating_add(1);
-        }
+        self.shared.lock().queue.discard_frame();
     }
 
     pub(super) fn close(&self) {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.closed = true;
-        state
-            .drain_deadline
-            .get_or_insert_with(|| Instant::now() + self.shared.limits.drain_timeout);
+        let mut state = self.shared.lock();
+        let now = self.shared.core_time(Instant::now());
+        state.queue.close(now);
         drop(state);
         self.shared.changed.notify_all();
     }
 
     pub(super) fn failed(&self) -> Option<String> {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .failed
-            .clone()
+        self.shared.lock().queue.failed().map(str::to_owned)
     }
 
     pub(super) fn dropped_frames(&self) -> u64 {
-        self.shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .dropped_frames
+        self.shared.lock().queue.dropped_frames()
     }
 }
 
@@ -363,7 +278,7 @@ fn run_output_writer(shared: &OutputShared, target: &mut OutputTarget) -> io::Re
         let Some(packet) = shared.wait_next_packet() else {
             return Ok(());
         };
-        let initial_deadline = Instant::now() + shared.limits.stall_timeout;
+        let initial_deadline = Instant::now() + shared.lock().queue.limits().stall_timeout;
         match target {
             OutputTarget::Descriptor(fd) => {
                 write_fd_packet(*fd, &packet, shared, initial_deadline)?;
@@ -385,16 +300,8 @@ fn output_writer(
     if let Err(error) = run_output_writer(&shared, &mut target) {
         let failure = format!("protocol output failed: {error}");
         let recorded = {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let recorded = state.failed.get_or_insert_with(|| failure.clone()).clone();
-            state.closed = true;
-            state.control.clear();
-            state.control_bytes = 0;
-            state.frame = None;
-            state.piezo = None;
+            let mut state = shared.lock();
+            let recorded = state.queue.record_failure(failure);
             shared.changed.notify_all();
             recorded
         };
@@ -405,15 +312,17 @@ fn output_writer(
             Err(TrySendError::Disconnected(_)) => Some("worker wake receiver is disconnected"),
         };
         if let Some(reason) = notification_failure {
-            let mut state = shared
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let failure = state.failed.get_or_insert(recorded);
-            failure.push_str(&format!("; worker notification failed: {reason}"));
+            let mut state = shared.lock();
+            state.queue.append_failure_note(recorded, reason);
             shared.changed.notify_all();
         }
     }
+}
+
+enum OutputTarget {
+    Descriptor(RawFd),
+    #[cfg(test)]
+    Stream(Box<dyn std::io::Write + Send>),
 }
 
 #[cfg(test)]

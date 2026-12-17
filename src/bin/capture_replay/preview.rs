@@ -7,6 +7,8 @@ use native_preview::{
 use native_replay::NativeReplayInfo;
 use native_stream_types::{MAX_NATIVE_PREVIEW_EDGE, NativeBatch};
 
+pub(super) use native_replay::replay_core::PreviewRuntime;
+
 #[cfg(any(test, feature = "test-support"))]
 const PREVIEW_FAULT_ENVIRONMENT: &str = "CAPTURE_REPLAY_TEST_PREVIEW_FAULT";
 
@@ -105,78 +107,6 @@ impl ReplayPreview {
             return Err(PreviewError::AccumulationOutOfRange { accumulation_ms });
         }
         self.native.set_accumulation_ms(accumulation_ms)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PreviewRuntime {
-    #[default]
-    RunningEmpty,
-    RunningClean,
-    RunningDirty,
-    PausedEmpty,
-    PausedClean,
-    PausedDirty,
-}
-
-impl PreviewRuntime {
-    pub(super) fn is_paused(&self) -> bool {
-        matches!(
-            self,
-            Self::PausedEmpty | Self::PausedClean | Self::PausedDirty
-        )
-    }
-
-    pub(super) fn pause(&mut self) {
-        *self = match self {
-            Self::RunningEmpty | Self::PausedEmpty => Self::PausedEmpty,
-            Self::RunningClean | Self::PausedClean => Self::PausedClean,
-            Self::RunningDirty | Self::PausedDirty => Self::PausedDirty,
-        };
-    }
-
-    pub(super) fn resume(&mut self) {
-        *self = match self {
-            Self::RunningEmpty | Self::PausedEmpty => Self::RunningEmpty,
-            Self::RunningClean | Self::PausedClean => Self::RunningClean,
-            Self::RunningDirty | Self::PausedDirty => Self::RunningDirty,
-        };
-    }
-
-    pub(super) fn has_data(&self) -> bool {
-        !matches!(self, Self::RunningEmpty | Self::PausedEmpty)
-    }
-
-    pub(super) fn set_data(&mut self, ready: bool) {
-        *self = match (ready, self.is_paused()) {
-            (true, true) => Self::PausedClean,
-            (true, false) => Self::RunningClean,
-            (false, true) => Self::PausedEmpty,
-            (false, false) => Self::RunningEmpty,
-        };
-    }
-
-    pub(super) fn is_dirty(&self) -> bool {
-        matches!(self, Self::RunningDirty | Self::PausedDirty)
-    }
-
-    pub(super) fn mark_dirty(&mut self) {
-        if !self.has_data() {
-            return;
-        }
-        *self = match self {
-            Self::RunningEmpty | Self::RunningClean | Self::RunningDirty => Self::RunningDirty,
-            Self::PausedEmpty | Self::PausedClean | Self::PausedDirty => Self::PausedDirty,
-        };
-    }
-
-    pub(super) fn clear_dirty(&mut self) {
-        *self = match self {
-            Self::RunningEmpty => Self::RunningEmpty,
-            Self::RunningClean | Self::RunningDirty => Self::RunningClean,
-            Self::PausedEmpty => Self::PausedEmpty,
-            Self::PausedClean | Self::PausedDirty => Self::PausedClean,
-        };
     }
 }
 

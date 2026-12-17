@@ -1,0 +1,1089 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use event_filters::{FilterSpec, PlaybackSelection};
+use native_replay::replay_core::{
+    DiagnosticsPriority, OutputError, OutputLimits,
+    OutputQueue, ImmediateFrame, Playback, PreviewRuntime, ReplayBatch, ReplayBatchStep,
+    ReplayClipMode, ReplayControlAction, ReplayControlEvent, ReplayCore, ReplayCoreInit,
+    ReplayExportCompletion, ReplayExportLifecycle, ReplayExportRequest, ReplayFrame,
+    ReplayIndexPoll, ReplayPacingDecision, ReplayPort, ReplayPreviewStats, ReplayRelocationProbe,
+    ReplayTime, ReplayWaitKind, ReplayWaitPlan, SourceState, TimelineState, frame_due, pacing_delay,
+    replay_wait_plan,
+};
+use native_replay::replay_protocol::{
+    self as protocol, ReplayCommand, ReplayOperation, VisualizationSettings, wire,
+};
+use native_replay::ReplayStepTargets;
+use native_stream_types::{NativeEvent, NativeTrigger};
+
+struct MockPort {
+    source_path: PathBuf,
+    width: u32,
+    height: u32,
+    start_us: u64,
+    end_us: u64,
+    batches: Vec<(Vec<NativeEvent>, Vec<NativeTrigger>, u64)>,
+    next_batch: usize,
+    preview_clock_us: Option<u64>,
+    frames_built: u64,
+    packets: Vec<Vec<u8>>,
+    relocation_mismatch: bool,
+    pending_relocation: Option<u64>,
+    export_started: Vec<ReplayExportRequest>,
+    export_cancelled: bool,
+    export_completion: Option<ReplayExportCompletion>,
+    failure: Option<String>,
+    read_failure: Option<String>,
+    index_failure: Option<String>,
+    preview_update_failure: bool,
+    preview_reset_failure: bool,
+}
+
+impl MockPort {
+    fn new(source_path: &str, start_us: u64, end_us: u64) -> Self {
+        Self {
+            source_path: PathBuf::from(source_path),
+            width: 64,
+            height: 48,
+            start_us,
+            end_us,
+            batches: vec![
+                (
+                    vec![
+                        NativeEvent {
+                            t_us: 100,
+                            x: 1,
+                            y: 1,
+                            on: true,
+                        },
+                        NativeEvent {
+                            t_us: 500,
+                            x: 2,
+                            y: 2,
+                            on: false,
+                        },
+                    ],
+                    vec![NativeTrigger {
+                        t_us: 250,
+                        id: 0,
+                        rising: true,
+                    }],
+                    500,
+                ),
+                (
+                    vec![NativeEvent {
+                        t_us: 1_000,
+                        x: 3,
+                        y: 3,
+                        on: true,
+                    }],
+                    Vec::new(),
+                    1_000,
+                ),
+            ],
+            next_batch: 0,
+            preview_clock_us: None,
+            frames_built: 0,
+            packets: Vec::new(),
+            relocation_mismatch: false,
+            pending_relocation: None,
+            export_started: Vec::new(),
+            export_cancelled: false,
+            export_completion: None,
+            failure: None,
+            read_failure: None,
+            index_failure: None,
+            preview_update_failure: false,
+            preview_reset_failure: false,
+        }
+    }
+
+    fn take_packets(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.packets)
+    }
+}
+
+impl ReplayPort for MockPort {
+    fn canonicalize_path(&mut self, path: &str) -> PathBuf {
+        if path.is_empty() {
+            self.source_path.clone()
+        } else {
+            PathBuf::from(path)
+        }
+    }
+
+    fn read_batch(&mut self, batch: &mut ReplayBatch) -> Result<bool, String> {
+        if let Some(error) = self.read_failure.take() {
+            return Err(error);
+        }
+        let Some((events, triggers, clock)) = self.batches.get(self.next_batch) else {
+            return Ok(false);
+        };
+        self.next_batch = self.next_batch.saturating_add(1);
+        batch.events = events.clone();
+        batch.triggers = triggers.clone();
+        batch.sensor_clock_us = *clock;
+        Ok(true)
+    }
+
+    fn poll_index(&mut self) -> ReplayIndexPoll {
+        ReplayIndexPoll {
+            failure: self.index_failure.take(),
+            activity_changed: false,
+        }
+    }
+
+    fn index_now(&mut self) -> Result<(), String> {
+        if let Some(error) = self.index_failure.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn seek(&mut self, target_us: u64) -> Result<(), String> {
+        self.next_batch = self
+            .batches
+            .iter()
+            .position(|(_, _, clock)| *clock >= target_us)
+            .unwrap_or(self.batches.len());
+        Ok(())
+    }
+
+    fn step_targets(&self, cursor_us: u64) -> ReplayStepTargets {
+        let clocks = self
+            .batches
+            .iter()
+            .map(|(_, _, clock)| *clock)
+            .collect::<Vec<_>>();
+        ReplayStepTargets {
+            previous_us: clocks.iter().copied().filter(|clock| *clock < cursor_us).max(),
+            next_us: clocks.iter().copied().filter(|clock| *clock > cursor_us).min(),
+        }
+    }
+
+    fn activity(&self) -> (&[u32], &[u32]) {
+        const ON: &[u32] = &[2, 4];
+        const OFF: &[u32] = &[1, 3];
+        (ON, OFF)
+    }
+
+    fn probe_relocation(&mut self, requested_path: &str) -> Result<ReplayRelocationProbe, String> {
+        if requested_path.contains("missing") {
+            return Err("source missing".to_owned());
+        }
+        let token = 11;
+        let mismatch = self.relocation_mismatch || requested_path.contains("mismatch");
+        self.pending_relocation = Some(token);
+        Ok(ReplayRelocationProbe {
+            token,
+            width: if mismatch {
+                self.width.saturating_add(1)
+            } else {
+                self.width
+            },
+            height: self.height,
+            start_us: self.start_us,
+            end_us: self.end_us,
+            source_path: PathBuf::from(requested_path),
+            source_label: requested_path.to_owned(),
+        })
+    }
+
+    fn seek_relocation(&mut self, token: u64, _cursor_us: u64) -> Result<(), String> {
+        match self.pending_relocation {
+            Some(pending) if pending == token => Ok(()),
+            _ => Err("relocation probe missing".to_owned()),
+        }
+    }
+
+    fn commit_relocation(&mut self, token: u64) -> Result<(), String> {
+        match self.pending_relocation.take() {
+            Some(pending) if pending == token => {
+                self.next_batch = 0;
+                Ok(())
+            }
+            other => {
+                self.pending_relocation = other;
+                Err("relocation token stale".to_owned())
+            }
+        }
+    }
+
+    fn abort_relocation(&mut self, token: u64) {
+        if self.pending_relocation == Some(token) {
+            self.pending_relocation = None;
+        }
+    }
+
+    fn preview_update(&mut self, batch: &mut ReplayBatch) -> Result<(), String> {
+        if self.preview_update_failure {
+            return Err("preview update rejected".to_owned());
+        }
+        self.preview_clock_us = Some(batch.sensor_clock_us);
+        Ok(())
+    }
+
+    fn preview_frame(&mut self) -> Result<ReplayFrame, String> {
+        self.frames_built = self.frames_built.saturating_add(1);
+        Ok(ReplayFrame {
+            sequence: self.frames_built,
+            width: 2,
+            height: 2,
+            sensor_width: self.width,
+            sensor_height: self.height,
+            sensor_clock_us: self.preview_clock_us.unwrap_or(self.start_us),
+            pixels: vec![0, 1, 2, 3],
+            build_time: Duration::from_micros(125),
+        })
+    }
+
+    fn preview_stats(&self) -> ReplayPreviewStats {
+        ReplayPreviewStats {
+            batches_processed: 0,
+            events_processed: 0,
+            frames_built: self.frames_built,
+            frame_pixel_bytes_built: 0,
+            retained_capacity_bytes: 0,
+            maximum_frame_bytes: 0,
+            accumulation_ms: 50,
+            sensor_clock_us: self.preview_clock_us,
+        }
+    }
+
+    fn validate_preview_reset(&self) -> Result<(), String> {
+        if self.preview_reset_failure {
+            Err("preview reset rejected".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn reset_preview(&mut self) -> Result<(), String> {
+        self.validate_preview_reset()
+    }
+
+    fn set_preview_accumulation_ms(&mut self, _accumulation_ms: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn preview_retained_bytes(&self) -> usize {
+        0
+    }
+
+    fn start_export(&mut self, request: ReplayExportRequest) -> Result<(), String> {
+        self.export_started.push(request);
+        Ok(())
+    }
+
+    fn cancel_export(&mut self) {
+        self.export_cancelled = true;
+    }
+
+    fn join_export(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn poll_export(&mut self) -> Result<Option<ReplayExportCompletion>, String> {
+        Ok(self.export_completion.take())
+    }
+
+    fn send_control(&mut self, packet: Vec<u8>) -> Result<(), String> {
+        if let Some(error) = self.failure.clone() {
+            return Err(error);
+        }
+        self.packets.push(packet);
+        Ok(())
+    }
+
+    fn send_frame(&mut self, packet: Vec<u8>) -> Result<(), String> {
+        self.send_control(packet)
+    }
+
+    fn send_piezo(&mut self, packet: Vec<u8>) -> Result<(), String> {
+        self.send_control(packet)
+    }
+
+    fn discard_frame(&mut self) {}
+
+    fn output_failure(&self) -> Option<String> {
+        self.failure.clone()
+    }
+
+    fn output_dropped_frames(&self) -> u64 {
+        0
+    }
+}
+
+fn core_init(
+    generation: u64,
+    start_us: u64,
+    end_us: u64,
+    playback_loop: bool,
+    now: ReplayTime,
+) -> ReplayCoreInit {
+    ReplayCoreInit {
+        generation,
+        source_path: PathBuf::from("/sim/source.mcap"),
+        source_label: "/sim/source.mcap".to_owned(),
+        width: 64,
+        height: 48,
+        start_us,
+        end_us,
+        playback_start_us: start_us,
+        playback_end_us: end_us,
+        selection: PlaybackSelection::Empty,
+        playback_loop,
+        visualization: VisualizationSettings {
+            target_fps: 120,
+            accumulation_ms: 50,
+            ..VisualizationSettings::default()
+        },
+        preview_fps: 120.0,
+        accumulation_ms: 50,
+        piezo_samples: Vec::new(),
+        now,
+    }
+}
+
+fn replay_command(
+    generation: u64,
+    request_id: u64,
+    input_path: &str,
+    operation: ReplayOperation,
+) -> ReplayCommand {
+    ReplayCommand {
+        generation,
+        request_id,
+        source_generation: generation,
+        input_path: Some(input_path.to_owned()),
+        operation,
+    }
+}
+
+fn decode_packets(packets: Vec<Vec<u8>>) -> Vec<protocol::WorkerMessage> {
+    packets
+        .into_iter()
+        .map(|packet| protocol::decode_worker_message(&packet).expect("worker message"))
+        .collect()
+}
+
+#[test]
+fn initial_packets_use_production_codec_and_snapshot_state() {
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core =
+        ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO)).expect("core");
+    core.send_initial_messages(&mut port, ReplayTime::ZERO, None)
+        .expect("initial messages");
+    let messages = decode_packets(port.take_packets());
+    let first = messages.first().expect("first message");
+    let protocol::WorkerMessage::Ready {
+        source,
+        device,
+        sensor_clock_us,
+    } = first
+    else {
+        panic!("expected ready message");
+    };
+    assert_eq!(source, &wire::Source::Replay);
+    assert!(device.is_none());
+    assert_eq!(*sensor_clock_us, 0);
+    let Some(protocol::WorkerMessage::ReplayReady {
+        generation,
+        snapshot,
+    }) = messages.get(1)
+    else {
+        panic!("expected replay ready message: {messages:?}");
+    };
+    assert_eq!(*generation, 7);
+    assert_eq!(snapshot.start_us, 0);
+    assert_eq!(snapshot.end_us_inclusive, 1_000);
+    assert_eq!(snapshot.width, 64);
+    assert_eq!(snapshot.height, 48);
+    assert_eq!(snapshot.playback, PlaybackSelection::Empty);
+    assert_eq!(snapshot.activity_bins, 2);
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        protocol::WorkerMessage::Configuration { .. }
+    )));
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        protocol::WorkerMessage::Diagnostics(_)
+    )));
+}
+
+#[test]
+fn replay_commands_validate_generation_sources_filters_and_selection() {
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core =
+        ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO)).expect("core");
+    let now = ReplayTime::ZERO;
+
+    let stale = replay_command(
+        8,
+        1,
+        "/sim/source.mcap",
+        ReplayOperation::Seek {
+            sensor_time_us: 100,
+        },
+    );
+    core.handle_replay_command(&mut port, now, stale)
+        .expect("stale rejected");
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult {
+        outcome, message, ..
+    } = result
+    else {
+        panic!("expected replay result: {result:?}");
+    };
+    assert_eq!(outcome, wire::ReplayAnalysisOutcomeKind::Rejected);
+    assert_eq!(message.as_deref(), Some("replay session generation is stale"));
+
+    let wrong_source = replay_command(
+        7,
+        2,
+        "/sim/other.mcap",
+        ReplayOperation::SetPlayback { playing: false },
+    );
+    core.handle_replay_command(&mut port, now, wrong_source)
+        .expect("wrong source rejected");
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult {
+        outcome, message, ..
+    } = result
+    else {
+        panic!("expected replay result");
+    };
+    assert_eq!(outcome, wire::ReplayAnalysisOutcomeKind::Rejected);
+    assert_eq!(
+        message.as_deref(),
+        Some("replay request source path does not match the active recording")
+    );
+
+    let destructive_filter = replay_command(
+        7,
+        3,
+        "/sim/source.mcap",
+        ReplayOperation::SetFilters {
+            filters: vec![FilterSpec::Polarity {
+                include_on: true,
+                include_off: false,
+            }],
+            preserve_original_events: false,
+        },
+    );
+    core.handle_replay_command(&mut port, now, destructive_filter)
+        .expect("rejected");
+    assert!(core.filters.filters().is_empty());
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult { message, .. } = result else {
+        panic!("expected result");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("replay filters cannot replace original source events")
+    );
+
+    let polarity = replay_command(
+        7,
+        4,
+        "/sim/source.mcap",
+        ReplayOperation::SetFilters {
+            filters: vec![FilterSpec::Polarity {
+                include_on: true,
+                include_off: false,
+            }],
+            preserve_original_events: true,
+        },
+    );
+    core.handle_replay_command(&mut port, now, polarity)
+        .expect("filters applied");
+    assert_eq!(core.filters.filters().len(), 1);
+    assert!(!core.filters.filters_bypassed());
+    let messages = decode_packets(port.take_packets());
+    let applied = messages.iter().find_map(|message| match message {
+        protocol::WorkerMessage::ReplayResult {
+            request_id,
+            outcome,
+            snapshot,
+            temporal_state_reset,
+            ..
+        } if *request_id == 4 => Some((*outcome, snapshot.is_some(), *temporal_state_reset)),
+        _ => None,
+    });
+    assert_eq!(
+        applied,
+        Some((wire::ReplayAnalysisOutcomeKind::Applied, true, true))
+    );
+    assert_eq!(core.filters.filter_counts().map(|counts| counts.input_count), Some(2));
+
+    let bypass = replay_command(
+        7,
+        5,
+        "/sim/source.mcap",
+        ReplayOperation::SetBypass {
+            bypassed: true,
+            preserve_original_events: true,
+        },
+    );
+    core.handle_replay_command(&mut port, now, bypass)
+        .expect("bypass");
+    assert!(core.filters.filters_bypassed());
+    assert!(core.filters.filter_counts().is_none());
+    port.take_packets();
+
+    let out_of_bounds = replay_command(
+        7,
+        6,
+        "/sim/source.mcap",
+        ReplayOperation::Seek {
+            sensor_time_us: 5_000,
+        },
+    );
+    core.handle_replay_command(&mut port, now, out_of_bounds)
+        .expect("out of bounds rejected");
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult { message, .. } = result else {
+        panic!("expected result");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("sensor time is outside the indexed recording bounds")
+    );
+
+    let set_range = replay_command(
+        7,
+        7,
+        "/sim/source.mcap",
+        ReplayOperation::SetRange {
+            start_us: 100,
+            end_us_exclusive: 700,
+        },
+    );
+    core.handle_replay_command(&mut port, now, set_range)
+        .expect("range applied");
+    assert_eq!(
+        core.timeline.selection,
+        PlaybackSelection::Committed(event_filters::SensorTimeRange::new(100, 700).unwrap())
+    );
+    port.take_packets();
+
+    let set_rate = replay_command(
+        7,
+        8,
+        "/sim/source.mcap",
+        ReplayOperation::SetRate { rate: 3.0 },
+    );
+    core.handle_replay_command(&mut port, now, set_rate)
+        .expect("bad rate rejected");
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult { message, .. } = result else {
+        panic!("expected result");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("playback rate is outside the supported range")
+    );
+}
+
+#[test]
+fn pacing_batches_frames_exhaustion_and_finalization_are_lossless() {
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO)).expect("core");
+    assert_eq!(
+        core.begin_batch(&mut port, ReplayTime::ZERO)
+            .expect("batch"),
+        ReplayBatchStep::Staged
+    );
+    assert_eq!(
+        core.pacing_step(&mut port, ReplayTime::ZERO)
+            .expect("pacing"),
+        ReplayPacingDecision::Wait {
+            deadline: ReplayTime::from_nanoseconds(500_000),
+            kind: ReplayWaitKind::Pacing,
+        }
+    );
+    let now = ReplayTime::from_nanoseconds(500_000);
+    assert_eq!(
+        core.pacing_step(&mut port, now).expect("pacing"),
+        ReplayPacingDecision::Ready
+    );
+    core.finish_pacing(&mut port, now).expect("accept");
+    assert_eq!(core.total_events, 2);
+    assert_eq!(core.total_triggers, 1);
+    assert_eq!(core.timeline.cursor_us, 500);
+    assert_eq!(core.timeline.delivered_endpoint_us, Some(500));
+    assert!(core.should_emit_frame(now));
+    core.emit_frame(&mut port, now).expect("frame");
+    assert_eq!(core.wake_counters.frames_emitted, 1);
+    let frame_packets = decode_packets(port.take_packets());
+    let frame = frame_packets.iter().find_map(|message| match message {
+        protocol::WorkerMessage::Frame {
+            sensor_clock_us,
+            width,
+            height,
+            pixels,
+            ..
+        } => Some((*sensor_clock_us, *width, *height, pixels.clone())),
+        _ => None,
+    });
+    assert_eq!(frame, Some((500, 2, 2, vec![0, 1, 2, 3])));
+
+    assert_eq!(
+        core.begin_batch(&mut port, ReplayTime::from_nanoseconds(1_000_000))
+            .expect("batch"),
+        ReplayBatchStep::Staged
+    );
+    let second_now = ReplayTime::from_nanoseconds(1_000_000);
+    let _ = core.pacing_step(&mut port, second_now).expect("pacing");
+    let deadline = core.timeline.pacing_deadline(1_000).nanoseconds();
+    let ready_now = ReplayTime::from_nanoseconds(deadline);
+    assert_eq!(
+        core.pacing_step(&mut port, ready_now).expect("pacing"),
+        ReplayPacingDecision::Ready
+    );
+    core.finish_pacing(&mut port, ready_now).expect("accept");
+    assert_eq!(core.total_events, 3);
+    assert_eq!(core.total_triggers, 1);
+    assert_eq!(
+        core.begin_batch(&mut port, ready_now).expect("batch"),
+        ReplayBatchStep::Exhausted
+    );
+    assert_eq!(core.timeline.source, SourceState::Exhausted);
+    core.finish_loop(&mut port, ready_now).expect("finish loop");
+    let messages = decode_packets(port.take_packets());
+    let diagnostics = messages.iter().find_map(|message| match message {
+        protocol::WorkerMessage::Diagnostics(diagnostics) => {
+            Some((diagnostics.total_events, diagnostics.sensor_clock_us))
+        }
+        _ => None,
+    });
+    assert!(diagnostics.is_some());
+    assert_eq!(core.wake_counters.frames_emitted, 1);
+}
+
+#[test]
+fn export_lifecycle_fences_stale_completions_and_cancellation() {
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO)).expect("core");
+    let now = ReplayTime::ZERO;
+
+    let missing_filters = replay_command(
+        7,
+        10,
+        "/sim/source.mcap",
+        ReplayOperation::ExportClip {
+            start_us: 0,
+            end_us_exclusive: 1_000,
+            clip_mode: wire::ClipExportMode::FilteredDerived,
+            output_path: Some("/sim/clip.mcap".to_owned()),
+            filters: Vec::new(),
+        },
+    );
+    core.handle_replay_command(&mut port, now, missing_filters)
+        .expect("rejected");
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult { message, .. } = result else {
+        panic!("expected result");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("filtered exports require at least one explicit filter")
+    );
+    assert!(!core.export.is_active());
+
+    let start_export = |request_id: u64| {
+        replay_command(
+            7,
+            request_id,
+            "/sim/source.mcap",
+            ReplayOperation::ExportClip {
+                start_us: 0,
+                end_us_exclusive: 1_000,
+                clip_mode: wire::ClipExportMode::OriginalEvents,
+                output_path: Some(format!("/sim/clip-{request_id}.mcap")),
+                filters: Vec::new(),
+            },
+        )
+    };
+    core.handle_replay_command(&mut port, now, start_export(11))
+        .expect("export started");
+    assert_eq!(
+        core.export,
+        ReplayExportLifecycle::Active {
+            request_id: 11,
+            generation: 7,
+            cancelled: false,
+        }
+    );
+    assert_eq!(port.export_started.len(), 1);
+    assert_eq!(
+        port.export_started[0].clip_mode,
+        ReplayClipMode::OriginalEvents
+    );
+    port.take_packets();
+
+    let cancel = protocol::encode_export_cancel(7, 11).expect("cancel packet");
+    let cancel_message = protocol::decode_control(&cancel).expect("typed cancel");
+    core.handle_control_event(
+        &mut port,
+        now,
+        ReplayControlEvent::Message(cancel_message),
+    )
+    .expect("cancel");
+    assert!(port.export_cancelled);
+    assert_eq!(
+        core.export,
+        ReplayExportLifecycle::Active {
+            request_id: 11,
+            generation: 7,
+            cancelled: true,
+        }
+    );
+    core.handle_export_completion(ReplayExportCompletion {
+        request_id: 11,
+        result: Ok(()),
+    })
+    .expect("complete cancelled export");
+    assert_eq!(core.export, ReplayExportLifecycle::Idle);
+
+    core.handle_replay_command(&mut port, now, start_export(12))
+        .expect("export started");
+    assert_eq!(core.export.request_id(), Some(12));
+    core.handle_export_completion(ReplayExportCompletion {
+        request_id: 11,
+        result: Ok(()),
+    })
+    .expect("stale completion ignored");
+    assert_eq!(core.export.request_id(), Some(12));
+    let failure = core
+        .handle_export_completion(ReplayExportCompletion {
+            request_id: 12,
+            result: Err("disk full".to_owned()),
+        })
+        .expect_err("export failure fatal");
+    assert_eq!(failure.to_string(), "disk full");
+    assert_eq!(core.export, ReplayExportLifecycle::Idle);
+
+    core.handle_replay_command(&mut port, now, start_export(13))
+        .expect("export started");
+    let relocate = replay_command(
+        7,
+        14,
+        "/sim/relocated.mcap",
+        ReplayOperation::RelocateSource,
+    );
+    core.handle_replay_command(&mut port, now, relocate)
+        .expect("rejected");
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult { message, .. } = result else {
+        panic!("expected result");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("cannot relocate the replay source while a clip export is active")
+    );
+    core.close_export(&mut port).expect("close export");
+    assert_eq!(core.export, ReplayExportLifecycle::Idle);
+}
+
+#[test]
+fn relocation_failure_is_transactional_and_success_updates_snapshot() {
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO)).expect("core");
+    let now = ReplayTime::ZERO;
+    port.relocation_mismatch = true;
+    let mismatch = replay_command(
+        7,
+        20,
+        "/sim/mismatch.mcap",
+        ReplayOperation::RelocateSource,
+    );
+    core.handle_replay_command(&mut port, now, mismatch)
+        .expect("rejected");
+    let result = decode_packets(port.take_packets()).pop().expect("packet");
+    let protocol::WorkerMessage::ReplayResult { message, .. } = result else {
+        panic!("expected result");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("relocated recording does not match the active replay source")
+    );
+    assert_eq!(core.source_path, Path::new("/sim/source.mcap"));
+    assert_eq!(core.source_label, "/sim/source.mcap");
+
+    port.preview_reset_failure = true;
+    let reset_failure = replay_command(
+        7,
+        21,
+        "/sim/relocated.mcap",
+        ReplayOperation::RelocateSource,
+    );
+    let error = core
+        .handle_replay_command(&mut port, now, reset_failure)
+        .expect_err("preview reset fatal");
+    assert_eq!(error.to_string(), "replay preview reset failed: preview reset rejected");
+    assert_eq!(core.source_path, Path::new("/sim/source.mcap"));
+
+    port.preview_reset_failure = false;
+    port.relocation_mismatch = false;
+    let relocated = replay_command(
+        7,
+        22,
+        "/sim/relocated.mcap",
+        ReplayOperation::RelocateSource,
+    );
+    core.handle_replay_command(&mut port, now, relocated)
+        .expect("relocated");
+    assert_eq!(core.source_path, Path::new("/sim/relocated.mcap"));
+    assert_eq!(core.source_label, "/sim/relocated.mcap");
+    let messages = decode_packets(port.take_packets());
+    let result = messages
+        .into_iter()
+        .find_map(|message| match message {
+            protocol::WorkerMessage::ReplayResult {
+                outcome,
+                snapshot,
+                request_id,
+                ..
+            } if request_id == 22 => Some((outcome, snapshot)),
+            _ => None,
+        })
+        .expect("replay result");
+    let (outcome, snapshot) = result;
+    assert_eq!(outcome, wire::ReplayAnalysisOutcomeKind::Applied);
+    let snapshot = snapshot.expect("snapshot");
+    assert_eq!(snapshot.source_path, "/sim/relocated.mcap");
+}
+
+#[test]
+fn configuration_and_control_events_match_replay_contract() {
+    let mut port = MockPort::new("/sim/source.mcap", 0, 1_000);
+    let mut core = ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::ZERO)).expect("core");
+    let now = ReplayTime::ZERO;
+
+    let request = protocol::DisplayConfigurationRequest {
+        session_generation: 7,
+        request_id: 2,
+        acknowledged_request_id: 0,
+        visualization: VisualizationSettings {
+            target_fps: 60,
+            accumulation_ms: 80,
+            ..VisualizationSettings::default()
+        },
+        runtime_state_unchanged: true,
+    };
+    let _ = core.handle_configuration(&mut port, now, request);
+    let messages = decode_packets(port.take_packets());
+    let applied = messages.iter().any(|message| {
+        matches!(
+            message,
+            protocol::WorkerMessage::Configuration { request_id: 2, .. }
+        )
+    });
+    assert!(applied);
+    assert_eq!(core.target_fps, 60.0);
+    assert_eq!(core.accumulation_ms, 80);
+    assert_eq!(core.frame_interval, Duration::from_secs_f64(1.0 / 60.0));
+
+    let pause = protocol::encode_command(wire::CommandKind::PausePreview).expect("pause");
+    let message = protocol::decode_control(&pause).expect("pause control");
+    assert_eq!(
+        core.handle_control_event(&mut port, now, ReplayControlEvent::Message(message))
+            .expect("pause"),
+        ReplayControlAction::Continue
+    );
+    assert!(core.preview_runtime.is_paused());
+    assert_eq!(core.immediate, ImmediateFrame::NotRequested);
+
+    let resume = protocol::encode_command(wire::CommandKind::ResumePreview).expect("resume");
+    let message = protocol::decode_control(&resume).expect("resume control");
+    assert_eq!(
+        core.handle_control_event(&mut port, now, ReplayControlEvent::Message(message))
+            .expect("resume"),
+        ReplayControlAction::Continue
+    );
+    assert!(!core.preview_runtime.is_paused());
+    assert_eq!(core.immediate, ImmediateFrame::Requested);
+
+    let shutdown = protocol::encode_command(wire::CommandKind::Shutdown).expect("shutdown");
+    let message = protocol::decode_control(&shutdown).expect("shutdown control");
+    assert_eq!(
+        core.handle_control_event(&mut port, now, ReplayControlEvent::Message(message))
+            .expect("shutdown"),
+        ReplayControlAction::Stop
+    );
+    let recording =
+        protocol::encode_command(wire::CommandKind::StartRecording).expect("recording");
+    let message = protocol::decode_control(&recording).expect("recording control");
+    assert_eq!(
+        core.handle_control_event(&mut port, now, ReplayControlEvent::Message(message))
+            .expect("recording rejected"),
+        ReplayControlAction::Continue
+    );
+    let packets = port.take_packets();
+    let error = decode_packets(packets).into_iter().find_map(|message| match message {
+        protocol::WorkerMessage::Error { category, message } => Some((category, message)),
+        _ => None,
+    });
+    assert_eq!(
+        error,
+        Some((
+            native_replay::replay_protocol::DiagnosticCategory::Recording,
+            "recording is unavailable during replay".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn output_queue_enforces_byte_count_replace_latest_and_deadlines() {
+    let limits = OutputLimits {
+        control_count_limit: 2,
+        control_byte_limit: 8,
+        stall_timeout: Duration::from_secs(3),
+        drain_timeout: Duration::from_secs(1),
+    };
+    let mut queue = OutputQueue::new(limits);
+    queue.enqueue_control(vec![1, 2, 3]).expect("first");
+    queue.enqueue_control(vec![4, 5, 6, 7]).expect("second");
+    assert_eq!(queue.queued_control_count(), 2);
+    assert_eq!(queue.queued_control_bytes(), 7);
+    assert_eq!(queue.peak_control_count(), 2);
+    assert_eq!(queue.peak_control_bytes(), 7);
+    assert_eq!(
+        queue.enqueue_control(vec![8]),
+        Err(OutputError::ControlQueueFull)
+    );
+    let mut byte_queue = OutputQueue::new(limits);
+    byte_queue.enqueue_control(vec![1, 2, 3, 4]).expect("bytes");
+    assert_eq!(
+        byte_queue.enqueue_control(vec![5, 6]),
+        Err(OutputError::ControlByteLimitExceeded)
+    );
+
+    queue.offer_frame(vec![9, 9]).expect("frame");
+    assert!(queue.has_frame());
+    queue.offer_frame(vec![8, 8]).expect("replacement frame");
+    assert_eq!(queue.dropped_frames(), 1);
+    queue.discard_frame();
+    assert_eq!(queue.dropped_frames(), 2);
+    assert!(!queue.has_frame());
+    queue.offer_piezo(vec![7]).expect("piezo");
+    queue.close(ReplayTime::from_nanoseconds(1_000));
+    let deadline = queue
+        .write_deadline(ReplayTime::from_nanoseconds(4_000_000_000))
+        .nanoseconds();
+    assert_eq!(deadline, 1_000_001_000);
+    assert_eq!(
+        queue.drain_deadline(),
+        Some(ReplayTime::from_nanoseconds(1_000_001_000))
+    );
+    let first = queue.next_packet().expect("first control");
+    assert_eq!(first.bytes, vec![1, 2, 3]);
+    assert_eq!(queue.queued_control_bytes(), 4);
+    let second = queue.next_packet().expect("second control");
+    assert_eq!(second.bytes, vec![4, 5, 6, 7]);
+    let third = queue.next_packet().expect("piezo");
+    assert_eq!(third.bytes, vec![7]);
+    assert_eq!(queue.next_packet(), None);
+    assert!(queue.is_empty());
+    assert!(queue.is_closed());
+
+    let mut failed = OutputQueue::new(limits);
+    failed.enqueue_control(vec![1, 2]).expect("queued");
+    failed.offer_frame(vec![3]);
+    let recorded = failed.record_failure("protocol output failed: stalled".to_owned());
+    assert_eq!(recorded, "protocol output failed: stalled");
+    assert_eq!(failed.failed(), Some("protocol output failed: stalled"));
+    assert!(failed.is_empty());
+    assert!(failed.is_closed());
+    assert_eq!(
+        failed.enqueue_control(vec![1]),
+        Err(OutputError::Failed(
+            "protocol output failed: stalled".to_owned()
+        ))
+    );
+    failed.append_failure_note(recorded, "worker wake receiver is disconnected");
+    assert_eq!(
+        failed.failed(),
+        Some("protocol output failed: stalled; worker notification failed: worker wake receiver is disconnected")
+    );
+}
+
+#[test]
+fn timeline_pacing_diagnostics_and_wait_plan_are_deterministic() {
+    let delay = pacing_delay(0, 1_000_000, 1.0);
+    assert_eq!(delay, Duration::from_secs(1));
+    let fast = pacing_delay(0, 1_000_000, 2.0);
+    assert_eq!(fast, Duration::from_millis(500));
+    let timeline = TimelineState {
+        playback_start_us: 100,
+        playback_end_us: 1_000,
+        playback_loop: false,
+        cursor_us: 100,
+        delivered_endpoint_us: None,
+        playback: Playback::Playing,
+        rate: 1.0,
+        pacing_anchor_us: 100,
+        pacing_anchor_at: ReplayTime::ZERO,
+        source: SourceState::Active,
+        navigation_generation: 0,
+        selection: PlaybackSelection::OutPointExclusive {
+            out_point_us_exclusive: 501,
+        },
+    };
+    assert_eq!(timeline.playback_range(0, 2_000), (100, 500));
+    assert_eq!(timeline.pacing_deadline(600).nanoseconds(), 500_000);
+    let runtime = PreviewRuntime::RunningDirty;
+    assert!(!frame_due(
+        &runtime,
+        native_replay::replay_core::ImmediateFrame::NotRequested,
+        ReplayTime::from_nanoseconds(100),
+        ReplayTime::from_nanoseconds(50)
+    ));
+    assert!(frame_due(
+        &runtime,
+        native_replay::replay_core::ImmediateFrame::NotRequested,
+        ReplayTime::from_nanoseconds(100),
+        ReplayTime::from_nanoseconds(150)
+    ));
+    assert_eq!(
+        replay_wait_plan(
+            native_replay::replay_core::ImmediateFrame::NotRequested,
+            Playback::Playing,
+            false,
+            SourceState::Active,
+            &runtime,
+            ReplayTime::from_nanoseconds(100),
+            ReplayTime::from_nanoseconds(50)
+        ),
+        ReplayWaitPlan::Immediate
+    );
+    assert_eq!(
+        replay_wait_plan(
+            native_replay::replay_core::ImmediateFrame::NotRequested,
+            Playback::Paused,
+            false,
+            SourceState::Exhausted,
+            &PreviewRuntime::RunningClean,
+            ReplayTime::from_nanoseconds(100),
+            ReplayTime::from_nanoseconds(50)
+        ),
+        ReplayWaitPlan::Idle
+    );
+    let mut core =
+        ReplayCore::new(core_init(7, 0, 1_000, false, ReplayTime::from_nanoseconds(10)))
+            .expect("core");
+    let now = ReplayTime::from_nanoseconds(10);
+    core.diagnostics.request(now, DiagnosticsPriority::Forced);
+    let ticket = core.diagnostics.take(now).expect("initial diagnostics");
+    core.diagnostics.complete(now, ticket);
+    core.diagnostics
+        .request(now, DiagnosticsPriority::Coalesced);
+    assert_eq!(
+        core.diagnostics.pending_deadline(),
+        Some(ReplayTime::from_nanoseconds(150_000_010))
+    );
+}

@@ -20,7 +20,7 @@ pub(super) struct Arguments {
 }
 
 pub(super) fn frame_interval(fps: f64) -> Duration {
-    Duration::from_secs_f64(1.0 / fps.max(1.0))
+    native_replay::replay_core::frame_interval(fps)
 }
 
 pub(super) fn parse_arguments() -> Result<Arguments, String> {

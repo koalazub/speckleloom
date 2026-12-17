@@ -3,6 +3,7 @@ mod digest;
 mod kernel;
 mod oracles;
 mod plan;
+mod replay;
 mod rng;
 mod runner;
 mod scenarios;
@@ -17,13 +18,13 @@ pub use kernel::{
 pub use oracles::{
     AccountingViolation, BoundsViolation, LivenessViolation, Oracle, OracleContext, OracleFailure,
     OracleId, OracleRegistry, OracleRegistryError, OracleViolation, ProtocolViolation,
-    SimulationStatus,
+    ReplayViolation, SimulationStatus,
 };
 pub use plan::{
     FAULT_KIND_NAMES, FaultPlanError, FaultSpec, FaultTarget, MAX_FAULT_DELAY_NS, MAX_FAULT_SPECS,
     MAX_PENDING_WAKES, MAX_PLAN_CANONICAL_BYTES, MAX_PLAN_INPUT_BYTES, MAX_STEPS, MAX_TRACE_BYTES,
     MAX_TRACE_RECORDS, MAX_VIRTUAL_TIME_NS, MIN_TRACE_BYTES, PLAN_VERSION, PlanError, PlanField,
-    RunLimits, ScenarioId, ScenarioPlan, TraceLimits,
+    ReplayFault, RunLimits, ScenarioId, ScenarioPlan, TraceLimits,
 };
 pub use rng::{DetRng, RngDomain, RngStream, SimSeed};
 pub use runner::{
@@ -34,7 +35,10 @@ pub use runner::{
 pub use scenarios::Simulation;
 pub use storage::*;
 pub use trace::{
-    BUILD_REVISION, BuildRevision, PROTOCOL_SCHEMA_VERSION, RequestRejection, ResponseRejection,
-    TRACE_SCHEMA_VERSION, TraceArtifact, TraceBuffer, TraceError, TraceEventKind, TraceFooter,
-    TraceMetadata, TraceRecord, TraceStats, TraceStatus,
+    BUILD_REVISION, BuildRevision, PROTOCOL_SCHEMA_VERSION, ReplayCommandOutcome,
+    ReplayDecodeFaultKind, ReplayExportTracePhase, ReplayFinalizationOutcome, ReplayLifecycleState,
+    ReplayOperationTrace, ReplayOutputFailureKind, ReplayOutputTraceEvent, ReplayOutputTraceKind,
+    ReplayTraceEvent, RequestRejection, ResponseRejection, TRACE_SCHEMA_VERSION, TraceArtifact,
+    TraceBuffer, TraceError, TraceEventKind, TraceFooter, TraceMetadata, TraceRecord, TraceStats,
+    TraceStatus,
 };

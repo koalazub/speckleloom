@@ -4,6 +4,8 @@ mod index;
 mod mapped;
 mod payload;
 mod reader;
+pub mod replay_core;
+pub mod replay_protocol;
 mod source;
 
 use std::{

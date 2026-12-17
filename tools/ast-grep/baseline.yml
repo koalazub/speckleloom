@@ -14,6 +14,8 @@ rules:
     crates/native-preview/src/lib.rs: [new_with_config]
     crates/native-recording/src/completion_marker.rs: [abort_failed_start, begin_after_exclusive_create, finish_after_file_and_directory_sync]
     crates/native-recording/src/lib.rs: [discard_incomplete_output, start, start_with_notifications, submit, submit_piezo]
+    crates/native-replay/src/replay_core/filters.rs: [apply, new, prepare, set_bypass, set_filters]
+    crates/native-replay/src/replay_protocol.rs: [configuration_state_packet, decode_device_attachment, diagnostics_packet, diagnostics_packet_with_recording, encode_command, encode_command_with_path, encode_display_request, encode_export_cancel, encode_replay_command, export_progress_packet, frame_packet, replay_export_result, replay_ready, replay_result, session_error, session_finished, session_ready, session_ready_for]
     crates/native-stream-types/src/recording_context.rs: [from_metadata, validate]
     crates/prophesee-events/src/cli/mod.rs: [run_cli, run_cli_with_cancellation]
     crates/prophesee-events/src/importer/roi.rs: [list_triggers, new, parse, parse, resolve_trigger_window]
@@ -32,7 +34,8 @@ rules:
     research/crates/speckle-analysis/src/sweep.rs: [evaluate_manifest, run]
     research/crates/speckle-analysis/src/sweep_viz.rs: [write_sweep_svgs]
     research/crates/speckle-analysis/src/workbench.rs: [run, write_workbench_html]
-  library-trait-error: {}
+  library-trait-error:
+    crates/native-replay/src/replay_core/worker.rs: [commit_relocation, index_now, join_export, poll_export, preview_frame, preview_update, probe_relocation, read_batch, reset_preview, seek, seek_relocation, send_control, send_frame, send_piezo, set_preview_accumulation_ms, start_export, validate_preview_reset]
   lossy-map-err:
     crates/capture-protocol/src/configuration/capabilities.rs: [4822637fd12774bf1, 60a415673d7cd98df, bc3b375027c215bce]
     crates/capture-protocol/src/configuration/codec.rs: [4f5936af47409503c, 5ae7090b886cc64ea]

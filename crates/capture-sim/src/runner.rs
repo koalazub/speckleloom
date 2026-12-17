@@ -481,7 +481,8 @@ impl<'a> ScenarioContext<'a> {
                 }
                 FaultSpec::DropMessage { .. }
                 | FaultSpec::DuplicateMessage { .. }
-                | FaultSpec::CorruptSequence { .. } => {
+                | FaultSpec::CorruptSequence { .. }
+                | FaultSpec::Replay { .. } => {
                     return Err(SimulationError::InvalidFault { index });
                 }
             }
@@ -697,7 +698,9 @@ impl<'a> ScenarioContext<'a> {
                         corrupted_sequence,
                     })?;
                 }
-                FaultSpec::DelayWake { .. } | FaultSpec::StallWake { .. } => {
+                FaultSpec::DelayWake { .. }
+                | FaultSpec::StallWake { .. }
+                | FaultSpec::Replay { .. } => {
                     return Err(SimulationError::InvalidFault { index });
                 }
             },
@@ -707,6 +710,18 @@ impl<'a> ScenarioContext<'a> {
 
     pub fn record_event(&mut self, event: TraceEventKind) -> Result<(), SimulationError> {
         self.runtime.record(event)
+    }
+
+    pub fn replay_fault(&mut self, ordinal: u32) -> Result<Option<FaultSpec>, SimulationError> {
+        let target = FaultTarget::Replay { ordinal };
+        let Some((index, spec)) = self.runtime.find_fault(target) else {
+            return Ok(None);
+        };
+        self.runtime.record(TraceEventKind::FaultInjected {
+            index,
+            fault: spec,
+        })?;
+        Ok(Some(spec))
     }
 }
 
@@ -1094,7 +1109,7 @@ mod tests {
                 FaultSpec::CorruptSequence { .. } => {
                     assert!(trace_text.contains("message_corrupted"));
                 }
-                FaultSpec::StallWake { .. } => {}
+                FaultSpec::StallWake { .. } | FaultSpec::Replay { .. } => {}
             }
         }
     }

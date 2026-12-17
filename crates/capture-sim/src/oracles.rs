@@ -4,7 +4,10 @@ use std::fmt;
 use crate::clock::SimTime;
 use crate::kernel::{ActorId, KernelCounters};
 use crate::plan::{RunLimits, TraceLimits};
-use crate::trace::{TraceEventKind, TraceMetadata, TraceRecord, TraceStats};
+use crate::trace::{
+    ReplayLifecycleState, ReplayOutputTraceEvent, ReplayTraceEvent, TraceEventKind, TraceMetadata,
+    TraceRecord, TraceStats,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulationStatus {
@@ -20,6 +23,7 @@ pub enum OracleId {
     Liveness,
     Accounting,
     Bounds,
+    Replay,
 }
 
 impl OracleId {
@@ -28,6 +32,7 @@ impl OracleId {
         Self::Liveness,
         Self::Accounting,
         Self::Bounds,
+        Self::Replay,
     ];
 
     pub const fn code(self) -> u32 {
@@ -36,6 +41,7 @@ impl OracleId {
             Self::Liveness => 2,
             Self::Accounting => 3,
             Self::Bounds => 4,
+            Self::Replay => 5,
         }
     }
 
@@ -45,6 +51,7 @@ impl OracleId {
             Self::Liveness => "liveness",
             Self::Accounting => "accounting",
             Self::Bounds => "bounds",
+            Self::Replay => "replay",
         }
     }
 }
@@ -142,12 +149,108 @@ pub enum BoundsViolation {
     TraceBytes { stored_bytes: u64, limit: u64 },
 }
 
+pub const MAX_REPLAY_COMMAND_LATENCY_NS: u64 = 10_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayViolation {
+    IllegalLifecycle {
+        actor: ActorId,
+        from: ReplayLifecycleState,
+        to: ReplayLifecycleState,
+    },
+    TerminalActivity {
+        actor: ActorId,
+        state: ReplayLifecycleState,
+    },
+    ExportLifecycle {
+        actor: ActorId,
+        request_id: u64,
+        active: bool,
+    },
+    FinalizationActiveExport {
+        actor: ActorId,
+        request_id: u64,
+    },
+    FinalizationMissingOutputClose {
+        actor: ActorId,
+    },
+    FinalizationUndrained {
+        actor: ActorId,
+        control_count: u64,
+        control_bytes: u64,
+        frame_pending: bool,
+        piezo_pending: bool,
+    },
+    FinalizationOutputFailed {
+        actor: ActorId,
+    },
+    EventCountMismatch {
+        actor: ActorId,
+        expected: u64,
+        actual: u64,
+    },
+    TriggerCountMismatch {
+        actor: ActorId,
+        expected: u64,
+        actual: u64,
+    },
+    DiagnosticsSequence {
+        actor: ActorId,
+        previous: u64,
+        current: u64,
+    },
+    DiagnosticsTotalsRegression {
+        actor: ActorId,
+    },
+    FrameCadence {
+        actor: ActorId,
+        previous_ns: u64,
+        current_ns: u64,
+        minimum_ns: u64,
+    },
+    FrameDroppedRegression {
+        actor: ActorId,
+        previous: u64,
+        current: u64,
+    },
+    QueueCountLimit {
+        actor: ActorId,
+        count: u64,
+        limit: u64,
+    },
+    QueueByteLimit {
+        actor: ActorId,
+        bytes: u64,
+        limit: u64,
+    },
+    QueueAccountingMismatch {
+        actor: ActorId,
+        expected_count: u64,
+        actual_count: u64,
+        expected_bytes: u64,
+        actual_bytes: u64,
+    },
+    OutputWrittenUnaccounted {
+        actor: ActorId,
+    },
+    OutputAfterFailure {
+        actor: ActorId,
+    },
+    CommandLatency {
+        actor: ActorId,
+        sequence: u64,
+        elapsed_ns: u64,
+        limit_ns: u64,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OracleViolation {
     Protocol(ProtocolViolation),
     Liveness(LivenessViolation),
     Accounting(AccountingViolation),
     Bounds(BoundsViolation),
+    Replay(ReplayViolation),
 }
 
 impl OracleViolation {
@@ -157,6 +260,7 @@ impl OracleViolation {
             Self::Liveness(_) => "liveness",
             Self::Accounting(_) => "accounting",
             Self::Bounds(_) => "bounds",
+            Self::Replay(_) => "replay",
         }
     }
 
@@ -202,6 +306,39 @@ impl OracleViolation {
                 BoundsViolation::PendingWakes { .. } => "bounds.pending_wakes",
                 BoundsViolation::TraceRecords { .. } => "bounds.trace_records",
                 BoundsViolation::TraceBytes { .. } => "bounds.trace_bytes",
+            },
+            Self::Replay(violation) => match violation {
+                ReplayViolation::IllegalLifecycle { .. } => "replay.illegal_lifecycle",
+                ReplayViolation::TerminalActivity { .. } => "replay.terminal_activity",
+                ReplayViolation::ExportLifecycle { .. } => "replay.export_lifecycle",
+                ReplayViolation::FinalizationActiveExport { .. } => {
+                    "replay.finalization_active_export"
+                }
+                ReplayViolation::FinalizationMissingOutputClose { .. } => {
+                    "replay.finalization_missing_output_close"
+                }
+                ReplayViolation::FinalizationUndrained { .. } => "replay.finalization_undrained",
+                ReplayViolation::FinalizationOutputFailed { .. } => {
+                    "replay.finalization_output_failed"
+                }
+                ReplayViolation::EventCountMismatch { .. } => "replay.event_count_mismatch",
+                ReplayViolation::TriggerCountMismatch { .. } => "replay.trigger_count_mismatch",
+                ReplayViolation::DiagnosticsSequence { .. } => "replay.diagnostics_sequence",
+                ReplayViolation::DiagnosticsTotalsRegression { .. } => {
+                    "replay.diagnostics_totals_regression"
+                }
+                ReplayViolation::FrameCadence { .. } => "replay.frame_cadence",
+                ReplayViolation::FrameDroppedRegression { .. } => "replay.frame_dropped_regression",
+                ReplayViolation::QueueCountLimit { .. } => "replay.queue_count_limit",
+                ReplayViolation::QueueByteLimit { .. } => "replay.queue_byte_limit",
+                ReplayViolation::QueueAccountingMismatch { .. } => {
+                    "replay.queue_accounting_mismatch"
+                }
+                ReplayViolation::OutputWrittenUnaccounted { .. } => {
+                    "replay.output_written_unaccounted"
+                }
+                ReplayViolation::OutputAfterFailure { .. } => "replay.output_after_failure",
+                ReplayViolation::CommandLatency { .. } => "replay.command_latency",
             },
         }
     }
@@ -345,6 +482,154 @@ impl fmt::Display for OracleViolation {
                     "stored trace bytes {stored_bytes} exceed limit {limit}"
                 ),
             },
+            Self::Replay(violation) => match violation {
+                ReplayViolation::IllegalLifecycle { actor, from, to } => write!(
+                    formatter,
+                    "actor {} transitioned from {} to {}",
+                    actor.raw(),
+                    from.name(),
+                    to.name()
+                ),
+                ReplayViolation::TerminalActivity { actor, state } => write!(
+                    formatter,
+                    "actor {} emitted activity after terminal state {}",
+                    actor.raw(),
+                    state.name()
+                ),
+                ReplayViolation::ExportLifecycle {
+                    actor,
+                    request_id,
+                    active,
+                } => write!(
+                    formatter,
+                    "actor {} export request {request_id} violated active={active} lifecycle",
+                    actor.raw()
+                ),
+                ReplayViolation::FinalizationActiveExport { actor, request_id } => write!(
+                    formatter,
+                    "actor {} finalized with active export {request_id}",
+                    actor.raw()
+                ),
+                ReplayViolation::FinalizationMissingOutputClose { actor } => write!(
+                    formatter,
+                    "actor {} finalized before output closed",
+                    actor.raw()
+                ),
+                ReplayViolation::FinalizationUndrained {
+                    actor,
+                    control_count,
+                    control_bytes,
+                    frame_pending,
+                    piezo_pending,
+                } => write!(
+                    formatter,
+                    "actor {} finalized with undrained output control_count={control_count} control_bytes={control_bytes} frame_pending={frame_pending} piezo_pending={piezo_pending}",
+                    actor.raw()
+                ),
+                ReplayViolation::FinalizationOutputFailed { actor } => write!(
+                    formatter,
+                    "actor {} reported clean finalization with failed output",
+                    actor.raw()
+                ),
+                ReplayViolation::EventCountMismatch {
+                    actor,
+                    expected,
+                    actual,
+                } => write!(
+                    formatter,
+                    "actor {} finalized {actual} events after {expected} accepted",
+                    actor.raw()
+                ),
+                ReplayViolation::TriggerCountMismatch {
+                    actor,
+                    expected,
+                    actual,
+                } => write!(
+                    formatter,
+                    "actor {} finalized {actual} triggers after {expected} accepted",
+                    actor.raw()
+                ),
+                ReplayViolation::DiagnosticsSequence {
+                    actor,
+                    previous,
+                    current,
+                } => write!(
+                    formatter,
+                    "actor {} diagnostics sequence {current} after {previous}",
+                    actor.raw()
+                ),
+                ReplayViolation::DiagnosticsTotalsRegression { actor } => write!(
+                    formatter,
+                    "actor {} diagnostic totals regressed",
+                    actor.raw()
+                ),
+                ReplayViolation::FrameCadence {
+                    actor,
+                    previous_ns,
+                    current_ns,
+                    minimum_ns,
+                } => write!(
+                    formatter,
+                    "actor {} frame at {current_ns} ns followed {previous_ns} ns within minimum {minimum_ns} ns",
+                    actor.raw()
+                ),
+                ReplayViolation::FrameDroppedRegression {
+                    actor,
+                    previous,
+                    current,
+                } => write!(
+                    formatter,
+                    "actor {} dropped frame count regressed from {previous} to {current}",
+                    actor.raw()
+                ),
+                ReplayViolation::QueueCountLimit {
+                    actor,
+                    count,
+                    limit,
+                } => write!(
+                    formatter,
+                    "actor {} output control count {count} exceeds limit {limit}",
+                    actor.raw()
+                ),
+                ReplayViolation::QueueByteLimit {
+                    actor,
+                    bytes,
+                    limit,
+                } => write!(
+                    formatter,
+                    "actor {} output control bytes {bytes} exceed limit {limit}",
+                    actor.raw()
+                ),
+                ReplayViolation::QueueAccountingMismatch {
+                    actor,
+                    expected_count,
+                    actual_count,
+                    expected_bytes,
+                    actual_bytes,
+                } => write!(
+                    formatter,
+                    "actor {} output queue accounting expected count={expected_count} bytes={expected_bytes} got count={actual_count} bytes={actual_bytes}",
+                    actor.raw()
+                ),
+                ReplayViolation::OutputWrittenUnaccounted { actor } => write!(
+                    formatter,
+                    "actor {} wrote an unaccounted output packet",
+                    actor.raw()
+                ),
+                ReplayViolation::OutputAfterFailure { actor } => {
+                    write!(formatter, "actor {} used failed output", actor.raw())
+                }
+                ReplayViolation::CommandLatency {
+                    actor,
+                    sequence,
+                    elapsed_ns,
+                    limit_ns,
+                } => write!(
+                    formatter,
+                    "actor {} command {sequence} latency {elapsed_ns} ns exceeds {limit_ns} ns",
+                    actor.raw()
+                ),
+            },
         }
     }
 }
@@ -453,6 +738,9 @@ impl OracleRegistry {
         registry
             .oracles
             .insert(OracleId::Bounds, Box::new(BoundsOracle::new()));
+        registry
+            .oracles
+            .insert(OracleId::Replay, Box::new(ReplayOracle::new()));
         registry
     }
 
@@ -648,7 +936,8 @@ impl Oracle for ProtocolOracle {
             | TraceEventKind::MessageDropped { .. }
             | TraceEventKind::MessageDuplicated { .. }
             | TraceEventKind::MessageCorrupted { .. }
-            | TraceEventKind::OracleFailed { .. } => {}
+            | TraceEventKind::OracleFailed { .. }
+            | TraceEventKind::Replay { .. } => {}
         }
         Ok(())
     }
@@ -935,6 +1224,561 @@ impl Oracle for BoundsOracle {
                 context,
             ));
         }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReplayClosedSnapshot {
+    control_count: u64,
+    control_bytes: u64,
+    frame_pending: bool,
+    piezo_pending: bool,
+    failed: bool,
+}
+
+#[derive(Debug, Default)]
+struct ReplayActorState {
+    lifecycle: Option<ReplayLifecycleState>,
+    active_export: Option<u64>,
+    control_count_limit: Option<u64>,
+    control_byte_limit: Option<u64>,
+    control_count: u64,
+    control_bytes: u64,
+    frame_pending: bool,
+    piezo_pending: bool,
+    dropped_frames: u64,
+    output_failed: bool,
+    output_closed: Option<ReplayClosedSnapshot>,
+    events_total: u64,
+    triggers_total: u64,
+    diagnostics_sequence: u64,
+    diagnostics_events: u64,
+    diagnostics_triggers: u64,
+    last_frame_time: Option<SimTime>,
+}
+
+fn replay_failure(violation: ReplayViolation, context: &OracleContext<'_>) -> OracleFailure {
+    OracleFailure::new(
+        OracleId::Replay,
+        OracleViolation::Replay(violation),
+        context.now,
+        context.steps,
+    )
+}
+
+fn replay_transition_legal(from: ReplayLifecycleState, to: ReplayLifecycleState) -> bool {
+    match (from, to) {
+        (ReplayLifecycleState::Created, ReplayLifecycleState::Ready)
+        | (ReplayLifecycleState::Created, ReplayLifecycleState::Failed)
+        | (ReplayLifecycleState::Created, ReplayLifecycleState::Finalizing)
+        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Playing)
+        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Paused)
+        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Failed)
+        | (ReplayLifecycleState::Ready, ReplayLifecycleState::Finalizing)
+        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Paused)
+        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Playing)
+        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Failed)
+        | (ReplayLifecycleState::Playing, ReplayLifecycleState::Finalizing)
+        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Playing)
+        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Paused)
+        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Failed)
+        | (ReplayLifecycleState::Paused, ReplayLifecycleState::Finalizing)
+        | (ReplayLifecycleState::Finalizing, ReplayLifecycleState::Finalized)
+        | (ReplayLifecycleState::Finalizing, ReplayLifecycleState::Failed) => true,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReplayOracle {
+    actors: BTreeMap<ActorId, ReplayActorState>,
+    commands_sent: BTreeMap<(ActorId, u64), SimTime>,
+}
+
+impl ReplayOracle {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn observe_replay(
+        &mut self,
+        record: &TraceRecord,
+        actor: ActorId,
+        event: ReplayTraceEvent,
+        context: &OracleContext<'_>,
+    ) -> Result<(), OracleFailure> {
+        let state = self.actors.entry(actor).or_default();
+        if let Some(lifecycle) = state.lifecycle
+            && matches!(
+                lifecycle,
+                ReplayLifecycleState::Finalized | ReplayLifecycleState::Failed
+            )
+            && !matches!(event, ReplayTraceEvent::Lifecycle { .. })
+        {
+            return Err(replay_failure(
+                ReplayViolation::TerminalActivity {
+                    actor,
+                    state: lifecycle,
+                },
+                context,
+            ));
+        }
+        match event {
+            ReplayTraceEvent::Lifecycle { state: next } => {
+                if let Some(previous) = state.lifecycle {
+                    if matches!(
+                        previous,
+                        ReplayLifecycleState::Finalized | ReplayLifecycleState::Failed
+                    ) {
+                        return Err(replay_failure(
+                            ReplayViolation::TerminalActivity {
+                                actor,
+                                state: previous,
+                            },
+                            context,
+                        ));
+                    }
+                    if !replay_transition_legal(previous, next) {
+                        return Err(replay_failure(
+                            ReplayViolation::IllegalLifecycle {
+                                actor,
+                                from: previous,
+                                to: next,
+                            },
+                            context,
+                        ));
+                    }
+                }
+                if next == ReplayLifecycleState::Finalizing
+                    && let Some(request_id) = state.active_export
+                {
+                    return Err(replay_failure(
+                        ReplayViolation::FinalizationActiveExport { actor, request_id },
+                        context,
+                    ));
+                }
+                state.lifecycle = Some(next);
+            }
+            ReplayTraceEvent::Limits {
+                control_count_limit,
+                control_byte_limit,
+                ..
+            } => {
+                state.control_count_limit = Some(control_count_limit);
+                state.control_byte_limit = Some(control_byte_limit);
+            }
+            ReplayTraceEvent::CommandSent { .. } => {}
+            ReplayTraceEvent::CommandOutcome {
+                sequence,
+                operation,
+                ..
+            } => {
+                if operation == crate::trace::ReplayOperationTrace::ExportClip {
+                    return Ok(());
+                }
+                if let Some(sent_at) = self.commands_sent.get(&(actor, sequence)).copied() {
+                    let elapsed_ns = record
+                        .time
+                        .nanoseconds()
+                        .saturating_sub(sent_at.nanoseconds());
+                    if elapsed_ns > MAX_REPLAY_COMMAND_LATENCY_NS {
+                        return Err(replay_failure(
+                            ReplayViolation::CommandLatency {
+                                actor,
+                                sequence,
+                                elapsed_ns,
+                                limit_ns: MAX_REPLAY_COMMAND_LATENCY_NS,
+                            },
+                            context,
+                        ));
+                    }
+                }
+            }
+            ReplayTraceEvent::DecodeRejected { .. } | ReplayTraceEvent::FaultApplied { .. } => {}
+            ReplayTraceEvent::BatchAccepted {
+                events, triggers, ..
+            } => {
+                state.events_total = state.events_total.saturating_add(events);
+                state.triggers_total = state.triggers_total.saturating_add(triggers);
+            }
+            ReplayTraceEvent::FilterApplied { .. } | ReplayTraceEvent::Relocation { .. } => {}
+            ReplayTraceEvent::FrameEmitted {
+                immediate,
+                frame_interval_ns,
+                dropped_frames,
+                ..
+            } => {
+                if dropped_frames < state.dropped_frames {
+                    return Err(replay_failure(
+                        ReplayViolation::FrameDroppedRegression {
+                            actor,
+                            previous: state.dropped_frames,
+                            current: dropped_frames,
+                        },
+                        context,
+                    ));
+                }
+                if !immediate
+                    && frame_interval_ns > 0
+                    && let Some(previous) = state.last_frame_time
+                {
+                    let earliest = previous.nanoseconds().saturating_add(frame_interval_ns);
+                    if record.time.nanoseconds() < earliest {
+                        return Err(replay_failure(
+                            ReplayViolation::FrameCadence {
+                                actor,
+                                previous_ns: previous.nanoseconds(),
+                                current_ns: record.time.nanoseconds(),
+                                minimum_ns: frame_interval_ns,
+                            },
+                            context,
+                        ));
+                    }
+                }
+                state.last_frame_time = Some(record.time);
+                state.dropped_frames = dropped_frames;
+            }
+            ReplayTraceEvent::LoopRestarted { .. } => {
+                state.last_frame_time = None;
+            }
+            ReplayTraceEvent::Diagnostics {
+                sequence,
+                total_events,
+                total_triggers,
+            } => {
+                if sequence <= state.diagnostics_sequence {
+                    return Err(replay_failure(
+                        ReplayViolation::DiagnosticsSequence {
+                            actor,
+                            previous: state.diagnostics_sequence,
+                            current: sequence,
+                        },
+                        context,
+                    ));
+                }
+                if total_events < state.diagnostics_events
+                    || total_triggers < state.diagnostics_triggers
+                {
+                    return Err(replay_failure(
+                        ReplayViolation::DiagnosticsTotalsRegression { actor },
+                        context,
+                    ));
+                }
+                state.diagnostics_sequence = sequence;
+                state.diagnostics_events = total_events;
+                state.diagnostics_triggers = total_triggers;
+            }
+            ReplayTraceEvent::Export { request_id, phase } => {
+                let active = state.active_export == Some(request_id);
+                match phase {
+                    crate::trace::ReplayExportTracePhase::Started => {
+                        if state.active_export.is_some() {
+                            return Err(replay_failure(
+                                ReplayViolation::ExportLifecycle {
+                                    actor,
+                                    request_id,
+                                    active: false,
+                                },
+                                context,
+                            ));
+                        }
+                        state.active_export = Some(request_id);
+                    }
+                    crate::trace::ReplayExportTracePhase::CancelledRequested
+                    | crate::trace::ReplayExportTracePhase::Progress => {
+                        if !active {
+                            return Err(replay_failure(
+                                ReplayViolation::ExportLifecycle {
+                                    actor,
+                                    request_id,
+                                    active,
+                                },
+                                context,
+                            ));
+                        }
+                    }
+                    crate::trace::ReplayExportTracePhase::Completed
+                    | crate::trace::ReplayExportTracePhase::Cancelled
+                    | crate::trace::ReplayExportTracePhase::Failed => {
+                        if !active {
+                            return Err(replay_failure(
+                                ReplayViolation::ExportLifecycle {
+                                    actor,
+                                    request_id,
+                                    active,
+                                },
+                                context,
+                            ));
+                        }
+                        state.active_export = None;
+                    }
+                    crate::trace::ReplayExportTracePhase::LateCompletionIgnored => {}
+                }
+            }
+            ReplayTraceEvent::Output { event } => match event {
+                ReplayOutputTraceEvent::Enqueued {
+                    kind,
+                    bytes,
+                    control_count,
+                    control_bytes,
+                    frame_pending,
+                    piezo_pending,
+                    dropped_frames,
+                } => {
+                    if state.output_failed {
+                        return Err(replay_failure(
+                            ReplayViolation::OutputAfterFailure { actor },
+                            context,
+                        ));
+                    }
+                    if let Some(limit) = state.control_count_limit
+                        && control_count > limit
+                    {
+                        return Err(replay_failure(
+                            ReplayViolation::QueueCountLimit {
+                                actor,
+                                count: control_count,
+                                limit,
+                            },
+                            context,
+                        ));
+                    }
+                    if let Some(limit) = state.control_byte_limit
+                        && control_bytes > limit
+                    {
+                        return Err(replay_failure(
+                            ReplayViolation::QueueByteLimit {
+                                actor,
+                                bytes: control_bytes,
+                                limit,
+                            },
+                            context,
+                        ));
+                    }
+                    let (expected_count, expected_bytes) = match kind {
+                        crate::trace::ReplayOutputTraceKind::Control => (
+                            state.control_count.saturating_add(1),
+                            state.control_bytes.saturating_add(bytes),
+                        ),
+                        crate::trace::ReplayOutputTraceKind::Frame
+                        | crate::trace::ReplayOutputTraceKind::Piezo => {
+                            (state.control_count, state.control_bytes)
+                        }
+                    };
+                    if control_count != expected_count || control_bytes != expected_bytes {
+                        return Err(replay_failure(
+                            ReplayViolation::QueueAccountingMismatch {
+                                actor,
+                                expected_count,
+                                actual_count: control_count,
+                                expected_bytes,
+                                actual_bytes: control_bytes,
+                            },
+                            context,
+                        ));
+                    }
+                    if dropped_frames < state.dropped_frames {
+                        return Err(replay_failure(
+                            ReplayViolation::FrameDroppedRegression {
+                                actor,
+                                previous: state.dropped_frames,
+                                current: dropped_frames,
+                            },
+                            context,
+                        ));
+                    }
+                    state.control_count = control_count;
+                    state.control_bytes = control_bytes;
+                    state.frame_pending = frame_pending;
+                    state.piezo_pending = piezo_pending;
+                    state.dropped_frames = dropped_frames;
+                }
+                ReplayOutputTraceEvent::Discarded {
+                    control_count,
+                    control_bytes,
+                    frame_pending,
+                    piezo_pending,
+                    dropped_frames,
+                } => {
+                    if dropped_frames < state.dropped_frames {
+                        return Err(replay_failure(
+                            ReplayViolation::FrameDroppedRegression {
+                                actor,
+                                previous: state.dropped_frames,
+                                current: dropped_frames,
+                            },
+                            context,
+                        ));
+                    }
+                    state.control_count = control_count;
+                    state.control_bytes = control_bytes;
+                    state.frame_pending = frame_pending;
+                    state.piezo_pending = piezo_pending;
+                    state.dropped_frames = dropped_frames;
+                }
+                ReplayOutputTraceEvent::Written { kind, bytes } => {
+                    if state.output_failed {
+                        return Err(replay_failure(
+                            ReplayViolation::OutputAfterFailure { actor },
+                            context,
+                        ));
+                    }
+                    match kind {
+                        crate::trace::ReplayOutputTraceKind::Control => {
+                            if state.control_count == 0 || state.control_bytes < bytes {
+                                return Err(replay_failure(
+                                    ReplayViolation::OutputWrittenUnaccounted { actor },
+                                    context,
+                                ));
+                            }
+                            state.control_count -= 1;
+                            state.control_bytes -= bytes;
+                        }
+                        crate::trace::ReplayOutputTraceKind::Frame => {
+                            if !state.frame_pending {
+                                return Err(replay_failure(
+                                    ReplayViolation::OutputWrittenUnaccounted { actor },
+                                    context,
+                                ));
+                            }
+                            state.frame_pending = false;
+                        }
+                        crate::trace::ReplayOutputTraceKind::Piezo => {
+                            if !state.piezo_pending {
+                                return Err(replay_failure(
+                                    ReplayViolation::OutputWrittenUnaccounted { actor },
+                                    context,
+                                ));
+                            }
+                            state.piezo_pending = false;
+                        }
+                    }
+                }
+                ReplayOutputTraceEvent::Closed {
+                    control_count,
+                    control_bytes,
+                    frame_pending,
+                    piezo_pending,
+                    failed,
+                } => {
+                    state.output_closed = Some(ReplayClosedSnapshot {
+                        control_count,
+                        control_bytes,
+                        frame_pending,
+                        piezo_pending,
+                        failed,
+                    });
+                    state.control_count = control_count;
+                    state.control_bytes = control_bytes;
+                    state.frame_pending = frame_pending;
+                    state.piezo_pending = piezo_pending;
+                    state.output_failed |= failed;
+                }
+                ReplayOutputTraceEvent::Failed { failure } => {
+                    if matches!(
+                        failure,
+                        crate::trace::ReplayOutputFailureKind::Stalled
+                            | crate::trace::ReplayOutputFailureKind::BrokenPipe
+                            | crate::trace::ReplayOutputFailureKind::Closed
+                    ) {
+                        state.output_failed = true;
+                    }
+                }
+            },
+            ReplayTraceEvent::Finalized {
+                total_events,
+                total_triggers,
+                outcome,
+            } => {
+                if let Some(request_id) = state.active_export {
+                    return Err(replay_failure(
+                        ReplayViolation::FinalizationActiveExport { actor, request_id },
+                        context,
+                    ));
+                }
+                let Some(closed) = state.output_closed else {
+                    return Err(replay_failure(
+                        ReplayViolation::FinalizationMissingOutputClose { actor },
+                        context,
+                    ));
+                };
+                if outcome == crate::trace::ReplayFinalizationOutcome::Clean {
+                    if state.output_failed || closed.failed {
+                        return Err(replay_failure(
+                            ReplayViolation::FinalizationOutputFailed { actor },
+                            context,
+                        ));
+                    }
+                    if closed.control_count != 0
+                        || closed.control_bytes != 0
+                        || closed.frame_pending
+                        || closed.piezo_pending
+                    {
+                        return Err(replay_failure(
+                            ReplayViolation::FinalizationUndrained {
+                                actor,
+                                control_count: closed.control_count,
+                                control_bytes: closed.control_bytes,
+                                frame_pending: closed.frame_pending,
+                                piezo_pending: closed.piezo_pending,
+                            },
+                            context,
+                        ));
+                    }
+                }
+                if total_events != state.events_total {
+                    return Err(replay_failure(
+                        ReplayViolation::EventCountMismatch {
+                            actor,
+                            expected: state.events_total,
+                            actual: total_events,
+                        },
+                        context,
+                    ));
+                }
+                if total_triggers != state.triggers_total {
+                    return Err(replay_failure(
+                        ReplayViolation::TriggerCountMismatch {
+                            actor,
+                            expected: state.triggers_total,
+                            actual: total_triggers,
+                        },
+                        context,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Oracle for ReplayOracle {
+    fn id(&self) -> OracleId {
+        OracleId::Replay
+    }
+
+    fn observe(
+        &mut self,
+        record: &TraceRecord,
+        context: &OracleContext<'_>,
+    ) -> Result<(), OracleFailure> {
+        match record.event {
+            TraceEventKind::Replay {
+                actor,
+                event: ReplayTraceEvent::CommandSent { sequence, .. },
+            } => {
+                self.commands_sent.insert((actor, sequence), record.time);
+            }
+            TraceEventKind::Replay { actor, event } => {
+                self.observe_replay(record, actor, event, context)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, _context: &OracleContext<'_>) -> Result<(), OracleFailure> {
         Ok(())
     }
 }
@@ -1605,11 +2449,13 @@ mod tests {
                 OracleId::Protocol,
                 OracleId::Liveness,
                 OracleId::Accounting,
-                OracleId::Bounds
+                OracleId::Bounds,
+                OracleId::Replay
             ]
         );
         assert_eq!(OracleId::Protocol.code(), 1);
         assert_eq!(OracleId::Bounds.code(), 4);
+        assert_eq!(OracleId::Replay.code(), 5);
         let mut registry = registry;
         assert_eq!(
             registry.register(Box::new(BoundsOracle::new())),
@@ -1650,5 +2496,263 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(failure.code(), "protocol.duplicate_issue");
+    }
+
+    #[test]
+    fn replay_oracle_rejects_illegal_lifecycle_cadence_queue_and_finalization() {
+        use super::ReplayOracle;
+        use crate::trace::{
+            ReplayLifecycleState, ReplayOutputTraceEvent, ReplayOutputTraceKind, ReplayTraceEvent,
+            ReplayOutputFailureKind,
+        };
+        let metadata = metadata();
+        let limits = RunLimits {
+            max_steps: 100,
+            max_virtual_time_ns: 1_000_000,
+            max_pending_wakes: 10,
+        };
+        let trace_limits = TraceLimits {
+            max_records: 100,
+            max_bytes: 100_000,
+        };
+        let context = base_context(
+            &metadata,
+            &limits,
+            &trace_limits,
+            SimulationStatus::Completed,
+        );
+        let actor = ActorId::new(7);
+        let at = |sequence: u64, time_ns: u64, event: ReplayTraceEvent| TraceRecord {
+            sequence,
+            time: SimTime::from_nanoseconds(time_ns),
+            event: TraceEventKind::Replay { actor, event },
+        };
+        let mut oracle = ReplayOracle::new();
+        oracle
+            .observe(
+                &at(
+                    1,
+                    0,
+                    ReplayTraceEvent::Lifecycle {
+                        state: ReplayLifecycleState::Created,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        let illegal = oracle
+            .observe(
+                &at(
+                    2,
+                    1,
+                    ReplayTraceEvent::Lifecycle {
+                        state: ReplayLifecycleState::Finalized,
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(
+            illegal.violation,
+            OracleViolation::Replay(super::ReplayViolation::IllegalLifecycle {
+                actor,
+                from: ReplayLifecycleState::Created,
+                to: ReplayLifecycleState::Finalized,
+            })
+        );
+
+        let mut cadence = ReplayOracle::new();
+        for record in [
+            at(
+                1,
+                0,
+                ReplayTraceEvent::Lifecycle {
+                    state: ReplayLifecycleState::Created,
+                },
+            ),
+            at(
+                2,
+                1,
+                ReplayTraceEvent::Lifecycle {
+                    state: ReplayLifecycleState::Ready,
+                },
+            ),
+            at(
+                3,
+                2,
+                ReplayTraceEvent::Lifecycle {
+                    state: ReplayLifecycleState::Playing,
+                },
+            ),
+            at(
+                4,
+                10,
+                ReplayTraceEvent::FrameEmitted {
+                    sensor_clock_us: 10,
+                    immediate: false,
+                    frame_interval_ns: 100,
+                    dropped_frames: 0,
+                },
+            ),
+        ] {
+            cadence.observe(&record, &context).unwrap();
+        }
+        let cadence_error = cadence
+            .observe(
+                &at(
+                    5,
+                    50,
+                    ReplayTraceEvent::FrameEmitted {
+                        sensor_clock_us: 50,
+                        immediate: false,
+                        frame_interval_ns: 100,
+                        dropped_frames: 0,
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            cadence_error.violation,
+            OracleViolation::Replay(super::ReplayViolation::FrameCadence { .. })
+        ));
+
+        let mut queue = ReplayOracle::new();
+        queue
+            .observe(
+                &at(
+                    1,
+                    0,
+                    ReplayTraceEvent::Lifecycle {
+                        state: ReplayLifecycleState::Created,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        queue
+            .observe(
+                &at(
+                    2,
+                    1,
+                    ReplayTraceEvent::Limits {
+                        control_count_limit: 1,
+                        control_byte_limit: 64,
+                        frame_interval_ns: 100,
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        queue
+            .observe(
+                &at(
+                    3,
+                    2,
+                    ReplayTraceEvent::Output {
+                        event: ReplayOutputTraceEvent::Enqueued {
+                            kind: ReplayOutputTraceKind::Control,
+                            bytes: 4,
+                            control_count: 1,
+                            control_bytes: 4,
+                            frame_pending: false,
+                            piezo_pending: false,
+                            dropped_frames: 0,
+                        },
+                    },
+                ),
+                &context,
+            )
+            .unwrap();
+        let queue_error = queue
+            .observe(
+                &at(
+                    4,
+                    3,
+                    ReplayTraceEvent::Output {
+                        event: ReplayOutputTraceEvent::Enqueued {
+                            kind: ReplayOutputTraceKind::Control,
+                            bytes: 4,
+                            control_count: 2,
+                            control_bytes: 8,
+                            frame_pending: false,
+                            piezo_pending: false,
+                            dropped_frames: 0,
+                        },
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(
+            queue_error.violation,
+            OracleViolation::Replay(super::ReplayViolation::QueueCountLimit {
+                actor,
+                count: 2,
+                limit: 1,
+            })
+        );
+
+        let mut finalization = ReplayOracle::new();
+        for record in [
+            at(
+                1,
+                0,
+                ReplayTraceEvent::Lifecycle {
+                    state: ReplayLifecycleState::Created,
+                },
+            ),
+            at(
+                2,
+                1,
+                ReplayTraceEvent::Lifecycle {
+                    state: ReplayLifecycleState::Finalizing,
+                },
+            ),
+            at(
+                3,
+                2,
+                ReplayTraceEvent::Output {
+                    event: ReplayOutputTraceEvent::Failed {
+                        failure: ReplayOutputFailureKind::BrokenPipe,
+                    },
+                },
+            ),
+            at(
+                4,
+                3,
+                ReplayTraceEvent::Output {
+                    event: ReplayOutputTraceEvent::Closed {
+                        control_count: 0,
+                        control_bytes: 0,
+                        frame_pending: false,
+                        piezo_pending: false,
+                        failed: true,
+                    },
+                },
+            ),
+        ] {
+            finalization.observe(&record, &context).unwrap();
+        }
+        let finalization_error = finalization
+            .observe(
+                &at(
+                    5,
+                    4,
+                    ReplayTraceEvent::Finalized {
+                        total_events: 0,
+                        total_triggers: 0,
+                        outcome: crate::trace::ReplayFinalizationOutcome::Clean,
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(
+            finalization_error.violation,
+            OracleViolation::Replay(super::ReplayViolation::FinalizationOutputFailed {
+                actor,
+            })
+        );
     }
 }

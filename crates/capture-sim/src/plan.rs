@@ -18,36 +18,39 @@ pub const MIN_TRACE_BYTES: u64 = 512;
 pub const MAX_FAULT_SPECS: usize = 256;
 pub const MAX_FAULT_DELAY_NS: u64 = 86_400_000_000_000;
 
-pub const FAULT_KIND_NAMES: [&str; 5] = [
+pub const FAULT_KIND_NAMES: [&str; 6] = [
     "delay_wake",
     "stall_wake",
     "drop_message",
     "duplicate_message",
     "corrupt_sequence",
+    "replay_fault",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScenarioId {
     ProtocolPipeline,
+    ReplayWorker,
 }
 
 impl ScenarioId {
-    pub const ALL: &'static [ScenarioId] = &[Self::ProtocolPipeline];
+    pub const ALL: &'static [ScenarioId] = &[Self::ProtocolPipeline, Self::ReplayWorker];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::ProtocolPipeline => "protocol_pipeline",
+            Self::ReplayWorker => "replay_worker",
         }
     }
 
     pub fn parse(input: &str) -> Result<Self, PlanError> {
-        if input == "protocol_pipeline" {
-            Ok(Self::ProtocolPipeline)
-        } else {
-            Err(PlanError::UnknownScenario {
+        match input {
+            "protocol_pipeline" => Ok(Self::ProtocolPipeline),
+            "replay_worker" => Ok(Self::ReplayWorker),
+            _ => Err(PlanError::UnknownScenario {
                 name: input.to_owned(),
-            })
+            }),
         }
     }
 }
@@ -56,6 +59,7 @@ impl ScenarioId {
 pub enum FaultTarget {
     Wake { actor: ActorId, ordinal: u32 },
     Message { ordinal: u32 },
+    Replay { ordinal: u32 },
 }
 
 impl fmt::Display for FaultTarget {
@@ -65,6 +69,55 @@ impl fmt::Display for FaultTarget {
                 write!(formatter, "wake actor={} ordinal={ordinal}", actor.raw())
             }
             Self::Message { ordinal } => write!(formatter, "message ordinal={ordinal}"),
+            Self::Replay { ordinal } => write!(formatter, "replay ordinal={ordinal}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayFault {
+    MalformedFrame,
+    TruncatedFrame,
+    OversizedFrame,
+    UnknownEnum,
+    StaleGeneration,
+    DuplicateCommand,
+    OutputQueueFull,
+    OutputStall,
+    OutputEpipe,
+    OutputDrainTimeout,
+    DiskFailure,
+    SourceMutation,
+    SourceCorruption,
+    LateCompletion,
+    ExportTimeout,
+    RelocateFailure,
+    IndexFailure,
+    PreviewError,
+}
+
+impl ReplayFault {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MalformedFrame => "malformed_frame",
+            Self::TruncatedFrame => "truncated_frame",
+            Self::OversizedFrame => "oversized_frame",
+            Self::UnknownEnum => "unknown_enum",
+            Self::StaleGeneration => "stale_generation",
+            Self::DuplicateCommand => "duplicate_command",
+            Self::OutputQueueFull => "output_queue_full",
+            Self::OutputStall => "output_stall",
+            Self::OutputEpipe => "output_epipe",
+            Self::OutputDrainTimeout => "output_drain_timeout",
+            Self::DiskFailure => "disk_failure",
+            Self::SourceMutation => "source_mutation",
+            Self::SourceCorruption => "source_corruption",
+            Self::LateCompletion => "late_completion",
+            Self::ExportTimeout => "export_timeout",
+            Self::RelocateFailure => "relocate_failure",
+            Self::IndexFailure => "index_failure",
+            Self::PreviewError => "preview_error",
         }
     }
 }
@@ -91,6 +144,10 @@ pub enum FaultSpec {
         ordinal: u32,
         delta: u32,
     },
+    Replay {
+        ordinal: u32,
+        fault: ReplayFault,
+    },
 }
 
 impl FaultSpec {
@@ -102,6 +159,7 @@ impl FaultSpec {
             Self::DropMessage { ordinal }
             | Self::DuplicateMessage { ordinal }
             | Self::CorruptSequence { ordinal, .. } => FaultTarget::Message { ordinal },
+            Self::Replay { ordinal, .. } => FaultTarget::Replay { ordinal },
         }
     }
 
@@ -112,6 +170,7 @@ impl FaultSpec {
             Self::DropMessage { .. } => "drop_message",
             Self::DuplicateMessage { .. } => "duplicate_message",
             Self::CorruptSequence { .. } => "corrupt_sequence",
+            Self::Replay { .. } => "replay_fault",
         }
     }
 }
@@ -349,6 +408,11 @@ fn validate_fault(index: usize, fault: FaultSpec) -> Result<(), PlanError> {
                 return Err(invalid(FaultPlanError::ZeroDelta));
             }
         }
+        FaultSpec::Replay { ordinal, .. } => {
+            if ordinal == 0 {
+                return Err(invalid(FaultPlanError::ZeroOrdinal));
+            }
+        }
     }
     Ok(())
 }
@@ -367,6 +431,20 @@ impl ScenarioPlan {
                 trace: TraceLimits {
                     max_records: 1024,
                     max_bytes: 65_536,
+                },
+                faults: Vec::new(),
+            },
+            ScenarioId::ReplayWorker => Self {
+                plan_version: PLAN_VERSION,
+                scenario,
+                limits: RunLimits {
+                    max_steps: 65_536,
+                    max_virtual_time_ns: 60_000_000_000,
+                    max_pending_wakes: 512,
+                },
+                trace: TraceLimits {
+                    max_records: 32_768,
+                    max_bytes: 4_194_304,
                 },
                 faults: Vec::new(),
             },

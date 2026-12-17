@@ -142,7 +142,7 @@ mod tests {
             playback: Playback::Playing,
             rate: 1.0,
             pacing_anchor_us: 0,
-            pacing_anchor_at: Instant::now(),
+            pacing_anchor_at: native_replay::replay_core::ReplayTime::ZERO,
             source: SourceState::Active,
             navigation_generation: 0,
             selection: PlaybackSelection::Committed(

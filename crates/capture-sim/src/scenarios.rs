@@ -36,6 +36,7 @@ pub trait Simulation {
 pub fn create_simulation(scenario: ScenarioId, seed: SimSeed) -> Box<dyn Simulation> {
     match scenario {
         ScenarioId::ProtocolPipeline => Box::new(ProtocolPipelineSimulation::new(seed)),
+        ScenarioId::ReplayWorker => Box::new(crate::replay::ReplaySimulation::new(seed)),
     }
 }
 

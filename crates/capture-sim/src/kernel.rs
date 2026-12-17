@@ -46,6 +46,11 @@ pub enum WakeReason {
     ClientSend,
     ClientTimeout,
     ServerRespond,
+    ReplayClientStep,
+    ReplayWorkerDeadline,
+    ReplayOutputWrite,
+    ReplayExportComplete,
+    ReplayAck,
 }
 
 impl WakeReason {
@@ -54,6 +59,11 @@ impl WakeReason {
             Self::ClientSend => "client_send",
             Self::ClientTimeout => "client_timeout",
             Self::ServerRespond => "server_respond",
+            Self::ReplayClientStep => "replay_client_step",
+            Self::ReplayWorkerDeadline => "replay_worker_deadline",
+            Self::ReplayOutputWrite => "replay_output_write",
+            Self::ReplayExportComplete => "replay_export_complete",
+            Self::ReplayAck => "replay_ack",
         }
     }
 }

@@ -4,7 +4,9 @@ use crate::clock::SimTime;
 use crate::digest::{ConfigHash, TraceHash, sha256};
 use crate::kernel::{ActorId, MessageId, WakeId, WakeReason};
 use crate::oracles::{OracleId, OracleViolation};
-use crate::plan::{FaultSpec, MAX_TRACE_BYTES, MAX_TRACE_RECORDS, ScenarioId, TraceLimits};
+use crate::plan::{
+    FaultSpec, MAX_TRACE_BYTES, MAX_TRACE_RECORDS, ReplayFault, ScenarioId, TraceLimits,
+};
 use crate::rng::SimSeed;
 
 pub const TRACE_SCHEMA_VERSION: u32 = 1;
@@ -112,6 +114,290 @@ impl ResponseRejection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayLifecycleState {
+    Created,
+    Ready,
+    Playing,
+    Paused,
+    Finalizing,
+    Finalized,
+    Failed,
+}
+
+impl ReplayLifecycleState {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Ready => "ready",
+            Self::Playing => "playing",
+            Self::Paused => "paused",
+            Self::Finalizing => "finalizing",
+            Self::Finalized => "finalized",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayOperationTrace {
+    SetPlayback,
+    SetRate,
+    Seek,
+    StepBackward,
+    StepForward,
+    SetInPoint,
+    SetOutPoint,
+    SetRange,
+    SelectRange,
+    SetFilters,
+    SetBypass,
+    ResetFilters,
+    ExportClip,
+    SetPlaybackLoop,
+    RelocateSource,
+}
+
+impl ReplayOperationTrace {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SetPlayback => "set_playback",
+            Self::SetRate => "set_rate",
+            Self::Seek => "seek",
+            Self::StepBackward => "step_backward",
+            Self::StepForward => "step_forward",
+            Self::SetInPoint => "set_in_point",
+            Self::SetOutPoint => "set_out_point",
+            Self::SetRange => "set_range",
+            Self::SelectRange => "select_range",
+            Self::SetFilters => "set_filters",
+            Self::SetBypass => "set_bypass",
+            Self::ResetFilters => "reset_filters",
+            Self::ExportClip => "export_clip",
+            Self::SetPlaybackLoop => "set_playback_loop",
+            Self::RelocateSource => "relocate_source",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayCommandOutcome {
+    Applied,
+    Rejected,
+    Failed,
+}
+
+impl ReplayCommandOutcome {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayDecodeFaultKind {
+    Malformed,
+    Truncated,
+    Oversized,
+    UnknownEnum,
+    UnsupportedPayload,
+}
+
+impl ReplayDecodeFaultKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Malformed => "malformed",
+            Self::Truncated => "truncated",
+            Self::Oversized => "oversized",
+            Self::UnknownEnum => "unknown_enum",
+            Self::UnsupportedPayload => "unsupported_payload",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayExportTracePhase {
+    Started,
+    Progress,
+    Completed,
+    Cancelled,
+    CancelledRequested,
+    Failed,
+    LateCompletionIgnored,
+}
+
+impl ReplayExportTracePhase {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Progress => "progress",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::CancelledRequested => "cancel_requested",
+            Self::Failed => "failed",
+            Self::LateCompletionIgnored => "late_completion_ignored",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayOutputTraceKind {
+    Control,
+    Frame,
+    Piezo,
+}
+
+impl ReplayOutputTraceKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Frame => "frame",
+            Self::Piezo => "piezo",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayOutputFailureKind {
+    Stalled,
+    BrokenPipe,
+    QueueFull,
+    ByteLimitExceeded,
+    Closed,
+}
+
+impl ReplayOutputFailureKind {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stalled => "stalled",
+            Self::BrokenPipe => "broken_pipe",
+            Self::QueueFull => "queue_full",
+            Self::ByteLimitExceeded => "byte_limit_exceeded",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayFinalizationOutcome {
+    Clean,
+    Failed,
+}
+
+impl ReplayFinalizationOutcome {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayOutputTraceEvent {
+    Enqueued {
+        kind: ReplayOutputTraceKind,
+        bytes: u64,
+        control_count: u64,
+        control_bytes: u64,
+        frame_pending: bool,
+        piezo_pending: bool,
+        dropped_frames: u64,
+    },
+    Discarded {
+        control_count: u64,
+        control_bytes: u64,
+        frame_pending: bool,
+        piezo_pending: bool,
+        dropped_frames: u64,
+    },
+    Written {
+        kind: ReplayOutputTraceKind,
+        bytes: u64,
+    },
+    Closed {
+        control_count: u64,
+        control_bytes: u64,
+        frame_pending: bool,
+        piezo_pending: bool,
+        failed: bool,
+    },
+    Failed {
+        failure: ReplayOutputFailureKind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayTraceEvent {
+    Lifecycle {
+        state: ReplayLifecycleState,
+    },
+    Limits {
+        control_count_limit: u64,
+        control_byte_limit: u64,
+        frame_interval_ns: u64,
+    },
+    CommandOutcome {
+        sequence: u64,
+        operation: ReplayOperationTrace,
+        outcome: ReplayCommandOutcome,
+    },
+    CommandSent {
+        sequence: u64,
+        operation: ReplayOperationTrace,
+    },
+    DecodeRejected {
+        kind: ReplayDecodeFaultKind,
+        fatal: bool,
+    },
+    BatchAccepted {
+        events: u64,
+        triggers: u64,
+        sensor_clock_us: u64,
+        cursor_us: u64,
+    },
+    FilterApplied {
+        input_events: u64,
+        retained_events: u64,
+        bypassed: bool,
+    },
+    FrameEmitted {
+        sensor_clock_us: u64,
+        immediate: bool,
+        frame_interval_ns: u64,
+        dropped_frames: u64,
+    },
+    Diagnostics {
+        sequence: u64,
+        total_events: u64,
+        total_triggers: u64,
+    },
+    Export {
+        request_id: u64,
+        phase: ReplayExportTracePhase,
+    },
+    Output {
+        event: ReplayOutputTraceEvent,
+    },
+    Relocation {
+        accepted: bool,
+    },
+    LoopRestarted {
+        start_us: u64,
+    },
+    FaultApplied {
+        kind: ReplayFault,
+    },
+    Finalized {
+        total_events: u64,
+        total_triggers: u64,
+        outcome: ReplayFinalizationOutcome,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceEventKind {
     WakeScheduled {
         wake_id: WakeId,
@@ -204,6 +490,10 @@ pub enum TraceEventKind {
     OracleFailed {
         oracle: OracleId,
         violation: OracleViolation,
+    },
+    Replay {
+        actor: ActorId,
+        event: ReplayTraceEvent,
     },
 }
 
@@ -330,6 +620,188 @@ fn encode_fault(output: &mut Vec<u8>, fault: FaultSpec) {
             output.extend_from_slice(b" kind=corrupt_sequence");
             push_key_u64(output, "ordinal", ordinal as u64);
             push_key_u64(output, "delta", delta as u64);
+        }
+        FaultSpec::Replay { ordinal, fault } => {
+            output.extend_from_slice(b" kind=replay_fault");
+            push_key_u64(output, "ordinal", ordinal as u64);
+            push_key_token(output, "fault", fault.name());
+        }
+    }
+}
+
+fn encode_replay_output_event(output: &mut Vec<u8>, event: ReplayOutputTraceEvent) {
+    match event {
+        ReplayOutputTraceEvent::Enqueued {
+            kind,
+            bytes,
+            control_count,
+            control_bytes,
+            frame_pending,
+            piezo_pending,
+            dropped_frames,
+        } => {
+            push_key_token(output, "output", "enqueued");
+            push_key_token(output, "packet", kind.name());
+            push_key_u64(output, "bytes", bytes);
+            push_key_u64(output, "control_count", control_count);
+            push_key_u64(output, "control_bytes", control_bytes);
+            push_key_u64(output, "frame_pending", u64::from(frame_pending));
+            push_key_u64(output, "piezo_pending", u64::from(piezo_pending));
+            push_key_u64(output, "dropped_frames", dropped_frames);
+        }
+        ReplayOutputTraceEvent::Discarded {
+            control_count,
+            control_bytes,
+            frame_pending,
+            piezo_pending,
+            dropped_frames,
+        } => {
+            push_key_token(output, "output", "discarded");
+            push_key_u64(output, "control_count", control_count);
+            push_key_u64(output, "control_bytes", control_bytes);
+            push_key_u64(output, "frame_pending", u64::from(frame_pending));
+            push_key_u64(output, "piezo_pending", u64::from(piezo_pending));
+            push_key_u64(output, "dropped_frames", dropped_frames);
+        }
+        ReplayOutputTraceEvent::Written { kind, bytes } => {
+            push_key_token(output, "output", "written");
+            push_key_token(output, "packet", kind.name());
+            push_key_u64(output, "bytes", bytes);
+        }
+        ReplayOutputTraceEvent::Closed {
+            control_count,
+            control_bytes,
+            frame_pending,
+            piezo_pending,
+            failed,
+        } => {
+            push_key_token(output, "output", "closed");
+            push_key_u64(output, "control_count", control_count);
+            push_key_u64(output, "control_bytes", control_bytes);
+            push_key_u64(output, "frame_pending", u64::from(frame_pending));
+            push_key_u64(output, "piezo_pending", u64::from(piezo_pending));
+            push_key_u64(output, "failed", u64::from(failed));
+        }
+        ReplayOutputTraceEvent::Failed { failure } => {
+            push_key_token(output, "output", "failed");
+            push_key_token(output, "failure", failure.name());
+        }
+    }
+}
+
+fn encode_replay_event(output: &mut Vec<u8>, event: ReplayTraceEvent) {
+    match event {
+        ReplayTraceEvent::Lifecycle { state } => {
+            push_key_token(output, "event", "lifecycle");
+            push_key_token(output, "state", state.name());
+        }
+        ReplayTraceEvent::Limits {
+            control_count_limit,
+            control_byte_limit,
+            frame_interval_ns,
+        } => {
+            push_key_token(output, "event", "limits");
+            push_key_u64(output, "control_count_limit", control_count_limit);
+            push_key_u64(output, "control_byte_limit", control_byte_limit);
+            push_key_u64(output, "frame_interval_ns", frame_interval_ns);
+        }
+        ReplayTraceEvent::CommandOutcome {
+            sequence,
+            operation,
+            outcome,
+        } => {
+            push_key_token(output, "event", "command");
+            push_key_u64(output, "sequence", sequence);
+            push_key_token(output, "operation", operation.name());
+            push_key_token(output, "outcome", outcome.name());
+        }
+        ReplayTraceEvent::CommandSent {
+            sequence,
+            operation,
+        } => {
+            push_key_token(output, "event", "command_sent");
+            push_key_u64(output, "sequence", sequence);
+            push_key_token(output, "operation", operation.name());
+        }
+        ReplayTraceEvent::DecodeRejected { kind, fatal } => {
+            push_key_token(output, "event", "decode_rejected");
+            push_key_token(output, "kind", kind.name());
+            push_key_u64(output, "fatal", u64::from(fatal));
+        }
+        ReplayTraceEvent::BatchAccepted {
+            events,
+            triggers,
+            sensor_clock_us,
+            cursor_us,
+        } => {
+            push_key_token(output, "event", "batch");
+            push_key_u64(output, "events", events);
+            push_key_u64(output, "triggers", triggers);
+            push_key_u64(output, "sensor_clock_us", sensor_clock_us);
+            push_key_u64(output, "cursor_us", cursor_us);
+        }
+        ReplayTraceEvent::FilterApplied {
+            input_events,
+            retained_events,
+            bypassed,
+        } => {
+            push_key_token(output, "event", "filter");
+            push_key_u64(output, "input_events", input_events);
+            push_key_u64(output, "retained_events", retained_events);
+            push_key_u64(output, "bypassed", u64::from(bypassed));
+        }
+        ReplayTraceEvent::FrameEmitted {
+            sensor_clock_us,
+            immediate,
+            frame_interval_ns,
+            dropped_frames,
+        } => {
+            push_key_token(output, "event", "frame");
+            push_key_u64(output, "sensor_clock_us", sensor_clock_us);
+            push_key_u64(output, "immediate", u64::from(immediate));
+            push_key_u64(output, "frame_interval_ns", frame_interval_ns);
+            push_key_u64(output, "dropped_frames", dropped_frames);
+        }
+        ReplayTraceEvent::Diagnostics {
+            sequence,
+            total_events,
+            total_triggers,
+        } => {
+            push_key_token(output, "event", "diagnostics");
+            push_key_u64(output, "sequence", sequence);
+            push_key_u64(output, "total_events", total_events);
+            push_key_u64(output, "total_triggers", total_triggers);
+        }
+        ReplayTraceEvent::Export { request_id, phase } => {
+            push_key_token(output, "event", "export");
+            push_key_u64(output, "request_id", request_id);
+            push_key_token(output, "phase", phase.name());
+        }
+        ReplayTraceEvent::Output { event } => {
+            push_key_token(output, "event", "output");
+            encode_replay_output_event(output, event);
+        }
+        ReplayTraceEvent::Relocation { accepted } => {
+            push_key_token(output, "event", "relocation");
+            push_key_u64(output, "accepted", u64::from(accepted));
+        }
+        ReplayTraceEvent::LoopRestarted { start_us } => {
+            push_key_token(output, "event", "loop_restarted");
+            push_key_u64(output, "start_us", start_us);
+        }
+        ReplayTraceEvent::FaultApplied { kind } => {
+            push_key_token(output, "event", "fault_applied");
+            push_key_token(output, "fault", kind.name());
+        }
+        ReplayTraceEvent::Finalized {
+            total_events,
+            total_triggers,
+            outcome,
+        } => {
+            push_key_token(output, "event", "finalized");
+            push_key_u64(output, "total_events", total_events);
+            push_key_u64(output, "total_triggers", total_triggers);
+            push_key_token(output, "outcome", outcome.name());
         }
     }
 }
@@ -513,6 +985,11 @@ fn encode_event(event: TraceEventKind, output: &mut Vec<u8>) {
             push_key_token(output, "oracle", oracle.name());
             let code = violation.canonical_kind();
             push_key_token(output, "violation", code);
+        }
+        TraceEventKind::Replay { actor, event } => {
+            output.extend_from_slice(b"replay");
+            push_key_u64(output, "actor", actor.raw() as u64);
+            encode_replay_event(output, event);
         }
     }
 }

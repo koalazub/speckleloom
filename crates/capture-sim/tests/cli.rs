@@ -289,7 +289,7 @@ fn cli_rejects_invalid_and_oversized_plans() {
 fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
     let scenarios = run_cli(&["list-scenarios"]);
     assert!(scenarios.status.success());
-    assert_eq!(stdout(&scenarios), "protocol_pipeline\n");
+    assert_eq!(stdout(&scenarios), "protocol_pipeline\nreplay_worker\n");
     let faults = run_cli(&["list-faults"]);
     assert!(faults.status.success());
     assert_eq!(
