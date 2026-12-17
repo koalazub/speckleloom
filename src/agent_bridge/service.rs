@@ -1,8 +1,8 @@
 use super::command_queue::BridgeCommandQueue;
-use super::state::{BridgeState, HarvestedSnapshot, PublishInput};
+use super::state::{BridgeState, HarvestedSnapshot, PublishInput, PublishedSnapshot};
 use super::{
-    BridgeCommandOutcome, BridgeMessage, BridgeSnapshot, BridgeSnapshotEnvelope, CachedDiscovery,
-    MAX_BRIDGE_MESSAGE_BYTES, PaintEvidence, bridge_bench,
+    BridgeCommandOutcome, BridgeMessage, BridgeSnapshot, CachedDiscovery, MAX_BRIDGE_MESSAGE_BYTES,
+    PaintEvidence, bridge_bench,
 };
 use crate::process_supervisor::Supervisor;
 use std::{
@@ -492,13 +492,49 @@ fn publish_snapshot(supervisor: &Supervisor, state: &Arc<Mutex<BridgeState>>) {
         diagnostic_sequence,
         session_generation,
         sensor_clock_us,
-        snapshot: dto,
+        snapshot: Arc::new(dto),
     });
 }
 
-fn latest_envelope(state: &Mutex<BridgeState>) -> Option<BridgeSnapshotEnvelope> {
+fn latest_publication(state: &Mutex<BridgeState>) -> Option<PublishedSnapshot> {
     let now = now_wall_clock_unix_ms();
-    lock_state(state).latest_envelope(now)
+    lock_state(state).latest_publication(now)
+}
+
+#[derive(serde::Serialize)]
+struct BorrowedSnapshotEnvelope<'a> {
+    bridge_sequence: u64,
+    harvested_wall_clock_unix_ms: u64,
+    snapshot_age_ms: u64,
+    stale: bool,
+    diagnostic_sequence: Option<u64>,
+    session_generation: Option<u64>,
+    sensor_clock_us: Option<u64>,
+    snapshot: &'a BridgeSnapshot,
+}
+
+impl<'a> BorrowedSnapshotEnvelope<'a> {
+    fn from_publication(publication: &'a PublishedSnapshot) -> Self {
+        Self {
+            bridge_sequence: publication.bridge_sequence,
+            harvested_wall_clock_unix_ms: publication.harvested_wall_clock_unix_ms,
+            snapshot_age_ms: publication.snapshot_age_ms,
+            stale: publication.stale,
+            diagnostic_sequence: publication.diagnostic_sequence,
+            session_generation: publication.session_generation,
+            sensor_clock_us: publication.sensor_clock_us,
+            snapshot: publication.snapshot.as_ref(),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OutgoingBridgeMessage<'a> {
+    Response {
+        id: u64,
+        result: Box<Result<BorrowedSnapshotEnvelope<'a>, String>>,
+    },
 }
 
 struct HarvestSchedule {
@@ -766,6 +802,10 @@ fn write_frame<W: Write>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
 }
 
 fn send_bridge_message<W: Write>(writer: &mut W, message: &BridgeMessage) -> bool {
+    send_serialized_message(writer, message)
+}
+
+fn send_serialized_message<W: Write>(writer: &mut W, message: &impl serde::Serialize) -> bool {
     let bytes = match serde_json::to_vec(message) {
         Ok(bytes) if bytes.len() <= MAX_BRIDGE_MESSAGE_BYTES => bytes,
         Ok(_) => {
@@ -812,12 +852,30 @@ fn handle_connection(
             }
         };
         let response = match message {
-            BridgeMessage::Request { id, .. } => BridgeMessage::Response {
-                id,
-                result: Box::new(
-                    latest_envelope(&state).ok_or_else(|| "no snapshot harvested yet".to_owned()),
-                ),
-            },
+            BridgeMessage::Request { id, .. } => {
+                let publication = latest_publication(&state);
+                let serialized = publication.as_ref().is_some_and(|publication| {
+                    send_serialized_message(
+                        &mut writer,
+                        &OutgoingBridgeMessage::Response {
+                            id,
+                            result: Box::new(Ok(BorrowedSnapshotEnvelope::from_publication(
+                                publication,
+                            ))),
+                        },
+                    )
+                });
+                if publication.is_some() {
+                    if !serialized {
+                        break;
+                    }
+                    continue;
+                }
+                BridgeMessage::Response {
+                    id,
+                    result: Box::new(Err("no snapshot harvested yet".to_owned())),
+                }
+            }
             BridgeMessage::Command { id, command } => {
                 let receiver = commands.enqueue(command);
                 let outcome = match receiver.recv_timeout(BRIDGE_COMMAND_TIMEOUT) {

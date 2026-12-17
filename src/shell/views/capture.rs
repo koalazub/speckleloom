@@ -68,10 +68,10 @@ fn notification_entry(
 impl Render for CaptureWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let view_id = cx.entity_id();
+        let view_model = self.capture_view_model(window);
         let CaptureViewModel {
-            palette: p,
+            palette,
             layout,
-            snapshot: s,
             preferences,
             developer_mode,
             recording_phase,
@@ -82,7 +82,21 @@ impl Render for CaptureWindow {
             active,
             fit_to_window,
             output_folder_name,
-        } = CaptureViewModel::capture(self, window);
+            phase_label,
+            hardware_state,
+            hardware_label,
+            hardware_detail,
+            ..
+        } = &*view_model;
+        let p = *palette;
+        let layout = *layout;
+        let active = *active;
+        let recording_phase = *recording_phase;
+        let recording_live = *recording_live;
+        let recording_color = *recording_color;
+        let fit_to_window = *fit_to_window;
+        let developer_mode = *developer_mode;
+        let s = self.applied_snapshot();
         if !self.show_event_view {
             self.preview_textures.borrow_mut().record_painted(None);
             schedule_preview_retirement(
@@ -154,18 +168,17 @@ impl Render for CaptureWindow {
             },
         );
         install_menus_if_changed(cx, view_id, &menu_state);
-        let phase = ui_design::phase_label(self.source_mode.session_source(), &s.phase);
-        let discovery = self.camera_discovery.state();
-        let hardware_state = discovery.hardware_state();
-        let hardware_label = discovery.hardware_label();
-        let hardware_detail = discovery.hardware_detail();
+        let phase = *phase_label;
+        let hardware_state = *hardware_state;
+        let hardware_label = hardware_label.clone();
+        let hardware_detail = hardware_detail.clone();
         let bench_state = super::super::actions::cached_bench_state(&self.supervisor);
         let bench_requirements = self.effective_bench_requirements();
         let effective_bench_targets = bench_requirements.targets;
         let bench_preset = bench_requirements.preset;
         let active_centre_panes = self.active_centre_panes();
         let needle_state = self.piezo_view.borrow().needle.clone();
-        let discovery_searching = discovery.is_searching();
+        let discovery_searching = self.camera_discovery.state().is_searching();
         let connect_camera_label = if discovery_searching {
             "Checking for Camera…"
         } else {
@@ -174,7 +187,7 @@ impl Render for CaptureWindow {
         let connect_camera_enabled = self.command_state.recording_active() != Some(true)
             && !self.close_state.borrow().blocks_actions()
             && !discovery_searching;
-        let attach_prompt = self.camera_discovery.auto_connect_prompt().cloned();
+        let attach_prompt = self.camera_discovery.auto_connect_prompt();
         let primary_label = actions.primary_label;
         let primary_enabled = actions.primary.is_enabled();
         let replay_file_name = self.replay_selection.display_path().and_then(|path| {
@@ -476,11 +489,7 @@ impl Render for CaptureWindow {
                 self.layout_observations.clone(),
             );
         }
-        let recording_preparation_enabled = self
-            .preferences
-            .lock()
-            .map(|preferences| preferences.recording_preparation_enabled())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().recording_preparation_enabled());
+        let recording_preparation_enabled = preferences.recording_preparation_enabled();
         let calibrated_recording = self.supervisor.calibrated_recording();
         let calibrated_active = calibrated_recording.is_active();
         let preparation_active = self.supervisor.is_recording_preparation_active();
@@ -946,8 +955,17 @@ impl Render for CaptureWindow {
                 bar.child(layout_marker("capture-toolbar", observations))
             });
 
-        let setup = setup_card(self, &s, p, output_folder_name.clone(), cx);
-        let bench_piezo = bench_piezo_card(self, &s, p, cx);
+        let setup = setup_card(
+            self,
+            &s,
+            p,
+            output_folder_name.clone(),
+            hardware_state,
+            hardware_label,
+            hardware_detail,
+            cx,
+        );
+        let bench_piezo = bench_piezo_card(self, &s, p, preferences, cx);
         let paint_evidence = self.paint_evidence.clone();
         let agent_bridge_enabled = self.agent_bridge.is_some();
         let bridge_wake = self.bridge_command_queue.clone();
@@ -1753,7 +1771,7 @@ impl Render for CaptureWindow {
                                 needle_view::render_needle_pane(
                                     needle_state.clone(),
                                     &bench_state,
-                                    &preferences,
+                                    preferences,
                                     self.shaker_amplifier_power,
                                     p,
                                     cx,
@@ -2321,7 +2339,7 @@ impl Render for CaptureWindow {
             active,
             recording_file.as_deref(),
             self.pending_recording_path.as_deref(),
-            &output_folder_name,
+            output_folder_name.as_ref(),
         );
         let recording_note = recording.note;
         let can_name_recording = recording.editable;
@@ -2479,30 +2497,14 @@ impl Render for CaptureWindow {
             auto_calibrate_selected,
             auto_wavegen_selected,
             auto_scope_selected,
-        ) = self
-            .preferences
-            .lock()
-            .map(|preferences| {
-                (
-                    preferences.darken_bench_displays(),
-                    preferences.auto_setup_bench(),
-                    preferences.auto_setup_camera_connect(),
-                    preferences.auto_setup_hot_pixel_calibration(),
-                    preferences.auto_setup_wavegen(),
-                    preferences.auto_setup_scope(),
-                )
-            })
-            .unwrap_or_else(|poisoned| {
-                let preferences = poisoned.into_inner();
-                (
-                    preferences.darken_bench_displays(),
-                    preferences.auto_setup_bench(),
-                    preferences.auto_setup_camera_connect(),
-                    preferences.auto_setup_hot_pixel_calibration(),
-                    preferences.auto_setup_wavegen(),
-                    preferences.auto_setup_scope(),
-                )
-            });
+        ) = (
+            preferences.darken_bench_displays(),
+            preferences.auto_setup_bench(),
+            preferences.auto_setup_camera_connect(),
+            preferences.auto_setup_hot_pixel_calibration(),
+            preferences.auto_setup_wavegen(),
+            preferences.auto_setup_scope(),
+        );
         let preview_error = self.preview_errors.borrow().message();
         let preview_error_detail = self.preview_errors.borrow().detail();
         let command_problem = self.command_state.problem();
@@ -2723,11 +2725,7 @@ impl Render for CaptureWindow {
                 &*cx,
             ),
         );
-        let voice_commands_selected = self
-            .preferences
-            .lock()
-            .map(|preferences| preferences.voice_commands())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().voice_commands());
+        let voice_commands_selected = preferences.voice_commands();
         let voice_listener_status = self
             .voice_listener_status
             .lock()
@@ -2919,13 +2917,27 @@ impl Render for CaptureWindow {
             },
         );
 
-        let telemetry_summary_text = self.telemetry.read(cx).compact_summary();
-        let telemetry_parts = telemetry_summary_text
-            .split(['\u{00b7}', '|'])
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let telemetry_summary_pills = {
+            let panel = self.telemetry.read(cx);
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .children(panel.compact_summary_parts().iter().cloned().map(|part| {
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(p.inset))
+                        .font_family(ui_design::METRIC_FONT_FAMILY)
+                        .text_size(rems(ui_design::CAPTION_TEXT_REM))
+                        .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
+                        .text_color(rgb(p.secondary))
+                        .child(part)
+                }))
+        };
         let telemetry_summary = div()
             .id("telemetry-summary")
             .w_full()
@@ -2934,26 +2946,7 @@ impl Render for CaptureWindow {
             .flex_col()
             .items_stretch()
             .gap_2()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(telemetry_parts.into_iter().map(|part| {
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(rgb(p.inset))
-                            .font_family(ui_design::METRIC_FONT_FAMILY)
-                            .text_size(rems(ui_design::CAPTION_TEXT_REM))
-                            .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
-                            .text_color(rgb(p.secondary))
-                            .child(part)
-                    })),
-            )
+            .child(telemetry_summary_pills)
             .child(div().w_full().flex().justify_end().child(observe_layout(
                 design_controls::control_button_listener(
                     "telemetry-details-toggle",
@@ -2979,72 +2972,7 @@ impl Render for CaptureWindow {
                 details.child(layout_marker("telemetry-details", observations))
             });
         let telemetry_details = design_controls::contain_scroll_propagation(telemetry_details);
-        let mut detail_parts = Vec::new();
-        if !self.status.is_empty() {
-            detail_parts.push(self.status.clone());
-        }
-        if !s.message.is_empty()
-            && !detail_parts
-                .iter()
-                .any(|part| part.contains(s.message.as_str()))
-        {
-            detail_parts.push(s.message.clone());
-        }
-        if let Some(message) = command_message.as_ref() {
-            let normalized_message = normalize_sentence_joins(message);
-            if !detail_parts.iter().any(|part| {
-                part.contains(message.as_str()) || part.contains(normalized_message.as_str())
-            }) {
-                detail_parts.push(normalized_message);
-            }
-        }
-        if let Some(detail) = preview_error_detail.as_ref()
-            && !detail_parts
-                .iter()
-                .any(|part| part.contains(detail.as_str()))
-        {
-            detail_parts.push(detail.clone());
-        }
-        if let Some(warning) = self.settings_load_warning.as_ref()
-            && !detail_parts
-                .iter()
-                .any(|part| part.contains(warning.as_str()))
-        {
-            detail_parts.push(format!("Settings: {warning}"));
-        }
-        let recording_file_bytes = recording_file_size_bytes(
-            &s,
-            recording_phase,
-            self.command_state.recording_path().is_some(),
-        );
-        let recording_file_size_visible = matches!(
-            recording_phase,
-            Some(
-                capture_protocol::wire::RecordingPhase::Starting
-                    | capture_protocol::wire::RecordingPhase::Recording
-                    | capture_protocol::wire::RecordingPhase::Flushing
-                    | capture_protocol::wire::RecordingPhase::Completed
-                    | capture_protocol::wire::RecordingPhase::Failed
-            )
-        ) || recording_file_bytes.is_some();
-        if recording_file_size_visible {
-            detail_parts.push(format!(
-                "Recording file size: {}",
-                ui_design::format_binary_bytes(recording_file_bytes)
-            ));
-        }
-        let session_detail_text = if detail_parts.is_empty() {
-            "No active session guidance.".to_owned()
-        } else {
-            detail_parts.join("\n")
-        };
-        let technical_detail_text = technical_diagnostics_text(
-            &s,
-            self.source_mode.session_source(),
-            &bench_state,
-            effective_bench_targets,
-        );
-        let session_details_available = !session_detail_text.is_empty() || s.diagnostics.is_some();
+        let session_details_available = true;
         let status_text = if (s.phase == Phase::Idle
             || (self.source_mode.session_source() == Source::Replay && s.phase == Phase::Completed))
             && !self.status.is_empty()
@@ -3168,11 +3096,7 @@ impl Render for CaptureWindow {
                 &self.dismissed_notifications,
             )
         });
-        let piezo_diagnostics = s
-            .diagnostics
-            .as_ref()
-            .map(|diagnostics| diagnostics.piezo.clone())
-            .unwrap_or_default();
+        let piezo_diagnostics = s.diagnostics.as_ref().map(|diagnostics| &diagnostics.piezo);
         let recording_busy = self.command_state.recording_active() == Some(true)
             || self.supervisor.is_recording_preparation_active()
             || self.supervisor.calibrated_recording().is_active();
@@ -3215,6 +3139,71 @@ impl Render for CaptureWindow {
         });
         let details_actions = details_toggle.zip(diagnostics_copy);
         let details_panel = (self.show_session_details && session_details_available).then(|| {
+            let mut detail_parts = Vec::new();
+            if !self.status.is_empty() {
+                detail_parts.push(self.status.clone());
+            }
+            if !s.message.is_empty()
+                && !detail_parts
+                    .iter()
+                    .any(|part| part.contains(s.message.as_str()))
+            {
+                detail_parts.push(s.message.clone());
+            }
+            if let Some(message) = command_message.as_ref() {
+                let normalized_message = normalize_sentence_joins(message);
+                if !detail_parts.iter().any(|part| {
+                    part.contains(message.as_str()) || part.contains(normalized_message.as_str())
+                }) {
+                    detail_parts.push(normalized_message);
+                }
+            }
+            if let Some(detail) = preview_error_detail.as_ref()
+                && !detail_parts
+                    .iter()
+                    .any(|part| part.contains(detail.as_str()))
+            {
+                detail_parts.push(detail.clone());
+            }
+            if let Some(warning) = self.settings_load_warning.as_ref()
+                && !detail_parts
+                    .iter()
+                    .any(|part| part.contains(warning.as_str()))
+            {
+                detail_parts.push(format!("Settings: {warning}"));
+            }
+            let recording_file_bytes = recording_file_size_bytes(
+                &s,
+                recording_phase,
+                self.command_state.recording_path().is_some(),
+            );
+            let recording_file_size_visible = matches!(
+                recording_phase,
+                Some(
+                    capture_protocol::wire::RecordingPhase::Starting
+                        | capture_protocol::wire::RecordingPhase::Recording
+                        | capture_protocol::wire::RecordingPhase::Flushing
+                        | capture_protocol::wire::RecordingPhase::Completed
+                        | capture_protocol::wire::RecordingPhase::Failed
+                )
+            ) || recording_file_bytes.is_some();
+            if recording_file_size_visible {
+                detail_parts.push(format!(
+                    "Recording file size: {}",
+                    ui_design::format_binary_bytes(recording_file_bytes)
+                ));
+            }
+            let session_detail_text = if detail_parts.is_empty() {
+                "No active session guidance.".to_owned()
+            } else {
+                detail_parts.join("\n")
+            };
+            let technical_detail_text = technical_diagnostics_text(
+                &s,
+                self.source_mode.session_source(),
+                &bench_state,
+                effective_bench_targets,
+            );
             div()
                 .id("session-details")
                 .w_full()
@@ -3245,7 +3234,7 @@ impl Render for CaptureWindow {
                         .text_size(rems(ui_design::CAPTION_TEXT_REM))
                         .line_height(rems(ui_design::CAPTION_LINE_HEIGHT_REM))
                         .text_color(rgb(p.text))
-                        .child(session_detail_text.clone()),
+                        .child(session_detail_text),
                 ))
                 .child(
                     div()
@@ -3270,7 +3259,7 @@ impl Render for CaptureWindow {
                             div()
                                 .id("session-technical-details-content")
                                 .debug_selector(|| "session-technical-details-content".to_owned())
-                                .child(technical_detail_text.clone()),
+                                .child(technical_detail_text),
                         ),
                 ))
                 .child(div().flex().flex_wrap().gap_2().child(
@@ -3288,14 +3277,13 @@ impl Render for CaptureWindow {
                 })
         });
         let piezo_alert = if camera_running {
-            match piezo_diagnostics.phase {
+            match piezo_diagnostics.and_then(|diagnostics| diagnostics.phase) {
                 Some(capture_protocol::wire::PiezoPhase::Failed) => {
                     Some(design_controls::AlertState::danger(
                         "Piezo contact failed",
                         ensure_sentence_period(
                             piezo_diagnostics
-                                .message
-                                .as_deref()
+                                .and_then(|diagnostics| diagnostics.message.as_deref())
                                 .unwrap_or("The piezo device could not be opened."),
                         ),
                     ))
@@ -3305,8 +3293,7 @@ impl Render for CaptureWindow {
                         "Piezo contact not found",
                         ensure_sentence_period(
                             piezo_diagnostics
-                                .message
-                                .as_deref()
+                                .and_then(|diagnostics| diagnostics.message.as_deref())
                                 .unwrap_or("No piezo serial device is available on USB."),
                         ),
                     )

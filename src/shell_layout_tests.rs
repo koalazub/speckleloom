@@ -242,6 +242,7 @@ fn mount(
             source_mode: CaptureSourceMode::selection(source),
             replay_analysis: view_cx.new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
             telemetry: view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
+            capture_view_model: crate::CaptureViewCache::default(),
             replay_selection_generation: 0,
             command_state: crate::command_state::CommandState::default(),
             show_event_view: true,

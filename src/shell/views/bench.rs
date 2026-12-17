@@ -4,50 +4,48 @@ pub(crate) fn bench_piezo_card(
     capture: &CaptureWindow,
     s: &Snapshot,
     p: ui_design::Palette,
+    preferences: &settings::Settings,
     cx: &mut Context<'_, CaptureWindow>,
 ) -> Stateful<Div> {
     let bench = super::super::actions::cached_bench_state(&capture.supervisor);
     let targets = capture.effective_bench_targets();
-    let preset = capture
-        .preferences
-        .lock()
-        .map(|preferences| preferences.bench_preset())
-        .unwrap_or_else(|poisoned| poisoned.into_inner().bench_preset());
+    let preset = preferences.bench_preset();
     let actions_blocked = capture.close_state.borrow().blocks_actions();
     let recording_busy = capture.command_state.recording_active() == Some(true)
         || capture.supervisor.is_recording_preparation_active()
         || capture.supervisor.calibrated_recording().is_active();
     let camera_running = matches!(s.phase, Phase::Running) && s.source == Some(Source::Camera);
     let bench_enabled = !actions_blocked && !recording_busy;
-    let piezo = s
-        .diagnostics
-        .as_ref()
-        .map(|diagnostics| diagnostics.piezo.clone())
-        .unwrap_or_default();
-    let (piezo_label, piezo_detail, piezo_color) = match piezo.phase {
+    let piezo = s.diagnostics.as_ref().map(|diagnostics| &diagnostics.piezo);
+    let piezo_port = piezo
+        .and_then(|piezo| piezo.port.as_deref())
+        .unwrap_or("the piezo serial port");
+    let (piezo_label, piezo_detail, piezo_color) = match piezo.and_then(|piezo| piezo.phase) {
         Some(capture_protocol::wire::PiezoPhase::Streaming) => (
             "Streaming".to_owned(),
             format!(
-                "{} on {}.",
-                ui_design::format_count(piezo.samples_received, ui_design::CountUnit::Samples),
-                piezo.port.as_deref().unwrap_or("the piezo serial port"),
+                "{} on {piezo_port}.",
+                ui_design::format_count(
+                    piezo.and_then(|piezo| piezo.samples_received),
+                    ui_design::CountUnit::Samples
+                ),
             ),
             p.success,
         ),
         Some(capture_protocol::wire::PiezoPhase::Connecting) => (
             "Connecting".to_owned(),
-            format!(
-                "Opening {} and waiting for the piezo to report ready.",
-                piezo.port.as_deref().unwrap_or("the piezo serial port")
-            ),
+            format!("Opening {piezo_port} and waiting for the piezo to report ready."),
             p.warning,
         ),
         Some(capture_protocol::wire::PiezoPhase::Failed) => (
             "Failed".to_owned(),
-            piezo.message.clone().unwrap_or_else(|| {
-                "The piezo device could not be opened. Check the USB connection, then reconnect."
-                    .to_owned()
-            }),
+            piezo
+                .and_then(|piezo| piezo.message.as_deref())
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    "The piezo device could not be opened. Check the USB connection, then reconnect."
+                        .to_owned()
+                }),
             p.danger,
         ),
         Some(capture_protocol::wire::PiezoPhase::Absent) | None => (
@@ -63,7 +61,7 @@ pub(crate) fn bench_piezo_card(
         ),
     };
     let wavegen_status = if targets.includes_wavegen() {
-        match bench.wavegen_setup {
+        match &bench.wavegen_setup {
             native_instruments::InstrumentSetupState::Idle => {
                 ("Waiting for wavegen".to_owned(), p.secondary)
             }
@@ -76,7 +74,7 @@ pub(crate) fn bench_piezo_card(
             native_instruments::InstrumentSetupState::Unreachable => {
                 ("Not found on USB".to_owned(), p.warning)
             }
-            native_instruments::InstrumentSetupState::Failed { ref message, .. } => (
+            native_instruments::InstrumentSetupState::Failed { message, .. } => (
                 ui_design::concise_instrument_message("Waveform generator", message),
                 p.danger,
             ),
@@ -85,7 +83,7 @@ pub(crate) fn bench_piezo_card(
         ("Not active".to_owned(), p.secondary)
     };
     let scope_status = if targets.includes_scope() {
-        match bench.scope_setup {
+        match &bench.scope_setup {
             native_instruments::InstrumentSetupState::Idle => {
                 ("Waiting for scope".to_owned(), p.secondary)
             }
@@ -96,7 +94,7 @@ pub(crate) fn bench_piezo_card(
             native_instruments::InstrumentSetupState::Unreachable => {
                 ("Not found on USB".to_owned(), p.warning)
             }
-            native_instruments::InstrumentSetupState::Failed { ref message, .. } => (
+            native_instruments::InstrumentSetupState::Failed { message, .. } => (
                 ui_design::concise_instrument_message("Oscilloscope", message),
                 p.danger,
             ),

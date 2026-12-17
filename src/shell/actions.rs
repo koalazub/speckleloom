@@ -9,7 +9,7 @@ const PENDING_BENCH_APPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct CachedBenchState {
     source: process_supervisor::SnapshotSource,
-    bench: native_instruments::BenchInstrumentsUpdate,
+    bench: Arc<native_instruments::BenchInstrumentsUpdate>,
 }
 
 thread_local! {
@@ -19,16 +19,16 @@ thread_local! {
 
 pub(crate) fn cached_bench_state(
     supervisor: &Supervisor,
-) -> native_instruments::BenchInstrumentsUpdate {
+) -> Arc<native_instruments::BenchInstrumentsUpdate> {
     BENCH_STATE_CACHE
         .with(|cache| {
             cache
                 .borrow()
                 .iter()
                 .find(|entry| entry.source.is_live() && entry.source.matches(supervisor))
-                .map(|entry| entry.bench.clone())
+                .map(|entry| Arc::clone(&entry.bench))
         })
-        .unwrap_or_else(|| supervisor.bench_state_snapshot())
+        .unwrap_or_else(|| Arc::new(supervisor.bench_state_snapshot()))
 }
 
 fn store_cached_bench_state(
@@ -43,16 +43,19 @@ fn store_cached_bench_state(
             .iter_mut()
             .find(|entry| entry.source.matches(supervisor))
         {
-            if entry.bench == bench {
+            if entry.bench.as_ref() == &bench {
                 return false;
             }
-            entry.bench = bench;
+            entry.bench = Arc::new(bench);
             return true;
         }
         if cache.len() >= MAX_CACHED_BENCH_STATES {
             cache.remove(0);
         }
-        cache.push(CachedBenchState { source, bench });
+        cache.push(CachedBenchState {
+            source,
+            bench: Arc::new(bench),
+        });
         true
     })
 }
@@ -4430,7 +4433,7 @@ mod tests {
             ..Default::default()
         };
         assert!(store_cached_bench_state(&supervisor, bench.clone()));
-        assert_eq!(cached_bench_state(&supervisor), bench);
+        assert_eq!(cached_bench_state(&supervisor).as_ref(), &bench);
         assert!(!store_cached_bench_state(&supervisor, bench.clone()));
         assert!(!subscription.wait_timeout(Duration::ZERO));
         assert!(supervisor.pending_bench_setup_present_for_test());

@@ -880,6 +880,7 @@ impl DiscoveryLifecycle {
 pub struct CameraDiscovery {
     source: Arc<dyn CameraDiscoverySource>,
     lifecycle: DiscoveryLifecycle,
+    state_revision: u64,
     auto_connect: CameraAutoConnect,
     probe_in_flight: bool,
     running_probe_origin: Option<CameraDiscoveryOrigin>,
@@ -898,6 +899,7 @@ impl CameraDiscovery {
         Self {
             source,
             lifecycle: DiscoveryLifecycle::Idle,
+            state_revision: 0,
             auto_connect: CameraAutoConnect::default(),
             probe_in_flight: false,
             running_probe_origin: None,
@@ -907,6 +909,10 @@ impl CameraDiscovery {
 
     pub fn source(&self) -> Arc<dyn CameraDiscoverySource> {
         self.source.clone()
+    }
+
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision
     }
 
     pub fn state(&self) -> &CameraDiscoveryState {
@@ -920,6 +926,7 @@ impl CameraDiscovery {
     }
 
     pub fn begin_search(&mut self) -> u64 {
+        self.state_revision = self.state_revision.wrapping_add(1);
         let Some(generation) = self.lifecycle.last_generation().checked_add(1) else {
             self.lifecycle = DiscoveryLifecycle::Cancelled {
                 last_generation: u64::MAX,
@@ -1004,12 +1011,14 @@ impl CameraDiscovery {
             state,
             last_generation: active_generation,
         };
+        self.state_revision = self.state_revision.wrapping_add(1);
         true
     }
 
     pub fn cancel(&mut self) {
         let last_generation = self.lifecycle.last_generation().saturating_add(1);
         self.lifecycle = DiscoveryLifecycle::Cancelled { last_generation };
+        self.state_revision = self.state_revision.wrapping_add(1);
         self.pending_probe = None;
         self.running_probe_origin = None;
         self.auto_connect.clear();

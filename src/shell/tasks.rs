@@ -4,7 +4,7 @@ pub(crate) fn spawn_snapshot_updates<T>(
     cx: &mut Context<'_, T>,
     supervisor: Supervisor,
     subscription: SnapshotSubscription,
-    mut update: impl FnMut(&mut T, &Snapshot, &mut Context<'_, T>) + 'static,
+    mut update: impl FnMut(&mut T, &std::sync::Arc<Snapshot>, &mut Context<'_, T>) + 'static,
 ) -> Task<()>
 where
     T: 'static,
@@ -16,9 +16,9 @@ where
             let snapshot = supervisor.snapshot_shared();
             let result = if capture_consumer {
                 super::model::store_capture_snapshot(&supervisor, std::sync::Arc::clone(&snapshot));
-                this.update(cx, |view, cx| update(view, snapshot.as_ref(), cx))
+                this.update(cx, |view, cx| update(view, &snapshot, cx))
             } else {
-                this.update(cx, |view, cx| update(view, snapshot.as_ref(), cx))
+                this.update(cx, |view, cx| update(view, &snapshot, cx))
             };
             if result.is_err() {
                 if capture_consumer {

@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use gpui::SharedString;
+
 use crate::capture_protocol::{
     AcquisitionDiagnostics, DerivedMcapDiagnostics, DisplayAdjustmentDiagnostics,
     RawEvidenceDiagnostics, RecordingDiagnostics, Source, VisualizationDiagnostics, wire,
@@ -205,33 +207,158 @@ pub(crate) struct DiagnosticsPublicationKey<'a> {
     visualization: VisualizationPublicationKey<'a>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PublicationKey<'a> {
-    source: Option<Source>,
-    phase: &'a Phase,
-    diagnostics: Option<DiagnosticsPublicationKey<'a>>,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnedRecordingPublicationKey {
+    phase: Option<wire::RecordingPhase>,
+    finalized: bool,
+    error: Option<String>,
+    raw_phase: Option<wire::RawEvidencePhase>,
+    raw_error: Option<String>,
+    raw_bytes_written: Option<u64>,
+    derived_phase: Option<wire::DerivedMcapPhase>,
+    derived_error: Option<String>,
+    derived_queue_high_water_bytes: Option<u64>,
+    derived_live_failures: Option<u64>,
+    derived_admission_failures: Option<u64>,
+    derived_derivation_elapsed_ms: Option<u64>,
+    derived_recovery_attempts: u32,
 }
 
-impl<'a> PublicationKey<'a> {
-    pub(crate) fn from_snapshot(snapshot: &'a Snapshot) -> Self {
+impl OwnedRecordingPublicationKey {
+    fn from_diagnostics(diagnostics: &RecordingDiagnostics) -> Self {
         Self {
-            source: snapshot.source,
-            phase: &snapshot.phase,
-            diagnostics: snapshot.diagnostics.as_ref().map(|diagnostics| {
-                DiagnosticsPublicationKey {
-                    recording: RecordingPublicationKey::from_diagnostics(&diagnostics.recording),
-                    preview_paused: diagnostics.preview.paused,
-                    visualization: VisualizationPublicationKey::from_diagnostics(
-                        &diagnostics.visualization,
-                    ),
-                }
-            }),
+            phase: diagnostics.phase,
+            finalized: diagnostics.finalized,
+            error: diagnostics.error.clone(),
+            raw_phase: diagnostics.raw_evidence.phase,
+            raw_error: diagnostics.raw_evidence.error.clone(),
+            raw_bytes_written: diagnostics.raw_evidence.bytes_written,
+            derived_phase: diagnostics.derived_mcap.phase,
+            derived_error: diagnostics.derived_mcap.error.clone(),
+            derived_queue_high_water_bytes: diagnostics.derived_mcap.queue_high_water_bytes,
+            derived_live_failures: diagnostics.derived_mcap.live_failures,
+            derived_admission_failures: diagnostics.derived_mcap.admission_failures,
+            derived_derivation_elapsed_ms: diagnostics.derived_mcap.derivation_elapsed_ms,
+            derived_recovery_attempts: diagnostics.derived_mcap.recovery_attempts,
+        }
+    }
+
+    fn matches(&self, key: &RecordingPublicationKey<'_>) -> bool {
+        self.phase == key.phase
+            && self.finalized == key.finalized
+            && self.error.as_deref() == key.error
+            && self.raw_phase == key.raw_phase
+            && self.raw_error.as_deref() == key.raw_error
+            && self.raw_bytes_written == key.raw_bytes_written
+            && self.derived_phase == key.derived_phase
+            && self.derived_error.as_deref() == key.derived_error
+            && self.derived_queue_high_water_bytes == key.derived_queue_high_water_bytes
+            && self.derived_live_failures == key.derived_live_failures
+            && self.derived_admission_failures == key.derived_admission_failures
+            && self.derived_derivation_elapsed_ms == key.derived_derivation_elapsed_ms
+            && self.derived_recovery_attempts == key.derived_recovery_attempts
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnedVisualizationPublicationKey {
+    phase: Option<wire::VisualizationPhase>,
+    error: Option<String>,
+}
+
+impl OwnedVisualizationPublicationKey {
+    fn from_diagnostics(diagnostics: &VisualizationDiagnostics) -> Self {
+        Self {
+            phase: diagnostics.phase,
+            error: diagnostics.error.clone(),
+        }
+    }
+
+    fn matches(&self, key: &VisualizationPublicationKey<'_>) -> bool {
+        self.phase == key.phase && self.error.as_deref() == key.error
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnedDiagnosticsPublicationKey {
+    recording: OwnedRecordingPublicationKey,
+    preview_paused: bool,
+    visualization: OwnedVisualizationPublicationKey,
+}
+
+impl OwnedDiagnosticsPublicationKey {
+    fn from_diagnostics(diagnostics: &crate::capture_protocol::Diagnostics) -> Self {
+        Self {
+            recording: OwnedRecordingPublicationKey::from_diagnostics(&diagnostics.recording),
+            preview_paused: diagnostics.preview.paused,
+            visualization: OwnedVisualizationPublicationKey::from_diagnostics(
+                &diagnostics.visualization,
+            ),
+        }
+    }
+
+    fn matches(&self, key: &DiagnosticsPublicationKey<'_>) -> bool {
+        self.recording.matches(&key.recording)
+            && self.preview_paused == key.preview_paused
+            && self.visualization.matches(&key.visualization)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnedPublicationKey {
+    source: Option<Source>,
+    phase: Phase,
+    diagnostics: Option<OwnedDiagnosticsPublicationKey>,
+}
+
+impl Default for OwnedPublicationKey {
+    fn default() -> Self {
+        Self {
+            source: None,
+            phase: Phase::Idle,
+            diagnostics: None,
         }
     }
 }
 
-pub(crate) fn telemetry_state_changed(previous: &Snapshot, current: &Snapshot) -> bool {
-    PublicationKey::from_snapshot(previous) != PublicationKey::from_snapshot(current)
+impl OwnedPublicationKey {
+    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            source: snapshot.source,
+            phase: snapshot.phase.clone(),
+            diagnostics: snapshot
+                .diagnostics
+                .as_ref()
+                .map(OwnedDiagnosticsPublicationKey::from_diagnostics),
+        }
+    }
+
+    pub(crate) fn matches_snapshot(&self, snapshot: &Snapshot) -> bool {
+        if self.source != snapshot.source || self.phase != snapshot.phase {
+            return false;
+        }
+        match (&self.diagnostics, snapshot.diagnostics.as_ref()) {
+            (None, None) => true,
+            (Some(owned), Some(current)) => owned.matches(&DiagnosticsPublicationKey {
+                recording: RecordingPublicationKey::from_diagnostics(&current.recording),
+                preview_paused: current.preview.paused,
+                visualization: VisualizationPublicationKey::from_diagnostics(
+                    &current.visualization,
+                ),
+            }),
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TELEMETRY_VIEW_DERIVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn telemetry_view_derive_count_for_test() -> u64 {
+    TELEMETRY_VIEW_DERIVES.with(std::cell::Cell::get)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -244,7 +371,7 @@ pub(crate) enum TelemetryRowKind {
 pub(crate) struct TelemetryRow {
     pub(crate) id: &'static str,
     pub(crate) label: &'static str,
-    pub(crate) value: String,
+    pub(crate) value: SharedString,
     pub(crate) kind: TelemetryRowKind,
 }
 
@@ -272,7 +399,7 @@ fn metric(id: &'static str, label: &'static str, value: String) -> TelemetryRow 
     TelemetryRow {
         id,
         label,
-        value,
+        value: SharedString::from(value),
         kind: TelemetryRowKind::Metric,
     }
 }
@@ -281,13 +408,15 @@ fn text_row(id: &'static str, label: &'static str, value: String) -> TelemetryRo
     TelemetryRow {
         id,
         label,
-        value: plain_diagnostic_text(&value),
+        value: SharedString::from(plain_diagnostic_text(&value)),
         kind: TelemetryRowKind::Text,
     }
 }
 
 impl TelemetryView {
     pub(crate) fn derive(snapshot: &Snapshot, rendered_fps: Option<f64>) -> Self {
+        #[cfg(test)]
+        TELEMETRY_VIEW_DERIVES.with(|count| count.set(count.get().saturating_add(1)));
         let diagnostics = snapshot.diagnostics.as_ref();
         let acquisition = diagnostics.map(|value| &value.acquisition);
         let window = acquisition.and_then(|value| value.representative_window.as_ref());
@@ -863,6 +992,15 @@ pub(crate) fn compact_summary(snapshot: &Snapshot, loop_pass: Option<&str>) -> S
     parts.join(" · ")
 }
 
+pub(crate) fn compact_summary_parts(summary: &str) -> Vec<SharedString> {
+    summary
+        .split(['\u{00b7}', '|'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(SharedString::from)
+        .collect()
+}
+
 pub(crate) fn available_dropped_packets(value: Option<&AcquisitionDiagnostics>) -> Option<u64> {
     value
         .filter(|diagnostics| diagnostics.dropped_packets_available)
@@ -1215,12 +1353,13 @@ mod tests {
             .acquisition
             .total_events = Some(5_000);
         changed.diagnostics.as_mut().unwrap().preview.fps = Some(99.0);
-        assert!(!telemetry_state_changed(&snapshot, &changed));
+        let published = OwnedPublicationKey::from_snapshot(&snapshot);
+        assert!(published.matches_snapshot(&changed));
         changed.diagnostics.as_mut().unwrap().preview.paused = true;
-        assert!(telemetry_state_changed(&snapshot, &changed));
+        assert!(!published.matches_snapshot(&changed));
         let mut materialized = snapshot.clone();
         materialized.diagnostics.as_mut().unwrap().recording.error = Some("failed".into());
-        assert!(telemetry_state_changed(&snapshot, &materialized));
+        assert!(!published.matches_snapshot(&materialized));
     }
 
     #[test]
@@ -1229,8 +1368,11 @@ mod tests {
         let view = TelemetryView::derive(&snapshot, Some(59.5));
         let group_ids: Vec<_> = view.primary_groups.iter().map(|group| group.id).collect();
         assert_eq!(group_ids, ["events", "preview", "recording"]);
-        assert_eq!(view.primary_groups[0].metrics[0].value, "1.0 k events");
-        assert_eq!(view.primary_groups[1].metrics[1].value, "59.5 fps");
+        assert_eq!(
+            view.primary_groups[0].metrics[0].value.as_ref(),
+            "1.0 k events"
+        );
+        assert_eq!(view.primary_groups[1].metrics[1].value.as_ref(), "59.5 fps");
         let recording = view
             .detail_sections
             .iter()
@@ -1245,7 +1387,7 @@ mod tests {
             .expect("artifacts section");
         assert_eq!(artifacts.rows.len(), 14);
         assert_eq!(artifacts.rows[9].label, "Derived MCAP time");
-        assert_eq!(artifacts.rows[9].value, "Not derived");
+        assert_eq!(artifacts.rows[9].value.as_ref(), "Not derived");
         assert_eq!(
             compact_summary(&snapshot, None),
             "session 1.0 k events · 120 kHz"

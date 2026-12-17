@@ -243,6 +243,7 @@ struct CaptureWindow {
     source_mode: CaptureSourceMode,
     replay_analysis: Entity<replay_analysis_ui::ReplayAnalysisPanel>,
     telemetry: Entity<telemetry_ui::TelemetryPanel>,
+    capture_view_model: CaptureViewCache,
     replay_selection_generation: u64,
     command_state: command_state::CommandState,
     show_event_view: bool,

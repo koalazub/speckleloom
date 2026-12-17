@@ -126,6 +126,7 @@ fn persisted_replay_renders_idle_and_session_choice_does_not_rewrite_preference(
             source_mode: CaptureSourceMode::selection(selected_source),
             replay_analysis,
             telemetry,
+            capture_view_model: crate::CaptureViewCache::default(),
             replay_selection_generation: 0,
             command_state: command_state::CommandState::default(),
             show_event_view: true,

@@ -65,10 +65,21 @@ const PREVIEW_IMAGE_PALETTE_LUT: [[u8; 4]; 256] = preview_image_palette_lut();
 
 pub(crate) struct SnapshotStore {
     current: Mutex<Arc<Snapshot>>,
+    revision: AtomicU64,
 }
 
 pub(crate) struct SnapshotGuard<'a> {
     guard: std::sync::MutexGuard<'a, Arc<Snapshot>>,
+    revision: &'a AtomicU64,
+    mutated: bool,
+}
+
+impl Drop for SnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if self.mutated {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+    }
 }
 
 impl std::fmt::Debug for SnapshotGuard<'_> {
@@ -87,6 +98,7 @@ impl std::ops::Deref for SnapshotGuard<'_> {
 
 impl std::ops::DerefMut for SnapshotGuard<'_> {
     fn deref_mut(&mut self) -> &mut Snapshot {
+        self.mutated = true;
         Arc::make_mut(&mut *self.guard)
     }
 }
@@ -95,14 +107,21 @@ impl SnapshotStore {
     pub(super) fn new(snapshot: Snapshot) -> Self {
         Self {
             current: Mutex::new(Arc::new(snapshot)),
+            revision: AtomicU64::new(0),
         }
     }
 
     pub(super) fn lock(&self) -> std::sync::LockResult<SnapshotGuard<'_>> {
         match self.current.lock() {
-            Ok(guard) => Ok(SnapshotGuard { guard }),
+            Ok(guard) => Ok(SnapshotGuard {
+                guard,
+                revision: &self.revision,
+                mutated: false,
+            }),
             Err(poisoned) => Err(std::sync::PoisonError::new(SnapshotGuard {
                 guard: poisoned.into_inner(),
+                revision: &self.revision,
+                mutated: false,
             })),
         }
     }
@@ -112,6 +131,18 @@ impl SnapshotStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub(super) fn shared_with_revision(&self) -> (Arc<Snapshot>, u64) {
+        let snapshot = self
+            .current
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (snapshot.clone(), self.revision.load(Ordering::Acquire))
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 }
 
@@ -211,7 +242,54 @@ impl PreviewFrame {
     }
 }
 
-#[derive(Clone, Debug)]
+#[cfg(test)]
+thread_local! {
+    static SNAPSHOT_CLONES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_clone_count_for_test() -> u64 {
+    SNAPSHOT_CLONES.with(std::cell::Cell::get)
+}
+
+impl Clone for Snapshot {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        SNAPSHOT_CLONES.with(|count| count.set(count.get().saturating_add(1)));
+        Self {
+            phase: self.phase.clone(),
+            completion_reason: self.completion_reason,
+            message: self.message.clone(),
+            elapsed: self.elapsed,
+            output_bytes: self.output_bytes,
+            event_rate: self.event_rate,
+            frame: self.frame.clone(),
+            total_events: self.total_events,
+            stderr: self.stderr.clone(),
+            session_errors: self.session_errors.clone(),
+            diagnostics: self.diagnostics.clone(),
+            source: self.source,
+            camera_ready: self.camera_ready,
+            device_capabilities: self.device_capabilities.clone(),
+            configuration_state: self.configuration_state.clone(),
+            acknowledged_configuration: self.acknowledged_configuration.clone(),
+            configuration_error: self.configuration_error.clone(),
+            pending_configuration_request: self.pending_configuration_request,
+            pending_camera_reopen: self.pending_camera_reopen,
+            control_delivery_failure: self.control_delivery_failure.clone(),
+            replay_analysis_ready: self.replay_analysis_ready.clone(),
+            hot_pixel: self.hot_pixel.clone(),
+            hot_pixel_calibration: self.hot_pixel_calibration.clone(),
+            recording_context: self.recording_context.clone(),
+            recording_context_locked: self.recording_context_locked,
+            recorded_context: self.recorded_context.clone(),
+            recorded_context_path: self.recorded_context_path.clone(),
+            piezo_frame: self.piezo_frame.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Snapshot {
     pub phase: Phase,
     pub completion_reason: Option<CompletionReason>,
@@ -710,6 +788,41 @@ mod tests {
             max_image.as_bytes(0).expect("edge-limit frame").len(),
             max_pixels.len() * PREVIEW_IMAGE_BYTES_PER_PIXEL
         );
+    }
+
+    #[test]
+    fn snapshot_store_revision_advances_only_on_mutation_and_weak_views_stay_cheap() {
+        let supervisor = Supervisor::new();
+        let initial_revision = supervisor.snapshot_revision();
+        let first = supervisor.snapshot_shared();
+        let second = supervisor.snapshot_shared();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(supervisor.snapshot_revision(), initial_revision);
+        let weak = Arc::downgrade(&second);
+        let (revisioned, revision) = supervisor.snapshot_shared_with_revision();
+        assert_eq!(revision, initial_revision);
+        assert!(Arc::ptr_eq(&revisioned, &first));
+        drop(first);
+        drop(second);
+        drop(revisioned);
+        assert_eq!(weak.strong_count(), 1);
+        set(&supervisor.inner, &supervisor.notifications, |snapshot| {
+            snapshot.message = "updated".into();
+        });
+        assert_eq!(supervisor.snapshot_revision(), initial_revision + 1);
+        let updated = weak.upgrade().expect("in-place snapshot mutation visible");
+        assert_eq!(updated.message, "updated");
+        let (revisioned, revision) = supervisor.snapshot_shared_with_revision();
+        assert_eq!(revision, initial_revision + 1);
+        assert!(Arc::ptr_eq(&revisioned, &updated));
+        drop(updated);
+        drop(revisioned);
+        let (shared, revision) = supervisor.snapshot_shared_with_revision();
+        assert_eq!(revision, initial_revision + 1);
+        assert!(Arc::ptr_eq(
+            &shared,
+            &weak.upgrade().expect("stored snapshot")
+        ));
     }
 
     #[test]

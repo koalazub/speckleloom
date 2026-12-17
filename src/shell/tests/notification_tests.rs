@@ -315,7 +315,7 @@ impl SnapshotConsumerProbe {
             supervisor.clone(),
             subscription.clone(),
             move |this, snapshot, cx| {
-                this.latest = snapshot.clone();
+                this.latest = snapshot.as_ref().clone();
                 updates_in_task.fetch_add(1, Ordering::Relaxed);
                 cx.notify();
             },

@@ -1,5 +1,6 @@
 use crate::*;
-use gpui::Window;
+use gpui::{SharedString, Window};
+use std::rc::Rc;
 
 const MAX_CACHED_PREFERENCES: usize = 2;
 const MAX_CACHED_CAPTURE_SNAPSHOTS: usize = 4;
@@ -109,43 +110,150 @@ fn cached_capture_snapshot(supervisor: &Supervisor) -> Option<std::sync::Arc<Sna
     })
 }
 
+fn capture_snapshot_with_revision(supervisor: &Supervisor) -> (std::sync::Arc<Snapshot>, u64) {
+    cached_capture_snapshot(supervisor)
+        .map(|snapshot| (snapshot, supervisor.snapshot_revision()))
+        .unwrap_or_else(|| supervisor.snapshot_shared_with_revision())
+}
+
 fn capture_snapshot(supervisor: &Supervisor) -> std::sync::Arc<Snapshot> {
-    cached_capture_snapshot(supervisor).unwrap_or_else(|| supervisor.snapshot_shared())
+    capture_snapshot_with_revision(supervisor).0
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURE_VIEW_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn capture_view_build_count_for_test() -> u64 {
+    CAPTURE_VIEW_BUILDS.with(std::cell::Cell::get)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CaptureViewKey {
+    snapshot_revision: u64,
+    snapshot_pointer: usize,
+    discovery_revision: u64,
+    palette: ui_design::Palette,
+    layout: ui_design::ShellLayout,
+    preferences_pointer: usize,
+    preferences_revision: u64,
+    source_mode: CaptureSourceMode,
+    recording_phase: Option<capture_protocol::wire::RecordingPhase>,
+    recording_elapsed_seconds: Option<u64>,
+}
+
+#[derive(Default)]
+pub(crate) struct CaptureViewCache {
+    key: Option<CaptureViewKey>,
+    view: Option<Rc<CaptureViewModel>>,
+}
+
+impl CaptureViewCache {
+    fn current(
+        &mut self,
+        key: CaptureViewKey,
+        build: impl FnOnce() -> CaptureViewModel,
+    ) -> Rc<CaptureViewModel> {
+        if self.key.as_ref() != Some(&key) {
+            self.key = Some(key);
+            self.view = Some(Rc::new(build()));
+            #[cfg(test)]
+            CAPTURE_VIEW_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+        }
+        Rc::clone(self.view.as_ref().expect("capture view model cached"))
+    }
 }
 
 impl CaptureWindow {
     pub(crate) fn applied_snapshot(&self) -> std::sync::Arc<Snapshot> {
         capture_snapshot(&self.supervisor)
     }
+
+    pub(crate) fn capture_view_model(&mut self, window: &Window) -> Rc<CaptureViewModel> {
+        let (snapshot, snapshot_revision) = capture_snapshot_with_revision(&self.supervisor);
+        let sensor_clock_us = snapshot
+            .diagnostics
+            .as_ref()
+            .and_then(|diagnostics| diagnostics.acquisition.sensor_clock_us);
+        let recording_phase = self.command_state.recording_phase();
+        let elapsed = self
+            .recording_clock
+            .elapsed(std::time::Instant::now(), sensor_clock_us);
+        let viewport = window.viewport_size();
+        let key = CaptureViewKey {
+            snapshot_revision,
+            snapshot_pointer: std::sync::Arc::as_ptr(&snapshot) as usize,
+            discovery_revision: self.camera_discovery.state_revision(),
+            palette: ui_design::Palette::for_appearance(window.appearance()),
+            layout: ui_design::shell_layout(viewport.width.into(), viewport.height.into()),
+            preferences_pointer: std::sync::Arc::as_ptr(&self.preferences) as usize,
+            preferences_revision: settings::preferences_revision(),
+            source_mode: self.source_mode,
+            recording_phase,
+            recording_elapsed_seconds: elapsed.map(|duration| duration.as_secs()),
+        };
+        let preferences = &self.preferences;
+        let source_mode = self.source_mode;
+        let camera_discovery = &self.camera_discovery;
+        self.capture_view_model.current(key, || {
+            CaptureViewModel::capture(CaptureViewBuild {
+                preferences,
+                source_mode,
+                camera_discovery,
+                snapshot: snapshot.as_ref(),
+                window,
+                recording_phase,
+                elapsed,
+            })
+        })
+    }
+}
+
+struct CaptureViewBuild<'a> {
+    preferences: &'a std::sync::Arc<std::sync::Mutex<settings::Settings>>,
+    source_mode: CaptureSourceMode,
+    camera_discovery: &'a camera_discovery::CameraDiscovery,
+    snapshot: &'a Snapshot,
+    window: &'a Window,
+    recording_phase: Option<capture_protocol::wire::RecordingPhase>,
+    elapsed: Option<std::time::Duration>,
 }
 
 pub(crate) struct CaptureViewModel {
     pub(crate) palette: ui_design::Palette,
     pub(crate) layout: ui_design::ShellLayout,
-    pub(crate) snapshot: std::sync::Arc<Snapshot>,
     pub(crate) preferences: std::sync::Arc<settings::Settings>,
     pub(crate) developer_mode: bool,
     pub(crate) recording_phase: Option<capture_protocol::wire::RecordingPhase>,
     pub(crate) recording_live: bool,
-    pub(crate) recording_elapsed_label: String,
+    pub(crate) recording_elapsed_label: SharedString,
     pub(crate) recording_color: u32,
-    pub(crate) recording_status_text: String,
+    pub(crate) recording_status_text: SharedString,
     pub(crate) active: bool,
     pub(crate) fit_to_window: bool,
-    pub(crate) output_folder_name: String,
+    pub(crate) output_folder_name: SharedString,
+    pub(crate) phase_label: &'static str,
+    pub(crate) hardware_state: ui_design::CameraHardwareState,
+    pub(crate) hardware_label: SharedString,
+    pub(crate) hardware_detail: SharedString,
 }
 
 impl CaptureViewModel {
-    pub(crate) fn capture(capture: &CaptureWindow, window: &Window) -> Self {
+    fn capture(input: CaptureViewBuild<'_>) -> Self {
+        let CaptureViewBuild {
+            preferences: preferences_reference,
+            source_mode,
+            camera_discovery,
+            snapshot,
+            window,
+            recording_phase,
+            elapsed,
+        } = input;
         let palette = ui_design::Palette::for_appearance(window.appearance());
         let viewport = window.viewport_size();
         let layout = ui_design::shell_layout(viewport.width.into(), viewport.height.into());
-        let snapshot = capture_snapshot(&capture.supervisor);
-        let sensor_clock_us = snapshot
-            .diagnostics
-            .as_ref()
-            .and_then(|diagnostics| diagnostics.acquisition.sensor_clock_us);
-        let recording_phase = capture.command_state.recording_phase();
         let recording_live = matches!(
             recording_phase,
             Some(
@@ -154,38 +262,44 @@ impl CaptureViewModel {
                     | capture_protocol::wire::RecordingPhase::Flushing
             )
         );
-        let recording_elapsed_label = capture
-            .recording_clock
-            .elapsed(std::time::Instant::now(), sensor_clock_us)
-            .map(recording_presentation::format_elapsed)
-            .unwrap_or_else(|| "00:00".to_owned());
+        let recording_elapsed_label = SharedString::from(
+            elapsed
+                .map(recording_presentation::format_elapsed)
+                .unwrap_or_else(|| "00:00".to_owned()),
+        );
         let recording_color = match recording_phase {
             Some(capture_protocol::wire::RecordingPhase::Starting)
             | Some(capture_protocol::wire::RecordingPhase::Flushing) => palette.warning,
             Some(capture_protocol::wire::RecordingPhase::Recording) => palette.danger,
             _ => palette.secondary,
         };
-        let recording_status_text = format!(
+        let recording_status_text = SharedString::from(format!(
             "{} {}",
             recording_presentation::recording_symbol(recording_phase),
             recording_presentation::recording_summary(recording_phase)
-        );
+        ));
         let active = matches!(
             snapshot.phase,
             Phase::Starting | Phase::Running | Phase::Stopping
         );
-        let preferences = capture_preferences(&capture.preferences);
+        let preferences = capture_preferences(preferences_reference);
         let developer_mode = preferences.developer_mode();
         let fit_to_window = preferences.fit_to_window();
-        let output_folder_name = preferences
-            .output_dir()
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| preferences.output_dir().display().to_string());
+        let output_folder_name = SharedString::from(
+            preferences
+                .output_dir()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| preferences.output_dir().display().to_string()),
+        );
+        let phase_label = ui_design::phase_label(source_mode.session_source(), &snapshot.phase);
+        let discovery = camera_discovery.state();
+        let hardware_state = discovery.hardware_state();
+        let hardware_label = SharedString::from(discovery.hardware_label());
+        let hardware_detail = SharedString::from(discovery.hardware_detail());
         Self {
             palette,
             layout,
-            snapshot,
             preferences,
             developer_mode,
             recording_phase,
@@ -196,6 +310,10 @@ impl CaptureViewModel {
             active,
             fit_to_window,
             output_folder_name,
+            phase_label,
+            hardware_state,
+            hardware_label,
+            hardware_detail,
         }
     }
 }

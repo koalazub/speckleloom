@@ -1,4 +1,5 @@
-use super::{BridgeSnapshot, BridgeSnapshotEnvelope, CachedDiscovery, PaintEvidence};
+use super::{BridgeSnapshot, CachedDiscovery, PaintEvidence};
+use std::sync::Arc;
 
 pub(super) const STALE_AFTER_MS: u64 = 2_000;
 
@@ -75,12 +76,24 @@ pub(super) struct HarvestedSnapshot {
     pub(super) diagnostic_sequence: Option<u64>,
     pub(super) session_generation: Option<u64>,
     pub(super) sensor_clock_us: Option<u64>,
-    pub(super) snapshot: BridgeSnapshot,
+    pub(super) snapshot: Arc<BridgeSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PublishedSnapshot {
+    pub(super) bridge_sequence: u64,
+    pub(super) harvested_wall_clock_unix_ms: u64,
+    pub(super) snapshot_age_ms: u64,
+    pub(super) stale: bool,
+    pub(super) diagnostic_sequence: Option<u64>,
+    pub(super) session_generation: Option<u64>,
+    pub(super) sensor_clock_us: Option<u64>,
+    pub(super) snapshot: Arc<BridgeSnapshot>,
 }
 
 impl HarvestedSnapshot {
-    fn envelope(&self, now_wall_clock_unix_ms: u64, stale: bool) -> BridgeSnapshotEnvelope {
-        BridgeSnapshotEnvelope {
+    fn publication(&self, now_wall_clock_unix_ms: u64, stale: bool) -> PublishedSnapshot {
+        PublishedSnapshot {
             bridge_sequence: self.bridge_sequence,
             harvested_wall_clock_unix_ms: self.harvested_wall_clock_unix_ms,
             snapshot_age_ms: now_wall_clock_unix_ms
@@ -89,7 +102,7 @@ impl HarvestedSnapshot {
             diagnostic_sequence: self.diagnostic_sequence,
             session_generation: self.session_generation,
             sensor_clock_us: self.sensor_clock_us,
-            snapshot: self.snapshot.clone(),
+            snapshot: Arc::clone(&self.snapshot),
         }
     }
 }
@@ -188,10 +201,10 @@ impl BridgeState {
         self.publication = Publication::Published(Box::new(harvested));
     }
 
-    pub(super) fn latest_envelope(
+    pub(super) fn latest_publication(
         &self,
         now_wall_clock_unix_ms: u64,
-    ) -> Option<BridgeSnapshotEnvelope> {
+    ) -> Option<PublishedSnapshot> {
         let Publication::Published(harvested) = &self.publication else {
             return None;
         };
@@ -199,7 +212,7 @@ impl BridgeState {
             now_wall_clock_unix_ms,
             harvested.harvested_wall_clock_unix_ms,
         );
-        Some(harvested.envelope(now_wall_clock_unix_ms, stale))
+        Some(harvested.publication(now_wall_clock_unix_ms, stale))
     }
 }
 
@@ -272,7 +285,7 @@ mod tests {
     #[test]
     fn bridge_state_holds_one_harvest_and_materializes_envelopes() {
         let mut state = BridgeState::with_first_sequence_one();
-        assert!(state.latest_envelope(10).is_none());
+        assert!(state.latest_publication(10).is_none());
         let previous = CachedDiscovery::new(
             super::super::BridgeDiscoveryState::Searching,
             None,
@@ -292,43 +305,45 @@ mod tests {
         assert_eq!(input.discovery, Some(discovery));
         assert_eq!(input.paint, Some(paint));
         assert!(!state.harvest_dirty());
-        assert!(state.latest_envelope(10).is_none());
-        let snapshot = bridge_snapshot(input.discovery, input.paint);
+        assert!(state.latest_publication(10).is_none());
+        let snapshot = Arc::new(bridge_snapshot(input.discovery, input.paint));
         state.publish(HarvestedSnapshot {
             bridge_sequence: input.bridge_sequence,
             harvested_wall_clock_unix_ms: 2_000,
             diagnostic_sequence: Some(17),
             session_generation: Some(23),
             sensor_clock_us: Some(41),
-            snapshot: snapshot.clone(),
+            snapshot: Arc::clone(&snapshot),
         });
-        let envelope = state.latest_envelope(2_500).expect("published envelope");
-        assert_eq!(envelope.bridge_sequence, 1);
-        assert_eq!(envelope.harvested_wall_clock_unix_ms, 2_000);
-        assert_eq!(envelope.snapshot_age_ms, 500);
-        assert!(!envelope.stale);
-        assert_eq!(envelope.diagnostic_sequence, Some(17));
-        assert_eq!(envelope.session_generation, Some(23));
-        assert_eq!(envelope.sensor_clock_us, Some(41));
-        assert_eq!(envelope.snapshot, snapshot);
+        let publication = state.latest_publication(2_500).expect("published snapshot");
+        assert_eq!(publication.bridge_sequence, 1);
+        assert_eq!(publication.harvested_wall_clock_unix_ms, 2_000);
+        assert_eq!(publication.snapshot_age_ms, 500);
+        assert!(!publication.stale);
+        assert_eq!(publication.diagnostic_sequence, Some(17));
+        assert_eq!(publication.session_generation, Some(23));
+        assert_eq!(publication.sensor_clock_us, Some(41));
+        assert!(Arc::ptr_eq(&publication.snapshot, &snapshot));
+        let repeated = state.latest_publication(2_600).expect("published snapshot");
+        assert!(Arc::ptr_eq(&repeated.snapshot, &snapshot));
         let selection = state.begin_publish();
         assert_eq!(selection.bridge_sequence, 2);
         assert_eq!(selection.discovery, snapshot.discovery);
         assert_eq!(selection.paint, snapshot.paint);
-        let replacement = bridge_snapshot(None, None);
+        let replacement = Arc::new(bridge_snapshot(None, None));
         state.publish(HarvestedSnapshot {
             bridge_sequence: selection.bridge_sequence,
             harvested_wall_clock_unix_ms: 3_000,
             diagnostic_sequence: Some(18),
             session_generation: None,
             sensor_clock_us: None,
-            snapshot: replacement.clone(),
+            snapshot: Arc::clone(&replacement),
         });
-        let stale = state.latest_envelope(5_500).expect("updated envelope");
+        let stale = state.latest_publication(5_500).expect("updated snapshot");
         assert_eq!(stale.bridge_sequence, 2);
         assert_eq!(stale.snapshot_age_ms, 2_500);
         assert!(stale.stale);
-        assert_eq!(stale.snapshot, replacement);
+        assert!(Arc::ptr_eq(&stale.snapshot, &replacement));
     }
 
     #[test]

@@ -2309,13 +2309,26 @@ mod tests {
             tool: BridgeTool::Snapshot,
         };
         send_payload(&mut stream, &serde_json::to_vec(&request).unwrap());
-        match recv_message(&mut stream) {
+        let first_sequence = match recv_message(&mut stream) {
             BridgeMessage::Response { id: 42, result } => match *result {
                 Ok(envelope) => {
                     assert!(envelope.bridge_sequence >= 1);
                     assert_eq!(envelope.snapshot.app.phase, BridgePhase::Idle);
                     assert_eq!(envelope.snapshot.piezo.latest, None);
+                    envelope.bridge_sequence
                 }
+                Err(message) => panic!("expected snapshot response, got error {message}"),
+            },
+            other => panic!("expected snapshot response, got {other:?}"),
+        };
+        let repeated_request = BridgeMessage::Request {
+            id: 43,
+            tool: BridgeTool::Snapshot,
+        };
+        send_payload(&mut stream, &serde_json::to_vec(&repeated_request).unwrap());
+        match recv_message(&mut stream) {
+            BridgeMessage::Response { id: 43, result } => match *result {
+                Ok(envelope) => assert_eq!(envelope.bridge_sequence, first_sequence),
                 Err(message) => panic!("expected snapshot response, got error {message}"),
             },
             other => panic!("expected snapshot response, got {other:?}"),

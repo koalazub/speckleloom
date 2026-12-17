@@ -402,7 +402,7 @@ impl HotPixelBaselineWorkflow {
         deadline: &mut HotPixelDeadlineAdapter,
         cx: &mut Context<'_, DeviceControlsWindow>,
     ) {
-        let profile = match hot_pixel_capability_profile(&supervisor.snapshot())
+        let profile = match hot_pixel_capability_profile(&supervisor.snapshot_shared())
             .or_else(|reason| self.profile.ok_or(reason))
         {
             Ok(profile) => profile,
@@ -472,7 +472,7 @@ impl HotPixelBaselineWorkflow {
             return;
         }
         deadline.disarm_purpose(HotPixelDeadlinePurpose::ManualBaseline);
-        if supervisor.snapshot().hot_pixel.awaiting_generation() != Some(generation) {
+        if supervisor.snapshot_shared().hot_pixel.awaiting_generation() != Some(generation) {
             cx.notify();
             return;
         }
@@ -522,11 +522,29 @@ impl HotPixelBaselineWorkflow {
     }
 }
 
+#[derive(Default)]
+struct DeviceControlsSnapshotView {
+    diagnostics_available: bool,
+    writable: bool,
+    lock_reason: Option<SharedString>,
+}
+
+impl DeviceControlsSnapshotView {
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            diagnostics_available: snapshot.device_capabilities.is_some(),
+            writable: writes_allowed(snapshot),
+            lock_reason: sensor_write_lock_reason(snapshot).map(SharedString::from),
+        }
+    }
+}
+
 pub struct DeviceControlsWindow {
     supervisor: Supervisor,
     controller: DeviceControlsController,
     display_controller: DisplayControlsController,
-    snapshot: Snapshot,
+    snapshot: std::sync::Weak<Snapshot>,
+    snapshot_view: DeviceControlsSnapshotView,
     calibrated_recording: CalibratedRecordingState,
     focus_handle: FocusHandle,
     edit_session: EditSession,
@@ -558,7 +576,7 @@ impl DeviceControlsWindow {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let snapshot_subscription = supervisor.subscribe();
-        let snapshot = supervisor.snapshot();
+        let snapshot = supervisor.snapshot_shared();
         let mut controller = DeviceControlsController::default();
         controller.sync(&snapshot);
         let mut display_controller = DisplayControlsController::default();
@@ -566,6 +584,8 @@ impl DeviceControlsWindow {
         let mut hot_pixel = HotPixelBaselineWorkflow::default();
         sync_hot_pixel_workflow(&mut hot_pixel, &snapshot, &supervisor);
         let calibrated_recording = supervisor.calibrated_recording();
+        let snapshot_view = DeviceControlsSnapshotView::from_snapshot(&snapshot);
+        let snapshot = std::sync::Arc::downgrade(&snapshot);
         let snapshot_task = crate::spawn_snapshot_updates(
             cx,
             supervisor.clone(),
@@ -579,7 +599,8 @@ impl DeviceControlsWindow {
                     this.hot_pixel_deadline
                         .disarm_purpose(HotPixelDeadlinePurpose::ManualBaseline);
                 }
-                this.snapshot = snapshot.clone();
+                this.snapshot = std::sync::Arc::downgrade(snapshot);
+                this.snapshot_view = DeviceControlsSnapshotView::from_snapshot(snapshot);
                 this.advance_calibrated_recording(cx);
                 cx.notify();
             },
@@ -589,6 +610,7 @@ impl DeviceControlsWindow {
             controller,
             display_controller,
             snapshot,
+            snapshot_view,
             calibrated_recording,
             focus_handle,
             edit_session: EditSession::Closed,
@@ -606,25 +628,32 @@ impl DeviceControlsWindow {
         }
     }
 
+    fn cached_snapshot(&self) -> std::sync::Arc<Snapshot> {
+        self.snapshot
+            .upgrade()
+            .unwrap_or_else(|| self.supervisor.snapshot_shared())
+    }
+
     fn begin_edit(&mut self, target: EditTarget, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(configuration) = self.controller.configuration() else {
             return;
         };
-        let mode =
-            match target {
-                EditTarget::Bias(field)
-                    if self.show_expert_raw_thresholds
-                        && self.snapshot.device_capabilities.as_ref().is_some_and(
-                            |capabilities| {
-                                raw_threshold_descriptor(capabilities, field).is_some()
-                                    && bias_bounds(capabilities, field).is_none()
-                            },
-                        ) =>
-                {
-                    EditMode::ExpertRawThreshold
-                }
-                _ => EditMode::Standard,
-            };
+        let snapshot = self.cached_snapshot();
+        let mode = match target {
+            EditTarget::Bias(field)
+                if self.show_expert_raw_thresholds
+                    && snapshot
+                        .device_capabilities
+                        .as_ref()
+                        .is_some_and(|capabilities| {
+                            raw_threshold_descriptor(capabilities, field).is_some()
+                                && bias_bounds(capabilities, field).is_none()
+                        }) =>
+            {
+                EditMode::ExpertRawThreshold
+            }
+            _ => EditMode::Standard,
+        };
         let buffer = match target {
             EditTarget::Bias(field) => field.value(&configuration.biases).to_string(),
             EditTarget::XMask => configuration
@@ -669,7 +698,7 @@ impl DeviceControlsWindow {
                     .into(),
             );
         }
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         let checkpoint = self.controller.preset_checkpoint(&snapshot)?;
         let driver = snapshot
             .device_capabilities
@@ -681,17 +710,15 @@ impl DeviceControlsWindow {
         Ok((checkpoint, driver))
     }
 
-    fn preset_availability(&self) -> Result<(), String> {
+    fn preset_availability(&self, snapshot: &Snapshot) -> Result<(), String> {
         if self.preset_state.is_busy() || self.edit_session.is_open() {
             return Err(
                 "Finish the active editor or file operation before saving or loading a preset."
                     .into(),
             );
         }
-        self.controller
-            .preset_checkpoint_available(&self.snapshot)?;
-        let capabilities = self
-            .snapshot
+        self.controller.preset_checkpoint_available(snapshot)?;
+        let capabilities = snapshot
             .device_capabilities
             .as_ref()
             .ok_or_else(|| "Camera descriptors are unavailable.".to_string())?;
@@ -786,7 +813,7 @@ impl DeviceControlsWindow {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.preset_state = PresetState::Notice(match result {
                     Ok(Some((path, preset))) if !this.edit_session.is_open() => {
-                        let snapshot = this.supervisor.snapshot();
+                        let snapshot = this.supervisor.snapshot_shared();
                         this.controller.sync(&snapshot);
                         match this.controller.stage_preset(
                             &preset,
@@ -889,7 +916,7 @@ impl DeviceControlsWindow {
         };
         let expert_raw_threshold = self.edit_session.is_expert_raw_threshold();
         let buffer = self.edit_session.buffer().unwrap_or_default().to_owned();
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         if !writes_allowed(&snapshot) {
             self.message =
                 "Sensor writes are locked by the active source or live recording state.".into();
@@ -981,10 +1008,8 @@ impl DeviceControlsWindow {
         cx: &mut Context<'_, Self>,
         update: impl FnOnce(&mut DeviceSensorConfiguration),
     ) {
-        if let Err(error) = self
-            .controller
-            .update_when_writable(&self.supervisor.snapshot(), update)
-        {
+        let snapshot = self.supervisor.snapshot_shared();
+        if let Err(error) = self.controller.update_when_writable(&snapshot, update) {
             self.message = error;
         } else {
             self.message = "Draft updated. Not applied to the camera.".into();
@@ -993,7 +1018,7 @@ impl DeviceControlsWindow {
     }
 
     fn apply(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         match self.controller.apply(&self.supervisor, &snapshot) {
             Ok(request) => {
                 self.message = format!(
@@ -1007,7 +1032,7 @@ impl DeviceControlsWindow {
     }
 
     fn apply_display(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         match self.display_controller.apply(&self.supervisor, &snapshot) {
             Ok(()) => {
                 self.message = "Display settings submitted. Waiting for the matching driver-call return. Application and device readback remain unverified.".into()
@@ -1018,7 +1043,7 @@ impl DeviceControlsWindow {
     }
 
     fn stage_suggested_defaults(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         match self.controller.stage_driver_defaults(&snapshot) {
             Ok(()) => {
                 self.message =
@@ -1030,7 +1055,7 @@ impl DeviceControlsWindow {
     }
 
     fn apply_reopen(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         match self.controller.apply_reopen(&self.supervisor, &snapshot) {
             Ok(()) => {
                 self.message = "Reconnecting the same camera with the requested settings. Waiting for a fresh session. Sensor readback remains unavailable.".into()
@@ -1074,7 +1099,7 @@ impl DeviceControlsWindow {
     }
 
     fn apply_hot_pixel_mask(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         match self
             .hot_pixel
             .apply_mask(&mut self.controller, &self.supervisor, &snapshot)
@@ -1086,7 +1111,7 @@ impl DeviceControlsWindow {
     }
 
     fn start_calibrated_recording(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         let selection = if self.hot_pixel.selection.is_empty() {
             HotPixelMaskSelection::Detected
         } else {
@@ -1197,7 +1222,7 @@ impl DeviceControlsWindow {
     }
 
     fn copy_hot_pixel_summary(&mut self, cx: &mut Context<'_, Self>) {
-        let snapshot = self.supervisor.snapshot();
+        let snapshot = self.supervisor.snapshot_shared();
         match snapshot.hot_pixel.latest_report.as_ref() {
             Some(report) => {
                 let text = hot_pixel_summary_text(
@@ -1237,7 +1262,7 @@ impl DeviceControlsWindow {
     }
 
     fn copy_diagnostics(&mut self, cx: &mut Context<'_, Self>) {
-        match diagnostics_text(&self.supervisor.snapshot()) {
+        match diagnostics_text(&self.supervisor.snapshot_shared()) {
             Some(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.message = "Copied descriptor and transport details to the clipboard.".into();
@@ -1255,7 +1280,7 @@ impl Drop for DeviceControlsWindow {
     fn drop(&mut self) {
         if self
             .supervisor
-            .snapshot()
+            .snapshot_shared()
             .hot_pixel
             .awaiting_generation()
             .is_some()
@@ -1954,10 +1979,8 @@ impl DeviceControlsWindow {
 
 impl Render for DeviceControlsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let snapshot = std::mem::take(&mut self.snapshot);
-        let view = self.render_controls(&snapshot, window, cx);
-        self.snapshot = snapshot;
-        view
+        let snapshot = self.cached_snapshot();
+        self.render_controls(snapshot.as_ref(), window, cx)
     }
 }
 
@@ -1973,15 +1996,15 @@ impl DeviceControlsWindow {
         let wide = crate::ui_design::is_wide(viewport.width.into());
         let capabilities = snapshot.device_capabilities.as_ref();
         let configuration = self.controller.configuration();
-        let writable = writes_allowed(snapshot);
-        let lock_reason = sensor_write_lock_reason(snapshot);
+        let writable = self.snapshot_view.writable;
+        let lock_reason = self.snapshot_view.lock_reason.clone();
         let pending = self.controller.pending_for_ui(snapshot);
         let can_edit_open_time = writable
             && pending.is_none()
             && !snapshot.pending_camera_reopen
             && self.controller.may_submit_after_result(snapshot)
             && capabilities.is_some_and(native_reopen_profile_available);
-        let preset_availability = self.preset_availability();
+        let preset_availability = self.preset_availability(snapshot);
         let (apply_availability, revert_availability) =
             sensor_action_availability(snapshot, &self.controller);
         let descriptor = |id| {
@@ -1993,6 +2016,11 @@ impl DeviceControlsWindow {
         let mut advanced_bias_rows = Vec::new();
         for field in BiasField::ALL {
             if !field.writability().is_control_visible() {
+                continue;
+            }
+            if !self.show_advanced_biases
+                && !matches!(field, BiasField::DiffOn | BiasField::DiffOff)
+            {
                 continue;
             }
             let id = field.id();
@@ -2462,14 +2490,17 @@ impl DeviceControlsWindow {
 
         let hot_pixels = self.hot_pixel_card(snapshot, palette, cx);
 
-        let reopen_availability =
+        let reopen_availability: Option<SharedString> =
             if !capabilities.is_some_and(native_reopen_profile_available) {
-                Some(format!(
-                    "Open-time editors require the native EVK4 driver {} descriptor set.",
-                    NATIVE_DRIVER_PROFILE.version
-                ))
+                Some(
+                    format!(
+                        "Open-time editors require the native EVK4 driver {} descriptor set.",
+                        NATIVE_DRIVER_PROFILE.version
+                    )
+                    .into(),
+                )
             } else if pending.is_some() || snapshot.pending_camera_reopen {
-                Some("Wait for the pending camera configuration or reconnect.".to_string())
+                Some("Wait for the pending camera configuration or reconnect.".into())
             } else if !writable {
                 Some(lock_reason.clone().unwrap_or_else(|| {
                     "Open-time edits need a live camera and idle recording.".into()
@@ -2489,7 +2520,7 @@ impl DeviceControlsWindow {
         ));
         if let Some(message) = reopen_availability.as_ref() {
             open_time = open_time.child(caption_with_color(
-                format!("Open-time edits unavailable: {message}"),
+                format!("Open-time edits unavailable: {}", message.as_ref()),
                 palette.warning,
             ));
         }
@@ -2499,10 +2530,10 @@ impl DeviceControlsWindow {
             });
             let trigger_enabled = can_edit_open_time && trigger_supported;
             let trigger_target = !value.enable_external_trigger;
-            let trigger_status = if trigger_enabled {
-                "Open-time only. Applies after Reconnect Camera.".to_string()
+            let trigger_status: SharedString = if trigger_enabled {
+                "Open-time only. Applies after Reconnect Camera.".into()
             } else if !trigger_supported {
-                "External trigger input is unavailable for this descriptor set.".to_string()
+                "External trigger input is unavailable for this descriptor set.".into()
             } else {
                 reopen_availability
                     .clone()
@@ -2567,10 +2598,10 @@ impl DeviceControlsWindow {
                     .debug_selector(move || id.to_owned()),
                 );
             }
-            let clock_status = if clock_enabled {
-                "Requested clock source. Applies after Reconnect Camera.".to_string()
+            let clock_status: SharedString = if clock_enabled {
+                "Requested clock source. Applies after Reconnect Camera.".into()
             } else if !clock_supported {
-                "Clock source is unavailable for this descriptor set.".to_string()
+                "Clock source is unavailable for this descriptor set.".into()
             } else {
                 reopen_availability
                     .clone()
@@ -2666,16 +2697,16 @@ impl DeviceControlsWindow {
                             erc_enabled && value.rate_limiter.is_some(),
                         ),
                     ));
-            let rate_note = if !rate_supported {
-                "Event rate control is unavailable for this descriptor set.".to_string()
+            let rate_note: SharedString = if !rate_supported {
+                "Event rate control is unavailable for this descriptor set.".into()
             } else if !can_edit_open_time {
                 reopen_availability
                     .clone()
                     .unwrap_or_else(|| "Event rate control is unavailable.".into())
             } else if value.rate_limiter.is_none() {
-                "No event rate limit is set. Edit a period or limit to enable it.".to_string()
+                "No event rate limit is set. Edit a period or limit to enable it.".into()
             } else {
-                "Period 1–200 µs. The event limit fits a 22-bit register.".to_string()
+                "Period 1–200 µs. The event limit fits a 22-bit register.".into()
             };
             open_time = open_time.child(caption_text(rate_note, palette));
             if editing_period || editing_maximum {
@@ -2839,7 +2870,7 @@ impl DeviceControlsWindow {
                         "Copy Diagnostics",
                         palette,
                         cx.listener(|this, _, _, cx| this.copy_diagnostics(cx)),
-                        diagnostics_text(snapshot).is_some(),
+                        self.snapshot_view.diagnostics_available,
                     )
                     .debug_selector(|| "dc-diagnostics-copy".into()),
                 );
@@ -3058,7 +3089,7 @@ impl DeviceControlsWindow {
                 )
             })
             .unwrap_or_else(|| "No suggested defaults are available for this camera.".into());
-        let defaults_reason = if !writable {
+        let defaults_reason: Option<SharedString> = if !writable {
             lock_reason
                 .clone()
                 .or_else(|| Some("Start a camera preview with recording stopped.".into()))
@@ -3143,7 +3174,7 @@ impl DeviceControlsWindow {
         )
         .when_some(defaults_reason, |card, reason| {
             card.child(caption_with_color(
-                format!("Suggested defaults unavailable: {reason}"),
+                format!("Suggested defaults unavailable: {}", reason.as_ref()),
                 palette.warning,
             ))
         });
@@ -3261,7 +3292,7 @@ impl DeviceControlsWindow {
                             "Sensor writes available. Recording must be stopped to change them."
                                 .to_string()
                         },
-                        |reason| format!("Sensor writes locked: {reason}"),
+                        |reason| format!("Sensor writes locked: {}", reason.as_ref()),
                     )),
             );
         let footer_state = sensor_footer_state(snapshot, &self.controller);
@@ -6106,6 +6137,48 @@ mod tests {
         workflow.clear_selection();
         assert_eq!(workflow.review, HotPixelReview::Pending);
         assert!(workflow.selection.is_empty());
+    }
+
+    #[gpui::test]
+    async fn repeated_controls_renders_reuse_the_subscription_snapshot_without_cloning(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let supervisor = Supervisor::new();
+        let _receiver = supervisor.install_test_control_channel(Snapshot {
+            phase: Phase::Running,
+            source: Some(Source::Camera),
+            camera_ready: true,
+            device_capabilities: Some(
+                configuration::evk4_device_capabilities("0.17.0", None).unwrap(),
+            ),
+            diagnostics: Some(diagnostics_with_recording_phase(Some(
+                wire::RecordingPhase::Idle,
+            ))),
+            ..Snapshot::default()
+        });
+        let (view, window_cx) =
+            cx.add_window_view(move |window, cx| DeviceControlsWindow::new(supervisor, window, cx));
+        cx.run_until_parked();
+        window_cx.update(|window, app| window.draw(app).clear(app));
+        let clones_before = crate::process_supervisor::snapshot_clone_count_for_test();
+        for _ in 0..8 {
+            window_cx.update(|window, app| window.draw(app).clear(app));
+        }
+        assert_eq!(
+            crate::process_supervisor::snapshot_clone_count_for_test(),
+            clones_before
+        );
+        let (cached, writable, diagnostics_available) = view.read_with(window_cx, |view, _| {
+            (
+                view.cached_snapshot(),
+                view.snapshot_view.writable,
+                view.snapshot_view.diagnostics_available,
+            )
+        });
+        assert!(writable);
+        assert!(diagnostics_available);
+        assert!(cached.hot_pixel.latest_report.is_none());
     }
 
     #[gpui::test]

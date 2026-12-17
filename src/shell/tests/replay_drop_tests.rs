@@ -126,6 +126,7 @@ async fn root_dispatches_external_path_drop_and_swaps_active_replay(cx: &mut Tes
                                 .new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
                             telemetry: view_cx
                                 .new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
+                            capture_view_model: crate::CaptureViewCache::default(),
                             replay_selection_generation: 0,
                             command_state: super::command_state::CommandState::default(),
                             show_event_view: true,
@@ -518,6 +519,7 @@ async fn open_recording_prompt_validates_the_selected_file_off_the_ui_thread(
             source_mode: CaptureSourceMode::selection(Source::Replay),
             replay_analysis: view_cx.new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
             telemetry: view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
+            capture_view_model: crate::CaptureViewCache::default(),
             replay_selection_generation: 0,
             command_state: super::command_state::CommandState::default(),
             show_event_view: true,
@@ -627,6 +629,7 @@ async fn opening_a_recording_from_the_camera_tab_selects_and_starts_replay(
             source_mode: CaptureSourceMode::selection(Source::Camera),
             replay_analysis: view_cx.new(crate::replay_analysis_ui::ReplayAnalysisPanel::new),
             telemetry: view_cx.new(|cx| crate::telemetry_ui::TelemetryPanel::new(window, cx)),
+            capture_view_model: crate::CaptureViewCache::default(),
             replay_selection_generation: 0,
             command_state: super::command_state::CommandState::default(),
             show_event_view: true,

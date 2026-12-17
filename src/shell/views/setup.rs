@@ -5,16 +5,15 @@ pub(crate) fn setup_card(
     capture: &CaptureWindow,
     s: &Snapshot,
     p: ui_design::Palette,
-    output_folder_name: String,
+    output_folder_name: SharedString,
+    hardware_state: ui_design::CameraHardwareState,
+    hardware_label: SharedString,
+    hardware_detail: SharedString,
     cx: &mut Context<'_, CaptureWindow>,
 ) -> Stateful<Div> {
     let active = matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping);
     let connection = ui_design::CameraConnectionState::from_snapshot(s);
     let connection_color = connection.color(p);
-    let discovery = capture.camera_discovery.state();
-    let hardware_state = discovery.hardware_state();
-    let hardware_label = discovery.hardware_label();
-    let hardware_detail = discovery.hardware_detail();
     let hardware_color = hardware_state.color(p);
     let camera_controls = observe_layout(
         design_controls::control_button_listener(

@@ -149,6 +149,14 @@ impl Supervisor {
         self.inner.shared()
     }
 
+    pub fn snapshot_shared_with_revision(&self) -> (Arc<Snapshot>, u64) {
+        self.inner.shared_with_revision()
+    }
+
+    pub fn snapshot_revision(&self) -> u64 {
+        self.inner.revision()
+    }
+
     pub fn bench_state_snapshot(&self) -> native_instruments::BenchInstrumentsUpdate {
         self.bench_state()
     }

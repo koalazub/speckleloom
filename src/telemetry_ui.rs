@@ -12,12 +12,19 @@ use crate::ui_design::{
 };
 use gpui::prelude::*;
 use gpui::{
-    Context, Div, FontWeight, IntoElement, Render, Subscription, TextAlign, Window, div, rems, rgb,
+    Context, Div, FontWeight, IntoElement, Render, SharedString, Subscription, TextAlign, Window,
+    div, rems, rgb,
 };
 use std::time::Instant;
 
 pub(crate) struct TelemetryPanel {
-    snapshot: Snapshot,
+    publication: OwnedPublicationKey,
+    source: Option<Source>,
+    phase: Phase,
+    view: TelemetryView,
+    #[cfg(test)]
+    compact_summary_text: String,
+    compact_summary_parts: Vec<SharedString>,
     snapshot_update_gate: SnapshotUpdateGate,
     rendered_cadence: RenderedCadenceSampler,
     rendered_fps: Option<f64>,
@@ -29,8 +36,16 @@ pub(crate) struct TelemetryPanel {
 impl TelemetryPanel {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let appearance_subscription = cx.observe_window_appearance(window, |_, _, cx| cx.notify());
+        let initial = Snapshot::default();
+        let summary = compact_summary(&initial, None);
         Self {
-            snapshot: Snapshot::default(),
+            publication: OwnedPublicationKey::default(),
+            source: None,
+            phase: Phase::Idle,
+            view: TelemetryView::derive(&initial, None),
+            compact_summary_parts: compact_summary_parts(&summary),
+            #[cfg(test)]
+            compact_summary_text: summary,
             snapshot_update_gate: SnapshotUpdateGate::default(),
             rendered_cadence: RenderedCadenceSampler::default(),
             rendered_fps: None,
@@ -50,8 +65,8 @@ impl TelemetryPanel {
         now: Instant,
         cx: &mut Context<'_, Self>,
     ) {
-        let prompt_transition = telemetry_state_changed(&self.snapshot, snapshot);
-        if snapshot.phase != Phase::Running || snapshot.source != self.snapshot.source {
+        let prompt_transition = !self.publication.matches_snapshot(snapshot);
+        if snapshot.phase != Phase::Running || snapshot.source != self.source {
             self.rendered_cadence.reset(snapshot.source);
             self.pending_rendered_fps = None;
         }
@@ -73,14 +88,28 @@ impl TelemetryPanel {
             if prompt_transition {
                 self.snapshot_update_gate.last_published_at = Some(now);
             }
-            self.snapshot = snapshot.clone();
+            self.publication = OwnedPublicationKey::from_snapshot(snapshot);
+            self.phase = snapshot.phase.clone();
+            self.source = snapshot.source;
             self.rendered_fps = self.pending_rendered_fps;
+            let summary = compact_summary(snapshot, self.loop_pass.summary().as_deref());
+            self.compact_summary_parts = compact_summary_parts(&summary);
+            #[cfg(test)]
+            {
+                self.compact_summary_text = summary;
+            }
+            self.view = TelemetryView::derive(snapshot, self.rendered_fps);
             cx.notify();
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn compact_summary(&self) -> String {
-        compact_summary(&self.snapshot, self.loop_pass.summary().as_deref())
+        self.compact_summary_text.clone()
+    }
+
+    pub(crate) fn compact_summary_parts(&self) -> &[SharedString] {
+        &self.compact_summary_parts
     }
 
     pub(crate) fn observe_painted_frame(
@@ -98,7 +127,7 @@ impl TelemetryPanel {
         sequence: u64,
         now: Instant,
     ) -> Option<f64> {
-        if self.snapshot.phase != Phase::Running || self.snapshot.source != Some(source) {
+        if self.phase != Phase::Running || self.source != Some(source) {
             return None;
         }
         let rate = self.rendered_cadence.observe(source, sequence, now)?;
@@ -110,7 +139,7 @@ impl TelemetryPanel {
 impl Render for TelemetryPanel {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = Palette::for_appearance(window.appearance());
-        let view = TelemetryView::derive(&self.snapshot, self.rendered_fps);
+        let view = &self.view;
         div()
             .id("telemetry-panel")
             .debug_selector(|| "telemetry-panel".to_owned())
@@ -142,7 +171,7 @@ impl Render for TelemetryPanel {
                     .justify_center()
                     .children(
                         view.primary_groups
-                            .into_iter()
+                            .iter()
                             .map(|group| metric_group(group, palette)),
                     ),
             )
@@ -167,7 +196,7 @@ impl Render for TelemetryPanel {
                             .justify_center()
                             .children(
                                 view.detail_sections
-                                    .into_iter()
+                                    .iter()
                                     .map(|section| detail_section(section, palette)),
                             ),
                     ),
@@ -183,7 +212,7 @@ fn telemetry_heading(title: &'static str) -> Div {
         .child(title)
 }
 
-fn metric_group(group: TelemetryGroup, palette: Palette) -> gpui::Stateful<gpui::Div> {
+fn metric_group(group: &TelemetryGroup, palette: Palette) -> gpui::Stateful<gpui::Div> {
     let id = group.id;
     div()
         .id(gpui::ElementId::Name(
@@ -199,15 +228,10 @@ fn metric_group(group: TelemetryGroup, palette: Palette) -> gpui::Stateful<gpui:
         .flex_col()
         .gap_2()
         .child(telemetry_heading(group.title))
-        .children(
-            group
-                .metrics
-                .into_iter()
-                .map(|row| metric_cell(row, palette)),
-        )
+        .children(group.metrics.iter().map(|row| metric_cell(row, palette)))
 }
 
-fn metric_cell(row: TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div> {
+fn metric_cell(row: &TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div> {
     let id = row.id;
     div()
         .id(gpui::ElementId::Name(
@@ -232,10 +256,14 @@ fn metric_cell(row: TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div>
                 .text_color(rgb(palette.secondary))
                 .child(row.label),
         )
-        .child(metric_value(id, row.value, palette))
+        .child(metric_value(id, row.value.clone(), palette))
 }
 
-fn metric_value(id: &'static str, value: String, palette: Palette) -> gpui::Stateful<gpui::Div> {
+fn metric_value(
+    id: &'static str,
+    value: SharedString,
+    palette: Palette,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(gpui::ElementId::Name(
             format!("telemetry-value-{id}").into(),
@@ -253,7 +281,7 @@ fn metric_value(id: &'static str, value: String, palette: Palette) -> gpui::Stat
         .child(value)
 }
 
-fn detail_section(section: TelemetrySection, palette: Palette) -> gpui::Stateful<gpui::Div> {
+fn detail_section(section: &TelemetrySection, palette: Palette) -> gpui::Stateful<gpui::Div> {
     let id = section.id;
     div()
         .id(gpui::ElementId::Name(
@@ -268,10 +296,10 @@ fn detail_section(section: TelemetrySection, palette: Palette) -> gpui::Stateful
         .flex_col()
         .gap_2()
         .child(telemetry_heading(section.title))
-        .children(section.rows.into_iter().map(|row| detail_row(row, palette)))
+        .children(section.rows.iter().map(|row| detail_row(row, palette)))
 }
 
-fn detail_row(row: TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div> {
+fn detail_row(row: &TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div> {
     let id = row.id;
     let value = div()
         .id(gpui::ElementId::Name(
@@ -287,14 +315,14 @@ fn detail_row(row: TelemetryRow, palette: Palette) -> gpui::Stateful<gpui::Div> 
             .line_height(rems(CAPTION_LINE_HEIGHT_REM))
             .text_align(TextAlign::Right)
             .text_color(rgb(palette.text))
-            .child(row.value),
+            .child(row.value.clone()),
         TelemetryRowKind::Text => crate::design_controls::nested_y_scroll(
             value
                 .text_size(rems(CAPTION_TEXT_REM))
                 .max_h(rems(TELEMETRY_DETAIL_TEXT_MAX_HEIGHT_REM))
                 .line_height(rems(CAPTION_LINE_HEIGHT_REM))
                 .text_color(rgb(palette.text))
-                .child(row.value),
+                .child(row.value.clone()),
         ),
     };
     div()
@@ -503,7 +531,7 @@ mod tests {
             let before = panel.update(cx, |panel, _| {
                 (
                     panel.snapshot_update_gate.last_published_at.unwrap(),
-                    panel.snapshot.diagnostics.clone(),
+                    panel.publication.clone(),
                     panel.rendered_fps,
                 )
             });
@@ -522,11 +550,15 @@ mod tests {
                 let published_at = panel.snapshot_update_gate.last_published_at.unwrap();
                 if published_at == before.0 {
                     suppressed_redraws += 1;
-                    assert_eq!(panel.snapshot.diagnostics, before.1);
+                    assert_eq!(panel.publication, before.1);
                     assert_eq!(panel.rendered_fps, before.2);
                 } else {
                     assert!(published_at.duration_since(before.0) >= TELEMETRY_SAMPLE_INTERVAL);
-                    assert_eq!(panel.snapshot.diagnostics, incoming.diagnostics);
+                    assert!(panel.publication.matches_snapshot(&incoming));
+                    assert_eq!(
+                        panel.view,
+                        TelemetryView::derive(&incoming, panel.rendered_fps)
+                    );
                 }
             });
         }
@@ -614,7 +646,17 @@ mod tests {
         incoming.diagnostics.as_mut().unwrap().preview.paused = true;
         panel.update(cx, |panel, cx| {
             panel.update_snapshot(&incoming, cx);
-            assert!(panel.snapshot.diagnostics.as_ref().unwrap().preview.paused);
+            assert!(panel.publication.matches_snapshot(&incoming));
+            assert_eq!(
+                panel
+                    .view
+                    .detail_sections
+                    .iter()
+                    .find(|section| section.id == "preview")
+                    .and_then(|section| section.rows.iter().find(|row| row.id == "preview-state"))
+                    .map(|row| row.value.as_ref()),
+                Some("Paused")
+            );
         });
         let recording = &mut incoming.diagnostics.as_mut().unwrap().recording;
         recording.phase = Some(wire::RecordingPhase::Failed);
@@ -622,7 +664,17 @@ mod tests {
         recording.bytes_written = Some(8192);
         panel.update(cx, |panel, cx| {
             panel.update_snapshot(&incoming, cx);
-            assert_eq!(panel.snapshot.diagnostics, incoming.diagnostics);
+            assert!(panel.publication.matches_snapshot(&incoming));
+            assert_eq!(
+                panel
+                    .view
+                    .detail_sections
+                    .iter()
+                    .find(|section| section.id == "recording")
+                    .and_then(|section| section.rows.iter().find(|row| row.id == "recording-error"))
+                    .map(|row| row.value.as_ref()),
+                Some("Synthetic recording failure")
+            );
         });
         let recording = &mut incoming.diagnostics.as_mut().unwrap().recording;
         recording.phase = Some(wire::RecordingPhase::Completed);
@@ -632,15 +684,74 @@ mod tests {
         recording.finalized = true;
         panel.update(cx, |panel, cx| {
             panel.update_snapshot(&incoming, cx);
-            assert_eq!(panel.snapshot.diagnostics, incoming.diagnostics);
+            assert!(panel.publication.matches_snapshot(&incoming));
+            assert_eq!(
+                panel
+                    .view
+                    .detail_sections
+                    .iter()
+                    .find(|section| section.id == "recording")
+                    .and_then(|section| section
+                        .rows
+                        .iter()
+                        .find(|row| row.id == "recording-finalized"))
+                    .map(|row| row.value.as_ref()),
+                Some("Yes")
+            );
         });
         incoming.phase = Phase::Completed;
         incoming.elapsed = Duration::from_secs(10);
         panel.update(cx, |panel, cx| {
             panel.update_snapshot(&incoming, cx);
-            assert_eq!(panel.snapshot.phase, Phase::Completed);
-            assert_eq!(panel.snapshot.elapsed, incoming.elapsed);
+            assert_eq!(panel.phase, Phase::Completed);
+            assert_eq!(
+                panel
+                    .view
+                    .detail_sections
+                    .iter()
+                    .find(|section| section.id == "session")
+                    .and_then(|section| section.rows.iter().find(|row| row.id == "session-elapsed"))
+                    .map(|row| row.value.as_ref()),
+                Some("10 s")
+            );
         });
         cx.update(|window, app| window.draw(app).clear(app));
+    }
+
+    #[gpui::test]
+    fn repeated_renders_paint_the_published_view_without_recloning_or_rederiving(
+        cx: &mut TestAppContext,
+    ) {
+        let (host, cx) = cx.add_window_view(TelemetryHost::new);
+        let panel = host.update(cx, |host, _| host.panel.clone());
+        let mut incoming = running_telemetry_snapshot();
+        let clones_before_update = crate::process_supervisor::snapshot_clone_count_for_test();
+        panel.update(cx, |panel, cx| panel.update_snapshot(&incoming, cx));
+        assert_eq!(
+            crate::process_supervisor::snapshot_clone_count_for_test(),
+            clones_before_update
+        );
+        let derives_after_publish = telemetry_view_derive_count_for_test();
+        let clones_before = crate::process_supervisor::snapshot_clone_count_for_test();
+        for _ in 0..8 {
+            host.update(cx, |_, cx| cx.notify());
+            cx.update(|window, app| window.draw(app).clear(app));
+        }
+        let clones_after = crate::process_supervisor::snapshot_clone_count_for_test();
+        assert_eq!(clones_after, clones_before);
+        assert_eq!(
+            telemetry_view_derive_count_for_test(),
+            derives_after_publish
+        );
+        incoming.diagnostics.as_mut().unwrap().preview.paused = true;
+        panel.update(cx, |panel, cx| panel.update_snapshot(&incoming, cx));
+        assert_eq!(
+            crate::process_supervisor::snapshot_clone_count_for_test(),
+            clones_after
+        );
+        assert_eq!(
+            telemetry_view_derive_count_for_test(),
+            derives_after_publish + 1
+        );
     }
 }

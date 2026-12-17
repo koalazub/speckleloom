@@ -102,6 +102,7 @@ fn mount_capture(
             source_mode: CaptureSourceMode::selection(Source::Synthetic),
             replay_analysis,
             telemetry,
+            capture_view_model: crate::CaptureViewCache::default(),
             replay_selection_generation: 0,
             command_state: command_state::CommandState::default(),
             show_event_view: true,
@@ -213,6 +214,43 @@ fn space_on_focused_preview_toggles_pause_and_resume(cx: &mut TestAppContext) {
         Ok(Control::Command(UiCommand::ResumePreview, _, _))
     ));
     assert!(capture.read_with(window_cx, |view, _| view.command_state.preview_pending()));
+}
+
+#[gpui::test]
+fn repeated_capture_renders_reuse_cached_snapshot_and_view_model(cx: &mut TestAppContext) {
+    let supervisor = Supervisor::new();
+    let active = preview_snapshot(false, 1);
+    let _commands = supervisor.install_test_control_channel(active);
+    let (capture, window_cx) = mount_capture(cx, supervisor.clone());
+    let handle = window_cx.windows()[0];
+    window_cx.simulate_window_resize(handle, size(px(1100.), px(800.)));
+    draw(window_cx);
+    let builds_after_first = crate::shell::capture_view_build_count_for_test();
+    let telemetry_derives_after_first = crate::telemetry_ui::telemetry_view_derive_count_for_test();
+    let clones_before = crate::process_supervisor::snapshot_clone_count_for_test();
+    for _ in 0..8 {
+        draw(window_cx);
+    }
+    assert_eq!(
+        crate::shell::capture_view_build_count_for_test(),
+        builds_after_first
+    );
+    assert_eq!(
+        crate::telemetry_ui::telemetry_view_derive_count_for_test(),
+        telemetry_derives_after_first
+    );
+    assert_eq!(
+        crate::process_supervisor::snapshot_clone_count_for_test(),
+        clones_before
+    );
+    let paused = preview_snapshot(true, 2);
+    let _commands = supervisor.install_test_control_channel(paused);
+    capture.update(window_cx, |_, cx| cx.notify());
+    draw(window_cx);
+    assert_eq!(
+        crate::shell::capture_view_build_count_for_test(),
+        builds_after_first + 1
+    );
 }
 
 #[gpui::test]

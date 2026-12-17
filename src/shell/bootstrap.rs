@@ -441,6 +441,7 @@ pub(crate) fn run() {
                         source_mode: CaptureSourceMode::selection(selected_source),
                         replay_analysis,
                         telemetry,
+                        capture_view_model: CaptureViewCache::default(),
                         replay_selection_generation: 0,
                         command_state: command_state::CommandState::default(),
                         show_event_view: true,
