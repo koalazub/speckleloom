@@ -1,362 +1,48 @@
 use std::{
-    num::NonZeroU64,
-    sync::mpsc::Receiver,
+    sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
+};
+
+use capture_protocol_core::wire;
+use native_acquisition::{
+    CameraConfigurationCallStatus, CameraConfigurationDecision, CameraConfigurationRuntime,
+    CameraConfigurationSubmission, CameraConfigurationTicket, ConfigurationState,
+    PendingSensorConfiguration, SensorCall, pending_state,
 };
 
 use crate::{
     NativeConfigurationCall, NativeConfigurationCallStatus, NativeConfigurationError,
-    NativeConfigurationQueueSender, NativeConfigurationSubmission, NativeConfigurationTicket,
+    NativeConfigurationQueueSender, NativeConfigurationSubmission,
     NativeConfigurationValidationError, NativeSensorConfiguration,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ValidatedConfigurationTicket {
-    session_generation: NonZeroU64,
-    request_id: NonZeroU64,
+fn initial_state_from_configuration(
+    sensor: &NativeSensorConfiguration,
+    generation: u64,
+    request_id: u64,
+) -> Result<ConfigurationState, NativeConfigurationValidationError> {
+    sensor.validate()?;
+    let application = sensor.to_application_configuration();
+    let mut state = native_acquisition::initial_state_from_sensor(
+        &application,
+        generation.max(1),
+        50,
+        120,
+    )
+    .map_err(|_| NativeConfigurationValidationError::UnsupportedClock {
+        clock: wire::ClockValue::Internal,
+    })?;
+    state.request_id = request_id.max(1);
+    Ok(state)
 }
 
-impl ValidatedConfigurationTicket {
-    pub(crate) fn try_from_ticket(
-        ticket: NativeConfigurationTicket,
-    ) -> Result<Self, NativeConfigurationError> {
-        let session_generation = NonZeroU64::new(ticket.session_generation)
-            .ok_or(NativeConfigurationError::ZeroTicketIdentifier)?;
-        let request_id = NonZeroU64::new(ticket.request_id)
-            .ok_or(NativeConfigurationError::ZeroTicketIdentifier)?;
-        Ok(Self {
-            session_generation,
-            request_id,
-        })
-    }
-
-    pub(crate) fn session_generation(self) -> u64 {
-        self.session_generation.get()
-    }
-
-    pub(crate) fn request_id(self) -> u64 {
-        self.request_id.get()
-    }
-
-    pub(crate) fn ticket(self) -> NativeConfigurationTicket {
-        NativeConfigurationTicket {
-            session_generation: self.session_generation(),
-            request_id: self.request_id(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ValidatedSensorConfiguration(NativeSensorConfiguration);
-
-impl ValidatedSensorConfiguration {
-    pub(crate) fn try_new(
-        configuration: NativeSensorConfiguration,
-    ) -> Result<Self, NativeConfigurationValidationError> {
-        configuration.validate()?;
-        Ok(Self(configuration))
-    }
-
-    pub(crate) fn inner(&self) -> &NativeSensorConfiguration {
-        &self.0
-    }
-
-    pub(crate) fn into_inner(self) -> NativeSensorConfiguration {
-        self.0
-    }
-
-    pub(crate) fn validate_live_update(
-        &self,
-        configuration: &NativeSensorConfiguration,
-    ) -> Result<Self, NativeConfigurationValidationError> {
-        configuration.validate_live_update_from(&self.0)?;
-        Self::try_new(configuration.clone())
-    }
-}
-
-impl PartialEq<NativeSensorConfiguration> for ValidatedSensorConfiguration {
-    fn eq(&self, other: &NativeSensorConfiguration) -> bool {
-        &self.0 == other
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct AcceptedConfiguration {
-    sensor: ValidatedSensorConfiguration,
-    recording_requires_reopen: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ConfigurationPhase {
-    Idle,
-    Pending {
-        ticket: ValidatedConfigurationTicket,
-        requested: Box<ValidatedSensorConfiguration>,
-        deadline: Instant,
-    },
-    Applied {
-        ticket: ValidatedConfigurationTicket,
-    },
-    Failed {
-        ticket: ValidatedConfigurationTicket,
-    },
-    Quarantined {
-        ticket: ValidatedConfigurationTicket,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PreparedConfigurationSubmission {
-    ticket: ValidatedConfigurationTicket,
-    requested: ValidatedSensorConfiguration,
-    deadline: Instant,
-}
-
-enum ConfigurationEvent {
-    SubmissionQueued {
-        submission: PreparedConfigurationSubmission,
-    },
-    CompletionReceived {
-        ticket: NativeConfigurationTicket,
-    },
-    CompletionNotificationsClosed,
-    DeadlineElapsed {
-        now: Instant,
-    },
-    Reopened {
-        accepted: Option<AcceptedConfiguration>,
-    },
-    #[cfg(test)]
-    RestoreCall(NativeConfigurationCall),
-}
-
-enum ConfigurationTransition {
-    Queued,
-    Completed(NativeConfigurationSubmission),
-    Expired(NativeConfigurationSubmission),
-    Unchanged,
-    Reopened,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ConfigurationLifecycle {
-    accepted: Option<AcceptedConfiguration>,
-    phase: ConfigurationPhase,
-    generation: Option<u64>,
-    last_request_id: u64,
-    fence_generation: u64,
-}
-
-impl ConfigurationLifecycle {
-    fn new(accepted: Option<AcceptedConfiguration>) -> Self {
-        Self {
-            accepted,
-            phase: ConfigurationPhase::Idle,
-            generation: None,
-            last_request_id: 1,
-            fence_generation: 0,
-        }
-    }
-
-    fn initial_configuration(&self) -> Option<&ValidatedSensorConfiguration> {
-        self.accepted.as_ref().map(|accepted| &accepted.sensor)
-    }
-
-    fn recording_requires_reopen(&self) -> bool {
-        self.accepted
-            .as_ref()
-            .is_some_and(|accepted| accepted.recording_requires_reopen)
-    }
-
-    fn call(&self) -> NativeConfigurationCall {
-        match &self.phase {
-            ConfigurationPhase::Idle => NativeConfigurationCall::Idle,
-            ConfigurationPhase::Pending {
-                ticket, deadline, ..
-            } => NativeConfigurationCall::Awaiting {
-                ticket: (*ticket).ticket(),
-                deadline: *deadline,
-            },
-            ConfigurationPhase::Applied { ticket } => NativeConfigurationCall::Returned {
-                ticket: (*ticket).ticket(),
-            },
-            ConfigurationPhase::Failed { ticket } | ConfigurationPhase::Quarantined { ticket } => {
-                NativeConfigurationCall::Failed {
-                    ticket: (*ticket).ticket(),
-                }
-            }
-        }
-    }
-
-    fn call_deadline(&self) -> Option<Instant> {
-        match &self.phase {
-            ConfigurationPhase::Pending { deadline, .. } => Some(*deadline),
-            _ => None,
-        }
-    }
-
-    fn prepare_submission(
-        &self,
-        ticket: NativeConfigurationTicket,
-        configuration: &NativeSensorConfiguration,
-        live_update_supported: bool,
-        acquisition_closed: bool,
-        now: Instant,
-        timeout: Duration,
-    ) -> Result<PreparedConfigurationSubmission, NativeConfigurationError> {
-        if !live_update_supported {
-            return Err(NativeConfigurationError::UnsupportedModel);
-        }
-        let ticket = ValidatedConfigurationTicket::try_from_ticket(ticket)?;
-        if acquisition_closed {
-            return Err(NativeConfigurationError::AcquisitionClosed);
-        }
-        if let Some(generation) = self.generation
-            && generation != ticket.session_generation()
-        {
-            return Err(NativeConfigurationError::StaleSessionGeneration);
-        }
-        if ticket.request_id() <= self.last_request_id {
-            return Err(NativeConfigurationError::StaleRequestId);
-        }
-        if !matches!(
-            self.phase,
-            ConfigurationPhase::Idle | ConfigurationPhase::Applied { .. }
-        ) {
-            return Err(NativeConfigurationError::CallOutstanding);
-        }
-        let previous = self
-            .accepted
-            .as_ref()
-            .ok_or(NativeConfigurationError::InitialConfigurationUnavailable)?;
-        let validated = previous.sensor.validate_live_update(configuration)?;
-        Ok(PreparedConfigurationSubmission {
-            ticket,
-            requested: validated,
-            deadline: now + timeout,
-        })
-    }
-
-    fn transition(
-        &mut self,
-        event: ConfigurationEvent,
-    ) -> Result<ConfigurationTransition, NativeConfigurationError> {
-        match event {
-            ConfigurationEvent::SubmissionQueued { submission } => {
-                if !matches!(
-                    self.phase,
-                    ConfigurationPhase::Idle | ConfigurationPhase::Applied { .. }
-                ) {
-                    return Err(NativeConfigurationError::CallOutstanding);
-                }
-                self.generation = Some(submission.ticket.session_generation());
-                self.last_request_id = submission.ticket.request_id();
-                self.phase = ConfigurationPhase::Pending {
-                    ticket: submission.ticket,
-                    requested: Box::new(submission.requested),
-                    deadline: submission.deadline,
-                };
-                Ok(ConfigurationTransition::Queued)
-            }
-            ConfigurationEvent::CompletionReceived { ticket } => match self.phase.clone() {
-                ConfigurationPhase::Pending {
-                    ticket: pending,
-                    requested,
-                    ..
-                } => {
-                    if ticket.session_generation != pending.session_generation() {
-                        return Err(NativeConfigurationError::StaleSessionGeneration);
-                    }
-                    if ticket != pending.ticket() {
-                        return Err(NativeConfigurationError::StaleRequestId);
-                    }
-                    self.accepted = Some(AcceptedConfiguration {
-                        sensor: *requested,
-                        recording_requires_reopen: true,
-                    });
-                    self.phase = ConfigurationPhase::Applied { ticket: pending };
-                    Ok(ConfigurationTransition::Completed(
-                        NativeConfigurationSubmission {
-                            ticket: pending.ticket(),
-                            status: NativeConfigurationCallStatus::DriverCallReturned,
-                        },
-                    ))
-                }
-                ConfigurationPhase::Quarantined { ticket: fenced } => {
-                    if ticket.session_generation != fenced.session_generation() {
-                        Err(NativeConfigurationError::StaleSessionGeneration)
-                    } else {
-                        Err(NativeConfigurationError::StaleRequestId)
-                    }
-                }
-                ConfigurationPhase::Idle
-                | ConfigurationPhase::Applied { .. }
-                | ConfigurationPhase::Failed { .. } => {
-                    Err(NativeConfigurationError::StaleRequestId)
-                }
-            },
-            ConfigurationEvent::CompletionNotificationsClosed => match self.phase.clone() {
-                ConfigurationPhase::Pending { ticket, .. } => {
-                    self.fence_generation = self.fence_generation.saturating_add(1);
-                    self.phase = ConfigurationPhase::Failed { ticket };
-                    Err(NativeConfigurationError::SubmissionNotificationsClosed)
-                }
-                _ => Err(NativeConfigurationError::SubmissionNotificationsClosed),
-            },
-            ConfigurationEvent::DeadlineElapsed { now } => match self.phase.clone() {
-                ConfigurationPhase::Pending {
-                    ticket, deadline, ..
-                } if now >= deadline => {
-                    self.fence_generation = self.fence_generation.saturating_add(1);
-                    self.phase = ConfigurationPhase::Quarantined { ticket };
-                    Ok(ConfigurationTransition::Expired(
-                        NativeConfigurationSubmission {
-                            ticket: ticket.ticket(),
-                            status: NativeConfigurationCallStatus::NotificationLost,
-                        },
-                    ))
-                }
-                _ => Ok(ConfigurationTransition::Unchanged),
-            },
-            ConfigurationEvent::Reopened { accepted } => {
-                self.fence_generation = self.fence_generation.saturating_add(1);
-                self.accepted = accepted;
-                self.phase = ConfigurationPhase::Idle;
-                Ok(ConfigurationTransition::Reopened)
-            }
-            #[cfg(test)]
-            ConfigurationEvent::RestoreCall(call) => {
-                match call {
-                    NativeConfigurationCall::Idle => {
-                        self.phase = ConfigurationPhase::Idle;
-                    }
-                    NativeConfigurationCall::Awaiting { ticket, deadline } => {
-                        let ticket = ValidatedConfigurationTicket::try_from_ticket(ticket)?;
-                        let requested = self
-                            .accepted
-                            .as_ref()
-                            .map(|accepted| accepted.sensor.clone())
-                            .ok_or(NativeConfigurationError::InitialConfigurationUnavailable)?;
-                        self.generation = Some(ticket.session_generation());
-                        self.last_request_id = self.last_request_id.max(ticket.request_id());
-                        self.phase = ConfigurationPhase::Pending {
-                            ticket,
-                            requested: Box::new(requested),
-                            deadline,
-                        };
-                    }
-                    NativeConfigurationCall::Returned { ticket } => {
-                        let ticket = ValidatedConfigurationTicket::try_from_ticket(ticket)?;
-                        self.phase = ConfigurationPhase::Applied { ticket };
-                    }
-                    NativeConfigurationCall::Failed { ticket } => {
-                        let ticket = ValidatedConfigurationTicket::try_from_ticket(ticket)?;
-                        self.phase = ConfigurationPhase::Failed { ticket };
-                    }
-                }
-                Ok(ConfigurationTransition::Unchanged)
-            }
-        }
+fn accepted_application(
+    state: &ConfigurationState,
+) -> &native_acquisition::DeviceSensorConfiguration {
+    if state.apply_status == wire::ApplyStatus::DriverCallReturned {
+        &state.requested
+    } else {
+        state.current.as_ref().unwrap_or(&state.requested)
     }
 }
 
@@ -364,7 +50,10 @@ pub(crate) struct ConfigurationSession {
     sender: NativeConfigurationQueueSender,
     submissions: Receiver<NativeConfigurationTicket>,
     timeout: Duration,
-    lifecycle: ConfigurationLifecycle,
+    runtime: CameraConfigurationRuntime,
+    generation: Option<u64>,
+    last_request_id: u64,
+    deadline: Option<Instant>,
 }
 
 impl ConfigurationSession {
@@ -374,57 +63,94 @@ impl ConfigurationSession {
         timeout: Duration,
         initial_configuration: Option<NativeSensorConfiguration>,
     ) -> Result<Self, NativeConfigurationValidationError> {
-        let accepted = initial_configuration
-            .map(ValidatedSensorConfiguration::try_new)
-            .transpose()?
-            .map(|sensor| AcceptedConfiguration {
-                sensor,
-                recording_requires_reopen: false,
-            });
+        let mut runtime = CameraConfigurationRuntime::new();
+        if let Some(configuration) = initial_configuration {
+            runtime.replace(initial_state_from_configuration(
+                &configuration,
+                1,
+                1,
+            )?);
+        }
         Ok(Self {
             sender,
             submissions,
             timeout,
-            lifecycle: ConfigurationLifecycle::new(accepted),
+            runtime,
+            generation: None,
+            last_request_id: 1,
+            deadline: None,
         })
     }
 
     pub(crate) fn initial_configuration(&self) -> Option<NativeSensorConfiguration> {
-        self.lifecycle
-            .initial_configuration()
-            .map(|configuration| configuration.inner().clone())
+        let source = match self.runtime.pending_sensor.pending() {
+            Some(pending) => &pending.previous,
+            None => self.runtime.state()?,
+        };
+        NativeSensorConfiguration::from_application_configuration(accepted_application(source)).ok()
     }
 
     pub(crate) fn recording_requires_reopen(&self) -> bool {
-        self.lifecycle.recording_requires_reopen()
+        self.runtime.recording_requires_reopen()
     }
 
     pub(crate) fn call(&self) -> NativeConfigurationCall {
-        self.lifecycle.call()
+        if let Some(pending) = self.runtime.pending_sensor.pending() {
+            return NativeConfigurationCall::Awaiting {
+                ticket: pending.ticket,
+                deadline: self.deadline.unwrap_or_else(Instant::now),
+            };
+        }
+        let Some(state) = self.runtime.state() else {
+            return NativeConfigurationCall::Idle;
+        };
+        let ticket = NativeConfigurationTicket {
+            session_generation: state.session_generation,
+            request_id: state.request_id,
+        };
+        if self.runtime.is_quarantined() {
+            return NativeConfigurationCall::Failed { ticket };
+        }
+        match state.apply_status {
+            wire::ApplyStatus::DriverCallReturned => NativeConfigurationCall::Returned { ticket },
+            wire::ApplyStatus::Failed => NativeConfigurationCall::Failed { ticket },
+            wire::ApplyStatus::NotRequested
+            | wire::ApplyStatus::Pending
+            | wire::ApplyStatus::Rejected
+            | wire::ApplyStatus::Submitted
+            | wire::ApplyStatus::AppliedUnverified
+            | wire::ApplyStatus::VerifiedReadback => NativeConfigurationCall::Idle,
+        }
     }
 
     pub(crate) fn call_deadline(&self) -> Option<Instant> {
-        self.lifecycle.call_deadline()
+        if self.runtime.pending_sensor.is_pending() {
+            self.deadline
+        } else {
+            None
+        }
     }
 
     pub(crate) fn is_quarantined(&self) -> bool {
-        matches!(self.lifecycle.phase, ConfigurationPhase::Quarantined { .. })
+        self.runtime.is_quarantined()
     }
 
     pub(crate) fn reopen_with_configuration(
         &mut self,
         initial_configuration: Option<NativeSensorConfiguration>,
     ) -> Result<(), NativeConfigurationError> {
-        let accepted = initial_configuration
-            .map(ValidatedSensorConfiguration::try_new)
-            .transpose()?
-            .map(|sensor| AcceptedConfiguration {
-                sensor,
-                recording_requires_reopen: false,
-            });
-        self.lifecycle
-            .transition(ConfigurationEvent::Reopened { accepted })
-            .map(|_| ())
+        let mut runtime = CameraConfigurationRuntime::new();
+        if let Some(configuration) = initial_configuration {
+            let state = initial_state_from_configuration(
+                &configuration,
+                self.generation.unwrap_or(1),
+                self.last_request_id,
+            )?;
+            runtime.replace(state);
+        }
+        self.runtime = runtime;
+        self.deadline = None;
+        Ok(())
     }
 
     pub(crate) fn submit_at(
@@ -435,31 +161,88 @@ impl ConfigurationSession {
         acquisition_closed: bool,
         now: Instant,
     ) -> Result<(), NativeConfigurationError> {
-        let prepared = self.lifecycle.prepare_submission(
+        if !live_update_supported {
+            return Err(NativeConfigurationError::UnsupportedModel);
+        }
+        if !ticket.is_valid() {
+            return Err(NativeConfigurationError::ZeroTicketIdentifier);
+        }
+        if acquisition_closed {
+            return Err(NativeConfigurationError::AcquisitionClosed);
+        }
+        if let Some(generation) = self.generation
+            && generation != ticket.session_generation
+        {
+            return Err(NativeConfigurationError::StaleSessionGeneration);
+        }
+        if ticket.request_id <= self.last_request_id {
+            return Err(NativeConfigurationError::StaleRequestId);
+        }
+        let state_failed = self
+            .runtime
+            .state()
+            .is_some_and(|state| state.apply_status == wire::ApplyStatus::Failed);
+        if self.runtime.pending_sensor.is_pending()
+            || self.runtime.is_quarantined()
+            || state_failed
+        {
+            return Err(NativeConfigurationError::CallOutstanding);
+        }
+        let previous_native = self
+            .initial_configuration()
+            .ok_or(NativeConfigurationError::InitialConfigurationUnavailable)?;
+        previous_native
+            .validate_live_update_from(configuration)
+            .map_err(NativeConfigurationError::InvalidConfiguration)?;
+        let previous_state = self
+            .runtime
+            .state()
+            .cloned()
+            .ok_or(NativeConfigurationError::InitialConfigurationUnavailable)?;
+        let mut previous_for_pending = previous_state;
+        if self.generation.is_none() {
+            previous_for_pending.session_generation = ticket.session_generation;
+        }
+        let mut request_state = previous_for_pending.clone();
+        request_state.request_id = ticket.request_id;
+        request_state.requested = configuration.to_application_configuration();
+        let pending = pending_state(request_state, &previous_for_pending);
+        self.sender.submit(ticket, configuration)?;
+        self.runtime.current.replace(pending.clone());
+        self.runtime.pending_sensor = SensorCall::Pending(PendingSensorConfiguration {
             ticket,
-            configuration,
-            live_update_supported,
-            acquisition_closed,
-            now,
-            self.timeout,
-        )?;
-        self.sender
-            .submit_validated(prepared.ticket, prepared.requested.clone())?;
-        self.lifecycle
-            .transition(ConfigurationEvent::SubmissionQueued {
-                submission: prepared,
-            })?;
+            requested: pending,
+            previous: previous_for_pending,
+        });
+        self.generation = Some(ticket.session_generation);
+        self.last_request_id = ticket.request_id;
+        self.deadline = Some(now + self.timeout);
         Ok(())
     }
 
     pub(crate) fn expire(&mut self, now: Instant) -> Option<NativeConfigurationSubmission> {
-        if let Ok(ConfigurationTransition::Expired(submission)) = self
-            .lifecycle
-            .transition(ConfigurationEvent::DeadlineElapsed { now })
-        {
-            Some(submission)
-        } else {
-            None
+        let deadline = self.deadline?;
+        if now < deadline {
+            return None;
+        }
+        let pending = self.runtime.pending_sensor.pending()?;
+        let ticket = pending.ticket;
+        self.deadline = None;
+        let outcome = self.runtime.reconcile_submission(Ok(Some(
+            CameraConfigurationSubmission {
+                ticket,
+                status: CameraConfigurationCallStatus::NotificationLost,
+            },
+        )));
+        match outcome {
+            Ok(Some(_)) => {
+                let _ = self.runtime.take_reconciled_response();
+                Some(NativeConfigurationSubmission {
+                    ticket,
+                    status: NativeConfigurationCallStatus::NotificationLost,
+                })
+            }
+            _ => None,
         }
     }
 
@@ -467,32 +250,58 @@ impl ConfigurationSession {
         &mut self,
     ) -> Result<Option<NativeConfigurationSubmission>, NativeConfigurationError> {
         match self.submissions.try_recv() {
-            Ok(ticket) => match self
-                .lifecycle
-                .transition(ConfigurationEvent::CompletionReceived { ticket })?
-            {
-                ConfigurationTransition::Completed(submission) => Ok(Some(submission)),
-                ConfigurationTransition::Queued
-                | ConfigurationTransition::Expired(_)
-                | ConfigurationTransition::Unchanged
-                | ConfigurationTransition::Reopened => Ok(None),
-            },
-            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.lifecycle
-                    .transition(ConfigurationEvent::CompletionNotificationsClosed)?;
-                Ok(None)
+            Ok(ticket) => {
+                let outcome = self
+                    .runtime
+                    .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
+                        ticket,
+                        status: CameraConfigurationCallStatus::DriverCallReturned,
+                    })));
+                match outcome {
+                    Ok(Some(CameraConfigurationDecision::Rejected { .. })) => {
+                        Err(self.stale_completion_error(ticket))
+                    }
+                    Ok(Some(_)) => {
+                        self.deadline = None;
+                        let _ = self.runtime.take_reconciled_response();
+                        Ok(Some(NativeConfigurationSubmission {
+                            ticket,
+                            status: NativeConfigurationCallStatus::DriverCallReturned,
+                        }))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(_) => Err(NativeConfigurationError::SubmissionNotificationsClosed),
+                }
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                if self.runtime.pending_sensor.is_pending() {
+                    let _ = self.runtime.fail_pending_submission(
+                        "camera configuration submission notifications are closed",
+                    );
+                    self.deadline = None;
+                }
+                Err(NativeConfigurationError::SubmissionNotificationsClosed)
             }
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_call_for_test(&mut self, call: NativeConfigurationCall) {
-        if self
-            .lifecycle
-            .transition(ConfigurationEvent::RestoreCall(call))
-            .is_err()
-        {}
+    fn stale_completion_error(&self, ticket: NativeConfigurationTicket) -> NativeConfigurationError {
+        if let Some(pending) = self.runtime.pending_sensor.pending() {
+            if ticket.session_generation != pending.ticket.session_generation {
+                return NativeConfigurationError::StaleSessionGeneration;
+            }
+            return NativeConfigurationError::StaleRequestId;
+        }
+        if self.runtime.is_quarantined()
+            && self
+                .runtime
+                .state()
+                .is_some_and(|state| state.session_generation != ticket.session_generation)
+        {
+            return NativeConfigurationError::StaleSessionGeneration;
+        }
+        NativeConfigurationError::StaleRequestId
     }
 }
 
@@ -502,6 +311,10 @@ mod tests {
     use crate::{
         CONFIGURATION_COMPLETION_TIMEOUT, NativeConfigurationQueueReceiver,
         native_configuration_queue,
+    };
+    use capture_protocol_core::wire;
+    use native_acquisition::{
+        CameraConfigurationDecision, DeviceSensorConfiguration, initial_state_from_sensor,
     };
     use std::sync::mpsc::{self, TryRecvError};
 
@@ -544,8 +357,115 @@ mod tests {
         }
     }
 
+    fn core_runtime_with_initial() -> CameraConfigurationRuntime {
+        let mut runtime = CameraConfigurationRuntime::new();
+        let state =
+            initial_state_from_sensor(&DeviceSensorConfiguration::default(), 73, 50, 120).unwrap();
+        runtime.replace(state);
+        runtime
+    }
+
+    fn core_request_state(
+        runtime: &CameraConfigurationRuntime,
+        request_id: u64,
+        configuration: &NativeSensorConfiguration,
+    ) -> ConfigurationState {
+        let previous = runtime.state().unwrap();
+        let mut request = previous.clone();
+        request.session_generation = 73;
+        request.request_id = request_id;
+        request.requested = configuration.to_application_configuration();
+        request
+    }
+
     #[test]
-    fn late_completion_after_timeout_is_rejected_without_mutating_accepted_configuration() {
+    fn adapter_projections_follow_core_configuration_runtime() {
+        let SessionFixture {
+            mut session,
+            receiver,
+            submissions,
+        } = fixture();
+        let start = Instant::now();
+        let initial = session.initial_configuration().unwrap();
+        let requested = bumped_configuration(&session, 1);
+        let pending_ticket = ticket(73, 2);
+        assert_eq!(
+            session.submit_at(pending_ticket, &requested, true, false, start),
+            Ok(())
+        );
+        let queued = receiver.receiver.try_recv().unwrap();
+        assert_eq!(queued.ticket, pending_ticket);
+        assert_eq!(queued.configuration, requested);
+        assert_eq!(session.initial_configuration(), Some(initial.clone()));
+        assert_eq!(
+            session.call_deadline(),
+            Some(start + CONFIGURATION_COMPLETION_TIMEOUT)
+        );
+        assert_eq!(session.call(), NativeConfigurationCall::Awaiting {
+            ticket: pending_ticket,
+            deadline: start + CONFIGURATION_COMPLETION_TIMEOUT,
+        });
+        assert!(session.recording_requires_reopen());
+        assert!(!session.is_quarantined());
+
+        let mut core = core_runtime_with_initial();
+        let core_request = core_request_state(&core, 2, &requested);
+        assert_eq!(
+            core.apply_request_with_display_generation(
+                core_request,
+                false,
+                false,
+                wire::RecordingPhase::Idle,
+                false,
+                2,
+            ),
+            CameraConfigurationDecision::BeginSensorApply
+        );
+        assert_eq!(
+            core.recording_requires_reopen(),
+            session.recording_requires_reopen()
+        );
+
+        submissions.send(pending_ticket).unwrap();
+        assert_eq!(
+            session.try_next_submission().unwrap(),
+            Some(NativeConfigurationSubmission {
+                ticket: pending_ticket,
+                status: NativeConfigurationCallStatus::DriverCallReturned,
+            })
+        );
+        assert_eq!(
+            session.call(),
+            NativeConfigurationCall::Returned {
+                ticket: pending_ticket
+            }
+        );
+        assert_eq!(session.initial_configuration(), Some(requested.clone()));
+        assert!(session.recording_requires_reopen());
+        assert_eq!(session.call_deadline(), None);
+        let core_result = core
+            .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
+                ticket: pending_ticket,
+                status: CameraConfigurationCallStatus::DriverCallReturned,
+            })))
+            .unwrap();
+        assert!(matches!(
+            core_result,
+            Some(CameraConfigurationDecision::Unchanged)
+        ));
+        assert_eq!(
+            core.recording_requires_reopen(),
+            session.recording_requires_reopen()
+        );
+        assert_eq!(core.is_quarantined(), session.is_quarantined());
+        assert_eq!(
+            core.state().map(|state| state.apply_status),
+            session.runtime.state().map(|state| state.apply_status)
+        );
+    }
+
+    #[test]
+    fn timeout_quarantines_connection_until_explicit_reopen_reset() {
         let SessionFixture {
             mut session,
             receiver,
@@ -558,18 +478,8 @@ mod tests {
         session
             .submit_at(pending, &requested, true, false, start)
             .unwrap();
-        let queued = receiver.receiver.try_recv().unwrap();
-        assert_eq!(queued.ticket, pending);
-        assert_eq!(queued.configuration, requested);
-        assert!(matches!(
-            session.lifecycle.phase,
-            ConfigurationPhase::Pending { ticket: active, .. } if active.ticket() == pending
-        ));
-        assert_eq!(session.initial_configuration(), Some(initial.clone()));
-        assert!(!session.recording_requires_reopen());
-
+        let _queued = receiver.receiver.try_recv().unwrap();
         let deadline = start + CONFIGURATION_COMPLETION_TIMEOUT;
-        assert_eq!(session.call_deadline(), Some(deadline));
         assert!(
             session
                 .expire(deadline - Duration::from_millis(1))
@@ -588,10 +498,63 @@ mod tests {
             NativeConfigurationCall::Failed { ticket: pending }
         );
         assert!(session.is_quarantined());
-        assert_eq!(session.lifecycle.fence_generation, 1);
         assert_eq!(session.call_deadline(), None);
         assert_eq!(session.initial_configuration(), Some(initial.clone()));
+        assert!(session.recording_requires_reopen());
+
+        let mut core = core_runtime_with_initial();
+        core.begin_sensor_call(ticket(73, 2));
+        let core_timeout = core
+            .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
+                ticket: pending,
+                status: CameraConfigurationCallStatus::NotificationLost,
+            })))
+            .unwrap();
+        assert!(matches!(
+            core_timeout,
+            Some(CameraConfigurationDecision::Unchanged)
+        ));
+        assert_eq!(core.is_quarantined(), session.is_quarantined());
+        assert_eq!(
+            core.recording_requires_reopen(),
+            session.recording_requires_reopen()
+        );
+
+        submissions.send(pending).unwrap();
+        assert_eq!(
+            session.try_next_submission(),
+            Err(NativeConfigurationError::StaleRequestId)
+        );
+        assert_eq!(session.initial_configuration(), Some(initial.clone()));
+        assert!(session.recording_requires_reopen());
+        assert!(session.is_quarantined());
+
+        let retry = ticket(73, 3);
+        let retry_configuration = bumped_configuration(&session, 2);
+        assert_eq!(
+            session.submit_at(retry, &retry_configuration, true, false, deadline),
+            Err(NativeConfigurationError::CallOutstanding)
+        );
+        assert!(matches!(
+            receiver.receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+
+        session
+            .reopen_with_configuration(Some(initial.clone()))
+            .unwrap();
+        assert_eq!(session.call(), NativeConfigurationCall::Idle);
+        assert!(!session.is_quarantined());
         assert!(!session.recording_requires_reopen());
+        assert_eq!(session.initial_configuration(), Some(initial.clone()));
+
+        session
+            .submit_at(retry, &retry_configuration, true, false, deadline)
+            .unwrap();
+        let queued = receiver.receiver.try_recv().unwrap();
+        assert_eq!(queued.ticket, retry);
+        assert_eq!(queued.configuration, retry_configuration);
+        assert_eq!(session.initial_configuration(), Some(initial.clone()));
 
         submissions.send(pending).unwrap();
         assert_eq!(
@@ -599,13 +562,16 @@ mod tests {
             Err(NativeConfigurationError::StaleRequestId)
         );
         assert_eq!(session.initial_configuration(), Some(initial));
-        assert!(!session.recording_requires_reopen());
-        assert!(session.is_quarantined());
+        assert!(session.recording_requires_reopen());
+
+        submissions.send(retry).unwrap();
+        let completed = session.try_next_submission().unwrap().unwrap();
         assert_eq!(
-            session.call(),
-            NativeConfigurationCall::Failed { ticket: pending }
+            completed.status,
+            NativeConfigurationCallStatus::DriverCallReturned
         );
-        assert_eq!(session.lifecycle.fence_generation, 1);
+        assert_eq!(session.initial_configuration(), Some(retry_configuration));
+        assert!(session.recording_requires_reopen());
     }
 
     #[test]
@@ -639,7 +605,7 @@ mod tests {
             }
         );
         assert_eq!(session.initial_configuration(), Some(initial.clone()));
-        assert!(!session.recording_requires_reopen());
+        assert!(session.recording_requires_reopen());
 
         submissions.send(ticket(73, 3)).unwrap();
         assert_eq!(
@@ -653,8 +619,7 @@ mod tests {
                 deadline,
             }
         );
-        assert_eq!(session.initial_configuration(), Some(initial));
-        assert!(!session.recording_requires_reopen());
+        assert_eq!(session.initial_configuration(), Some(initial.clone()));
 
         submissions.send(pending).unwrap();
         let completed = session.try_next_submission().unwrap().unwrap();
@@ -685,129 +650,7 @@ mod tests {
     }
 
     #[test]
-    fn accepted_configuration_and_reopen_requirement_commit_only_after_driver_completion() {
-        let SessionFixture {
-            mut session,
-            receiver,
-            submissions,
-        } = fixture();
-        let start = Instant::now();
-        let pending = ticket(73, 2);
-        let initial = session.initial_configuration().unwrap();
-        let requested = bumped_configuration(&session, 1);
-        session
-            .submit_at(pending, &requested, true, false, start)
-            .unwrap();
-        let _queued = receiver.receiver.try_recv().unwrap();
-        assert!(matches!(
-            session.lifecycle.phase,
-            ConfigurationPhase::Pending { ticket: active, .. } if active.ticket() == pending
-        ));
-        assert_eq!(session.initial_configuration(), Some(initial));
-        assert!(!session.recording_requires_reopen());
-        assert_eq!(session.lifecycle.fence_generation, 0);
-
-        submissions.send(pending).unwrap();
-        let completed = session.try_next_submission().unwrap().unwrap();
-        assert_eq!(
-            completed.status,
-            NativeConfigurationCallStatus::DriverCallReturned
-        );
-        assert!(matches!(
-            session.lifecycle.phase,
-            ConfigurationPhase::Applied { ticket: active } if active.ticket() == pending
-        ));
-        assert_eq!(session.initial_configuration(), Some(requested));
-        assert!(session.recording_requires_reopen());
-        assert_eq!(session.lifecycle.fence_generation, 0);
-    }
-
-    #[test]
-    fn timeout_quarantines_connection_until_explicit_reopen_reset() {
-        let SessionFixture {
-            mut session,
-            receiver,
-            submissions,
-        } = fixture();
-        let start = Instant::now();
-        let pending = ticket(73, 2);
-        let initial = session.initial_configuration().unwrap();
-        let requested = bumped_configuration(&session, 1);
-        session
-            .submit_at(pending, &requested, true, false, start)
-            .unwrap();
-        let _queued = receiver.receiver.try_recv().unwrap();
-        let deadline = start + CONFIGURATION_COMPLETION_TIMEOUT;
-        let expired = session.expire(deadline).expect("timeout submission");
-        assert_eq!(
-            expired.status,
-            NativeConfigurationCallStatus::NotificationLost
-        );
-        assert!(session.is_quarantined());
-        assert!(matches!(
-            session.lifecycle.phase,
-            ConfigurationPhase::Quarantined { ticket: fenced } if fenced.ticket() == pending
-        ));
-        assert_eq!(session.lifecycle.fence_generation, 1);
-
-        let retry = ticket(73, 3);
-        let retry_configuration = bumped_configuration(&session, 2);
-        assert_eq!(
-            session.submit_at(retry, &retry_configuration, true, false, deadline),
-            Err(NativeConfigurationError::CallOutstanding)
-        );
-        assert!(matches!(
-            receiver.receiver.try_recv(),
-            Err(TryRecvError::Empty)
-        ));
-        assert_eq!(session.initial_configuration(), Some(initial.clone()));
-        assert!(!session.recording_requires_reopen());
-        assert!(session.is_quarantined());
-
-        session
-            .reopen_with_configuration(Some(initial.clone()))
-            .unwrap();
-        assert_eq!(session.call(), NativeConfigurationCall::Idle);
-        assert!(!session.is_quarantined());
-        assert_eq!(session.lifecycle.fence_generation, 2);
-        assert_eq!(session.initial_configuration(), Some(initial.clone()));
-        assert!(!session.recording_requires_reopen());
-
-        session
-            .submit_at(retry, &retry_configuration, true, false, deadline)
-            .unwrap();
-        let queued = receiver.receiver.try_recv().unwrap();
-        assert_eq!(queued.ticket, retry);
-        assert_eq!(queued.configuration, retry_configuration);
-        assert!(matches!(
-            session.lifecycle.phase,
-            ConfigurationPhase::Pending { ticket: active, .. } if active.ticket() == retry
-        ));
-
-        submissions.send(pending).unwrap();
-        assert_eq!(
-            session.try_next_submission(),
-            Err(NativeConfigurationError::StaleRequestId)
-        );
-        assert_eq!(session.initial_configuration(), Some(initial));
-        assert!(!session.recording_requires_reopen());
-        assert!(matches!(
-            session.lifecycle.phase,
-            ConfigurationPhase::Pending { ticket: active, .. } if active.ticket() == retry
-        ));
-
-        submissions.send(retry).unwrap();
-        let completed = session.try_next_submission().unwrap().unwrap();
-        assert_eq!(
-            completed.status,
-            NativeConfigurationCallStatus::DriverCallReturned
-        );
-        assert_eq!(session.initial_configuration(), Some(retry_configuration));
-        assert!(session.recording_requires_reopen());
-    }
-
-    #[test]
-    fn completion_channel_loss_fails_pending_call_without_commit_and_fences_generation() {
+    fn completion_channel_loss_fails_pending_call_without_commit() {
         let SessionFixture {
             mut session,
             receiver,
@@ -830,13 +673,9 @@ mod tests {
             session.call(),
             NativeConfigurationCall::Failed { ticket: pending }
         );
-        assert!(matches!(
-            session.lifecycle.phase,
-            ConfigurationPhase::Failed { ticket: failed } if failed.ticket() == pending
-        ));
         assert_eq!(session.initial_configuration(), Some(initial));
-        assert!(!session.recording_requires_reopen());
-        assert_eq!(session.lifecycle.fence_generation, 1);
+        assert!(session.recording_requires_reopen());
+        assert!(!session.is_quarantined());
         assert_eq!(session.call_deadline(), None);
         assert_eq!(
             session.submit_at(
@@ -848,5 +687,40 @@ mod tests {
             ),
             Err(NativeConfigurationError::CallOutstanding)
         );
+        assert!(matches!(
+            receiver.receiver.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn reopen_preserves_ticket_fence_and_rejects_reused_request_ids() {
+        let SessionFixture {
+            mut session,
+            receiver,
+            submissions,
+        } = fixture();
+        let start = Instant::now();
+        let initial = session.initial_configuration().unwrap();
+        let requested = bumped_configuration(&session, 1);
+        let pending = ticket(73, 2);
+        session
+            .submit_at(pending, &requested, true, false, start)
+            .unwrap();
+        let _queued = receiver.receiver.try_recv().unwrap();
+        submissions.send(pending).unwrap();
+        session.try_next_submission().unwrap().unwrap();
+        session
+            .reopen_with_configuration(Some(initial.clone()))
+            .unwrap();
+        assert_eq!(
+            session.submit_at(pending, &requested, true, false, start),
+            Err(NativeConfigurationError::StaleRequestId)
+        );
+        session
+            .submit_at(ticket(73, 3), &requested, true, false, start)
+            .unwrap();
+        let queued = receiver.receiver.try_recv().unwrap();
+        assert_eq!(queued.ticket, ticket(73, 3));
     }
 }

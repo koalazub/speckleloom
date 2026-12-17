@@ -15,17 +15,23 @@ use capture_protocol_core::{
     wire,
 };
 pub use catalog::*;
-use configuration::{
-    ConfigurationSession, ValidatedConfigurationTicket, ValidatedSensorConfiguration,
+use configuration::ConfigurationSession;
+pub use native_acquisition::{
+    CameraConfigurationDecision, CameraConfigurationRuntime, CameraConfigurationState,
+    ConfigurationState, HotPixelBaselineReport, HotPixelBaselineStatus, HotPixelCandidate,
+    HotPixelDetector, HotPixelEvidenceState, HotPixelGeometryError, HotPixelProfileState,
+    HotPixelRecordingEvidence, HotPixelRuntime, PendingDisplayConfiguration,
+    PendingSensorConfiguration, SensorCall, driver_call_returned_state, failed_state,
+    hot_pixel_baseline_metadata, hot_pixel_report_packet, initial_state_from_sensor,
+    pending_state, rejected_hot_pixel_report, rejected_state, reopened_state_from_sensor,
+    unchanged_sensor_state, validate_visualization_settings,
 };
 use native_stream_types::{
-    NativeBatch, NativeDeviceInfo, NativeDriverHealth, PREVIEW_SENSOR_BOUNDS, PreviewEdge,
-    SensorGeometry, SensorGeometryError,
+    NativeBatch, NativeDeviceInfo, NativeDriverHealth,
 };
 use neuromorphic_drivers::{devices::prophesee_evk4, flag::Flag, usb::Overflow};
 use std::{
-    cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
@@ -34,18 +40,6 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum HotPixelGeometryError {
-    #[error("hot-pixel baseline geometry {width}x{height} is outside the supported sensor bounds")]
-    OutsideSensorBounds { width: u32, height: u32 },
-    #[error("hot-pixel baseline geometry overflows")]
-    Overflow,
-    #[error("{0}")]
-    MaskProfile(#[from] PixelMaskProfileError),
-    #[error("{0}")]
-    DetectionProfile(#[from] HotPixelDetectionProfileError),
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeTransportBudget {
@@ -94,426 +88,6 @@ const DRIVER_READ_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_QUEUED_BATCHES: usize = 1;
 const MAX_QUEUED_RECORDING_BATCHES: usize = 32;
 pub const CONFIGURATION_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HotPixelBaselineStatus {
-    Idle,
-    Running,
-    Completed,
-    Cancelled,
-    RejectedStaleGeneration,
-    RejectedAlreadyRunning,
-    RejectedUnknownGeneration,
-    RejectedNotIdle,
-    RejectedGeometry,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct HotPixelCandidate {
-    pub x: u16,
-    pub y: u16,
-    pub event_count: u64,
-    pub rate_hz: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct HotPixelBaselineReport {
-    pub status: HotPixelBaselineStatus,
-    pub generation: u64,
-    pub mask_profile: PixelMaskProfile,
-    pub detection_profile: HotPixelDetectionProfile,
-    pub sensor_width: u32,
-    pub sensor_height: u32,
-    pub start_sensor_time_us: u64,
-    pub end_sensor_time_us: u64,
-    pub window_duration_us: u64,
-    pub sampled_event_count: u64,
-    pub median_rate_hz: f64,
-    pub threshold_rate_hz: f64,
-    pub candidate_count: u32,
-    pub overflow_count: u32,
-    pub candidates: Vec<HotPixelCandidate>,
-    pub pixel_mask: Vec<u64>,
-}
-
-#[derive(Debug)]
-struct ActiveHotPixelBaseline {
-    generation: u64,
-    start_sensor_time_us: u64,
-    end_sensor_time_us: u64,
-    anchored: bool,
-    sampled_event_count: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RankedPixel {
-    event_count: u64,
-    index: u32,
-}
-
-impl Ord for RankedPixel {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.event_count
-            .cmp(&other.event_count)
-            .then_with(|| other.index.cmp(&self.index))
-    }
-}
-
-impl PartialOrd for RankedPixel {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[derive(Debug)]
-pub struct HotPixelDetector {
-    profile: HotPixelProfile,
-    width: u32,
-    height: u32,
-    counts: Vec<u64>,
-    active: Option<ActiveHotPixelBaseline>,
-    last_generation: u64,
-}
-
-impl HotPixelDetector {
-    pub fn new(profile: HotPixelProfile) -> Result<Self, HotPixelGeometryError> {
-        let width = profile.mask.sensor_width;
-        let height = profile.mask.sensor_height;
-        let geometry =
-            SensorGeometry::new_bounded(width, height, PREVIEW_SENSOR_BOUNDS).map_err(|error| {
-                match error {
-                    SensorGeometryError::ZeroDimension { .. }
-                    | SensorGeometryError::EdgeExceeded { .. }
-                    | SensorGeometryError::PixelCountExceeded { .. } => {
-                        HotPixelGeometryError::OutsideSensorBounds { width, height }
-                    }
-                    SensorGeometryError::PixelCountOverflow { .. } => {
-                        HotPixelGeometryError::Overflow
-                    }
-                }
-            })?;
-        let Ok(pixels) = geometry.pixel_count_usize() else {
-            return Err(HotPixelGeometryError::Overflow);
-        };
-        profile.mask.validate()?;
-        profile.detection.validate()?;
-        Ok(Self {
-            profile,
-            width: geometry.width(),
-            height: geometry.height(),
-            counts: vec![0; pixels],
-            active: None,
-            last_generation: 0,
-        })
-    }
-
-    pub fn profile(&self) -> HotPixelProfile {
-        self.profile
-    }
-
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.active.is_some()
-    }
-
-    pub fn rejected_geometry_report(
-        profile: HotPixelProfile,
-        generation: u64,
-        sensor_width: u32,
-        sensor_height: u32,
-    ) -> HotPixelBaselineReport {
-        let width = report_edge(sensor_width, profile.mask.sensor_width);
-        let height = report_edge(sensor_height, profile.mask.sensor_height);
-        let word_count = profile.mask.word_count.max(1);
-        HotPixelBaselineReport {
-            status: HotPixelBaselineStatus::RejectedGeometry,
-            generation,
-            mask_profile: PixelMaskProfile {
-                sensor_width: width,
-                sensor_height: height,
-                word_count,
-                ..profile.mask
-            },
-            detection_profile: profile.detection,
-            sensor_width: width,
-            sensor_height: height,
-            start_sensor_time_us: 0,
-            end_sensor_time_us: 0,
-            window_duration_us: 0,
-            sampled_event_count: 0,
-            median_rate_hz: 0.0,
-            threshold_rate_hz: 0.0,
-            candidate_count: 0,
-            overflow_count: 0,
-            candidates: Vec::new(),
-            pixel_mask: vec![0; word_count],
-        }
-    }
-
-    pub fn start(&mut self, generation: u64, sensor_clock_us: u64) -> HotPixelBaselineReport {
-        self.start_internal(generation, Some(sensor_clock_us))
-    }
-
-    pub fn start_unanchored(&mut self, generation: u64) -> HotPixelBaselineReport {
-        self.start_internal(generation, None)
-    }
-
-    fn start_internal(
-        &mut self,
-        generation: u64,
-        sensor_clock_us: Option<u64>,
-    ) -> HotPixelBaselineReport {
-        if generation == 0 || generation <= self.last_generation {
-            return self
-                .rejection_report(HotPixelBaselineStatus::RejectedStaleGeneration, generation);
-        }
-        if self.active.is_some() {
-            return self
-                .rejection_report(HotPixelBaselineStatus::RejectedAlreadyRunning, generation);
-        }
-        self.counts.fill(0);
-        let start = sensor_clock_us.unwrap_or(0);
-        self.active = Some(ActiveHotPixelBaseline {
-            generation,
-            start_sensor_time_us: start,
-            end_sensor_time_us: start,
-            anchored: sensor_clock_us.is_some(),
-            sampled_event_count: 0,
-        });
-        self.last_generation = generation;
-        self.empty_report(HotPixelBaselineStatus::Running, generation, start, start)
-    }
-
-    pub fn observe(&mut self, batch: &NativeBatch) {
-        let Some(active) = self.active.as_mut() else {
-            return;
-        };
-        if !active.anchored {
-            active.anchored = true;
-            active.start_sensor_time_us = batch
-                .events
-                .first()
-                .map_or(batch.sensor_clock_us, |event| event.t_us);
-            active.end_sensor_time_us = batch
-                .events
-                .last()
-                .map_or(batch.sensor_clock_us, |event| event.t_us)
-                .max(batch.sensor_clock_us);
-        } else {
-            active.end_sensor_time_us = active.end_sensor_time_us.max(batch.sensor_clock_us);
-        }
-        let width = self.width;
-        let height = self.height;
-        for event in &batch.events {
-            active.sampled_event_count = active.sampled_event_count.saturating_add(1);
-            if u32::from(event.x) < width && u32::from(event.y) < height {
-                let index = event.y as usize * width as usize + event.x as usize;
-                if let Some(count) = self.counts.get_mut(index) {
-                    *count = count.saturating_add(1);
-                }
-            }
-        }
-    }
-
-    pub fn finish(&mut self, generation: u64) -> HotPixelBaselineReport {
-        let Some(active) = self.active.take() else {
-            let status = if generation == 0 || generation <= self.last_generation {
-                HotPixelBaselineStatus::RejectedStaleGeneration
-            } else {
-                HotPixelBaselineStatus::RejectedUnknownGeneration
-            };
-            return self.rejection_report(status, generation);
-        };
-        if active.generation != generation {
-            let status = if generation == 0 || generation <= self.last_generation {
-                HotPixelBaselineStatus::RejectedStaleGeneration
-            } else {
-                HotPixelBaselineStatus::RejectedUnknownGeneration
-            };
-            self.active = Some(active);
-            return self.rejection_report(status, generation);
-        }
-        let report = self.completed_report(active);
-        self.counts.fill(0);
-        report
-    }
-
-    pub fn cancel(&mut self) -> Option<HotPixelBaselineReport> {
-        let active = self.active.take()?;
-        let mut report = self.empty_report(
-            HotPixelBaselineStatus::Cancelled,
-            active.generation,
-            active.start_sensor_time_us,
-            active.end_sensor_time_us,
-        );
-        report.sampled_event_count = active.sampled_event_count;
-        self.counts.fill(0);
-        Some(report)
-    }
-
-    fn completed_report(&mut self, active: ActiveHotPixelBaseline) -> HotPixelBaselineReport {
-        let window_duration_us = active
-            .end_sensor_time_us
-            .saturating_sub(active.start_sensor_time_us);
-        let minimum_events = self.profile.detection.minimum_events;
-        if active.sampled_event_count < minimum_events || window_duration_us == 0 {
-            return HotPixelBaselineReport {
-                sampled_event_count: active.sampled_event_count,
-                start_sensor_time_us: active.start_sensor_time_us,
-                end_sensor_time_us: active.end_sensor_time_us,
-                window_duration_us,
-                ..self.empty_report(
-                    HotPixelBaselineStatus::Completed,
-                    active.generation,
-                    active.start_sensor_time_us,
-                    active.end_sensor_time_us,
-                )
-            };
-        }
-        let seconds = window_duration_us as f64 / 1_000_000.0;
-        let mut sorted_counts = self.counts.clone();
-        let median_count = median_event_count(&mut sorted_counts);
-        let median_rate_hz = median_count / seconds;
-        let median_multiplier = f64::from(self.profile.detection.median_multiplier);
-        let threshold_rate_hz = median_rate_hz * median_multiplier;
-        let threshold_count = median_count * median_multiplier;
-        let candidate_limit = self.profile.detection.candidate_limit;
-        let mut selected = BinaryHeap::with_capacity(candidate_limit + 1);
-        let mut qualifying_count = 0_u64;
-        for (index, count) in self.counts.iter().copied().enumerate() {
-            if count >= minimum_events && count as f64 > threshold_count {
-                qualifying_count = qualifying_count.saturating_add(1);
-                selected.push(Reverse(RankedPixel {
-                    event_count: count,
-                    index: index as u32,
-                }));
-                if selected.len() > candidate_limit {
-                    selected.pop();
-                }
-            }
-        }
-        let mut ranked = selected
-            .into_iter()
-            .map(|Reverse(pixel)| pixel)
-            .collect::<Vec<_>>();
-        ranked.sort_by(|left, right| right.cmp(left));
-        let candidates = ranked
-            .iter()
-            .map(|pixel| {
-                let index = pixel.index as usize;
-                HotPixelCandidate {
-                    x: (index % self.width as usize) as u16,
-                    y: (index / self.width as usize) as u16,
-                    event_count: pixel.event_count,
-                    rate_hz: pixel.event_count as f64 / seconds,
-                }
-            })
-            .collect::<Vec<_>>();
-        HotPixelBaselineReport {
-            status: HotPixelBaselineStatus::Completed,
-            generation: active.generation,
-            mask_profile: self.profile.mask,
-            detection_profile: self.profile.detection,
-            sensor_width: self.width,
-            sensor_height: self.height,
-            start_sensor_time_us: active.start_sensor_time_us,
-            end_sensor_time_us: active.end_sensor_time_us,
-            window_duration_us,
-            sampled_event_count: active.sampled_event_count,
-            median_rate_hz,
-            threshold_rate_hz,
-            candidate_count: candidates.len() as u32,
-            overflow_count: qualifying_count
-                .saturating_sub(candidates.len() as u64)
-                .min(u64::from(u32::MAX)) as u32,
-            pixel_mask: hot_pixel_mask(&self.profile.mask, &candidates),
-            candidates,
-        }
-    }
-
-    fn rejection_report(
-        &self,
-        status: HotPixelBaselineStatus,
-        generation: u64,
-    ) -> HotPixelBaselineReport {
-        self.empty_report(status, generation, 0, 0)
-    }
-
-    fn empty_report(
-        &self,
-        status: HotPixelBaselineStatus,
-        generation: u64,
-        start_sensor_time_us: u64,
-        end_sensor_time_us: u64,
-    ) -> HotPixelBaselineReport {
-        HotPixelBaselineReport {
-            status,
-            generation,
-            mask_profile: self.profile.mask,
-            detection_profile: self.profile.detection,
-            sensor_width: self.width,
-            sensor_height: self.height,
-            start_sensor_time_us,
-            end_sensor_time_us,
-            window_duration_us: end_sensor_time_us.saturating_sub(start_sensor_time_us),
-            sampled_event_count: 0,
-            median_rate_hz: 0.0,
-            threshold_rate_hz: 0.0,
-            candidate_count: 0,
-            overflow_count: 0,
-            candidates: Vec::new(),
-            pixel_mask: vec![0_u64; self.profile.mask.word_count],
-        }
-    }
-}
-
-fn report_edge(primary: u32, fallback: u32) -> u32 {
-    if PreviewEdge::new(primary).is_ok() {
-        primary
-    } else if PreviewEdge::new(fallback).is_ok() {
-        fallback
-    } else {
-        1
-    }
-}
-
-fn median_event_count(counts: &mut [u64]) -> f64 {
-    let length = counts.len();
-    if length == 0 {
-        return 0.0;
-    }
-    let middle = length / 2;
-    let upper = {
-        let (_, upper, _) = counts.select_nth_unstable(middle);
-        *upper
-    };
-    if length % 2 == 1 {
-        upper as f64
-    } else {
-        let lower = counts[..middle].iter().copied().max().unwrap_or(0);
-        (lower as f64 + upper as f64) / 2.0
-    }
-}
-
-fn hot_pixel_mask(profile: &PixelMaskProfile, candidates: &[HotPixelCandidate]) -> Vec<u64> {
-    let mut mask = vec![0_u64; profile.word_count];
-    for (ordinal, candidate) in candidates.iter().enumerate() {
-        if profile
-            .place_pixel(&mut mask, ordinal, candidate.x, candidate.y)
-            .is_err()
-        {
-            break;
-        }
-    }
-    mask
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CameraOpenErrorKind {
@@ -967,7 +541,7 @@ pub enum NativeConfigurationError {
 
 struct NativeConfigurationCommand {
     ticket: NativeConfigurationTicket,
-    configuration: ValidatedSensorConfiguration,
+    configuration: NativeSensorConfiguration,
 }
 
 struct NativeConfigurationQueueSender {
@@ -990,25 +564,18 @@ fn native_configuration_queue() -> (
 }
 
 impl NativeConfigurationQueueSender {
-    #[cfg(test)]
     fn submit(
         &self,
         ticket: NativeConfigurationTicket,
         configuration: &NativeSensorConfiguration,
     ) -> Result<(), NativeConfigurationError> {
-        let ticket = ValidatedConfigurationTicket::try_from_ticket(ticket)?;
-        let configuration = ValidatedSensorConfiguration::try_new(configuration.clone())?;
-        self.submit_validated(ticket, configuration)
-    }
-
-    fn submit_validated(
-        &self,
-        ticket: ValidatedConfigurationTicket,
-        configuration: ValidatedSensorConfiguration,
-    ) -> Result<(), NativeConfigurationError> {
+        if !ticket.is_valid() {
+            return Err(NativeConfigurationError::ZeroTicketIdentifier);
+        }
+        configuration.validate()?;
         match self.sender.try_send(NativeConfigurationCommand {
-            ticket: ticket.ticket(),
-            configuration,
+            ticket,
+            configuration: configuration.clone(),
         }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(NativeConfigurationError::QueueFull),
@@ -2184,7 +1751,7 @@ fn service_configuration_commands(
             Ok(command) => command,
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => return Ok(()),
         };
-        runtime.update_configuration(command.configuration.into_inner())?;
+        runtime.update_configuration(command.configuration)?;
         flag.load_error()
             .map_err(|source| NativeAcquisitionError::Driver { source })?;
         publish_configuration_submission(submission_sender, command.ticket, queue)?;
@@ -2838,17 +2405,16 @@ mod tests {
 
     #[test]
     fn stale_and_duplicate_completion_tickets_do_not_release_a_different_owner() {
-        let (mut camera, _, completion_sender) = configuration_test_camera();
+        let (mut camera, _receiver, completion_sender) = configuration_test_camera();
         let pending = NativeConfigurationTicket {
             session_generation: 73,
             request_id: 2,
         };
+        let mut valid = camera.initial_sensor_configuration().unwrap();
+        valid.biases.fo = valid.biases.fo.saturating_add(1);
         camera
-            .configuration
-            .set_call_for_test(NativeConfigurationCall::Awaiting {
-                ticket: pending,
-                deadline: Instant::now() + CONFIGURATION_COMPLETION_TIMEOUT,
-            });
+            .submit_sensor_configuration(pending, &valid)
+            .unwrap();
         let stale = NativeConfigurationTicket {
             session_generation: 72,
             request_id: 2,
@@ -3138,100 +2704,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_profile_geometry_produces_a_rejected_geometry_report() {
-        for profile in [hot_pixel_profile(0, 720), hot_pixel_profile(1281, 720)] {
-            assert!(HotPixelDetector::new(profile).is_err());
-            let report = HotPixelDetector::rejected_geometry_report(profile, 17, 1280, 720);
-            assert_eq!(report.status, HotPixelBaselineStatus::RejectedGeometry);
-            assert_eq!(report.generation, 17);
-            assert_eq!(report.sensor_width, 1280);
-            assert_eq!(report.sensor_height, 720);
-            assert_eq!(report.mask_profile.sensor_width, 1280);
-            assert_eq!(report.mask_profile.sensor_height, 720);
-            assert_eq!(report.mask_profile.validate(), Ok(()));
-            assert_eq!(report.detection_profile, profile.detection);
-            assert_eq!(report.start_sensor_time_us, 0);
-            assert_eq!(report.end_sensor_time_us, 0);
-            assert_eq!(report.window_duration_us, 0);
-            assert_eq!(report.sampled_event_count, 0);
-            assert_eq!(report.candidate_count, 0);
-            assert_eq!(report.overflow_count, 0);
-            assert!(report.candidates.is_empty());
-            assert_eq!(report.pixel_mask.len(), report.mask_profile.word_count);
-            assert!(report.pixel_mask.iter().all(|word| *word == 0));
-        }
-        let unsupported =
-            HotPixelDetector::rejected_geometry_report(hot_pixel_profile(0, 0), 18, 0, 0);
-        assert_eq!(unsupported.status, HotPixelBaselineStatus::RejectedGeometry);
-        assert_eq!(unsupported.sensor_width, 1);
-        assert_eq!(unsupported.sensor_height, 1);
-        assert_eq!(unsupported.mask_profile.sensor_width, 1);
-        assert_eq!(unsupported.mask_profile.sensor_height, 1);
-        assert_eq!(unsupported.mask_profile.validate(), Ok(()));
-        assert_eq!(unsupported.pixel_mask, vec![0_u64; 21]);
-
-        let alternate = HotPixelDetector::rejected_geometry_report(
-            HotPixelProfile {
-                mask: PixelMaskProfile {
-                    sensor_width: 0,
-                    ..ALTERNATE_PIXEL_MASK_PROFILE
-                },
-                ..ALTERNATE_HOT_PIXEL_PROFILE
-            },
-            19,
-            320,
-            240,
-        );
-        assert_eq!(alternate.status, HotPixelBaselineStatus::RejectedGeometry);
-        assert_eq!(alternate.generation, 19);
-        assert_eq!(alternate.mask_profile.sensor_width, 320);
-        assert_eq!(alternate.mask_profile.sensor_height, 240);
-        assert_eq!(alternate.mask_profile.validate(), Ok(()));
-        assert_eq!(alternate.pixel_mask.len(), 9);
-        assert!(alternate.pixel_mask.iter().all(|word| *word == 0));
-    }
-
-    #[test]
-    fn hot_pixel_detector_ignores_events_outside_the_configured_geometry() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(4, 4)).unwrap();
-        let mask_profile = detector.profile().mask;
-        detector.start(1, 100);
-        let mut events = (0..101)
-            .map(|_| hot_pixel_event(3, 3, 0))
-            .collect::<Vec<_>>();
-        events.extend((0..1_000).map(|_| hot_pixel_event(4, 4, 0)));
-        events.extend([
-            hot_pixel_event(4, 0, 0),
-            hot_pixel_event(0, 4, 0),
-            hot_pixel_event(u16::MAX, 0, 0),
-            hot_pixel_event(0, u16::MAX, 0),
-        ]);
-        detector.observe(&hot_pixel_batch(1_000_100, events));
-        let report = detector.finish(1);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.window_duration_us, 1_000_000);
-        assert_eq!(report.sampled_event_count, 1_105);
-        assert_eq!(report.median_rate_hz, 0.0);
-        assert_eq!(report.threshold_rate_hz, 0.0);
-        assert_eq!(report.candidate_count, 1);
-        assert_eq!(report.overflow_count, 0);
-        assert_eq!(
-            report.candidates[0],
-            HotPixelCandidate {
-                x: 3,
-                y: 3,
-                event_count: 101,
-                rate_hz: 101.0,
-            }
-        );
-        assert_eq!(
-            decode_hot_pixel_mask(&mask_profile, &report.pixel_mask, 1),
-            vec![16]
-        );
-        assert!(report.pixel_mask[1..].iter().all(|word| *word == 0));
-    }
-
-    #[test]
     fn batch_wait_deadline_returns_wake_without_a_batch() {
         let queue = BatchQueue::new();
         assert!(matches!(
@@ -3275,7 +2747,7 @@ mod tests {
             camera.configuration_call(),
             NativeConfigurationCall::Failed { ticket }
         );
-        assert!(!camera.recording_requires_reopen());
+        assert!(camera.recording_requires_reopen());
         assert!(camera.configuration_quarantined());
         assert_eq!(camera.initial_sensor_configuration(), Some(initial.clone()));
 
@@ -3291,7 +2763,7 @@ mod tests {
         );
         assert!(receiver.receiver.try_recv().is_err());
         assert!(camera.configuration_quarantined());
-        assert!(!camera.recording_requires_reopen());
+        assert!(camera.recording_requires_reopen());
 
         camera
             .reopen_configuration(Some(initial.clone()))
@@ -3436,7 +2908,7 @@ mod tests {
     }
 
     #[test]
-    fn returned_live_setter_does_not_establish_a_recording_boundary() {
+    fn live_setter_follows_core_pending_and_returned_reopen_policy() {
         let (mut camera, receiver, sender) = configuration_test_camera();
         assert!(!camera.recording_requires_reopen());
         let initial = camera.initial_sensor_configuration().unwrap();
@@ -3449,7 +2921,7 @@ mod tests {
         camera
             .submit_sensor_configuration(ticket, &configuration)
             .unwrap();
-        assert!(!camera.recording_requires_reopen());
+        assert!(camera.recording_requires_reopen());
         assert_eq!(camera.initial_sensor_configuration(), Some(initial.clone()));
         let command = receiver.receiver.try_recv().unwrap();
         publish_configuration_submission(&sender, command.ticket, &camera.queue).unwrap();
@@ -3500,18 +2972,6 @@ mod tests {
         word_bits: 64,
         encoding: PixelMaskEncoding::RowMajorCode { index_offset: 1 },
     };
-    const ALTERNATE_HOT_PIXEL_DETECTION_PROFILE: HotPixelDetectionProfile =
-        HotPixelDetectionProfile {
-            median_multiplier: 25,
-            minimum_events: 2,
-            candidate_limit: 5,
-            baseline_window: Duration::from_secs(2),
-        };
-    const ALTERNATE_HOT_PIXEL_PROFILE: HotPixelProfile = HotPixelProfile {
-        mask: ALTERNATE_PIXEL_MASK_PROFILE,
-        detection: ALTERNATE_HOT_PIXEL_DETECTION_PROFILE,
-    };
-
     fn hot_pixel_profile(width: u32, height: u32) -> HotPixelProfile {
         HotPixelProfile {
             mask: PixelMaskProfile {
@@ -3521,267 +2981,6 @@ mod tests {
             },
             detection: EVK4_HOT_PIXEL_DETECTION_PROFILE,
         }
-    }
-
-    fn decode_hot_pixel_mask(profile: &PixelMaskProfile, mask: &[u64], count: usize) -> Vec<u64> {
-        (0..count)
-            .filter_map(|slot| profile.read_entry(mask, slot))
-            .collect()
-    }
-
-    #[test]
-    fn hot_pixel_detector_reports_no_candidates_for_uniform_idle_activity() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(16, 16)).unwrap();
-        assert_eq!(detector.start(1, 0).status, HotPixelBaselineStatus::Running);
-        let events = (0..256)
-            .map(|index| hot_pixel_event((index % 16) as u16, (index / 16) as u16, 0))
-            .collect();
-        detector.observe(&hot_pixel_batch(1_000_000, events));
-        let report = detector.finish(1);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.generation, 1);
-        assert_eq!(report.sensor_width, 16);
-        assert_eq!(report.sensor_height, 16);
-        assert_eq!(report.sampled_event_count, 256);
-        assert_eq!(report.window_duration_us, 1_000_000);
-        assert_eq!(report.median_rate_hz, 1.0);
-        assert_eq!(report.threshold_rate_hz, 100.0);
-        assert_eq!(report.candidate_count, 0);
-        assert_eq!(report.overflow_count, 0);
-        assert!(report.candidates.is_empty());
-        assert_eq!(
-            report.pixel_mask,
-            vec![0_u64; EVK4_PIXEL_MASK_PROFILE.word_count]
-        );
-    }
-
-    #[test]
-    fn hot_pixel_detector_uses_a_strict_hundredfold_median_threshold() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(4, 4)).unwrap();
-        detector.start(1, 0);
-        let mut events = (0..16)
-            .filter(|index| *index != 15)
-            .map(|index| hot_pixel_event((index % 4) as u16, (index / 4) as u16, 0))
-            .collect::<Vec<_>>();
-        events.extend((0..100).map(|_| hot_pixel_event(3, 3, 0)));
-        detector.observe(&hot_pixel_batch(1_000_000, events));
-        let report = detector.finish(1);
-        assert_eq!(report.median_rate_hz, 1.0);
-        assert_eq!(report.threshold_rate_hz, 100.0);
-        assert_eq!(report.candidate_count, 0);
-
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(4, 4)).unwrap();
-        detector.start(2, 0);
-        let mut events = (0..16)
-            .filter(|index| *index != 15)
-            .map(|index| hot_pixel_event((index % 4) as u16, (index / 4) as u16, 0))
-            .collect::<Vec<_>>();
-        events.extend((0..101).map(|_| hot_pixel_event(3, 3, 0)));
-        detector.observe(&hot_pixel_batch(1_000_000, events));
-        let report = detector.finish(2);
-        assert_eq!(report.candidate_count, 1);
-        assert_eq!(
-            report.candidates[0],
-            HotPixelCandidate {
-                x: 3,
-                y: 3,
-                event_count: 101,
-                rate_hz: 101.0,
-            }
-        );
-        assert_eq!(
-            decode_hot_pixel_mask(&EVK4_PIXEL_MASK_PROFILE, &report.pixel_mask, 1),
-            vec![16]
-        );
-    }
-
-    #[test]
-    fn hot_pixel_detector_isolates_a_single_hot_pixel_and_encodes_the_mask() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(16, 16)).unwrap();
-        detector.start(9, 500);
-        let events = (0..1_000)
-            .map(|index| hot_pixel_event(3, 2, index as u64))
-            .collect();
-        detector.observe(&hot_pixel_batch(1_000_500, events));
-        let report = detector.finish(9);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.sampled_event_count, 1_000);
-        assert_eq!(report.window_duration_us, 1_000_000);
-        assert_eq!(report.median_rate_hz, 0.0);
-        assert_eq!(report.threshold_rate_hz, 0.0);
-        assert_eq!(report.candidate_count, 1);
-        assert_eq!(report.overflow_count, 0);
-        assert_eq!(
-            report.candidates[0],
-            HotPixelCandidate {
-                x: 3,
-                y: 2,
-                event_count: 1_000,
-                rate_hz: 1_000.0,
-            }
-        );
-        assert_eq!(
-            decode_hot_pixel_mask(&EVK4_PIXEL_MASK_PROFILE, &report.pixel_mask, 1),
-            vec![36]
-        );
-        assert!(report.pixel_mask[1..].iter().all(|word| *word == 0));
-    }
-
-    #[test]
-    fn hot_pixel_detector_bounds_clustered_candidates_and_reports_overflow() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(20, 20)).unwrap();
-        detector.start(3, 0);
-        let mut events = (0..400)
-            .map(|index| hot_pixel_event((index % 20) as u16, (index / 20) as u16, 0))
-            .collect::<Vec<_>>();
-        events.extend((0..100).flat_map(|index| {
-            let x = (index % 20) as u16;
-            let y = (index / 20) as u16;
-            (0..999).map(move |_| hot_pixel_event(x, y, 1))
-        }));
-        detector.observe(&hot_pixel_batch(1_000_000, events));
-        let report = detector.finish(3);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.median_rate_hz, 1.0);
-        assert_eq!(report.threshold_rate_hz, 100.0);
-        assert_eq!(report.candidate_count, 64);
-        assert_eq!(report.overflow_count, 36);
-        assert_eq!(report.candidates.len(), 64);
-        assert_eq!((report.candidates[0].x, report.candidates[0].y), (0, 0));
-        assert_eq!((report.candidates[63].x, report.candidates[63].y), (3, 3));
-        assert!(
-            report.candidates.iter().all(|candidate| {
-                candidate.event_count == 1_000 && candidate.rate_hz == 1_000.0
-            })
-        );
-        let codes = decode_hot_pixel_mask(
-            &EVK4_PIXEL_MASK_PROFILE,
-            &report.pixel_mask,
-            report.candidate_count as usize,
-        );
-        assert_eq!(codes.len(), 64);
-        for (code, candidate) in codes.iter().zip(&report.candidates) {
-            assert_eq!(
-                *code,
-                u64::from(candidate.y) * 20 + u64::from(candidate.x) + 1
-            );
-        }
-    }
-
-    #[test]
-    fn hot_pixel_detector_completes_an_empty_baseline_without_candidates() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(8, 8)).unwrap();
-        let started = detector.start(4, 100);
-        assert_eq!(started.status, HotPixelBaselineStatus::Running);
-        assert!(detector.is_active());
-        detector.observe(&hot_pixel_batch(2_000, Vec::new()));
-        let report = detector.finish(4);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.start_sensor_time_us, 100);
-        assert_eq!(report.end_sensor_time_us, 2_000);
-        assert_eq!(report.window_duration_us, 1_900);
-        assert_eq!(report.sampled_event_count, 0);
-        assert_eq!(report.median_rate_hz, 0.0);
-        assert_eq!(report.threshold_rate_hz, 0.0);
-        assert_eq!(report.candidate_count, 0);
-        assert_eq!(report.overflow_count, 0);
-        assert!(report.candidates.is_empty());
-        assert_eq!(
-            report.pixel_mask,
-            vec![0_u64; EVK4_PIXEL_MASK_PROFILE.word_count]
-        );
-        assert!(!detector.is_active());
-    }
-
-    #[test]
-    fn hot_pixel_detector_preserves_uint64_sensor_time_arithmetic() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(4, 4)).unwrap();
-        let start = u64::MAX - 5;
-        detector.start(7, start);
-        let events = (0..5).map(|_| hot_pixel_event(1, 1, u64::MAX)).collect();
-        detector.observe(&hot_pixel_batch(u64::MAX, events));
-        let report = detector.finish(7);
-        assert_eq!(report.start_sensor_time_us, start);
-        assert_eq!(report.end_sensor_time_us, u64::MAX);
-        assert_eq!(report.window_duration_us, 5);
-        assert_eq!(report.sampled_event_count, 5);
-        assert_eq!(report.candidate_count, 1);
-        assert_eq!(report.candidates[0].event_count, 5);
-        assert!((report.candidates[0].rate_hz - 1_000_000.0).abs() < 1e-3);
-        assert_eq!(
-            decode_hot_pixel_mask(&EVK4_PIXEL_MASK_PROFILE, &report.pixel_mask, 1),
-            vec![6]
-        );
-    }
-
-    #[test]
-    fn hot_pixel_detector_rejects_duplicate_and_stale_generations() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(8, 8)).unwrap();
-        assert_eq!(
-            detector.start(10, 0).status,
-            HotPixelBaselineStatus::Running
-        );
-        assert_eq!(
-            detector.start(10, 0).status,
-            HotPixelBaselineStatus::RejectedStaleGeneration
-        );
-        assert_eq!(
-            detector.start(11, 0).status,
-            HotPixelBaselineStatus::RejectedAlreadyRunning
-        );
-        assert_eq!(
-            detector.finish(9).status,
-            HotPixelBaselineStatus::RejectedStaleGeneration
-        );
-        assert!(detector.is_active());
-        assert_eq!(
-            detector.finish(13).status,
-            HotPixelBaselineStatus::RejectedUnknownGeneration
-        );
-        assert!(detector.is_active());
-        let completed = detector.finish(10);
-        assert_eq!(completed.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(completed.generation, 10);
-        assert_eq!(
-            detector.finish(10).status,
-            HotPixelBaselineStatus::RejectedStaleGeneration
-        );
-        assert_eq!(
-            detector.start(10, 0).status,
-            HotPixelBaselineStatus::RejectedStaleGeneration
-        );
-        assert_eq!(
-            detector.start(12, 0).status,
-            HotPixelBaselineStatus::Running
-        );
-    }
-
-    #[test]
-    fn hot_pixel_detector_cancellation_discards_the_active_window() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(8, 8)).unwrap();
-        detector.start(5, 0);
-        detector.observe(&hot_pixel_batch(
-            1_000,
-            vec![hot_pixel_event(1, 1, 0), hot_pixel_event(2, 2, 0)],
-        ));
-        let cancelled = detector.cancel().expect("active baseline is cancellable");
-        assert_eq!(cancelled.status, HotPixelBaselineStatus::Cancelled);
-        assert_eq!(cancelled.generation, 5);
-        assert_eq!(cancelled.sampled_event_count, 2);
-        assert_eq!(cancelled.window_duration_us, 1_000);
-        assert!(cancelled.candidates.is_empty());
-        assert!(!detector.is_active());
-        detector.observe(&hot_pixel_batch(2_000, vec![hot_pixel_event(1, 1, 0)]));
-        assert_eq!(
-            detector.finish(5).status,
-            HotPixelBaselineStatus::RejectedStaleGeneration
-        );
-        assert!(detector.cancel().is_none());
-        assert_eq!(detector.start(6, 0).status, HotPixelBaselineStatus::Running);
-        let report = detector.finish(6);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.sampled_event_count, 0);
-        assert_eq!(report.candidate_count, 0);
     }
 
     #[test]
@@ -3806,34 +3005,6 @@ mod tests {
         assert_eq!(profile.detection.minimum_events, 1);
         assert_eq!(profile.detection.candidate_limit, 64);
         assert_eq!(profile.detection.baseline_window, Duration::from_secs(10));
-
-        let mut detector = HotPixelDetector::new(profile).unwrap();
-        detector.start(1, 0);
-        let mut events = (0..1_000)
-            .map(|index| hot_pixel_event(1167, 601, index))
-            .collect::<Vec<_>>();
-        events.push(hot_pixel_event(0, 0, 0));
-        detector.observe(&hot_pixel_batch(1_000_000, events));
-        let report = detector.finish(1);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.mask_profile, profile.mask);
-        assert_eq!(report.detection_profile, profile.detection);
-        assert_eq!(report.pixel_mask.len(), 21);
-        assert_eq!(report.candidate_count, 2);
-        assert_eq!(
-            report.candidates[0],
-            HotPixelCandidate {
-                x: 1167,
-                y: 601,
-                event_count: 1_000,
-                rate_hz: 1_000.0,
-            }
-        );
-        assert_eq!(report.pixel_mask[0] & 0x1f_ffff, 770_448);
-        assert_eq!(
-            profile.mask.read_entry(&report.pixel_mask, 0),
-            Some(770_448)
-        );
     }
 
     #[test]
@@ -3866,107 +3037,6 @@ mod tests {
             assert_eq!(profile.read_entry(&mask, slot), Some(code));
             assert_eq!(profile.pixel_from_code(code), Some((x, y)));
         }
-
-        let mut detector = HotPixelDetector::new(ALTERNATE_HOT_PIXEL_PROFILE).unwrap();
-        detector.start(2, 0);
-        let mut events = (0..320 * 240)
-            .map(|index| hot_pixel_event((index % 320) as u16, (index / 320) as u16, 0))
-            .collect::<Vec<_>>();
-        events.extend((0..30).map(|_| hot_pixel_event(319, 239, 0)));
-        detector.observe(&hot_pixel_batch(2_000_000, events));
-        let report = detector.finish(2);
-        assert_eq!(report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(report.mask_profile, profile);
-        assert_eq!(
-            report.detection_profile,
-            ALTERNATE_HOT_PIXEL_DETECTION_PROFILE
-        );
-        assert_eq!(report.pixel_mask.len(), 9);
-        assert_eq!(report.candidate_count, 1);
-        assert_eq!(report.median_rate_hz, 0.5);
-        assert_eq!(report.threshold_rate_hz, 12.5);
-        assert_eq!((report.candidates[0].x, report.candidates[0].y), (319, 239));
-        assert_eq!(report.candidates[0].event_count, 31);
-        assert_eq!(report.pixel_mask[0] & 0x1_ffff, 76_800);
-        assert_eq!(profile.read_entry(&report.pixel_mask, 0), Some(76_800));
-    }
-
-    #[test]
-    fn profile_driven_threshold_candidate_limit_and_minimum_events() {
-        let small_alternate = HotPixelProfile {
-            mask: PixelMaskProfile {
-                sensor_width: 4,
-                sensor_height: 4,
-                ..ALTERNATE_PIXEL_MASK_PROFILE
-            },
-            detection: ALTERNATE_HOT_PIXEL_DETECTION_PROFILE,
-        };
-        let mut events = (0..15)
-            .map(|index| hot_pixel_event((index % 4) as u16, (index / 4) as u16, 0))
-            .collect::<Vec<_>>();
-        events.extend((0..26).map(|_| hot_pixel_event(3, 3, 0)));
-        let mut alternate = HotPixelDetector::new(small_alternate).unwrap();
-        alternate.start(1, 0);
-        alternate.observe(&hot_pixel_batch(1_000_000, events.clone()));
-        let alternate_report = alternate.finish(1);
-        assert_eq!(alternate_report.threshold_rate_hz, 25.0);
-        assert_eq!(alternate_report.candidate_count, 1);
-
-        let mut evk4 = HotPixelDetector::new(hot_pixel_profile(4, 4)).unwrap();
-        evk4.start(1, 0);
-        evk4.observe(&hot_pixel_batch(1_000_000, events));
-        let evk4_report = evk4.finish(1);
-        assert_eq!(evk4_report.threshold_rate_hz, 100.0);
-        assert_eq!(evk4_report.candidate_count, 0);
-
-        let capped_alternate = HotPixelProfile {
-            mask: PixelMaskProfile {
-                sensor_width: 20,
-                sensor_height: 20,
-                ..ALTERNATE_PIXEL_MASK_PROFILE
-            },
-            detection: ALTERNATE_HOT_PIXEL_DETECTION_PROFILE,
-        };
-        let mut events = (0..400)
-            .map(|index| hot_pixel_event((index % 20) as u16, (index / 20) as u16, 0))
-            .collect::<Vec<_>>();
-        events.extend((0..20).flat_map(|index| {
-            let x = (index % 20) as u16;
-            let y = (index / 20) as u16;
-            (0..999).map(move |_| hot_pixel_event(x, y, 1))
-        }));
-        let mut capped = HotPixelDetector::new(capped_alternate).unwrap();
-        capped.start(3, 0);
-        capped.observe(&hot_pixel_batch(1_000_000, events));
-        let capped_report = capped.finish(3);
-        assert_eq!(capped_report.candidate_count, 5);
-        assert_eq!(capped_report.candidates.len(), 5);
-        assert_eq!(capped_report.overflow_count, 15);
-
-        let mut minimum = HotPixelDetector::new(ALTERNATE_HOT_PIXEL_PROFILE).unwrap();
-        minimum.start(4, 0);
-        let mut events = vec![hot_pixel_event(1, 1, 0)];
-        events.extend((0..10).map(|_| hot_pixel_event(2, 2, 0)));
-        minimum.observe(&hot_pixel_batch(1_000_000, events));
-        let minimum_report = minimum.finish(4);
-        assert_eq!(minimum_report.sampled_event_count, 11);
-        assert_eq!(minimum_report.candidate_count, 1);
-        assert_eq!(
-            (
-                minimum_report.candidates[0].x,
-                minimum_report.candidates[0].y
-            ),
-            (2, 2)
-        );
-        assert_eq!(minimum_report.candidates[0].event_count, 10);
-
-        let mut below_minimum = HotPixelDetector::new(ALTERNATE_HOT_PIXEL_PROFILE).unwrap();
-        below_minimum.start(5, 0);
-        below_minimum.observe(&hot_pixel_batch(1_000_000, vec![hot_pixel_event(1, 1, 0)]));
-        let below_report = below_minimum.finish(5);
-        assert_eq!(below_report.status, HotPixelBaselineStatus::Completed);
-        assert_eq!(below_report.sampled_event_count, 1);
-        assert_eq!(below_report.candidate_count, 0);
     }
 
     #[test]
@@ -5048,9 +4118,69 @@ mod tests {
     }
 
     #[test]
+    fn hot_pixel_adapter_reexports_match_core_detector_contract() {
+        use native_acquisition::HotPixelDetector as CoreHotPixelDetector;
+        let profile = hot_pixel_profile(4, 4);
+        let mut native = HotPixelDetector::new(profile).unwrap();
+        let mut core = CoreHotPixelDetector::new(profile).unwrap();
+        assert_eq!(native.width(), core.width());
+        assert_eq!(native.height(), core.height());
+        assert_eq!(native.profile(), core.profile());
+        assert_eq!(native.start(1, 100), core.start(1, 100));
+        let mut events = (0..16)
+            .filter(|index| *index != 15)
+            .map(|index| hot_pixel_event((index % 4) as u16, (index / 4) as u16, 0))
+            .collect::<Vec<_>>();
+        events.extend((0..101).map(|_| hot_pixel_event(3, 3, 0)));
+        let batch = hot_pixel_batch(1_000_100, events);
+        native.observe(&batch);
+        core.observe(&batch);
+        let native_report = native.finish(1);
+        let core_report = core.finish(1);
+        assert_eq!(native_report, core_report);
+        assert_eq!(native_report.status, HotPixelBaselineStatus::Completed);
+        assert_eq!(native_report.candidate_count, 1);
+        assert_eq!(
+            native_report.candidates[0],
+            HotPixelCandidate {
+                x: 3,
+                y: 3,
+                event_count: 101,
+                rate_hz: 101.0,
+            }
+        );
+        assert_eq!(
+            native.start(1, 0).status,
+            core.start(1, 0).status
+        );
+        assert_eq!(native.cancel(), core.cancel());
+        assert_eq!(native.start(2, 0), core.start(2, 0));
+        let cancelled_native = native.cancel();
+        let cancelled_core = core.cancel();
+        assert_eq!(cancelled_native, cancelled_core);
+        assert_eq!(
+            cancelled_native.map(|report| report.status),
+            Some(HotPixelBaselineStatus::Cancelled)
+        );
+        let invalid = hot_pixel_profile(0, 720);
+        assert_eq!(
+            HotPixelDetector::new(invalid).unwrap_err(),
+            CoreHotPixelDetector::new(invalid).unwrap_err()
+        );
+        assert_eq!(
+            HotPixelDetector::rejected_geometry_report(invalid, 17, 1280, 720),
+            CoreHotPixelDetector::rejected_geometry_report(invalid, 17, 1280, 720)
+        );
+    }
+
+    #[test]
     fn hot_pixel_unanchored_start_binds_to_the_first_observed_batch() {
-        let mut detector = HotPixelDetector::new(hot_pixel_profile(4, 4)).unwrap();
+        let profile = hot_pixel_profile(4, 4);
+        let mut detector = HotPixelDetector::new(profile).unwrap();
+        let mut core = native_acquisition::HotPixelDetector::new(profile).unwrap();
         let started = detector.start_unanchored(1);
+        let core_started = core.start_unanchored(1);
+        assert_eq!(started, core_started);
         assert_eq!(started.status, HotPixelBaselineStatus::Running);
         assert_eq!(started.start_sensor_time_us, 0);
         assert_eq!(started.end_sensor_time_us, 0);
@@ -5058,8 +4188,12 @@ mod tests {
             .map(|index| hot_pixel_event(3, 3, 100 + index))
             .collect::<Vec<_>>();
         events.push(hot_pixel_event(0, 0, 150));
-        detector.observe(&hot_pixel_batch(500, events));
+        let batch = hot_pixel_batch(500, events);
+        detector.observe(&batch);
+        core.observe(&batch);
         let report = detector.finish(1);
+        let core_report = core.finish(1);
+        assert_eq!(report, core_report);
         assert_eq!(report.status, HotPixelBaselineStatus::Completed);
         assert_eq!(report.start_sensor_time_us, 100);
         assert_eq!(report.end_sensor_time_us, 500);
