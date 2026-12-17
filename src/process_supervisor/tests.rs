@@ -494,14 +494,18 @@ fn real_child_error_packets_are_typed_deduplicated_and_not_joined_with_stderr() 
 
 #[test]
 fn reader_state_caps_diagnostic_count_and_deduplicates_category_and_cause() {
+    use crate::session_diagnostics::DiagnosticCategory;
     let mut state = ReaderState::default();
-    state.push_session_error("camera_unavailable", "same cause");
-    state.push_session_error("camera_unavailable", "same cause");
+    state.push_session_error(DiagnosticCategory::CameraUnavailable, "same cause");
+    state.push_session_error(DiagnosticCategory::CameraUnavailable, "same cause");
     assert_eq!(state.session_errors.len(), 1);
-    state.push_session_error("camera_busy", "same cause");
+    state.push_session_error(DiagnosticCategory::CameraBusy, "same cause");
     assert_eq!(state.session_errors.len(), 2);
     for index in 0..(MAX_SESSION_DIAGNOSTICS + 4) {
-        state.push_session_error("camera_read", &format!("read error {index}"));
+        state.push_session_error(
+            DiagnosticCategory::CameraRead,
+            &format!("read error {index}"),
+        );
     }
     assert_eq!(state.session_errors.len(), MAX_SESSION_DIAGNOSTICS);
     assert!(
@@ -1564,7 +1568,9 @@ fn malformed_analysis_replay_fails_without_ready_and_drains_pipes() {
     let diagnostic = failed
         .session_errors
         .iter()
-        .find(|diagnostic| diagnostic.category == "acquisition")
+        .find(|diagnostic| {
+            diagnostic.category == crate::session_diagnostics::DiagnosticCategory::Acquisition
+        })
         .expect("malformed replay must retain its structured acquisition error");
     assert!(!diagnostic.detail.is_empty());
     assert!(!failed.stderr.contains("acquisition:"));
@@ -1596,7 +1602,10 @@ fn worker_error_and_stderr_are_surfaced() {
     assert!(result.message.contains("exit status: 7"));
     assert_eq!(result.session_errors.len(), 1);
     let diagnostic = &result.session_errors[0];
-    assert_eq!(diagnostic.category, "recording");
+    assert_eq!(
+        diagnostic.category,
+        crate::session_diagnostics::DiagnosticCategory::Recording
+    );
     assert_eq!(diagnostic.detail, "fixture injected writer failure");
     assert_eq!(
         diagnostic.severity(),
@@ -2002,7 +2011,9 @@ fn recording_failure_keeps_preview_running_until_source_exit() {
     let diagnostic = terminal
         .session_errors
         .iter()
-        .find(|diagnostic| diagnostic.category == "recording")
+        .find(|diagnostic| {
+            diagnostic.category == crate::session_diagnostics::DiagnosticCategory::Recording
+        })
         .expect("recording failure must survive preview updates and shutdown");
     assert_eq!(
         diagnostic.severity(),

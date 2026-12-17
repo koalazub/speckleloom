@@ -673,16 +673,18 @@ mod tests {
             CameraConnectionState::Connected
         );
         snapshot.phase = Phase::Error;
-        snapshot.session_errors.push(SessionDiagnostic::from_worker(
-            "camera_unavailable",
-            "event camera: device not found",
-        ));
+        snapshot
+            .session_errors
+            .push(SessionDiagnostic::from_category(
+                crate::session_diagnostics::DiagnosticCategory::CameraUnavailable,
+                "event camera: device not found",
+            ));
         assert_eq!(
             CameraConnectionState::from_snapshot(&snapshot),
             CameraConnectionState::Disconnected
         );
-        snapshot.session_errors = vec![SessionDiagnostic::from_worker(
-            "camera_permission",
+        snapshot.session_errors = vec![SessionDiagnostic::from_category(
+            crate::session_diagnostics::DiagnosticCategory::CameraPermission,
             "USB access denied",
         )];
         assert_eq!(
@@ -783,8 +785,8 @@ mod tests {
         let mut snapshot = Snapshot {
             phase: Phase::Error,
             source: Some(Source::Camera),
-            session_errors: vec![SessionDiagnostic::from_worker(
-                "camera_permission",
+            session_errors: vec![SessionDiagnostic::from_category(
+                crate::session_diagnostics::DiagnosticCategory::CameraPermission,
                 "USB access denied",
             )],
             ..Default::default()

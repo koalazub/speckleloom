@@ -185,11 +185,17 @@ pub struct ReaderState {
 }
 
 impl ReaderState {
-    pub(super) fn push_session_error(&mut self, category: &str, message: &str) {
-        let diagnostic = SessionDiagnostic::from_worker(category, message);
-        if self.session_errors.iter().any(|existing| {
-            existing.category == diagnostic.category && existing.detail == diagnostic.detail
-        }) {
+    pub(super) fn push_session_error(
+        &mut self,
+        category: crate::session_diagnostics::DiagnosticCategory,
+        message: &str,
+    ) {
+        let diagnostic = SessionDiagnostic::from_category(category, message);
+        if self
+            .session_errors
+            .iter()
+            .any(|existing| existing.is_duplicate_of(&diagnostic))
+        {
             return;
         }
         if self.session_errors.len() == MAX_SESSION_DIAGNOSTICS {
@@ -565,11 +571,13 @@ pub fn run_worker(
                     stdout_latch.signal(WakeReason::StdoutState);
                 }
                 Ok(Some(Ok(capture_protocol::Message::Error { category, message }))) => {
+                    let category =
+                        crate::session_diagnostics::DiagnosticCategory::from_wire(&category);
                     {
                         let mut state = stdout_state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state.push_session_error(&category, &message);
+                        state.push_session_error(category, &message);
                     }
                     stdout_latch.signal(WakeReason::StdoutState);
                 }
@@ -585,7 +593,10 @@ pub fn run_worker(
                         state.finished = MessageReceived::Received;
                         state.total_events = state.total_events.max(total_events);
                         if let Some(error) = error {
-                            state.push_session_error("worker_exit", &error);
+                            state.push_session_error(
+                                crate::session_diagnostics::DiagnosticCategory::WorkerExit,
+                                &error,
+                            );
                         }
                     }
                     stdout_latch.signal(WakeReason::StdoutState);
@@ -793,8 +804,8 @@ pub fn run_worker(
                             );
                             set(&inner, &notifications, |snapshot| {
                                 snapshot.message = message.clone();
-                                snapshot.session_errors.push(SessionDiagnostic::from_worker(
-                                    "recording_start_delivery",
+                                snapshot.session_errors.push(SessionDiagnostic::from_category(
+                                    crate::session_diagnostics::DiagnosticCategory::RecordingStartDelivery,
                                     &message,
                                 ));
                                 if snapshot.session_errors.len() > MAX_SESSION_DIAGNOSTICS {
@@ -1075,10 +1086,10 @@ pub fn run_worker(
                     .session_errors
                     .clone();
                 while let Some(diagnostic) = state.session_errors.pop_front() {
-                    if !session_errors.iter().any(|existing| {
-                        existing.category == diagnostic.category
-                            && existing.detail == diagnostic.detail
-                    }) {
+                    if !session_errors
+                        .iter()
+                        .any(|existing| existing.is_duplicate_of(&diagnostic))
+                    {
                         if session_errors.len() == MAX_SESSION_DIAGNOSTICS {
                             session_errors.remove(0);
                         }

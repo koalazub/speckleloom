@@ -17,7 +17,8 @@ use std::{
 use event_filters::FilterSpec;
 use native_replay::NativeReplayReader;
 use protocol::{
-    DecodedReplaySnapshot, ReplayOperation, VisualizationSettings, WorkerMessage,
+    DecodedReplaySnapshot, DiagnosticCategory, ReplayOperation, VisualizationSettings,
+    WorkerMessage,
     wire::{ClipExportMode, CommandKind},
 };
 use support::{
@@ -478,7 +479,7 @@ fn seek_step_pause_resume_and_typed_rejections() {
         .wait_for(|message| {
             matches!(
                 message,
-                WorkerMessage::Error { category, .. } if category == "command"
+                WorkerMessage::Error { category, .. } if category.as_str() == "command"
             )
         })
         .message;
@@ -1020,7 +1021,8 @@ fn replay_worker_rejects_source_without_run_stats_metadata() {
     let WorkerMessage::Error { category, message } = error else {
         unreachable!()
     };
-    assert_eq!(category, "acquisition");
+    assert_eq!(category, DiagnosticCategory::Acquisition);
+    assert_eq!(category.as_str(), "acquisition");
     assert!(
         message.contains(contracts::REPLAY_SOURCE_MISSING_RUN_STATS),
         "unexpected source rejection: {message}"
@@ -1245,7 +1247,7 @@ fn post_open_invalid_device_attachment_emits_error_and_finished() {
     let WorkerMessage::Error { category, message } = error else {
         unreachable!()
     };
-    assert_eq!(category, "acquisition");
+    assert_eq!(category, DiagnosticCategory::Acquisition);
     assert!(!message.is_empty());
     let shutdown = process.close_stdin_and_wait();
     assert!(shutdown.error.is_some());
@@ -1788,7 +1790,7 @@ mod preview_fault_protocol {
         for message in messages {
             match message {
                 WorkerMessage::Error { category, message } => {
-                    assert_eq!(category, "replay");
+                    assert_eq!(category, DiagnosticCategory::Replay);
                     assert!(
                         message.starts_with(expected_prefix),
                         "unexpected protocol error: {message}"

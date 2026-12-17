@@ -14,7 +14,7 @@ use super::{
     preview::{PreviewRuntime, ReplayPreview},
     protocol::{
         self, CommandKind, ConfigurationOutcome, ConfigurationStatePacket, ControlMessage,
-        DisplayConfigurationRequest, ReplayDiagnostics, VisualizationSettings,
+        DiagnosticCategory, DisplayConfigurationRequest, ReplayDiagnostics, VisualizationSettings,
     },
     rate_window::EventRateWindow,
     timeline::{
@@ -330,7 +330,7 @@ impl Worker {
             self.source.reader.poll_index();
             if let Some(failure) = self.source.reader.index_state().failure() {
                 let message = format!("replay index failed: {failure}");
-                self.fail("acquisition", &message)?;
+                self.fail(DiagnosticCategory::Acquisition, &message)?;
                 break;
             }
             if let Some(error) = self.output.failed() {
@@ -394,7 +394,7 @@ impl Worker {
                     Ok(false) => {
                         if let Err(error) = self.source.reader.index_now() {
                             let message = format!("replay index failed: {error}");
-                            self.fail("acquisition", &message)?;
+                            self.fail(DiagnosticCategory::Acquisition, &message)?;
                             break;
                         }
                         self.timeline.source = SourceState::Exhausted;
@@ -402,7 +402,7 @@ impl Worker {
                     }
                     Err(error) => {
                         let message = format!("replay read failed: {error}");
-                        self.fail("acquisition", &message)?;
+                        self.fail(DiagnosticCategory::Acquisition, &message)?;
                         break;
                     }
                 }
@@ -440,7 +440,7 @@ impl Worker {
             && self.last_error.is_none()
         {
             let message = format!("replay index failed: {failure}");
-            self.fail("acquisition", &message)?;
+            self.fail(DiagnosticCategory::Acquisition, &message)?;
         }
         if self.last_error.is_none() {
             self.flush_diagnostics(Instant::now())?;
@@ -708,7 +708,10 @@ impl Worker {
             }
             ControlEvent::Message(ControlMessage::Command(command)) => match command.kind {
                 CommandKind::StartRecording => {
-                    self.send_error("recording", "recording is unavailable during replay")?;
+                    self.send_error(
+                        DiagnosticCategory::Recording,
+                        "recording is unavailable during replay",
+                    )?;
                     Ok(commands::EventAction::Continue)
                 }
                 CommandKind::StopRecording => Ok(commands::EventAction::Continue),
@@ -727,21 +730,21 @@ impl Worker {
                 CommandKind::Shutdown => Ok(commands::EventAction::Stop),
                 CommandKind::EnableRerun | CommandKind::DisableRerun => {
                     self.send_error(
-                        "visualization",
+                        DiagnosticCategory::Visualization,
                         "Rerun controls are not implemented in the native replay worker",
                     )?;
                     Ok(commands::EventAction::Continue)
                 }
                 CommandKind::StartHotPixelBaseline | CommandKind::StopHotPixelBaseline => {
                     self.send_error(
-                        "hot_pixel",
+                        DiagnosticCategory::HotPixel,
                         "hot-pixel baselines require a live camera source",
                     )?;
                     Ok(commands::EventAction::Continue)
                 }
                 CommandKind::ReconnectPiezo => {
                     self.send_error(
-                        "piezo_reconnect",
+                        DiagnosticCategory::PiezoReconnect,
                         "piezo reconnect requires a live camera source",
                     )?;
                     Ok(commands::EventAction::Continue)
@@ -774,11 +777,17 @@ impl Worker {
 
     fn handle_configuration(&mut self, request: DisplayConfigurationRequest) -> Result<(), String> {
         if request.session_generation != self.source.generation {
-            self.send_error("configuration", "configuration session generation is stale")?;
+            self.send_error(
+                DiagnosticCategory::Configuration,
+                "configuration session generation is stale",
+            )?;
             return Ok(());
         }
         if request.request_id <= self.render.last_configuration_request_id {
-            self.send_error("configuration", "configuration request id is stale")?;
+            self.send_error(
+                DiagnosticCategory::Configuration,
+                "configuration request id is stale",
+            )?;
             return Ok(());
         }
         if !request.runtime_state_unchanged {
@@ -937,12 +946,12 @@ impl Worker {
         self.output.send_control(packet)
     }
 
-    fn send_error(&mut self, category: &str, message: &str) -> Result<(), String> {
+    fn send_error(&mut self, category: DiagnosticCategory, message: &str) -> Result<(), String> {
         self.output
             .send_control(protocol::session_error(category, message)?)
     }
 
-    fn fail(&mut self, category: &str, message: &str) -> Result<(), String> {
+    fn fail(&mut self, category: DiagnosticCategory, message: &str) -> Result<(), String> {
         self.last_error = Some(message.to_owned());
         self.send_error(category, message)
     }

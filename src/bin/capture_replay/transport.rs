@@ -4,7 +4,7 @@ use std::{
     thread,
 };
 
-use super::protocol::{self, ControlMessage, DecodeError};
+use super::protocol::{self, ControlMessage, DecodeError, DiagnosticCategory};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum ControlEvent {
@@ -60,7 +60,7 @@ fn control_reader(sender: SyncSender<ControlEvent>) {
             Ok(None) => break ControlEvent::Eof,
             Err(error) => {
                 break ControlEvent::Error(DecodeError {
-                    category: "control",
+                    category: DiagnosticCategory::Control,
                     message: format!("control input failed: {error}"),
                     fatal: true,
                 });

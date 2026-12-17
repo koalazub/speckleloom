@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::wire;
 use native_camera::{
     HotPixelBaselineReport as NativeHotPixelReport, HotPixelBaselineStatus as NativeHotPixelStatus,
@@ -457,7 +458,7 @@ impl HotPixelRuntime {
             None => {
                 publish_error(
                     bus,
-                    "hot_pixel_profile",
+                    DiagnosticCategory::HotPixelProfile,
                     "the worker has no pixel-mask profile for this camera; the hot-pixel baseline was not started",
                 );
                 Ok(())
@@ -490,7 +491,7 @@ impl HotPixelRuntime {
             None => {
                 publish_error(
                     bus,
-                    "hot_pixel_profile",
+                    DiagnosticCategory::HotPixelProfile,
                     "the worker has no pixel-mask profile for this camera; the hot-pixel baseline could not be finalized",
                 );
                 Ok(())

@@ -1,8 +1,11 @@
 use crate::capture_protocol::Source;
 
+#[path = "diagnostic_category.rs"]
+mod category;
+
+pub use category::{DiagnosticCategory, MAX_DIAGNOSTIC_CATEGORY_BYTES};
 pub const MAX_SESSION_DIAGNOSTICS: usize = 32;
 pub const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 4096;
-pub const MAX_DIAGNOSTIC_CATEGORY_BYTES: usize = 96;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiagnosticSeverity {
@@ -28,46 +31,76 @@ pub enum DiagnosticKind {
 }
 
 impl DiagnosticKind {
-    fn from_worker_category(category: &str) -> Self {
-        match category.to_ascii_lowercase().as_str() {
-            "camera_unavailable" => Self::CameraUnavailable,
-            "camera_busy" => Self::CameraBusy,
-            "camera_permission" => Self::CameraPermissionDenied,
-            "camera_read" => Self::CameraCommunicationFailure,
-            "camera_decode" => Self::CameraDecodeFailure,
-            "camera_configuration" => Self::CameraConfigurationFailure,
-            "camera_unsupported" => Self::CameraUnsupported,
-            "camera_open" | "camera_reopen" | "camera_worker" => Self::CameraOpenFailure,
-            value
-                if value.starts_with("recording_")
-                    || matches!(value, "recording" | "recording_failure") =>
-            {
-                Self::RecordingFailure
+    fn from_category(category: &DiagnosticCategory) -> Self {
+        use DiagnosticCategory as Category;
+        match category {
+            Category::CameraUnavailable => Self::CameraUnavailable,
+            Category::CameraBusy => Self::CameraBusy,
+            Category::CameraPermission => Self::CameraPermissionDenied,
+            Category::CameraRead => Self::CameraCommunicationFailure,
+            Category::CameraDecode => Self::CameraDecodeFailure,
+            Category::CameraConfiguration => Self::CameraConfigurationFailure,
+            Category::CameraUnsupported => Self::CameraUnsupported,
+            Category::CameraOpen | Category::CameraReopen => Self::CameraOpenFailure,
+            Category::CameraWorker => Self::WorkerFailure,
+            Category::Recording
+            | Category::RecordingFailure
+            | Category::RecordingStart
+            | Category::RecordingStartDelivery
+            | Category::RecordingStop
+            | Category::RecordingSubmit
+            | Category::RecordingFinish
+            | Category::RecordingOverflow
+            | Category::RecordingAbort
+            | Category::RecordingDerivedStop
+            | Category::RecordingRawFinalize => Self::RecordingFailure,
+            Category::Preview
+            | Category::PreviewInit
+            | Category::PreviewSettings
+            | Category::PreviewUpdate
+            | Category::PreviewFrame => Self::PreviewFailure,
+            Category::Visualization | Category::RerunError => Self::VisualizationFailure,
+            Category::Replay | Category::ReplayAnalysis | Category::ReplayWorker => {
+                Self::ReplayFailure
             }
-            value if value.starts_with("preview_") => Self::PreviewFailure,
-            value if value.starts_with("rerun_") || value.starts_with("visualization_") => {
-                Self::VisualizationFailure
-            }
-            value if value.starts_with("replay_") => Self::ReplayFailure,
-            _ => Self::WorkerFailure,
+            Category::Acquisition
+            | Category::Control
+            | Category::Command
+            | Category::Protocol
+            | Category::Configuration
+            | Category::ConfigurationUnavailable
+            | Category::ConfigurationStale
+            | Category::ConfigurationSubmission
+            | Category::ConfigurationOrphanCompletion
+            | Category::ConfigurationStaleCompletion
+            | Category::UnsupportedControl
+            | Category::Piezo
+            | Category::PiezoReconnect
+            | Category::PiezoSpool
+            | Category::HotPixel
+            | Category::HotPixelProfile
+            | Category::NativeWorker
+            | Category::WorkerExit
+            | Category::Worker
+            | Category::Other(_) => Self::WorkerFailure,
         }
     }
 
-    fn canonical_category(self) -> &'static str {
+    fn canonical_category(self) -> DiagnosticCategory {
         match self {
-            Self::CameraUnavailable => "camera_unavailable",
-            Self::CameraBusy => "camera_busy",
-            Self::CameraPermissionDenied => "camera_permission",
-            Self::CameraCommunicationFailure => "camera_read",
-            Self::CameraDecodeFailure => "camera_decode",
-            Self::CameraConfigurationFailure => "camera_configuration",
-            Self::CameraUnsupported => "camera_unsupported",
-            Self::CameraOpenFailure => "camera_open",
-            Self::RecordingFailure => "recording",
-            Self::PreviewFailure => "preview",
-            Self::VisualizationFailure => "visualization",
-            Self::ReplayFailure => "replay",
-            Self::WorkerFailure => "worker",
+            Self::CameraUnavailable => DiagnosticCategory::CameraUnavailable,
+            Self::CameraBusy => DiagnosticCategory::CameraBusy,
+            Self::CameraPermissionDenied => DiagnosticCategory::CameraPermission,
+            Self::CameraCommunicationFailure => DiagnosticCategory::CameraRead,
+            Self::CameraDecodeFailure => DiagnosticCategory::CameraDecode,
+            Self::CameraConfigurationFailure => DiagnosticCategory::CameraConfiguration,
+            Self::CameraUnsupported => DiagnosticCategory::CameraUnsupported,
+            Self::CameraOpenFailure => DiagnosticCategory::CameraOpen,
+            Self::RecordingFailure => DiagnosticCategory::Recording,
+            Self::PreviewFailure => DiagnosticCategory::Preview,
+            Self::VisualizationFailure => DiagnosticCategory::Visualization,
+            Self::ReplayFailure => DiagnosticCategory::Replay,
+            Self::WorkerFailure => DiagnosticCategory::Worker,
         }
     }
 
@@ -189,34 +222,31 @@ impl TerminalOrigin {
         }
     }
 
-    fn kind(&self) -> DiagnosticKind {
+    fn category(self) -> DiagnosticCategory {
         match self {
-            Self::Camera => DiagnosticKind::CameraOpenFailure,
-            Self::Replay => DiagnosticKind::ReplayFailure,
-            Self::SyntheticOrNone => DiagnosticKind::WorkerFailure,
-        }
-    }
-
-    fn category(self) -> &'static str {
-        match self {
-            Self::Camera => "camera_worker",
-            Self::Replay => "replay_worker",
-            Self::SyntheticOrNone => "worker_exit",
+            Self::Camera => DiagnosticCategory::CameraWorker,
+            Self::Replay => DiagnosticCategory::ReplayWorker,
+            Self::SyntheticOrNone => DiagnosticCategory::WorkerExit,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionDiagnostic {
-    pub category: String,
+    pub category: DiagnosticCategory,
     pub kind: DiagnosticKind,
     pub detail: String,
 }
 
 impl SessionDiagnostic {
     pub fn from_kind(kind: DiagnosticKind, detail: &str) -> Self {
+        Self::from_category(kind.canonical_category(), detail)
+    }
+
+    pub fn from_category(category: DiagnosticCategory, detail: &str) -> Self {
+        let kind = DiagnosticKind::from_category(&category);
         Self {
-            category: kind.canonical_category().into(),
+            category,
             kind,
             detail: bounded_text(
                 plain_diagnostic_text(detail).trim(),
@@ -225,21 +255,13 @@ impl SessionDiagnostic {
         }
     }
 
-    fn from_typed(kind: DiagnosticKind, category: String, detail: &str) -> Self {
-        let mut diagnostic = Self::from_kind(kind, detail);
-        diagnostic.category = category;
-        diagnostic
-    }
-
-    pub fn from_worker(category: &str, detail: &str) -> Self {
-        let category = bounded_text(category.trim(), MAX_DIAGNOSTIC_CATEGORY_BYTES);
-        let kind = DiagnosticKind::from_worker_category(&category);
-        Self::from_typed(kind, category, detail)
-    }
-
     pub fn from_terminal(source: Option<Source>, detail: &str) -> Self {
         let origin = TerminalOrigin::from_source(source);
-        Self::from_typed(origin.kind(), origin.category().into(), detail)
+        Self::from_category(origin.category(), detail)
+    }
+
+    pub fn is_duplicate_of(&self, other: &Self) -> bool {
+        self.category == other.category && self.detail == other.detail
     }
 
     pub fn title(&self) -> &'static str {
@@ -369,14 +391,16 @@ pub fn plain_diagnostic_text(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DiagnosticKind, DiagnosticSeverity, MAX_DIAGNOSTIC_DETAIL_BYTES, SessionDiagnostic,
+        DiagnosticCategory, DiagnosticKind, DiagnosticSeverity, MAX_DIAGNOSTIC_DETAIL_BYTES,
+        SessionDiagnostic,
     };
     use crate::capture_protocol::Source;
 
     #[test]
     fn disclosed_connection_detail_lists_each_cause_once_without_changing_the_copy() {
         let raw = "could not open camera; EVK4: device not found; EVK3 HD: device not found; EVK4: device not found; EVK3 HD: device not found";
-        let diagnostic = SessionDiagnostic::from_worker("camera_unavailable", raw);
+        let diagnostic =
+            SessionDiagnostic::from_category(DiagnosticCategory::CameraUnavailable, raw);
         assert_eq!(
             diagnostic.display_detail(),
             "could not open camera\nEVK4: device not found\nEVK3 HD: device not found"
@@ -404,32 +428,42 @@ mod tests {
         ] {
             assert_eq!(super::plain_diagnostic_text(raw), expected);
         }
-        let error =
-            SessionDiagnostic::from_worker("rerun_error", "\u{1b}[31mViewer unavailable\u{1b}[0m");
+        let error = SessionDiagnostic::from_category(
+            DiagnosticCategory::RerunError,
+            "\u{1b}[31mViewer unavailable\u{1b}[0m",
+        );
         assert_eq!(error.detail, "Viewer unavailable");
         assert_eq!(error.kind, DiagnosticKind::VisualizationFailure);
     }
 
     #[test]
     fn camera_absence_requires_the_explicit_unavailable_category() {
-        let absent = SessionDiagnostic::from_worker(
-            "camera_unavailable",
+        let absent = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraUnavailable,
             "EVK4: device not found; EVK3 HD: device not found",
         );
         assert_eq!(absent.kind, DiagnosticKind::CameraUnavailable);
         assert_eq!(absent.title(), "No camera connected");
         assert!(absent.recovery().contains("then retry"));
 
-        let unrelated = SessionDiagnostic::from_worker("native_worker", "device not found");
+        let unrelated =
+            SessionDiagnostic::from_category(DiagnosticCategory::NativeWorker, "device not found");
         assert_ne!(unrelated.title(), "No camera connected");
         assert_eq!(unrelated.kind, DiagnosticKind::WorkerFailure);
     }
 
     #[test]
     fn camera_permission_busy_and_read_errors_keep_distinct_presentations() {
-        let busy = SessionDiagnostic::from_worker("camera_busy", "device is in use");
-        let permission = SessionDiagnostic::from_worker("camera_permission", "USB access denied");
-        let read = SessionDiagnostic::from_worker("camera_read", "register read failed");
+        let busy =
+            SessionDiagnostic::from_category(DiagnosticCategory::CameraBusy, "device is in use");
+        let permission = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraPermission,
+            "USB access denied",
+        );
+        let read = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraRead,
+            "register read failed",
+        );
         assert_eq!(busy.kind, DiagnosticKind::CameraBusy);
         assert_eq!(permission.kind, DiagnosticKind::CameraPermissionDenied);
         assert_eq!(read.kind, DiagnosticKind::CameraCommunicationFailure);
@@ -442,8 +476,8 @@ mod tests {
 
     #[test]
     fn decode_and_configuration_failures_are_not_presented_as_usb_communication() {
-        let decode = SessionDiagnostic::from_worker(
-            "camera_decode",
+        let decode = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraDecode,
             "camera read failed: event packet length 3 is not aligned to 16-bit words",
         );
         assert_eq!(decode.kind, DiagnosticKind::CameraDecodeFailure);
@@ -452,8 +486,8 @@ mod tests {
         assert!(!decode.cause().contains("register"));
         assert!(decode.can_retry_camera());
 
-        let configuration = SessionDiagnostic::from_worker(
-            "camera_configuration",
+        let configuration = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraConfiguration,
             "the camera configuration queue is full",
         );
         assert_eq!(
@@ -464,8 +498,10 @@ mod tests {
         assert!(!configuration.cause().contains("USB"));
         assert!(configuration.can_retry_camera());
 
-        let communication =
-            SessionDiagnostic::from_worker("camera_read", "USB read failed: transfer stalled");
+        let communication = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraRead,
+            "USB read failed: transfer stalled",
+        );
         assert_eq!(
             communication.kind,
             DiagnosticKind::CameraCommunicationFailure
@@ -476,7 +512,10 @@ mod tests {
 
     #[test]
     fn recording_failure_retains_data_integrity_severity_and_does_not_offer_retry() {
-        let recording = SessionDiagnostic::from_worker("recording_finish", "disk write failed");
+        let recording = SessionDiagnostic::from_category(
+            DiagnosticCategory::RecordingFinish,
+            "disk write failed",
+        );
         assert_eq!(recording.title(), "Recording failed");
         assert_eq!(recording.severity(), DiagnosticSeverity::DataIntegrity);
         assert_eq!(
@@ -486,7 +525,10 @@ mod tests {
         assert!(!recording.can_retry_camera());
         assert!(recording.recovery().contains("output"));
 
-        let camera = SessionDiagnostic::from_worker("camera_unavailable", "no supported device");
+        let camera = SessionDiagnostic::from_category(
+            DiagnosticCategory::CameraUnavailable,
+            "no supported device",
+        );
         let diagnostics = [camera, recording];
         assert_eq!(
             SessionDiagnostic::primary(&diagnostics).map(|diagnostic| diagnostic.kind),
@@ -497,22 +539,84 @@ mod tests {
     #[test]
     fn terminal_and_kind_constructors_avoid_string_round_trips() {
         let camera = SessionDiagnostic::from_terminal(Some(Source::Camera), "camera exited");
-        assert_eq!(camera.kind, DiagnosticKind::CameraOpenFailure);
-        assert_eq!(camera.category, "camera_worker");
-        assert_eq!(camera.title(), "Unable to open the camera");
+        assert_eq!(camera.kind, DiagnosticKind::WorkerFailure);
+        assert_eq!(camera.category, DiagnosticCategory::CameraWorker);
+        assert_eq!(camera.category.as_str(), "camera_worker");
+        assert_eq!(camera.title(), "Capture session failed");
         let replay = SessionDiagnostic::from_terminal(Some(Source::Replay), "replay exited");
         assert_eq!(replay.kind, DiagnosticKind::ReplayFailure);
-        assert_eq!(replay.category, "replay_worker");
+        assert_eq!(replay.category, DiagnosticCategory::ReplayWorker);
+        assert_eq!(replay.category.as_str(), "replay_worker");
         let synthetic = SessionDiagnostic::from_terminal(Some(Source::Synthetic), "synthetic exit");
         assert_eq!(synthetic.kind, DiagnosticKind::WorkerFailure);
-        assert_eq!(synthetic.category, "worker_exit");
+        assert_eq!(synthetic.category, DiagnosticCategory::WorkerExit);
+        assert_eq!(synthetic.category.as_str(), "worker_exit");
         let direct = SessionDiagnostic::from_kind(DiagnosticKind::RecordingFailure, "disk full");
-        assert_eq!(direct.category, "recording");
+        assert_eq!(direct.category, DiagnosticCategory::Recording);
+        assert_eq!(direct.category.as_str(), "recording");
         assert_eq!(direct.severity(), DiagnosticSeverity::DataIntegrity);
-        assert_eq!(
-            SessionDiagnostic::from_kind(DiagnosticKind::CameraUnavailable, "absent").category,
-            "camera_unavailable"
+        let unavailable = SessionDiagnostic::from_kind(DiagnosticKind::CameraUnavailable, "absent");
+        assert_eq!(unavailable.category, DiagnosticCategory::CameraUnavailable);
+        assert_eq!(unavailable.category.as_str(), "camera_unavailable");
+    }
+
+    #[test]
+    fn wire_category_parsing_preserves_domain_kinds_and_fallback() {
+        let preview = SessionDiagnostic::from_category(
+            DiagnosticCategory::from_wire("preview"),
+            "preview failed",
         );
+        assert_eq!(preview.kind, DiagnosticKind::PreviewFailure);
+        let visualization = SessionDiagnostic::from_category(
+            DiagnosticCategory::from_wire("visualization"),
+            "viewer failed",
+        );
+        assert_eq!(visualization.kind, DiagnosticKind::VisualizationFailure);
+        let replay = SessionDiagnostic::from_category(
+            DiagnosticCategory::from_wire("replay"),
+            "replay failed",
+        );
+        assert_eq!(replay.kind, DiagnosticKind::ReplayFailure);
+        let camera_worker = SessionDiagnostic::from_category(
+            DiagnosticCategory::from_wire("camera_worker"),
+            "camera exited",
+        );
+        assert_eq!(camera_worker.kind, DiagnosticKind::WorkerFailure);
+        let unknown = SessionDiagnostic::from_category(
+            DiagnosticCategory::from_wire("future_category"),
+            "future failure",
+        );
+        assert_eq!(unknown.kind, DiagnosticKind::WorkerFailure);
+        assert_eq!(unknown.category.as_str(), "future_category");
+    }
+
+    #[test]
+    fn piezo_spool_failure_remains_a_recoverable_worker_failure() {
+        let spool = SessionDiagnostic::from_category(
+            DiagnosticCategory::PiezoSpool,
+            "piezo spool write failed",
+        );
+        assert_eq!(spool.kind, DiagnosticKind::WorkerFailure);
+        assert_eq!(spool.severity(), DiagnosticSeverity::Recoverable);
+        assert_eq!(spool.category.as_str(), "piezo_spool");
+    }
+
+    #[test]
+    fn duplicate_diagnostics_compare_typed_category_and_detail() {
+        let first = SessionDiagnostic::from_category(
+            DiagnosticCategory::RecordingFinish,
+            "disk write failed",
+        );
+        let same = SessionDiagnostic::from_category(
+            DiagnosticCategory::RecordingFinish,
+            "disk write failed",
+        );
+        let other_category = SessionDiagnostic::from_category(
+            DiagnosticCategory::RecordingSubmit,
+            "disk write failed",
+        );
+        assert!(first.is_duplicate_of(&same));
+        assert!(!first.is_duplicate_of(&other_category));
     }
 
     #[test]
@@ -521,7 +625,7 @@ mod tests {
             "USB read failed: {}",
             "x".repeat(MAX_DIAGNOSTIC_DETAIL_BYTES * 2)
         );
-        let diagnostic = SessionDiagnostic::from_worker("camera_read", &detail);
+        let diagnostic = SessionDiagnostic::from_category(DiagnosticCategory::CameraRead, &detail);
         assert!(diagnostic.detail.len() <= MAX_DIAGNOSTIC_DETAIL_BYTES);
         assert!(diagnostic.copy_text().len() <= MAX_DIAGNOSTIC_DETAIL_BYTES);
         assert_eq!(diagnostic.copy_text().matches("USB read failed").count(), 1);

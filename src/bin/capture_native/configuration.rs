@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{configuration, recording_context, wire};
 
 use native_camera::{
@@ -173,7 +174,7 @@ pub(super) fn reconcile_configuration_submission_result(
             let Some(pending_request) = pending.pending() else {
                 publish_error(
                     bus,
-                    "configuration_orphan_completion",
+                    DiagnosticCategory::ConfigurationOrphanCompletion,
                     "native camera returned a configuration ticket with no request owner",
                 );
                 return Ok(());
@@ -187,7 +188,7 @@ pub(super) fn reconcile_configuration_submission_result(
             if !ticket_matches {
                 publish_error(
                     bus,
-                    "configuration_stale_completion",
+                    DiagnosticCategory::ConfigurationStaleCompletion,
                     "native camera returned a stale configuration ticket",
                 );
                 return Ok(());
@@ -195,7 +196,7 @@ pub(super) fn reconcile_configuration_submission_result(
             let Some(pending_request) = pending.take_pending() else {
                 publish_error(
                     bus,
-                    "configuration_orphan_completion",
+                    DiagnosticCategory::ConfigurationOrphanCompletion,
                     "native camera returned a configuration ticket with no request owner",
                 );
                 return Ok(());
@@ -233,7 +234,11 @@ pub(super) fn reconcile_configuration_submission_result(
             Ok(())
         }
         Err(error) => {
-            publish_error(bus, "configuration_submission", &error.to_string());
+            publish_error(
+                bus,
+                DiagnosticCategory::ConfigurationSubmission,
+                &error.to_string(),
+            );
             Ok(())
         }
     }

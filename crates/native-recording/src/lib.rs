@@ -97,6 +97,62 @@ pub enum NativeRecordingPhase {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeRecordingFailureKind {
+    Admission,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRecordingError {
+    kind: NativeRecordingFailureKind,
+    message: String,
+}
+
+impl NativeRecordingError {
+    fn admission(message: String) -> Self {
+        Self {
+            kind: NativeRecordingFailureKind::Admission,
+            message,
+        }
+    }
+
+    fn other(message: String) -> Self {
+        Self {
+            kind: NativeRecordingFailureKind::Other,
+            message,
+        }
+    }
+
+    pub fn kind(&self) -> NativeRecordingFailureKind {
+        self.kind
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for NativeRecordingError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NativeRecordingError {}
+
+impl std::ops::Deref for NativeRecordingError {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.message
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeRecordingFinalizationCleanup {
     pub flush_error: Option<String>,
@@ -211,6 +267,7 @@ enum RecordingLifecycle {
     Completed,
     Failed {
         origin: FailureOrigin,
+        kind: NativeRecordingFailureKind,
         message: String,
     },
 }
@@ -229,6 +286,13 @@ impl RecordingLifecycle {
     fn error(&self) -> Option<&str> {
         match self {
             Self::Failed { message, .. } => Some(message),
+            Self::Starting | Self::Recording | Self::Flushing | Self::Completed => None,
+        }
+    }
+
+    fn failure_kind(&self) -> Option<NativeRecordingFailureKind> {
+        match self {
+            Self::Failed { kind, .. } => Some(*kind),
             Self::Starting | Self::Recording | Self::Flushing | Self::Completed => None,
         }
     }
@@ -255,9 +319,13 @@ impl RecordingLifecycle {
         }
     }
 
-    fn fail(&mut self, origin: FailureOrigin, message: String) {
+    fn fail(&mut self, origin: FailureOrigin, kind: NativeRecordingFailureKind, message: String) {
         if !matches!(self, Self::Failed { .. }) {
-            *self = Self::Failed { origin, message };
+            *self = Self::Failed {
+                origin,
+                kind,
+                message,
+            };
         }
     }
 }
@@ -283,6 +351,7 @@ pub struct NativeRecordingStats {
     pub piezo_samples_written: u64,
     pub bytes_written: u64,
     pub error: Option<String>,
+    pub failure_kind: Option<NativeRecordingFailureKind>,
 }
 
 enum WriterItem {
@@ -326,15 +395,29 @@ impl SharedState {
         self.lifecycle.error()
     }
 
-    fn admit_batch(&mut self, batch: Arc<NativeBatch>) -> Result<(), String> {
-        if let Some(error) = self.error() {
-            return Err(error.to_owned());
+    fn failure(&self) -> Option<(NativeRecordingFailureKind, &str)> {
+        self.lifecycle.error().map(|error| {
+            (
+                self.lifecycle
+                    .failure_kind()
+                    .unwrap_or(NativeRecordingFailureKind::Other),
+                error,
+            )
+        })
+    }
+
+    fn admit_batch(&mut self, batch: Arc<NativeBatch>) -> Result<(), NativeRecordingError> {
+        if let Some((kind, error)) = self.failure() {
+            return Err(NativeRecordingError {
+                kind,
+                message: error.to_owned(),
+            });
         }
         if !self.lifecycle.is_recording() {
-            return Err(format!(
+            return Err(NativeRecordingError::other(format!(
                 "recording is not accepting batches: {:?}",
                 self.lifecycle.phase()
-            ));
+            )));
         }
         if batch.events.is_empty() && batch.triggers.is_empty() {
             return Ok(());
@@ -351,8 +434,12 @@ impl SharedState {
                 "native MCAP recording overflow: batch owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
                 self.queue_bytes, self.queue_capacity_bytes,
             );
-            self.lifecycle.fail(FailureOrigin::Writer, error.clone());
-            return Err(error);
+            self.lifecycle.fail(
+                FailureOrigin::Writer,
+                NativeRecordingFailureKind::Admission,
+                error.clone(),
+            );
+            return Err(NativeRecordingError::admission(error));
         }
         self.queue_bytes += batch_bytes;
         self.queue_capacity_bytes -= index_increase;
@@ -367,15 +454,18 @@ impl SharedState {
         Ok(())
     }
 
-    fn admit_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), String> {
-        if let Some(error) = self.error() {
-            return Err(error.to_owned());
+    fn admit_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), NativeRecordingError> {
+        if let Some((kind, error)) = self.failure() {
+            return Err(NativeRecordingError {
+                kind,
+                message: error.to_owned(),
+            });
         }
         if !self.lifecycle.is_recording() {
-            return Err(format!(
+            return Err(NativeRecordingError::other(format!(
                 "recording is not accepting batches: {:?}",
                 self.lifecycle.phase()
-            ));
+            )));
         }
         if batch.samples.is_empty() {
             return Ok(());
@@ -392,8 +482,12 @@ impl SharedState {
                 "native MCAP recording overflow: piezo batch owns {batch_bytes} bytes and needs {index_increase} additional index/finalization bytes with {} of {} queue bytes retained; admission rejected before the 32 MiB reservation budget",
                 self.queue_bytes, self.queue_capacity_bytes,
             );
-            self.lifecycle.fail(FailureOrigin::Writer, error.clone());
-            return Err(error);
+            self.lifecycle.fail(
+                FailureOrigin::Writer,
+                NativeRecordingFailureKind::Admission,
+                error.clone(),
+            );
+            return Err(NativeRecordingError::admission(error));
         }
         self.queue_bytes += batch_bytes;
         self.queue_capacity_bytes -= index_increase;
@@ -436,6 +530,7 @@ impl SharedState {
             piezo_samples_written: self.piezo_samples_written,
             bytes_written: self.bytes_written,
             error: self.error().map(str::to_owned),
+            failure_kind: self.lifecycle.failure_kind(),
         }
     }
 }
@@ -594,6 +689,14 @@ impl NativeRecorder {
         Self::start_with_notifications(path, device, configuration, 0, Arc::new(|| {}))
     }
 
+    pub fn start_classified(
+        path: &Path,
+        device: &NativeDeviceInfo,
+        configuration: Option<&NativeRecordingConfiguration>,
+    ) -> Result<Self, NativeRecordingError> {
+        Self::start_with_notifications_classified(path, device, configuration, 0, Arc::new(|| {}))
+    }
+
     pub fn start_with_notifications(
         path: &Path,
         device: &NativeDeviceInfo,
@@ -611,6 +714,23 @@ impl NativeRecorder {
         )
     }
 
+    pub fn start_with_notifications_classified(
+        path: &Path,
+        device: &NativeDeviceInfo,
+        configuration: Option<&NativeRecordingConfiguration>,
+        external_reserve_bytes: usize,
+        status_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Self, NativeRecordingError> {
+        Self::start_with_chunk_size_classified(
+            path,
+            device,
+            configuration,
+            external_reserve_bytes,
+            status_changed,
+            CHUNK_SIZE_BYTES,
+        )
+    }
+
     fn start_with_chunk_size(
         path: &Path,
         device: &NativeDeviceInfo,
@@ -619,12 +739,34 @@ impl NativeRecorder {
         status_changed: Arc<dyn Fn() + Send + Sync>,
         chunk_size_bytes: u64,
     ) -> Result<Self, String> {
+        Self::start_with_chunk_size_classified(
+            path,
+            device,
+            configuration,
+            external_reserve_bytes,
+            status_changed,
+            chunk_size_bytes,
+        )
+        .map_err(|error| error.message)
+    }
+
+    fn start_with_chunk_size_classified(
+        path: &Path,
+        device: &NativeDeviceInfo,
+        configuration: Option<&NativeRecordingConfiguration>,
+        external_reserve_bytes: usize,
+        status_changed: Arc<dyn Fn() + Send + Sync>,
+        chunk_size_bytes: u64,
+    ) -> Result<Self, NativeRecordingError> {
         if chunk_size_bytes == 0 || chunk_size_bytes > CHUNK_SIZE_BYTES {
-            return Err("native MCAP chunk size exceeds its writer reservation".into());
+            return Err(NativeRecordingError::other(
+                "native MCAP chunk size exceeds its writer reservation".into(),
+            ));
         }
         let index_budget = WriterIndexBudget::new(chunk_size_bytes);
-        let geometry = validate_device(device)?;
-        let validated_configuration = ValidatedRecordingConfiguration::from_public(configuration)?;
+        let geometry = validate_device(device).map_err(NativeRecordingError::other)?;
+        let validated_configuration = ValidatedRecordingConfiguration::from_public(configuration)
+            .map_err(NativeRecordingError::other)?;
         let empty_configuration = NativeRecordingConfiguration::default();
         let requested_configuration = configuration.unwrap_or(&empty_configuration);
         let input_configuration_bytes =
@@ -636,7 +778,9 @@ impl NativeRecorder {
             .saturating_add(MIN_ADMITTED_BATCH_BYTES)
             > MAX_NATIVE_RECORDING_BYTES
         {
-            return Err("recording metadata and writer/index/external reserves exceed the 32 MiB admission budget".into());
+            return Err(NativeRecordingError::admission(
+                "recording metadata and writer/index/external reserves exceed the 32 MiB admission budget".into(),
+            ));
         }
         let owned_device = device.clone();
         let owned_configuration = requested_configuration.clone();
@@ -648,9 +792,15 @@ impl NativeRecorder {
             .and_then(|value| value.checked_sub(index_budget.reserve_bytes()))
             .and_then(|value| value.checked_sub(external_reserve_bytes))
             .and_then(|value| value.checked_sub(configuration_bytes))
-            .ok_or_else(|| "recording configuration exceeds the 32 MiB budget".to_string())?;
+            .ok_or_else(|| {
+                NativeRecordingError::admission(
+                    "recording configuration exceeds the 32 MiB budget".to_string(),
+                )
+            })?;
         if queue_capacity_bytes < MIN_ADMITTED_BATCH_BYTES {
-            return Err("recording configuration leaves no room for a native batch".into());
+            return Err(NativeRecordingError::admission(
+                "recording configuration leaves no room for a native batch".into(),
+            ));
         }
         let pending = VecDeque::with_capacity(queue_capacity_bytes / MIN_ADMITTED_BATCH_BYTES);
         let queue_storage_bytes = pending
@@ -660,25 +810,29 @@ impl NativeRecorder {
             .checked_sub(queue_storage_bytes)
             .filter(|capacity| *capacity >= MIN_ADMITTED_BATCH_BYTES)
             .ok_or_else(|| {
-                "recording queue storage leaves no room for a native batch".to_string()
+                NativeRecordingError::admission(
+                    "recording queue storage leaves no room for a native batch".to_string(),
+                )
             })?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)
-            .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+            .map_err(|error| {
+                NativeRecordingError::other(format!("cannot create {}: {error}", path.display()))
+            })?;
         if let Err(error) = completion_marker::begin_after_exclusive_create(path) {
             drop(file);
-            return Err(failed_start_error(path, error));
+            return Err(NativeRecordingError::other(failed_start_error(path, error)));
         }
         let stats_file = match file.try_clone() {
             Ok(stats_file) => stats_file,
             Err(error) => {
                 drop(file);
-                return Err(failed_start_error(
+                return Err(NativeRecordingError::other(failed_start_error(
                     path,
                     format!("cannot inspect {} while recording: {error}", path.display()),
-                ));
+                )));
             }
         };
         let shared = Arc::new(SharedRecording {
@@ -723,10 +877,10 @@ impl NativeRecorder {
             }) {
             Ok(worker) => worker,
             Err(error) => {
-                return Err(failed_start_error(
+                return Err(NativeRecordingError::other(failed_start_error(
                     path,
                     format!("cannot start native MCAP writer: {error}"),
-                ));
+                )));
             }
         };
         match ready_receiver.recv() {
@@ -747,7 +901,9 @@ impl NativeRecorder {
                     Ok(Ok(_)) => error,
                     Err(_) => format!("{error}; native MCAP writer panicked during startup"),
                 };
-                Err(failed_start_error(path, combined))
+                Err(NativeRecordingError::other(failed_start_error(
+                    path, combined,
+                )))
             }
             Err(_) => {
                 let worker_error = match worker.join() {
@@ -755,12 +911,22 @@ impl NativeRecorder {
                     Ok(Ok(_)) => "native MCAP writer stopped during startup".to_string(),
                     Err(_) => "native MCAP writer panicked during startup".to_string(),
                 };
-                Err(failed_start_error(path, worker_error))
+                Err(NativeRecordingError::other(failed_start_error(
+                    path,
+                    worker_error,
+                )))
             }
         }
     }
 
     pub fn submit(&mut self, batch: Arc<NativeBatch>) -> Result<(), String> {
+        self.submit_classified(batch).map_err(|error| error.message)
+    }
+
+    pub fn submit_classified(
+        &mut self,
+        batch: Arc<NativeBatch>,
+    ) -> Result<(), NativeRecordingError> {
         let result = lock_shared(&self.shared).admit_batch(batch);
         self.shared.changed.notify_one();
         if result.is_err() {
@@ -770,6 +936,14 @@ impl NativeRecorder {
     }
 
     pub fn submit_piezo(&mut self, batch: Arc<PiezoBatch>) -> Result<(), String> {
+        self.submit_piezo_classified(batch)
+            .map_err(|error| error.message)
+    }
+
+    pub fn submit_piezo_classified(
+        &mut self,
+        batch: Arc<PiezoBatch>,
+    ) -> Result<(), NativeRecordingError> {
         let result = lock_shared(&self.shared).admit_piezo(batch);
         self.shared.changed.notify_one();
         if result.is_err() {
@@ -814,6 +988,7 @@ impl NativeRecorder {
             RecordingLifecycle::Failed {
                 origin: FailureOrigin::MarkedIncomplete,
                 message,
+                ..
             } => match worker_result {
                 Err(error @ NativeRecordingFinalizeError::FinalizationFailed { .. }) => Err(error),
                 _ => Err(NativeRecordingFinalizeError::Incomplete {
@@ -1890,9 +2065,11 @@ fn set_incomplete(shared: &Arc<SharedRecording>, error: String) -> String {
 
 fn set_failure_from(shared: &Arc<SharedRecording>, error: String, origin: FailureOrigin) -> String {
     let mut state = lock_shared(shared);
-    state
-        .lifecycle
-        .fail(origin, bounded_text(&error, MAX_TEXT_BYTES));
+    state.lifecycle.fail(
+        origin,
+        NativeRecordingFailureKind::Other,
+        bounded_text(&error, MAX_TEXT_BYTES),
+    );
     shared.changed.notify_all();
     let error = state
         .error()
@@ -2362,11 +2539,15 @@ mod tests {
         let failure = state.admit_batch(oversized).unwrap_err();
         assert!(failure.contains("overflow"), "{failure}");
         assert!(failure.contains("bytes"), "{failure}");
+        assert_eq!(failure.kind(), NativeRecordingFailureKind::Admission);
         assert_eq!(state.phase(), NativeRecordingPhase::Failed);
         assert!(state.snapshot().retained_bytes <= MAX_NATIVE_RECORDING_BYTES);
         drop(state);
         let finalization = recorder.finalize();
-        assert_eq!(finalization.result.unwrap_err().to_string(), failure);
+        assert_eq!(
+            finalization.result.unwrap_err().to_string(),
+            failure.to_string()
+        );
         assert_eq!(
             finalization.stats.events_written,
             MAX_NATIVE_BATCH_EVENTS as u64

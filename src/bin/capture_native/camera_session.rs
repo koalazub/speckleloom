@@ -1,8 +1,9 @@
 use std::sync::{Arc, Mutex};
 
+use crate::diagnostic_category::DiagnosticCategory;
 use native_camera::{
-    CameraCancelHandle, CameraModelId, CameraOpenError, NativeCamera, NativeSensorConfiguration,
-    open_camera, open_camera_with_configuration,
+    CameraCancelHandle, CameraModelId, CameraOpenError, CameraOpenErrorKind, NativeCamera,
+    NativeSensorConfiguration, open_camera, open_camera_with_configuration,
 };
 use native_stream_types::NativeDeviceInfo;
 
@@ -10,19 +11,30 @@ use native_stream_types::NativeDeviceInfo;
 pub(super) enum NativeWorkerFailure {
     CameraOpen(CameraOpenError),
     Categorized {
-        category: &'static str,
+        category: DiagnosticCategory,
         message: String,
     },
     Other(String),
 }
 
 impl NativeWorkerFailure {
-    pub(super) fn category(&self) -> &'static str {
+    pub(super) fn category(&self) -> DiagnosticCategory {
         match self {
-            Self::CameraOpen(error) => error.category(),
-            Self::Categorized { category, .. } => category,
-            Self::Other(_) => "native_worker",
+            Self::CameraOpen(error) => camera_open_category(error.kind()),
+            Self::Categorized { category, .. } => category.clone(),
+            Self::Other(_) => DiagnosticCategory::NativeWorker,
         }
+    }
+}
+
+fn camera_open_category(kind: CameraOpenErrorKind) -> DiagnosticCategory {
+    match kind {
+        CameraOpenErrorKind::Unavailable => DiagnosticCategory::CameraUnavailable,
+        CameraOpenErrorKind::Busy => DiagnosticCategory::CameraBusy,
+        CameraOpenErrorKind::PermissionDenied => DiagnosticCategory::CameraPermission,
+        CameraOpenErrorKind::Communication => DiagnosticCategory::CameraRead,
+        CameraOpenErrorKind::Unsupported => DiagnosticCategory::CameraUnsupported,
+        CameraOpenErrorKind::OpenFailure => DiagnosticCategory::CameraOpen,
     }
 }
 

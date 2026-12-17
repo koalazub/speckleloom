@@ -3,6 +3,11 @@ pub use capture_protocol_core::{CommandKind, Source, read_packet, wire};
 #[path = "capture_protocol/replay_wire.rs"]
 mod replay_wire;
 
+#[path = "diagnostic_category.rs"]
+pub mod diagnostic_category;
+
+pub use diagnostic_category::DiagnosticCategory;
+
 use capture_protocol_core::{
     CommonMessage, DeviceDescriptor, FramePacket, ProtocolError,
     configuration::{self, BiasField, DeviceSensorConfiguration, TransportOptions},
@@ -152,61 +157,40 @@ pub enum ControlMessage {
     ExportCancel { generation: u64, request_id: u64 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecodeCategory {
-    Control,
-    Command,
-    Configuration,
-    ReplayAnalysis,
-    Protocol,
-}
-
-impl DecodeCategory {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Control => "control",
-            Self::Command => "command",
-            Self::Configuration => "configuration",
-            Self::ReplayAnalysis => "replay_analysis",
-            Self::Protocol => "protocol",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeError {
-    pub category: &'static str,
+    pub category: DiagnosticCategory,
     pub message: String,
     pub fatal: bool,
 }
 
 impl DecodeError {
-    fn new(category: DecodeCategory, message: impl Into<String>, fatal: bool) -> Self {
+    fn new(category: DiagnosticCategory, message: impl Into<String>, fatal: bool) -> Self {
         Self {
-            category: category.label(),
+            category,
             message: message.into(),
             fatal,
         }
     }
 
     fn control(message: impl Into<String>) -> Self {
-        Self::new(DecodeCategory::Control, message, false)
+        Self::new(DiagnosticCategory::Control, message, false)
     }
 
     fn command(message: impl Into<String>) -> Self {
-        Self::new(DecodeCategory::Command, message, false)
+        Self::new(DiagnosticCategory::Command, message, false)
     }
 
     fn configuration(message: impl Into<String>) -> Self {
-        Self::new(DecodeCategory::Configuration, message, false)
+        Self::new(DiagnosticCategory::Configuration, message, false)
     }
 
     fn replay(message: impl Into<String>) -> Self {
-        Self::new(DecodeCategory::ReplayAnalysis, message, false)
+        Self::new(DiagnosticCategory::ReplayAnalysis, message, false)
     }
 
     fn protocol(message: impl Into<String>) -> Self {
-        Self::new(DecodeCategory::Protocol, message, true)
+        Self::new(DiagnosticCategory::Protocol, message, true)
     }
 }
 
@@ -366,7 +350,7 @@ pub enum WorkerMessage {
         pixels: Vec<u8>,
     },
     Error {
-        category: String,
+        category: DiagnosticCategory,
         message: String,
     },
     Finished {
@@ -628,7 +612,10 @@ impl From<CommonMessage> for WorkerMessage {
                 sensor_clock_us: frame.sensor_clock_us,
                 pixels: frame.pixels,
             },
-            CommonMessage::Error { category, message } => Self::Error { category, message },
+            CommonMessage::Error { category, message } => Self::Error {
+                category: DiagnosticCategory::from_wire(&category),
+                message,
+            },
             CommonMessage::Finished {
                 total_events,
                 elapsed_seconds,
@@ -657,11 +644,11 @@ impl From<CommonMessage> for WorkerMessage {
                 }
             }
             CommonMessage::Command(_) => Self::Error {
-                category: "control".to_owned(),
+                category: DiagnosticCategory::Control,
                 message: "worker received a command instead of a worker message".to_owned(),
             },
             other => Self::Error {
-                category: "control".to_owned(),
+                category: DiagnosticCategory::Control,
                 message: format!("unsupported worker payload {other:?}"),
             },
         }
@@ -1045,9 +1032,9 @@ pub fn session_ready_for(
         .map_err(|error| error.to_string())
 }
 
-pub fn session_error(category: &str, message: &str) -> Result<Vec<u8>, String> {
+pub fn session_error(category: DiagnosticCategory, message: &str) -> Result<Vec<u8>, String> {
     capture_protocol_core::encode_session_error(
-        category,
+        category.as_str(),
         &capture_protocol_core::bounded_text(message, 8192),
     )
     .map_err(|error| error.to_string())
@@ -1946,7 +1933,8 @@ mod tests {
     fn unsupported_control_payload_is_typed() {
         let packet = session_ready(None, 0).expect("ready packet");
         let error = decode_control(&packet).expect_err("control payload");
-        assert_eq!(error.category, "control");
+        assert_eq!(error.category, DiagnosticCategory::Control);
+        assert_eq!(error.category.as_str(), "control");
         assert!(error.message.contains("unsupported control payload"));
     }
 
@@ -2122,7 +2110,8 @@ mod tests {
             }
         );
 
-        let error = session_error("acquisition", &"x".repeat(9_000)).expect("error packet");
+        let error = session_error(DiagnosticCategory::Acquisition, &"x".repeat(9_000))
+            .expect("error packet");
         let CommonMessage::Error { category, message } =
             capture_protocol_core::decode_size_prefixed(&error, &mut 0).unwrap()
         else {

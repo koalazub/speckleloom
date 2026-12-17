@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::configuration;
 use native_stream_types::{NativeDeviceInfo, NativePreviewFrame};
 use sha2::{Digest, Sha256};
@@ -237,7 +238,7 @@ pub(super) enum OutputFailure {
         detail: String,
     },
     Report {
-        category: String,
+        category: DiagnosticCategory,
         message: String,
         reason: String,
     },
@@ -358,7 +359,7 @@ impl OutputBus {
 
     pub(super) fn publish_recording_failure(
         &self,
-        category: &str,
+        category: DiagnosticCategory,
         message: &str,
     ) -> Result<(), String> {
         let mut state = self
@@ -548,8 +549,8 @@ impl OutputBus {
     }
 }
 
-pub(super) fn error_packet(category: &str, message: &str) -> Result<Vec<u8>, String> {
-    capture_protocol_core::encode_session_error(category, message)
+pub(super) fn error_packet(category: DiagnosticCategory, message: &str) -> Result<Vec<u8>, String> {
+    capture_protocol_core::encode_session_error(category.as_str(), message)
         .map_err(|error| error.to_string())
 }
 
@@ -615,17 +616,17 @@ pub(super) fn sha256_hex(packet: &[u8]) -> String {
     value
 }
 
-fn latch_report_failure(bus: &OutputBus, category: &str, message: &str, reason: String) {
+fn latch_report_failure(bus: &OutputBus, category: DiagnosticCategory, message: &str, reason: String) {
     bus.fail_output(OutputFailure::Report {
-        category: category.to_owned(),
+        category,
         message: message.chars().take(512).collect(),
         reason,
     });
 }
 
-pub(super) fn publish_error(bus: &OutputBus, category: &str, message: &str) {
+pub(super) fn publish_error(bus: &OutputBus, category: DiagnosticCategory, message: &str) {
     let bounded = message.chars().take(512).collect::<String>();
-    match error_packet(category, &bounded).and_then(|packet| bus.publish_critical(packet)) {
+    match error_packet(category.clone(), &bounded).and_then(|packet| bus.publish_critical(packet)) {
         Ok(()) => bus.force_diagnostics(),
         Err(reason) => latch_report_failure(bus, category, &bounded, reason),
     }
@@ -649,7 +650,12 @@ pub(super) fn publish_configuration_state_or_report(
     if let Err(reason) =
         configuration_state_packet(state).and_then(|packet| bus.publish_critical(packet))
     {
-        latch_report_failure(bus, "configuration_state", message, reason);
+        latch_report_failure(
+            bus,
+            DiagnosticCategory::ConfigurationState,
+            message,
+            reason,
+        );
     }
 }
 
@@ -853,7 +859,7 @@ mod tests {
     fn publish_error_on_closed_output_latches_fail_closed_report() {
         let bus = OutputBus::default();
         bus.close();
-        publish_error(&bus, "recording_stop", "stop failed");
+        publish_error(&bus, DiagnosticCategory::RecordingStop, "stop failed");
         let failure = bus.output_failure().expect("typed output failure");
         match &failure {
             OutputFailure::Report {
@@ -861,7 +867,8 @@ mod tests {
                 message,
                 reason,
             } => {
-                assert_eq!(category, "recording_stop");
+                assert_eq!(category, &DiagnosticCategory::RecordingStop);
+                assert_eq!(category.as_str(), "recording_stop");
                 assert_eq!(message, "stop failed");
                 assert!(reason.contains("closed"), "{reason}");
             }
@@ -886,7 +893,7 @@ mod tests {
         for _ in 0..crate::OUTPUT_CONTROL_LIMIT {
             bus.publish_critical(vec![1]).unwrap();
         }
-        publish_error(&bus, "visualization", "rerun stopped");
+        publish_error(&bus, DiagnosticCategory::Visualization, "rerun stopped");
         let failure = bus.output_failure().expect("typed output failure");
         match &failure {
             OutputFailure::Report {
@@ -894,7 +901,7 @@ mod tests {
                 message,
                 reason,
             } => {
-                assert_eq!(category, "visualization");
+                assert_eq!(category, &DiagnosticCategory::Visualization);
                 assert_eq!(message, "rerun stopped");
                 assert!(reason.contains("queue is full"), "{reason}");
             }
@@ -907,7 +914,7 @@ mod tests {
                 .lifecycle,
             QueueLifecycle::Closed
         );
-        publish_error(&bus, "recording_stop", "later failure");
+        publish_error(&bus, DiagnosticCategory::RecordingStop, "later failure");
         assert_eq!(bus.output_failure(), Some(failure));
     }
 
@@ -917,7 +924,7 @@ mod tests {
         bus.fail_output(OutputFailure::Write {
             detail: "broken pipe".into(),
         });
-        publish_error(&bus, "recording_stop", "stop failed");
+        publish_error(&bus, DiagnosticCategory::RecordingStop, "stop failed");
         let failure = bus.output_failure().expect("typed output failure");
         assert_eq!(
             failure,

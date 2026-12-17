@@ -9,7 +9,7 @@ use super::{
     arguments::{ERROR_EXIT_CODE, WorkerMode, parse_arguments},
     output::OutputBus,
     preview::new_preview,
-    protocol::{self, PlaybackSelection, VisualizationSettings},
+    protocol::{self, DiagnosticCategory, PlaybackSelection, VisualizationSettings},
     synthetic::run_synthetic,
     transport::start_control_reader,
     worker::{Worker, WorkerInit},
@@ -38,7 +38,7 @@ fn emit_failure(
     output: &OutputBus,
     started: Instant,
     total_events: u64,
-    category: &str,
+    category: DiagnosticCategory,
     message: &str,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -94,7 +94,7 @@ fn fail_session(
     output_thread: JoinHandle<()>,
     started: Instant,
     total_events: u64,
-    category: &str,
+    category: DiagnosticCategory,
     message: &str,
 ) -> Result<(), String> {
     let emitted = emit_failure(output, started, total_events, category, message);
@@ -129,7 +129,14 @@ pub(super) fn run() -> Result<u8, String> {
         Ok(reader) => reader,
         Err(error) => {
             let message = format!("{error}");
-            fail_session(&output, output_thread, started, 0, "acquisition", &message)?;
+            fail_session(
+                &output,
+                output_thread,
+                started,
+                0,
+                DiagnosticCategory::Acquisition,
+                &message,
+            )?;
             eprintln!("{message}");
             return Ok(2);
         }
@@ -158,7 +165,14 @@ pub(super) fn run() -> Result<u8, String> {
                 Ok(range) => PlaybackSelection::Committed(range),
                 Err(error) => {
                     let message = format!("invalid playback range: {error}");
-                    fail_session(&output, output_thread, started, 0, "replay", &message)?;
+                    fail_session(
+                        &output,
+                        output_thread,
+                        started,
+                        0,
+                        DiagnosticCategory::Replay,
+                        &message,
+                    )?;
                     return Ok(ERROR_EXIT_CODE);
                 }
             }
@@ -170,7 +184,14 @@ pub(super) fn run() -> Result<u8, String> {
     let device = match decode_device(&info) {
         Ok(device) => device,
         Err(message) => {
-            fail_session(&output, output_thread, started, 0, "acquisition", &message)?;
+            fail_session(
+                &output,
+                output_thread,
+                started,
+                0,
+                DiagnosticCategory::Acquisition,
+                &message,
+            )?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
@@ -185,14 +206,28 @@ pub(super) fn run() -> Result<u8, String> {
         Ok(samples) => samples,
         Err(error) => {
             let message = format!("piezo replay scan failed: {error}");
-            fail_session(&output, output_thread, started, 0, "piezo", &message)?;
+            fail_session(
+                &output,
+                output_thread,
+                started,
+                0,
+                DiagnosticCategory::Piezo,
+                &message,
+            )?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
     let preview = match new_preview(&info, arguments.accumulation_ms) {
         Ok(preview) => preview,
         Err(message) => {
-            fail_session(&output, output_thread, started, 0, "preview", &message)?;
+            fail_session(
+                &output,
+                output_thread,
+                started,
+                0,
+                DiagnosticCategory::Preview,
+                &message,
+            )?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
@@ -218,7 +253,14 @@ pub(super) fn run() -> Result<u8, String> {
     }) {
         Ok(worker) => worker,
         Err(message) => {
-            fail_session(&output, output_thread, started, 0, "replay", &message)?;
+            fail_session(
+                &output,
+                output_thread,
+                started,
+                0,
+                DiagnosticCategory::Replay,
+                &message,
+            )?;
             return Ok(ERROR_EXIT_CODE);
         }
     };
@@ -234,7 +276,7 @@ pub(super) fn run() -> Result<u8, String> {
             output_thread,
             started,
             worker.total_events(),
-            "acquisition",
+            DiagnosticCategory::Acquisition,
             &message,
         )?;
         return Ok(ERROR_EXIT_CODE);
@@ -249,7 +291,7 @@ pub(super) fn run() -> Result<u8, String> {
             output_thread,
             started,
             worker.total_events(),
-            "replay",
+            DiagnosticCategory::Replay,
             &message,
         )?;
         return Ok(ERROR_EXIT_CODE);
@@ -264,7 +306,7 @@ pub(super) fn run() -> Result<u8, String> {
             output_thread,
             started,
             worker.total_events(),
-            "replay",
+            DiagnosticCategory::Replay,
             &message,
         )?;
         return Ok(ERROR_EXIT_CODE);
@@ -322,7 +364,7 @@ mod tests {
             output_thread,
             Instant::now(),
             0,
-            "replay",
+            DiagnosticCategory::Replay,
             "synthetic replay failure",
         )
         .expect_err("closed output must surface publish failure");

@@ -1,9 +1,13 @@
 use std::sync::{Arc, Mutex};
 
 use capture_protocol_core::wire;
-use native_recording::{NativeRecordingPhase, NativeRecordingStats};
+use native_recording::{
+    NativeRecordingError, NativeRecordingFailureKind, NativeRecordingPhase, NativeRecordingStats,
+};
 use native_stream_types::NativeBatch;
 use prophesee_events::raw_evt3::RawDerivationReport;
+
+use crate::diagnostic_category::DiagnosticCategory;
 
 use super::{
     output::{OutputBus, OutputFailure},
@@ -219,48 +223,42 @@ impl DerivedMcapPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DerivedMcapFailureKind {
-    Admission,
-    Other,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DerivedMcapFailure {
-    kind: DerivedMcapFailureKind,
+    kind: NativeRecordingFailureKind,
     message: String,
 }
 
 impl DerivedMcapFailure {
-    #[cfg(test)]
-    pub(super) fn admission(message: impl Into<String>) -> Self {
+    pub(super) fn new(kind: NativeRecordingFailureKind, message: impl Into<String>) -> Self {
         Self {
-            kind: DerivedMcapFailureKind::Admission,
+            kind,
             message: message.into(),
         }
     }
 
-    pub(super) fn from_native_error(message: String) -> Self {
-        let kind = if message.starts_with("native MCAP recording overflow:")
-            || message.starts_with("recording metadata and writer/index/external reserves exceed")
-        {
-            DerivedMcapFailureKind::Admission
-        } else {
-            DerivedMcapFailureKind::Other
-        };
-        Self { kind, message }
+    #[cfg(test)]
+    pub(super) fn admission(message: impl Into<String>) -> Self {
+        Self::new(NativeRecordingFailureKind::Admission, message)
     }
 
-    pub(super) fn for_start_error(native_error: &str, message: String) -> Self {
-        let kind = if native_error.starts_with("native MCAP recording overflow:")
-            || native_error
-                .starts_with("recording metadata and writer/index/external reserves exceed")
-        {
-            DerivedMcapFailureKind::Admission
-        } else {
-            DerivedMcapFailureKind::Other
-        };
-        Self { kind, message }
+    pub(super) fn other(message: impl Into<String>) -> Self {
+        Self::new(NativeRecordingFailureKind::Other, message)
+    }
+
+    pub(super) fn from_native_error(error: &NativeRecordingError, message: String) -> Self {
+        Self::new(error.kind(), message)
+    }
+
+    pub(super) fn from_native_snapshot(snapshot: &NativeRecordingStats) -> Self {
+        let kind = snapshot
+            .failure_kind
+            .unwrap_or(NativeRecordingFailureKind::Other);
+        let message = snapshot
+            .error
+            .clone()
+            .unwrap_or_else(|| "native MCAP writer failed".into());
+        Self::new(kind, message)
     }
 }
 
@@ -290,12 +288,7 @@ impl DerivedMcapStats {
         self.queue_bytes = snapshot.queue_bytes;
         self.high_water_bytes = self.high_water_bytes.max(snapshot.queue_high_water_bytes);
         if snapshot.phase == NativeRecordingPhase::Failed {
-            self.live_unavailable(DerivedMcapFailure::from_native_error(
-                snapshot
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "native MCAP writer failed".into()),
-            ));
+            self.live_unavailable(DerivedMcapFailure::from_native_snapshot(snapshot));
         }
     }
 
@@ -308,7 +301,7 @@ impl DerivedMcapStats {
                 | DerivedMcapPhase::Unavailable
         ) {
             self.live_failures = self.live_failures.saturating_add(1);
-            if failure.kind == DerivedMcapFailureKind::Admission {
+            if failure.kind == NativeRecordingFailureKind::Admission {
                 self.admission_failures = self.admission_failures.saturating_add(1);
             }
         }
@@ -551,14 +544,14 @@ impl RecordingFinish {
                 if let Some(error) = derived_error {
                     recording
                         .derived
-                        .live_unavailable(DerivedMcapFailure::from_native_error(error.clone()));
+                        .live_unavailable(DerivedMcapFailure::other(error.clone()));
                 }
             }
             Self::Finalized { derived_error } => {
                 match derived_error {
                     Some(error) => recording
                         .derived
-                        .live_unavailable(DerivedMcapFailure::from_native_error(error.clone())),
+                        .live_unavailable(DerivedMcapFailure::other(error.clone())),
                     None => {
                         recording.derived.phase = DerivedMcapPhase::Complete;
                         recording.derived.error = None;
@@ -579,7 +572,7 @@ impl RecordingFinish {
                 if let Some(error) = derived_error {
                     recording
                         .derived
-                        .live_unavailable(DerivedMcapFailure::from_native_error(error.clone()));
+                        .live_unavailable(DerivedMcapFailure::other(error.clone()));
                 }
                 recording.error = derived_error.clone();
             }
@@ -688,10 +681,14 @@ pub(super) fn update_recording_stats(
     }
 }
 
-pub(super) fn publish_recording_failure(bus: &OutputBus, category: &str, message: &str) {
-    if let Err(reason) = bus.publish_recording_failure(category, message) {
+pub(super) fn publish_recording_failure(
+    bus: &OutputBus,
+    category: DiagnosticCategory,
+    message: &str,
+) {
+    if let Err(reason) = bus.publish_recording_failure(category.clone(), message) {
         bus.fail_output(OutputFailure::Report {
-            category: category.to_owned(),
+            category,
             message: message.chars().take(512).collect(),
             reason,
         });

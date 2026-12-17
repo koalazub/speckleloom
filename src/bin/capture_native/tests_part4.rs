@@ -111,7 +111,7 @@ fn camera_wake_and_terminal_bridge_preserves_exact_mcap_payloads_and_failure() {
         let (terminal_error, terminal_category) = match &failure {
             Some(error) => {
                 let observed = router.route(Err(error.clone())).unwrap_err();
-                assert_eq!(observed.category, error.category());
+                assert_eq!(observed.category, crate::acquisition::acquisition_category(error));
                 assert_eq!(observed.message, format!("camera read failed: {error}"));
                 (Some(observed.message), Some(observed.category))
             }
@@ -125,7 +125,9 @@ fn camera_wake_and_terminal_bridge_preserves_exact_mcap_payloads_and_failure() {
         };
         assert_eq!(
             terminal_category,
-            failure.as_ref().map(NativeAcquisitionError::category)
+            failure
+                .as_ref()
+                .map(crate::acquisition::acquisition_category)
         );
         assert!(recording_runtime.is_requested());
         assert_eq!(stats.lock().unwrap().acquisition.total_events, 3);
@@ -472,7 +474,10 @@ fn pending_configuration_failure_publish_latches_visible_output_failure() {
             message,
             reason,
         }) => {
-            assert_eq!(category, "configuration_state");
+            assert_eq!(
+                category,
+                &crate::diagnostic_category::DiagnosticCategory::ConfigurationState
+            );
             assert!(message.contains("configuration submission"), "{message}");
             assert!(reason.contains("closed"), "{reason}");
         }

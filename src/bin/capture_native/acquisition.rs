@@ -9,6 +9,8 @@ use native_piezo::{PiezoPhase, PiezoReader};
 use native_preview::LatestSlot;
 use native_stream_types::{MAX_NATIVE_BATCH_EVENTS, NativeBatch, PiezoBatch};
 
+use crate::diagnostic_category::DiagnosticCategory;
+
 use super::{
     hot_pixel::HotPixelRuntime,
     native_rerun,
@@ -27,16 +29,29 @@ pub(super) enum CameraReadProgress {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct CameraReadFailure {
-    pub(super) category: &'static str,
+    pub(super) category: DiagnosticCategory,
     pub(super) message: String,
 }
 
 impl CameraReadFailure {
     fn decode(message: String) -> Self {
         Self {
-            category: "camera_decode",
+            category: DiagnosticCategory::CameraDecode,
             message,
         }
+    }
+}
+
+pub(super) fn acquisition_category(error: &NativeAcquisitionError) -> DiagnosticCategory {
+    match error {
+        NativeAcquisitionError::Driver { .. } | NativeAcquisitionError::TransportOverflow => {
+            DiagnosticCategory::CameraRead
+        }
+        NativeAcquisitionError::PacketExceedsDriverBuffer { .. }
+        | NativeAcquisitionError::PacketUnaligned { .. }
+        | NativeAcquisitionError::ConversionExceededBatchLimit
+        | NativeAcquisitionError::DecodedQueueOverflow { .. } => DiagnosticCategory::CameraDecode,
+        NativeAcquisitionError::Configuration(_) => DiagnosticCategory::CameraConfiguration,
     }
 }
 
@@ -66,7 +81,7 @@ impl CameraReadPipeline<'_> {
             }
             Err(error) => {
                 return Err(CameraReadFailure {
-                    category: error.category(),
+                    category: acquisition_category(&error),
                     message: format!("camera read failed: {error}"),
                 });
             }
@@ -189,7 +204,7 @@ fn route_recorded_native_batch(
     {
         recording.deactivate_request();
         if let Some(error) = recorder_queue.take_unreported_failure() {
-            publish_recording_failure(bus, "recording_overflow", &error);
+            publish_recording_failure(bus, DiagnosticCategory::RecordingOverflow, &error);
         }
     }
     if let Some(session) = session {
@@ -214,13 +229,13 @@ pub(super) fn drain_piezo(
         if let Some(epoch) = recording.active_raw_epoch() {
             if let Err(error) = recorder_queue.push_raw_piezo(epoch, Arc::clone(&batch)) {
                 recorder_queue.request_raw_fatal_failure(error.clone());
-                publish_recording_failure(bus, "piezo_spool", &error);
+                publish_recording_failure(bus, DiagnosticCategory::PiezoSpool, &error);
             }
         } else if recording.is_requested() && recorder_queue.push_piezo(Arc::clone(&batch)).is_err()
         {
             recording.deactivate_request();
             if let Some(error) = recorder_queue.take_unreported_failure() {
-                publish_recording_failure(bus, "recording_overflow", &error);
+                publish_recording_failure(bus, DiagnosticCategory::RecordingOverflow, &error);
             }
         }
         if let Some(session) = rerun {
@@ -235,7 +250,7 @@ pub(super) fn drain_piezo(
             }
             Err(error) => super::output::publish_error(
                 bus,
-                "piezo",
+                DiagnosticCategory::Piezo,
                 &format!("cannot encode piezo preview batch: {error}"),
             ),
         }

@@ -735,14 +735,22 @@ fn transport_summary_reports_the_explicit_budget_and_every_counter() {
 fn recording_failure_publish_error_latches_visible_output_failure() {
     let bus = OutputBus::default();
     bus.close();
-    publish_recording_failure(&bus, "recording_submit", "submission rejected");
+    publish_recording_failure(
+        &bus,
+        crate::diagnostic_category::DiagnosticCategory::RecordingSubmit,
+        "submission rejected",
+    );
     match bus.output_failure() {
         Some(OutputFailure::Report {
             category,
             message,
             reason,
         }) => {
-            assert_eq!(category, "recording_submit");
+            assert_eq!(
+                category,
+                crate::diagnostic_category::DiagnosticCategory::RecordingSubmit
+            );
+            assert_eq!(category.as_str(), "recording_submit");
             assert_eq!(message, "submission rejected");
             assert!(reason.contains("closed"), "{reason}");
         }
@@ -754,6 +762,10 @@ fn recording_failure_publish_error_latches_visible_output_failure() {
                 && error.contains("submission rejected"))
     );
     let first = bus.output_failure();
-    publish_recording_failure(&bus, "recording_finish", "later failure");
+    publish_recording_failure(
+        &bus,
+        crate::diagnostic_category::DiagnosticCategory::RecordingFinish,
+        "later failure",
+    );
     assert_eq!(bus.output_failure(), first);
 }

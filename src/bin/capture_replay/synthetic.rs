@@ -18,7 +18,8 @@ use super::{
     output::OutputBus,
     preview::PreviewRuntime,
     protocol::{
-        self, CommandKind, ControlMessage, DisplayConfigurationRequest, VisualizationSettings,
+        self, CommandKind, ControlMessage, DiagnosticCategory, DisplayConfigurationRequest,
+        VisualizationSettings,
     },
     rate_window::{EventRateWindow, representative_window_report},
     session::{join_output, session_generation},
@@ -120,7 +121,7 @@ pub(super) fn run_synthetic(arguments: &Arguments) -> Result<u8, String> {
     if fatal_error.is_none()
         && let Some(message) = failure_message.clone()
     {
-        match protocol::session_error("replay", &message) {
+        match protocol::session_error(DiagnosticCategory::Replay, &message) {
             Ok(packet) => {
                 if let Err(error) = session_output.send_control(packet) {
                     failure_message = Some(format!(
@@ -199,7 +200,6 @@ pub(super) struct SyntheticRecordingView {
     pub(super) events: u64,
     pub(super) triggers: u64,
     pub(super) queue_bytes: u64,
-    pub(super) finalized: bool,
     pub(super) error: Option<String>,
     pub(super) outcome: protocol::wire::RecordingOutcome,
 }
@@ -214,7 +214,6 @@ impl SyntheticRecording {
                 events: 0,
                 triggers: 0,
                 queue_bytes: 0,
-                finalized: false,
                 error: None,
                 outcome: protocol::wire::RecordingOutcome::Unknown,
             },
@@ -227,7 +226,6 @@ impl SyntheticRecording {
                     events: stats.events_written,
                     triggers: stats.triggers_written,
                     queue_bytes: stats.queue_bytes as u64,
-                    finalized: stats.phase == NativeRecordingPhase::Completed,
                     error: stats.error,
                     outcome: match stats.phase {
                         NativeRecordingPhase::Failed => {
@@ -244,7 +242,6 @@ impl SyntheticRecording {
                 events: receipt.events_written,
                 triggers: receipt.triggers_written,
                 queue_bytes: 0,
-                finalized: true,
                 error: None,
                 outcome: protocol::wire::RecordingOutcome::Completed,
             },
@@ -264,7 +261,6 @@ impl SyntheticRecording {
                 events: *events,
                 triggers: *triggers,
                 queue_bytes: 0,
-                finalized: false,
                 error: Some(error.clone()),
                 outcome: *outcome,
             },
@@ -380,7 +376,7 @@ impl SyntheticWorker {
                     }
                     ControlEvent::Message(ControlMessage::Replay(_)) => {
                         self.output.send_control(protocol::session_error(
-                            "replay_analysis",
+                            DiagnosticCategory::ReplayAnalysis,
                             "replay requests are unavailable for the synthetic source",
                         )?)?;
                     }
@@ -404,7 +400,10 @@ impl SyntheticWorker {
             }
             CommandKind::StartRecording => {
                 if matches!(self.recording, SyntheticRecording::Active { .. }) {
-                    self.send_error("recording", "a recording is already active")?;
+                    self.send_error(
+                        DiagnosticCategory::Recording,
+                        "a recording is already active",
+                    )?;
                     return Ok(());
                 }
                 let path = PathBuf::from(&command.path);
@@ -424,35 +423,35 @@ impl SyntheticWorker {
                         self.recording = SyntheticRecording::Failed {
                             path: Some(path),
                             outcome: protocol::wire::RecordingOutcome::Rejected,
-                            error: error.clone(),
+                            error: error.to_string(),
                             events: 0,
                             triggers: 0,
                             bytes: 0,
                         };
-                        self.send_error("recording", &error)?;
+                        self.send_error(DiagnosticCategory::Recording, &error)?;
                     }
                 }
             }
             CommandKind::StopRecording => {
                 if let Some(error) = self.finish_recording() {
-                    self.send_error("recording", &error)?;
+                    self.send_error(DiagnosticCategory::Recording, &error)?;
                 }
             }
             CommandKind::EnableRerun | CommandKind::DisableRerun => {
                 self.send_error(
-                    "visualization",
+                    DiagnosticCategory::Visualization,
                     "live Rerun streaming is unavailable for the native synthetic source",
                 )?;
             }
             CommandKind::StartHotPixelBaseline | CommandKind::StopHotPixelBaseline => {
                 self.send_error(
-                    "hot_pixel",
+                    DiagnosticCategory::HotPixel,
                     "hot-pixel baselines require a live camera source",
                 )?;
             }
             CommandKind::ReconnectPiezo => {
                 self.send_error(
-                    "piezo_reconnect",
+                    DiagnosticCategory::PiezoReconnect,
                     "piezo reconnect requires a live camera source",
                 )?;
             }
@@ -463,11 +462,17 @@ impl SyntheticWorker {
 
     fn handle_configuration(&mut self, request: DisplayConfigurationRequest) -> Result<(), String> {
         if request.session_generation != self.generation {
-            self.send_error("configuration", "configuration session generation is stale")?;
+            self.send_error(
+                DiagnosticCategory::Configuration,
+                "configuration session generation is stale",
+            )?;
             return Ok(());
         }
         if request.request_id <= self.last_configuration_request_id {
-            self.send_error("configuration", "configuration request id is stale")?;
+            self.send_error(
+                DiagnosticCategory::Configuration,
+                "configuration request id is stale",
+            )?;
             return Ok(());
         }
         self.last_configuration_request_id = request.request_id;
@@ -539,7 +544,7 @@ impl SyntheticWorker {
             | SyntheticRecording::Failed { .. } => None,
         };
         if let Some(error) = submission_error {
-            self.send_error("recording", &error)?;
+            self.send_error(DiagnosticCategory::Recording, &error)?;
         }
         let event_count = batch.events.len() as u64;
         let mut positive = 0u64;
@@ -620,7 +625,7 @@ impl SyntheticWorker {
             events_written: recording.events,
             triggers_written: recording.triggers,
             queue_bytes: recording.queue_bytes,
-            finalized: recording.finalized,
+            finalized: recording.phase == protocol::wire::RecordingPhase::Completed,
             error: recording.error.as_deref(),
             outcome: recording.outcome,
         };
@@ -649,7 +654,7 @@ impl SyntheticWorker {
             )?)
     }
 
-    fn send_error(&mut self, category: &str, message: &str) -> Result<(), String> {
+    fn send_error(&mut self, category: DiagnosticCategory, message: &str) -> Result<(), String> {
         self.output
             .send_control(protocol::session_error(category, message)?)
     }

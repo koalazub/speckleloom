@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{configuration, wire};
 use native_preview::{LatestSlot, NativePreview, PreviewFrameBuffer, RetainedBytes};
 use native_stream_types::{NativeBatch, SensorGeometry};
@@ -103,7 +104,7 @@ pub(super) fn fail_preview(
     input: &LatestSlot<PreviewInput>,
     stats: &Mutex<StreamStats>,
     bus: &OutputBus,
-    category: &str,
+    category: DiagnosticCategory,
     message: String,
 ) {
     stats
@@ -135,7 +136,7 @@ pub(super) fn preview_worker(
                 &input,
                 &stats,
                 &bus,
-                "preview_init",
+                DiagnosticCategory::PreviewInit,
                 format!("native preview could not initialize: {error}"),
             );
             return;
@@ -161,7 +162,13 @@ pub(super) fn preview_worker(
                 ) {
                     Ok(controller) => controller,
                     Err(error) => {
-                        fail_preview(&input, &stats, &bus, "preview_settings", error);
+                        fail_preview(
+                            &input,
+                            &stats,
+                            &bus,
+                            DiagnosticCategory::PreviewSettings,
+                            error,
+                        );
                         return;
                     }
                 };
@@ -170,7 +177,7 @@ pub(super) fn preview_worker(
                         &input,
                         &stats,
                         &bus,
-                        "preview_settings",
+                        DiagnosticCategory::PreviewSettings,
                         format!("native preview settings failed: {error}"),
                     );
                     return;
@@ -180,7 +187,7 @@ pub(super) fn preview_worker(
                         &input,
                         &stats,
                         &bus,
-                        "preview_settings",
+                        DiagnosticCategory::PreviewSettings,
                         format!("native preview reset failed: {error}"),
                     );
                     return;
@@ -195,7 +202,7 @@ pub(super) fn preview_worker(
                     &input,
                     &stats,
                     &bus,
-                    "preview_settings",
+                    DiagnosticCategory::PreviewSettings,
                     "native display policy was not initialized".into(),
                 );
                 return;
@@ -229,14 +236,20 @@ pub(super) fn preview_worker(
                         &input,
                         &stats,
                         &bus,
-                        "preview_settings",
+                        DiagnosticCategory::PreviewSettings,
                         "native display policy was not initialized".into(),
                     );
                     return;
                 };
                 if let Some(applied) = policy.observe(&batch, started) {
                     if let Err(error) = preview.set_accumulation_ms(applied.accumulation_ms) {
-                        fail_preview(&input, &stats, &bus, "preview_settings", error.to_string());
+                        fail_preview(
+                            &input,
+                            &stats,
+                            &bus,
+                            DiagnosticCategory::PreviewSettings,
+                            error.to_string(),
+                        );
                         return;
                     }
                     let mut status = stats
@@ -250,7 +263,7 @@ pub(super) fn preview_worker(
                         &input,
                         &stats,
                         &bus,
-                        "preview_update",
+                        DiagnosticCategory::PreviewUpdate,
                         format!("native preview update failed: {error}"),
                     );
                     return;
@@ -268,7 +281,7 @@ pub(super) fn preview_worker(
                         &input,
                         &stats,
                         &bus,
-                        "preview_frame",
+                        DiagnosticCategory::PreviewFrame,
                         format!("native preview frame failed: {error}"),
                     );
                     return;
@@ -278,7 +291,13 @@ pub(super) fn preview_worker(
             let packet = match frame_packet(frame, sequence) {
                 Ok(packet) => packet,
                 Err(error) => {
-                    fail_preview(&input, &stats, &bus, "preview_frame", error);
+                    fail_preview(
+                        &input,
+                        &stats,
+                        &bus,
+                        DiagnosticCategory::PreviewFrame,
+                        error,
+                    );
                     return;
                 }
             };

@@ -10,6 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::wire;
 use native_camera::{
     CameraModelId, NativeEvt3State, NativeRawAdmissionFailure, NativeRawAdmissionFailureKind,
@@ -741,7 +742,7 @@ pub(super) fn request_derived_recording_stop(
     if let Err(error) = queue.push_control(request) {
         publish_error(
             bus,
-            "recording_derived_stop",
+            DiagnosticCategory::RecordingDerivedStop,
             &format!(
                 "could not stop the derived event MCAP after raw evidence finalization: {error}"
             ),
@@ -800,7 +801,7 @@ pub(super) fn fail_raw_finalization_panic(
     };
     bus.force_diagnostics();
     if let Err(error) = queue.push_control(RecorderInput::Abort(message.clone())) {
-        publish_error(bus, "recording_raw_finalize", &error);
+        publish_error(bus, DiagnosticCategory::RecordingRawFinalize, &error);
     }
     Some(message)
 }

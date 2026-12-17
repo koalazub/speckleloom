@@ -1191,8 +1191,11 @@ fn pending_start_and_queue_overflow_abort_without_successful_finalization() {
         .take_unreported_failure()
         .expect("first overflow diagnostic is available");
     assert_eq!(first_failure, overflow);
-    bus.publish_recording_failure("recording_overflow", &first_failure)
-        .unwrap();
+    bus.publish_recording_failure(
+        crate::diagnostic_category::DiagnosticCategory::RecordingOverflow,
+        &first_failure,
+    )
+    .unwrap();
     assert!(queue.take_unreported_failure().is_none());
     assert!(
         queue
@@ -1351,8 +1354,11 @@ fn failed_start_rejects_batches_and_retry_with_a_saturated_output_queue() {
         .expect("reserved failure packet");
     assert_eq!(error.category(), Some("recording_start"));
     assert_eq!(error.message(), Some(failure.as_str()));
-    bus.publish_recording_failure("recording_submit", "duplicate failure")
-        .unwrap();
+    bus.publish_recording_failure(
+        crate::diagnostic_category::DiagnosticCategory::RecordingSubmit,
+        "duplicate failure",
+    )
+    .unwrap();
     assert_eq!(
         bus.state.lock().unwrap().critical.len(),
         OUTPUT_CONTROL_LIMIT

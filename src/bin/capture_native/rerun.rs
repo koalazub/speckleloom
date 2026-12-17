@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::diagnostic_category::DiagnosticCategory;
 use native_stream_types::SensorGeometry;
 use prophesee_events::signals::SignalConfig;
 
@@ -133,7 +134,7 @@ impl NativeRerunLifecycle {
                     error: Some(error.clone()),
                 };
                 update_visualization_snapshot(stats, bus, &failure);
-                publish_error(bus, "visualization", &error);
+                publish_error(bus, DiagnosticCategory::Visualization, &error);
             }
         }
     }
@@ -153,7 +154,7 @@ impl NativeRerunLifecycle {
                 self.reported_failure_generation = Some(snapshot.generation);
                 publish_error(
                     bus,
-                    "visualization",
+                    DiagnosticCategory::Visualization,
                     snapshot
                         .error
                         .as_deref()
@@ -172,7 +173,7 @@ impl NativeRerunLifecycle {
                     self.reported_failure_generation = Some(finished.generation);
                     publish_error(
                         bus,
-                        "visualization",
+                        DiagnosticCategory::Visualization,
                         finished
                             .error
                             .as_deref()
@@ -242,7 +243,7 @@ pub(super) fn handle_rerun_command(
         }
         _ => publish_error(
             bus,
-            "visualization",
+            DiagnosticCategory::Visualization,
             "unsupported Rerun command reached the Rerun handler",
         ),
     }

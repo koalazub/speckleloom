@@ -778,8 +778,10 @@ async fn mounted_camera_error_exposes_keyboard_details_and_retry(cx: &mut TestAp
         "could not open a supported event camera. Fixture detail {}",
         "USB lookup".repeat(80)
     );
-    let diagnostic =
-        super::session_diagnostics::SessionDiagnostic::from_worker("camera_unavailable", &detail);
+    let diagnostic = super::session_diagnostics::SessionDiagnostic::from_category(
+        super::session_diagnostics::DiagnosticCategory::CameraUnavailable,
+        &detail,
+    );
     let _control = supervisor.install_test_control_channel(Snapshot {
         phase: Phase::Error,
         source: Some(Source::Camera),
@@ -793,7 +795,14 @@ async fn mounted_camera_error_exposes_keyboard_details_and_retry(cx: &mut TestAp
             .title()
             .contains("No camera connected")
     );
-    assert_eq!(snapshot.session_errors[0].category, "camera_unavailable");
+    assert_eq!(
+        snapshot.session_errors[0].category,
+        super::session_diagnostics::DiagnosticCategory::CameraUnavailable
+    );
+    assert_eq!(
+        snapshot.session_errors[0].category.as_str(),
+        "camera_unavailable"
+    );
     assert!(
         snapshot.session_errors[0].detail.len()
             <= crate::session_diagnostics::MAX_DIAGNOSTIC_DETAIL_BYTES

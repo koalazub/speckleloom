@@ -4,6 +4,7 @@ use std::{
     time::Instant,
 };
 
+use crate::diagnostic_category::DiagnosticCategory;
 use capture_protocol_core::{configuration, wire};
 use native_camera::{NativeCamera, NativeCameraRead};
 use native_piezo::{PiezoBatch, PiezoReader};
@@ -108,7 +109,7 @@ fn stop_active_raw_with_flush(
             hot_pixel,
         };
         if let Err(error) = pipeline.route(Ok(NativeCameraRead::Recorded(recorded))) {
-            publish_error(bus, error.category, &error.message);
+            publish_error(bus, error.category.clone(), &error.message);
         }
     }
     recording.deactivate_request();
@@ -198,7 +199,7 @@ impl CommandContext<'_> {
                 } else {
                     self.recording.deactivate_request();
                     if let Err(error) = self.recorder_queue.push_control(RecorderInput::Stop) {
-                        publish_error(self.bus, "recording_stop", &error);
+                        publish_error(self.bus, DiagnosticCategory::RecordingStop, &error);
                     }
                 }
             }
@@ -266,13 +267,13 @@ impl CommandContext<'_> {
                 {
                     publish_error(
                         self.bus,
-                        "piezo_reconnect",
+                        DiagnosticCategory::PiezoReconnect,
                         "piezo reconnect is unavailable while recording is active or starting",
                     );
                     return Ok(CommandAction::Continue);
                 }
                 if let Err(error) = self.piezo_reader.try_shutdown() {
-                    publish_error(self.bus, "piezo_reconnect", &error);
+                    publish_error(self.bus, DiagnosticCategory::PiezoReconnect, &error);
                 }
                 let (next_reader, next_receiver) =
                     PiezoReader::start_with_wake(Arc::clone(self.wake));
@@ -293,7 +294,7 @@ impl CommandContext<'_> {
                 return Ok(CommandAction::BreakCommands);
             }
             WorkerCommand::Unsupported(message) => {
-                publish_error(self.bus, "unsupported_control", &message);
+                publish_error(self.bus, DiagnosticCategory::UnsupportedControl, &message);
             }
             WorkerCommand::Fatal(message) => {
                 self.status
@@ -312,14 +313,18 @@ impl CommandContext<'_> {
             WorkerCommand::Configure(request) => (false, request),
             WorkerCommand::Reconnect(request) => (true, request),
             _ => {
-                publish_error(self.bus, "control", "unexpected configuration command");
+                publish_error(
+                    self.bus,
+                    DiagnosticCategory::Control,
+                    "unexpected configuration command",
+                );
                 return Ok(CommandAction::Continue);
             }
         };
         let Some(previous) = self.configuration.state().cloned() else {
             publish_error(
                 self.bus,
-                "configuration_unavailable",
+                DiagnosticCategory::ConfigurationUnavailable,
                 "native camera controls are unavailable for this model",
             );
             return Ok(CommandAction::Continue);
@@ -327,7 +332,7 @@ impl CommandContext<'_> {
         if request.session_generation != previous.session_generation {
             publish_error(
                 self.bus,
-                "configuration_stale",
+                DiagnosticCategory::ConfigurationStale,
                 "configuration session generation is stale",
             );
             return Ok(CommandAction::Continue);
@@ -335,7 +340,7 @@ impl CommandContext<'_> {
         if request.request_id <= previous.request_id {
             publish_error(
                 self.bus,
-                "configuration_stale",
+                DiagnosticCategory::ConfigurationStale,
                 "configuration request ID is stale or duplicated",
             );
             return Ok(CommandAction::Continue);
@@ -502,7 +507,7 @@ impl CommandContext<'_> {
                 let failed =
                     native_configuration::failed_state(request, &previous, message.clone());
                 publish_configuration_state(self.bus, &failed)?;
-                publish_error(self.bus, category, &message);
+                publish_error(self.bus, category.clone(), &message);
                 self.status
                     .replace_failure(NativeWorkerFailure::Categorized { category, message });
                 return Ok(CommandAction::ExitCameraLoop);
@@ -559,7 +564,7 @@ impl CommandContext<'_> {
                 let Some(pending_request) = self.configuration.pending_sensor.take_pending() else {
                     publish_error(
                         self.bus,
-                        "configuration_submission",
+                        DiagnosticCategory::ConfigurationSubmission,
                         "registered configuration request was missing",
                     );
                     return Ok(CommandAction::Continue);
@@ -855,7 +860,7 @@ pub(super) fn run_camera(
                 Err(camera_error) => {
                     let category = camera_error.category;
                     status.replace_failure(NativeWorkerFailure::Categorized {
-                        category,
+                        category: category.clone(),
                         message: camera_error.message.clone(),
                     });
                     if let Err(reconciliation_error) =
@@ -962,7 +967,7 @@ pub(super) fn run_camera(
         };
         if let Some(error) = finished.error.as_ref() {
             status.record_failure(NativeWorkerFailure::Other(error.clone()));
-            publish_error(&bus, "visualization", error);
+            publish_error(&bus, DiagnosticCategory::Visualization, error);
         }
         update_visualization_snapshot(&stats, &bus, &finished);
     }

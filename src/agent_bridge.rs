@@ -3,7 +3,7 @@ mod service;
 mod state;
 
 pub(crate) use command_queue::BridgeCommandQueue;
-pub(crate) use service::{AgentBridge, socket_path_from_env};
+pub(crate) use service::{AgentBridge, BridgeWorkerFault, socket_path_from_env};
 
 use crate::capture_protocol::{
     HotPixelBaselineReport, HotPixelProfileState, configuration::Evk4DeviceCapabilities, wire,
@@ -1726,7 +1726,7 @@ fn bridge_recent_diagnostics(snapshot: &Snapshot) -> BridgeRecentDiagnostics {
             .session_errors
             .iter()
             .map(|diagnostic| BridgeSessionError {
-                category: diagnostic.category.clone(),
+                category: diagnostic.category.as_str().to_owned(),
                 kind: bridge_diagnostic_kind(diagnostic.kind),
                 severity: match diagnostic.severity() {
                     DiagnosticSeverity::Recoverable => BridgeDiagnosticSeverity::Recoverable,
@@ -1921,23 +1921,54 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    struct ThreadWaker(thread::Thread);
+    struct LatchWaker {
+        ready: std::sync::Mutex<bool>,
+        changed: std::sync::Condvar,
+    }
 
-    impl std::task::Wake for ThreadWaker {
+    impl LatchWaker {
+        fn new() -> Self {
+            Self {
+                ready: std::sync::Mutex::new(false),
+                changed: std::sync::Condvar::new(),
+            }
+        }
+
+        fn wake(&self) {
+            let mut ready = self
+                .ready
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *ready = true;
+            self.changed.notify_all();
+        }
+
+        fn wait(&self, timeout: Duration) -> bool {
+            let ready = self
+                .ready
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (ready, result) = self
+                .changed
+                .wait_timeout_while(ready, timeout, |ready| !*ready)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *ready || !result.timed_out()
+        }
+    }
+
+    impl std::task::Wake for LatchWaker {
         fn wake(self: Arc<Self>) {
-            self.0.unpark();
+            self.wake();
         }
 
         fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
+            self.wake();
         }
     }
 
     fn take_next_when_available(
         queue: &BridgeCommandQueue,
     ) -> Option<super::command_queue::BridgeQueuedCommand> {
-        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-        let mut context = Context::from_waker(&waker);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if queue.is_closed() {
@@ -1947,6 +1978,9 @@ mod tests {
             if let Some(queued) = queue.take_next() {
                 return Some(queued);
             }
+            let latch = Arc::new(LatchWaker::new());
+            let waker = Waker::from(Arc::clone(&latch));
+            let mut context = Context::from_waker(&waker);
             let mut wait = std::pin::pin!(queue.wait_since(generation));
             match wait.as_mut().poll(&mut context) {
                 Poll::Ready(()) => {}
@@ -1956,7 +1990,10 @@ mod tests {
                         !remaining.is_zero(),
                         "timed out waiting for a bridge command"
                     );
-                    thread::park_timeout(remaining);
+                    assert!(
+                        latch.wait(remaining),
+                        "timed out waiting for a bridge command"
+                    );
                 }
             }
         }
@@ -2052,10 +2089,12 @@ mod tests {
             phase: Phase::Running,
             diagnostics: Some(sample_diagnostics()),
             stderr: "stderr-tail".to_owned(),
-            session_errors: vec![crate::session_diagnostics::SessionDiagnostic::from_worker(
-                "recording_finish",
-                "disk write failed",
-            )],
+            session_errors: vec![
+                crate::session_diagnostics::SessionDiagnostic::from_category(
+                    crate::session_diagnostics::DiagnosticCategory::RecordingFinish,
+                    "disk write failed",
+                ),
+            ],
             piezo_frame: Some(Arc::new(PiezoSignalFrame {
                 sequence: 5,
                 window_start_us: 0,

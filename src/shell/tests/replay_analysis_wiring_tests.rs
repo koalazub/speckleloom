@@ -4,7 +4,7 @@ use super::{
 use crate::{
     capture_protocol::Source,
     process_supervisor::{Phase, Snapshot},
-    session_diagnostics::SessionDiagnostic,
+    session_diagnostics::{DiagnosticCategory, SessionDiagnostic},
 };
 use gpui::TestAppContext;
 use std::path::Path;
@@ -69,8 +69,10 @@ fn replay_launch_arguments_and_terminal_errors_follow_the_analysis_contract(
     );
     assert_eq!(replay_analysis_failure(Source::Camera, &failed), None);
 
-    let diagnostic =
-        SessionDiagnostic::from_worker("replay_worker", "MCAP decoder rejected the recording");
+    let diagnostic = SessionDiagnostic::from_category(
+        DiagnosticCategory::ReplayWorker,
+        "MCAP decoder rejected the recording",
+    );
     let typed_failure = Snapshot {
         phase: Phase::Error,
         message: "MCAP decoder rejected the recording".into(),

@@ -5,6 +5,8 @@ use std::{
     time::Instant,
 };
 
+use crate::diagnostic_category::DiagnosticCategory;
+
 use super::{
     backend_paths,
     camera_session::NativeWorkerFailure,
@@ -157,10 +159,10 @@ pub(super) fn main() -> ExitCode {
         .acquisition
         .total_events;
     let terminal_error = result.as_ref().err().map(ToString::to_string);
-    let terminal_category = result
-        .as_ref()
-        .err()
-        .map_or("native_worker", NativeWorkerFailure::category);
+    let terminal_category = result.as_ref().err().map_or(
+        DiagnosticCategory::NativeWorker,
+        NativeWorkerFailure::category,
+    );
     if let Some(error) = terminal_error.as_deref() {
         publish_error(&bus, terminal_category, error);
         eprintln!("{error}");

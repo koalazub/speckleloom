@@ -107,6 +107,7 @@ struct BridgePumpState {
     last_voice_status: Option<voice_commands::VoiceListenerStatus>,
     last_harvest_paint: Option<(u64, u64, u64)>,
     last_harvest_discovery: Option<camera_discovery::CameraDiscoveryState>,
+    last_bridge_fault: Option<agent_bridge::BridgeWorkerFault>,
 }
 
 fn classify_camera_connect_failure(
@@ -183,6 +184,17 @@ fn pump_bridge_tick(
         .unwrap_or_else(|poisoned| poisoned.into_inner().clone());
     if state.last_voice_status.as_ref() != Some(&voice_status) {
         state.last_voice_status = Some(voice_status);
+        changed = true;
+    }
+    let bridge_fault = this
+        .agent_bridge
+        .as_ref()
+        .and_then(agent_bridge::AgentBridge::worker_fault);
+    if state.last_bridge_fault != bridge_fault {
+        if let Some(fault) = bridge_fault.as_ref() {
+            this.status = format!("Agent bridge worker failed: {fault}");
+        }
+        state.last_bridge_fault = bridge_fault;
         changed = true;
     }
     let bench_state = this.supervisor.pump_bench_state();
@@ -2482,12 +2494,10 @@ impl CaptureWindow {
                 last_voice_status,
                 last_harvest_paint: None,
                 last_harvest_discovery: None,
+                last_bridge_fault: None,
             };
             let mut supervisor_open = true;
             loop {
-                if queue.is_closed() {
-                    break;
-                }
                 let generation = queue.generation();
                 let deadline =
                     match this.update(cx, |this, cx| pump_bridge_tick(this, &mut state, cx)) {

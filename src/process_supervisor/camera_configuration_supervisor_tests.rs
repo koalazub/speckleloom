@@ -2325,8 +2325,8 @@ fn supervisor_accepts_only_matching_fresh_generation_after_reopen() {
         configuration_state: Some(pending),
         pending_configuration_request: Some((78, 3)),
         pending_camera_reopen: true,
-        session_errors: vec![SessionDiagnostic::from_worker(
-            "camera_unavailable",
+        session_errors: vec![SessionDiagnostic::from_category(
+            crate::session_diagnostics::DiagnosticCategory::CameraUnavailable,
             "previous camera generation failed",
         )],
         stderr: "previous generation log".into(),

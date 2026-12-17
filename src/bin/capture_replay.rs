@@ -73,7 +73,6 @@ mod tests {
         assert_eq!(idle.phase, protocol::wire::RecordingPhase::Idle);
         assert!(idle.path.is_none());
         assert_eq!(idle.outcome, protocol::wire::RecordingOutcome::Unknown);
-        assert!(!idle.finalized);
         assert!(idle.error.is_none());
 
         let finalized = SyntheticRecording::Finalized {
@@ -92,7 +91,6 @@ mod tests {
             finalized.outcome,
             protocol::wire::RecordingOutcome::Completed
         );
-        assert!(finalized.finalized);
         assert_eq!((finalized.events, finalized.triggers), (6, 4));
         assert!(finalized.error.is_none());
 
@@ -110,7 +108,6 @@ mod tests {
             failed.outcome,
             protocol::wire::RecordingOutcome::FailedIncomplete
         );
-        assert!(!failed.finalized);
         assert_eq!(failed.error.as_deref(), Some("disk full"));
     }
 

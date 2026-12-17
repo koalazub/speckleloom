@@ -5,6 +5,9 @@ use prophesee_events::signals::SignalConfig;
 
 #[path = "../runtime_paths.rs"]
 mod backend_paths;
+#[allow(dead_code)]
+#[path = "../diagnostic_category.rs"]
+mod diagnostic_category;
 #[path = "../native_cleanup_owner.rs"]
 mod native_cleanup_owner;
 #[path = "../native_configuration.rs"]
