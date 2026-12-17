@@ -6,6 +6,7 @@ mod plan;
 mod rng;
 mod runner;
 mod scenarios;
+mod storage;
 mod trace;
 
 pub use clock::{ClockError, SimClock, SimDuration, SimTime, WakeAt};
@@ -31,6 +32,7 @@ pub use runner::{
     SimulationEvent, run_scenario, run_scenario_with_options,
 };
 pub use scenarios::Simulation;
+pub use storage::*;
 pub use trace::{
     BUILD_REVISION, BuildRevision, PROTOCOL_SCHEMA_VERSION, RequestRejection, ResponseRejection,
     TRACE_SCHEMA_VERSION, TraceArtifact, TraceBuffer, TraceError, TraceEventKind, TraceFooter,
