@@ -1,0 +1,945 @@
+use std::mem::size_of;
+use std::sync::Arc;
+use std::time::Duration;
+
+use capture_protocol_core::configuration::VisualizationSettings;
+use capture_protocol_core::wire;
+use native_stream_types::SensorGeometry;
+
+use crate::category::FailureCategory;
+use crate::config::validate_visualization_settings;
+use crate::display_policy::{AppliedDisplay, AutomaticDisplayController};
+use crate::ports::CapturedBatch;
+use crate::time::MonoTime;
+
+pub const MAX_ACCUMULATION_MS: u32 = 10_000;
+pub const PREVIEW_SLOT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewSettings {
+    pub accumulation_ms: u32,
+    pub target_fps: u16,
+    pub paused: bool,
+    pub generation: u64,
+    pub display_mode: wire::DisplayMode,
+    pub display_preset: wire::DisplayPreset,
+}
+
+impl Default for PreviewSettings {
+    fn default() -> Self {
+        Self {
+            accumulation_ms: 50,
+            target_fps: 120,
+            paused: false,
+            generation: 0,
+            display_mode: wire::DisplayMode::Manual,
+            display_preset: wire::DisplayPreset::Balanced,
+        }
+    }
+}
+
+impl PreviewSettings {
+    pub fn visualization(&self) -> VisualizationSettings {
+        VisualizationSettings {
+            accumulation_ms: self.accumulation_ms,
+            target_fps: self.target_fps,
+            display_mode: self.display_mode,
+            display_preset: self.display_preset,
+            sampling_policy: wire::VisualizationSamplingPolicy::ReplaceLatest,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), PreviewFailure> {
+        validate_visualization_settings(&self.visualization())
+            .map_err(|error| PreviewFailure::new(PreviewFailureKind::Settings, error.to_string()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewFailureKind {
+    Init,
+    Settings,
+    Update,
+    Frame,
+    Slot,
+    Protocol,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewFailure {
+    pub kind: PreviewFailureKind,
+    pub message: String,
+}
+
+impl PreviewFailure {
+    pub fn new(kind: PreviewFailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn category(&self) -> FailureCategory {
+        match self.kind {
+            PreviewFailureKind::Init => FailureCategory::PreviewInit,
+            PreviewFailureKind::Settings | PreviewFailureKind::Slot => {
+                FailureCategory::PreviewSettings
+            }
+            PreviewFailureKind::Update => FailureCategory::PreviewUpdate,
+            PreviewFailureKind::Frame | PreviewFailureKind::Protocol => {
+                FailureCategory::PreviewFrame
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for PreviewFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PreviewFailure {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewLifecycleState {
+    Idle,
+    Live,
+    Paused,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewState {
+    Idle {
+        settings: PreviewSettings,
+    },
+    Live {
+        settings: PreviewSettings,
+    },
+    Paused {
+        settings: PreviewSettings,
+    },
+    Failed {
+        generation: u64,
+        failure: PreviewFailure,
+    },
+}
+
+impl PreviewState {
+    pub fn lifecycle(&self) -> PreviewLifecycleState {
+        match self {
+            Self::Idle { .. } => PreviewLifecycleState::Idle,
+            Self::Live { .. } => PreviewLifecycleState::Live,
+            Self::Paused { .. } => PreviewLifecycleState::Paused,
+            Self::Failed { .. } => PreviewLifecycleState::Failed,
+        }
+    }
+
+    pub fn settings(&self) -> Option<&PreviewSettings> {
+        match self {
+            Self::Idle { settings } | Self::Live { settings } | Self::Paused { settings } => {
+                Some(settings)
+            }
+            Self::Failed { .. } => None,
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused { .. })
+    }
+}
+
+pub fn preview_transition_legal(from: PreviewLifecycleState, to: PreviewLifecycleState) -> bool {
+    matches!(
+        (from, to),
+        (
+            PreviewLifecycleState::Idle,
+            PreviewLifecycleState::Idle | PreviewLifecycleState::Live | PreviewLifecycleState::Paused | PreviewLifecycleState::Failed
+        ) | (
+            PreviewLifecycleState::Live,
+            PreviewLifecycleState::Live
+                | PreviewLifecycleState::Paused
+                | PreviewLifecycleState::Idle
+                | PreviewLifecycleState::Failed
+        ) | (
+            PreviewLifecycleState::Paused,
+            PreviewLifecycleState::Paused
+                | PreviewLifecycleState::Live
+                | PreviewLifecycleState::Idle
+                | PreviewLifecycleState::Failed
+        ) | (
+            PreviewLifecycleState::Failed,
+            PreviewLifecycleState::Live | PreviewLifecycleState::Idle
+        )
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotCounters {
+    pub publications: u64,
+    pub replacements: u64,
+    pub takes: u64,
+    pub rejected: u64,
+    pub pending_bytes: usize,
+    pub pending_items: usize,
+    pub closed: bool,
+}
+
+pub trait RetainedBytes {
+    fn retained_bytes(&self) -> usize;
+}
+
+impl RetainedBytes for CapturedBatch {
+    fn retained_bytes(&self) -> usize {
+        CapturedBatch::retained_bytes(self)
+    }
+}
+
+impl<T: RetainedBytes + ?Sized> RetainedBytes for Arc<T> {
+    fn retained_bytes(&self) -> usize {
+        self.as_ref().retained_bytes()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewInput {
+    pub batch: Option<Arc<CapturedBatch>>,
+    pub settings: PreviewSettings,
+}
+
+impl RetainedBytes for PreviewInput {
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>().saturating_add(
+            self.batch
+                .as_ref()
+                .map_or(0, |batch| batch.retained_bytes()),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotError {
+    Closed,
+    ItemTooLarge { bytes: usize, limit: usize },
+}
+
+pub struct ReplaceLatestSlot<T: RetainedBytes> {
+    pending: Option<T>,
+    max_bytes: usize,
+    publications: u64,
+    replacements: u64,
+    takes: u64,
+    rejected: u64,
+    pending_bytes: usize,
+    closed: bool,
+}
+
+impl<T: RetainedBytes> ReplaceLatestSlot<T> {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            pending: None,
+            max_bytes,
+            publications: 0,
+            replacements: 0,
+            takes: 0,
+            rejected: 0,
+            pending_bytes: 0,
+            closed: false,
+        }
+    }
+
+    pub fn publish(&mut self, item: T) -> Result<Option<T>, SlotError> {
+        if self.closed {
+            self.rejected = self.rejected.saturating_add(1);
+            return Err(SlotError::Closed);
+        }
+        let bytes = item.retained_bytes();
+        if bytes > self.max_bytes {
+            self.rejected = self.rejected.saturating_add(1);
+            return Err(SlotError::ItemTooLarge {
+                bytes,
+                limit: self.max_bytes,
+            });
+        }
+        let replaced = self.pending.replace(item);
+        self.pending_bytes = bytes;
+        self.publications = self.publications.saturating_add(1);
+        if replaced.is_some() {
+            self.replacements = self.replacements.saturating_add(1);
+        }
+        Ok(replaced)
+    }
+
+    pub fn peek(&self) -> Option<&T> {
+        self.pending.as_ref()
+    }
+
+    pub fn take(&mut self) -> Option<T> {
+        let item = self.pending.take();
+        if item.is_some() {
+            self.pending_bytes = 0;
+            self.takes = self.takes.saturating_add(1);
+        }
+        item
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn counters(&self) -> SlotCounters {
+        SlotCounters {
+            publications: self.publications,
+            replacements: self.replacements,
+            takes: self.takes,
+            rejected: self.rejected,
+            pending_bytes: self.pending_bytes,
+            pending_items: usize::from(self.pending.is_some()),
+            closed: self.closed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayCadenceCore {
+    interval_ns: u64,
+    next_frame_ns: u64,
+    previous_publication_ns: Option<u64>,
+}
+
+impl DisplayCadenceCore {
+    pub fn new(target_fps: u16, now: MonoTime) -> Self {
+        let interval_ns = interval_nanoseconds(target_fps);
+        Self {
+            interval_ns,
+            next_frame_ns: now.nanoseconds(),
+            previous_publication_ns: None,
+        }
+    }
+
+    fn set_interval(&mut self, target_fps: u16, now: MonoTime) {
+        self.interval_ns = interval_nanoseconds(target_fps);
+        self.next_frame_ns = match self.previous_publication_ns {
+            Some(previous) => previous.saturating_add(self.interval_ns),
+            None => now.nanoseconds(),
+        };
+    }
+
+    pub fn set_target_fps(&mut self, target_fps: u16, now: MonoTime) {
+        self.set_interval(target_fps, now);
+    }
+
+    pub fn clear_publication(&mut self, now: MonoTime) {
+        self.previous_publication_ns = None;
+        self.next_frame_ns = now.nanoseconds();
+    }
+
+    pub fn deadline(&self) -> MonoTime {
+        MonoTime::from_nanoseconds(self.next_frame_ns)
+    }
+
+    pub fn interval(&self) -> Duration {
+        Duration::from_nanos(self.interval_ns)
+    }
+
+    pub fn is_due(&self, now: MonoTime) -> bool {
+        now.nanoseconds() >= self.next_frame_ns
+    }
+
+    pub fn published(&mut self, now: MonoTime) -> f64 {
+        let fps = self
+            .previous_publication_ns
+            .and_then(|previous| now.nanoseconds().checked_sub(previous))
+            .filter(|nanos| *nanos > 0)
+            .map_or(0.0, |nanos| 1_000_000_000.0 / nanos as f64);
+        self.previous_publication_ns = Some(now.nanoseconds());
+        self.next_frame_ns = now.nanoseconds().saturating_add(self.interval_ns);
+        fps
+    }
+}
+
+fn interval_nanoseconds(target_fps: u16) -> u64 {
+    let fps = f64::from(target_fps.max(1));
+    let nanos = (1_000_000_000.0 / fps).round();
+    if nanos.is_finite() && nanos >= 0.0 && nanos <= u64::MAX as f64 {
+        nanos as u64
+    } else {
+        u64::MAX
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviewStats {
+    pub sequence: u64,
+    pub accumulation_ms: u32,
+    pub fps: f64,
+    pub paused: bool,
+    pub skipped_batches: u64,
+    pub processing_ms: f64,
+    pub applied_generation: u64,
+    pub applied_settings: Option<VisualizationSettings>,
+    pub display_policy: Option<AppliedDisplay>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameImage {
+    pub width: u32,
+    pub height: u32,
+    pub sensor_width: u32,
+    pub sensor_height: u32,
+    pub sensor_clock_us: u64,
+    pub pixels: Vec<u8>,
+}
+
+pub trait PreviewRenderer {
+    fn configure(
+        &mut self,
+        geometry: SensorGeometry,
+        accumulation_ms: u32,
+    ) -> Result<(), PreviewFailure>;
+
+    fn reset(&mut self) -> Result<(), PreviewFailure>;
+
+    fn update(&mut self, batch: &CapturedBatch, now: MonoTime) -> Result<(), PreviewFailure>;
+
+    fn render(&mut self, sequence: u64, sensor_clock_us: u64)
+    -> Result<FrameImage, PreviewFailure>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FramePacketInfo {
+    pub sequence: u64,
+    pub width: u32,
+    pub height: u32,
+    pub sensor_width: u32,
+    pub sensor_height: u32,
+    pub sensor_clock_us: u64,
+    pub pixel_bytes: usize,
+    pub interval_ns: u64,
+    pub immediate: bool,
+    pub skipped_batches: u64,
+    pub processing_ms: f64,
+    pub display_adjustment: Option<capture_protocol_core::DisplayAdjustmentReport>,
+}
+
+#[derive(Debug)]
+pub struct RenderedPreviewFrame {
+    pub packet: Vec<u8>,
+    pub info: FramePacketInfo,
+}
+
+#[derive(Debug)]
+pub enum PreviewWorkerOutput {
+    Idle,
+    SettingsApplied {
+        generation: u64,
+        paused: bool,
+        clear_frame: bool,
+        force_diagnostics: bool,
+        wake_session: bool,
+    },
+    BatchApplied {
+        applied_generation: u64,
+        processing_ms: f64,
+        skipped_batches: u64,
+    },
+    Frame(Box<RenderedPreviewFrame>),
+    Failed(PreviewFailure),
+}
+
+pub struct PreviewPipeline<R: PreviewRenderer> {
+    geometry: SensorGeometry,
+    state: PreviewState,
+    next_generation: u64,
+    stats: PreviewStats,
+    cadence: DisplayCadenceCore,
+    renderer: R,
+    display_controller: Option<AutomaticDisplayController>,
+    worker_generation: Option<u64>,
+    dirty: bool,
+    processing: Duration,
+    last_sensor_clock_us: u64,
+    slot: ReplaceLatestSlot<PreviewInput>,
+    pending_failure: Option<PreviewFailure>,
+}
+
+impl<R: PreviewRenderer> PreviewPipeline<R> {
+    pub fn new(
+        geometry: SensorGeometry,
+        settings: PreviewSettings,
+        renderer: R,
+        now: MonoTime,
+    ) -> Result<Self, PreviewFailure> {
+        settings.validate()?;
+        let state = if settings.paused {
+            PreviewState::Paused {
+                settings: settings.clone(),
+            }
+        } else {
+            PreviewState::Live {
+                settings: settings.clone(),
+            }
+        };
+        let mut cadence = DisplayCadenceCore::new(settings.target_fps, now);
+        if settings.paused {
+            cadence.clear_publication(now);
+        }
+        let stats = PreviewStats {
+            accumulation_ms: settings.accumulation_ms,
+            paused: settings.paused,
+            applied_generation: settings.generation,
+            applied_settings: Some(settings.visualization()),
+            ..PreviewStats::default()
+        };
+        Ok(Self {
+            geometry,
+            state,
+            next_generation: settings.generation,
+            stats,
+            cadence,
+            renderer,
+            display_controller: None,
+            worker_generation: None,
+            dirty: false,
+            processing: Duration::ZERO,
+            last_sensor_clock_us: 0,
+            slot: ReplaceLatestSlot::new(PREVIEW_SLOT_BYTES_LIMIT),
+            pending_failure: None,
+        })
+    }
+
+    pub fn geometry(&self) -> SensorGeometry {
+        self.geometry
+    }
+
+    pub fn state(&self) -> &PreviewState {
+        &self.state
+    }
+
+    pub fn stats(&self) -> &PreviewStats {
+        &self.stats
+    }
+
+    pub fn slot(&self) -> &ReplaceLatestSlot<PreviewInput> {
+        &self.slot
+    }
+
+    pub fn slot_mut(&mut self) -> &mut ReplaceLatestSlot<PreviewInput> {
+        &mut self.slot
+    }
+
+    pub fn renderer_mut(&mut self) -> &mut R {
+        &mut self.renderer
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state.is_paused()
+    }
+
+    pub fn current_settings(&self) -> Option<&PreviewSettings> {
+        self.state.settings()
+    }
+
+    pub fn has_worker_work(&self) -> bool {
+        self.slot.has_pending() || self.pending_failure.is_some()
+    }
+
+    pub fn worker_deadline(&self) -> Option<MonoTime> {
+        if self.dirty && !self.state.is_paused() && self.pending_failure.is_none() {
+            Some(self.cadence.deadline())
+        } else {
+            None
+        }
+    }
+
+    pub fn update_settings(
+        &mut self,
+        settings: PreviewSettings,
+        now: MonoTime,
+    ) -> Result<PreviewWorkerOutput, PreviewFailure> {
+        settings.validate()?;
+        let previous = self.state.lifecycle();
+        let next = if settings.paused {
+            PreviewLifecycleState::Paused
+        } else {
+            PreviewLifecycleState::Live
+        };
+        if !preview_transition_legal(previous, next) {
+            let failure = PreviewFailure::new(
+                PreviewFailureKind::Settings,
+                format!(
+                    "invalid preview transition from {:?} to {:?}",
+                    previous, next
+                ),
+            );
+            self.fail(failure.clone());
+            return Ok(PreviewWorkerOutput::Failed(failure));
+        }
+        let changed_generation = settings.generation != self.worker_generation;
+        self.next_generation = self.next_generation.max(settings.generation);
+        self.state = if settings.paused {
+            PreviewState::Paused {
+                settings: settings.clone(),
+            }
+        } else {
+            PreviewState::Live {
+                settings: settings.clone(),
+            }
+        };
+        if changed_generation {
+            self.cadence.set_target_fps(settings.target_fps, now);
+            self.dirty = false;
+        }
+        if settings.paused {
+            self.dirty = false;
+            self.cadence.clear_publication(now);
+        }
+        self.stats.paused = settings.paused;
+        self.stats.applied_generation = settings.generation;
+        self.stats.applied_settings = Some(settings.visualization());
+        self.stats.error = None;
+        Ok(PreviewWorkerOutput::SettingsApplied {
+            generation: settings.generation,
+            paused: settings.paused,
+            clear_frame: settings.paused,
+            force_diagnostics: changed_generation,
+            wake_session: changed_generation,
+        })
+    }
+
+    pub fn submit_batch(&mut self, batch: Arc<CapturedBatch>, now: MonoTime) -> PreviewSubmitOutcome {
+        let Some(settings) = self.state.settings().cloned() else {
+            return PreviewSubmitOutcome::SkippedFailed;
+        };
+        if settings.paused {
+            return PreviewSubmitOutcome::SkippedPaused;
+        }
+        let input = PreviewInput {
+            batch: Some(batch),
+            settings,
+        };
+        match self.slot.publish(input) {
+            Ok(Some(replaced)) if replaced.batch.is_some() => {
+                self.stats.skipped_batches = self.stats.skipped_batches.saturating_add(1);
+                PreviewSubmitOutcome::Replaced
+            }
+            Ok(_) => PreviewSubmitOutcome::Published,
+            Err(SlotError::Closed) => PreviewSubmitOutcome::SkippedFailed,
+            Err(SlotError::ItemTooLarge { .. }) => {
+                let failure = PreviewFailure::new(
+                    PreviewFailureKind::Slot,
+                    "preview input exceeded the replace-latest byte bound",
+                );
+                self.fail(failure);
+                PreviewSubmitOutcome::Rejected
+            }
+        }
+    }
+
+    pub fn submit_settings(
+        &mut self,
+        settings: PreviewSettings,
+        now: MonoTime,
+    ) -> Result<PreviewSubmitOutcome, PreviewFailure> {
+        settings.validate()?;
+        let input = PreviewInput {
+            batch: None,
+            settings: settings.clone(),
+        };
+        match self.slot.publish(input) {
+            Ok(_) => {
+                self.stats.paused = settings.paused;
+                self.stats.applied_generation = settings.generation;
+                self.stats.applied_settings = Some(settings.visualization());
+                let _ = now;
+                Ok(PreviewSubmitOutcome::Published)
+            }
+            Err(SlotError::Closed) => Ok(PreviewSubmitOutcome::SkippedFailed),
+            Err(SlotError::ItemTooLarge { .. }) => {
+                let failure = PreviewFailure::new(
+                    PreviewFailureKind::Slot,
+                    "preview settings exceeded the replace-latest byte bound",
+                );
+                self.fail(failure.clone());
+                Err(failure)
+            }
+        }
+    }
+
+    pub fn worker_step(&mut self, now: MonoTime) -> PreviewWorkerOutput {
+        if let Some(failure) = self.pending_failure.take() {
+            return PreviewWorkerOutput::Failed(failure);
+        }
+        if let Some(work) = self.slot.take() {
+            let changed = Some(work.settings.generation) != self.worker_generation;
+            if changed {
+                let controller = match AutomaticDisplayController::new(work.settings.visualization())
+                {
+                    Ok(controller) => controller,
+                    Err(error) => {
+                        let failure = PreviewFailure::new(PreviewFailureKind::Settings, error);
+                        return self.fail_and_return(failure);
+                    }
+                };
+                if let Err(failure) = self
+                    .renderer
+                    .configure(self.geometry, work.settings.accumulation_ms)
+                {
+                    return self.fail_and_return(failure);
+                }
+                if let Err(failure) = self.renderer.reset() {
+                    return self.fail_and_return(failure);
+                }
+                let applied = controller.applied();
+                if let Err(failure) = self
+                    .renderer
+                    .configure(self.geometry, applied.accumulation_ms)
+                {
+                    return self.fail_and_return(failure);
+                }
+                self.dirty = false;
+                self.worker_generation = Some(work.settings.generation);
+                self.display_controller = Some(controller);
+                self.cadence
+                    .set_target_fps(work.settings.target_fps, now);
+                self.stats.accumulation_ms = applied.accumulation_ms;
+                self.stats.display_policy = Some(applied);
+                if work.settings.paused {
+                    self.cadence.clear_publication(now);
+                }
+                let _ = self.update_settings(work.settings.clone(), now);
+            }
+            let paused = work.settings.paused;
+            if paused {
+                return PreviewWorkerOutput::SettingsApplied {
+                    generation: work.settings.generation,
+                    paused,
+                    clear_frame: true,
+                    force_diagnostics: changed || work.batch.is_none(),
+                    wake_session: changed || work.batch.is_none(),
+                };
+            }
+            if let Some(batch) = work.batch {
+                let started = now;
+                if let Some(applied) = self
+                    .display_controller
+                    .as_mut()
+                    .and_then(|controller| controller.observe(batch.as_ref(), now))
+                {
+                    if let Err(failure) = self
+                        .renderer
+                        .configure(self.geometry, applied.accumulation_ms)
+                    {
+                        return self.fail_and_return(failure);
+                    }
+                    self.stats.accumulation_ms = applied.accumulation_ms;
+                    self.stats.display_policy = Some(applied);
+                }
+                if let Err(failure) = self.renderer.update(batch.as_ref(), now) {
+                    return self.fail_and_return(failure);
+                }
+                self.processing = self
+                    .processing
+                    .saturating_add(now.saturating_duration_since(started));
+                self.last_sensor_clock_us = batch.sensor_clock_us;
+                self.dirty = true;
+            }
+            return PreviewWorkerOutput::BatchApplied {
+                applied_generation: work.settings.generation,
+                processing_ms: self.processing.as_secs_f64() * 1000.0,
+                skipped_batches: self.stats.skipped_batches,
+            };
+        }
+        if self.dirty
+            && !self.state.is_paused()
+            && self.cadence.is_due(now)
+            && self.display_controller.is_some()
+        {
+            let started = now;
+            let sequence = self.stats.sequence.saturating_add(1);
+            let frame = match self.renderer.render(sequence, self.last_sensor_clock_us) {
+                Ok(frame) => frame,
+                Err(failure) => return self.fail_and_return(failure),
+            };
+            if let Err(failure) = validate_frame(&frame, self.geometry) {
+                return self.fail_and_return(failure);
+            }
+            let packet = match capture_protocol_core::encode_frame_packet(
+                &capture_protocol_core::FramePacket {
+                    sequence,
+                    width: frame.width,
+                    height: frame.height,
+                    sensor_width: frame.sensor_width,
+                    sensor_height: frame.sensor_height,
+                    sensor_clock_us: frame.sensor_clock_us,
+                    pixels: &frame.pixels,
+                },
+            ) {
+                Ok(packet) => packet,
+                Err(error) => {
+                    let failure = PreviewFailure::new(
+                        PreviewFailureKind::Protocol,
+                        format!("preview frame packet failed: {error}"),
+                    );
+                    return self.fail_and_return(failure);
+                }
+            };
+            let immediate = self.stats.sequence == 0;
+            let interval_ns = self.cadence.interval().as_nanos().min(u128::from(u64::MAX)) as u64;
+            let fps = self.cadence.published(now);
+            self.processing = self
+                .processing
+                .saturating_add(now.saturating_duration_since(started));
+            self.stats.sequence = sequence;
+            self.stats.fps = fps;
+            self.stats.processing_ms = self.processing.as_secs_f64() * 1000.0;
+            self.processing = Duration::ZERO;
+            self.dirty = false;
+            let display_adjustment = self
+                .stats
+                .display_policy
+                .zip(self.stats.applied_settings.as_ref())
+                .map(|(applied, settings)| applied.diagnostic_report(settings));
+            return PreviewWorkerOutput::Frame(Box::new(RenderedPreviewFrame {
+                packet,
+                info: FramePacketInfo {
+                    sequence,
+                    width: frame.width,
+                    height: frame.height,
+                    sensor_width: frame.sensor_width,
+                    sensor_height: frame.sensor_height,
+                    sensor_clock_us: frame.sensor_clock_us,
+                    pixel_bytes: frame.pixels.len(),
+                    interval_ns,
+                    immediate,
+                    skipped_batches: self.stats.skipped_batches,
+                    processing_ms: self.stats.processing_ms,
+                    display_adjustment,
+                },
+            }));
+        }
+        PreviewWorkerOutput::Idle
+    }
+
+    pub fn on_frame_replaced(&mut self) {
+        self.stats.skipped_batches = self.stats.skipped_batches.saturating_add(1);
+    }
+
+    pub fn recover(
+        &mut self,
+        settings: PreviewSettings,
+        now: MonoTime,
+    ) -> Result<(), PreviewFailure> {
+        if !matches!(self.state, PreviewState::Failed { .. }) {
+            return Ok(());
+        }
+        settings.validate()?;
+        self.state = if settings.paused {
+            PreviewState::Paused { settings }
+        } else {
+            PreviewState::Live { settings }
+        };
+        self.worker_generation = None;
+        self.dirty = false;
+        self.cadence.clear_publication(now);
+        self.stats.error = None;
+        Ok(())
+    }
+
+    pub fn fail(&mut self, failure: PreviewFailure) {
+        let generation = self
+            .state
+            .settings()
+            .map_or(self.stats.applied_generation, |settings| settings.generation);
+        self.state = PreviewState::Failed {
+            generation,
+            failure: failure.clone(),
+        };
+        self.stats.error = Some(failure.message.clone());
+        self.stats.paused = false;
+        self.slot.close();
+    }
+
+    fn fail_and_return(&mut self, failure: PreviewFailure) -> PreviewWorkerOutput {
+        self.fail(failure.clone());
+        PreviewWorkerOutput::Failed(failure)
+    }
+
+    pub fn close(&mut self) {
+        self.slot.close();
+    }
+
+    pub fn fail_on_shutdown(&mut self, failure: PreviewFailure) {
+        self.pending_failure = Some(failure);
+    }
+
+    pub fn next_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.saturating_add(1);
+        self.next_generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewSubmitOutcome {
+    Published,
+    Replaced,
+    SkippedPaused,
+    SkippedFailed,
+    Rejected,
+}
+
+fn validate_frame(frame: &FrameImage, sensor: SensorGeometry) -> Result<(), PreviewFailure> {
+    let geometry = native_stream_types::FrameGeometry::new(
+        frame.width,
+        frame.height,
+        frame.sensor_width,
+        frame.sensor_height,
+    )
+    .map_err(|error| {
+        PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            format!("preview frame geometry is invalid: {error}"),
+        )
+    })?;
+    geometry.validate_pixels(frame.pixels.len()).map_err(|error| {
+        PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            format!("preview frame pixel count is invalid: {error}"),
+        )
+    })?;
+    capture_protocol_core::validate_frame_pixels(&frame.pixels).map_err(|error| {
+        PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            format!("preview frame pixels are invalid: {error}"),
+        )
+    })?;
+    if frame.width > sensor.width()
+        || frame.height > sensor.height()
+        || frame.sensor_width != sensor.width()
+        || frame.sensor_height != sensor.height()
+    {
+        return Err(PreviewFailure::new(
+            PreviewFailureKind::Frame,
+            "preview frame exceeds the sensor geometry",
+        ));
+    }
+    Ok(())
+}
+
+pub struct PreviewCore;
+
+impl PreviewCore {
+    pub fn transition_legal(from: PreviewLifecycleState, to: PreviewLifecycleState) -> bool {
+        preview_transition_legal(from, to)
+    }
+}

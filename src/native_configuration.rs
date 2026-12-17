@@ -233,18 +233,7 @@ pub fn evk3_hd_capabilities() -> Result<configuration::DeviceCapabilities, Strin
 }
 
 pub fn native_transport_options() -> TransportOptions {
-    TransportOptions {
-        iterator_timeout_seconds: Some(0.1),
-        raw: false,
-        serial_selector: None,
-        address_selector: None,
-        ring: configuration::RingConfiguration {
-            buffer_length: 32 * 1024,
-            ring_length: 4096,
-            parallel_submissions: 32,
-        },
-        iterator_maximum_raw_packets: 0,
-    }
+    native_acquisition::native_transport_options()
 }
 
 fn validate_visualization_settings_checked(
@@ -271,7 +260,7 @@ fn validate_visualization_settings_checked(
 }
 
 pub fn validate_visualization_settings(settings: &VisualizationSettings) -> Result<(), String> {
-    validate_visualization_settings_checked(settings).map_err(String::from)
+    native_acquisition::validate_visualization_settings(settings).map_err(String::from)
 }
 
 fn initial_configuration_state_checked(

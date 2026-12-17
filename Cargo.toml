@@ -10,6 +10,7 @@ members = [
     "crates/capture-sim",
     "crates/capture-protocol",
     "crates/native-stream-types",
+    "crates/native-acquisition",
     "crates/native-camera",
     "crates/native-piezo",
     "crates/native-instruments",
@@ -39,6 +40,7 @@ libc = "0.2"
 mcap = { version = "=0.26.0", default-features = false, features = ["zstd"] }
 memmap2 = "=0.9.12"
 native-stream-types = { path = "crates/native-stream-types" }
+native-acquisition = { path = "crates/native-acquisition" }
 native-camera = { path = "crates/native-camera" }
 native-instruments = { path = "crates/native-instruments" }
 native-piezo = { path = "crates/native-piezo" }

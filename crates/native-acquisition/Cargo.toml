@@ -1,0 +1,14 @@
+[package]
+name = "native-acquisition"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "native_acquisition"
+path = "src/lib.rs"
+
+[dependencies]
+capture-protocol = { path = "../capture-protocol" }
+native-recording = { path = "../native-recording" }
+native-stream-types = { path = "../native-stream-types" }

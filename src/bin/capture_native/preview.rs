@@ -4,7 +4,6 @@ use std::{
 };
 
 use crate::diagnostic_category::DiagnosticCategory;
-use capture_protocol_core::{configuration, wire};
 use native_preview::{LatestSlot, NativePreview, PreviewFrameBuffer, RetainedBytes};
 use native_stream_types::{NativeBatch, SensorGeometry};
 
@@ -62,27 +61,7 @@ impl DisplayCadence {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct PreviewSettings {
-    pub(super) accumulation_ms: u32,
-    pub(super) target_fps: u16,
-    pub(super) paused: bool,
-    pub(super) generation: u64,
-    pub(super) display_mode: wire::DisplayMode,
-    pub(super) display_preset: wire::DisplayPreset,
-}
-
-impl PreviewSettings {
-    pub(super) fn visualization(&self) -> configuration::VisualizationSettings {
-        configuration::VisualizationSettings {
-            accumulation_ms: self.accumulation_ms,
-            target_fps: self.target_fps,
-            display_mode: self.display_mode,
-            display_preset: self.display_preset,
-            sampling_policy: wire::VisualizationSamplingPolicy::ReplaceLatest,
-        }
-    }
-}
+pub(super) use native_acquisition::PreviewSettings;
 
 #[derive(Clone)]
 pub(super) struct PreviewInput {
