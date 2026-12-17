@@ -763,10 +763,9 @@ mod tests {
     }
 
     fn assert_preview_reset_failure(error: &str) {
-        let expected = ReplayError::PreviewReset(
-            PreviewError::Metal(MetalError::ClearFailed).to_string(),
-        )
-        .to_string();
+        let expected =
+            ReplayError::PreviewReset(PreviewError::Metal(MetalError::ClearFailed).to_string())
+                .to_string();
         assert_eq!(error, expected);
     }
 
@@ -880,7 +879,10 @@ mod tests {
         assert_eq!(
             error,
             ReplayError::PreviewSettings(
-                PreviewError::AccumulationOutOfRange { accumulation_ms: 80 }.to_string(),
+                PreviewError::AccumulationOutOfRange {
+                    accumulation_ms: 80
+                }
+                .to_string(),
             )
             .to_string()
         );

@@ -671,7 +671,7 @@ fn rrd_artifact_parity_between_virtual_writer_and_real_file() {
         check_parity_bytes("rrd_artifact_drift", &virtual_bytes, &drifted)
             .unwrap_err()
             .field,
-        "rrd_artifact"
+        "rrd_artifact_drift"
     );
     vfs.verify_invariants().unwrap();
 }

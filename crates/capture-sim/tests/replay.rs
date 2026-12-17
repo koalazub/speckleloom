@@ -4,9 +4,9 @@ use capture_sim::{
     FaultSpec, ReplayFault, RunOutcome, ScenarioId, ScenarioPlan, SimSeed, run_scenario,
 };
 use native_replay::replay_core::{
-    DIAGNOSTICS_MIN_INTERVAL, DiagnosticsPriority, DiagnosticsScheduler, ImmediateFrame,
-    Playback, PreviewRuntime, ReplayTime, ReplayWaitKind, ReplayWaitPlan, SourceState,
-    pacing_delay, replay_wait_plan, synthetic_wait_plan,
+    DIAGNOSTICS_MIN_INTERVAL, DiagnosticsPriority, DiagnosticsScheduler, ImmediateFrame, Playback,
+    PreviewRuntime, ReplayTime, ReplayWaitKind, ReplayWaitPlan, SourceState, pacing_delay,
+    replay_wait_plan, synthetic_wait_plan,
 };
 
 fn replay_plan() -> ScenarioPlan {

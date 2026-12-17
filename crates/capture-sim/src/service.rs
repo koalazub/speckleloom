@@ -847,7 +847,7 @@ fn build_script(seed: SimSeed) -> Result<Vec<ServiceInput>, u32> {
             .with_detail("devices 1 and 2"),
             surface: NoticeSurface::Diagnostics,
         },
-        ServiceInput::DismissNotice { id: 23 },
+        ServiceInput::DismissNotice { id: 1 },
         ServiceInput::PublishNotice {
             notice: Notice::new(
                 NoticeSeverity::Progress,

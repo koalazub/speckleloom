@@ -1988,7 +1988,10 @@ mod preview_fault_protocol {
             &messages,
             exit_code,
             &ReplayError::PreviewSettings(
-                PreviewError::AccumulationOutOfRange { accumulation_ms: 80 }.to_string(),
+                PreviewError::AccumulationOutOfRange {
+                    accumulation_ms: 80,
+                }
+                .to_string(),
             ),
         );
     }

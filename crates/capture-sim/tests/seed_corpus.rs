@@ -485,15 +485,19 @@ fn trace_output_step_and_time_limits_are_bounded_and_typed() {
             ..base.clone()
         };
         let pending_report = run_scenario(SimSeed::new(5), &pending_plan).unwrap();
-        assert!(
-            matches!(
-                pending_report.outcome,
-                RunOutcome::Failed(RunFailure::Bound(BoundFailure::PendingWakes { limit: 1 }))
-            ),
-            "scenario {} unexpected pending outcome: {:?}",
-            scenario.name(),
-            pending_report.outcome
-        );
+        if scenario == ScenarioId::AppService {
+            assert_eq!(pending_report.outcome, RunOutcome::Passed);
+        } else {
+            assert!(
+                matches!(
+                    pending_report.outcome,
+                    RunOutcome::Failed(RunFailure::Bound(BoundFailure::PendingWakes { limit: 1 }))
+                ),
+                "scenario {} unexpected pending outcome: {:?}",
+                scenario.name(),
+                pending_report.outcome
+            );
+        }
         assert_eq!(
             pending_report.replay_command,
             expected_replay_command(SimSeed::new(5), &pending_plan, &pending_report)

@@ -431,7 +431,10 @@ mod tests {
         let error =
             anyhow::Error::msg("leaf replay failure").context("capture replay process failed");
         let rendered = super::render_process_error(&error);
-        assert_eq!(rendered, "capture replay process failed: leaf replay failure");
+        assert_eq!(
+            rendered,
+            "capture replay process failed: leaf replay failure"
+        );
         assert_eq!(
             super::render_process_error(&anyhow::anyhow!("plain replay failure")),
             "plain replay failure"
