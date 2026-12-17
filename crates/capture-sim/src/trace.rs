@@ -398,6 +398,112 @@ pub enum ReplayTraceEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceTraceInput {
+    Session,
+    Calibration,
+    Hardware,
+    Settings,
+    Command,
+    Submit,
+    BridgeCall,
+    Voice,
+    Drain,
+    Confirm,
+    Reject,
+    Preparation,
+    PreparationFailure,
+    PreparationRetry,
+    NoticePublish,
+    NoticeDismiss,
+    BridgeClosed,
+}
+
+impl ServiceTraceInput {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Calibration => "calibration",
+            Self::Hardware => "hardware",
+            Self::Settings => "settings",
+            Self::Command => "command",
+            Self::Submit => "submit",
+            Self::BridgeCall => "bridge_call",
+            Self::Voice => "voice",
+            Self::Drain => "drain",
+            Self::Confirm => "confirm",
+            Self::Reject => "reject",
+            Self::Preparation => "preparation",
+            Self::PreparationFailure => "preparation_failure",
+            Self::PreparationRetry => "preparation_retry",
+            Self::NoticePublish => "notice_publish",
+            Self::NoticeDismiss => "notice_dismiss",
+            Self::BridgeClosed => "bridge_closed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceTraceOutcome {
+    NoChange,
+    Rejected,
+    Queued,
+    Dispatched,
+    Settled,
+    CommandRejected,
+    RecordingStarted,
+    RecordingStopped,
+    ContextInvalidated,
+    HardwareReconciled,
+    SettingsChanged,
+    BridgeSnapshot,
+    BridgeClosed,
+    VoiceIgnored,
+    NoticePublished,
+    NoticeDeduplicated,
+    NoticeDismissed,
+    PreparationAdvanced,
+    PreparationFailed,
+    PreparationRetried,
+}
+
+impl ServiceTraceOutcome {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NoChange => "no_change",
+            Self::Rejected => "rejected",
+            Self::Queued => "queued",
+            Self::Dispatched => "dispatched",
+            Self::Settled => "settled",
+            Self::CommandRejected => "command_rejected",
+            Self::RecordingStarted => "recording_started",
+            Self::RecordingStopped => "recording_stopped",
+            Self::ContextInvalidated => "context_invalidated",
+            Self::HardwareReconciled => "hardware_reconciled",
+            Self::SettingsChanged => "settings_changed",
+            Self::BridgeSnapshot => "bridge_snapshot",
+            Self::BridgeClosed => "bridge_closed",
+            Self::VoiceIgnored => "voice_ignored",
+            Self::NoticePublished => "notice_published",
+            Self::NoticeDeduplicated => "notice_deduplicated",
+            Self::NoticeDismissed => "notice_dismissed",
+            Self::PreparationAdvanced => "preparation_advanced",
+            Self::PreparationFailed => "preparation_failed",
+            Self::PreparationRetried => "preparation_retried",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceTraceEvent {
+    pub step: u32,
+    pub input: ServiceTraceInput,
+    pub outcome: ServiceTraceOutcome,
+    pub detail: u32,
+    pub sequence: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceEventKind {
     WakeScheduled {
         wake_id: WakeId,
@@ -494,6 +600,10 @@ pub enum TraceEventKind {
     Replay {
         actor: ActorId,
         event: ReplayTraceEvent,
+    },
+    Service {
+        actor: ActorId,
+        event: ServiceTraceEvent,
     },
 }
 
@@ -806,6 +916,15 @@ fn encode_replay_event(output: &mut Vec<u8>, event: ReplayTraceEvent) {
     }
 }
 
+fn encode_service_event(output: &mut Vec<u8>, event: ServiceTraceEvent) {
+    push_key_u64(output, "step", event.step as u64);
+    push_key_token(output, "input", event.input.name());
+    push_key_token(output, "outcome", event.outcome.name());
+    push_key_u64(output, "detail", event.detail as u64);
+    push_key_u64(output, "sequence", event.sequence);
+    push_key_u64(output, "generation", event.generation);
+}
+
 fn encode_event(event: TraceEventKind, output: &mut Vec<u8>) {
     match event {
         TraceEventKind::WakeScheduled {
@@ -990,6 +1109,11 @@ fn encode_event(event: TraceEventKind, output: &mut Vec<u8>) {
             output.extend_from_slice(b"replay");
             push_key_u64(output, "actor", actor.raw() as u64);
             encode_replay_event(output, event);
+        }
+        TraceEventKind::Service { actor, event } => {
+            output.extend_from_slice(b"service");
+            push_key_u64(output, "actor", actor.raw() as u64);
+            encode_service_event(output, event);
         }
     }
 }

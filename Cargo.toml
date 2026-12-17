@@ -7,6 +7,7 @@ license = "MIT"
 [workspace]
 members = [
     ".",
+    "crates/app-service-core",
     "crates/capture-sim",
     "crates/capture-protocol",
     "crates/supervisor-core",
@@ -31,6 +32,7 @@ thiserror = "=2.0.21"
 
 [dependencies]
 anyhow = { workspace = true }
+app-service-core = { path = "crates/app-service-core" }
 capture-protocol = { path = "crates/capture-protocol" }
 event-filters = { path = "crates/event-filters" }
 flatbuffers = "=25.12.19"

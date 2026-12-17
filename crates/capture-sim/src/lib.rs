@@ -7,6 +7,7 @@ mod replay;
 mod rng;
 mod runner;
 mod scenarios;
+mod service;
 mod storage;
 pub mod supervisor;
 mod trace;
@@ -39,7 +40,8 @@ pub use trace::{
     BUILD_REVISION, BuildRevision, PROTOCOL_SCHEMA_VERSION, ReplayCommandOutcome,
     ReplayDecodeFaultKind, ReplayExportTracePhase, ReplayFinalizationOutcome, ReplayLifecycleState,
     ReplayOperationTrace, ReplayOutputFailureKind, ReplayOutputTraceEvent, ReplayOutputTraceKind,
-    ReplayTraceEvent, RequestRejection, ResponseRejection, TRACE_SCHEMA_VERSION, TraceArtifact,
+    ReplayTraceEvent, RequestRejection, ResponseRejection,
+    ServiceTraceEvent, ServiceTraceInput, ServiceTraceOutcome, TRACE_SCHEMA_VERSION, TraceArtifact,
     TraceBuffer, TraceError, TraceEventKind, TraceFooter, TraceMetadata, TraceRecord, TraceStats,
     TraceStatus,
 };

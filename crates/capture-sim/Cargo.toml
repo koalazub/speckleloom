@@ -12,6 +12,7 @@ name = "capture-sim"
 path = "src/bin/capture_sim.rs"
 
 [dependencies]
+app-service-core = { path = "../app-service-core" }
 capture-protocol = { path = "../capture-protocol" }
 event-filters = { path = "../event-filters" }
 native-replay = { path = "../native-replay" }

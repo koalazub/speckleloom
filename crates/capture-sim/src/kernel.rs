@@ -51,6 +51,7 @@ pub enum WakeReason {
     ReplayOutputWrite,
     ReplayExportComplete,
     ReplayAck,
+    ServiceStep,
 }
 
 impl WakeReason {
@@ -64,6 +65,7 @@ impl WakeReason {
             Self::ReplayOutputWrite => "replay_output_write",
             Self::ReplayExportComplete => "replay_export_complete",
             Self::ReplayAck => "replay_ack",
+            Self::ServiceStep => "service_step",
         }
     }
 }

@@ -1,6 +1,17 @@
 use crate::agent_bridge::BridgeCommand;
 
-const DISPLAY_TRANSCRIPT_MAX_CHARS: usize = 200;
+impl From<app_service_core::ServiceCommand> for BridgeCommand {
+    fn from(command: app_service_core::ServiceCommand) -> Self {
+        match command {
+            app_service_core::ServiceCommand::PausePreview => Self::PausePreview,
+            app_service_core::ServiceCommand::ResumePreview => Self::ResumePreview,
+            app_service_core::ServiceCommand::StartRerunStream => Self::StartRerunStream,
+            app_service_core::ServiceCommand::StopRerunStream => Self::StopRerunStream,
+            app_service_core::ServiceCommand::StartRecording => Self::StartRecording,
+            app_service_core::ServiceCommand::StopRecording => Self::StopRecording,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VoiceIntent {
@@ -14,80 +25,46 @@ pub(crate) enum VoiceIntent {
 
 impl VoiceIntent {
     pub(crate) fn bridge_command(self) -> BridgeCommand {
+        BridgeCommand::from(self.to_core().bridge_command())
+    }
+
+    fn to_core(self) -> app_service_core::VoiceIntent {
         match self {
-            Self::StartRecording => BridgeCommand::StartRecording,
-            Self::StopRecording => BridgeCommand::StopRecording,
-            Self::PausePreview => BridgeCommand::PausePreview,
-            Self::ResumePreview => BridgeCommand::ResumePreview,
-            Self::StartRerunStream => BridgeCommand::StartRerunStream,
-            Self::StopRerunStream => BridgeCommand::StopRerunStream,
+            Self::StartRecording => app_service_core::VoiceIntent::StartRecording,
+            Self::StopRecording => app_service_core::VoiceIntent::StopRecording,
+            Self::PausePreview => app_service_core::VoiceIntent::PausePreview,
+            Self::ResumePreview => app_service_core::VoiceIntent::ResumePreview,
+            Self::StartRerunStream => app_service_core::VoiceIntent::StartRerunStream,
+            Self::StopRerunStream => app_service_core::VoiceIntent::StopRerunStream,
+        }
+    }
+
+    fn from_core(intent: app_service_core::VoiceIntent) -> Self {
+        match intent {
+            app_service_core::VoiceIntent::StartRecording => Self::StartRecording,
+            app_service_core::VoiceIntent::StopRecording => Self::StopRecording,
+            app_service_core::VoiceIntent::PausePreview => Self::PausePreview,
+            app_service_core::VoiceIntent::ResumePreview => Self::ResumePreview,
+            app_service_core::VoiceIntent::StartRerunStream => Self::StartRerunStream,
+            app_service_core::VoiceIntent::StopRerunStream => Self::StopRerunStream,
         }
     }
 
     pub(crate) fn tool_name(self) -> &'static str {
-        match self {
-            Self::StartRecording => "start_recording",
-            Self::StopRecording => "stop_recording",
-            Self::PausePreview => "pause_preview",
-            Self::ResumePreview => "resume_preview",
-            Self::StartRerunStream => "start_rerun_stream",
-            Self::StopRerunStream => "stop_rerun_stream",
-        }
+        self.to_core().tool_name()
     }
 
     pub(crate) fn from_transcript(transcript: &str) -> Option<Self> {
-        match normalize_transcript(transcript).as_str() {
-            "start recording" | "begin recording" | "start the recording" => {
-                Some(Self::StartRecording)
-            }
-            "stop recording" | "end recording" | "stop the recording" => Some(Self::StopRecording),
-            "pause preview" | "pause the preview" => Some(Self::PausePreview),
-            "resume preview" | "resume the preview" => Some(Self::ResumePreview),
-            "start rerun" | "start rerun stream" => Some(Self::StartRerunStream),
-            "stop rerun" | "stop rerun stream" => Some(Self::StopRerunStream),
-            _ => None,
-        }
+        app_service_core::VoiceIntent::from_transcript(transcript).map(Self::from_core)
     }
 }
 
 pub(super) fn normalize_transcript(transcript: &str) -> String {
-    let mut normalized = String::with_capacity(transcript.len());
-    let mut pending_space = false;
-    for character in transcript.chars() {
-        if character.is_whitespace() {
-            if !normalized.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            normalized.push(' ');
-            pending_space = false;
-        }
-        normalized.extend(character.to_lowercase());
-    }
-    if let Some(rest) = normalized.strip_prefix("capture, ") {
-        normalized = rest.to_string();
-    } else if let Some(rest) = normalized.strip_prefix("capture ") {
-        normalized = rest.to_string();
-    }
-    loop {
-        let trimmed_len = normalized.trim_end().len();
-        normalized.truncate(trimmed_len);
-        if matches!(normalized.chars().last(), Some('.' | '!' | '?')) {
-            normalized.pop();
-            continue;
-        }
-        break;
-    }
-    normalized
+    app_service_core::normalize_transcript(transcript)
 }
 
 pub(super) fn bounded_display_transcript(transcript: &str) -> String {
-    transcript
-        .chars()
-        .take(DISPLAY_TRANSCRIPT_MAX_CHARS)
-        .collect()
+    app_service_core::bounded_display_transcript(transcript)
 }
 
 #[cfg(test)]

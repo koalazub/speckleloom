@@ -1,4 +1,5 @@
 use super::{BridgeCommand, BridgeCommandOutcome};
+use app_service_core::bridge::{BridgeQueuePolicy, QueueDecision};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -10,7 +11,8 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-const MAX_QUEUED_BRIDGE_COMMANDS: usize = 64;
+const MAX_QUEUED_BRIDGE_COMMANDS: usize =
+    app_service_core::bridge::MAX_BRIDGE_QUEUE_COMMANDS;
 
 struct BoundedQueue<T> {
     entries: VecDeque<T>,
@@ -35,6 +37,10 @@ impl<T> BoundedQueue<T> {
 
     fn pop(&mut self) -> Option<T> {
         self.entries.pop_front()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
@@ -102,19 +108,21 @@ impl BridgeCommandQueue {
 
     pub(crate) fn enqueue(&self, command: BridgeCommand) -> Receiver<BridgeCommandOutcome> {
         let (responder, receiver) = mpsc::channel();
+        let policy = BridgeQueuePolicy::new(MAX_QUEUED_BRIDGE_COMMANDS);
         let (rejected, message, wakers) = {
             let mut state = lock_command_queue(&self.inner);
-            if state.closed {
-                (
+            match policy.admission(state.entries.len(), state.closed) {
+                QueueDecision::Reject(rejection) => (
                     Some(PendingBridgeCommand { command, responder }),
-                    "bridge unavailable",
+                    rejection.message(),
                     Vec::new(),
-                )
-            } else {
-                let entry = PendingBridgeCommand { command, responder };
-                match state.entries.push(entry) {
-                    Ok(()) => (None, "command queue full", state.signal_waiters()),
-                    Err(rejected) => (Some(rejected), "command queue full", Vec::new()),
+                ),
+                QueueDecision::Accept => {
+                    let entry = PendingBridgeCommand { command, responder };
+                    match state.entries.push(entry) {
+                        Ok(()) => (None, "command queue full", state.signal_waiters()),
+                        Err(rejected) => (Some(rejected), "command queue full", Vec::new()),
+                    }
                 }
             }
         };

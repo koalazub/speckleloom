@@ -74,27 +74,7 @@ impl ControlDeliveryFailure {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NoticeSeverity {
-    #[default]
-    Progress,
-    Warning,
-    Failure,
-}
-
-impl NoticeSeverity {
-    pub fn is_problem(self) -> bool {
-        matches!(self, Self::Warning | Self::Failure)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoticeTopic {
-    Preview,
-    Recording,
-    Rerun,
-    Session,
-}
+pub use app_service_core::{NoticeSeverity, NoticeTopic};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandProblem {

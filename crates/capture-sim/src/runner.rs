@@ -85,6 +85,9 @@ pub enum SimulationError {
     InvalidFault {
         index: u32,
     },
+    ServiceInvariant {
+        code: u32,
+    },
 }
 
 impl fmt::Display for SimulationError {
@@ -130,6 +133,9 @@ impl fmt::Display for SimulationError {
             }
             Self::InvalidFault { index } => {
                 write!(formatter, "fault {index} does not match the injected event")
+            }
+            Self::ServiceInvariant { code } => {
+                write!(formatter, "service invariant {code} was violated")
             }
         }
     }

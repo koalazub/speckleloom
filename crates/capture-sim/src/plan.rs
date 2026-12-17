@@ -31,15 +31,21 @@ pub const FAULT_KIND_NAMES: [&str; 6] = [
 #[serde(rename_all = "snake_case")]
 pub enum ScenarioId {
     ProtocolPipeline,
+    AppService,
     ReplayWorker,
 }
 
 impl ScenarioId {
-    pub const ALL: &'static [ScenarioId] = &[Self::ProtocolPipeline, Self::ReplayWorker];
+    pub const ALL: &'static [ScenarioId] = &[
+        Self::ProtocolPipeline,
+        Self::AppService,
+        Self::ReplayWorker,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::ProtocolPipeline => "protocol_pipeline",
+            Self::AppService => "app_service",
             Self::ReplayWorker => "replay_worker",
         }
     }
@@ -47,6 +53,7 @@ impl ScenarioId {
     pub fn parse(input: &str) -> Result<Self, PlanError> {
         match input {
             "protocol_pipeline" => Ok(Self::ProtocolPipeline),
+            "app_service" => Ok(Self::AppService),
             "replay_worker" => Ok(Self::ReplayWorker),
             _ => Err(PlanError::UnknownScenario {
                 name: input.to_owned(),
@@ -431,6 +438,20 @@ impl ScenarioPlan {
                 trace: TraceLimits {
                     max_records: 1024,
                     max_bytes: 65_536,
+                },
+                faults: Vec::new(),
+            },
+            ScenarioId::AppService => Self {
+                plan_version: PLAN_VERSION,
+                scenario,
+                limits: RunLimits {
+                    max_steps: 4096,
+                    max_virtual_time_ns: 60_000_000_000,
+                    max_pending_wakes: 64,
+                },
+                trace: TraceLimits {
+                    max_records: 4096,
+                    max_bytes: 262_144,
                 },
                 faults: Vec::new(),
             },

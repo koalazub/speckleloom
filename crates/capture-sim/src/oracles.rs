@@ -937,7 +937,8 @@ impl Oracle for ProtocolOracle {
             | TraceEventKind::MessageDuplicated { .. }
             | TraceEventKind::MessageCorrupted { .. }
             | TraceEventKind::OracleFailed { .. }
-            | TraceEventKind::Replay { .. } => {}
+            | TraceEventKind::Replay { .. }
+            | TraceEventKind::Service { .. } => {}
         }
         Ok(())
     }
