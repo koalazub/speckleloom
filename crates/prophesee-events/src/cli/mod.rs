@@ -105,8 +105,6 @@ fn run_cli_anyhow(cancellation_flag: &AtomicBool) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Context;
-
     #[test]
     fn cli_boundary_preserves_context_chain_and_leaf_cause() {
         let error = anyhow::Error::msg("leaf CLI cause").context("outer command context");

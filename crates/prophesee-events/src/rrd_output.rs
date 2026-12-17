@@ -427,11 +427,11 @@ mod tests {
         let mut output = RrdOutput::create(&destination, 1024).unwrap();
         fs::write(output.path(), b"derived data").unwrap();
         let error = output.commit_with_sync(fail_sync_at(2)).unwrap_err();
-        let RrdOutputError::PublicationIncomplete { source, .. } = &error else {
+        let RrdOutputError::PublicationIncomplete { source: cause, .. } = &error else {
             panic!("expected incomplete publication, got {error}");
         };
         assert!(matches!(
-            source.as_ref(),
+            cause.as_ref(),
             RrdOutputError::SyncDirectory { source }
                 if source.to_string().contains("injected directory sync failure")
         ));

@@ -48,8 +48,6 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Context;
-
     #[test]
     fn process_boundary_preserves_context_chain_and_leaf_cause() {
         let error =

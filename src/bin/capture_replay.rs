@@ -584,7 +584,6 @@ mod tests {
 
     #[test]
     fn process_error_boundary_preserves_anyhow_context_and_leaf_cause() {
-        use anyhow::Context;
         let error =
             anyhow::Error::msg("leaf replay failure").context("capture replay process failed");
         let rendered = super::render_process_error(&error);

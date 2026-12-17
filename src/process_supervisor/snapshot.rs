@@ -356,6 +356,7 @@ impl Default for Snapshot {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     pub fn recording_error_category(
         &self,
     ) -> Option<crate::session_diagnostics::DiagnosticCategory> {
@@ -365,6 +366,7 @@ impl Snapshot {
             .map(crate::session_diagnostics::DiagnosticCategory::from_wire)
     }
 
+    #[cfg(test)]
     pub fn raw_evidence_error_category(
         &self,
     ) -> Option<crate::session_diagnostics::DiagnosticCategory> {
@@ -374,6 +376,7 @@ impl Snapshot {
             .map(crate::session_diagnostics::DiagnosticCategory::from_wire)
     }
 
+    #[cfg(test)]
     pub fn derived_mcap_error_category(
         &self,
     ) -> Option<crate::session_diagnostics::DiagnosticCategory> {

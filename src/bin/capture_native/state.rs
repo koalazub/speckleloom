@@ -7,12 +7,15 @@ use prophesee_events::raw_evt3::RawDerivationReport;
 
 use crate::diagnostic_category::DiagnosticCategory;
 
+#[cfg(test)]
+use super::recording_error::RecordingFailureScope;
+
 use super::{
     output::{OutputBus, OutputFailure},
     rate_window::EventRateWindow,
     recording_error::{
-        DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingFailureScope,
-        RecordingLifecycleError, RecordingStartFailure,
+        DerivedOutputFailure, RawFinalizeFailure, RawFinalizeFailureKind, RecordingLifecycleError,
+        RecordingStartFailure,
     },
 };
 
@@ -410,14 +413,12 @@ impl RecordingStats {
         self.lifecycle().finalized()
     }
 
+    #[cfg(test)]
     pub(super) fn error_text(&self) -> Option<String> {
         recording_error_text(self)
     }
 
-    pub(super) fn primary_failure_category(&self) -> Option<DiagnosticCategory> {
-        recording_primary_category(self)
-    }
-
+    #[cfg(test)]
     pub(super) fn failure_scope(&self) -> Option<RecordingFailureScope> {
         self.raw
             .failure()

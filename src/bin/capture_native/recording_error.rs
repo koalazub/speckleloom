@@ -8,6 +8,7 @@ use native_recording::{
 
 use crate::diagnostic_category::DiagnosticCategory;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RecordingFailureScope {
     TrialCritical,
@@ -50,6 +51,7 @@ impl RecordingStartFailure {
         DiagnosticCategory::RecordingStart
     }
 
+    #[cfg(test)]
     pub(super) fn scope(&self) -> RecordingFailureScope {
         RecordingFailureScope::TrialCritical
     }
@@ -93,6 +95,7 @@ impl RawFinalizeFailure {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn kind(&self) -> RawFinalizeFailureKind {
         self.kind
     }
@@ -118,6 +121,7 @@ impl RawFinalizeFailure {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn scope(&self) -> RecordingFailureScope {
         RecordingFailureScope::TrialCritical
     }
@@ -175,11 +179,9 @@ pub(super) enum DerivedOutputFailureKind {
     Start,
     Submit,
     AdmissionOverflow,
-    QueueOverflow,
     Finalize,
     Recovery,
     PiezoSpool,
-    DerivedStop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,10 +212,12 @@ impl DerivedOutputFailure {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn other(message: impl Into<String>) -> Self {
         Self::new(DerivedOutputFailureKind::Recovery, message)
     }
 
+    #[cfg(test)]
     pub(super) fn submit(message: impl Into<String>) -> Self {
         Self::new(DerivedOutputFailureKind::Submit, message)
     }
@@ -290,14 +294,12 @@ impl DerivedOutputFailure {
         }
     }
 
-    pub(super) fn kind(&self) -> DerivedOutputFailureKind {
-        self.kind
-    }
-
+    #[cfg(test)]
     pub(super) fn native_failure_kind(&self) -> Option<NativeRecordingFailureKind> {
         self.native_failure_kind
     }
 
+    #[cfg(test)]
     pub(super) fn finalize_failure_kind(&self) -> Option<NativeFinalizeFailureKind> {
         self.finalize_failure_kind
     }
@@ -314,15 +316,14 @@ impl DerivedOutputFailure {
         match self.kind {
             DerivedOutputFailureKind::Start => DiagnosticCategory::RecordingStart,
             DerivedOutputFailureKind::Submit => DiagnosticCategory::RecordingSubmit,
-            DerivedOutputFailureKind::AdmissionOverflow
-            | DerivedOutputFailureKind::QueueOverflow => DiagnosticCategory::RecordingOverflow,
+            DerivedOutputFailureKind::AdmissionOverflow => DiagnosticCategory::RecordingOverflow,
             DerivedOutputFailureKind::Finalize => DiagnosticCategory::RecordingFinish,
             DerivedOutputFailureKind::Recovery => DiagnosticCategory::RecordingDerivedOutput,
             DerivedOutputFailureKind::PiezoSpool => DiagnosticCategory::PiezoSpool,
-            DerivedOutputFailureKind::DerivedStop => DiagnosticCategory::RecordingDerivedStop,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn scope(&self) -> RecordingFailureScope {
         RecordingFailureScope::DerivedOnly
     }
@@ -340,7 +341,6 @@ pub(super) enum CameraTerminalFailureKind {
     Read,
     Decode,
     Configuration,
-    Geometry,
     State,
 }
 
@@ -393,6 +393,7 @@ impl CameraTerminalFailure {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn kind(&self) -> CameraTerminalFailureKind {
         self.kind
     }
@@ -405,6 +406,7 @@ impl CameraTerminalFailure {
         &self.message
     }
 
+    #[cfg(test)]
     pub(super) fn scope(&self) -> RecordingFailureScope {
         RecordingFailureScope::TrialCritical
     }
@@ -434,6 +436,7 @@ impl RecordingLifecycleError {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn scope(&self) -> RecordingFailureScope {
         match self {
             Self::StartRejected(failure) => failure.scope(),
