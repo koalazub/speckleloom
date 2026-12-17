@@ -107,6 +107,8 @@ impl LinkState {
 struct Shared {
     state: Mutex<LinkState>,
     wake: Condvar,
+    #[cfg(test)]
+    state_changed: Condvar,
     notifications: Arc<NotificationRegistry>,
     retry_budget: Duration,
 }
@@ -137,6 +139,8 @@ impl PlaybackLink {
                 lifecycle: LinkLifecycle::Independent,
             }),
             wake: Condvar::new(),
+            #[cfg(test)]
+            state_changed: Condvar::new(),
             notifications: Arc::new(NotificationRegistry::default()),
             retry_budget,
         });
@@ -320,20 +324,36 @@ fn run(shared: Arc<Shared>) {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(test)]
+        let mut observed = false;
         if state.generation == generation && !state.lifecycle.is_closed() {
             state.attempts = state.attempts.saturating_add(1);
             state.last_attempted = Some(cursor);
+            #[cfg(test)]
+            {
+                observed = true;
+            }
         }
         let applied = state.generation == generation
             && !state.lifecycle.is_closed()
             && state.last_submitted == Some(cursor);
+        let changed = applied && state.status() != status;
         if applied {
-            let changed = state.status() != status;
             state.lifecycle.set_status(status);
             if retry {
                 state.pending = Some(cursor);
             }
-            drop(state);
+            #[cfg(test)]
+            {
+                observed = true;
+            }
+        }
+        #[cfg(test)]
+        if observed {
+            shared.state_changed.notify_all();
+        }
+        drop(state);
+        if applied {
             if changed {
                 shared.notifications.notify();
             }
@@ -468,15 +488,39 @@ mod tests {
         predicate: impl Fn(&LinkState) -> bool,
     ) -> LinkState {
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            let state = link.shared.state.lock().expect("playback state");
+        let mut state = link.shared.state.lock().expect("playback state");
+        loop {
             if predicate(&state) {
                 return state.clone();
             }
-            drop(state);
-            thread::sleep(Duration::from_millis(5));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "playback link did not reach the expected state"
+            );
+            let (next, _) = link
+                .shared
+                .state_changed
+                .wait_timeout(state, remaining)
+                .expect("playback state");
+            state = next;
         }
-        panic!("playback link did not reach the expected state");
+    }
+
+    fn assert_attempts_unchanged(
+        link: &PlaybackLink,
+        attempts: u64,
+        timeout: Duration,
+        message: &str,
+    ) {
+        let state = link.shared.state.lock().expect("playback state");
+        let (state, outcome) = link
+            .shared
+            .state_changed
+            .wait_timeout(state, timeout)
+            .expect("playback state");
+        assert!(outcome.timed_out(), "{message}");
+        assert_eq!(state.attempts, attempts, "{message}");
     }
 
     fn cursor(sensor_time_us: u64, playing: bool) -> PlaybackCursor {
@@ -628,11 +672,11 @@ mod tests {
             "{message}"
         );
         let attempts = waiting.attempts;
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            link.shared.state.lock().unwrap().attempts,
+        assert_attempts_unchanged(
+            &link,
             attempts,
-            "a timed-out link must stop retrying until it is linked again"
+            Duration::from_millis(200),
+            "a timed-out link must stop retrying until it is linked again",
         );
         link.configure(None);
     }
@@ -651,9 +695,16 @@ mod tests {
         assert_eq!(connecting.last_attempted, Some(cursor(2_000, false)));
         link.configure(None);
         assert_eq!(link.status(), LinkStatus::Independent);
-        let attempts = link.shared.state.lock().unwrap().attempts;
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(link.shared.state.lock().unwrap().attempts, attempts);
+        let state = link.shared.state.lock().unwrap();
+        assert!(state.pending.is_none());
+        let attempts = state.attempts;
+        let (state, outcome) = link
+            .shared
+            .state_changed
+            .wait_timeout(state, Duration::from_millis(200))
+            .expect("playback state");
+        assert!(outcome.timed_out());
+        assert_eq!(state.attempts, attempts);
     }
 
     #[test]

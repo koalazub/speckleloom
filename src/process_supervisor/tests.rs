@@ -1372,7 +1372,6 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         },
         "initial non-looping replay did not reach the end of the recording",
     );
-    std::thread::sleep(Duration::from_millis(50));
 
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {
@@ -1407,7 +1406,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         .map_or(0, |frame| frame.sequence);
     let mut full_last_clock = 0_u64;
     let full_deadline = Instant::now() + Duration::from_secs(10);
-    while full_wraps < 1 && Instant::now() < full_deadline {
+    while full_wraps < 1 {
         let current = supervisor.snapshot();
         if let Some(frame) = current.frame.as_ref()
             && frame.sequence > full_last_seq
@@ -1418,12 +1417,16 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
             }
             full_last_clock = frame.sensor_clock_us;
         }
-        let _ = subscription.wait_timeout(Duration::from_millis(20));
+        if full_wraps >= 1 {
+            break;
+        }
+        let remaining = full_deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "expected full-recording loop to wrap across EOF without stalling (last_clock={full_last_clock})"
+        );
+        let _ = subscription.wait_timeout(remaining);
     }
-    assert!(
-        full_wraps >= 1,
-        "expected full-recording loop to wrap across EOF without stalling (last_clock={full_last_clock})"
-    );
 
     let range_start = base_us + 100_000;
     let range_end_exclusive = base_us + 200_000;
@@ -1466,7 +1469,7 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
         .map_or(0, |frame| frame.sequence);
     let mut last_clock = 0_u64;
     let deadline = Instant::now() + Duration::from_secs(10);
-    while wraps < 2 && Instant::now() < deadline {
+    while wraps < 2 {
         let current = supervisor.snapshot();
         if let Some(frame) = current.frame.as_ref()
             && frame.sequence > last_sequence
@@ -1479,12 +1482,16 @@ fn replay_analysis_loops_full_recording_and_selected_range_without_stalling() {
                 last_clock = frame.sensor_clock_us;
             }
         }
-        let _ = subscription.wait_timeout(Duration::from_millis(20));
+        if wraps >= 2 {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "expected at least 2 loop wraps inside [{range_start}, {range_end_exclusive}), observed {wraps} (last_clock={last_clock})"
+        );
+        let _ = subscription.wait_timeout(remaining);
     }
-    assert!(
-        wraps >= 2,
-        "expected at least 2 loop wraps inside [{range_start}, {range_end_exclusive}), observed {wraps} (last_clock={last_clock})"
-    );
 
     supervisor
         .submit_replay_analysis_request(ReplayAnalysisRequest {

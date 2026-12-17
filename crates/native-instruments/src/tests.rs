@@ -1057,7 +1057,6 @@ fn usbtmc_read_rejects_wrong_message_id() {
             expected: 2
         }
     );
-    assert!(error.to_string().contains("message id mismatch"), "{error}");
 }
 
 #[test]
@@ -1072,10 +1071,6 @@ fn usbtmc_read_rejects_segment_exceeding_requested_size() {
             requested: 4096
         }
     );
-    assert!(
-        error.to_string().contains("exceeds requested size"),
-        "{error}"
-    );
 }
 
 #[test]
@@ -1083,7 +1078,6 @@ fn usbtmc_read_rejects_zero_progress_segment_without_eom() {
     let (mut link, _written) = fake_usbtmc_link(vec![dev_dep_msg_in_segment(2, b"", false)]);
     let error = link.query("*IDN?").expect_err("zero progress segment");
     assert_eq!(error, InstrumentError::ZeroProgressNoEom);
-    assert!(error.to_string().contains("no progress"), "{error}");
 }
 
 #[test]

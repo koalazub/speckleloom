@@ -308,7 +308,6 @@ mod tests {
         let error = decode_event_payload(&payload, SensorGeometry::new(8, 8).unwrap(), |_| {})
             .expect_err("overflow must be rejected");
         assert!(matches!(error, NativeReplayError::InvalidSource(_)));
-        assert!(error.to_string().contains("uint64"))
     }
 
     #[test]

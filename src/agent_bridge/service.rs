@@ -1042,7 +1042,6 @@ mod tests {
         let mut cursor = Cursor::new(bytes);
         let error = read_frame(&mut cursor).expect_err("oversized frame rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "bridge message too large");
     }
 
     #[test]

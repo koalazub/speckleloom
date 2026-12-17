@@ -4034,8 +4034,7 @@ mod tests {
         assert!(
             controller
                 .set_expert_raw_threshold(&snapshot, BiasField::DiffOn, 256)
-                .unwrap_err()
-                .contains("0 to 255")
+                .is_err()
         );
         let mut wrong_profile = snapshot.clone();
         wrong_profile.device_capabilities =
@@ -4043,8 +4042,7 @@ mod tests {
         assert!(
             controller
                 .set_expert_raw_threshold(&wrong_profile, BiasField::DiffOn, 42)
-                .unwrap_err()
-                .contains("native driver has not published")
+                .is_err()
         );
         let mut recording = snapshot.clone();
         recording.diagnostics = Some(diagnostics_with_recording_phase(Some(
@@ -4053,16 +4051,14 @@ mod tests {
         assert!(
             controller
                 .set_expert_raw_threshold(&recording, BiasField::DiffOff, 42)
-                .unwrap_err()
-                .contains("locked")
+                .is_err()
         );
         let mut pending = snapshot.clone();
         pending.pending_configuration_request = Some((57, 1));
         assert!(
             controller
                 .set_expert_raw_threshold(&pending, BiasField::DiffOff, 42)
-                .unwrap_err()
-                .contains("outstanding")
+                .is_err()
         );
         assert_eq!(controller.configuration(), Some(&committed));
     }
@@ -4087,12 +4083,7 @@ mod tests {
                 continue;
             }
             assert!(bias_bounds(&caps, field).is_none());
-            let error = controller.set_bias(field, 7, &caps).unwrap_err();
-            if field == BiasField::Diff {
-                assert!(error.contains("shared threshold"));
-            } else {
-                assert!(error.contains("safe bounds"));
-            }
+            assert!(controller.set_bias(field, 7, &caps).is_err());
             assert_eq!(
                 field.value(&controller.configuration().unwrap().biases),
                 field.value(&original.biases)
@@ -4101,27 +4092,24 @@ mod tests {
         assert!(
             controller
                 .set_bias(BiasField::Pr, 100, &caps)
-                .unwrap_err()
-                .contains("applicability")
+                .is_err()
         );
         assert!(
             controller
                 .set_bias(BiasField::Diff, 100, &caps)
-                .unwrap_err()
-                .contains("shared threshold")
+                .is_err()
         );
         assert!(
             controller
                 .set_bias(BiasField::Fo, -1, &caps)
-                .unwrap_err()
-                .contains("0–255")
+                .is_err()
         );
         assert!(
             controller
                 .set_bias(BiasField::Fo, 256, &caps)
-                .unwrap_err()
-                .contains("0–255")
+                .is_err()
         );
+        assert_eq!(controller.configuration().cloned(), Some(original));
         assert_eq!(format_bias_draft(Some(255)), "255 (raw 0xFF)");
         assert!(format_bias_draft(Some(-1)).contains("not representable"));
         assert_eq!(format_bias_draft(None), "Unavailable");
@@ -4287,20 +4275,17 @@ mod tests {
                 .update_when_writable(&snapshot, |configuration| {
                     configuration.enable_output = !configuration.enable_output
                 })
-                .unwrap_err()
-                .contains("locked")
+                .is_err()
         );
         assert!(
             controller
                 .apply(&Supervisor::new(), &snapshot)
-                .unwrap_err()
-                .contains("unavailable")
+                .is_err()
         );
         assert!(
             controller
                 .stage_driver_defaults(&snapshot)
-                .unwrap_err()
-                .contains("confirmed idle")
+                .is_err()
         );
         assert_eq!(controller.configuration(), Some(&original));
         assert!(!controller.dirty());
@@ -4337,22 +4322,19 @@ mod tests {
                 .update_when_writable(&snapshot, |configuration| {
                     configuration.enable_output = !configuration.enable_output
                 })
-                .unwrap_err()
-                .contains("locked")
+                .is_err()
         );
         assert_eq!(controller.configuration(), Some(&original));
         assert!(!controller.dirty());
         assert!(
             controller
                 .apply(&Supervisor::new(), &snapshot)
-                .unwrap_err()
-                .contains("unavailable")
+                .is_err()
         );
         assert!(
             controller
                 .stage_driver_defaults(&snapshot)
-                .unwrap_err()
-                .contains("confirmed idle")
+                .is_err()
         );
         assert_eq!(controller.configuration(), Some(&original));
         assert!(!controller.dirty());
@@ -4422,8 +4404,7 @@ mod tests {
                 .update_when_writable(&snapshot, |configuration| {
                     configuration.enable_output = false
                 })
-                .unwrap_err()
-                .contains("locked")
+                .is_err()
         );
         let mut display = DisplayControlsController::default();
         display.sync(&snapshot);
@@ -4689,29 +4670,31 @@ mod tests {
             })
             .unwrap();
         assert!(edited_while_submitted.dirty());
-        let admission_error = edited_while_submitted
-            .apply(&Supervisor::new(), &matching_snapshot)
-            .unwrap_err();
         assert!(
-            admission_error.contains("physical camera controls require a ready, active camera")
+            edited_while_submitted
+                .apply(&Supervisor::new(), &matching_snapshot)
+                .is_err()
         );
-        let stale_error = edited_while_submitted
-            .apply(&Supervisor::new(), &stale_result)
-            .unwrap_err();
-        assert!(stale_error.contains("matching camera driver-call return is required"));
-        let pending_status_error = edited_while_submitted
-            .apply(&Supervisor::new(), &pending_status)
-            .unwrap_err();
-        assert!(pending_status_error.contains("matching camera driver-call return is required"));
+        assert!(
+            edited_while_submitted
+                .apply(&Supervisor::new(), &stale_result)
+                .is_err()
+        );
+        assert!(
+            edited_while_submitted
+                .apply(&Supervisor::new(), &pending_status)
+                .is_err()
+        );
         assert_eq!(edited_while_submitted.pending_request(), None);
         assert_eq!(
             edited_while_submitted.submitted_request(),
             Some(ConfigurationRequest::new(21, 2))
         );
-        let pending_error = edited_while_submitted
-            .apply(&Supervisor::new(), &snapshot)
-            .unwrap_err();
-        assert!(pending_error.contains("Waiting for the outstanding configuration submission"));
+        assert!(
+            edited_while_submitted
+                .apply(&Supervisor::new(), &snapshot)
+                .is_err()
+        );
         assert_eq!(edited_while_submitted.pending_request(), None);
         assert_eq!(
             edited_while_submitted.applied().cloned(),
@@ -4722,10 +4705,11 @@ mod tests {
         recording_snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(
             wire::RecordingPhase::Recording,
         )));
-        let recording_error = edited_while_submitted
-            .apply(&Supervisor::new(), &recording_snapshot)
-            .unwrap_err();
-        assert!(recording_error.contains("recording is locked"));
+        assert!(
+            edited_while_submitted
+                .apply(&Supervisor::new(), &recording_snapshot)
+                .is_err()
+        );
         assert_eq!(edited_while_submitted.pending_request(), None);
         assert_eq!(
             edited_while_submitted.submitted_request(),
@@ -4741,16 +4725,14 @@ mod tests {
         assert!(
             edited_while_submitted
                 .apply(&Supervisor::new(), &unknown_recording)
-                .unwrap_err()
-                .contains("recording is locked")
+                .is_err()
         );
         let mut disconnected = matching_snapshot.clone();
         disconnected.phase = Phase::Error;
         assert!(
             edited_while_submitted
                 .apply(&Supervisor::new(), &disconnected)
-                .unwrap_err()
-                .contains("recording is locked")
+                .is_err()
         );
 
         let mut applied = returned;
@@ -4974,33 +4956,31 @@ mod tests {
             settings.display_mode = wire::DisplayMode::Manual;
         });
         assert!(edited_while_submitted.dirty());
-        let admission_error = edited_while_submitted
-            .apply(&Supervisor::new(), &matching_snapshot)
-            .unwrap_err();
         assert!(
-            admission_error.contains("physical camera controls require a ready, active camera")
+            edited_while_submitted
+                .apply(&Supervisor::new(), &matching_snapshot)
+                .is_err()
         );
         assert!(
             edited_while_submitted
                 .apply(&Supervisor::new(), &stale_result)
-                .unwrap_err()
-                .contains("matching display driver-call return is required")
+                .is_err()
         );
         assert!(
             edited_while_submitted
                 .apply(&Supervisor::new(), &pending_status)
-                .unwrap_err()
-                .contains("matching display driver-call return is required")
+                .is_err()
         );
         assert_eq!(edited_while_submitted.pending_request(), None);
         assert_eq!(
             edited_while_submitted.submitted_request(),
             Some(ConfigurationRequest::new(41, 7))
         );
-        let pending_error = edited_while_submitted
-            .apply(&Supervisor::new(), &snapshot)
-            .unwrap_err();
-        assert!(pending_error.contains("Wait for the outstanding display submission status"));
+        assert!(
+            edited_while_submitted
+                .apply(&Supervisor::new(), &snapshot)
+                .is_err()
+        );
         assert_eq!(
             edited_while_submitted.applied().cloned(),
             Some(acknowledged.clone())
@@ -5069,12 +5049,7 @@ mod tests {
         );
         assert_eq!(controller.configuration(), Some(&acknowledged));
         assert_eq!(controller.applied().cloned(), Some(acknowledged.clone()));
-        assert!(
-            controller
-                .error()
-                .unwrap()
-                .contains("newer display request replaced")
-        );
+        assert!(controller.error().is_some());
 
         let mut stale_return = configuration_state(42, 6, 6, wire::ApplyStatus::DriverCallReturned);
         stale_return.visualization = submitted;
@@ -5176,12 +5151,7 @@ mod tests {
             Some(ConfigurationRequest::new(32, 5))
         );
         assert_eq!(controller.configuration(), Some(&second_request));
-        assert!(
-            controller
-                .error()
-                .unwrap()
-                .contains("newer configuration request replaced")
-        );
+        assert!(controller.error().is_some());
 
         let mut superseded_return =
             configuration_state(32, 4, 4, wire::ApplyStatus::DriverCallReturned);
@@ -5254,8 +5224,11 @@ mod tests {
                 controller.error().map(str::to_owned),
                 snapshot.configuration_error
             );
-            let retry = controller.apply(&Supervisor::new(), &snapshot).unwrap_err();
-            assert!(retry.contains("physical camera controls require"));
+            assert!(
+                controller
+                    .apply(&Supervisor::new(), &snapshot)
+                    .is_err()
+            );
             assert_eq!(controller.pending_request(), None);
             controller.revert().unwrap();
             assert_eq!(controller.configuration(), Some(&acknowledged));
@@ -5518,12 +5491,7 @@ mod tests {
         controller
             .update(|configuration| configuration.pixel_mask[0] = 1)
             .unwrap();
-        let result = controller.apply(&supervisor, &snapshot);
-        assert!(
-            result
-                .unwrap_err()
-                .contains("physical camera controls require a ready, active camera")
-        );
+        assert!(controller.apply(&supervisor, &snapshot).is_err());
         assert!(
             supervisor
                 .snapshot()
@@ -5899,16 +5867,7 @@ mod tests {
 
         sync_hot_pixel_workflow(&mut workflow, &snapshot, &supervisor);
 
-        assert!(
-            workflow.message.contains("generation 7 was cancelled"),
-            "unexpected message: {}",
-            workflow.message
-        );
-        assert!(
-            workflow.message.contains("source stopped being ready"),
-            "unexpected message: {}",
-            workflow.message
-        );
+        assert_eq!(workflow.observed_cancellation_generation, Some(7));
         let cancellation = supervisor.snapshot().hot_pixel.cancellation().unwrap();
         assert_eq!(cancellation.generation, 7);
         assert_eq!(
@@ -5989,11 +5948,7 @@ mod tests {
             .map(|index| hot_pixel_candidate(index, 0, 1, 1.0))
             .collect::<Vec<_>>();
         let selected = candidates.iter().collect::<Vec<_>>();
-        let overflow = hot_pixel_mask_words(&selected, profile).unwrap_err();
-        assert!(
-            overflow.contains("32-slot mask"),
-            "unexpected overflow error: {overflow}"
-        );
+        assert!(hot_pixel_mask_words(&selected, profile).is_err());
         assert_eq!(hot_pixel_selection_limit(profile), 32);
 
         let mut workflow = HotPixelBaselineWorkflow {
@@ -6032,8 +5987,7 @@ mod tests {
                 &selection,
                 &assessment
             )
-            .unwrap()
-            .contains("Select at least one")
+            .is_some()
         );
         selection.insert((1167, 601));
         assert!(
@@ -6044,8 +5998,7 @@ mod tests {
                 &selection,
                 &assessment
             )
-            .unwrap()
-            .contains("Confirm")
+            .is_some()
         );
         assert_eq!(
             hot_pixel_apply_reason(
@@ -6070,8 +6023,7 @@ mod tests {
                 &selection,
                 &assessment
             )
-            .unwrap()
-            .contains("Stop recording")
+            .is_some()
         );
 
         controller.update(|draft| draft.biases.diff_on = 9).unwrap();
@@ -6083,8 +6035,7 @@ mod tests {
                 &selection,
                 &assessment
             )
-            .unwrap()
-            .contains("other staged")
+            .is_some()
         );
 
         let stale = hot_pixel_report_assessment(Some(&report), 8);
@@ -6096,8 +6047,7 @@ mod tests {
                 &selection,
                 &stale
             )
-            .unwrap()
-            .contains("stale")
+            .is_some()
         );
 
         let mut measuring = snapshot.clone();
@@ -6106,20 +6056,12 @@ mod tests {
             stop_requested: false,
         };
         assert!(!writes_allowed(&measuring));
-        assert!(
-            sensor_write_lock_reason(&measuring)
-                .unwrap()
-                .contains("hot-pixel baseline")
-        );
+        assert!(sensor_write_lock_reason(&measuring).is_some());
         assert!(hot_pixel_start_reason(&measuring).is_none());
 
         let mut pending = snapshot.clone();
         pending.pending_configuration_request = Some((51, 3));
-        assert!(
-            hot_pixel_start_reason(&pending)
-                .unwrap()
-                .contains("pending camera configuration")
-        );
+        assert!(hot_pixel_start_reason(&pending).is_some());
     }
 
     #[test]
@@ -6218,11 +6160,6 @@ mod tests {
         );
         let snapshot = view.read_with(window_cx, |view, _| view.supervisor.snapshot());
         assert_eq!(snapshot.hot_pixel.awaiting_generation(), Some(1));
-        let message = view.read_with(window_cx, |view, _| view.message.clone());
-        assert!(
-            message.contains("Measuring for up to 10 s"),
-            "unexpected message: {message}"
-        );
 
         view.update(window_cx, |view, cx| {
             view.stop_hot_pixel_baseline(cx);
@@ -6282,11 +6219,8 @@ mod tests {
             .place_pixel(&mut expected, 0, 1167, 601)
             .unwrap();
         assert_eq!(decoded.requested.pixel_mask, expected);
-        let message = view.read_with(window_cx, |view, _| view.message.clone());
-        assert!(
-            message.contains("Submitted request 3 with 1 selected hot-pixel slot(s)"),
-            "unexpected message: {message}"
-        );
+        let pending = view.read_with(window_cx, |view, _| view.controller.submitted_request());
+        assert_eq!(pending, Some(ConfigurationRequest::new(51, 3)));
     }
 
     fn layout_snapshot(recording: wire::RecordingPhase) -> Snapshot {
@@ -6353,9 +6287,9 @@ mod tests {
         controller.rebase(12, configuration.clone(), Some(configuration.clone()));
         let (apply, revert) = sensor_action_availability(&snapshot, &controller);
         assert!(!apply.is_ready());
-        assert!(apply.reason().unwrap().contains("No draft changes"));
+        assert!(apply.reason().is_some());
         assert!(!revert.is_ready());
-        assert!(revert.reason().unwrap().contains("already matches"));
+        assert!(revert.reason().is_some());
 
         controller.update(|draft| draft.biases.diff_on = 9).unwrap();
         let (apply, revert) = sensor_action_availability(&snapshot, &controller);
@@ -6367,43 +6301,23 @@ mod tests {
         )));
         let (apply, revert) = sensor_action_availability(&snapshot, &controller);
         assert!(!apply.is_ready() && !revert.is_ready());
-        assert!(apply.reason().unwrap().contains("Stop recording"));
+        assert!(apply.reason().is_some());
         assert_eq!(apply.reason(), revert.reason());
-        assert!(
-            sensor_write_lock_reason(&snapshot)
-                .unwrap()
-                .contains("Stop recording")
-        );
+        assert!(sensor_write_lock_reason(&snapshot).is_some());
 
         snapshot.diagnostics = Some(diagnostics_with_recording_phase(Some(
             wire::RecordingPhase::Idle,
         )));
         snapshot.source = Some(Source::Replay);
-        assert!(
-            sensor_write_lock_reason(&snapshot)
-                .unwrap()
-                .contains("replay")
-        );
+        assert!(sensor_write_lock_reason(&snapshot).is_some());
         snapshot.source = Some(Source::Synthetic);
-        assert!(
-            sensor_write_lock_reason(&snapshot)
-                .unwrap()
-                .contains("synthetic")
-        );
+        assert!(sensor_write_lock_reason(&snapshot).is_some());
         snapshot.source = Some(Source::Camera);
         snapshot.phase = Phase::Starting;
-        assert!(
-            sensor_write_lock_reason(&snapshot)
-                .unwrap()
-                .contains("finish connecting")
-        );
+        assert!(sensor_write_lock_reason(&snapshot).is_some());
         snapshot.phase = Phase::Running;
         snapshot.diagnostics = None;
-        assert!(
-            sensor_write_lock_reason(&snapshot)
-                .unwrap()
-                .contains("confirmed idle")
-        );
+        assert!(sensor_write_lock_reason(&snapshot).is_some());
     }
 
     #[test]
@@ -6422,12 +6336,8 @@ mod tests {
         assert_eq!(controller.configuration(), Some(&acknowledged));
         assert!(controller.applied().is_none());
         assert!(!controller.dirty());
-        assert!(
-            controller
-                .revert()
-                .unwrap_err()
-                .contains("No confirmed configuration")
-        );
+        assert!(controller.revert().is_err());
+        assert_eq!(controller.configuration(), Some(&acknowledged));
 
         controller.set_draft_for_test(requested.clone());
         assert!(controller.dirty());

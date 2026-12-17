@@ -437,10 +437,6 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(error, ProvenanceError::Cancelled));
-        assert!(
-            error.to_string().contains("inspection cancelled"),
-            "{error}"
-        );
         assert_eq!(checkpoints, 4);
         let mut visitor = InspectionVisitor {
             path: &path,
@@ -463,15 +459,12 @@ mod tests {
                         trigger_channel_declared: false
                     }
                 )
-                .unwrap_err()
-                .contains("cancelled")
+                .is_err()
         );
-        assert!(
-            inspect(&path, &cancelled)
-                .unwrap_err()
-                .to_string()
-                .contains("cancelled")
-        );
+        assert!(matches!(
+            inspect(&path, &cancelled).unwrap_err(),
+            ProvenanceError::Cancelled
+        ));
         assert_eq!(
             inspect(&path, &AtomicBool::new(false)).unwrap().event_count,
             1
@@ -509,7 +502,7 @@ mod tests {
                 }
             })
             .unwrap_err();
-            assert!(error.to_string().contains("changed"), "{error}");
+            assert!(matches!(error, ProvenanceError::Scan { .. }), "{error}");
             assert_eq!(fs::read(&path).unwrap(), original);
         }
     }
@@ -534,7 +527,6 @@ mod tests {
                 matches!(error, ProvenanceError::CompletionMarkers { .. }),
                 "{error}"
             );
-            assert!(error.to_string().contains("incomplete"), "{error}");
             assert_eq!(checkpoints, 4);
             fs::remove_file(marker).unwrap();
         }

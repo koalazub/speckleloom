@@ -256,10 +256,10 @@ fn verify_camera_outcome_readback(path: &Path, expected_error: &str) {
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect_err("failed acquisition was accepted as complete");
-        assert!(
-            error.to_string().to_lowercase().contains("incomplete"),
-            "{error}"
-        );
+        assert!(matches!(
+            error,
+            prophesee_events::provenance::ProvenanceError::CompletionMarkers { .. }
+        ));
     }
 }
 

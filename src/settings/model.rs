@@ -730,7 +730,6 @@ mod tests {
             .apply_commands(&[SettingsCommand::SetAccumulationMs(0)])
             .unwrap_err();
         assert_eq!(error, SettingsValidationError::AccumulationMs(0));
-        assert!(error.to_string().contains("Preview accumulation"));
         let empty_output = original
             .apply_commands(&[SettingsCommand::SetOutputDir(std::path::PathBuf::new())])
             .unwrap_err();

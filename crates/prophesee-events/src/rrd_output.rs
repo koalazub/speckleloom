@@ -427,16 +427,14 @@ mod tests {
         let mut output = RrdOutput::create(&destination, 1024).unwrap();
         fs::write(output.path(), b"derived data").unwrap();
         let error = output.commit_with_sync(fail_sync_at(2)).unwrap_err();
+        let RrdOutputError::PublicationIncomplete { source, .. } = &error else {
+            panic!("expected incomplete publication, got {error}");
+        };
         assert!(matches!(
-            &error,
-            RrdOutputError::PublicationIncomplete { .. }
+            source.as_ref(),
+            RrdOutputError::SyncDirectory { source }
+                if source.to_string().contains("injected directory sync failure")
         ));
-        assert!(
-            error
-                .to_string()
-                .contains("injected directory sync failure")
-        );
-        assert!(error.to_string().contains("incomplete Rerun publication"));
         assert!(output.marker.exists() && output.recovery.exists());
         assert_eq!(fs::read(&destination).unwrap(), b"derived data");
         assert!(RrdOutput::create(&destination, 1024).is_err());
@@ -482,7 +480,6 @@ mod tests {
             source.as_ref(),
             RrdOutputError::SyncMarkerRemoval { .. }
         ));
-        assert!(error.to_string().contains("incomplete marker restored"));
         assert!(output.marker.exists() && output.recovery.exists());
         assert_eq!(output.commit().unwrap(), 12);
         assert!(!output.marker.exists());
@@ -512,12 +509,20 @@ mod tests {
                 }
             })
             .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("cannot restore incomplete marker")
-        );
-        assert!(error.to_string().contains(&recovery.display().to_string()));
+        let RrdOutputError::PublicationIncomplete {
+            source,
+            recovery: reported_recovery,
+            ..
+        } = &error
+        else {
+            panic!("expected incomplete publication, got {error}");
+        };
+        assert!(matches!(
+            &**source,
+            RrdOutputError::SyncMarkerRemoval { source, .. }
+                if source.to_string().contains("injected marker removal sync failure")
+        ));
+        assert_eq!(reported_recovery, &recovery);
         assert!(output.commit().is_err());
         drop(output);
         assert_eq!(fs::read(marker).unwrap(), b"other owner's marker");
@@ -536,13 +541,11 @@ mod tests {
         fs::remove_file(&destination).unwrap();
         fs::write(&destination, b"other owner").unwrap();
         let staged = output.path.clone();
-        assert!(
-            output
-                .commit()
-                .unwrap_err()
-                .to_string()
-                .contains("publication changed")
-        );
+        let error = output.commit().unwrap_err();
+        let RrdOutputError::PublicationIncomplete { source, .. } = &error else {
+            panic!("expected incomplete publication, got {error}");
+        };
+        assert!(matches!(source.as_ref(), RrdOutputError::PublicationChanged));
         drop(output);
         assert_eq!(fs::read(destination).unwrap(), b"other owner");
         assert_eq!(fs::read(staged).unwrap(), b"derived data");

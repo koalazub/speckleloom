@@ -1444,29 +1444,50 @@ impl RawSinkBoundary {
     }
 }
 
+enum BatchWaitClock {
+    System,
+    #[cfg(test)]
+    Manual(Arc<Mutex<Instant>>),
+}
+
+impl BatchWaitClock {
+    fn now(&self) -> Instant {
+        match self {
+            Self::System => Instant::now(),
+            #[cfg(test)]
+            Self::Manual(now) => *now
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        }
+    }
+}
+
 struct DecodedBatchWait<'a> {
     recorder: &'a TransportTelemetryRecorder,
+    clock: &'a BatchWaitClock,
     parked_at: Option<Instant>,
 }
 
 impl<'a> DecodedBatchWait<'a> {
-    fn new(recorder: &'a TransportTelemetryRecorder) -> Self {
+    fn new(recorder: &'a TransportTelemetryRecorder, clock: &'a BatchWaitClock) -> Self {
         Self {
             recorder,
+            clock,
             parked_at: None,
         }
     }
 
     fn park(&mut self) {
-        self.parked_at.get_or_insert_with(Instant::now);
+        self.parked_at.get_or_insert_with(|| self.clock.now());
     }
 }
 
 impl Drop for DecodedBatchWait<'_> {
     fn drop(&mut self) {
         if let Some(parked_at) = self.parked_at {
-            self.recorder
-                .observe_decoded_batch_wait(parked_at.elapsed());
+            self.recorder.observe_decoded_batch_wait(
+                self.clock.now().saturating_duration_since(parked_at),
+            );
         }
     }
 }
@@ -1535,6 +1556,7 @@ struct BatchQueue {
     consumer_waiters_changed: Condvar,
     telemetry: Arc<TransportTelemetryRecorder>,
     recording_active: Arc<AtomicBool>,
+    wait_clock: BatchWaitClock,
 }
 
 impl BatchQueue {
@@ -1546,9 +1568,30 @@ impl BatchQueue {
         )
     }
 
+    #[cfg(test)]
+    fn with_manual_wait_clock(now: Arc<Mutex<Instant>>) -> Self {
+        Self::with_wait_clock_and_recording_flag(
+            Arc::new(TransportTelemetryRecorder::default()),
+            Arc::new(AtomicBool::new(false)),
+            BatchWaitClock::Manual(now),
+        )
+    }
+
     fn with_recording_flag(
         telemetry: Arc<TransportTelemetryRecorder>,
         recording_active: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_wait_clock_and_recording_flag(
+            telemetry,
+            recording_active,
+            BatchWaitClock::System,
+        )
+    }
+
+    fn with_wait_clock_and_recording_flag(
+        telemetry: Arc<TransportTelemetryRecorder>,
+        recording_active: Arc<AtomicBool>,
+        wait_clock: BatchWaitClock,
     ) -> Self {
         Self {
             state: Mutex::new(BatchQueueState {
@@ -1563,6 +1606,7 @@ impl BatchQueue {
             consumer_waiters_changed: Condvar::new(),
             telemetry,
             recording_active,
+            wait_clock,
         }
     }
 
@@ -1685,7 +1729,7 @@ impl BatchQueue {
         timeout: Option<Duration>,
     ) -> Result<NativeCameraRead, NativeAcquisitionError> {
         let deadline = timeout.map(|duration| Instant::now() + duration);
-        let mut wait = DecodedBatchWait::new(self.telemetry.as_ref());
+        let mut wait = DecodedBatchWait::new(self.telemetry.as_ref(), &self.wait_clock);
         let mut state = self.lock_state();
         loop {
             if state.wake_pending {
@@ -4704,19 +4748,21 @@ mod tests {
 
     #[test]
     fn decoded_batch_wait_is_measured_for_a_parked_consumer() {
-        let queue = Arc::new(BatchQueue::new());
+        let start = Instant::now();
+        let now = Arc::new(Mutex::new(start));
+        let queue = Arc::new(BatchQueue::with_manual_wait_clock(Arc::clone(&now)));
         let telemetry = queue.telemetry();
         let consumer_queue = Arc::clone(&queue);
         let consumer = thread::spawn(move || consumer_queue.next_batch());
         queue.wait_for_consumer();
-        thread::sleep(Duration::from_millis(25));
+        *now.lock().unwrap() = start + Duration::from_millis(25);
         assert!(queue.push(empty_batch()));
         let NativeCameraRead::Recorded(_) = consumer.join().unwrap().unwrap() else {
             panic!("the consumer must receive the queued batch");
         };
         let waited = telemetry.snapshot();
-        assert!(waited.decoded_batch_wait_high_water_us >= 5_000);
-        assert!(waited.decoded_batch_wait_total_us >= waited.decoded_batch_wait_high_water_us);
+        assert_eq!(waited.decoded_batch_wait_high_water_us, 25_000);
+        assert_eq!(waited.decoded_batch_wait_total_us, 25_000);
     }
 
     #[test]

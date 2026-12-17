@@ -121,7 +121,10 @@ fn create_removes_partial_container_when_preamble_write_or_sync_fails() {
             Err(error) => error,
         };
         assert!(
-            error.to_string().contains(expected_message),
+            matches!(
+                &error,
+                crate::RawEvt3Error::Io(source) if source.to_string().contains(expected_message)
+            ),
             "{name}: {error}"
         );
         assert!(!path.exists(), "{name}: partial container must be removed");

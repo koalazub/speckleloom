@@ -43,15 +43,42 @@ fn finalized(
     let marker = PathBuf::from(format!("{}.INCOMPLETE.txt", path.display()));
     loop {
         reap_native_rerun(lifecycle, geometry(), stats, bus);
-        if lifecycle.session.is_none() && path.is_file() && !marker.exists() {
+        let Some(session) = lifecycle.session.as_ref() else {
+            assert!(path.is_file(), "Rerun did not create {}", path.display());
+            assert!(
+                !marker.exists(),
+                "Rerun retained an incomplete marker for {}",
+                path.display()
+            );
             return;
-        }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
-            Instant::now() < deadline,
+            !remaining.is_zero(),
             "Rerun did not finalize: {}",
             path.display()
         );
-        thread::sleep(Duration::from_millis(5));
+        assert!(
+            session.wait_until_finished(remaining),
+            "Rerun did not finalize: {}",
+            path.display()
+        );
+    }
+}
+
+fn wait_recording_started(stats: &Arc<Mutex<StreamStats>>, bus: &OutputBus, deadline: Instant) {
+    let mut state = bus.state.lock().expect("output state");
+    loop {
+        if stats.lock().unwrap().recording.phase() == wire::RecordingPhase::Recording {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "recording did not start");
+        let (next, _) = bus
+            .changed
+            .wait_timeout(state, remaining)
+            .expect("output state");
+        state = next;
     }
 }
 
@@ -103,8 +130,16 @@ fn production_handler_disables_and_reenables_after_reaping_old_session() {
         {
             break;
         }
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "old Rerun session did not finish");
+        let session = lifecycle
+            .session
+            .as_ref()
+            .expect("pending replacement session keeps the old one active");
+        assert!(
+            session.wait_until_finished(remaining),
+            "old Rerun session did not finish"
+        );
     }
     handle_rerun_command(
         &mut lifecycle,
@@ -258,10 +293,7 @@ fn visualization_sampling_preserves_exact_primary_mcap_events_and_triggers() {
         ))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while stats.lock().unwrap().recording.phase() != wire::RecordingPhase::Recording {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(5));
-    }
+    wait_recording_started(&stats, &bus, deadline);
     let mut lifecycle = NativeRerunLifecycle::new(ViewerDeployment::Headless);
     handle_rerun_command(
         &mut lifecycle,

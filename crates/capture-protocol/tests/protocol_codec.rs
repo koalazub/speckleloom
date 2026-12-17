@@ -1935,6 +1935,43 @@ fn control_packet_reader_matches_envelope_bounds() {
 }
 
 #[test]
+fn envelope_union_mismatch_and_default_unhandled_payloads_are_rejected() {
+    let mut builder = FlatBufferBuilder::new();
+    let missing_payload = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: capture_protocol_core::PROTOCOL_VERSION,
+            payload_type: wire::Payload::Frame,
+            payload: None,
+        },
+    );
+    builder.finish_size_prefixed(missing_payload, Some("PCAP"));
+    assert_eq!(
+        decode_size_prefixed(builder.finished_data(), &mut 0),
+        Err(ProtocolError::UnknownUnion)
+    );
+
+    let mut builder = FlatBufferBuilder::new();
+    let payload =
+        wire::ReplayAnalysisReady::create(&mut builder, &wire::ReplayAnalysisReadyArgs::default());
+    let unhandled = wire::Envelope::create(
+        &mut builder,
+        &wire::EnvelopeArgs {
+            version: capture_protocol_core::PROTOCOL_VERSION,
+            payload_type: wire::Payload::ReplayAnalysisReady,
+            payload: Some(payload.as_union_value()),
+        },
+    );
+    builder.finish_size_prefixed(unhandled, Some("PCAP"));
+    assert_eq!(
+        decode_size_prefixed(builder.finished_data(), &mut 0),
+        Err(ProtocolError::UnsupportedPayload(
+            wire::Payload::ReplayAnalysisReady
+        ))
+    );
+}
+
+#[test]
 fn extension_hook_receives_unhandled_payloads_once() {
     let packet = encode_command(CommandKind::Shutdown, "", 0).unwrap();
     let mut calls = 0;

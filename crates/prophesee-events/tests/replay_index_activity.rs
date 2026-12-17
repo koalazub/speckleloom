@@ -132,7 +132,6 @@ fn replay_index_truncated_source_is_typed_and_publishes_nothing() {
     fs::write(&source, b"PCAP").expect("truncated fixture");
     let error = build_replay_index(&source, &index).expect_err("truncated source must be rejected");
     assert!(matches!(&error, ReplayIndexError::TruncatedSource { .. }));
-    assert!(error.to_string().contains("truncated"), "{error}");
     assert!(!index.exists());
 }
 

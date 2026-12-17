@@ -155,6 +155,15 @@ impl SessionStatus {
             .unwrap_or_else(|error| error.into_inner())
             .recording_state = RecordingState::Finalized;
     }
+
+    fn mark_finished(&self) {
+        let _snapshot = self
+            .snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.finished.store(true, Ordering::Release);
+        self.changed.notify_all();
+    }
 }
 
 struct RerunWork {
@@ -434,8 +443,7 @@ impl NativeRerun {
                     worker_input.close();
                     fail(&worker_status, error);
                 }
-                worker_status.finished.store(true, Ordering::Release);
-                worker_status.changed.notify_all();
+                worker_status.mark_finished();
                 (worker_status.wake)();
             })
             .map_err(|error| format!("cannot start native Rerun worker: {error}"))?;
@@ -510,6 +518,24 @@ impl NativeRerun {
 
     pub fn is_finished(&self) -> bool {
         self.status.finished.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub fn wait_until_finished(&self, timeout: Duration) -> bool {
+        let snapshot = self
+            .status
+            .snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (snapshot, _) = self
+            .status
+            .changed
+            .wait_timeout_while(snapshot, timeout, |_| {
+                !self.status.finished.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(|error| error.into_inner());
+        drop(snapshot);
+        self.is_finished()
     }
 
     pub fn set_target_fps(&self, target_fps: u16) {

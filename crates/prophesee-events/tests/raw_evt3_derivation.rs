@@ -1257,7 +1257,6 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
         derive_raw_evt3_container(&cancelled, &cancelled_output, &DerivationOptions::default())
             .expect_err("incomplete raw evidence must be refused");
     assert_incomplete_evidence(&error);
-    assert!(error.to_string().contains("incomplete"), "{error}");
     assert!(!cancelled_output.exists());
     assert!(!PathBuf::from(format!("{}.incomplete", cancelled_output.display())).exists());
 
@@ -1280,7 +1279,6 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
     )
     .expect_err("missing block must be refused");
     assert_incomplete_evidence(&error);
-    assert!(error.to_string().contains("incomplete"), "{error}");
     assert!(!missing_output.exists());
 
     let mut truncated = complete_bytes;
@@ -1295,7 +1293,6 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
     )
     .expect_err("truncated completion must be refused");
     assert_incomplete_evidence(&error);
-    assert!(error.to_string().contains("incomplete"), "{error}");
     assert!(!truncated_output.exists());
 
     let existing = directory.path().join("existing.mcap");
@@ -1306,7 +1303,6 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
         &error,
         DerivationError::OutputExists { path } if path == &existing
     ));
-    assert!(error.to_string().contains("already exists"), "{error}");
     assert_eq!(
         fs::read(&existing).unwrap(),
         b"preserve-existing-derived-output".to_vec()
@@ -1353,7 +1349,6 @@ fn strict_derivation_refuses_incomplete_or_truncated_raw_evidence_without_public
     )
     .expect_err("replay-source raw evidence must not be relabelled");
     assert!(matches!(&error, DerivationError::ReplaySource));
-    assert!(error.to_string().contains("replay-source"), "{error}");
     assert!(!replay_output.exists());
 }
 

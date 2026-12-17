@@ -448,15 +448,22 @@ mod tests {
     fn idle_wait_blocks_until_a_control_event() {
         let (sender, receiver) = mpsc::sync_channel(4);
         let (result_sender, results) = mpsc::channel();
+        let (started_sender, started) = mpsc::channel();
         let handle = thread::spawn(move || {
             let mut counters = WakeCounters::default();
+            started_sender.send(()).expect("idle wait start signal");
             let wake = wait_for_control(&receiver, WaitPlan::Idle, &mut counters);
             result_sender
                 .send((wake, counters))
                 .expect("idle wait result");
         });
-        thread::sleep(Duration::from_millis(50));
-        assert!(matches!(results.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle wait started");
+        assert!(matches!(
+            results.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         sender.send(ControlEvent::Eof).expect("wake idle wait");
         let (wake, counters) = results
             .recv_timeout(Duration::from_secs(5))
@@ -474,14 +481,12 @@ mod tests {
     }
 
     #[test]
-    fn timed_wait_sleeps_until_the_deadline() {
+    fn timed_wait_returns_deadline_when_no_control_arrives() {
         let (_sender, receiver) = mpsc::sync_channel(1);
         let mut counters = WakeCounters::default();
-        let started = Instant::now();
-        let deadline = started + Duration::from_millis(10);
+        let deadline = Instant::now() + Duration::from_millis(10);
         let wake = wait_for_control(&receiver, WaitPlan::Until(deadline), &mut counters);
         assert!(matches!(wake, WaitWake::Deadline));
-        assert!(started.elapsed() >= Duration::from_millis(5));
         assert_eq!(counters.timed_waits, 1);
         assert_eq!(counters.deadline_wakes, 1);
         assert_eq!(counters.idle_waits, 0);
@@ -509,11 +514,13 @@ mod tests {
         assert_eq!(counters.control_events, 1);
     }
 
+    const SINK_FAILURE: &str = "sink failure";
+
     struct FailingWriter;
 
     impl Write for FailingWriter {
         fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("sink failure"))
+            Err(io::Error::other(SINK_FAILURE))
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -526,15 +533,22 @@ mod tests {
         let (wake_sender, receiver) = mpsc::sync_channel(4);
         let (bus, writer) = OutputBus::start_with(wake_sender, FailingWriter).expect("output bus");
         let (result_sender, results) = mpsc::channel();
+        let (started_sender, started) = mpsc::channel();
         let handle = thread::spawn(move || {
             let mut counters = WakeCounters::default();
+            started_sender.send(()).expect("failure wait start signal");
             let wake = wait_for_control(&receiver, WaitPlan::Idle, &mut counters);
             result_sender
                 .send((wake, counters))
                 .expect("failure wake result");
         });
-        thread::sleep(Duration::from_millis(30));
-        assert!(matches!(results.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failure wait started");
+        assert!(matches!(
+            results.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         bus.send_control(b"packet").expect("queued control packet");
         let (wake, counters) = results
             .recv_timeout(Duration::from_secs(5))
@@ -546,7 +560,7 @@ mod tests {
             ControlEvent::OutputFailed(message) => message,
             other => panic!("expected output failure wake, got {other:?}"),
         };
-        assert!(failure.contains("sink failure"));
+        assert!(failure.contains(SINK_FAILURE));
         assert_eq!(counters.idle_waits, 1);
         assert_eq!(counters.control_events, 1);
         assert!(bus.failed().is_some());

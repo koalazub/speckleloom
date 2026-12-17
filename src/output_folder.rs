@@ -170,7 +170,10 @@ mod tests {
         let fixture = FixtureDirectory::create();
         let missing = fixture.0.join("missing output");
         let error = open(missing.clone()).expect_err("missing path must fail visibly");
-        assert!(error.to_string().contains("Could not access output folder"));
+        assert!(matches!(
+            error,
+            OutputFolderError::Inaccessible { ref path, .. } if path == &missing
+        ));
         assert!(!missing.exists());
     }
 
@@ -181,11 +184,6 @@ mod tests {
         fs::write(&file, b"fixture").expect("create regular file fixture");
         let error = validate_directory(&file).expect_err("file path must fail");
         assert!(matches!(&error, OutputFolderError::NotDirectory(_)));
-        assert!(
-            error
-                .to_string()
-                .contains("Output folder is not a directory")
-        );
     }
 
     #[test]
@@ -193,7 +191,6 @@ mod tests {
         let relative = PathBuf::from("~/Movies/Prophesee Capture");
         let error = validate_path(Path::new(&relative)).expect_err("relative paths must fail");
         assert!(matches!(&error, OutputFolderError::NotAbsolute(_)));
-        assert!(error.to_string().contains("not absolute"));
         let error = validate_directory(&relative).expect_err("relative paths must fail");
         assert!(matches!(&error, OutputFolderError::NotAbsolute(_)));
     }

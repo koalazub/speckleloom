@@ -257,22 +257,17 @@ fn preset_rejects_unavailable_mask_and_flag_fields_with_their_own_labels() {
     let mut original = DeviceControlsController::default();
     original.sync(&snapshot);
     let checkpoint = original.preset_checkpoint(&snapshot).unwrap();
-    let cases: [(wire::AttributeId, &str, PresetMutation); 5] = [
-        (wire::AttributeId::XMask, "X mask", change_x_mask),
-        (wire::AttributeId::YMask, "Y mask", change_y_mask),
-        (wire::AttributeId::PixelMask, "Pixel mask", change_pixel_mask),
+    let cases: [(wire::AttributeId, PresetMutation); 5] = [
+        (wire::AttributeId::XMask, change_x_mask),
+        (wire::AttributeId::YMask, change_y_mask),
+        (wire::AttributeId::PixelMask, change_pixel_mask),
         (
             wire::AttributeId::MaskIntersectionOnly,
-            "mask intersection only",
             change_mask_intersection_only,
         ),
-        (
-            wire::AttributeId::EnableOutput,
-            "event output",
-            change_enable_output,
-        ),
+        (wire::AttributeId::EnableOutput, change_enable_output),
     ];
-    for (id, label, change) in cases {
+    for (id, change) in cases {
         let mut candidate = checkpoint.draft.clone();
         change(&mut candidate);
         let preset = preset_for(&snapshot, candidate);
@@ -290,8 +285,8 @@ fn preset_rejects_unavailable_mask_and_flag_fields_with_their_own_labels() {
         let error = controller
             .stage_preset(&preset, &checkpoint, &blocked, false)
             .unwrap_err();
+        let label = attribute_label(id).expect("non-bias field label");
         assert!(error.contains(label), "{error}");
-        assert!(!error.contains("unknown bias"), "{error}");
         assert_eq!(controller.configuration().cloned(), original.configuration().cloned());
         assert_eq!(controller.applied().cloned(), original.applied().cloned());
     }

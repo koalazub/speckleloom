@@ -862,17 +862,19 @@ async fn mounted_camera_rail_shows_detected_hardware_without_interrupting_a_sess
             view.camera_discovery.auto_connect_prompt().cloned(),
         )
     });
-    assert!(matches!(
-        state,
-        CameraDiscoveryState::Detected(ref cameras) if cameras.len() == 1
-    ));
-    assert!(state.hardware_label().contains("Workshop Camera"));
-    assert!(!state.hardware_label().contains("disconnected"));
-    assert!(state.hardware_detail().contains("SN-42"));
-    assert!(status.contains("Camera detected"));
-    assert_eq!(prompt.unwrap().label(), "Camera detected");
-    let preview = ui_design::CameraConnectionState::from_snapshot(&supervisor.snapshot());
-    assert!(!preview.label().contains("disconnected"));
+    assert_eq!(state.supported_count(), 1);
+    let cameras = state.detected_cameras();
+    assert_eq!(cameras.len(), 1);
+    assert_eq!(cameras[0].display_name, "Workshop Camera");
+    assert_eq!(cameras[0].serial, CameraSerial::Known("SN-42".into()));
+    let prompt = prompt.expect("detected camera exposes an auto-connect prompt");
+    assert_eq!(prompt.camera.display_name, "Workshop Camera");
+    assert_eq!(prompt.camera.serial, CameraSerial::Known("SN-42".into()));
+    assert!(status.starts_with(prompt.label()));
+    assert_eq!(
+        ui_design::CameraConnectionState::from_snapshot(&supervisor.snapshot()),
+        ui_design::CameraConnectionState::Disconnected
+    );
     assert_eq!(supervisor.snapshot().phase, Phase::Running);
     assert_eq!(supervisor.snapshot().source, Some(Source::Synthetic));
 }
@@ -893,16 +895,17 @@ async fn mounted_connect_camera_reports_multiple_cameras_without_starting_a_sess
     let (state, status) = capture.read_with(window_cx, |view, _| {
         (view.camera_discovery.state().clone(), view.status.clone())
     });
-    assert!(matches!(
-        state,
-        CameraDiscoveryState::Detected(ref cameras) if cameras.len() == 2
-    ));
+    assert_eq!(state.supported_count(), 2);
     assert_eq!(
         state.hardware_state(),
         ui_design::CameraHardwareState::Detected
     );
-    assert!(state.hardware_label().contains("2 supported cameras"));
-    assert!(status.contains("Disconnect all but one"));
+    assert_eq!(
+        status,
+        crate::camera_discovery::ManualConnectDecision::Multiple { supported_count: 2 }
+            .status_message()
+            .expect("multiple-camera decision reports guidance")
+    );
     assert_eq!(supervisor.snapshot().phase, Phase::Idle);
 }
 

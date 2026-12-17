@@ -539,17 +539,9 @@ fn background_index_reaches_complete_without_blocking_open() {
     let report = fixture(&path, 100_000, 1_000, 0);
     let mut reader = NativeReplayReader::open(&path).expect("open");
     assert!(!reader.info().index_state.is_complete());
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !reader.info().index_state.is_complete() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "background index did not complete"
-        );
-        assert!(!reader.info().index_state.is_failed());
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        reader.poll_index();
-    }
+    reader.index_now().expect("background index completes");
     let info = reader.info();
+    assert!(info.index_state.is_complete());
     assert!(info.activity_complete);
     assert_eq!(info.indexed_event_count, report.events);
     assert_eq!(info.indexed_trigger_count, report.triggers);
