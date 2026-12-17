@@ -31,11 +31,24 @@ mod worker;
 
 use std::process::ExitCode;
 
+use anyhow::Context;
+
+fn render_process_error(error: &anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn run_process() -> anyhow::Result<ExitCode> {
+    let code = session::run()
+        .map_err(anyhow::Error::msg)
+        .context("capture replay process failed")?;
+    Ok(ExitCode::from(code))
+}
+
 fn main() -> ExitCode {
-    match session::run() {
-        Ok(code) => ExitCode::from(code),
+    match run_process() {
+        Ok(code) => code,
         Err(error) => {
-            eprintln!("{error}");
+            eprintln!("{}", render_process_error(&error));
             ExitCode::from(2)
         }
     }
@@ -567,5 +580,19 @@ mod tests {
         bus.close();
         writer.join().expect("output writer");
         handle.join().expect("idle wait thread");
+    }
+
+    #[test]
+    fn process_error_boundary_preserves_anyhow_context_and_leaf_cause() {
+        use anyhow::Context;
+        let error =
+            anyhow::Error::msg("leaf replay failure").context("capture replay process failed");
+        let rendered = super::render_process_error(&error);
+        assert!(rendered.contains("capture replay process failed"));
+        assert!(rendered.contains("leaf replay failure"));
+        assert_eq!(
+            super::render_process_error(&anyhow::anyhow!("plain replay failure")),
+            "plain replay failure"
+        );
     }
 }

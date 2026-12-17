@@ -34,54 +34,92 @@ pub fn run_cli() -> Result<(), String> {
 }
 
 pub fn run_cli_with_cancellation(cancellation_flag: &AtomicBool) -> Result<(), String> {
+    run_cli_anyhow(cancellation_flag).map_err(render_cli_error)
+}
+
+fn render_cli_error(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+fn run_cli_anyhow(cancellation_flag: &AtomicBool) -> anyhow::Result<()> {
+    use anyhow::{Context, anyhow};
+
     let cancellation = Cancellation::from_flag(cancellation_flag);
     let mut args = env::args_os();
     let _program = args.next();
     let Some(command) = args.next() else {
-        return Err(usage().into());
+        return Err(anyhow!(usage()));
     };
     if command == "--help" || command == "-h" || command == "help" {
         print!("{}", usage());
         return Ok(());
     }
     let Some(input) = args.next().map(PathBuf::from) else {
-        return Err(usage().into());
+        return Err(anyhow!(usage()));
     };
-    match command.to_str() {
+    let result: Result<(), String> = match command.to_str() {
         Some("viewer-state") => commands::viewer_state(&input, &mut args),
         Some("replay-index") => commands::replay_index(&input, &mut args),
         Some("derive-raw") => commands::derive_raw(&input, &mut args),
         Some("raw-seek") => commands::raw_seek(&input, &mut args),
         Some("inspect") => {
             if args.next().is_some() {
-                return Err(usage().into());
+                Err(usage())
+            } else {
+                commands::inspect(&input)
             }
-            commands::inspect(&input)
         }
         Some("triggers") => {
             if args.next().is_some() {
-                return Err(usage().into());
+                Err(usage())
+            } else {
+                commands::list_triggers(&input)
             }
-            commands::list_triggers(&input)
         }
         Some("export") => {
-            let Some(option) = args.next() else {
-                return Err(usage().into());
-            };
-            if option != "--output" {
-                return Err("export requires --output NEW_DIRECTORY".into());
+            if let Some(option) = args.next() {
+                if option != "--output" {
+                    Err("export requires --output NEW_DIRECTORY".into())
+                } else if let Some(destination) = args.next().map(PathBuf::from) {
+                    if args.next().is_some() {
+                        Err(usage())
+                    } else {
+                        commands::export(&input, &destination, cancellation)
+                    }
+                } else {
+                    Err("export requires an output directory".into())
+                }
+            } else {
+                Err(usage())
             }
-            let Some(destination) = args.next().map(PathBuf::from) else {
-                return Err("export requires an output directory".into());
-            };
-            if args.next().is_some() {
-                return Err(usage().into());
-            }
-            commands::export(&input, &destination, cancellation)
         }
         Some("view") => commands::view(&input, &mut args, cancellation),
         Some("observe") => commands::observe(&input, &mut args, cancellation),
         Some("analyze") => commands::analyze(&input, &mut args, cancellation),
-        _ => Err(usage().into()),
+        _ => Err(usage()),
+    };
+    result
+        .map_err(anyhow::Error::msg)
+        .with_context(|| format!("prophesee-events {} failed", command.to_string_lossy()))
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Context;
+
+    #[test]
+    fn cli_boundary_preserves_context_chain_and_leaf_cause() {
+        let error = anyhow::Error::msg("leaf CLI cause").context("outer command context");
+        let rendered = super::render_cli_error(error);
+        assert!(rendered.contains("outer command context"), "{rendered}");
+        assert!(rendered.contains("leaf CLI cause"), "{rendered}");
+    }
+
+    #[test]
+    fn cli_boundary_keeps_uncontextualized_messages_stable() {
+        assert_eq!(
+            super::render_cli_error(anyhow::anyhow!("usage text")),
+            "usage text"
+        );
     }
 }
