@@ -41,6 +41,9 @@ swift-test: swift-application-control-test swift-appkit-test
 sim-test:
     cargo nextest run -p capture-sim --locked --no-fail-fast
 
+sim-corpus:
+    cargo nextest run -p capture-sim --locked --no-fail-fast --test seed_corpus --test fault_matrix --test parity
+
 sim-run seed="1" scenario="protocol_pipeline":
     cargo run -p capture-sim --locked --bin capture-sim -- run --seed {{seed}} --scenario {{scenario}}
 
@@ -91,7 +94,7 @@ error-guardrails:
     ast-grep test --config sgconfig.yml --skip-snapshot-tests
     nu --no-config-file tools/error-guardrails.nu check
 
-check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail
+check-fast: nix-parse nix-format-check rust-format-check research-fmt-check error-guardrails style-guardrail sim-corpus
 
 style-guardrail: (rust-test-target "prophesee-gpui" "style_guardrail")
 

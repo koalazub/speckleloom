@@ -1,0 +1,631 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use capture_sim::{
+    ActorId, BoundFailure, BuildRevision, FaultSpec, MAX_RUN_OUTPUT_BYTES, MIN_TRACE_BYTES,
+    PlanError, PlanField, ReplayFault, RunError, RunFailure, RunOutcome, RunReport, ScenarioId,
+    ScenarioPlan, SimSeed, TraceLimits, run_scenario,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+const CORPUS_SEEDS: [u64; 8] = [1, 2, 3, 7, 42, 99, 1024, 65_535];
+const CLI_SEEDS: [u64; 2] = [2, 9];
+
+static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(1);
+
+struct TestDir {
+    path: PathBuf,
+}
+
+impl TestDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "capture-sim-corpus-{}-{id}-{label}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_capture-sim")
+}
+
+fn run_cli(arguments: &[&str]) -> Output {
+    Command::new(binary()).args(arguments).output().unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+fn field(output: &str, key: &str) -> String {
+    let prefix = format!("{key}=");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+        .unwrap_or_else(|| panic!("missing field {key} in output:\n{output}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+fn expected_replay_command(seed: SimSeed, plan: &ScenarioPlan, report: &RunReport) -> String {
+    format!(
+        "capture-sim replay --seed {} --plan-json '{}' --expected-trace-hash {} --expected-output-hash {}",
+        seed.value(),
+        plan.canonical_json().unwrap(),
+        report.trace.hash.to_hex(),
+        report.output_hash.to_hex()
+    )
+}
+
+fn assert_report_invariants(report: &RunReport, plan: &ScenarioPlan, seed: SimSeed) {
+    assert_eq!(report.metadata.seed, SimSeed::new(seed));
+    assert_eq!(report.metadata.scenario, plan.scenario);
+    assert_eq!(report.metadata.config_hash, plan.config_hash().unwrap());
+    assert_eq!(report.metadata.build_revision, BuildRevision::current());
+    assert!(report.steps <= plan.limits.max_steps);
+    assert!(report.final_time.nanoseconds() <= plan.limits.max_virtual_time_ns);
+    assert!(report.trace.bytes.len() as u64 <= plan.trace.max_bytes);
+    assert!(report.trace.stats.stored_records <= plan.trace.max_records);
+    assert!(report.trace.stats.stored_bytes <= plan.trace.max_bytes);
+    assert!(report.output.len() <= MAX_RUN_OUTPUT_BYTES);
+    assert_eq!(report.trace.hash.to_hex(), sha256_hex(&report.trace.bytes));
+    assert_eq!(report.output_hash.to_hex(), sha256_hex(&report.output));
+    assert_eq!(
+        report.replay_command,
+        expected_replay_command(seed, plan, report)
+    );
+}
+
+fn flip_hex_digit(input: &str) -> String {
+    let mut bytes = input.as_bytes().to_vec();
+    bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
+    String::from_utf8(bytes).unwrap()
+}
+
+fn failure_label(failure: &RunFailure) -> String {
+    match failure {
+        RunFailure::Oracle(oracle) => {
+            format!("oracle:{}:{}", oracle.oracle.name(), oracle.code())
+        }
+        RunFailure::Bound(bound) => match bound {
+            BoundFailure::Steps { .. } => "bound:steps".to_owned(),
+            BoundFailure::VirtualTime { .. } => "bound:virtual_time".to_owned(),
+            BoundFailure::PendingWakes { .. } => "bound:pending_wakes".to_owned(),
+        },
+        RunFailure::Simulation(error) => match error {
+            capture_sim::SimulationError::TimeLimit { .. } => "simulation:time_limit".to_owned(),
+            capture_sim::SimulationError::OutputTooLarge { .. } => {
+                "simulation:output_too_large".to_owned()
+            }
+            capture_sim::SimulationError::InvalidFault { .. } => {
+                "simulation:invalid_fault".to_owned()
+            }
+            _ => "simulation:other".to_owned(),
+        },
+        RunFailure::Stalled { .. } => "stalled".to_owned(),
+    }
+}
+
+fn minimize_seed(plan: &ScenarioPlan, initial_seed: u64) -> Option<(u64, String)> {
+    let report = run_scenario(SimSeed::new(initial_seed), plan).ok()?;
+    let RunOutcome::Failed(failure) = &report.outcome else {
+        return None;
+    };
+    let label = failure_label(failure);
+    let mut seed = initial_seed;
+    for bit in (0..64).rev() {
+        let candidate = seed & !(1_u64 << bit);
+        if candidate == seed {
+            continue;
+        }
+        let Ok(candidate_report) = run_scenario(SimSeed::new(candidate), plan) else {
+            continue;
+        };
+        if let RunOutcome::Failed(candidate_failure) = &candidate_report.outcome
+            && failure_label(candidate_failure) == label
+        {
+            seed = candidate;
+        }
+    }
+    Some((seed, label))
+}
+
+#[test]
+fn seed_corpus_replays_identically_across_scenarios_and_seeds() {
+    for &scenario in ScenarioId::ALL {
+        let plan = ScenarioPlan::default_for(scenario);
+        let config_hex = plan.config_hash().unwrap().to_hex();
+        let mut unique_hashes = BTreeSet::new();
+        for seed in CORPUS_SEEDS {
+            let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            assert_eq!(
+                first.outcome,
+                RunOutcome::Passed,
+                "scenario {} seed {seed}: {}",
+                scenario.name(),
+                first.render_report()
+            );
+            assert_eq!(second.outcome, RunOutcome::Passed);
+            assert_eq!(first.trace.bytes, second.trace.bytes);
+            assert_eq!(first.trace.hash, second.trace.hash);
+            assert_eq!(first.output, second.output);
+            assert_eq!(first.output_hash, second.output_hash);
+            assert_eq!(first.steps, second.steps);
+            assert_eq!(first.final_time, second.final_time);
+            assert_eq!(first.replay_command, second.replay_command);
+            assert!(first.steps > 0);
+            assert_eq!(first.kernel.pending, 0);
+            assert_report_invariants(&first, &plan, seed);
+            assert_eq!(first.metadata.config_hash.to_hex(), config_hex);
+            assert!(first.render_report().contains("status=passed"));
+            let output_text = String::from_utf8(first.output.clone()).unwrap();
+            assert!(output_text.contains(&format!("scenario={}", scenario.name())));
+            let trace_text = String::from_utf8(first.trace.bytes.clone()).unwrap();
+            assert!(trace_text.contains(&format!("scenario={}", scenario.name())));
+            assert!(trace_text.contains("capture-sim-trace 1"));
+            unique_hashes.insert(first.trace.hash.to_hex());
+        }
+        assert!(
+            unique_hashes.len() > 1,
+            "scenario {} produced one trace hash across seeds",
+            scenario.name()
+        );
+    }
+}
+
+#[test]
+fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
+    let cases = [
+        (
+            ScenarioId::ProtocolPipeline,
+            FaultSpec::DelayWake {
+                actor: ActorId::new(1),
+                ordinal: 1,
+                delay_ns: 77,
+            },
+        ),
+        (
+            ScenarioId::ProtocolPipeline,
+            FaultSpec::DropMessage { ordinal: 1 },
+        ),
+        (
+            ScenarioId::ReplayWorker,
+            FaultSpec::Replay {
+                ordinal: 1,
+                fault: ReplayFault::SourceMutation,
+            },
+        ),
+        (
+            ScenarioId::ReplayWorker,
+            FaultSpec::Replay {
+                ordinal: 101,
+                fault: ReplayFault::OutputQueueFull,
+            },
+        ),
+    ];
+    for (scenario, fault) in cases {
+        for seed in [1_u64, 2, 3, 9, 42] {
+            let mut plan = ScenarioPlan::default_for(scenario);
+            plan.faults.push(fault);
+            let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            if seed == 9 {
+                assert_eq!(
+                    first.outcome,
+                    RunOutcome::Passed,
+                    "scenario {} fault {} seed {seed}: {}",
+                    scenario.name(),
+                    fault.kind_name(),
+                    first.render_report()
+                );
+            }
+            assert_eq!(first.outcome, second.outcome);
+            assert_eq!(first.trace.bytes, second.trace.bytes);
+            assert_eq!(first.trace.hash, second.trace.hash);
+            assert_eq!(first.output, second.output);
+            assert_eq!(first.output_hash, second.output_hash);
+            assert_eq!(first.replay_command, second.replay_command);
+            assert_report_invariants(&first, &plan, seed);
+            let trace_text = String::from_utf8(first.trace.bytes.clone()).unwrap();
+            assert!(trace_text.contains("fault_injected"));
+            assert!(trace_text.contains(&format!("kind={}", fault.kind_name())));
+            if matches!(scenario, ScenarioId::ReplayWorker) {
+                let output_text = String::from_utf8(first.output.clone()).unwrap();
+                assert!(output_text.contains("faults_applied=1"));
+            }
+        }
+    }
+}
+
+#[test]
+fn seed_corpus_cli_runs_and_replays_every_scenario_across_seeds() {
+    let directory = TestDir::new("cli-corpus");
+    for &scenario in ScenarioId::ALL {
+        let plan = ScenarioPlan::default_for(scenario);
+        for seed in CLI_SEEDS {
+            let seed_text = seed.to_string();
+            let trace_path = directory.join(&format!("{}-{seed}.trace", scenario.name()));
+            let trace_text = trace_path.to_str().unwrap();
+            let run = run_cli(&[
+                "run",
+                "--seed",
+                &seed_text,
+                "--scenario",
+                scenario.name(),
+                "--trace",
+                trace_text,
+                "--json",
+            ]);
+            assert!(
+                run.status.success(),
+                "scenario {} seed {seed}: {}",
+                scenario.name(),
+                stderr(&run)
+            );
+            let run_stdout = stdout(&run);
+            let value: Value = serde_json::from_str(run_stdout.trim()).unwrap();
+            let api = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let config_hex = plan.config_hash().unwrap().to_hex();
+            let api_trace_hash = api.trace.hash.to_hex();
+            let api_output_hash = api.output_hash.to_hex();
+            assert_eq!(value["status"].as_str(), Some("passed"));
+            assert_eq!(value["seed"].as_u64(), Some(seed));
+            assert_eq!(value["scenario"].as_str(), Some(scenario.name()));
+            assert_eq!(value["config_sha256"].as_str(), Some(config_hex.as_str()));
+            assert_eq!(value["trace_sha256"].as_str(), Some(api_trace_hash.as_str()));
+            assert_eq!(
+                value["output_sha256"].as_str(),
+                Some(api_output_hash.as_str())
+            );
+            assert_eq!(value["steps"].as_u64(), Some(api.steps));
+            assert_eq!(fs::read(&trace_path).unwrap(), api.trace.bytes);
+            assert_eq!(
+                sha256_hex(&fs::read(&trace_path).unwrap()),
+                api_trace_hash
+            );
+
+            let trace_hash = value["trace_sha256"].as_str().unwrap();
+            let output_hash = value["output_sha256"].as_str().unwrap();
+            let replay = run_cli(&[
+                "replay",
+                "--seed",
+                &seed_text,
+                "--scenario",
+                scenario.name(),
+                "--expected-trace-hash",
+                trace_hash,
+                "--expected-output-hash",
+                output_hash,
+                "--json",
+            ]);
+            assert!(replay.status.success(), "{}", stderr(&replay));
+            let replay_value: Value = serde_json::from_str(stdout(&replay).trim()).unwrap();
+            assert_eq!(replay_value["status"].as_str(), Some("passed"));
+            assert_eq!(replay_value["replay_match"].as_bool(), Some(true));
+            assert_eq!(replay_value["trace_sha256"].as_str(), Some(trace_hash));
+            assert_eq!(replay_value["output_sha256"].as_str(), Some(output_hash));
+
+            let drifted = flip_hex_digit(trace_hash);
+            let drift = run_cli(&[
+                "replay",
+                "--seed",
+                &seed_text,
+                "--scenario",
+                scenario.name(),
+                "--expected-trace-hash",
+                &drifted,
+                "--expected-output-hash",
+                output_hash,
+                "--json",
+            ]);
+            assert_eq!(drift.status.code(), Some(1));
+            let drift_value: Value = serde_json::from_str(stdout(&drift).trim()).unwrap();
+            assert_eq!(drift_value["replay_match"].as_bool(), Some(false));
+            assert_eq!(
+                drift_value["expected_trace_sha256"].as_str(),
+                Some(drifted.as_str())
+            );
+        }
+    }
+    let list = run_cli(&["list-scenarios"]);
+    assert!(list.status.success());
+    let listed = stdout(&list);
+    let listed = listed.lines().collect::<Vec<_>>();
+    let expected = ScenarioId::ALL
+        .iter()
+        .map(|scenario| scenario.name())
+        .collect::<Vec<_>>();
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn trace_output_step_and_time_limits_are_bounded_and_typed() {
+    for &scenario in ScenarioId::ALL {
+        let base = ScenarioPlan::default_for(scenario);
+        let truncation = ScenarioPlan {
+            trace: TraceLimits {
+                max_records: 8,
+                max_bytes: 4096,
+            },
+            ..base.clone()
+        };
+        let first = run_scenario(SimSeed::new(11), &truncation).unwrap();
+        let second = run_scenario(SimSeed::new(11), &truncation).unwrap();
+        assert_eq!(
+            first.outcome,
+            RunOutcome::Passed,
+            "scenario {}: {}",
+            scenario.name(),
+            first.render_report()
+        );
+        assert_eq!(first.trace.bytes, second.trace.bytes);
+        assert_eq!(first.trace.hash, second.trace.hash);
+        assert_eq!(first.output, second.output);
+        assert_eq!(first.output_hash, second.output_hash);
+        assert_eq!(first.replay_command, second.replay_command);
+        assert!(first.trace.stats.stored_records <= 8);
+        assert!(first.trace.stats.stored_bytes <= 4096);
+        assert!(first.trace.bytes.len() <= 4096);
+        assert!(first.trace.stats.dropped_records > 0);
+        assert!(first.trace.stats.dropped_bytes > 0);
+        assert_eq!(
+            first.trace.stats.total_records,
+            first.trace.stats.stored_records + first.trace.stats.dropped_records
+        );
+        assert_report_invariants(&first, &truncation, SimSeed::new(11));
+
+        let byte_limited = ScenarioPlan {
+            trace: TraceLimits {
+                max_records: capture_sim::MAX_TRACE_RECORDS,
+                max_bytes: MIN_TRACE_BYTES,
+            },
+            ..base.clone()
+        };
+        let byte_report = run_scenario(SimSeed::new(5), &byte_limited).unwrap();
+        assert_eq!(
+            byte_report.outcome,
+            RunOutcome::Passed,
+            "scenario {}: {}",
+            scenario.name(),
+            byte_report.render_report()
+        );
+        assert!(byte_report.trace.bytes.len() as u64 <= MIN_TRACE_BYTES);
+        assert!(byte_report.trace.stats.stored_bytes <= MIN_TRACE_BYTES);
+        assert!(byte_report.trace.stats.dropped_bytes > 0);
+        assert_report_invariants(&byte_report, &byte_limited, SimSeed::new(5));
+
+        let step_plan = ScenarioPlan {
+            limits: capture_sim::RunLimits {
+                max_steps: 1,
+                ..base.limits
+            },
+            ..base.clone()
+        };
+        let step_report = run_scenario(SimSeed::new(5), &step_plan).unwrap();
+        match &step_report.outcome {
+            RunOutcome::Failed(RunFailure::Bound(BoundFailure::Steps { steps, limit })) => {
+                assert_eq!(*steps, 1);
+                assert_eq!(*limit, 1);
+            }
+            other => panic!(
+                "scenario {} expected step bound, got {other:?}",
+                scenario.name()
+            ),
+        }
+        assert!(step_report.render_report().contains("failure=bound"));
+        assert_eq!(
+            step_report.replay_command,
+            expected_replay_command(SimSeed::new(5), &step_plan, &step_report)
+        );
+        assert_report_invariants(&step_report, &step_plan, SimSeed::new(5));
+
+        let time_plan = ScenarioPlan {
+            limits: capture_sim::RunLimits {
+                max_virtual_time_ns: 10,
+                ..base.limits
+            },
+            ..base.clone()
+        };
+        let time_report = run_scenario(SimSeed::new(5), &time_plan).unwrap();
+        assert!(
+            matches!(
+                time_report.outcome,
+                RunOutcome::Failed(RunFailure::Bound(BoundFailure::VirtualTime {
+                    limit_ns: 10,
+                    ..
+                }))
+            ),
+            "scenario {} unexpected time outcome: {:?}",
+            scenario.name(),
+            time_report.outcome
+        );
+        assert_eq!(
+            time_report.replay_command,
+            expected_replay_command(SimSeed::new(5), &time_plan, &time_report)
+        );
+        assert_report_invariants(&time_report, &time_plan, SimSeed::new(5));
+
+        let pending_plan = ScenarioPlan {
+            limits: capture_sim::RunLimits {
+                max_pending_wakes: 1,
+                ..base.limits
+            },
+            ..base.clone()
+        };
+        let pending_report = run_scenario(SimSeed::new(5), &pending_plan).unwrap();
+        assert!(
+            matches!(
+                pending_report.outcome,
+                RunOutcome::Failed(RunFailure::Bound(BoundFailure::PendingWakes { limit: 1 }))
+            ),
+            "scenario {} unexpected pending outcome: {:?}",
+            scenario.name(),
+            pending_report.outcome
+        );
+        assert_eq!(
+            pending_report.replay_command,
+            expected_replay_command(SimSeed::new(5), &pending_plan, &pending_report)
+        );
+        assert_report_invariants(&pending_report, &pending_plan, SimSeed::new(5));
+        assert!(first.output.len() <= MAX_RUN_OUTPUT_BYTES);
+        assert_eq!(first.metadata.trace_schema_version, capture_sim::TRACE_SCHEMA_VERSION);
+        assert_eq!(
+            first.metadata.protocol_schema_version,
+            capture_sim::PROTOCOL_SCHEMA_VERSION
+        );
+    }
+}
+
+#[test]
+fn invalid_plans_are_rejected_before_execution_with_typed_plan_errors() {
+    let base = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
+    let zero_steps = ScenarioPlan {
+        limits: capture_sim::RunLimits {
+            max_steps: 0,
+            ..base.limits
+        },
+        ..base.clone()
+    };
+    assert!(matches!(
+        run_scenario(SimSeed::new(1), &zero_steps),
+        Err(RunError::Plan(PlanError::ZeroField {
+            field: PlanField::MaxSteps
+        }))
+    ));
+    let tiny_trace = ScenarioPlan {
+        trace: TraceLimits {
+            max_records: 1,
+            max_bytes: MIN_TRACE_BYTES - 1,
+        },
+        ..base.clone()
+    };
+    assert!(matches!(
+        run_scenario(SimSeed::new(1), &tiny_trace),
+        Err(RunError::Plan(PlanError::BelowMinimum {
+            field: PlanField::TraceMaxBytes,
+            ..
+        }))
+    ));
+    for &scenario in ScenarioId::ALL {
+        let plan = ScenarioPlan::default_for(scenario);
+        let canonical = plan.canonical_json().unwrap();
+        let parsed = ScenarioPlan::from_json_str(&canonical).unwrap();
+        assert_eq!(parsed, plan);
+        assert_eq!(parsed.config_hash().unwrap(), plan.config_hash().unwrap());
+    }
+}
+
+#[test]
+fn failure_seed_minimization_labels_and_replays_exact_trace() {
+    let mut plan = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
+    plan.faults.push(FaultSpec::StallWake {
+        actor: ActorId::new(2),
+        ordinal: 1,
+    });
+    let original_seed = 42_u64;
+    let (minimized, label) = minimize_seed(&plan, original_seed).expect("failing seed");
+    assert_eq!(label, "oracle:liveness:liveness.stalled");
+    assert!(minimized < original_seed);
+    assert_eq!(minimize_seed(&plan, original_seed), Some((minimized, label.clone())));
+
+    let first = run_scenario(SimSeed::new(minimized), &plan).unwrap();
+    let second = run_scenario(SimSeed::new(minimized), &plan).unwrap();
+    let failure = match &first.outcome {
+        RunOutcome::Failed(failure) => failure,
+        other => panic!("expected typed failure, got {other:?}"),
+    };
+    assert_eq!(failure_label(failure), label);
+    assert_eq!(first.trace.bytes, second.trace.bytes);
+    assert_eq!(first.trace.hash, second.trace.hash);
+    assert_eq!(first.output, second.output);
+    assert_eq!(first.output_hash, second.output_hash);
+    assert_report_invariants(&first, &plan, SimSeed::new(minimized));
+    let report = first.render_report();
+    assert!(report.contains("status=failed"));
+    assert!(report.contains("failure=oracle"));
+    assert!(report.contains("detail=liveness oracle failed"));
+    assert!(report.contains(&format!("replay_command={}", first.replay_command)));
+
+    let directory = TestDir::new("minimized-failure");
+    let plan_json = plan.canonical_json().unwrap();
+    let plan_path = directory.join("failing-plan.json");
+    fs::write(&plan_path, &plan_json).unwrap();
+    let trace_path = directory.join("first-trace.log");
+    let seed_text = minimized.to_string();
+    let run = run_cli(&[
+        "run",
+        "--seed",
+        &seed_text,
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--trace",
+        trace_path.to_str().unwrap(),
+    ]);
+    assert_eq!(run.status.code(), Some(1));
+    let run_stdout = stdout(&run);
+    assert!(run_stdout.contains("status=failed"));
+    assert!(run_stdout.contains("failure=oracle"));
+    assert_eq!(field(&run_stdout, "seed"), seed_text);
+    assert_eq!(field(&run_stdout, "trace_sha256"), first.trace.hash.to_hex());
+    assert_eq!(field(&run_stdout, "output_sha256"), first.output_hash.to_hex());
+    assert_eq!(field(&run_stdout, "replay_command"), first.replay_command);
+    let trace_hash = field(&run_stdout, "trace_sha256");
+    let output_hash = field(&run_stdout, "output_sha256");
+    let replay_trace_path = directory.join("replay-trace.log");
+    let replay = run_cli(&[
+        "replay",
+        "--seed",
+        &seed_text,
+        "--plan",
+        plan_path.to_str().unwrap(),
+        "--expected-trace-hash",
+        &trace_hash,
+        "--expected-output-hash",
+        &output_hash,
+        "--trace",
+        replay_trace_path.to_str().unwrap(),
+    ]);
+    assert_eq!(replay.status.code(), Some(1));
+    let replay_stdout = stdout(&replay);
+    assert!(replay_stdout.contains("status=failed"));
+    assert!(replay_stdout.contains("replay_match=true"));
+    assert_eq!(field(&replay_stdout, "trace_sha256"), trace_hash);
+    assert_eq!(field(&replay_stdout, "output_sha256"), output_hash);
+    assert_eq!(
+        fs::read(&trace_path).unwrap(),
+        fs::read(&replay_trace_path).unwrap()
+    );
+    assert_eq!(fs::read(&replay_trace_path).unwrap(), first.trace.bytes);
+}
