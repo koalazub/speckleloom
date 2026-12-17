@@ -80,6 +80,13 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
         assert_eq!(field(&output, "camera_opens"), "1");
         assert_eq!(field(&output, "camera_reconnects"), "0");
         assert_eq!(field(&output, "camera_retries"), "0");
+        assert_eq!(field(&output, "camera_topology_closes"), "0");
+        assert_eq!(field(&output, "camera_ambiguities"), "0");
+        assert_eq!(field(&output, "camera_ambiguity_resolutions"), "0");
+        assert_eq!(field(&output, "camera_ambiguity_rejections"), "0");
+        assert_eq!(field(&output, "camera_stale_probes_rejected"), "0");
+        assert_eq!(field(&output, "camera_retry_deadline_noops"), "0");
+        assert_eq!(field(&output, "camera_retry_backoff_ns"), "0");
         assert_eq!(field(&output, "config_readbacks"), "1");
         assert_eq!(field(&output, "session_reopens"), "1");
         assert_eq!(field(&output, "start_rejections"), "1");
@@ -135,6 +142,10 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
         assert_eq!(field(&output, "recording_lifecycle"), "completed");
         assert_eq!(field(&output, "raw_phase"), "complete");
         assert_eq!(field(&output, "derived_phase"), "complete");
+        assert_eq!(field(&output, "derived_recovery_attempts"), "0");
+        assert_eq!(field(&output, "raw_durable"), "1");
+        assert_eq!(field(&output, "derived_durable"), "1");
+        assert_eq!(field(&output, "derived_markers_present"), "0");
         assert_eq!(field(&output, "failed_channels"), "0");
         assert_eq!(field(&output, "failed_channel_names"), "");
         assert_eq!(field(&output, "faults_applied"), "0");
@@ -284,36 +295,53 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
         assert!(trace.contains(&format!("event=fault fault={} recovered=1", fault.name())));
         assert_eq!(trace.matches("event=fault ").count(), 1);
         assert_eq!(field(&output, "storage_open_handles"), "0");
-        let storage_fault = matches!(
-            fault,
+        let expected_storage_faults = match fault {
             AcquisitionFault::StorageStartFailure
-                | AcquisitionFault::StorageDerivedFailure
-                | AcquisitionFault::StoragePiezoFailure
-                | AcquisitionFault::StorageRawFailure
-                | AcquisitionFault::StorageMcapFinishFailure
-        );
+            | AcquisitionFault::StorageDerivedFailure
+            | AcquisitionFault::StoragePiezoFailure
+            | AcquisitionFault::StorageRawFailure => "1",
+            AcquisitionFault::StorageMcapFinishFailure => "2",
+            _ => "0",
+        };
         assert_eq!(
             field(&output, "storage_injected_faults"),
-            if storage_fault { "1" } else { "0" }
+            expected_storage_faults
         );
         match fault {
             AcquisitionFault::HotplugDisconnect => {
                 assert!(field(&output, "camera_reconnects").parse::<u64>().unwrap() >= 1);
                 assert!(field(&output, "camera_opens").parse::<u64>().unwrap() >= 2);
                 assert_eq!(field(&output, "camera_retries"), "0");
+                assert_eq!(field(&output, "camera_topology_closes"), "1");
+                assert_eq!(field(&output, "camera_ambiguities"), "1");
+                assert_eq!(field(&output, "camera_ambiguity_resolutions"), "1");
+                assert_eq!(field(&output, "camera_ambiguity_rejections"), "2");
+                assert_eq!(field(&output, "camera_stale_probes_rejected"), "1");
+                assert_eq!(field(&output, "raw_complete"), "1");
+                assert_eq!(field(&output, "derived_complete"), "1");
+                assert_eq!(field(&output, "derived_markers_present"), "0");
                 assert!(trace.contains("event=camera action=hotplug_detached"));
                 assert!(trace.contains("event=camera action=session_closed"));
                 assert!(trace.contains("event=camera action=reopened"));
+                assert!(trace.contains("event=camera action=enumerated"));
+                assert!(trace.contains("devices=2"));
+                assert!(trace.contains("event=camera action=opening"));
+                assert!(trace.contains("event=camera action=opened"));
             }
             AcquisitionFault::UsbBusy => {
                 assert!(field(&output, "camera_retries").parse::<u64>().unwrap() >= 1);
+                assert_eq!(field(&output, "camera_opens"), "1");
                 assert_eq!(field(&output, "camera_reconnects"), "0");
+                assert_eq!(field(&output, "camera_retry_backoff_ns"), "100000000");
+                assert_eq!(field(&output, "camera_retry_deadline_noops"), "1");
+                assert_eq!(field(&output, "camera_ambiguities"), "0");
                 assert!(trace.contains("event=camera action=retry_scheduled"));
                 assert!(trace.contains("event=camera action=retry_recovered"));
             }
             AcquisitionFault::EnumerationFailed => {
                 assert!(trace.contains("event=camera action=failed_closed"));
-                assert!(field(&output, "camera_opens").parse::<u64>().unwrap() >= 1);
+                assert_eq!(field(&output, "camera_opens"), "1");
+                assert_eq!(field(&output, "camera_retries"), "0");
                 assert!(!trace.contains("event=camera action=retry_scheduled"));
             }
             AcquisitionFault::BadConfiguration => {
@@ -342,20 +370,40 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
             }
             AcquisitionFault::QueueOverflow => {
                 assert_eq!(field(&output, "queue_overflow_aborts"), "1");
-                assert!(field(&output, "failed_channel_names").contains("derived_mcap"));
                 assert_eq!(field(&output, "raw_complete"), "1");
-                assert_eq!(field(&output, "derived_complete"), "0");
+                assert_eq!(field(&output, "derived_complete"), "1");
+                assert_eq!(field(&output, "derived_recovery_attempts"), "1");
+                assert_eq!(field(&output, "raw_durable"), "1");
+                assert_eq!(field(&output, "derived_durable"), "1");
+                assert_eq!(field(&output, "derived_markers_present"), "0");
+                assert_eq!(field(&output, "failed_channels"), "0");
+                assert_eq!(field(&output, "failed_channel_names"), "");
                 assert_eq!(
                     field(&output, "raw_blocks_admitted"),
                     field(&output, "raw_blocks_written")
                 );
+                assert_eq!(
+                    field(&output, "derived_events"),
+                    field(&output, "admitted_events")
+                );
+                assert_eq!(
+                    field(&output, "derived_triggers"),
+                    field(&output, "admitted_triggers")
+                );
+                assert_eq!(
+                    field(&output, "derived_piezo"),
+                    field(&output, "admitted_piezo")
+                );
                 assert!(trace.contains("event=channel channel=derived_mcap health=failed"));
+                assert!(trace.contains("event=channel channel=derived_mcap health=healthy"));
             }
             AcquisitionFault::StorageStartFailure => {
                 assert!(field(&output, "start_rejections").parse::<u64>().unwrap() >= 2);
                 assert!(field(&output, "storage_operations").parse::<u64>().unwrap() > 0);
                 assert_eq!(field(&output, "raw_complete"), "1");
                 assert_eq!(field(&output, "derived_complete"), "1");
+                assert_eq!(field(&output, "derived_recovery_attempts"), "0");
+                assert_eq!(field(&output, "derived_markers_present"), "0");
             }
             AcquisitionFault::SlowPreviewConsumer => {
                 assert!(field(&output, "preview_skipped").parse::<u64>().unwrap() >= 1);
@@ -400,12 +448,35 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
             }
             AcquisitionFault::StorageDerivedFailure => {
                 assert_eq!(field(&output, "raw_complete"), "1");
-                assert_eq!(field(&output, "derived_complete"), "0");
-                assert!(field(&output, "failed_channel_names").contains("derived_mcap"));
+                assert_eq!(field(&output, "derived_complete"), "1");
+                assert_eq!(field(&output, "derived_recovery_attempts"), "1");
+                assert_eq!(field(&output, "raw_durable"), "1");
+                assert_eq!(field(&output, "derived_durable"), "1");
+                assert_eq!(field(&output, "derived_markers_present"), "0");
+                assert_eq!(field(&output, "failed_channels"), "0");
+                assert_eq!(field(&output, "failed_channel_names"), "");
                 assert_eq!(
                     field(&output, "raw_blocks_admitted"),
                     field(&output, "raw_blocks_written")
                 );
+                assert_eq!(
+                    field(&output, "raw_bytes_admitted"),
+                    field(&output, "raw_bytes_written")
+                );
+                assert_eq!(
+                    field(&output, "derived_events"),
+                    field(&output, "admitted_events")
+                );
+                assert_eq!(
+                    field(&output, "derived_triggers"),
+                    field(&output, "admitted_triggers")
+                );
+                assert_eq!(
+                    field(&output, "derived_piezo"),
+                    field(&output, "admitted_piezo")
+                );
+                assert!(trace.contains("event=channel channel=derived_mcap health=failed"));
+                assert!(trace.contains("event=channel channel=derived_mcap health=healthy"));
                 let lines: Vec<&str> = trace.lines().collect();
                 let failed = lines
                     .iter()
@@ -423,6 +494,10 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
                 assert!(trace.contains("event=channel channel=piezo_spool health=failed"));
                 assert_eq!(field(&output, "raw_complete"), "1");
                 assert_eq!(field(&output, "derived_complete"), "1");
+                assert_eq!(field(&output, "derived_recovery_attempts"), "0");
+                assert_eq!(field(&output, "raw_durable"), "1");
+                assert_eq!(field(&output, "derived_durable"), "1");
+                assert_eq!(field(&output, "derived_markers_present"), "0");
                 assert_eq!(
                     field(&output, "derived_piezo"),
                     field(&output, "admitted_piezo")
@@ -435,16 +510,190 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
                 assert!(trace.contains("event=channel channel=raw_evidence health=failed"));
                 assert_eq!(field(&output, "raw_phase"), "incomplete");
                 assert_eq!(field(&output, "recording_lifecycle"), "failed");
+                assert_eq!(field(&output, "derived_recovery_attempts"), "0");
+                assert_eq!(field(&output, "raw_durable"), "0");
+                assert_eq!(field(&output, "derived_durable"), "1");
+                assert_eq!(field(&output, "derived_markers_present"), "0");
             }
             AcquisitionFault::StorageMcapFinishFailure => {
                 assert_eq!(field(&output, "raw_complete"), "1");
                 assert_eq!(field(&output, "derived_complete"), "0");
+                assert_eq!(field(&output, "derived_phase"), "unavailable");
+                assert_eq!(field(&output, "derived_recovery_attempts"), "1");
+                assert_eq!(field(&output, "raw_durable"), "1");
+                assert_eq!(field(&output, "derived_durable"), "0");
+                assert_eq!(field(&output, "derived_markers_present"), "0");
                 assert!(field(&output, "failed_channel_names").contains("derived_mcap"));
                 assert!(trace.contains("event=channel channel=derived_mcap health=failed"));
+                assert!(!trace.contains("event=channel channel=derived_mcap health=healthy"));
                 assert_eq!(field(&output, "recording_lifecycle"), "completed");
                 assert!(field(&output, "admitted_events").parse::<u64>().unwrap() > 0);
+                assert_eq!(field(&output, "derived_events"), "0");
+                assert_eq!(
+                    field(&output, "raw_blocks_admitted"),
+                    field(&output, "raw_blocks_written")
+                );
+                assert_eq!(
+                    field(&output, "raw_bytes_admitted"),
+                    field(&output, "raw_bytes_written")
+                );
             }
         }
+    }
+}
+
+#[test]
+fn acquisition_raw_derivation_recovery_is_durable_and_preserves_raw_on_failure() {
+    for seed in [9_u64, 42] {
+        let recovered_plan = plan_with_fault(
+            ScenarioId::AcquisitionRecording,
+            FaultSpec::Acquisition {
+                ordinal: AcquisitionFault::StorageDerivedFailure.ordinal(),
+                fault: AcquisitionFault::StorageDerivedFailure,
+            },
+        );
+        let recovered = assert_deterministic(seed, &recovered_plan);
+        let output = String::from_utf8(recovered.output.clone()).unwrap();
+        let trace = String::from_utf8(recovered.trace.bytes.clone()).unwrap();
+        assert_eq!(field(&output, "faults_applied"), "1");
+        assert_eq!(field(&output, "faults_observed"), "1");
+        assert_eq!(field(&output, "faults_recovered"), "1");
+        assert_eq!(field(&output, "storage_injected_faults"), "1");
+        assert_eq!(field(&output, "raw_complete"), "1");
+        assert_eq!(field(&output, "derived_complete"), "1");
+        assert_eq!(field(&output, "derived_recovery_attempts"), "1");
+        assert_eq!(field(&output, "raw_durable"), "1");
+        assert_eq!(field(&output, "derived_durable"), "1");
+        assert_eq!(field(&output, "derived_markers_present"), "0");
+        assert_eq!(field(&output, "failed_channels"), "0");
+        assert_eq!(
+            field(&output, "derived_events"),
+            field(&output, "admitted_events")
+        );
+        assert_eq!(
+            field(&output, "derived_triggers"),
+            field(&output, "admitted_triggers")
+        );
+        assert_eq!(
+            field(&output, "derived_piezo"),
+            field(&output, "admitted_piezo")
+        );
+        assert_eq!(
+            field(&output, "raw_blocks_admitted"),
+            field(&output, "raw_blocks_written")
+        );
+        assert!(trace.contains("event=channel channel=derived_mcap health=failed"));
+        assert!(trace.contains("event=channel channel=derived_mcap health=healthy"));
+        assert_eq!(trace.matches("event=fault ").count(), 1);
+
+        let failed_plan = plan_with_fault(
+            ScenarioId::AcquisitionRecording,
+            FaultSpec::Acquisition {
+                ordinal: AcquisitionFault::StorageMcapFinishFailure.ordinal(),
+                fault: AcquisitionFault::StorageMcapFinishFailure,
+            },
+        );
+        let failed = assert_deterministic(seed, &failed_plan);
+        let output = String::from_utf8(failed.output.clone()).unwrap();
+        let trace = String::from_utf8(failed.trace.bytes.clone()).unwrap();
+        assert_eq!(field(&output, "faults_applied"), "1");
+        assert_eq!(field(&output, "faults_observed"), "1");
+        assert_eq!(field(&output, "faults_recovered"), "1");
+        assert_eq!(field(&output, "storage_injected_faults"), "2");
+        assert_eq!(field(&output, "raw_complete"), "1");
+        assert_eq!(field(&output, "derived_complete"), "0");
+        assert_eq!(field(&output, "derived_recovery_attempts"), "1");
+        assert_eq!(field(&output, "raw_durable"), "1");
+        assert_eq!(field(&output, "derived_durable"), "0");
+        assert_eq!(field(&output, "derived_markers_present"), "0");
+        assert!(field(&output, "failed_channel_names").contains("derived_mcap"));
+        assert_eq!(
+            field(&output, "raw_blocks_admitted"),
+            field(&output, "raw_blocks_written")
+        );
+        assert_eq!(
+            field(&output, "raw_bytes_admitted"),
+            field(&output, "raw_bytes_written")
+        );
+        assert!(trace.contains("event=channel channel=derived_mcap health=failed"));
+        assert!(!trace.contains("event=channel channel=derived_mcap health=healthy"));
+        assert_eq!(trace.matches("event=fault ").count(), 1);
+    }
+}
+
+#[test]
+fn acquisition_camera_reconciliation_drives_core_actions_deterministically() {
+    for seed in [3_u64, 42] {
+        let hotplug_plan = plan_with_fault(
+            ScenarioId::AcquisitionRecording,
+            FaultSpec::Acquisition {
+                ordinal: AcquisitionFault::HotplugDisconnect.ordinal(),
+                fault: AcquisitionFault::HotplugDisconnect,
+            },
+        );
+        let hotplug = assert_deterministic(seed, &hotplug_plan);
+        let output = String::from_utf8(hotplug.output.clone()).unwrap();
+        let trace = String::from_utf8(hotplug.trace.bytes.clone()).unwrap();
+        assert_eq!(field(&output, "camera_opens"), "2");
+        assert_eq!(field(&output, "camera_reconnects"), "1");
+        assert_eq!(field(&output, "camera_retries"), "0");
+        assert_eq!(field(&output, "camera_topology_closes"), "1");
+        assert_eq!(field(&output, "camera_ambiguities"), "1");
+        assert_eq!(field(&output, "camera_ambiguity_resolutions"), "1");
+        assert_eq!(field(&output, "camera_ambiguity_rejections"), "2");
+        assert_eq!(field(&output, "camera_stale_probes_rejected"), "1");
+        assert_eq!(field(&output, "faults_applied"), "1");
+        assert_eq!(field(&output, "faults_observed"), "1");
+        assert_eq!(field(&output, "faults_recovered"), "1");
+        assert_eq!(trace.matches("event=fault ").count(), 1);
+        assert!(trace.contains("event=camera action=hotplug_detached"));
+        assert!(trace.contains("event=camera action=session_closed"));
+        assert!(trace.contains("event=camera action=reopened"));
+        assert!(trace.contains("devices=2"));
+
+        let busy_plan = plan_with_fault(
+            ScenarioId::AcquisitionRecording,
+            FaultSpec::Acquisition {
+                ordinal: AcquisitionFault::UsbBusy.ordinal(),
+                fault: AcquisitionFault::UsbBusy,
+            },
+        );
+        let busy = assert_deterministic(seed, &busy_plan);
+        let output = String::from_utf8(busy.output.clone()).unwrap();
+        let trace = String::from_utf8(busy.trace.bytes.clone()).unwrap();
+        assert_eq!(field(&output, "camera_opens"), "1");
+        assert_eq!(field(&output, "camera_reconnects"), "0");
+        assert_eq!(field(&output, "camera_retries"), "1");
+        assert_eq!(field(&output, "camera_retry_backoff_ns"), "100000000");
+        assert_eq!(field(&output, "camera_retry_deadline_noops"), "1");
+        assert_eq!(field(&output, "camera_topology_closes"), "0");
+        assert_eq!(field(&output, "faults_applied"), "1");
+        assert_eq!(field(&output, "faults_observed"), "1");
+        assert_eq!(field(&output, "faults_recovered"), "1");
+        assert_eq!(trace.matches("event=fault ").count(), 1);
+        assert!(trace.contains("event=camera action=retry_scheduled"));
+        assert!(trace.contains("event=camera action=retry_recovered"));
+
+        let enumeration_plan = plan_with_fault(
+            ScenarioId::AcquisitionRecording,
+            FaultSpec::Acquisition {
+                ordinal: AcquisitionFault::EnumerationFailed.ordinal(),
+                fault: AcquisitionFault::EnumerationFailed,
+            },
+        );
+        let enumeration = assert_deterministic(seed, &enumeration_plan);
+        let output = String::from_utf8(enumeration.output.clone()).unwrap();
+        let trace = String::from_utf8(enumeration.trace.bytes.clone()).unwrap();
+        assert_eq!(field(&output, "camera_opens"), "1");
+        assert_eq!(field(&output, "camera_retries"), "0");
+        assert_eq!(field(&output, "camera_topology_closes"), "0");
+        assert_eq!(field(&output, "camera_ambiguities"), "0");
+        assert_eq!(field(&output, "faults_applied"), "1");
+        assert_eq!(field(&output, "faults_observed"), "1");
+        assert_eq!(field(&output, "faults_recovered"), "1");
+        assert_eq!(trace.matches("event=fault ").count(), 1);
+        assert!(trace.contains("event=camera action=failed_closed"));
+        assert!(!trace.contains("event=camera action=retry_scheduled"));
     }
 }
 
