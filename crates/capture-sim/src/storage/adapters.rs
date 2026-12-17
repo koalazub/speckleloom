@@ -3,21 +3,18 @@ use std::fmt;
 use crate::digest::OutputHash;
 
 use super::codecs::{
-    Crc32, PIEZO_MAX_RECORD_BYTES, RAW_MAX_BLOCK_PAYLOAD_BYTES, RRD_FOOTER_TAG, RRD_HEADER_TAG,
-    ReplayIndexSummary, RrdArtifactSummary, McapArtifactSummary,
-    McapChannel, PiezoSample, RawEvidenceSummary, content_digest, encode_mcap_footer,
-    encode_mcap_header, encode_mcap_record, encode_piezo_batch, encode_raw_block_record,
-    encode_raw_completion_record, encode_raw_header, encode_replay_index, validate_mcap_artifact,
-    validate_piezo_payload, validate_raw_evidence, validate_replay_index, validate_rrd_artifact,
-    validate_settings_bytes,
+    Crc32, McapArtifactSummary, McapChannel, PIEZO_MAX_RECORD_BYTES, PiezoSample,
+    RAW_MAX_BLOCK_PAYLOAD_BYTES, RRD_FOOTER_TAG, RRD_HEADER_TAG, RawEvidenceSummary,
+    ReplayIndexSummary, RrdArtifactSummary, content_digest, encode_mcap_footer, encode_mcap_header,
+    encode_mcap_record, encode_piezo_batch, encode_raw_block_record, encode_raw_completion_record,
+    encode_raw_header, encode_replay_index, validate_mcap_artifact, validate_piezo_payload,
+    validate_raw_evidence, validate_replay_index, validate_rrd_artifact, validate_settings_bytes,
 };
 use super::finalization::{
     ArtifactViolation, FinalizationError, FinalizationErrorKind, FinalizationStage,
     RecordingMarker, RecordingMarkerState,
 };
-use super::vfs::{
-    AppendOpen, HandleId, NodeKind, StorageError, StorageLimits, Vfs, VfsPath,
-};
+use super::vfs::{AppendOpen, HandleId, NodeKind, StorageError, StorageLimits, Vfs, VfsPath};
 
 pub const PIEZO_SPOOL_SUFFIX: &str = ".piezo.partial";
 pub const CHECKPOINT_SIDECAR_SUFFIX: &str = ".pcapckp";
@@ -29,14 +26,12 @@ fn parent_directory(path: &VfsPath) -> VfsPath {
     path.parent().unwrap_or_else(VfsPath::root)
 }
 
-fn path_error(stage: FinalizationStage, path: String, reason: super::vfs::PathError) -> FinalizationError {
-    FinalizationError::storage(
-        stage,
-        StorageError::InvalidPath {
-            path,
-            reason,
-        },
-    )
+fn path_error(
+    stage: FinalizationStage,
+    path: String,
+    reason: super::vfs::PathError,
+) -> FinalizationError {
+    FinalizationError::storage(stage, StorageError::InvalidPath { path, reason })
 }
 
 fn remove_file_if_exists(vfs: &mut Vfs, path: &VfsPath) -> Result<(), StorageError> {
@@ -95,10 +90,7 @@ fn write_new_file_durable(
     } else {
         Ok(())
     };
-    let close_error = match vfs.close(handle) {
-        Ok(()) => None,
-        Err(error) => Some(error),
-    };
+    let close_error = vfs.close(handle).err();
     let mut error = if let Err(error) = write_result {
         Some(
             FinalizationError::storage(FinalizationStage::WriteArtifact, error)
@@ -134,10 +126,9 @@ fn write_new_file_durable(
         return Err(primary);
     }
     if let Some(error) = close_error {
-        let mut primary =
-            FinalizationError::storage(FinalizationStage::CloseArtifact, error)
-                .with_destination(path)
-                .with_retained(path);
+        let mut primary = FinalizationError::storage(FinalizationStage::CloseArtifact, error)
+            .with_destination(path)
+            .with_retained(path);
         if let Err(cleanup_error) = remove_file_if_exists(vfs, path) {
             primary.record_cleanup(cleanup_error);
         }
@@ -196,14 +187,16 @@ pub fn raw_evidence_path(recording_path: &VfsPath) -> Result<VfsPath, Finalizati
         )
         .with_destination(recording_path));
     }
-    let raw_path = recording_path.with_extension(RAW_EVT3_EXTENSION).map_err(|reason| {
-        path_error(
-            FinalizationStage::ReserveDestination,
-            format!("{}.{}", recording_path.as_str(), RAW_EVT3_EXTENSION),
-            reason,
-        )
-        .with_destination(recording_path)
-    })?;
+    let raw_path = recording_path
+        .with_extension(RAW_EVT3_EXTENSION)
+        .map_err(|reason| {
+            path_error(
+                FinalizationStage::ReserveDestination,
+                format!("{}.{}", recording_path.as_str(), RAW_EVT3_EXTENSION),
+                reason,
+            )
+            .with_destination(recording_path)
+        })?;
     if raw_path == *recording_path {
         return Err(FinalizationError::failure(
             FinalizationStage::ReserveDestination,
@@ -215,25 +208,29 @@ pub fn raw_evidence_path(recording_path: &VfsPath) -> Result<VfsPath, Finalizati
 }
 
 pub fn piezo_spool_path(recording_path: &VfsPath) -> Result<VfsPath, FinalizationError> {
-    recording_path.with_suffix(PIEZO_SPOOL_SUFFIX).map_err(|reason| {
-        path_error(
-            FinalizationStage::ReserveDestination,
-            format!("{}{}", recording_path.as_str(), PIEZO_SPOOL_SUFFIX),
-            reason,
-        )
-        .with_destination(recording_path)
-    })
+    recording_path
+        .with_suffix(PIEZO_SPOOL_SUFFIX)
+        .map_err(|reason| {
+            path_error(
+                FinalizationStage::ReserveDestination,
+                format!("{}{}", recording_path.as_str(), PIEZO_SPOOL_SUFFIX),
+                reason,
+            )
+            .with_destination(recording_path)
+        })
 }
 
 pub fn checkpoint_sidecar_path(output: &VfsPath) -> Result<VfsPath, FinalizationError> {
-    output.with_suffix(CHECKPOINT_SIDECAR_SUFFIX).map_err(|reason| {
-        path_error(
-            FinalizationStage::ReserveDestination,
-            format!("{}{}", output.as_str(), CHECKPOINT_SIDECAR_SUFFIX),
-            reason,
-        )
-        .with_destination(output)
-    })
+    output
+        .with_suffix(CHECKPOINT_SIDECAR_SUFFIX)
+        .map_err(|reason| {
+            path_error(
+                FinalizationStage::ReserveDestination,
+                format!("{}{}", output.as_str(), CHECKPOINT_SIDECAR_SUFFIX),
+                reason,
+            )
+            .with_destination(output)
+        })
 }
 
 pub fn clip_temporary_path(
@@ -252,7 +249,7 @@ pub fn clip_temporary_path(
     .map_err(|reason| {
         path_error(
             FinalizationStage::ReserveDestination,
-            format!("{temporary_name}"),
+            temporary_name.to_string(),
             reason,
         )
         .with_destination(output)
@@ -385,10 +382,11 @@ impl RawEvt3Recording {
                     FinalizationError::storage(FinalizationStage::SyncArtifact, error)
                         .with_destination(&raw_path)
                 }),
-                Err(error) => Err(
-                    FinalizationError::storage(FinalizationStage::WriteArtifact, error)
-                        .with_destination(&raw_path),
-                ),
+                Err(error) => Err(FinalizationError::storage(
+                    FinalizationStage::WriteArtifact,
+                    error,
+                )
+                .with_destination(&raw_path)),
             }
         };
         if let Err(mut error) = startup_result {
@@ -458,13 +456,11 @@ impl RawEvt3Recording {
                 ),
                 RawEvidenceState::Incomplete { failure, .. } => return Err((**failure).clone()),
                 RawEvidenceState::Complete { .. } => {
-                    return Err(
-                        FinalizationError::failure(
-                            FinalizationStage::WriteArtifact,
-                            FinalizationErrorKind::InvalidState,
-                        )
-                        .with_destination(&self.path),
-                    );
+                    return Err(FinalizationError::failure(
+                        FinalizationStage::WriteArtifact,
+                        FinalizationErrorKind::InvalidState,
+                    )
+                    .with_destination(&self.path));
                 }
             };
         let violation = if payload.is_empty() {
@@ -501,36 +497,30 @@ impl RawEvt3Recording {
             };
             return Err(error);
         }
-        let record = match encode_raw_block_record(
-            sequence,
-            receipt_unix_ns,
-            receipt_monotonic_ns,
-            payload,
-        ) {
-            Ok(record) => record,
-            Err(violation) => {
-                let error =
-                    violation_error(FinalizationStage::WriteArtifact, violation, &self.path);
-                self.state = RawEvidenceState::Incomplete {
-                    handle,
-                    failure: Box::new(error.clone()),
-                    blocks,
-                    payload_bytes,
-                    file_bytes,
-                };
-                return Err(error);
-            }
-        };
+        let record =
+            match encode_raw_block_record(sequence, receipt_unix_ns, receipt_monotonic_ns, payload)
+            {
+                Ok(record) => record,
+                Err(violation) => {
+                    let error =
+                        violation_error(FinalizationStage::WriteArtifact, violation, &self.path);
+                    self.state = RawEvidenceState::Incomplete {
+                        handle,
+                        failure: Box::new(error.clone()),
+                        blocks,
+                        payload_bytes,
+                        file_bytes,
+                    };
+                    return Err(error);
+                }
+            };
         let write_result = {
             let mut sink = VirtualEvidenceSink::new(vfs, handle);
             sink.write_record(&record)
         };
         if let Err(storage_error) = write_result {
-            let error = FinalizationError::storage(
-                FinalizationStage::WriteArtifact,
-                storage_error,
-            )
-            .with_destination(&self.path);
+            let error = FinalizationError::storage(FinalizationStage::WriteArtifact, storage_error)
+                .with_destination(&self.path);
             self.state = RawEvidenceState::Incomplete {
                 handle,
                 failure: Box::new(error.clone()),
@@ -623,27 +613,27 @@ impl RawEvt3Recording {
                 {
                     let mut sink = VirtualEvidenceSink::new(vfs, handle);
                     if let Err(error) = sink.sync_all() {
-                        outcome = Err(
-                            FinalizationError::storage(FinalizationStage::SyncArtifact, error)
-                                .with_destination(&self.path),
-                        );
+                        outcome = Err(FinalizationError::storage(
+                            FinalizationStage::SyncArtifact,
+                            error,
+                        )
+                        .with_destination(&self.path));
                     }
                     if outcome.is_ok()
                         && let Err(error) = sink.write_record(&completion_record)
                     {
-                        outcome = Err(
-                            FinalizationError::storage(FinalizationStage::WriteArtifact, error)
-                                .with_destination(&self.path),
-                        );
+                        outcome = Err(FinalizationError::storage(
+                            FinalizationStage::WriteArtifact,
+                            error,
+                        )
+                        .with_destination(&self.path));
                     }
                     if outcome.is_ok()
                         && let Err(error) = sink.sync_all()
                     {
-                        let mut final_error = FinalizationError::storage(
-                            FinalizationStage::SyncArtifact,
-                            error,
-                        )
-                        .with_destination(&self.path);
+                        let mut final_error =
+                            FinalizationError::storage(FinalizationStage::SyncArtifact, error)
+                                .with_destination(&self.path);
                         if let Err(truncate_error) =
                             sink.truncate_tail(completion_record.len() as u64)
                         {
@@ -652,10 +642,7 @@ impl RawEvt3Recording {
                         outcome = Err(final_error);
                     }
                 }
-                let close_error = match vfs.close(handle) {
-                    Ok(()) => None,
-                    Err(close_error) => Some(close_error),
-                };
+                let close_error = vfs.close(handle).err();
                 match outcome {
                     Err(mut error) => {
                         if let Some(close_error) = close_error {
@@ -761,12 +748,7 @@ impl McapRecording {
     pub fn create(vfs: &mut Vfs, path: &VfsPath) -> Result<Self, FinalizationError> {
         validate_mcap_destination(path)?;
         let handle = vfs.create_new_file(path).map_err(|error| {
-            destination_error(
-                FinalizationStage::ReserveDestination,
-                error,
-                path,
-                None,
-            )
+            destination_error(FinalizationStage::ReserveDestination, error, path, None)
         })?;
         let marker = match RecordingMarker::begin(vfs, path) {
             Ok(marker) => marker,
@@ -795,9 +777,9 @@ impl McapRecording {
                 error.record_cleanup(close_error);
             }
             if let Err(cleanup) = RecordingMarker::discard_incomplete_output(vfs, path)
-                && let Some(cleanup_error) = cleanup.cause
+                && let Some(cleanup_error) = cleanup.cause.as_ref()
             {
-                error.record_cleanup(cleanup_error);
+                error.record_cleanup(cleanup_error.clone());
             }
             return Err(error);
         }
@@ -887,13 +869,11 @@ impl McapRecording {
             }
             other => {
                 self.state = other;
-                Err(
-                    FinalizationError::failure(
-                        FinalizationStage::WriteArtifact,
-                        FinalizationErrorKind::InvalidState,
-                    )
-                    .with_destination(&self.path),
+                Err(FinalizationError::failure(
+                    FinalizationStage::WriteArtifact,
+                    FinalizationErrorKind::InvalidState,
                 )
+                .with_destination(&self.path))
             }
         }
     }
@@ -921,13 +901,11 @@ impl McapRecording {
                 };
                 Err(*failure)
             }
-            McapRecordingState::Discarded => Err(
-                FinalizationError::failure(
-                    FinalizationStage::CommitMarker,
-                    FinalizationErrorKind::InvalidState,
-                )
-                .with_destination(&self.path),
-            ),
+            McapRecordingState::Discarded => Err(FinalizationError::failure(
+                FinalizationStage::CommitMarker,
+                FinalizationErrorKind::InvalidState,
+            )
+            .with_destination(&self.path)),
             McapRecordingState::Failed {
                 handle,
                 marker,
@@ -969,10 +947,7 @@ impl McapRecording {
                 } else {
                     Ok(())
                 };
-                let close_error = match vfs.close(handle) {
-                    Ok(()) => None,
-                    Err(error) => Some(error),
-                };
+                let close_error = vfs.close(handle).err();
                 let mut step_error = if let Err(error) = write_result {
                     Some(
                         FinalizationError::storage(FinalizationStage::WriteArtifact, error)
@@ -1021,13 +996,11 @@ impl McapRecording {
                 }
                 let parent = parent_directory(&self.path);
                 if let Err(storage_error) = vfs.sync_dir(&parent) {
-                    let error = FinalizationError::storage(
-                        FinalizationStage::SyncDirectory,
-                        storage_error,
-                    )
-                    .with_destination(&self.path)
-                    .with_marker(&paths.marker)
-                    .with_recovery(&paths.recovery);
+                    let error =
+                        FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
+                            .with_destination(&self.path)
+                            .with_marker(&paths.marker)
+                            .with_recovery(&paths.recovery);
                     self.state = McapRecordingState::Incomplete {
                         failure: Box::new(error.clone()),
                         bytes_written,
@@ -1069,12 +1042,11 @@ impl McapRecording {
             }
             _ => {}
         }
-        if let Err(error) = RecordingMarker::discard_incomplete_output(vfs, &self.path) {
-            if let Some(cleanup_error) = error.cause
-                && first_error.is_none()
-            {
-                first_error = Some(cleanup_error);
-            }
+        if let Err(error) = RecordingMarker::discard_incomplete_output(vfs, &self.path)
+            && let Some(cleanup_error) = error.cause.as_ref()
+            && first_error.is_none()
+        {
+            first_error = Some(cleanup_error.clone());
         }
         self.state = McapRecordingState::Discarded;
         match first_error {
@@ -1153,12 +1125,7 @@ pub struct RrdArtifactWriter {
 impl RrdArtifactWriter {
     pub fn create_new(vfs: &mut Vfs, path: &VfsPath) -> Result<Self, FinalizationError> {
         let handle = vfs.create_new_file(path).map_err(|error| {
-            destination_error(
-                FinalizationStage::ReserveDestination,
-                error,
-                path,
-                None,
-            )
+            destination_error(FinalizationStage::ReserveDestination, error, path, None)
         })?;
         Self::start_with_handle(vfs, path, handle)
     }
@@ -1216,19 +1183,16 @@ impl RrdArtifactWriter {
             } => (*handle, *payload_bytes, *payload_crc, *file_bytes),
             RrdWriterState::Failed { failure, .. } => return Err((**failure).clone()),
             RrdWriterState::Closed => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::WriteArtifact,
-                        FinalizationErrorKind::InvalidState,
-                    )
-                    .with_destination(&self.path),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::WriteArtifact,
+                    FinalizationErrorKind::InvalidState,
+                )
+                .with_destination(&self.path));
             }
         };
         if let Err(storage_error) = vfs.write_all(handle, payload) {
-            let error =
-                FinalizationError::storage(FinalizationStage::WriteArtifact, storage_error)
-                    .with_destination(&self.path);
+            let error = FinalizationError::storage(FinalizationStage::WriteArtifact, storage_error)
+                .with_destination(&self.path);
             self.state = RrdWriterState::Failed {
                 handle,
                 failure: Box::new(error.clone()),
@@ -1255,13 +1219,11 @@ impl RrdArtifactWriter {
                 }
                 Err(error)
             }
-            RrdWriterState::Closed => Err(
-                FinalizationError::failure(
-                    FinalizationStage::CloseArtifact,
-                    FinalizationErrorKind::InvalidState,
-                )
-                .with_destination(&self.path),
-            ),
+            RrdWriterState::Closed => Err(FinalizationError::failure(
+                FinalizationStage::CloseArtifact,
+                FinalizationErrorKind::InvalidState,
+            )
+            .with_destination(&self.path)),
             RrdWriterState::Writing {
                 handle,
                 payload_bytes,
@@ -1278,25 +1240,16 @@ impl RrdArtifactWriter {
                 } else {
                     Ok(())
                 };
-                let close_error = match vfs.close(handle) {
-                    Ok(()) => None,
-                    Err(storage_error) => Some(storage_error),
-                };
+                let close_error = vfs.close(handle).err();
                 let mut error = if let Err(storage_error) = write_result {
                     Some(
-                        FinalizationError::storage(
-                            FinalizationStage::WriteArtifact,
-                            storage_error,
-                        )
-                        .with_destination(&self.path),
+                        FinalizationError::storage(FinalizationStage::WriteArtifact, storage_error)
+                            .with_destination(&self.path),
                     )
                 } else if let Err(storage_error) = flush_result {
                     Some(
-                        FinalizationError::storage(
-                            FinalizationStage::FlushArtifact,
-                            storage_error,
-                        )
-                        .with_destination(&self.path),
+                        FinalizationError::storage(FinalizationStage::FlushArtifact, storage_error)
+                            .with_destination(&self.path),
                     )
                 } else {
                     None
@@ -1336,10 +1289,10 @@ impl RrdArtifactWriter {
             }
             RrdWriterState::Closed => {}
         }
-        if let Err(error) = remove_file_if_exists(vfs, &self.path) {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+        if let Err(error) = remove_file_if_exists(vfs, &self.path)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
         match first_error {
             Some(error) => Err(
@@ -1411,18 +1364,10 @@ pub struct PiezoSpoolWriter {
 }
 
 impl PiezoSpoolWriter {
-    pub fn create_new(
-        vfs: &mut Vfs,
-        recording_path: &VfsPath,
-    ) -> Result<Self, FinalizationError> {
+    pub fn create_new(vfs: &mut Vfs, recording_path: &VfsPath) -> Result<Self, FinalizationError> {
         let path = piezo_spool_path(recording_path)?;
         let handle = vfs.create_new_file(&path).map_err(|error| {
-            destination_error(
-                FinalizationStage::ReserveDestination,
-                error,
-                &path,
-                None,
-            )
+            destination_error(FinalizationStage::ReserveDestination, error, &path, None)
         })?;
         Ok(Self {
             path,
@@ -1441,10 +1386,11 @@ impl PiezoSpoolWriter {
             Ok(metadata) => metadata.size_bytes,
             Err(StorageError::NotFound { .. }) => 0,
             Err(error) => {
-                return Err(
-                    FinalizationError::storage(FinalizationStage::InspectDestination, error)
-                        .with_destination(&path),
-                );
+                return Err(FinalizationError::storage(
+                    FinalizationStage::InspectDestination,
+                    error,
+                )
+                .with_destination(&path));
             }
         };
         let handle = vfs
@@ -1482,13 +1428,11 @@ impl PiezoSpoolWriter {
             } => (*handle, *records, *payload_bytes, *file_bytes),
             PiezoSpoolState::Failed { failure, .. } => return Err((**failure).clone()),
             PiezoSpoolState::Preserved | PiezoSpoolState::Discarded => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::WriteArtifact,
-                        FinalizationErrorKind::InvalidState,
-                    )
-                    .with_destination(&self.path),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::WriteArtifact,
+                    FinalizationErrorKind::InvalidState,
+                )
+                .with_destination(&self.path));
             }
         };
         if samples.is_empty() {
@@ -1527,24 +1471,31 @@ impl PiezoSpoolWriter {
             };
             return Err(error);
         }
-        let length = u32::try_from(payload.len()).map_err(|_| {
-            FinalizationError::validation(
+        let Some(length) = u32::try_from(payload.len()).ok() else {
+            let error = FinalizationError::validation(
                 FinalizationStage::WriteArtifact,
                 ArtifactViolation::PiezoSpoolRecordTooLarge {
                     length_bytes: u32::MAX,
                     limit: PIEZO_MAX_RECORD_BYTES,
                 },
             )
-            .with_destination(&self.path)
-        })?;
+            .with_destination(&self.path);
+            self.state = PiezoSpoolState::Failed {
+                handle,
+                failure: Box::new(error.clone()),
+                records,
+                payload_bytes,
+                file_bytes,
+            };
+            return Err(error);
+        };
         let prefix = length.to_le_bytes();
         let result = vfs
             .write_all(handle, &prefix)
             .and_then(|()| vfs.write_all(handle, &payload));
         if let Err(storage_error) = result {
-            let error =
-                FinalizationError::storage(FinalizationStage::WriteArtifact, storage_error)
-                    .with_destination(&self.path);
+            let error = FinalizationError::storage(FinalizationStage::WriteArtifact, storage_error)
+                .with_destination(&self.path);
             self.state = PiezoSpoolState::Failed {
                 handle,
                 failure: Box::new(error.clone()),
@@ -1577,13 +1528,13 @@ impl PiezoSpoolWriter {
                 }
                 Err(error)
             }
-            PiezoSpoolState::Preserved | PiezoSpoolState::Discarded => Err(
-                FinalizationError::failure(
+            PiezoSpoolState::Preserved | PiezoSpoolState::Discarded => {
+                Err(FinalizationError::failure(
                     FinalizationStage::FlushArtifact,
                     FinalizationErrorKind::InvalidState,
                 )
-                .with_destination(&self.path),
-            ),
+                .with_destination(&self.path))
+            }
             PiezoSpoolState::Open {
                 handle,
                 records,
@@ -1596,25 +1547,16 @@ impl PiezoSpoolWriter {
                 } else {
                     Ok(())
                 };
-                let close_error = match vfs.close(handle) {
-                    Ok(()) => None,
-                    Err(storage_error) => Some(storage_error),
-                };
+                let close_error = vfs.close(handle).err();
                 let mut error = if let Err(storage_error) = flush_result {
                     Some(
-                        FinalizationError::storage(
-                            FinalizationStage::FlushArtifact,
-                            storage_error,
-                        )
-                        .with_destination(&self.path),
+                        FinalizationError::storage(FinalizationStage::FlushArtifact, storage_error)
+                            .with_destination(&self.path),
                     )
                 } else if let Err(storage_error) = sync_result {
                     Some(
-                        FinalizationError::storage(
-                            FinalizationStage::SyncArtifact,
-                            storage_error,
-                        )
-                        .with_destination(&self.path),
+                        FinalizationError::storage(FinalizationStage::SyncArtifact, storage_error)
+                            .with_destination(&self.path),
                     )
                 } else {
                     None
@@ -1668,10 +1610,10 @@ impl PiezoSpoolWriter {
             }
             PiezoSpoolState::Preserved | PiezoSpoolState::Discarded => {}
         }
-        if let Err(error) = remove_file_if_exists(vfs, &self.path) {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+        if let Err(error) = remove_file_if_exists(vfs, &self.path)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
         self.state = PiezoSpoolState::Discarded;
         match first_error {
@@ -1684,10 +1626,7 @@ impl PiezoSpoolWriter {
     }
 }
 
-pub fn read_piezo_spool(
-    vfs: &Vfs,
-    path: &VfsPath,
-) -> Result<PiezoSpoolSummary, FinalizationError> {
+pub fn read_piezo_spool(vfs: &Vfs, path: &VfsPath) -> Result<PiezoSpoolSummary, FinalizationError> {
     let bytes = vfs.file_bytes(path).map_err(|error| {
         FinalizationError::storage(FinalizationStage::ValidateArtifact, error)
             .with_destination(path)
@@ -1755,8 +1694,7 @@ pub fn remove_piezo_spool(
 ) -> Result<(), FinalizationError> {
     let path = piezo_spool_path(recording_path)?;
     remove_file_if_exists(vfs, &path).map_err(|error| {
-        FinalizationError::storage(FinalizationStage::Cleanup, error)
-            .with_destination(&path)
+        FinalizationError::storage(FinalizationStage::Cleanup, error).with_destination(&path)
     })
 }
 
@@ -1765,8 +1703,9 @@ pub struct SettingsDocument(Vec<u8>);
 
 impl SettingsDocument {
     pub fn parse(bytes: &[u8]) -> Result<Self, FinalizationError> {
-        validate_settings_bytes(bytes)
-            .map_err(|violation| FinalizationError::validation(FinalizationStage::ValidateArtifact, violation))?;
+        validate_settings_bytes(bytes).map_err(|violation| {
+            FinalizationError::validation(FinalizationStage::ValidateArtifact, violation)
+        })?;
         Ok(Self(bytes.to_vec()))
     }
 
@@ -1811,10 +1750,11 @@ impl SettingsStore {
     fn existing_bytes(vfs: &Vfs, path: &VfsPath) -> Result<Option<Vec<u8>>, FinalizationError> {
         match vfs.symlink_metadata(path) {
             Err(StorageError::NotFound { .. }) => Ok(None),
-            Err(error) => Err(
-                FinalizationError::storage(FinalizationStage::ValidateArtifact, error)
-                    .with_destination(path),
-            ),
+            Err(error) => Err(FinalizationError::storage(
+                FinalizationStage::ValidateArtifact,
+                error,
+            )
+            .with_destination(path)),
             Ok(metadata) if metadata.kind != NodeKind::File => Err(violation_error(
                 FinalizationStage::ValidateArtifact,
                 ArtifactViolation::SettingsNotRegularFile,
@@ -1857,11 +1797,8 @@ impl SettingsStore {
         }
         let sequence = self.take_sequence();
         let temporary = settings_temp_path(&self.path, self.process_id, sequence)?;
-        write_new_file_durable(vfs, &temporary, bytes).map_err(|error| {
-            error
-                .with_destination(&self.path)
-                .with_retained(&temporary)
-        })?;
+        write_new_file_durable(vfs, &temporary, bytes)
+            .map_err(|error| error.with_destination(&self.path).with_retained(&temporary))?;
         if let Err(error) = vfs.rename(&temporary, &self.path) {
             let mut primary = destination_error(
                 FinalizationStage::Publish,
@@ -1897,16 +1834,14 @@ impl SettingsStore {
         vfs: &mut Vfs,
         document: &SettingsDocument,
     ) -> Result<SettingsSaveReceipt, FinalizationError> {
-        if let Some(bytes) = Self::existing_bytes(vfs, &self.path)? {
-            if validate_settings_bytes(&bytes).is_err() {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::ValidateArtifact,
-                        FinalizationErrorKind::RecoveryRequired,
-                    )
-                    .with_destination(&self.path),
-                );
-            }
+        if let Some(bytes) = Self::existing_bytes(vfs, &self.path)?
+            && validate_settings_bytes(&bytes).is_err()
+        {
+            return Err(FinalizationError::failure(
+                FinalizationStage::ValidateArtifact,
+                FinalizationErrorKind::RecoveryRequired,
+            )
+            .with_destination(&self.path));
         }
         self.write_to_unlocked(vfs, document.bytes(), None)
     }
@@ -1917,30 +1852,23 @@ impl SettingsStore {
         document: &SettingsDocument,
     ) -> Result<SettingsSaveReceipt, FinalizationError> {
         let Some(bytes) = Self::existing_bytes(vfs, &self.path)? else {
-            return Err(
-                FinalizationError::failure(
-                    FinalizationStage::ValidateArtifact,
-                    FinalizationErrorKind::RecoveryNotRequired,
-                )
-                .with_destination(&self.path),
-            );
+            return Err(FinalizationError::failure(
+                FinalizationStage::ValidateArtifact,
+                FinalizationErrorKind::RecoveryNotRequired,
+            )
+            .with_destination(&self.path));
         };
         if validate_settings_bytes(&bytes).is_ok() {
-            return Err(
-                FinalizationError::failure(
-                    FinalizationStage::ValidateArtifact,
-                    FinalizationErrorKind::RecoveryNotRequired,
-                )
-                .with_destination(&self.path),
-            );
+            return Err(FinalizationError::failure(
+                FinalizationStage::ValidateArtifact,
+                FinalizationErrorKind::RecoveryNotRequired,
+            )
+            .with_destination(&self.path));
         }
         let sequence = self.take_sequence();
         let backup = settings_corrupt_backup_path(&self.path, self.process_id, sequence)?;
-        write_new_file_durable(vfs, &backup, &bytes).map_err(|error| {
-            error
-                .with_destination(&self.path)
-                .with_retained(&backup)
-        })?;
+        write_new_file_durable(vfs, &backup, &bytes)
+            .map_err(|error| error.with_destination(&self.path).with_retained(&backup))?;
         self.write_to_unlocked(vfs, document.bytes(), Some(backup))
     }
 }
@@ -1952,10 +1880,7 @@ pub struct SourceIdentity {
     pub digest: OutputHash,
 }
 
-pub fn source_identity(
-    vfs: &Vfs,
-    path: &VfsPath,
-) -> Result<SourceIdentity, FinalizationError> {
+pub fn source_identity(vfs: &Vfs, path: &VfsPath) -> Result<SourceIdentity, FinalizationError> {
     let metadata = vfs.metadata(path).map_err(|error| {
         FinalizationError::storage(FinalizationStage::ValidatePublication, error)
             .with_destination(path)
@@ -2052,15 +1977,11 @@ pub fn write_replay_index(
         identity.revision,
         payload,
     );
-    let summary = validate_replay_index(&bytes)
-        .map_err(|violation| violation_error(FinalizationStage::ValidateArtifact, violation, output))?;
+    let summary = validate_replay_index(&bytes).map_err(|violation| {
+        violation_error(FinalizationStage::ValidateArtifact, violation, output)
+    })?;
     let handle = vfs.create_new_file(output).map_err(|error| {
-        destination_error(
-            FinalizationStage::ReserveOutput,
-            error,
-            output,
-            None,
-        )
+        destination_error(FinalizationStage::ReserveOutput, error, output, None)
     })?;
     let write_result = vfs.write_all(handle, &bytes);
     let flush_result = if write_result.is_ok() {
@@ -2073,10 +1994,7 @@ pub fn write_replay_index(
     } else {
         Ok(())
     };
-    let close_error = match vfs.close(handle) {
-        Ok(()) => None,
-        Err(error) => Some(error),
-    };
+    let close_error = vfs.close(handle).err();
     let mut error = if let Err(error) = write_result {
         Some(
             FinalizationError::storage(FinalizationStage::WriteArtifact, error)
@@ -2109,9 +2027,8 @@ pub fn write_replay_index(
         return Err(primary);
     }
     if let Some(error) = close_error {
-        let mut primary =
-            FinalizationError::storage(FinalizationStage::CloseArtifact, error)
-                .with_destination(output);
+        let mut primary = FinalizationError::storage(FinalizationStage::CloseArtifact, error)
+            .with_destination(output);
         if let Err(cleanup_error) = remove_file_if_exists(vfs, output) {
             primary.record_cleanup(cleanup_error);
         }
@@ -2123,9 +2040,8 @@ pub fn write_replay_index(
     }
     let parent = parent_directory(output);
     if let Err(storage_error) = vfs.sync_dir(&parent) {
-        let mut error =
-            FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
-                .with_destination(output);
+        let mut error = FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
+            .with_destination(output);
         if let Err(cleanup_error) = remove_file_if_exists(vfs, output) {
             error.record_cleanup(cleanup_error);
         }
@@ -2178,14 +2094,12 @@ pub fn quarantine_artifact(
     }
     match vfs.symlink_metadata(quarantine) {
         Ok(_) => {
-            return Err(
-                FinalizationError::failure(
-                    FinalizationStage::ReserveDestination,
-                    FinalizationErrorKind::DestinationExists,
-                )
-                .with_destination(quarantine)
-                .with_retained(source),
-            );
+            return Err(FinalizationError::failure(
+                FinalizationStage::ReserveDestination,
+                FinalizationErrorKind::DestinationExists,
+            )
+            .with_destination(quarantine)
+            .with_retained(source));
         }
         Err(StorageError::NotFound { .. }) => {}
         Err(error) => {
@@ -2197,12 +2111,7 @@ pub fn quarantine_artifact(
         }
     }
     vfs.rename_no_replace(source, quarantine).map_err(|error| {
-        destination_error(
-            FinalizationStage::Publish,
-            error,
-            quarantine,
-            Some(source),
-        )
+        destination_error(FinalizationStage::Publish, error, quarantine, Some(source))
     })?;
     let source_parent = parent_directory(source);
     vfs.sync_dir(&source_parent).map_err(|error| {
@@ -2326,11 +2235,7 @@ pub fn export_clip(
     after_validation(vfs)?;
     validate_source_identity(vfs, input, &identity)?;
     if let Err(error) = write_new_file_durable(vfs, temporary, clip_payload_bytes) {
-        return Err(
-            error
-                .with_destination(output)
-                .with_retained(temporary),
-        );
+        return Err(error.with_destination(output).with_retained(temporary));
     }
     if let Err(error) = validate_source_identity(vfs, input, &identity) {
         let mut final_error = error.with_destination(output).with_retained(temporary);
@@ -2363,10 +2268,9 @@ pub fn export_clip(
     }
     let parent = parent_directory(output);
     if let Err(storage_error) = vfs.sync_dir(&parent) {
-        let mut error =
-            FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
-                .with_destination(output)
-                .with_retained(temporary);
+        let mut error = FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
+            .with_destination(output)
+            .with_retained(temporary);
         error.recovery_retained = true;
         error.publication_incomplete = true;
         return Err(error);

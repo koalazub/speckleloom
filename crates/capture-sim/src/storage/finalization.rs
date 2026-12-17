@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 
 use crate::digest::OutputHash;
 
@@ -16,8 +17,7 @@ pub const DERIVED_MCAP_MARKER_CONTENT: &[u8] =
     b"This derived MCAP is incomplete. Do not consume it.\n";
 pub const RRD_INCOMPLETE_SUFFIX: &str = ".INCOMPLETE.txt";
 pub const RRD_RECOVERY_SUFFIX: &str = ".INCOMPLETE.txt.recovery";
-pub const NATIVE_RRD_MARKER_CONTENT: &[u8] =
-    b"This derived Rerun recording is not finalized.\n";
+pub const NATIVE_RRD_MARKER_CONTENT: &[u8] = b"This derived Rerun recording is not finalized.\n";
 pub const STAGED_RRD_OUTPUT_NAME: &str = "recording.rrd";
 pub const STAGED_RRD_RECOVERY_NAME: &str = "publication.INCOMPLETE.txt";
 pub const EXPORT_INCOMPLETE_MARKER_NAME: &str = "INCOMPLETE.txt";
@@ -27,55 +27,115 @@ pub const RRD_FINALIZATION_FAILURE_PREFIX: &str = "Native RRD finalization faile
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactViolation {
-    RawHeaderTooShort { bytes: u64, minimum: u64 },
+    RawHeaderTooShort {
+        bytes: u64,
+        minimum: u64,
+    },
     RawHeaderMagicMismatch,
     RawCompletionMissing,
-    RawCompletionCrcMismatch { declared: u32, calculated: u32 },
+    RawCompletionCrcMismatch {
+        declared: u32,
+        calculated: u32,
+    },
     RawCompletionMarkerMismatch,
     RawCompletionTrailerMismatch,
     RawBlockEmpty,
-    RawBlockUnaligned { length_bytes: usize },
-    RawBlockTooLarge { length_bytes: usize, limit: usize },
+    RawBlockUnaligned {
+        length_bytes: usize,
+    },
+    RawBlockTooLarge {
+        length_bytes: usize,
+        limit: usize,
+    },
     RawReceiptTimestampInvalid,
-    RawReceiptMonotonicRegression { previous: u64, current: u64 },
+    RawReceiptMonotonicRegression {
+        previous: u64,
+        current: u64,
+    },
     McapHeaderMagicMismatch,
     McapHeaderTagMismatch,
-    McapRecordTruncated { offset: usize },
-    McapRecordChannelInvalid { channel: u8 },
-    McapRecordTooLarge { length_bytes: u64, limit: u64 },
+    McapRecordTruncated {
+        offset: usize,
+    },
+    McapRecordChannelInvalid {
+        channel: u8,
+    },
+    McapRecordTooLarge {
+        length_bytes: u64,
+        limit: u64,
+    },
     McapFooterMissing,
     McapFooterPayloadMismatch,
-    McapTrailingBytes { remaining: usize },
-    RrdTooShort { bytes: u64, minimum: u64 },
+    McapTrailingBytes {
+        remaining: usize,
+    },
+    RrdTooShort {
+        bytes: u64,
+        minimum: u64,
+    },
     RrdHeaderMismatch,
     RrdFooterMissing,
-    RrdFooterCrcMismatch { declared: u32, calculated: u32 },
-    RrdValidationLimitExceeded { bytes: u64, limit: u64 },
-    RrdBudgetExceeded { bytes: u64, limit_bytes: u64 },
-    PiezoSpoolTruncatedHeader { offset: usize },
+    RrdFooterCrcMismatch {
+        declared: u32,
+        calculated: u32,
+    },
+    RrdValidationLimitExceeded {
+        bytes: u64,
+        limit: u64,
+    },
+    RrdBudgetExceeded {
+        bytes: u64,
+        limit_bytes: u64,
+    },
+    PiezoSpoolTruncatedHeader {
+        offset: usize,
+    },
     PiezoSpoolTruncatedPayload {
         offset: usize,
         declared: u32,
         remaining: usize,
     },
-    PiezoSpoolRecordTooLarge { length_bytes: u32, limit: usize },
+    PiezoSpoolRecordTooLarge {
+        length_bytes: u32,
+        limit: usize,
+    },
     PiezoSpoolPayloadInvalid,
     SettingsNotUtf8,
     SettingsEmpty,
-    SettingsMalformedLine { line: u64 },
+    SettingsMalformedLine {
+        line: u64,
+    },
     SettingsNotRegularFile,
-    ReplaySourceTooShort { bytes: u64, minimum: u64 },
+    ReplaySourceTooShort {
+        bytes: u64,
+        minimum: u64,
+    },
     ReplaySourceNotRegularFile,
     ReplayIndexMagicMismatch,
-    ReplayIndexVersionMismatch { expected: u32, actual: u32 },
+    ReplayIndexVersionMismatch {
+        expected: u32,
+        actual: u32,
+    },
     ReplayIndexTruncated,
-    ReplayIndexCrcMismatch { declared: u32, calculated: u32 },
-    ReplayIndexSourceLengthMismatch { expected: u64, actual: u64 },
+    ReplayIndexCrcMismatch {
+        declared: u32,
+        calculated: u32,
+    },
+    ReplayIndexSourceLengthMismatch {
+        expected: u64,
+        actual: u64,
+    },
     ClipInputNotCompleteMcap,
     ClipFilteredWithoutFilters,
     ClipWindowInvalid,
-    ClipDecodedBudgetExceeded { bytes: u64, limit: u64 },
-    ClipOutputBudgetExceeded { bytes: u64, limit: u64 },
+    ClipDecodedBudgetExceeded {
+        bytes: u64,
+        limit: u64,
+    },
+    ClipOutputBudgetExceeded {
+        bytes: u64,
+        limit: u64,
+    },
     ClipPayloadEmpty,
 }
 
@@ -168,10 +228,16 @@ impl fmt::Display for ArtifactViolation {
                 "RRD validation length {bytes} exceeds limit {limit}"
             ),
             Self::RrdBudgetExceeded { bytes, limit_bytes } => {
-                write!(formatter, "RRD artifact {bytes} bytes exceed budget {limit_bytes}")
+                write!(
+                    formatter,
+                    "RRD artifact {bytes} bytes exceed budget {limit_bytes}"
+                )
             }
             Self::PiezoSpoolTruncatedHeader { offset } => {
-                write!(formatter, "piezo spool ends inside a length header at byte {offset}")
+                write!(
+                    formatter,
+                    "piezo spool ends inside a length header at byte {offset}"
+                )
             }
             Self::PiezoSpoolTruncatedPayload {
                 offset,
@@ -188,9 +254,7 @@ impl fmt::Display for ArtifactViolation {
                 formatter,
                 "piezo spool record length {length_bytes} exceeds limit {limit}"
             ),
-            Self::PiezoSpoolPayloadInvalid => {
-                formatter.write_str("piezo spool payload is invalid")
-            }
+            Self::PiezoSpoolPayloadInvalid => formatter.write_str("piezo spool payload is invalid"),
             Self::SettingsNotUtf8 => formatter.write_str("settings file is not valid UTF-8"),
             Self::SettingsEmpty => formatter.write_str("settings document is empty"),
             Self::SettingsMalformedLine { line } => {
@@ -332,7 +396,10 @@ pub enum FinalizationErrorKind {
     MarkerReplaced,
     DestinationExists,
     PublicationChanged,
-    BudgetExceeded { limit_bytes: u64, bytes: u64 },
+    BudgetExceeded {
+        limit_bytes: u64,
+        bytes: u64,
+    },
     SourceChanged {
         path: VfsPath,
         expected: OutputHash,
@@ -361,20 +428,18 @@ impl fmt::Display for FinalizationErrorKind {
                 write!(formatter, "source '{}' changed", path.as_str())
             }
             Self::RecoveryRequired => formatter.write_str("explicit recovery is required"),
-            Self::RecoveryNotRequired => {
-                formatter.write_str("explicit recovery is not required")
+            Self::RecoveryNotRequired => formatter.write_str("explicit recovery is not required"),
+            Self::Validation(violation) => {
+                write!(formatter, "artifact validation failed: {violation}")
             }
-            Self::Validation(violation) => write!(formatter, "artifact validation failed: {violation}"),
             Self::InvalidState => formatter.write_str("invalid lifecycle state"),
             Self::PreconditionFailed => formatter.write_str("precondition failed"),
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FinalizationError {
-    pub stage: FinalizationStage,
-    pub kind: FinalizationErrorKind,
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinalizationErrorDetails {
     pub destination: Option<VfsPath>,
     pub marker: Option<VfsPath>,
     pub recovery: Option<VfsPath>,
@@ -387,21 +452,36 @@ pub struct FinalizationError {
     pub publication_incomplete: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinalizationError {
+    pub stage: FinalizationStage,
+    pub kind: FinalizationErrorKind,
+    details: Box<FinalizationErrorDetails>,
+}
+
+impl Deref for FinalizationError {
+    type Target = FinalizationErrorDetails;
+
+    fn deref(&self) -> &Self::Target {
+        &self.details
+    }
+}
+
+impl DerefMut for FinalizationError {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.details
+    }
+}
+
 impl FinalizationError {
     pub fn storage(stage: FinalizationStage, source: StorageError) -> Self {
         Self {
             stage,
             kind: FinalizationErrorKind::StorageFailure,
-            destination: None,
-            marker: None,
-            recovery: None,
-            retained: None,
-            cause: Some(source),
-            cleanup_error: None,
-            persist_error: None,
-            recovery_retained: false,
-            marker_restored: false,
-            publication_incomplete: false,
+            details: Box::new(FinalizationErrorDetails {
+                cause: Some(source),
+                ..FinalizationErrorDetails::default()
+            }),
         }
     }
 
@@ -409,16 +489,7 @@ impl FinalizationError {
         Self {
             stage,
             kind,
-            destination: None,
-            marker: None,
-            recovery: None,
-            retained: None,
-            cause: None,
-            cleanup_error: None,
-            persist_error: None,
-            recovery_retained: false,
-            marker_restored: false,
-            publication_incomplete: false,
+            details: Box::default(),
         }
     }
 
@@ -465,7 +536,12 @@ impl FinalizationError {
 
 impl fmt::Display for FinalizationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "finalization failed at {}: {}", self.stage.name(), self.kind)?;
+        write!(
+            formatter,
+            "finalization failed at {}: {}",
+            self.stage.name(),
+            self.kind
+        )?;
         if let Some(cause) = &self.cause {
             write!(formatter, ": {cause}")?;
         }
@@ -523,17 +599,15 @@ pub fn recording_marker_paths(path: &VfsPath) -> Result<RecordingMarkerPaths, Fi
                 },
             )
         })?;
-    let recovery = marker
-        .with_suffix(".recovery")
-        .map_err(|reason| {
-            FinalizationError::storage(
-                FinalizationStage::ReserveMarker,
-                StorageError::InvalidPath {
-                    path: format!("{}{}", marker.as_str(), ".recovery"),
-                    reason,
-                },
-            )
-        })?;
+    let recovery = marker.with_suffix(".recovery").map_err(|reason| {
+        FinalizationError::storage(
+            FinalizationStage::ReserveMarker,
+            StorageError::InvalidPath {
+                path: format!("{}{}", marker.as_str(), ".recovery"),
+                reason,
+            },
+        )
+    })?;
     Ok(RecordingMarkerPaths { marker, recovery })
 }
 
@@ -542,15 +616,16 @@ pub fn recording_marker_path(path: &VfsPath) -> Result<VfsPath, FinalizationErro
 }
 
 pub fn derived_mcap_marker_path(path: &VfsPath) -> Result<VfsPath, FinalizationError> {
-    path.with_suffix(DERIVED_MCAP_MARKER_SUFFIX).map_err(|reason| {
-        FinalizationError::storage(
-            FinalizationStage::ReserveMarker,
-            StorageError::InvalidPath {
-                path: format!("{}{}", path.as_str(), DERIVED_MCAP_MARKER_SUFFIX),
-                reason,
-            },
-        )
-    })
+    path.with_suffix(DERIVED_MCAP_MARKER_SUFFIX)
+        .map_err(|reason| {
+            FinalizationError::storage(
+                FinalizationStage::ReserveMarker,
+                StorageError::InvalidPath {
+                    path: format!("{}{}", path.as_str(), DERIVED_MCAP_MARKER_SUFFIX),
+                    reason,
+                },
+            )
+        })
 }
 
 pub fn rrd_marker_path(path: &VfsPath) -> Result<VfsPath, FinalizationError> {
@@ -580,19 +655,17 @@ pub fn rrd_marker_paths(path: &VfsPath) -> Result<(VfsPath, VfsPath), Finalizati
 }
 
 pub fn export_marker_path(directory: &VfsPath) -> Result<VfsPath, FinalizationError> {
-    directory.join(EXPORT_INCOMPLETE_MARKER_NAME).map_err(|reason| {
-        FinalizationError::storage(
-            FinalizationStage::ReserveMarker,
-            StorageError::InvalidPath {
-                path: format!(
-                    "{}/{}",
-                    directory.as_str(),
-                    EXPORT_INCOMPLETE_MARKER_NAME
-                ),
-                reason,
-            },
-        )
-    })
+    directory
+        .join(EXPORT_INCOMPLETE_MARKER_NAME)
+        .map_err(|reason| {
+            FinalizationError::storage(
+                FinalizationStage::ReserveMarker,
+                StorageError::InvalidPath {
+                    path: format!("{}/{}", directory.as_str(), EXPORT_INCOMPLETE_MARKER_NAME),
+                    reason,
+                },
+            )
+        })
 }
 
 fn parent_directory(path: &VfsPath) -> VfsPath {
@@ -640,16 +713,16 @@ fn cleanup_marker_paths(vfs: &mut Vfs, paths: &RecordingMarkerPaths) -> Result<(
     if let Err(error) = remove_file_ignoring_missing(vfs, &paths.marker) {
         first_error = Some(error);
     }
-    if let Err(error) = remove_file_ignoring_missing(vfs, &paths.recovery) {
-        if first_error.is_none() {
-            first_error = Some(error);
-        }
+    if let Err(error) = remove_file_ignoring_missing(vfs, &paths.recovery)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
     }
     let parent = parent_directory(&paths.marker);
-    if let Err(error) = vfs.sync_dir(&parent) {
-        if first_error.is_none() {
-            first_error = Some(error);
-        }
+    if let Err(error) = vfs.sync_dir(&parent)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
     }
     match first_error {
         Some(error) => Err(error),
@@ -663,10 +736,10 @@ fn cleanup_single_marker_and_parent(vfs: &mut Vfs, marker: &VfsPath) -> Result<(
         first_error = Some(error);
     }
     let parent = parent_directory(marker);
-    if let Err(error) = vfs.sync_dir(&parent) {
-        if first_error.is_none() {
-            first_error = Some(error);
-        }
+    if let Err(error) = vfs.sync_dir(&parent)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
     }
     match first_error {
         Some(error) => Err(error),
@@ -683,10 +756,7 @@ fn sync_existing_file(
         .open_append_file(path, AppendOpen::Existing)
         .map_err(|error| FinalizationError::storage(stage, error).with_destination(path))?;
     let sync_result = vfs.sync_file(handle);
-    let close_error = match vfs.close(handle) {
-        Ok(()) => None,
-        Err(error) => Some(error),
-    };
+    let close_error = vfs.close(handle).err();
     if let Err(error) = sync_result {
         let mut final_error = FinalizationError::storage(stage, error).with_destination(path);
         if let Some(close_error) = close_error {
@@ -723,15 +793,13 @@ impl RecordingMarker {
         let paths = recording_marker_paths(recording)?;
         match vfs.symlink_metadata(&paths.recovery) {
             Ok(_) => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::ReserveMarker,
-                        FinalizationErrorKind::MarkerCollision,
-                    )
-                    .with_destination(recording)
-                    .with_marker(&paths.marker)
-                    .with_recovery(&paths.recovery),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::ReserveMarker,
+                    FinalizationErrorKind::MarkerCollision,
+                )
+                .with_destination(recording)
+                .with_marker(&paths.marker)
+                .with_recovery(&paths.recovery));
             }
             Err(error) if is_not_found(&error) => {}
             Err(error) => {
@@ -818,15 +886,13 @@ impl RecordingMarker {
             self.state,
             RecordingMarkerState::Incomplete | RecordingMarkerState::RecoveryRetained { .. }
         ) {
-            return Err(
-                FinalizationError::failure(
-                    FinalizationStage::CommitMarker,
-                    FinalizationErrorKind::InvalidState,
-                )
-                .with_destination(&self.recording)
-                .with_marker(&self.paths.marker)
-                .with_recovery(&self.paths.recovery),
-            );
+            return Err(FinalizationError::failure(
+                FinalizationStage::CommitMarker,
+                FinalizationErrorKind::InvalidState,
+            )
+            .with_destination(&self.recording)
+            .with_marker(&self.paths.marker)
+            .with_recovery(&self.paths.recovery));
         }
         let marker = self.paths.marker.clone();
         let recovery = self.paths.recovery.clone();
@@ -839,23 +905,22 @@ impl RecordingMarker {
                     match vfs.same_file(&marker, &recovery) {
                         Ok(true) => recovery_owned = true,
                         Ok(false) => {
-                            return Err(
-                                FinalizationError::failure(
-                                    FinalizationStage::CommitMarker,
-                                    FinalizationErrorKind::MarkerCollision,
-                                )
-                                .with_destination(&self.recording)
-                                .with_marker(&marker)
-                                .with_recovery(&recovery),
-                            );
+                            return Err(FinalizationError::failure(
+                                FinalizationStage::CommitMarker,
+                                FinalizationErrorKind::MarkerCollision,
+                            )
+                            .with_destination(&self.recording)
+                            .with_marker(&marker)
+                            .with_recovery(&recovery));
                         }
                         Err(error) => {
-                            return Err(
-                                FinalizationError::storage(FinalizationStage::CommitMarker, error)
-                                    .with_destination(&self.recording)
-                                    .with_marker(&marker)
-                                    .with_recovery(&recovery),
-                            );
+                            return Err(FinalizationError::storage(
+                                FinalizationStage::CommitMarker,
+                                error,
+                            )
+                            .with_destination(&self.recording)
+                            .with_marker(&marker)
+                            .with_recovery(&recovery));
                         }
                     }
                 }
@@ -929,10 +994,7 @@ impl RecordingMarker {
         Ok(())
     }
 
-    pub fn abort_failed_start(
-        vfs: &mut Vfs,
-        recording: &VfsPath,
-    ) -> Result<(), FinalizationError> {
+    pub fn abort_failed_start(vfs: &mut Vfs, recording: &VfsPath) -> Result<(), FinalizationError> {
         let paths = recording_marker_paths(recording)?;
         cleanup_marker_paths(vfs, &paths).map_err(|error| {
             FinalizationError::storage(FinalizationStage::Cleanup, error)
@@ -949,17 +1011,17 @@ impl RecordingMarker {
         let paths = recording_marker_paths(recording)?;
         let mut first_error = None;
         for candidate in [&paths.marker, &paths.recovery, recording] {
-            if let Err(error) = remove_file_ignoring_missing(vfs, candidate) {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+            if let Err(error) = remove_file_ignoring_missing(vfs, candidate)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
         let parent = parent_directory(recording);
-        if let Err(error) = vfs.sync_dir(&parent) {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+        if let Err(error) = vfs.sync_dir(&parent)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
         match first_error {
             Some(error) => Err(
@@ -977,17 +1039,17 @@ impl RecordingMarker {
         let paths = self.paths.clone();
         let mut first_error = None;
         for candidate in [&paths.marker, &paths.recovery, &recording] {
-            if let Err(error) = remove_file_ignoring_missing(vfs, candidate) {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+            if let Err(error) = remove_file_ignoring_missing(vfs, candidate)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
         }
         let parent = parent_directory(&recording);
-        if let Err(error) = vfs.sync_dir(&parent) {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+        if let Err(error) = vfs.sync_dir(&parent)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
         self.state = RecordingMarkerState::Aborted;
         match first_error {
@@ -1039,24 +1101,23 @@ impl DerivedMcapReservation {
             }
             Err(error) if is_not_found(&error) => {}
             Err(error) => {
-                return Err(
-                    FinalizationError::storage(FinalizationStage::InspectDestination, error)
-                        .with_destination(destination),
-                );
+                return Err(FinalizationError::storage(
+                    FinalizationStage::InspectDestination,
+                    error,
+                )
+                .with_destination(destination));
             }
         }
         let marker = derived_mcap_marker_path(destination)?;
         let marker_handle = match vfs.create_new_file(&marker) {
             Ok(handle) => handle,
             Err(StorageError::AlreadyExists { .. }) => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::ReserveMarker,
-                        FinalizationErrorKind::MarkerCollision,
-                    )
-                    .with_destination(destination)
-                    .with_marker(&marker),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::ReserveMarker,
+                    FinalizationErrorKind::MarkerCollision,
+                )
+                .with_destination(destination)
+                .with_marker(&marker));
             }
             Err(error) => {
                 return Err(
@@ -1071,25 +1132,36 @@ impl DerivedMcapReservation {
         let sync_result = vfs.sync_file(marker_handle);
         let close_result = vfs.close(marker_handle);
         let marker_result = if let Err(error) = write_result {
-            Err(FinalizationError::storage(FinalizationStage::WriteMarker, error))
+            Err(FinalizationError::storage(
+                FinalizationStage::WriteMarker,
+                error,
+            ))
         } else if let Err(error) = flush_result {
-            Err(FinalizationError::storage(FinalizationStage::FlushMarker, error))
+            Err(FinalizationError::storage(
+                FinalizationStage::FlushMarker,
+                error,
+            ))
         } else if let Err(error) = sync_result {
-            Err(FinalizationError::storage(FinalizationStage::SyncMarker, error))
+            Err(FinalizationError::storage(
+                FinalizationStage::SyncMarker,
+                error,
+            ))
         } else if let Err(error) = close_result {
-            Err(FinalizationError::storage(FinalizationStage::CloseArtifact, error))
+            Err(FinalizationError::storage(
+                FinalizationStage::CloseArtifact,
+                error,
+            ))
         } else {
             let parent = parent_directory(&marker);
-            vfs.sync_dir(&parent)
-                .map_err(|error| FinalizationError::storage(FinalizationStage::SyncDirectory, error))
+            vfs.sync_dir(&parent).map_err(|error| {
+                FinalizationError::storage(FinalizationStage::SyncDirectory, error)
+            })
         };
         if let Err(mut error) = marker_result {
             if let Err(cleanup_error) = cleanup_single_marker_and_parent(vfs, &marker) {
                 error.record_cleanup(cleanup_error);
             }
-            return Err(error
-                .with_destination(destination)
-                .with_marker(&marker));
+            return Err(error.with_destination(destination).with_marker(&marker));
         }
         let output_handle = match vfs.create_new_file(destination) {
             Ok(handle) => handle,
@@ -1131,14 +1203,12 @@ impl DerivedMcapReservation {
             DerivedMcapState::Committed => return Ok(()),
             DerivedMcapState::Incomplete | DerivedMcapState::MarkerRemoved => {}
             DerivedMcapState::Released => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::CommitMarker,
-                        FinalizationErrorKind::InvalidState,
-                    )
-                    .with_destination(&self.destination)
-                    .with_marker(&self.marker),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::CommitMarker,
+                    FinalizationErrorKind::InvalidState,
+                )
+                .with_destination(&self.destination)
+                .with_marker(&self.marker));
             }
         }
         if matches!(self.state, DerivedMcapState::Incomplete) {
@@ -1161,23 +1231,24 @@ impl DerivedMcapReservation {
 
     pub fn release(mut self, vfs: &mut Vfs) -> Result<(), FinalizationError> {
         let result = (|| -> Result<(), FinalizationError> {
-            if !matches!(self.state, DerivedMcapState::Committed | DerivedMcapState::Released) {
+            if !matches!(
+                self.state,
+                DerivedMcapState::Committed | DerivedMcapState::Released
+            ) {
                 let mut first_error = None;
-                if let Err(error) =
-                    remove_file_ignoring_missing(vfs, &self.destination)
+                if let Err(error) = remove_file_ignoring_missing(vfs, &self.destination) {
+                    first_error = Some(error);
+                }
+                if let Err(error) = remove_file_ignoring_missing(vfs, &self.marker)
+                    && first_error.is_none()
                 {
                     first_error = Some(error);
                 }
-                if let Err(error) = remove_file_ignoring_missing(vfs, &self.marker) {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
                 let parent = parent_directory(&self.marker);
-                if let Err(error) = vfs.sync_dir(&parent) {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
+                if let Err(error) = vfs.sync_dir(&parent)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
                 }
                 if let Some(error) = first_error {
                     return Err(
@@ -1221,17 +1292,17 @@ fn append_failure_notice(
     let close_result = vfs.close(handle);
     let mut first_error = None;
     for result in [write_result, flush_result, sync_result, close_result] {
-        if let Err(error) = result {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
+        if let Err(error) = result
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
     }
     let parent = parent_directory(marker);
-    if let Err(error) = vfs.sync_dir(&parent) {
-        if first_error.is_none() {
-            first_error = Some(error);
-        }
+    if let Err(error) = vfs.sync_dir(&parent)
+        && first_error.is_none()
+    {
+        first_error = Some(error);
     }
     match first_error {
         Some(error) => Err(error),
@@ -1259,23 +1330,22 @@ impl RrdReservation {
         let output_handle = match vfs.create_new_file(destination) {
             Ok(handle) => handle,
             Err(StorageError::AlreadyExists { .. }) => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::ReserveDestination,
-                        FinalizationErrorKind::DestinationExists,
-                    )
-                    .with_destination(destination)
-                    .with_marker(&marker)
-                    .with_recovery(&recovery),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::ReserveDestination,
+                    FinalizationErrorKind::DestinationExists,
+                )
+                .with_destination(destination)
+                .with_marker(&marker)
+                .with_recovery(&recovery));
             }
             Err(error) => {
-                return Err(
-                    FinalizationError::storage(FinalizationStage::ReserveDestination, error)
-                        .with_destination(destination)
-                        .with_marker(&marker)
-                        .with_recovery(&recovery),
-                );
+                return Err(FinalizationError::storage(
+                    FinalizationStage::ReserveDestination,
+                    error,
+                )
+                .with_destination(destination)
+                .with_marker(&marker)
+                .with_recovery(&recovery));
             }
         };
         let marker_handle = match vfs.create_new_file(&marker) {
@@ -1286,20 +1356,16 @@ impl RrdReservation {
                 } else {
                     FinalizationErrorKind::StorageFailure
                 };
-                let mut final_error = FinalizationError::failure(
-                    FinalizationStage::ReserveMarker,
-                    kind,
-                )
-                .with_destination(destination)
-                .with_marker(&marker)
-                .with_recovery(&recovery);
+                let mut final_error =
+                    FinalizationError::failure(FinalizationStage::ReserveMarker, kind)
+                        .with_destination(destination)
+                        .with_marker(&marker)
+                        .with_recovery(&recovery);
                 final_error.cause = Some(error);
                 if let Err(close_error) = vfs.close(output_handle) {
                     final_error.record_cleanup(close_error);
                 }
-                if let Err(cleanup_error) =
-                    remove_file_ignoring_missing(vfs, destination)
-                {
+                if let Err(cleanup_error) = remove_file_ignoring_missing(vfs, destination) {
                     final_error.record_cleanup(cleanup_error);
                 }
                 return Err(final_error);
@@ -1330,14 +1396,8 @@ impl RrdReservation {
         } else {
             Ok(())
         };
-        let close_marker = match vfs.close(marker_handle) {
-            Ok(()) => None,
-            Err(error) => Some(error),
-        };
-        let close_output = match vfs.close(output_handle) {
-            Ok(()) => None,
-            Err(error) => Some(error),
-        };
+        let close_marker = vfs.close(marker_handle).err();
+        let close_output = vfs.close(output_handle).err();
         let failure = if let Err(error) = sync_output {
             Some(FinalizationError::storage(
                 FinalizationStage::SyncArtifact,
@@ -1444,10 +1504,7 @@ impl RrdReservation {
                         .with_recovery(&recovery)
                 })?;
             let sync_result = vfs.sync_file(handle);
-            let close_error = match vfs.close(handle) {
-                Ok(()) => None,
-                Err(error) => Some(error),
-            };
+            let close_error = vfs.close(handle).err();
             if let Err(error) = sync_result {
                 let mut final_error =
                     FinalizationError::storage(FinalizationStage::SyncArtifact, error)
@@ -1473,23 +1530,22 @@ impl RrdReservation {
                     match vfs.same_file(&marker, &recovery) {
                         Ok(true) => recovery_owned = true,
                         Ok(false) => {
-                            return Err(
-                                FinalizationError::failure(
-                                    FinalizationStage::CommitMarker,
-                                    FinalizationErrorKind::RecoveryCollision,
-                                )
-                                .with_destination(&destination)
-                                .with_marker(&marker)
-                                .with_recovery(&recovery),
-                            );
+                            return Err(FinalizationError::failure(
+                                FinalizationStage::CommitMarker,
+                                FinalizationErrorKind::RecoveryCollision,
+                            )
+                            .with_destination(&destination)
+                            .with_marker(&marker)
+                            .with_recovery(&recovery));
                         }
                         Err(error) => {
-                            return Err(
-                                FinalizationError::storage(FinalizationStage::CommitMarker, error)
-                                    .with_destination(&destination)
-                                    .with_marker(&marker)
-                                    .with_recovery(&recovery),
-                            );
+                            return Err(FinalizationError::storage(
+                                FinalizationStage::CommitMarker,
+                                error,
+                            )
+                            .with_destination(&destination)
+                            .with_marker(&marker)
+                            .with_recovery(&recovery));
                         }
                     }
                 }
@@ -1599,9 +1655,7 @@ impl StagedRrdPublication {
         staging_directory: &VfsPath,
         limit_bytes: u64,
     ) -> Result<Self, FinalizationError> {
-        if destination.is_root()
-            || staging_directory.is_root()
-            || staging_directory == destination
+        if destination.is_root() || staging_directory.is_root() || staging_directory == destination
         {
             return Err(FinalizationError::failure(
                 FinalizationStage::ReserveDestination,
@@ -1628,26 +1682,25 @@ impl StagedRrdPublication {
             }
             Err(error) if is_not_found(&error) => {}
             Err(error) => {
-                return Err(
-                    FinalizationError::storage(FinalizationStage::InspectDestination, error)
-                        .with_destination(destination),
-                );
+                return Err(FinalizationError::storage(
+                    FinalizationStage::InspectDestination,
+                    error,
+                )
+                .with_destination(destination));
             }
         }
-        let staged_path = staging_directory.join(STAGED_RRD_OUTPUT_NAME).map_err(|reason| {
-            FinalizationError::storage(
-                FinalizationStage::ReserveDestination,
-                StorageError::InvalidPath {
-                    path: format!(
-                        "{}/{}",
-                        staging_directory.as_str(),
-                        STAGED_RRD_OUTPUT_NAME
-                    ),
-                    reason,
-                },
-            )
-            .with_destination(destination)
-        })?;
+        let staged_path = staging_directory
+            .join(STAGED_RRD_OUTPUT_NAME)
+            .map_err(|reason| {
+                FinalizationError::storage(
+                    FinalizationStage::ReserveDestination,
+                    StorageError::InvalidPath {
+                        path: format!("{}/{}", staging_directory.as_str(), STAGED_RRD_OUTPUT_NAME),
+                        reason,
+                    },
+                )
+                .with_destination(destination)
+            })?;
         let recovery = staging_directory
             .join(STAGED_RRD_RECOVERY_NAME)
             .map_err(|reason| {
@@ -1709,40 +1762,34 @@ impl StagedRrdPublication {
     }
 
     fn check_budget(&self, vfs: &Vfs) -> Result<u64, FinalizationError> {
-        let metadata = vfs
-            .symlink_metadata(&self.staged_path)
-            .map_err(|error| {
-                FinalizationError::storage(FinalizationStage::ValidatePublication, error)
-                    .with_destination(&self.destination)
-                    .with_marker(&self.marker)
-                    .with_recovery(&self.recovery)
-                    .with_retained(&self.staged_path)
-            })?;
-        if metadata.kind != super::vfs::NodeKind::File {
-            return Err(
-                FinalizationError::storage(
-                    FinalizationStage::ValidatePublication,
-                    StorageError::NotRegularFile {
-                        operation: VfsOperation::Inspect,
-                        path: self.staged_path.clone(),
-                    },
-                )
+        let metadata = vfs.symlink_metadata(&self.staged_path).map_err(|error| {
+            FinalizationError::storage(FinalizationStage::ValidatePublication, error)
                 .with_destination(&self.destination)
-                .with_retained(&self.staged_path),
-            );
+                .with_marker(&self.marker)
+                .with_recovery(&self.recovery)
+                .with_retained(&self.staged_path)
+        })?;
+        if metadata.kind != super::vfs::NodeKind::File {
+            return Err(FinalizationError::storage(
+                FinalizationStage::ValidatePublication,
+                StorageError::NotRegularFile {
+                    operation: VfsOperation::Inspect,
+                    path: self.staged_path.clone(),
+                },
+            )
+            .with_destination(&self.destination)
+            .with_retained(&self.staged_path));
         }
         if metadata.size_bytes > self.limit_bytes {
-            return Err(
-                FinalizationError::failure(
-                    FinalizationStage::CheckBudget,
-                    FinalizationErrorKind::BudgetExceeded {
-                        limit_bytes: self.limit_bytes,
-                        bytes: metadata.size_bytes,
-                    },
-                )
-                .with_destination(&self.destination)
-                .with_retained(&self.staged_path),
-            );
+            return Err(FinalizationError::failure(
+                FinalizationStage::CheckBudget,
+                FinalizationErrorKind::BudgetExceeded {
+                    limit_bytes: self.limit_bytes,
+                    bytes: metadata.size_bytes,
+                },
+            )
+            .with_destination(&self.destination)
+            .with_retained(&self.staged_path));
         }
         Ok(metadata.size_bytes)
     }
@@ -1750,15 +1797,13 @@ impl StagedRrdPublication {
     fn require_owned_marker(&self, vfs: &Vfs) -> Result<(), FinalizationError> {
         match vfs.same_file(&self.recovery, &self.marker) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(
-                FinalizationError::failure(
-                    FinalizationStage::CommitMarker,
-                    FinalizationErrorKind::MarkerReplaced,
-                )
-                .with_destination(&self.destination)
-                .with_marker(&self.marker)
-                .with_recovery(&self.recovery),
-            ),
+            Ok(false) => Err(FinalizationError::failure(
+                FinalizationStage::CommitMarker,
+                FinalizationErrorKind::MarkerReplaced,
+            )
+            .with_destination(&self.destination)
+            .with_marker(&self.marker)
+            .with_recovery(&self.recovery)),
             Err(error) => Err(
                 FinalizationError::storage(FinalizationStage::CommitMarker, error)
                     .with_destination(&self.destination)
@@ -1776,38 +1821,35 @@ impl StagedRrdPublication {
         match vfs.same_file(&self.staged_path, &self.destination) {
             Ok(true) => {}
             Ok(false) => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::ValidatePublication,
-                        FinalizationErrorKind::PublicationChanged,
-                    )
-                    .with_destination(&self.destination)
-                    .with_marker(&self.marker)
-                    .with_recovery(&self.recovery)
-                    .with_retained(&self.staged_path),
-                );
-            }
-            Err(error) => {
-                return Err(
-                    FinalizationError::storage(FinalizationStage::ValidatePublication, error)
-                        .with_destination(&self.destination)
-                        .with_marker(&self.marker)
-                        .with_recovery(&self.recovery)
-                        .with_retained(&self.staged_path),
-                );
-            }
-        }
-        if self.check_budget(vfs)? != recorded_bytes {
-            return Err(
-                FinalizationError::failure(
+                return Err(FinalizationError::failure(
                     FinalizationStage::ValidatePublication,
                     FinalizationErrorKind::PublicationChanged,
                 )
                 .with_destination(&self.destination)
                 .with_marker(&self.marker)
                 .with_recovery(&self.recovery)
-                .with_retained(&self.staged_path),
-            );
+                .with_retained(&self.staged_path));
+            }
+            Err(error) => {
+                return Err(FinalizationError::storage(
+                    FinalizationStage::ValidatePublication,
+                    error,
+                )
+                .with_destination(&self.destination)
+                .with_marker(&self.marker)
+                .with_recovery(&self.recovery)
+                .with_retained(&self.staged_path));
+            }
+        }
+        if self.check_budget(vfs)? != recorded_bytes {
+            return Err(FinalizationError::failure(
+                FinalizationStage::ValidatePublication,
+                FinalizationErrorKind::PublicationChanged,
+            )
+            .with_destination(&self.destination)
+            .with_marker(&self.marker)
+            .with_recovery(&self.recovery)
+            .with_retained(&self.staged_path));
         }
         Ok(())
     }
@@ -1824,10 +1866,7 @@ impl StagedRrdPublication {
         let write_result = vfs.write_all(handle, recovery_content.as_bytes());
         let flush_result = vfs.flush(handle);
         let sync_result = vfs.sync_file(handle);
-        let close_error = match vfs.close(handle) {
-            Ok(()) => None,
-            Err(error) => Some(error),
-        };
+        let close_error = vfs.close(handle).err();
         let failure = if let Err(error) = write_result {
             Some(FinalizationError::storage(
                 FinalizationStage::WriteRecovery,
@@ -1884,11 +1923,7 @@ impl StagedRrdPublication {
             .with_retained(&self.staged_path)
     }
 
-    fn marker_error(
-        &self,
-        stage: FinalizationStage,
-        source: StorageError,
-    ) -> FinalizationError {
+    fn marker_error(&self, stage: FinalizationStage, source: StorageError) -> FinalizationError {
         self.attach_marker_paths(FinalizationError::storage(stage, source))
     }
 
@@ -1913,10 +1948,12 @@ impl StagedRrdPublication {
                 .map_err(|error| self.marker_error(FinalizationStage::SyncMarker, error))?;
             match self.state {
                 StagedRrdState::Staged { marker_owned } => {
-                    vfs.hard_link(&self.staged_path, &self.destination).map_err(|error| {
-                        self.marker_error(FinalizationStage::Publish, error)
-                    })?;
-                    self.state = StagedRrdState::Linked { bytes, marker_owned };
+                    vfs.hard_link(&self.staged_path, &self.destination)
+                        .map_err(|error| self.marker_error(FinalizationStage::Publish, error))?;
+                    self.state = StagedRrdState::Linked {
+                        bytes,
+                        marker_owned,
+                    };
                 }
                 StagedRrdState::Linked {
                     bytes: recorded_bytes,
@@ -1936,7 +1973,11 @@ impl StagedRrdPublication {
             self.require_owned_marker(vfs)?;
             vfs.remove_file(&self.marker)
                 .map_err(|error| self.marker_error(FinalizationStage::RemoveMarker, error))?;
-            if let StagedRrdState::Linked { bytes: linked_bytes, .. } = self.state {
+            if let StagedRrdState::Linked {
+                bytes: linked_bytes,
+                ..
+            } = self.state
+            {
                 self.state = StagedRrdState::Linked {
                     bytes: linked_bytes,
                     marker_owned: false,
@@ -1945,7 +1986,11 @@ impl StagedRrdPublication {
             if let Err(sync_error) = vfs.sync_dir(&parent) {
                 let restore = vfs.hard_link(&self.recovery, &self.marker);
                 let restored = restore.is_ok();
-                if let StagedRrdState::Linked { bytes: linked_bytes, .. } = self.state {
+                if let StagedRrdState::Linked {
+                    bytes: linked_bytes,
+                    ..
+                } = self.state
+                {
                     self.state = StagedRrdState::Linked {
                         bytes: linked_bytes,
                         marker_owned: restored,
@@ -1987,8 +2032,7 @@ impl StagedRrdPublication {
                     if marker_owned {
                         match vfs.same_file(&self.recovery, &self.marker) {
                             Ok(true) => {
-                                if let Err(error) =
-                                    remove_file_ignoring_missing(vfs, &self.marker)
+                                if let Err(error) = remove_file_ignoring_missing(vfs, &self.marker)
                                 {
                                     first_error = Some(error);
                                 }
@@ -1998,26 +2042,20 @@ impl StagedRrdPublication {
                             Err(error) => first_error = Some(error),
                         }
                     }
-                    if let Err(error) =
-                        remove_file_ignoring_missing(vfs, &self.recovery)
+                    if let Err(error) = remove_file_ignoring_missing(vfs, &self.recovery)
+                        && first_error.is_none()
                     {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
+                        first_error = Some(error);
                     }
-                    if let Err(error) =
-                        remove_file_ignoring_missing(vfs, &self.staged_path)
+                    if let Err(error) = remove_file_ignoring_missing(vfs, &self.staged_path)
+                        && first_error.is_none()
                     {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
+                        first_error = Some(error);
                     }
-                    if let Err(error) =
-                        remove_dir_ignoring_missing(vfs, &self.staging_directory)
+                    if let Err(error) = remove_dir_ignoring_missing(vfs, &self.staging_directory)
+                        && first_error.is_none()
                     {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
+                        first_error = Some(error);
                     }
                     if let Some(error) = first_error {
                         return Err(self.marker_error(FinalizationStage::Release, error));
@@ -2026,24 +2064,18 @@ impl StagedRrdPublication {
                 StagedRrdState::Linked { .. } => {}
                 StagedRrdState::Committed { .. } => {
                     let mut first_error = None;
-                    if let Err(error) =
-                        remove_file_ignoring_missing(vfs, &self.recovery)
+                    if let Err(error) = remove_file_ignoring_missing(vfs, &self.recovery) {
+                        first_error = Some(error);
+                    }
+                    if let Err(error) = remove_file_ignoring_missing(vfs, &self.staged_path)
+                        && first_error.is_none()
                     {
                         first_error = Some(error);
                     }
-                    if let Err(error) =
-                        remove_file_ignoring_missing(vfs, &self.staged_path)
+                    if let Err(error) = remove_dir_ignoring_missing(vfs, &self.staging_directory)
+                        && first_error.is_none()
                     {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                    }
-                    if let Err(error) =
-                        remove_dir_ignoring_missing(vfs, &self.staging_directory)
-                    {
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
+                        first_error = Some(error);
                     }
                     if let Some(error) = first_error {
                         return Err(self.marker_error(FinalizationStage::Release, error));
@@ -2093,21 +2125,20 @@ impl ExportDirectory {
         match vfs.create_dir(directory) {
             Ok(()) => {}
             Err(StorageError::AlreadyExists { .. }) => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::ReserveDestination,
-                        FinalizationErrorKind::DestinationExists,
-                    )
-                    .with_destination(directory)
-                    .with_marker(&marker),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::ReserveDestination,
+                    FinalizationErrorKind::DestinationExists,
+                )
+                .with_destination(directory)
+                .with_marker(&marker));
             }
             Err(error) => {
-                return Err(
-                    FinalizationError::storage(FinalizationStage::ReserveDestination, error)
-                        .with_destination(directory)
-                        .with_marker(&marker),
-                );
+                return Err(FinalizationError::storage(
+                    FinalizationStage::ReserveDestination,
+                    error,
+                )
+                .with_destination(directory)
+                .with_marker(&marker));
             }
         }
         let marker_handle = match vfs.create_new_file(&marker) {
@@ -2117,9 +2148,7 @@ impl ExportDirectory {
                     FinalizationError::storage(FinalizationStage::ReserveMarker, error)
                         .with_destination(directory)
                         .with_marker(&marker);
-                if let Err(cleanup_error) =
-                    remove_dir_all_ignoring_missing(vfs, directory)
-                {
+                if let Err(cleanup_error) = remove_dir_all_ignoring_missing(vfs, directory) {
                     final_error.record_cleanup(cleanup_error);
                 }
                 return Err(final_error);
@@ -2128,10 +2157,7 @@ impl ExportDirectory {
         let write_result = vfs.write_all(marker_handle, EXPORT_INCOMPLETE_MARKER_CONTENT);
         let flush_result = vfs.flush(marker_handle);
         let sync_result = vfs.sync_file(marker_handle);
-        let close_error = match vfs.close(marker_handle) {
-            Ok(()) => None,
-            Err(error) => Some(error),
-        };
+        let close_error = vfs.close(marker_handle).err();
         let marker_result = if let Err(error) = write_result {
             Err(FinalizationError::storage(
                 FinalizationStage::WriteMarker,
@@ -2153,13 +2179,12 @@ impl ExportDirectory {
                 error,
             ))
         } else {
-            vfs.sync_dir(directory)
-                .map_err(|error| FinalizationError::storage(FinalizationStage::SyncDirectory, error))
+            vfs.sync_dir(directory).map_err(|error| {
+                FinalizationError::storage(FinalizationStage::SyncDirectory, error)
+            })
         };
         if let Err(mut error) = marker_result {
-            error = error
-                .with_destination(directory)
-                .with_marker(&marker);
+            error = error.with_destination(directory).with_marker(&marker);
             if let Some(close_error) = close_error {
                 error.record_cleanup(close_error);
             }
@@ -2191,14 +2216,12 @@ impl ExportDirectory {
         match self.state {
             ExportDirectoryState::Committed => return Ok(()),
             ExportDirectoryState::Released => {
-                return Err(
-                    FinalizationError::failure(
-                        FinalizationStage::CommitMarker,
-                        FinalizationErrorKind::InvalidState,
-                    )
-                    .with_destination(&self.directory)
-                    .with_marker(&self.marker),
-                );
+                return Err(FinalizationError::failure(
+                    FinalizationStage::CommitMarker,
+                    FinalizationErrorKind::InvalidState,
+                )
+                .with_destination(&self.directory)
+                .with_marker(&self.marker));
             }
             ExportDirectoryState::Incomplete | ExportDirectoryState::MarkerRemoved => {}
         }
@@ -2231,12 +2254,11 @@ impl ExportDirectory {
         ) {
             Ok(())
         } else {
-            remove_dir_all_ignoring_missing(vfs, &self.directory)
-                .map_err(|error| {
-                    FinalizationError::storage(FinalizationStage::Release, error)
-                        .with_destination(&self.directory)
-                        .with_marker(&self.marker)
-                })
+            remove_dir_all_ignoring_missing(vfs, &self.directory).map_err(|error| {
+                FinalizationError::storage(FinalizationStage::Release, error)
+                    .with_destination(&self.directory)
+                    .with_marker(&self.marker)
+            })
         };
         self.state = ExportDirectoryState::Released;
         result
@@ -2349,19 +2371,35 @@ pub enum FinalizationOrderingStep {
 pub enum FinalizationViolation {
     StorageInvariant(StorageInvariantViolation),
     Storage(StorageError),
-    CommittedArtifactMissing { path: VfsPath },
-    CommittedArtifactNotRegular { path: VfsPath },
+    CommittedArtifactMissing {
+        path: VfsPath,
+    },
+    CommittedArtifactNotRegular {
+        path: VfsPath,
+    },
     CommittedArtifactNotDurable {
         path: VfsPath,
         size_bytes: u64,
         durable_bytes: u64,
     },
-    MarkerStillPresent { path: VfsPath },
-    RecoveryStillPresent { path: VfsPath },
-    StagingStillPresent { path: VfsPath },
-    DanglingSymlink { path: VfsPath },
-    OpenHandleOnArtifact { path: VfsPath },
-    OperationHistoryTruncated { dropped: u64 },
+    MarkerStillPresent {
+        path: VfsPath,
+    },
+    RecoveryStillPresent {
+        path: VfsPath,
+    },
+    StagingStillPresent {
+        path: VfsPath,
+    },
+    DanglingSymlink {
+        path: VfsPath,
+    },
+    OpenHandleOnArtifact {
+        path: VfsPath,
+    },
+    OperationHistoryTruncated {
+        dropped: u64,
+    },
     MissingOrderingStep {
         artifact: VfsPath,
         step: FinalizationOrderingStep,
@@ -2379,13 +2417,23 @@ pub enum FinalizationViolation {
 impl fmt::Display for FinalizationViolation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::StorageInvariant(violation) => write!(formatter, "storage invariant: {violation}"),
+            Self::StorageInvariant(violation) => {
+                write!(formatter, "storage invariant: {violation}")
+            }
             Self::Storage(error) => write!(formatter, "storage error: {error}"),
             Self::CommittedArtifactMissing { path } => {
-                write!(formatter, "committed artifact '{}' is missing", path.as_str())
+                write!(
+                    formatter,
+                    "committed artifact '{}' is missing",
+                    path.as_str()
+                )
             }
             Self::CommittedArtifactNotRegular { path } => {
-                write!(formatter, "committed artifact '{}' is not a regular file", path.as_str())
+                write!(
+                    formatter,
+                    "committed artifact '{}' is not a regular file",
+                    path.as_str()
+                )
             }
             Self::CommittedArtifactNotDurable {
                 path,
@@ -2397,19 +2445,35 @@ impl fmt::Display for FinalizationViolation {
                 path.as_str()
             ),
             Self::MarkerStillPresent { path } => {
-                write!(formatter, "incomplete marker '{}' is still present", path.as_str())
+                write!(
+                    formatter,
+                    "incomplete marker '{}' is still present",
+                    path.as_str()
+                )
             }
             Self::RecoveryStillPresent { path } => {
-                write!(formatter, "recovery marker '{}' is still present", path.as_str())
+                write!(
+                    formatter,
+                    "recovery marker '{}' is still present",
+                    path.as_str()
+                )
             }
             Self::StagingStillPresent { path } => {
-                write!(formatter, "staging path '{}' is still present", path.as_str())
+                write!(
+                    formatter,
+                    "staging path '{}' is still present",
+                    path.as_str()
+                )
             }
             Self::DanglingSymlink { path } => {
                 write!(formatter, "dangling symlink at '{}'", path.as_str())
             }
             Self::OpenHandleOnArtifact { path } => {
-                write!(formatter, "artifact '{}' still has an open handle", path.as_str())
+                write!(
+                    formatter,
+                    "artifact '{}' still has an open handle",
+                    path.as_str()
+                )
             }
             Self::OperationHistoryTruncated { dropped } => {
                 write!(formatter, "operation history dropped {dropped} records")
@@ -2602,10 +2666,10 @@ fn last_sequence_before(
         .map(|record| record.sequence)
 }
 
-fn last_content_write(
-    records: &[&super::vfs::StorageOperationRecord],
+fn last_content_write<'a>(
+    records: &'a [&'a super::vfs::StorageOperationRecord],
     path: &VfsPath,
-) -> Option<&super::vfs::StorageOperationRecord> {
+) -> Option<&'a super::vfs::StorageOperationRecord> {
     records
         .iter()
         .rev()
@@ -2923,9 +2987,7 @@ fn verify_ordering(
                 return Err(FinalizationViolation::OutOfOrderStep {
                     artifact: artifact.clone(),
                     step: match expectation.protocol {
-                        FinalizationProtocol::Settings => {
-                            FinalizationOrderingStep::PublishRename
-                        }
+                        FinalizationProtocol::Settings => FinalizationOrderingStep::PublishRename,
                         _ => FinalizationOrderingStep::PublishHardLink,
                     },
                 });

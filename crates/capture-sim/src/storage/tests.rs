@@ -47,7 +47,10 @@ fn paths_limits_and_operation_validation() {
     assert_eq!(path.file_name(), Some("recording.mcap"));
     assert_eq!(path.extension(), Some("mcap"));
     assert_eq!(path.parent(), Some(p("dir")));
-    assert_eq!(path.with_extension("evt3").unwrap(), p("dir/recording.evt3"));
+    assert_eq!(
+        path.with_extension("evt3").unwrap(),
+        p("dir/recording.evt3")
+    );
     assert_eq!(
         path.with_suffix(".incomplete").unwrap(),
         p("dir/recording.mcap.incomplete")
@@ -258,7 +261,10 @@ fn hardlinks_symlinks_rename_and_collision_invariants_hold() {
 
     let dangling = p("dir/dangling");
     vfs.symlink(&p("dir/missing"), &dangling).unwrap();
-    assert_eq!(vfs.symlink_metadata(&dangling).unwrap().kind, NodeKind::Symlink);
+    assert_eq!(
+        vfs.symlink_metadata(&dangling).unwrap().kind,
+        NodeKind::Symlink
+    );
     assert!(matches!(
         vfs.metadata(&dangling),
         Err(StorageError::NotFound { .. })
@@ -271,7 +277,10 @@ fn hardlinks_symlinks_rename_and_collision_invariants_hold() {
         vfs.hard_link(&dangling, &p("dir/new-link")),
         Err(StorageError::NotRegularFile { .. })
     ));
-    assert_eq!(vfs.symlink_metadata(&dangling).unwrap().kind, NodeKind::Symlink);
+    assert_eq!(
+        vfs.symlink_metadata(&dangling).unwrap().kind,
+        NodeKind::Symlink
+    );
     vfs.remove_file(&dangling).unwrap();
     assert!(vfs.symlink_metadata(&dangling).is_err());
 
@@ -390,8 +399,18 @@ fn raw_evt3_evidence_sink_frames_and_validates_completion_marker() {
     let raw_path = recording.path().clone();
     assert_eq!(raw_path, p("rec/trial.evt3"));
     assert_eq!(recording.phase(), RawEvidencePhase::Accepting);
-    assert_eq!(recording.admit_block(&mut vfs, 2_000, 500, &[1, 2, 3, 4]).unwrap(), 0);
-    assert_eq!(recording.admit_block(&mut vfs, 2_001, 600, &[5, 6]).unwrap(), 1);
+    assert_eq!(
+        recording
+            .admit_block(&mut vfs, 2_000, 500, &[1, 2, 3, 4])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        recording
+            .admit_block(&mut vfs, 2_001, 600, &[5, 6])
+            .unwrap(),
+        1
+    );
     let receipt = recording.finish(&mut vfs, 3_000).unwrap();
     assert_eq!(receipt.blocks_written, 2);
     assert_eq!(receipt.payload_bytes, 6);
@@ -411,10 +430,7 @@ fn raw_evt3_evidence_sink_frames_and_validates_completion_marker() {
     let truncated = p("rec/truncated.evt3");
     write_durable_file(&mut vfs, &truncated, &raw_bytes[..raw_bytes.len() - 12]);
     let error = validate_raw_path(&vfs, &truncated).unwrap_err();
-    assert!(matches!(
-        error.kind,
-        FinalizationErrorKind::Validation(_)
-    ));
+    assert!(matches!(error.kind, FinalizationErrorKind::Validation(_)));
     let mut corrupted = raw_bytes;
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0xff;
@@ -454,12 +470,10 @@ fn recording_marker_commits_durably_and_survives_crash() {
     assert!(vfs.symlink_metadata(&marker_path).is_err());
     assert!(vfs.symlink_metadata(&recovery_path).is_err());
     assert_eq!(vfs.file_bytes(&artifact).unwrap(), b"mcap-final");
-    let expectation = FinalizationExpectation::new(
-        FinalizationProtocol::NativeRecordingMcap,
-        &artifact,
-    )
-    .with_marker(&marker_path)
-    .with_recovery(&recovery_path);
+    let expectation =
+        FinalizationExpectation::new(FinalizationProtocol::NativeRecordingMcap, &artifact)
+            .with_marker(&marker_path)
+            .with_recovery(&recovery_path);
     FinalizationOracle::verify(&vfs, &expectation).unwrap();
     vfs.crash();
     assert_eq!(vfs.file_bytes(&artifact).unwrap(), b"mcap-final");
@@ -586,7 +600,10 @@ fn derived_mcap_reservation_commit_and_cleanup_are_structured() {
     let (mut reservation, output) = DerivedMcapReservation::reserve(&mut vfs, &artifact).unwrap();
     let marker = reservation.marker().clone();
     assert_eq!(marker, p("out/derived.mcap.incomplete"));
-    assert_eq!(vfs.file_bytes(&marker).unwrap(), DERIVED_MCAP_MARKER_CONTENT);
+    assert_eq!(
+        vfs.file_bytes(&marker).unwrap(),
+        DERIVED_MCAP_MARKER_CONTENT
+    );
     vfs.write_all(output, b"derived").unwrap();
     vfs.flush(output).unwrap();
     vfs.sync_file(output).unwrap();
@@ -594,9 +611,8 @@ fn derived_mcap_reservation_commit_and_cleanup_are_structured() {
     reservation.commit(&mut vfs).unwrap();
     assert_eq!(reservation.state(), DerivedMcapState::Committed);
     assert!(vfs.symlink_metadata(&marker).is_err());
-    let expectation =
-        FinalizationExpectation::new(FinalizationProtocol::DerivedMcap, &artifact)
-            .with_marker(&marker);
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::DerivedMcap, &artifact)
+        .with_marker(&marker);
     FinalizationOracle::verify(&vfs, &expectation).unwrap();
     reservation.release(&mut vfs).unwrap();
     vfs.crash();
@@ -647,7 +663,8 @@ fn native_rrd_reservation_validates_and_syncs_before_commit() {
     assert_eq!(marker, p("out/final.rrd.INCOMPLETE.txt"));
     assert_eq!(recovery, p("out/final.rrd.INCOMPLETE.txt.recovery"));
     assert_eq!(vfs.file_bytes(&marker).unwrap(), NATIVE_RRD_MARKER_CONTENT);
-    let receipt = write_rrd_artifact(&mut vfs, &destination, b"rrd-payload", RrdOpen::Existing).unwrap();
+    let receipt =
+        write_rrd_artifact(&mut vfs, &destination, b"rrd-payload", RrdOpen::Existing).unwrap();
     assert_eq!(receipt.payload_bytes, 11);
     validate_rrd_path(&vfs, &destination, 1024).unwrap();
     reservation
@@ -659,10 +676,9 @@ fn native_rrd_reservation_validates_and_syncs_before_commit() {
     assert!(vfs.symlink_metadata(&marker).is_err());
     assert!(vfs.symlink_metadata(&recovery).is_err());
     validate_rrd_path(&vfs, &destination, 1024).unwrap();
-    let expectation =
-        FinalizationExpectation::new(FinalizationProtocol::NativeRrd, &destination)
-            .with_marker(&marker)
-            .with_recovery(&recovery);
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::NativeRrd, &destination)
+        .with_marker(&marker)
+        .with_recovery(&recovery);
     FinalizationOracle::verify(&vfs, &expectation).unwrap();
     vfs.crash();
     assert!(vfs.symlink_metadata(&marker).is_err());
@@ -692,7 +708,8 @@ fn staged_rrd_publication_commit_retry_restores_marker_and_releases_staging() {
     vfs.sync_dir(&VfsPath::root()).unwrap();
     let destination = p("out/final.rrd");
     let staging = p("out/.prophesee-rrd-0");
-    let mut publication = StagedRrdPublication::create(&mut vfs, &destination, &staging, 1024).unwrap();
+    let mut publication =
+        StagedRrdPublication::create(&mut vfs, &destination, &staging, 1024).unwrap();
     let staged_path = publication.staged_path().clone();
     let marker = publication.marker().clone();
     let recovery = publication.recovery().clone();
@@ -709,11 +726,10 @@ fn staged_rrd_publication_commit_retry_restores_marker_and_releases_staging() {
     publication.release(&mut vfs).unwrap();
     assert!(vfs.symlink_metadata(&staged_path).is_err());
     assert!(vfs.symlink_metadata(&staging).is_err());
-    let expectation =
-        FinalizationExpectation::new(FinalizationProtocol::StagedRrd, &destination)
-            .with_staging(&staged_path)
-            .with_marker(&marker)
-            .with_recovery(&recovery);
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::StagedRrd, &destination)
+        .with_staging(&staged_path)
+        .with_marker(&marker)
+        .with_recovery(&recovery);
     FinalizationOracle::verify(&vfs, &expectation).unwrap();
 
     let parent = p("out");
@@ -731,7 +747,8 @@ fn staged_rrd_publication_commit_retry_restores_marker_and_releases_staging() {
     }])
     .unwrap();
     vfs.set_fault_plan(plan);
-    let mut publication = StagedRrdPublication::create(&mut vfs, &destination_two, &staging_two, 1024).unwrap();
+    let mut publication =
+        StagedRrdPublication::create(&mut vfs, &destination_two, &staging_two, 1024).unwrap();
     let staged_two = publication.staged_path().clone();
     let marker_two = publication.marker().clone();
     let recovery_two = publication.recovery().clone();
@@ -765,7 +782,8 @@ fn staged_rrd_budget_failure_cleans_private_staging_on_release() {
     vfs.create_dir(&p("out")).unwrap();
     let destination = p("out/over.rrd");
     let staging = p("out/.prophesee-rrd-budget");
-    let mut publication = StagedRrdPublication::create(&mut vfs, &destination, &staging, 4).unwrap();
+    let mut publication =
+        StagedRrdPublication::create(&mut vfs, &destination, &staging, 4).unwrap();
     let staged = publication.staged_path().clone();
     let mut writer = RrdArtifactWriter::create_new(&mut vfs, &staged).unwrap();
     writer.append_payload(&mut vfs, b"too-large").unwrap();
@@ -774,10 +792,7 @@ fn staged_rrd_budget_failure_cleans_private_staging_on_release() {
     assert_eq!(error.stage, FinalizationStage::CheckBudget);
     assert!(matches!(
         error.kind,
-        FinalizationErrorKind::BudgetExceeded {
-            limit_bytes: 4,
-            ..
-        }
+        FinalizationErrorKind::BudgetExceeded { limit_bytes: 4, .. }
     ));
     assert!(vfs.symlink_metadata(&destination).is_err());
     publication.release(&mut vfs).unwrap();
@@ -792,7 +807,10 @@ fn export_directory_marker_gating_and_retry_semantics() {
     let directory = p("export");
     let marker = export_marker_path(&directory).unwrap();
     let mut export = ExportDirectory::reserve(&mut vfs, &directory).unwrap();
-    assert_eq!(vfs.file_bytes(&marker).unwrap(), EXPORT_INCOMPLETE_MARKER_CONTENT);
+    assert_eq!(
+        vfs.file_bytes(&marker).unwrap(),
+        EXPORT_INCOMPLETE_MARKER_CONTENT
+    );
     let events = p("export/events.npy");
     write_durable_file(&mut vfs, &events, b"events");
     vfs.sync_dir(&directory).unwrap();
@@ -852,7 +870,10 @@ fn piezo_spool_records_fit_codec_and_preserve_on_failure() {
     assert_eq!(receipt.path, spool);
     let summary = read_piezo_spool(&vfs, &spool).unwrap();
     assert_eq!(summary.records, 1);
-    assert_eq!(summary.payload_bytes, encode_piezo_batch(&samples).unwrap().len() as u64);
+    assert_eq!(
+        summary.payload_bytes,
+        encode_piezo_batch(&samples).unwrap().len() as u64
+    );
     FinalizationOracle::verify(
         &vfs,
         &FinalizationExpectation::new(FinalizationProtocol::PiezoSpool, &spool),
@@ -932,7 +953,9 @@ fn settings_atomic_save_recovery_and_failure_preserve_known_good() {
     assert_eq!(vfs.file_bytes(&path).unwrap(), second.bytes());
 
     let corrupt = b"broken-line-without-separator\n";
-    let handle = vfs.open_truncate_file(&path, TruncateOpen::Existing).unwrap();
+    let handle = vfs
+        .open_truncate_file(&path, TruncateOpen::Existing)
+        .unwrap();
     vfs.write_all(handle, corrupt).unwrap();
     vfs.flush(handle).unwrap();
     vfs.sync_file(handle).unwrap();
@@ -944,10 +967,7 @@ fn settings_atomic_save_recovery_and_failure_preserve_known_good() {
     let recovered = store.recover(&mut vfs, &first).unwrap();
     assert_eq!(recovered.backup, Some(p("settings.7.2.corrupt")));
     assert_eq!(recovered.temporary, p("settings.7.3.tmp"));
-    assert_eq!(
-        vfs.file_bytes(&p("settings.7.2.corrupt")).unwrap(),
-        corrupt
-    );
+    assert_eq!(vfs.file_bytes(&p("settings.7.2.corrupt")).unwrap(), corrupt);
     assert_eq!(vfs.file_bytes(&path).unwrap(), first.bytes());
     assert!(vfs.symlink_metadata(&recovered.temporary).is_err());
     FinalizationOracle::verify(
@@ -1009,17 +1029,31 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
     let source = p("source.mcap");
     write_mcap_source(&mut vfs, &source, b"events");
     let output = p("source.idx");
-    let receipt = write_replay_index(&mut vfs, &source, &output, b"index-payload", |_| Ok(())).unwrap();
-    assert_eq!(receipt.summary.source_size, vfs.metadata(&source).unwrap().size_bytes);
+    let receipt =
+        write_replay_index(&mut vfs, &source, &output, b"index-payload", |_| Ok(())).unwrap();
+    assert_eq!(
+        receipt.summary.source_size,
+        vfs.metadata(&source).unwrap().size_bytes
+    );
     assert_eq!(receipt.summary.source_digest, receipt.identity.digest);
-    assert_eq!(validate_replay_index_path(&vfs, &output).unwrap().payload_len, 13);
+    assert_eq!(
+        validate_replay_index_path(&vfs, &output)
+            .unwrap()
+            .payload_len,
+        13
+    );
     FinalizationOracle::verify(
         &vfs,
         &FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &output),
     )
     .unwrap();
     vfs.crash();
-    assert_eq!(validate_replay_index_path(&vfs, &output).unwrap().payload_len, 13);
+    assert_eq!(
+        validate_replay_index_path(&vfs, &output)
+            .unwrap()
+            .payload_len,
+        13
+    );
 
     let fault_output = p("fault.idx");
     let plan = FaultPlan::new(vec![rule(
@@ -1029,7 +1063,8 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
     )])
     .unwrap();
     vfs.set_fault_plan(plan);
-    let error = write_replay_index(&mut vfs, &source, &fault_output, b"payload", |_| Ok(())).unwrap_err();
+    let error =
+        write_replay_index(&mut vfs, &source, &fault_output, b"payload", |_| Ok(())).unwrap_err();
     assert!(matches!(
         &error.cause,
         Some(StorageError::ShortWrite {
@@ -1037,15 +1072,13 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
             ..
         })
     ));
-    assert!(
-        matches!(
-            &error.cause,
-            Some(StorageError::ShortWrite {
-                requested_bytes,
-                ..
-            }) if *requested_bytes > 4
-        )
-    );
+    assert!(matches!(
+        &error.cause,
+        Some(StorageError::ShortWrite {
+            requested_bytes,
+            ..
+        }) if *requested_bytes > 4
+    ));
     assert!(vfs.symlink_metadata(&fault_output).is_err());
     vfs.verify_invariants().unwrap();
 
@@ -1072,9 +1105,7 @@ fn replay_source_identity_index_and_quarantine_are_enforced() {
     assert!(matches!(
         validate_replay_index_path(&vfs, &corrupt),
         Err(FinalizationError {
-            kind: FinalizationErrorKind::Validation(
-                ArtifactViolation::ReplayIndexMagicMismatch
-            ),
+            kind: FinalizationErrorKind::Validation(ArtifactViolation::ReplayIndexMagicMismatch),
             ..
         })
     ));
@@ -1169,7 +1200,10 @@ fn clip_export_publishes_without_overwrite_or_stale_temp() {
     .unwrap_err();
     assert!(matches!(
         error.cause,
-        Some(StorageError::ShortWrite { written_bytes: 2, .. })
+        Some(StorageError::ShortWrite {
+            written_bytes: 2,
+            ..
+        })
     ));
     assert!(vfs.symlink_metadata(&output_two).is_err());
     assert!(vfs.symlink_metadata(&temp_two).is_err());
@@ -1304,8 +1338,7 @@ fn finalization_oracle_detects_unflushed_unsynced_and_marker_violations() {
     let unsynced = p("unsynced.idx");
     let handle = vfs.create_new_file(&unsynced).unwrap();
     vfs.write_all(handle, b"payload").unwrap();
-    let expectation =
-        FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &unsynced);
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &unsynced);
     let violation = FinalizationOracle::verify(&vfs, &expectation).unwrap_err();
     assert!(matches!(
         violation,
@@ -1369,14 +1402,9 @@ fn seeded_run(seed: SimSeed) -> (String, StorageAccounting) {
     vfs.sync_dir(&VfsPath::root()).unwrap();
     let recording = p("rec/stream.mcap");
     let raw = raw_evidence_path(&recording).unwrap();
-    let mut recorder = RawEvt3Recording::create(
-        &mut vfs,
-        &recording,
-        clock.now().nanoseconds(),
-        1280,
-        720,
-    )
-    .unwrap();
+    let mut recorder =
+        RawEvt3Recording::create(&mut vfs, &recording, clock.now().nanoseconds(), 1280, 720)
+            .unwrap();
     let rules = match choice {
         0 => vec![rule(
             VfsOperation::Write,

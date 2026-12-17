@@ -163,7 +163,10 @@ impl fmt::Display for FaultPlanError {
                 write!(formatter, "duplicate fault trigger {trigger:?}")
             }
             Self::ShortWriteRequiresWriteOperation => {
-                write!(formatter, "short write faults require a write operation trigger")
+                write!(
+                    formatter,
+                    "short write faults require a write operation trigger"
+                )
             }
         }
     }
@@ -282,7 +285,9 @@ impl FaultRuntime {
                     occurrence,
                 } => {
                     if *target_operation == operation
-                        && target_path.as_ref().is_none_or(|candidate| candidate == path)
+                        && target_path
+                            .as_ref()
+                            .is_none_or(|candidate| candidate == path)
                     {
                         Some(Some(*occurrence))
                     } else {
@@ -383,7 +388,8 @@ fn encode_outcome<D: Digest>(outcome: &FaultOutcome, hasher: &mut D) {
 #[cfg(test)]
 mod tests {
     use super::{
-        FaultOutcome, FaultPlan, FaultPlanError, FaultRule, FaultTrigger, IoErrorClass, VfsOperation,
+        FaultOutcome, FaultPlan, FaultPlanError, FaultRule, FaultTrigger, IoErrorClass,
+        VfsOperation,
     };
     use crate::storage::vfs::VfsPath;
 

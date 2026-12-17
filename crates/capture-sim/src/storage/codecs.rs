@@ -31,8 +31,8 @@ pub const MCAP_MAX_RECORD_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024;
 pub const MCAP_MIN_BYTES: u64 = 28;
 
 pub const RRD_HEADER_TAG: [u8; 8] = *b"PCAPRRD1";
-pub const RRD_FOOTER_TAG: [u8; 8] = *b"PCAPRDEND";
-pub const RRD_ENVELOPE_MIN_BYTES: u64 = 20;
+pub const RRD_FOOTER_TAG: [u8; 9] = *b"PCAPRDEND";
+pub const RRD_ENVELOPE_MIN_BYTES: u64 = 21;
 pub const RRD_MAX_VALIDATION_BYTES: u64 = 128 * 1024 * 1024;
 
 pub const PIEZO_HEADER_BYTES: usize = 24;
@@ -42,6 +42,12 @@ pub const PIEZO_MAX_RECORD_BYTES: usize = 1024 * 1024;
 pub const REPLAY_INDEX_MAGIC: [u8; 8] = *b"PCAPRIDX";
 pub const REPLAY_INDEX_VERSION: u32 = 3;
 pub const REPLAY_INDEX_HEADER_BYTES: usize = 72;
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let field: [u8; 8] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(field))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Crc32 {
@@ -130,13 +136,15 @@ pub fn encode_raw_block_record(
             limit: RAW_MAX_BLOCK_PAYLOAD_BYTES,
         });
     }
-    let body_length = u32::try_from(RAW_BLOCK_BODY_BYTES.saturating_add(payload.len()))
-        .map_err(|_| ArtifactViolation::RawBlockTooLarge {
+    let Some(body_length) = u32::try_from(RAW_BLOCK_BODY_BYTES.saturating_add(payload.len())).ok()
+    else {
+        return Err(ArtifactViolation::RawBlockTooLarge {
             length_bytes: payload.len(),
             limit: RAW_MAX_BLOCK_PAYLOAD_BYTES,
-        })?;
+        });
+    };
     let mut record = Vec::with_capacity(RAW_BLOCK_OVERHEAD_BYTES.saturating_add(payload.len()));
-    record.extend_from_slice(&RAW_BLOCK_MAGIC.to_le_bytes());
+    record.extend_from_slice(&RAW_BLOCK_MAGIC);
     record.extend_from_slice(&RAW_RECORD_KIND_BLOCK.to_le_bytes());
     record.extend_from_slice(&0_u16.to_le_bytes());
     record.extend_from_slice(&body_length.to_le_bytes());
@@ -150,7 +158,7 @@ pub fn encode_raw_block_record(
     record.extend_from_slice(payload);
     let body_crc = crc32(&record[body_start..]);
     record[12..16].copy_from_slice(&body_crc.to_le_bytes());
-    record.extend_from_slice(&RAW_RECORD_TRAILER_MAGIC.to_le_bytes());
+    record.extend_from_slice(&RAW_RECORD_TRAILER_MAGIC);
     Ok(record)
 }
 
@@ -161,7 +169,7 @@ pub fn encode_raw_completion_record(
     payload_crc32: u32,
 ) -> Vec<u8> {
     let mut record = Vec::with_capacity(RAW_COMPLETION_RECORD_BYTES);
-    record.extend_from_slice(&RAW_COMPLETION_MAGIC.to_le_bytes());
+    record.extend_from_slice(&RAW_COMPLETION_MAGIC);
     record.extend_from_slice(&RAW_RECORD_KIND_COMPLETION.to_le_bytes());
     record.extend_from_slice(&0_u16.to_le_bytes());
     record.extend_from_slice(&(RAW_COMPLETION_BODY_BYTES as u32).to_le_bytes());
@@ -175,7 +183,7 @@ pub fn encode_raw_completion_record(
     record.extend_from_slice(&RAW_COMPLETION_MARKER);
     let body_crc = crc32(&record[body_start..]);
     record[12..16].copy_from_slice(&body_crc.to_le_bytes());
-    record.extend_from_slice(&RAW_RECORD_TRAILER_MAGIC.to_le_bytes());
+    record.extend_from_slice(&RAW_RECORD_TRAILER_MAGIC);
     record
 }
 
@@ -229,19 +237,12 @@ pub fn validate_raw_evidence(bytes: &[u8]) -> Result<RawEvidenceSummary, Artifac
     if marker != RAW_COMPLETION_MARKER {
         return Err(ArtifactViolation::RawCompletionMarkerMismatch);
     }
+    let missing = || ArtifactViolation::RawCompletionMissing;
     Ok(RawEvidenceSummary {
-        blocks: u64::from_le_bytes(body[0..8].try_into().map_err(|_| ArtifactViolation::RawCompletionMissing)?),
-        payload_bytes: u64::from_le_bytes(body[8..16].try_into().map_err(|_| ArtifactViolation::RawCompletionMissing)?),
-        completed_unix_ns: u64::from_le_bytes(
-            body[16..24]
-                .try_into()
-                .map_err(|_| ArtifactViolation::RawCompletionMissing)?,
-        ),
-        payload_crc32: u32::from_le_bytes(
-            body[24..28]
-                .try_into()
-                .map_err(|_| ArtifactViolation::RawCompletionMissing)?,
-        ),
+        blocks: read_u64_le(body, 0).ok_or_else(missing)?,
+        payload_bytes: read_u64_le(body, 8).ok_or_else(missing)?,
+        completed_unix_ns: read_u64_le(body, 16).ok_or_else(missing)?,
+        payload_crc32: u32::from_le_bytes([body[24], body[25], body[26], body[27]]),
         file_bytes: bytes.len() as u64,
     })
 }
@@ -402,11 +403,12 @@ pub fn validate_mcap_artifact(bytes: &[u8]) -> Result<McapArtifactSummary, Artif
                 limit: MCAP_MAX_RECORD_PAYLOAD_BYTES,
             });
         }
-        let length_usize = usize::try_from(length)
-            .map_err(|_| ArtifactViolation::McapRecordTooLarge {
+        let Some(length_usize) = usize::try_from(length).ok() else {
+            return Err(ArtifactViolation::McapRecordTooLarge {
                 length_bytes: length,
                 limit: MCAP_MAX_RECORD_PAYLOAD_BYTES,
-            })?;
+            });
+        };
         let record_total = MCAP_RECORD_HEADER_BYTES.saturating_add(length_usize);
         if remaining.len() < record_total {
             return Err(ArtifactViolation::McapRecordTruncated { offset });
@@ -459,16 +461,18 @@ pub fn validate_rrd_artifact(
     if bytes[..8] != RRD_HEADER_TAG {
         return Err(ArtifactViolation::RrdHeaderMismatch);
     }
-    let footer_start = bytes.len() - 12;
-    if &bytes[footer_start..footer_start + 8] != RRD_FOOTER_TAG {
+    let footer_bytes = RRD_FOOTER_TAG.len() + 4;
+    let footer_start = bytes.len() - footer_bytes;
+    if bytes[footer_start..footer_start + RRD_FOOTER_TAG.len()] != RRD_FOOTER_TAG {
         return Err(ArtifactViolation::RrdFooterMissing);
     }
     let payload = &bytes[8..footer_start];
+    let crc_offset = footer_start + RRD_FOOTER_TAG.len();
     let declared = u32::from_le_bytes([
-        bytes[footer_start + 8],
-        bytes[footer_start + 9],
-        bytes[footer_start + 10],
-        bytes[footer_start + 11],
+        bytes[crc_offset],
+        bytes[crc_offset + 1],
+        bytes[crc_offset + 2],
+        bytes[crc_offset + 3],
     ]);
     let calculated = crc32(payload);
     if declared != calculated {
@@ -492,7 +496,9 @@ pub struct PiezoSample {
 }
 
 pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactViolation> {
-    let count = u32::try_from(samples.len()).map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?;
+    let Some(count) = u32::try_from(samples.len()).ok() else {
+        return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
+    };
     let mut previous: Option<PiezoSample> = None;
     for sample in samples {
         if let Some(prior) = previous
@@ -504,8 +510,7 @@ pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactVi
     }
     let first_device_us = samples.first().map_or(0, |sample| sample.device_us);
     let first_host_mono_ns = samples.first().map_or(0, |sample| sample.host_mono_ns);
-    let total = PIEZO_HEADER_BYTES
-        .saturating_add(samples.len().saturating_mul(PIEZO_RECORD_BYTES));
+    let total = PIEZO_HEADER_BYTES.saturating_add(samples.len().saturating_mul(PIEZO_RECORD_BYTES));
     if total > PIEZO_MAX_RECORD_BYTES {
         return Err(ArtifactViolation::PiezoSpoolRecordTooLarge {
             length_bytes: total as u32,
@@ -518,10 +523,14 @@ pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactVi
     payload.extend_from_slice(&first_device_us.to_le_bytes());
     payload.extend_from_slice(&first_host_mono_ns.to_le_bytes());
     for sample in samples {
-        let dt_us = u32::try_from(sample.device_us - first_device_us)
-            .map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?;
-        let host_dt_us = u32::try_from((sample.host_mono_ns - first_host_mono_ns) / 1_000)
-            .map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?;
+        let Some(dt_us) = u32::try_from(sample.device_us - first_device_us).ok() else {
+            return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
+        };
+        let Some(host_dt_us) =
+            u32::try_from((sample.host_mono_ns - first_host_mono_ns) / 1_000).ok()
+        else {
+            return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
+        };
         payload.extend_from_slice(&dt_us.to_le_bytes());
         payload.extend_from_slice(&sample.raw.to_le_bytes());
         payload.extend_from_slice(&0_u16.to_le_bytes());
@@ -538,10 +547,12 @@ pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> 
         return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
     }
     let count = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let Some(count_usize) = usize::try_from(count).ok() else {
+        return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
+    };
     let expected = PIEZO_HEADER_BYTES
         .checked_add(
-            usize::try_from(count)
-                .map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?
+            count_usize
                 .checked_mul(PIEZO_RECORD_BYTES)
                 .ok_or(ArtifactViolation::PiezoSpoolPayloadInvalid)?,
         )
@@ -563,7 +574,9 @@ pub fn validate_settings_bytes(bytes: &[u8]) -> Result<(), ArtifactViolation> {
     if bytes.is_empty() {
         return Err(ArtifactViolation::SettingsEmpty);
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| ArtifactViolation::SettingsNotUtf8)?;
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Err(ArtifactViolation::SettingsNotUtf8);
+    };
     let raw_lines: Vec<&str> = text.split('\n').collect();
     for (index, line) in raw_lines.iter().enumerate() {
         let line_number = index as u64 + 1;
@@ -633,26 +646,15 @@ pub fn validate_replay_index(bytes: &[u8]) -> Result<ReplayIndexSummary, Artifac
             actual: version,
         });
     }
-    let source_size = u64::from_le_bytes(
-        bytes[12..20]
-            .try_into()
-            .map_err(|_| ArtifactViolation::ReplayIndexTruncated)?,
-    );
+    let source_size = read_u64_le(bytes, 12).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
     let mut digest = [0_u8; 32];
     digest.copy_from_slice(&bytes[20..52]);
-    let source_revision = u64::from_le_bytes(
-        bytes[52..60]
-            .try_into()
-            .map_err(|_| ArtifactViolation::ReplayIndexTruncated)?,
-    );
-    let payload_len = u64::from_le_bytes(
-        bytes[60..68]
-            .try_into()
-            .map_err(|_| ArtifactViolation::ReplayIndexTruncated)?,
-    );
+    let source_revision = read_u64_le(bytes, 52).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
+    let payload_len = read_u64_le(bytes, 60).ok_or(ArtifactViolation::ReplayIndexTruncated)?;
     let declared_crc = u32::from_le_bytes([bytes[68], bytes[69], bytes[70], bytes[71]]);
-    let payload_len_usize = usize::try_from(payload_len)
-        .map_err(|_| ArtifactViolation::ReplayIndexTruncated)?;
+    let Some(payload_len_usize) = usize::try_from(payload_len).ok() else {
+        return Err(ArtifactViolation::ReplayIndexTruncated);
+    };
     let expected_len = REPLAY_INDEX_HEADER_BYTES
         .checked_add(payload_len_usize)
         .ok_or(ArtifactViolation::ReplayIndexTruncated)?;

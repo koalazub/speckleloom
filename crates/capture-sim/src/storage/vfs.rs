@@ -31,7 +31,10 @@ impl fmt::Display for PathError {
             Self::NulByte => formatter.write_str("virtual path cannot contain a NUL byte"),
             Self::InvalidExtension => formatter.write_str("virtual path extension is invalid"),
             Self::TooLong { bytes, limit } => {
-                write!(formatter, "virtual path of {bytes} bytes exceeds limit {limit}")
+                write!(
+                    formatter,
+                    "virtual path of {bytes} bytes exceeds limit {limit}"
+                )
             }
         }
     }
@@ -130,9 +133,7 @@ impl VfsPath {
         if extension.contains('/') || extension.contains('\0') {
             return Err(PathError::InvalidExtension);
         }
-        let name = self
-            .file_name()
-            .ok_or(PathError::EmptyComponent)?;
+        let name = self.file_name().ok_or(PathError::EmptyComponent)?;
         let (stem, has_extension) = match name.rfind('.') {
             Some(index) if index > 0 => (&name[..index], true),
             _ => (name, false),
@@ -357,34 +358,77 @@ impl fmt::Display for StorageError {
                 write!(formatter, "invalid virtual path '{path}': {reason}")
             }
             Self::NotFound { operation, path } => {
-                write!(formatter, "{}: '{}' was not found", operation.name(), path.as_str())
+                write!(
+                    formatter,
+                    "{}: '{}' was not found",
+                    operation.name(),
+                    path.as_str()
+                )
             }
             Self::AlreadyExists { operation, path } => {
-                write!(formatter, "{}: '{}' already exists", operation.name(), path.as_str())
+                write!(
+                    formatter,
+                    "{}: '{}' already exists",
+                    operation.name(),
+                    path.as_str()
+                )
             }
             Self::NotDirectory { operation, path } => {
-                write!(formatter, "{}: '{}' is not a directory", operation.name(), path.as_str())
+                write!(
+                    formatter,
+                    "{}: '{}' is not a directory",
+                    operation.name(),
+                    path.as_str()
+                )
             }
             Self::IsDirectory { operation, path } => {
-                write!(formatter, "{}: '{}' is a directory", operation.name(), path.as_str())
+                write!(
+                    formatter,
+                    "{}: '{}' is a directory",
+                    operation.name(),
+                    path.as_str()
+                )
             }
             Self::NotRegularFile { operation, path } => {
-                write!(formatter, "{}: '{}' is not a regular file", operation.name(), path.as_str())
+                write!(
+                    formatter,
+                    "{}: '{}' is not a regular file",
+                    operation.name(),
+                    path.as_str()
+                )
             }
             Self::DirectoryNotEmpty { operation, path } => {
-                write!(formatter, "{}: directory '{}' is not empty", operation.name(), path.as_str())
+                write!(
+                    formatter,
+                    "{}: directory '{}' is not empty",
+                    operation.name(),
+                    path.as_str()
+                )
             }
             Self::RootNotAllowed { operation } => {
-                write!(formatter, "{} cannot target the virtual root", operation.name())
+                write!(
+                    formatter,
+                    "{} cannot target the virtual root",
+                    operation.name()
+                )
             }
             Self::SymlinkLoop { operation, path } => {
-                write!(formatter, "{}: symlink loop at '{}'", operation.name(), path.as_str())
+                write!(
+                    formatter,
+                    "{}: symlink loop at '{}'",
+                    operation.name(),
+                    path.as_str()
+                )
             }
             Self::InvalidHandle { handle } => {
                 write!(formatter, "handle {} is not open", handle.raw())
             }
             Self::IdentifierExhausted { operation } => {
-                write!(formatter, "{} exhausted virtual identifiers", operation.name())
+                write!(
+                    formatter,
+                    "{} exhausted virtual identifiers",
+                    operation.name()
+                )
             }
             Self::NoSpace {
                 operation,
@@ -618,7 +662,10 @@ impl fmt::Display for StorageInvariantViolation {
                 "recorded owned bytes {recorded} disagree with observed {observed}"
             ),
             Self::PeakBelowOwned { peak, owned } => {
-                write!(formatter, "peak owned bytes {peak} are below current {owned}")
+                write!(
+                    formatter,
+                    "peak owned bytes {peak} are below current {owned}"
+                )
             }
             Self::CapacityExceeded { bytes, capacity } => {
                 write!(formatter, "owned bytes {bytes} exceed capacity {capacity}")
@@ -671,7 +718,11 @@ impl fmt::Display for StorageInvariantViolation {
                 inode.raw()
             ),
             Self::OrphanInode { inode } => {
-                write!(formatter, "inode {} is unreferenced but retained", inode.raw())
+                write!(
+                    formatter,
+                    "inode {} is unreferenced but retained",
+                    inode.raw()
+                )
             }
             Self::MissingChildInode { parent, child } => write!(
                 formatter,
@@ -680,10 +731,17 @@ impl fmt::Display for StorageInvariantViolation {
                 child.raw()
             ),
             Self::HandleMissingInode { handle } => {
-                write!(formatter, "handle {} references a missing inode", handle.raw())
+                write!(
+                    formatter,
+                    "handle {} references a missing inode",
+                    handle.raw()
+                )
             }
             Self::HistoryLimitExceeded { records, limit } => {
-                write!(formatter, "operation history {records} exceeds limit {limit}")
+                write!(
+                    formatter,
+                    "operation history {records} exceeds limit {limit}"
+                )
             }
         }
     }
@@ -787,10 +845,7 @@ impl Vfs {
         Self::with_faults(limits, FaultPlan::empty())
     }
 
-    pub fn with_faults(
-        limits: StorageLimits,
-        plan: FaultPlan,
-    ) -> Result<Self, StorageLimitsError> {
+    pub fn with_faults(limits: StorageLimits, plan: FaultPlan) -> Result<Self, StorageLimitsError> {
         limits.validate()?;
         let root = NodeId(0);
         let mut inodes = BTreeMap::new();
@@ -943,10 +998,9 @@ impl Vfs {
         };
         let dir_inode = self.inodes.get(&dir_id).ok_or(ResolveError::NotFound)?;
         let child_id = match &dir_inode.kind {
-            InodeKind::Directory(directory) => *directory
-                .children
-                .get(name)
-                .ok_or(ResolveError::NotFound)?,
+            InodeKind::Directory(directory) => {
+                *directory.children.get(name).ok_or(ResolveError::NotFound)?
+            }
             _ => return Err(ResolveError::NotDirectory),
         };
         let child = self.inodes.get(&child_id).ok_or(ResolveError::NotFound)?;
@@ -959,7 +1013,12 @@ impl Vfs {
                     self.resolve_relative(self.root, symlink.target.as_str(), depth + 1)
                 } else {
                     let mut combined = String::with_capacity(
-                        symlink.target.as_str().len().saturating_add(1).saturating_add(remainder.len()),
+                        symlink
+                            .target
+                            .as_str()
+                            .len()
+                            .saturating_add(1)
+                            .saturating_add(remainder.len()),
                     );
                     combined.push_str(symlink.target.as_str());
                     combined.push('/');
@@ -1144,10 +1203,12 @@ impl Vfs {
         }
         let mut current = VfsPath::root();
         for component in path.as_str().split('/') {
-            current = current.join(component).map_err(|reason| StorageError::InvalidPath {
-                path: path.as_str().to_owned(),
-                reason,
-            })?;
+            current = current
+                .join(component)
+                .map_err(|reason| StorageError::InvalidPath {
+                    path: path.as_str().to_owned(),
+                    reason,
+                })?;
             match self.symlink_metadata(&current) {
                 Ok(metadata) if metadata.kind == NodeKind::Directory => {}
                 Ok(_) => {
@@ -1336,10 +1397,8 @@ impl Vfs {
                 file.revision = file.revision.saturating_add(1);
             }
             self.owned_bytes = self.owned_bytes.saturating_sub(existing_len);
-            self.counters.bytes_truncated = self
-                .counters
-                .bytes_truncated
-                .saturating_add(existing_len);
+            self.counters.bytes_truncated =
+                self.counters.bytes_truncated.saturating_add(existing_len);
         }
         let handle = self.allocate_handle_id(operation)?;
         if let Some(Inode { open_count, .. }) = self.inodes.get_mut(&inode_id) {
@@ -1412,6 +1471,16 @@ impl Vfs {
             _ => return Err(StorageError::InvalidHandle { handle }),
         };
         let new_file_len = file_used.saturating_add(accepted as u64);
+        if accepted > 0 && self.owned_bytes >= self.limits.capacity_bytes {
+            return Err(StorageError::NoSpace {
+                operation: VfsOperation::Write,
+                path,
+                requested_bytes: accepted as u64,
+                resource: StorageResource::DeviceBytes,
+                limit_bytes: self.limits.capacity_bytes,
+                used_bytes: self.owned_bytes,
+            });
+        }
         if new_file_len > self.limits.max_file_bytes {
             return Err(StorageError::NoSpace {
                 operation: VfsOperation::Write,
@@ -1446,10 +1515,8 @@ impl Vfs {
             if self.owned_bytes > self.peak_owned_bytes {
                 self.peak_owned_bytes = self.owned_bytes;
             }
-            self.counters.bytes_written = self
-                .counters
-                .bytes_written
-                .saturating_add(accepted as u64);
+            self.counters.bytes_written =
+                self.counters.bytes_written.saturating_add(accepted as u64);
             if let Some(state) = self.handles.get_mut(&handle) {
                 state.unflushed_bytes = state.unflushed_bytes.saturating_add(accepted as u64);
             }
@@ -1549,14 +1616,9 @@ impl Vfs {
             }
         }
         self.owned_bytes = self.owned_bytes.saturating_sub(remove as u64);
-        self.counters.bytes_truncated = self
-            .counters
-            .bytes_truncated
-            .saturating_add(remove as u64);
+        self.counters.bytes_truncated = self.counters.bytes_truncated.saturating_add(remove as u64);
         if let Some(state) = self.handles.get_mut(&handle) {
-            state.unflushed_bytes = state
-                .unflushed_bytes
-                .saturating_sub(remove as u64);
+            state.unflushed_bytes = state.unflushed_bytes.saturating_sub(remove as u64);
         }
         Ok(())
     }
@@ -1609,10 +1671,8 @@ impl Vfs {
             ..
         }) = self.inodes.get_mut(&dir_id)
         {
-            let previous = std::mem::replace(
-                &mut directory.durable_children,
-                directory.children.clone(),
-            );
+            let previous =
+                std::mem::replace(&mut directory.durable_children, directory.children.clone());
             for (name, old_id) in &previous {
                 match directory.durable_children.get(name) {
                     Some(new_id) if new_id == old_id => {}
@@ -1725,11 +1785,7 @@ impl Vfs {
         })
     }
 
-    pub fn rename_no_replace(
-        &mut self,
-        from: &VfsPath,
-        to: &VfsPath,
-    ) -> Result<(), StorageError> {
+    pub fn rename_no_replace(&mut self, from: &VfsPath, to: &VfsPath) -> Result<(), StorageError> {
         self.run_faulted(VfsOperation::Rename, to, |vfs, _| {
             vfs.rename_core(from, to, false)
         })
@@ -1840,12 +1896,34 @@ impl Vfs {
             None => false,
         };
         if should_drop {
-            if let Some(inode) = self.inodes.remove(&id) {
-                if let InodeKind::File(file) = inode.kind {
-                    self.owned_bytes = self
-                        .owned_bytes
-                        .saturating_sub(file.contents.len() as u64);
+            let Some(inode) = self.inodes.remove(&id) else {
+                return;
+            };
+            let mut released = Vec::new();
+            match inode.kind {
+                InodeKind::File(file) => {
+                    self.owned_bytes = self.owned_bytes.saturating_sub(file.contents.len() as u64);
                 }
+                InodeKind::Directory(directory) => {
+                    for child_id in directory.children.values() {
+                        if let Some(child) = self.inodes.get_mut(child_id) {
+                            child.live_links = child.live_links.saturating_sub(1);
+                        }
+                        released.push(*child_id);
+                    }
+                    for child_id in directory.durable_children.values() {
+                        if let Some(child) = self.inodes.get_mut(child_id) {
+                            child.durable_links = child.durable_links.saturating_sub(1);
+                        }
+                        released.push(*child_id);
+                    }
+                }
+                InodeKind::Symlink(_) => {}
+            }
+            released.sort_unstable();
+            released.dedup();
+            for child_id in released {
+                self.maybe_drop_inode(child_id);
             }
         }
     }
@@ -2006,7 +2084,11 @@ impl Vfs {
         })
     }
 
-    fn metadata_from_inode(&self, id: NodeId, path: &VfsPath) -> Result<NodeMetadata, StorageError> {
+    fn metadata_from_inode(
+        &self,
+        id: NodeId,
+        path: &VfsPath,
+    ) -> Result<NodeMetadata, StorageError> {
         let inode = self.inodes.get(&id).ok_or_else(|| StorageError::NotFound {
             operation: VfsOperation::Inspect,
             path: path.clone(),
@@ -2101,9 +2183,9 @@ impl Vfs {
 
     pub fn path_has_open_handle(&self, path: &VfsPath) -> bool {
         let resolved = self.resolve_follow(path).ok();
-        self.handles.values().any(|state| {
-            state.path == *path || resolved.is_some_and(|id| state.inode == id)
-        })
+        self.handles
+            .values()
+            .any(|state| state.path == *path || resolved.is_some_and(|id| state.inode == id))
     }
 
     pub fn crash(&mut self) -> CrashReport {
@@ -2160,24 +2242,22 @@ impl Vfs {
         }
         let all_ids: Vec<NodeId> = self.inodes.keys().copied().collect();
         for id in all_ids {
-            if !reachable.contains(&id) {
-                if let Some(inode) = self.inodes.remove(&id) {
-                    match inode.kind {
-                        InodeKind::File(file) => {
-                            report.discarded_files =
-                                report.discarded_files.saturating_add(1);
-                            report.discarded_bytes = report
-                                .discarded_bytes
-                                .saturating_add(file.contents.len() as u64);
-                        }
-                        InodeKind::Directory(_) => {
-                            report.discarded_directories =
-                                report.discarded_directories.saturating_add(1);
-                        }
-                        InodeKind::Symlink(_) => {
-                            report.discarded_symlinks =
-                                report.discarded_symlinks.saturating_add(1);
-                        }
+            if !reachable.contains(&id)
+                && let Some(inode) = self.inodes.remove(&id)
+            {
+                match inode.kind {
+                    InodeKind::File(file) => {
+                        report.discarded_files = report.discarded_files.saturating_add(1);
+                        report.discarded_bytes = report
+                            .discarded_bytes
+                            .saturating_add(file.contents.len() as u64);
+                    }
+                    InodeKind::Directory(_) => {
+                        report.discarded_directories =
+                            report.discarded_directories.saturating_add(1);
+                    }
+                    InodeKind::Symlink(_) => {
+                        report.discarded_symlinks = report.discarded_symlinks.saturating_add(1);
                     }
                 }
             }
@@ -2196,8 +2276,7 @@ impl Vfs {
                 if file.contents.len() > durable {
                     let lost = (file.contents.len() - durable) as u64;
                     report.truncated_files = report.truncated_files.saturating_add(1);
-                    report.lost_volatile_bytes =
-                        report.lost_volatile_bytes.saturating_add(lost);
+                    report.lost_volatile_bytes = report.lost_volatile_bytes.saturating_add(lost);
                     file.contents.truncate(durable);
                 }
                 file.durable_len = durable;
@@ -2263,21 +2342,18 @@ impl Vfs {
                     let len = file.contents.len() as u64;
                     let durable = file.durable_len.min(file.contents.len()) as u64;
                     accounting.file_inodes = accounting.file_inodes.saturating_add(1);
-                    accounting.total_file_bytes =
-                        accounting.total_file_bytes.saturating_add(len);
+                    accounting.total_file_bytes = accounting.total_file_bytes.saturating_add(len);
                     accounting.durable_file_bytes =
                         accounting.durable_file_bytes.saturating_add(durable);
                     if inode.live_links > 0 {
                         accounting.live_files = accounting.live_files.saturating_add(1);
-                        accounting.live_file_bytes =
-                            accounting.live_file_bytes.saturating_add(len);
+                        accounting.live_file_bytes = accounting.live_file_bytes.saturating_add(len);
                     } else {
-                        accounting.retained_files =
-                            accounting.retained_files.saturating_add(1);
+                        accounting.retained_files = accounting.retained_files.saturating_add(1);
                     }
-                    accounting.hardlinks = accounting.hardlinks.saturating_add(
-                        u64::from(inode.live_links.saturating_sub(1)),
-                    );
+                    accounting.hardlinks = accounting
+                        .hardlinks
+                        .saturating_add(u64::from(inode.live_links.saturating_sub(1)));
                 }
                 InodeKind::Directory(_) => {
                     if *id != self.root {
@@ -2336,9 +2412,7 @@ impl Vfs {
         }
         for (handle_id, handle) in &self.handles {
             if !self.inodes.contains_key(&handle.inode) {
-                return Err(StorageInvariantViolation::HandleMissingInode {
-                    handle: *handle_id,
-                });
+                return Err(StorageInvariantViolation::HandleMissingInode { handle: *handle_id });
             }
             *open_counts.entry(handle.inode).or_insert(0) += 1;
         }
@@ -2369,10 +2443,7 @@ impl Vfs {
                         observed: expected_open,
                     });
                 }
-                if inode.live_links == 0
-                    && inode.durable_links == 0
-                    && inode.open_count == 0
-                {
+                if inode.live_links == 0 && inode.durable_links == 0 && inode.open_count == 0 {
                     return Err(StorageInvariantViolation::OrphanInode { inode: *id });
                 }
             } else {
@@ -2399,8 +2470,7 @@ impl Vfs {
                         limit: self.limits.max_file_bytes,
                     });
                 }
-                observed_bytes =
-                    observed_bytes.saturating_add(file.contents.len() as u64);
+                observed_bytes = observed_bytes.saturating_add(file.contents.len() as u64);
             }
         }
         if observed_bytes != self.owned_bytes {
@@ -2575,9 +2645,7 @@ impl<T> BoundedByteQueue<T> {
         let next = self.queued_bytes.saturating_add(owned_bytes);
         if owned_bytes > self.capacity_bytes || next > self.capacity_bytes {
             self.rejected_items = self.rejected_items.saturating_add(1);
-            self.rejected_bytes = self
-                .rejected_bytes
-                .saturating_add(owned_bytes as u64);
+            self.rejected_bytes = self.rejected_bytes.saturating_add(owned_bytes as u64);
             return Err(QueueError::CapacityExceeded {
                 capacity_bytes: self.capacity_bytes,
                 queued_bytes: self.queued_bytes,
