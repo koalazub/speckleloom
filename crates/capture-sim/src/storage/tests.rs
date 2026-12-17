@@ -1347,6 +1347,7 @@ fn finalization_oracle_detects_unflushed_unsynced_and_marker_violations() {
     vfs.flush(handle).unwrap();
     vfs.sync_file(handle).unwrap();
     vfs.close(handle).unwrap();
+    vfs.sync_dir(&VfsPath::root()).unwrap();
     assert!(FinalizationOracle::verify(&vfs, &expectation).is_ok());
 
     let no_flush = p("no-flush.idx");
@@ -1354,6 +1355,7 @@ fn finalization_oracle_detects_unflushed_unsynced_and_marker_violations() {
     vfs.write_all(handle, b"payload").unwrap();
     vfs.sync_file(handle).unwrap();
     vfs.close(handle).unwrap();
+    vfs.sync_dir(&VfsPath::root()).unwrap();
     let violation = FinalizationOracle::verify(
         &vfs,
         &FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &no_flush),
@@ -1450,6 +1452,211 @@ fn seeded_run(seed: SimSeed) -> (String, StorageAccounting) {
     let _ = recorder.finish(&mut vfs, finish_time.nanoseconds());
     let _ = vfs.verify_invariants().unwrap();
     (vfs.state_hash().to_hex(), vfs.accounting())
+}
+
+#[test]
+fn accepted_artifacts_survive_crash_and_incomplete_or_orphan_states_are_rejected() {
+    let mut vfs = Vfs::new(big_limits()).unwrap();
+    vfs.create_dir(&p("out")).unwrap();
+    vfs.create_dir(&p("rec")).unwrap();
+    vfs.sync_dir(&VfsPath::root()).unwrap();
+
+    let rrd_path = p("out/final.rrd");
+    let mut rrd = RrdArtifactWriter::create_new(&mut vfs, &rrd_path).unwrap();
+    rrd.append_payload(&mut vfs, b"rrd-durable-payload").unwrap();
+    let rrd_receipt = rrd.finish(&mut vfs).unwrap();
+    let rrd_bytes = vfs.file_bytes(&rrd_path).unwrap().to_vec();
+    assert_eq!(rrd_receipt.file_bytes, rrd_bytes.len() as u64);
+    assert_eq!(
+        vfs.metadata(&rrd_path).unwrap().durable_bytes,
+        rrd_bytes.len() as u64
+    );
+    assert!(!vfs.path_has_open_handle(&rrd_path));
+    let accounting = vfs.accounting();
+    assert!(accounting.durable_file_bytes >= rrd_bytes.len() as u64);
+    assert!(accounting.file_syncs >= 1);
+    assert!(accounting.dir_syncs >= 1);
+    assert!(accounting.total_file_bytes <= vfs.limits().capacity_bytes);
+    vfs.crash();
+    assert_eq!(vfs.file_bytes(&rrd_path).unwrap(), rrd_bytes.as_slice());
+
+    let recording_path = p("rec/crash-trial.mcap");
+    let mut raw =
+        RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720).unwrap();
+    let raw_path = raw.path().clone();
+    raw.admit_block(&mut vfs, 2_000, 500, &[1, 2, 3, 4])
+        .unwrap();
+    raw.finish(&mut vfs, 3_000).unwrap();
+    let raw_bytes = vfs.file_bytes(&raw_path).unwrap().to_vec();
+    assert!(!vfs.path_has_open_handle(&raw_path));
+    assert_eq!(
+        vfs.metadata(&raw_path).unwrap().durable_bytes,
+        raw_bytes.len() as u64
+    );
+    let raw_expectation =
+        FinalizationExpectation::new(FinalizationProtocol::RawEvt3Evidence, &raw_path);
+    FinalizationOracle::verify(&vfs, &raw_expectation).unwrap();
+    vfs.crash();
+    assert_eq!(vfs.file_bytes(&raw_path).unwrap(), raw_bytes.as_slice());
+    validate_raw_path(&vfs, &raw_path).unwrap();
+    FinalizationOracle::verify(&vfs, &raw_expectation).unwrap();
+
+    let spool_path = piezo_spool_path(&recording_path).unwrap();
+    let samples = [PiezoSample {
+        device_us: 100,
+        raw: 7,
+        host_mono_ns: 1_000_000,
+    }];
+    let mut spool = PiezoSpoolWriter::create_new(&mut vfs, &recording_path).unwrap();
+    spool.append_batch(&mut vfs, &samples).unwrap();
+    spool.finish(&mut vfs).unwrap();
+    let spool_bytes = vfs.file_bytes(&spool_path).unwrap().to_vec();
+    assert!(!vfs.path_has_open_handle(&spool_path));
+    assert_eq!(
+        vfs.metadata(&spool_path).unwrap().durable_bytes,
+        spool_bytes.len() as u64
+    );
+    let spool_expectation =
+        FinalizationExpectation::new(FinalizationProtocol::PiezoSpool, &spool_path);
+    FinalizationOracle::verify(&vfs, &spool_expectation).unwrap();
+    vfs.crash();
+    assert_eq!(vfs.file_bytes(&spool_path).unwrap(), spool_bytes.as_slice());
+    assert_eq!(read_piezo_spool(&vfs, &spool_path).unwrap().records, 1);
+    FinalizationOracle::verify(&vfs, &spool_expectation).unwrap();
+
+    let orphan_dir = p("unsynced");
+    vfs.create_dir(&orphan_dir).unwrap();
+    let orphan = p("unsynced/orphan.idx");
+    let handle = vfs.create_new_file(&orphan).unwrap();
+    vfs.write_all(handle, b"orphan-payload").unwrap();
+    vfs.flush(handle).unwrap();
+    vfs.sync_file(handle).unwrap();
+    vfs.close(handle).unwrap();
+    let orphan_expectation =
+        FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &orphan);
+    assert!(matches!(
+        FinalizationOracle::verify(&vfs, &orphan_expectation),
+        Err(FinalizationViolation::CommittedArtifactNotDurablyReachable { .. })
+    ));
+    let report = vfs.crash();
+    assert!(report.discarded_files >= 1);
+    assert!(vfs.symlink_metadata(&orphan).is_err());
+    assert!(matches!(
+        FinalizationOracle::verify(&vfs, &orphan_expectation),
+        Err(FinalizationViolation::CommittedArtifactMissing { .. })
+    ));
+
+    let marker_artifact = p("rec/incomplete.mcap");
+    let handle = vfs.create_new_file(&marker_artifact).unwrap();
+    let mut marker = RecordingMarker::begin(&mut vfs, &marker_artifact).unwrap();
+    let marker_path = marker.paths.marker.clone();
+    let recovery_path = marker.paths.recovery.clone();
+    vfs.write_all(handle, b"partial").unwrap();
+    vfs.flush(handle).unwrap();
+    vfs.sync_file(handle).unwrap();
+    vfs.close(handle).unwrap();
+    vfs.sync_dir(&p("rec")).unwrap();
+    let marker_expectation =
+        FinalizationExpectation::new(FinalizationProtocol::NativeRecordingMcap, &marker_artifact)
+            .with_marker(&marker_path)
+            .with_recovery(&recovery_path);
+    assert!(matches!(
+        FinalizationOracle::verify(&vfs, &marker_expectation),
+        Err(FinalizationViolation::MarkerStillPresent { .. })
+    ));
+    marker.finish(&mut vfs).unwrap();
+    vfs.crash();
+    FinalizationOracle::verify(&vfs, &marker_expectation).unwrap();
+}
+
+#[test]
+fn directory_sync_failures_fail_finalization_and_crash_discards_unaccepted_artifacts() {
+    let mut vfs = Vfs::new(big_limits()).unwrap();
+    vfs.create_dir(&p("out")).unwrap();
+    vfs.create_dir(&p("rec")).unwrap();
+    vfs.sync_dir(&VfsPath::root()).unwrap();
+
+    let rrd_path = p("out/failed.rrd");
+    let plan = FaultPlan::new(vec![rule(
+        VfsOperation::SyncDir,
+        Some(p("out")),
+        FaultOutcome::IoError {
+            class: IoErrorClass::Uncategorized,
+        },
+    )])
+    .unwrap();
+    vfs.set_fault_plan(plan);
+    let mut rrd = RrdArtifactWriter::create_new(&mut vfs, &rrd_path).unwrap();
+    rrd.append_payload(&mut vfs, b"rrd").unwrap();
+    let error = rrd.finish(&mut vfs).unwrap_err();
+    assert_eq!(error.stage, FinalizationStage::SyncDirectory);
+    vfs.crash();
+    assert!(vfs.symlink_metadata(&rrd_path).is_err());
+
+    let recording_path = p("rec/failed.mcap");
+    let raw_path = p("rec/failed.evt3");
+    let plan = FaultPlan::new(vec![rule(
+        VfsOperation::SyncDir,
+        Some(p("rec")),
+        FaultOutcome::IoError {
+            class: IoErrorClass::Uncategorized,
+        },
+    )])
+    .unwrap();
+    vfs.set_fault_plan(plan);
+    let mut raw = RawEvt3Recording::create(&mut vfs, &recording_path, 1_000, 1_280, 720).unwrap();
+    raw.admit_block(&mut vfs, 2_000, 500, &[1, 2]).unwrap();
+    let error = raw.finish(&mut vfs, 3_000).unwrap_err();
+    assert_eq!(error.stage, FinalizationStage::SyncDirectory);
+    vfs.crash();
+    assert!(vfs.symlink_metadata(&raw_path).is_err());
+
+    let spool_path = piezo_spool_path(&recording_path).unwrap();
+    let plan = FaultPlan::new(vec![rule(
+        VfsOperation::SyncDir,
+        Some(p("rec")),
+        FaultOutcome::IoError {
+            class: IoErrorClass::Uncategorized,
+        },
+    )])
+    .unwrap();
+    vfs.set_fault_plan(plan);
+    let mut spool = PiezoSpoolWriter::create_new(&mut vfs, &recording_path).unwrap();
+    spool
+        .append_batch(
+            &mut vfs,
+            &[PiezoSample {
+                device_us: 100,
+                raw: 7,
+                host_mono_ns: 1_000_000,
+            }],
+        )
+        .unwrap();
+    let error = spool.finish(&mut vfs).unwrap_err();
+    assert_eq!(error.stage, FinalizationStage::SyncDirectory);
+    vfs.crash();
+    assert!(vfs.symlink_metadata(&spool_path).is_err());
+    vfs.verify_invariants().unwrap();
+}
+
+#[test]
+fn finalization_oracle_rejects_marker_removal_missing_directory_sync_after_crash() {
+    let mut vfs = Vfs::new(big_limits()).unwrap();
+    let artifact = p("artifact.idx");
+    write_durable_file(&mut vfs, &artifact, b"payload");
+    vfs.sync_dir(&VfsPath::root()).unwrap();
+    let marker = p("artifact.idx.incomplete");
+    write_durable_file(&mut vfs, &marker, b"marker");
+    vfs.sync_dir(&VfsPath::root()).unwrap();
+    vfs.remove_file(&marker).unwrap();
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &artifact)
+        .with_marker(&marker);
+    assert!(matches!(
+        FinalizationOracle::verify(&vfs, &expectation),
+        Err(FinalizationViolation::MarkerStillPresent { .. })
+    ));
+    vfs.sync_dir(&VfsPath::root()).unwrap();
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
 }
 
 #[test]

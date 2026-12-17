@@ -12,7 +12,7 @@ use crate::format::{
 use crate::writer::state::{CompletionOutcome, Slot, StartupState, WriterShared, lock_state};
 use crate::writer::{HostReceipt, IncompleteReason, RawEvt3PoolConfig, RawEvt3WriterPhase};
 
-pub(crate) trait EvidenceSink: Send {
+pub trait EvidenceSink: Send {
     fn write_record(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn sync_all(&mut self) -> io::Result<()>;
     fn truncate_tail(&mut self, bytes: u64) -> io::Result<()>;

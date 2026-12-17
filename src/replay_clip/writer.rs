@@ -373,6 +373,9 @@ fn write_clip(
         .and_then(|directory| directory.sync_all())
         .map_err(rejected)?;
     fs::remove_file(temporary).map_err(rejected)?;
+    if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
+        return Err(rejected(error));
+    }
     Ok(ClipReceipt {
         input_identity: identity.clone(),
         output_path: output.to_path_buf(),

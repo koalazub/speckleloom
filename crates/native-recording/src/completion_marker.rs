@@ -5,6 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const INCOMPLETE_MARKER_CONTENT: &[u8] = b"speckle-native-completion-v1\nstate=incomplete-or-unconfirmed\nreason=successful-file-finalization-sync-and-close-not-acknowledged\n";
+
 pub fn marker_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(".incomplete");
@@ -15,6 +17,10 @@ fn recovery_path(marker: &Path) -> PathBuf {
     let mut name = marker.as_os_str().to_owned();
     name.push(".recovery");
     PathBuf::from(name)
+}
+
+pub fn recovery_marker_path(path: &Path) -> PathBuf {
+    recovery_path(&marker_path(path))
 }
 
 fn sync_directory(path: &Path) -> io::Result<()> {
@@ -73,7 +79,7 @@ pub fn begin_after_exclusive_create(path: &Path) -> Result<(), String> {
             )
         })?;
     if let Err(error) = file
-        .write_all(b"speckle-native-completion-v1\nstate=incomplete-or-unconfirmed\nreason=successful-file-finalization-sync-and-close-not-acknowledged\n")
+        .write_all(INCOMPLETE_MARKER_CONTENT)
         .and_then(|()| file.sync_all())
         .and_then(|()| sync_directory(path))
     {

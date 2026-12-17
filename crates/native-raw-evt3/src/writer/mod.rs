@@ -20,7 +20,7 @@ use crate::format::{
 };
 
 use state::{Slot, StartupState, State, WriterShared, lock_state};
-pub(crate) use worker::EvidenceSink;
+pub use worker::EvidenceSink;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawEvt3PoolConfig {
@@ -243,8 +243,7 @@ impl RawEvt3Writer {
         Self::prepare_with_sink(spec, attachment_record, slots, pool, sink, None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn create_with_sink(
+    pub fn create_with_sink(
         spec: RawEvt3Spec,
         pool: RawEvt3PoolConfig,
         sink: Box<dyn EvidenceSink>,
@@ -578,6 +577,40 @@ fn cleanup_created_container(path: &Path, error: RawEvt3Error) -> RawEvt3Error {
             ),
         )),
     }
+}
+
+pub fn encode_evidence_preamble(spec: &RawEvt3Spec) -> Result<Vec<u8>, RawEvt3Error> {
+    let pool = RawEvt3PoolConfig {
+        slots: 1,
+        block_capacity_bytes: 2,
+    };
+    let (attachment_record, _) = worker::prepare_container(spec, &pool)?;
+    worker::encode_preamble(spec, &attachment_record)
+}
+
+pub fn encode_evidence_block_record(
+    sequence: u64,
+    host_receipt_unix_ns: u64,
+    host_receipt_monotonic_ns: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut record = Vec::with_capacity(BLOCK_RECORD_OVERHEAD_BYTES.saturating_add(payload.len()));
+    crate::format::encode_block_record(
+        &mut record,
+        sequence,
+        host_receipt_unix_ns,
+        host_receipt_monotonic_ns,
+        payload,
+    );
+    record
+}
+
+pub fn encode_evidence_completion_record(marker: CompletionMarker) -> Vec<u8> {
+    let mut record = Vec::with_capacity(crate::format::RECORD_HEADER_BYTES
+        + crate::format::COMPLETION_BODY_BYTES
+        + crate::format::RECORD_TRAILER_BYTES);
+    crate::format::encode_completion_record(&mut record, marker);
+    record
 }
 
 fn unix_time_ns() -> Option<u64> {

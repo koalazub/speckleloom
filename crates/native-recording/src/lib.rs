@@ -39,6 +39,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use capture_protocol_core::wire;
 
+pub use completion_marker::{
+    INCOMPLETE_MARKER_CONTENT, marker_path as recording_marker_path, recovery_marker_path,
+};
 pub use native_stream_types::{
     NativeDeviceInfo, NativeRecordingConfiguration, NativeRecordingReceipt,
 };

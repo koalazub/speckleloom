@@ -2,7 +2,7 @@ mod record;
 
 use std::{
     fs::{self, File, Metadata},
-    io::{BufReader, Seek, SeekFrom},
+    io::{BufReader, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -103,7 +103,16 @@ impl RecoveredRecording {
     pub fn read(path: impl AsRef<Path>) -> Result<Self, RawEvt3Error> {
         let mut file = File::open(path.as_ref())?;
         let file_bytes = file.metadata()?.len();
-        let (header, manifest, header_bytes) = read_header(&mut file)?;
+        Self::read_from(&mut file, file_bytes)
+    }
+
+    pub fn read_bytes(bytes: &[u8]) -> Result<Self, RawEvt3Error> {
+        let mut cursor = Cursor::new(bytes);
+        Self::read_from(&mut cursor, bytes.len() as u64)
+    }
+
+    fn read_from(file: &mut impl Read, file_bytes: u64) -> Result<Self, RawEvt3Error> {
+        let (header, manifest, header_bytes) = read_header(file)?;
         let version = ContainerVersion::from_code(header.version).ok_or_else(|| {
             RawEvt3Error::InvalidContainer(format!(
                 "unsupported container version {}",
@@ -120,7 +129,7 @@ impl RecoveredRecording {
         let outcome = loop {
             let allow_attachments = !attachments_parsed;
             match read_record(
-                &mut file,
+                file,
                 offset,
                 blocks.len() as u64,
                 last_monotonic_ns,

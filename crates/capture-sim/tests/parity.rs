@@ -3,31 +3,65 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
+use app_service_core::{
+    Settings, SettingsStorage, SettingsStorageError, parse_settings, render_settings,
+    save_settings,
+};
 use capture_sim::{
     AppendOpen, ArtifactViolation, ClipLimits, ClipMode, ClipRequest, FinalizationErrorKind,
-    MCAP_MAGIC, McapChannel, McapRecording, OutputHash, PiezoSample, PiezoSpoolWriter,
-    RECORDING_MARKER_CONTENT, RawEvt3Recording, RrdOpen, RunOutcome, ScenarioId, ScenarioPlan,
-    SettingsDocument, SettingsStore, SimSeed, SourceIdentity, StorageError, StorageLimits, Vfs,
-    VfsPath, clip_temporary_path, crc32, encode_mcap_artifact, encode_mcap_footer,
-    encode_mcap_header, encode_mcap_record, encode_piezo_batch, encode_raw_block_record,
-    encode_raw_completion_record, encode_raw_header, encode_replay_index, encode_rrd_artifact,
+    FinalizationExpectation, FinalizationOracle, FinalizationProtocol, MCAP_MAGIC,
+    MCAP_COMPLETION_ATTACHMENT_NAME, McapChannel, McapRecording, OutputHash, PiezoSample,
+    PiezoSpoolWriter, RECORDING_MARKER_CONTENT, REPLAY_INDEX_MAGIC, REPLAY_INDEX_VERSION,
+    RawEvt3Recording, RrdArtifactWriter, RrdOpen, STAGED_RRD_OUTPUT_NAME,
+    STAGED_RRD_RECOVERY_NAME, ScenarioId, ScenarioPlan, SettingsDocument, SettingsStore, SimSeed,
+    StagedRrdPublication, StagedRrdState, StorageError, StorageLimits, Vfs, VfsPath,
+    clip_temporary_path, crc32, encode_mcap_artifact, encode_piezo_batch, encode_rrd_artifact,
     export_clip, piezo_spool_path, read_piezo_spool, recording_marker_paths, run_scenario,
-    settings_temp_path, validate_mcap_artifact, validate_mcap_path, validate_piezo_payload,
-    validate_raw_evidence, validate_raw_path, validate_replay_index, validate_replay_index_path,
-    validate_rrd_artifact, validate_rrd_path, write_replay_index, write_rrd_artifact,
+    settings_temp_path, validate_mcap_path, validate_piezo_payload, validate_raw_path,
+    validate_replay_index_path, validate_rrd_path, write_replay_index, write_rrd_artifact,
 };
-use native_replay::replay_protocol::{self as protocol};
+use mcap::Summary;
+use native_raw_evt3::{
+    HostReceipt, RawEvt3Outcome, RawEvt3PoolConfig, RawEvt3Spec, RawEvt3Writer,
+    RecoveredRecording, RecoveryOutcome, encode_evidence_completion_record,
+};
+use native_recording::{
+    INCOMPLETE_MARKER_CONTENT, NativeDeviceInfo, NativeRecorder, NativeRecordingConfiguration,
+    recovery_marker_path, recording_marker_path,
+};
 use native_stream_types::{
-    PiezoBatch, PiezoSample as ProductionPiezoSample, decode_piezo_batch,
+    NativeBatch, NativeEvent, NativeTrigger, PiezoBatch,
+    PiezoSample as ProductionPiezoSample, decode_piezo_batch,
     encode_piezo_batch as encode_production_piezo_batch, mcap_contract,
+};
+use prophesee_events::replay_index::{
+    ReplayIndexError, REPLAY_INDEX_HEADER_BYTES, REPLAY_INDEX_MAGIC as PRODUCTION_INDEX_MAGIC,
+    REPLAY_INDEX_VERSION as PRODUCTION_INDEX_VERSION, RrdOutput, RrdOutputError,
+    build_replay_index, inspect_replay_index,
 };
 use sha2::{Digest, Sha256};
 
+mod protocol {
+    pub use native_replay::replay_protocol::*;
+}
+
+#[allow(dead_code)]
+#[path = "../../../src/replay_clip.rs"]
+mod replay_clip;
+
+#[allow(dead_code)]
+#[path = "../../native-piezo/src/spool.rs"]
+mod production_spool;
+
 static NEXT_TREE: AtomicU64 = AtomicU64::new(1);
+static NEXT_SETTINGS_TEMP: AtomicU64 = AtomicU64::new(1);
 
 struct TempTree {
     root: PathBuf,
@@ -52,6 +86,10 @@ impl TempTree {
             }
         }
         resolved
+    }
+
+    fn root(&self) -> &Path {
+        &self.root
     }
 }
 
@@ -100,28 +138,6 @@ fn check_parity_u64(field: &'static str, simulated: u64, real: u64) -> Result<()
     })
 }
 
-fn check_source_identity(expected: &SourceIdentity, real_bytes: &[u8]) -> Result<(), ParityDrift> {
-    let actual_size = real_bytes.len() as u64;
-    if actual_size != expected.size_bytes {
-        return Err(ParityDrift {
-            field: "source_identity.size_bytes",
-            detail: format!("expected={} actual={actual_size}", expected.size_bytes),
-        });
-    }
-    let actual_digest = OutputHash::from_hex(&sha256_hex(real_bytes)).unwrap();
-    if actual_digest != expected.digest {
-        return Err(ParityDrift {
-            field: "source_identity.digest",
-            detail: format!(
-                "expected={} actual={}",
-                expected.digest.to_hex(),
-                actual_digest.to_hex()
-            ),
-        });
-    }
-    Ok(())
-}
-
 fn p(input: &str) -> VfsPath {
     VfsPath::parse(input).unwrap()
 }
@@ -148,7 +164,10 @@ fn real_write_new_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
@@ -163,37 +182,90 @@ fn sha256_hex(bytes: &[u8]) -> String {
     output
 }
 
-fn real_write_mcap_recording(
-    tree: &TempTree,
-    vfs_path: &VfsPath,
-    records: &[(McapChannel, u64, &[u8])],
-) -> (Vec<u8>, Vec<u8>) {
-    let real_path = tree.resolve(vfs_path);
-    let marker_paths = recording_marker_paths(vfs_path).unwrap();
-    let real_marker = tree.resolve(&marker_paths.marker);
-    let real_recovery = tree.resolve(&marker_paths.recovery);
-    real_write_new_file(&real_marker, RECORDING_MARKER_CONTENT).unwrap();
-    let marker_bytes = fs::read(&real_marker).unwrap();
-    if let Some(parent) = real_path.parent() {
-        fs::create_dir_all(parent).unwrap();
+fn production_device() -> NativeDeviceInfo {
+    NativeDeviceInfo {
+        name: "parity-device".into(),
+        serial: "parity-serial".into(),
+        width: 32,
+        height: 24,
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&real_path)
-        .unwrap();
-    file.write_all(&encode_mcap_header()).unwrap();
-    for (channel, log_time_ns, payload) in records {
-        let record = encode_mcap_record(*channel, *log_time_ns, payload).unwrap();
-        file.write_all(&record).unwrap();
+}
+
+fn production_configuration() -> NativeRecordingConfiguration {
+    NativeRecordingConfiguration {
+        attachments: Vec::new(),
+        metadata: vec![("source_kind".into(), "synthetic".into())],
     }
-    file.write_all(&encode_mcap_footer()).unwrap();
-    file.sync_all().unwrap();
-    drop(file);
-    fs::remove_file(&real_marker).unwrap();
-    assert!(!real_marker.exists());
-    assert!(!real_recovery.exists());
-    (fs::read(&real_path).unwrap(), marker_bytes)
+}
+
+fn production_batch(
+    events: Vec<NativeEvent>,
+    triggers: Vec<NativeTrigger>,
+    sensor_clock_us: u64,
+) -> Arc<NativeBatch> {
+    Arc::new(NativeBatch {
+        events,
+        triggers,
+        sensor_clock_us,
+        received_at: Instant::now(),
+        health: None,
+    })
+}
+
+struct RealSettingsStorage {
+    path: PathBuf,
+}
+
+impl SettingsStorage for RealSettingsStorage {
+    fn read(&self) -> Result<Option<String>, SettingsStorageError> {
+        match fs::read_to_string(&self.path) {
+            Ok(contents) => Ok(Some(contents)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(SettingsStorageError::Read(error.to_string())),
+        }
+    }
+
+    fn write_atomic(&self, content: &str) -> Result<(), SettingsStorageError> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let sequence = NEXT_SETTINGS_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = parent.join(format!(
+            ".settings-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let result = (|| -> Result<(), std::io::Error> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(content.as_bytes())?;
+            file.flush()?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temporary, &self.path)?;
+            fs::File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temporary);
+            return Err(SettingsStorageError::Write(error.to_string()));
+        }
+        Ok(())
+    }
+}
+
+fn assert_no_partial_entries(directory: &Path) {
+    for entry in fs::read_dir(directory).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            !name.starts_with('.') && !name.ends_with(".partial") && !name.ends_with(".tmp"),
+            "unexpected partial entry {name}"
+        );
+    }
 }
 
 #[test]
@@ -229,7 +301,7 @@ fn parity_harness_detects_injected_drift() {
 }
 
 #[test]
-fn mcap_channels_artifacts_and_recording_match_production_contract_and_real_files() {
+fn mcap_simulated_container_semantics_match_production_native_recorder_with_non_byte_identical_codecs() {
     let contract = [
         (McapChannel::Events, mcap_contract::EVENT_CHANNEL),
         (McapChannel::Triggers, mcap_contract::TRIGGER_CHANNEL),
@@ -252,107 +324,175 @@ fn mcap_channels_artifacts_and_recording_match_production_contract_and_real_file
         .map(|channel| channel.topic)
         .collect::<BTreeSet<_>>();
     assert_eq!(simulated_topics, production_topics);
-
-    let payloads: [&[u8]; 5] = [b"events", b"triggers", b"rates", b"frames", b"piezo"];
-    let records = McapChannel::ALL
+    let recording_topics = native_recording::RecordingTopic::ALL
         .iter()
-        .copied()
-        .zip(payloads)
-        .enumerate()
-        .map(|(index, (channel, payload))| (channel, 1_000 + index as u64, payload))
-        .collect::<Vec<_>>();
-    let artifact = encode_mcap_artifact(&records);
-    assert_eq!(&artifact[..8], &MCAP_MAGIC[..]);
-    let summary = validate_mcap_artifact(&artifact).unwrap();
-    assert_eq!(summary.records, records.len() as u64);
+        .map(|topic| topic.topic())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(simulated_topics, recording_topics);
     assert_eq!(
-        summary.payload_bytes,
-        records
-            .iter()
-            .map(|(_, _, payload)| payload.len() as u64)
-            .sum::<u64>()
+        MCAP_COMPLETION_ATTACHMENT_NAME,
+        mcap_contract::COMPLETION_ATTACHMENT_NAME.as_bytes()
     );
-    assert_eq!(summary.file_bytes, artifact.len() as u64);
+
+    let tree = TempTree::new("production-mcap");
+    let production_path = tree.resolve(&p("out/session.mcap"));
+    fs::create_dir_all(production_path.parent().unwrap()).unwrap();
+    let production_marker = recording_marker_path(&production_path);
+    let production_recovery = recovery_marker_path(&production_path);
+    let mut recorder = NativeRecorder::start(
+        &production_path,
+        &production_device(),
+        Some(&production_configuration()),
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(&production_marker).unwrap(),
+        INCOMPLETE_MARKER_CONTENT
+    );
+    assert_eq!(INCOMPLETE_MARKER_CONTENT, RECORDING_MARKER_CONTENT);
+    assert!(!production_recovery.exists());
+    recorder
+        .submit(production_batch(
+            vec![
+                NativeEvent {
+                    t_us: 100,
+                    x: 2,
+                    y: 3,
+                    on: true,
+                },
+                NativeEvent {
+                    t_us: 200,
+                    x: 4,
+                    y: 5,
+                    on: false,
+                },
+            ],
+            vec![NativeTrigger {
+                t_us: 150,
+                id: 3,
+                rising: true,
+            }],
+            200,
+        ))
+        .unwrap();
+    recorder
+        .submit_piezo(Arc::new(PiezoBatch {
+            samples: vec![ProductionPiezoSample {
+                device_us: 1_000,
+                raw: 400,
+                host_mono_ns: 5_000_000,
+            }],
+        }))
+        .unwrap();
+    let production_receipt = recorder.finish().unwrap();
+    assert!(!production_marker.exists());
+    assert!(!production_recovery.exists());
+    assert_eq!(production_receipt.events_written, 2);
+    assert_eq!(production_receipt.triggers_written, 1);
+    assert_eq!(production_receipt.piezo_samples_written, 1);
+    let production_bytes = fs::read(&production_path).unwrap();
+    assert_eq!(production_bytes.len() as u64, production_receipt.bytes_written);
+    assert_eq!(&production_bytes[..8], &MCAP_MAGIC[..]);
+    let production_summary = Summary::read(&production_bytes)
+        .unwrap()
+        .expect("production MCAP summary");
+    let production_stats = production_summary.stats.as_ref().expect("statistics");
+    for spec in mcap_contract::CHANNELS {
+        assert!(
+            production_summary.schemas.values().any(|schema| {
+                let schema_data: &[u8] = schema.data.as_ref();
+                schema.name == spec.schema_name && schema_data == spec.schema
+            }),
+            "production schema {} missing",
+            spec.schema_name
+        );
+    }
+    assert!(
+        production_summary
+            .attachment_indexes
+            .iter()
+            .any(|index| index.name == "completion.pcapmsg")
+    );
+    let mut records: Vec<(McapChannel, u64, Vec<u8>)> = Vec::new();
+    for message in mcap::MessageStream::new(&production_bytes).unwrap() {
+        let message = message.unwrap();
+        let channel = McapChannel::ALL
+            .iter()
+            .copied()
+            .find(|channel| channel.topic() == message.channel.topic.as_str())
+            .unwrap_or_else(|| panic!("unexpected production topic {}", message.channel.topic));
+        let data: &[u8] = message.data.as_ref();
+        records.push((channel, message.log_time, data.to_vec()));
+    }
+    assert_eq!(records.len() as u64, production_stats.message_count);
+    let production_payload_bytes = records
+        .iter()
+        .map(|(_, _, payload)| payload.len() as u64)
+        .sum::<u64>();
 
     let mut vfs = fresh_vfs();
     vfs.create_dir(&p("out")).unwrap();
     vfs.sync_dir(&VfsPath::root()).unwrap();
-    let artifact_path = p("out/artifact.mcap");
-    vfs_write_durable(&mut vfs, &artifact_path, &artifact);
-    let tree = TempTree::new("mcap");
-    let real_artifact_path = tree.resolve(&artifact_path);
-    real_write_new_file(&real_artifact_path, &artifact).unwrap();
-    let disk_artifact = fs::read(&real_artifact_path).unwrap();
+    let simulated_path = p("out/simulated.mcap");
+    let mut simulated = McapRecording::create(&mut vfs, &simulated_path).unwrap();
+    let marker_paths = recording_marker_paths(&simulated_path).unwrap();
     assert_eq!(
-        check_parity_bytes("mcap_artifact", &artifact, &disk_artifact),
-        Ok(())
+        vfs.file_bytes(&marker_paths.marker).unwrap(),
+        INCOMPLETE_MARKER_CONTENT
     );
-    assert_eq!(
-        validate_mcap_path(&vfs, &artifact_path).unwrap(),
-        validate_mcap_artifact(&disk_artifact).unwrap()
-    );
-    assert_eq!(
-        vfs.metadata(&artifact_path).unwrap().size_bytes,
-        disk_artifact.len() as u64
-    );
-
-    let recording_path = p("out/session.mcap");
-    let mut recording = McapRecording::create(&mut vfs, &recording_path).unwrap();
-    let marker_paths = recording_marker_paths(&recording_path).unwrap();
-    let marker_bytes = vfs.file_bytes(&marker_paths.marker).unwrap().to_vec();
-    assert_eq!(marker_bytes, RECORDING_MARKER_CONTENT);
-    assert!(marker_bytes.starts_with(b"speckle-native-completion-v1"));
-    for (channel, log_time_ns, payload) in &records {
-        recording
-            .append_record(&mut vfs, *channel, *log_time_ns, payload)
+    assert_eq!(RECORDING_MARKER_CONTENT, INCOMPLETE_MARKER_CONTENT);
+    for (channel, log_time, payload) in &records {
+        simulated
+            .append_record(&mut vfs, *channel, *log_time, payload)
             .unwrap();
     }
-    let receipt = recording.finalize(&mut vfs, 12_345).unwrap();
-    assert!(vfs.symlink_metadata(&marker_paths.marker).is_err());
-    assert!(vfs.symlink_metadata(&marker_paths.recovery).is_err());
-    assert_eq!(receipt.records, records.len() as u64);
-    assert_eq!(
-        receipt.payload_bytes,
-        records
-            .iter()
-            .map(|(_, _, payload)| payload.len() as u64)
-            .sum::<u64>()
-    );
-    let virtual_recording = vfs.file_bytes(&recording_path).unwrap().to_vec();
-    let tree = TempTree::new("mcap-recording");
-    let (real_recording, real_marker_bytes) =
-        real_write_mcap_recording(&tree, &recording_path, &records);
-    assert_eq!(real_marker_bytes, marker_bytes);
-    assert_eq!(
-        check_parity_bytes("mcap_recording", &virtual_recording, &real_recording),
-        Ok(())
-    );
+    let simulated_receipt = simulated.finalize(&mut vfs, 12_345).unwrap();
+    let simulated_bytes = vfs.file_bytes(&simulated_path).unwrap().to_vec();
+    assert_eq!(&simulated_bytes[..8], &MCAP_MAGIC[..]);
+    assert_ne!(simulated_bytes, production_bytes);
+    let simulated_summary = validate_mcap_path(&vfs, &simulated_path).unwrap();
     assert_eq!(
         check_parity_u64(
-            "mcap_recording.bytes_written",
-            receipt.bytes_written,
-            real_recording.len() as u64
-        ),
-        Ok(())
-    );
-    let real_summary = validate_mcap_artifact(&real_recording).unwrap();
-    assert_eq!(
-        check_parity_u64(
-            "mcap_recording.records",
-            receipt.records,
-            real_summary.records
+            "mcap.messages.count",
+            simulated_receipt.records,
+            production_stats.message_count
         ),
         Ok(())
     );
     assert_eq!(
         check_parity_u64(
-            "mcap_recording.payload_bytes",
-            receipt.payload_bytes,
-            real_summary.payload_bytes
+            "mcap.messages.payload_bytes",
+            simulated_receipt.payload_bytes,
+            production_payload_bytes
         ),
         Ok(())
     );
-    vfs.verify_invariants().unwrap();
+    assert_eq!(
+        check_parity_u64(
+            "mcap.summary.records",
+            simulated_summary.records,
+            production_stats.message_count
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "mcap.summary.payload_bytes",
+            simulated_summary.payload_bytes,
+            production_payload_bytes
+        ),
+        Ok(())
+    );
+    let expectation = FinalizationExpectation::new(
+        FinalizationProtocol::NativeRecordingMcap,
+        &simulated_path,
+    )
+    .with_marker(&marker_paths.marker)
+    .with_recovery(&marker_paths.recovery);
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
+    vfs.crash();
+    validate_mcap_path(&vfs, &simulated_path).unwrap();
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
 }
 
 #[test]
@@ -388,13 +528,16 @@ fn typed_storage_error_parity_for_missing_and_colliding_paths() {
     assert_eq!(vfs.file_bytes(&mcap_path).unwrap(), mcap_bytes.as_slice());
     let real_mcap_path = tree.resolve(&mcap_path);
     real_write_new_file(&real_mcap_path, &mcap_bytes).unwrap();
-    let real_mcap_error = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&real_mcap_path)
-        .unwrap_err();
-    assert_eq!(real_mcap_error.kind(), std::io::ErrorKind::AlreadyExists);
+    let production_collision = NativeRecorder::start(
+        &real_mcap_path,
+        &production_device(),
+        Some(&production_configuration()),
+    )
+    .err()
+    .expect("existing production destination");
+    assert!(production_collision.contains("cannot create"));
     assert_eq!(fs::read(&real_mcap_path).unwrap(), mcap_bytes);
+    assert!(!recording_marker_path(&real_mcap_path).exists());
 
     let rrd_path = p("existing.rrd");
     let rrd_bytes = encode_rrd_artifact(b"rrd");
@@ -418,7 +561,7 @@ fn typed_storage_error_parity_for_missing_and_colliding_paths() {
 }
 
 #[test]
-fn raw_evt3_recording_parity_preserves_blocks_counts_and_completion_bytes() {
+fn raw_evt3_recording_parity_uses_production_codec_and_writer_bytes() {
     let mut vfs = fresh_vfs();
     vfs.create_dir(&p("rec")).unwrap();
     vfs.sync_dir(&VfsPath::root()).unwrap();
@@ -455,52 +598,183 @@ fn raw_evt3_recording_parity_preserves_blocks_counts_and_completion_bytes() {
     assert_eq!(receipt.marker.payload_crc32, payload_crc);
     assert_eq!(summary.payload_crc32, payload_crc);
 
-    let tree = TempTree::new("raw-evt3");
+    let simulated_recovered = RecoveredRecording::read_bytes(&virtual_bytes).unwrap();
+    assert_eq!(simulated_recovered.blocks.len(), 2);
+    let production_spec = RawEvt3Spec::new(
+        simulated_recovered.header.source.clone(),
+        simulated_recovered.header.geometry,
+        simulated_recovered.header.created_unix_ns,
+        simulated_recovered.header.session_id,
+    );
+    let tree = TempTree::new("raw-evt3-production");
     let real_path = tree.resolve(&raw_path);
-    let mut real_bytes = encode_raw_header(1_000, [0x5a; 16], 1_280, 720);
-    real_bytes.extend_from_slice(&encode_raw_block_record(0, 2_000, 500, blocks[0]).unwrap());
-    real_bytes.extend_from_slice(&encode_raw_block_record(1, 2_001, 600, blocks[1]).unwrap());
-    real_bytes.extend_from_slice(&encode_raw_completion_record(2, 6, 3_000, payload_crc));
-    real_write_new_file(&real_path, &real_bytes).unwrap();
-    let disk_bytes = fs::read(&real_path).unwrap();
+    fs::create_dir_all(real_path.parent().unwrap()).unwrap();
+    let writer = RawEvt3Writer::create(
+        &real_path,
+        production_spec,
+        RawEvt3PoolConfig::new(4, 64 * 1024).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        check_parity_bytes(
-            "raw_evt3.header_prefix",
-            &virtual_bytes[..36],
-            &disk_bytes[..36]
-        ),
-        Ok(())
+        writer
+            .admit_block(
+                HostReceipt {
+                    unix_ns: 2_000,
+                    monotonic_ns: 500,
+                },
+                blocks[0],
+            )
+            .unwrap(),
+        0
     );
     assert_eq!(
-        check_parity_bytes(
-            "raw_evt3.records_and_completion",
-            &virtual_bytes[64..],
-            &disk_bytes[64..]
+        writer
+            .admit_block(
+                HostReceipt {
+                    unix_ns: 2_001,
+                    monotonic_ns: 600,
+                },
+                blocks[1],
+            )
+            .unwrap(),
+        1
+    );
+    let production_receipt = writer.finish();
+    let production_marker = match production_receipt.outcome {
+        RawEvt3Outcome::Complete(marker) => marker,
+        RawEvt3Outcome::Incomplete(reason) => panic!("production raw writer incomplete: {reason:?}"),
+    };
+    let production_bytes = fs::read(&real_path).unwrap();
+    assert_eq!(
+        check_parity_u64(
+            "raw_evt3.production.file_bytes",
+            production_receipt.file_bytes_written,
+            production_bytes.len() as u64
         ),
         Ok(())
     );
     assert_eq!(
         check_parity_u64(
             "raw_evt3.file_bytes",
-            summary.file_bytes,
-            disk_bytes.len() as u64
+            receipt.file_bytes,
+            production_bytes.len() as u64
         ),
         Ok(())
     );
-    let real_summary = validate_raw_evidence(&disk_bytes).unwrap();
-    assert_eq!(real_summary, summary);
-    assert_eq!(receipt.marker.block_count, real_summary.blocks);
-    assert_eq!(receipt.marker.payload_bytes, real_summary.payload_bytes);
+    let production_recovered = RecoveredRecording::read(&real_path).unwrap();
+    assert_eq!(production_recovered.header, simulated_recovered.header);
+    assert_eq!(production_recovered.manifest, simulated_recovered.manifest);
     assert_eq!(
-        receipt.marker.completed_unix_ns,
-        real_summary.completed_unix_ns
+        production_recovered.attachments.len(),
+        simulated_recovered.attachments.len()
     );
-    assert_eq!(receipt.marker.payload_crc32, real_summary.payload_crc32);
+    assert_eq!(
+        production_recovered.outcome,
+        RecoveryOutcome::Complete(production_marker)
+    );
+    assert!(matches!(
+        &simulated_recovered.outcome,
+        RecoveryOutcome::Complete(_)
+    ));
+    let preamble_len = simulated_recovered.blocks[0].record_offset_bytes as usize;
+    assert_eq!(
+        production_recovered.blocks[0].record_offset_bytes as usize,
+        preamble_len
+    );
+    assert_eq!(
+        check_parity_bytes(
+            "raw_evt3.production_preamble",
+            &virtual_bytes[..preamble_len],
+            &production_bytes[..preamble_len]
+        ),
+        Ok(())
+    );
+    for (simulated_block, production_block) in simulated_recovered
+        .blocks
+        .iter()
+        .zip(production_recovered.blocks.iter())
+    {
+        assert_eq!(simulated_block.sequence, production_block.sequence);
+        assert_eq!(simulated_block.host_receipt_unix_ns, production_block.host_receipt_unix_ns);
+        assert_eq!(
+            simulated_block.host_receipt_monotonic_ns,
+            production_block.host_receipt_monotonic_ns
+        );
+        assert_eq!(simulated_block.payload, production_block.payload);
+        let offset = simulated_block.record_offset_bytes as usize;
+        let length = simulated_block.record_bytes as usize;
+        assert_eq!(production_block.record_offset_bytes as usize, offset);
+        assert_eq!(production_block.record_bytes as usize, length);
+        assert_eq!(
+            check_parity_bytes(
+                "raw_evt3.production_block",
+                &virtual_bytes[offset..offset + length],
+                &production_bytes[offset..offset + length]
+            ),
+            Ok(())
+        );
+    }
+    let production_codec_marker = native_raw_evt3::CompletionMarker {
+        block_count: production_marker.block_count,
+        payload_bytes: production_marker.payload_bytes,
+        payload_crc32: production_marker.payload_crc32,
+        completed_unix_ns: production_marker.completed_unix_ns,
+    };
+    let production_completion = encode_evidence_completion_record(production_codec_marker);
+    let completion_len = production_completion.len();
+    assert_eq!(
+        check_parity_bytes(
+            "raw_evt3.production_completion",
+            &production_bytes[production_bytes.len() - completion_len..],
+            &production_completion
+        ),
+        Ok(())
+    );
+    let simulated_codec_marker = native_raw_evt3::CompletionMarker {
+        block_count: receipt.marker.block_count,
+        payload_bytes: receipt.marker.payload_bytes,
+        payload_crc32: receipt.marker.payload_crc32,
+        completed_unix_ns: receipt.marker.completed_unix_ns,
+    };
+    let simulated_completion = encode_evidence_completion_record(simulated_codec_marker);
+    assert_eq!(
+        check_parity_bytes(
+            "raw_evt3.simulated_completion",
+            &virtual_bytes[virtual_bytes.len() - completion_len..],
+            &simulated_completion
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "raw_evt3.marker.block_count",
+            receipt.marker.block_count,
+            production_marker.block_count
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "raw_evt3.marker.payload_bytes",
+            receipt.marker.payload_bytes,
+            production_marker.payload_bytes
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "raw_evt3.marker.payload_crc32",
+            u64::from(receipt.marker.payload_crc32),
+            u64::from(production_marker.payload_crc32)
+        ),
+        Ok(())
+    );
+    assert_ne!(receipt.marker.completed_unix_ns, production_marker.completed_unix_ns);
     vfs.verify_invariants().unwrap();
 }
 
 #[test]
-fn piezo_codec_matches_production_codec_and_spool_parity_with_real_file() {
+fn piezo_codec_matches_production_codec_and_production_spool_writer_bytes() {
     let batch_a = [
         PiezoSample {
             device_us: 100,
@@ -569,21 +843,54 @@ fn piezo_codec_matches_production_codec_and_spool_parity_with_real_file() {
     let summary = read_piezo_spool(&vfs, &spool).unwrap();
     assert_eq!(receipt.path, spool);
     assert_eq!(summary.path, spool);
-    let tree = TempTree::new("piezo-spool");
+    let tree = TempTree::new("piezo-production-spool");
+    let real_recording = tree.resolve(&recording_path);
+    fs::create_dir_all(real_recording.parent().unwrap()).unwrap();
     let real_spool = tree.resolve(&spool);
-    let mut real_bytes = Vec::new();
-    for payload in [&production_payload_a, &production_payload_b] {
-        real_bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        real_bytes.extend_from_slice(payload);
-    }
-    real_write_new_file(&real_spool, &real_bytes).unwrap();
+    assert_eq!(
+        production_spool::spool_path(&real_recording),
+        real_spool
+    );
+    let mut production_writer =
+        production_spool::PiezoSpoolWriter::create_new(&real_recording).unwrap();
+    production_writer.append(&production_a).unwrap();
+    production_writer.append(&production_b).unwrap();
+    let production_receipt = production_writer.finish().unwrap();
     let disk_bytes = fs::read(&real_spool).unwrap();
     assert_eq!(
         check_parity_bytes("piezo_spool", &virtual_bytes, &disk_bytes),
         Ok(())
     );
     assert_eq!(
-        check_parity_u64("piezo_spool.records", receipt.records, 2),
+        check_parity_u64(
+            "piezo_spool.records",
+            receipt.records,
+            production_receipt.records
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "piezo_spool.payload_bytes",
+            receipt.payload_bytes,
+            production_receipt.payload_bytes
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "piezo_spool.file_bytes",
+            receipt.file_bytes,
+            production_receipt.file_bytes
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "piezo_spool.records",
+            receipt.records,
+            2
+        ),
         Ok(())
     );
     assert_eq!(
@@ -614,6 +921,31 @@ fn piezo_codec_matches_production_codec_and_spool_parity_with_real_file() {
         ),
         Ok(())
     );
+    let production_summary = production_spool::read_spool(&real_spool).unwrap();
+    assert_eq!(
+        check_parity_u64(
+            "piezo_spool.production_summary.records",
+            summary.records,
+            production_summary.records
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "piezo_spool.production_summary.payload_bytes",
+            summary.payload_bytes,
+            production_summary.payload_bytes
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "piezo_spool.production_summary.file_bytes",
+            summary.file_bytes,
+            production_summary.file_bytes
+        ),
+        Ok(())
+    );
 
     let truncated = &sim_payload_a[..sim_payload_a.len() - 1];
     assert!(decode_piezo_batch(truncated).is_err());
@@ -627,122 +959,334 @@ fn piezo_codec_matches_production_codec_and_spool_parity_with_real_file() {
         error.kind,
         FinalizationErrorKind::Validation(ArtifactViolation::PiezoSpoolTruncatedPayload { .. })
     ));
+    let production_corrupt = tree.resolve(&p("corrupt.piezo.partial"));
+    fs::write(&production_corrupt, &corrupt_file).unwrap();
+    assert!(matches!(
+        production_spool::read_spool(&production_corrupt),
+        Err(production_spool::PiezoSpoolError::TruncatedPayload { .. })
+    ));
+    let existing_spool = tree.resolve(&p("existing.mcap.piezo.partial"));
+    fs::write(&existing_spool, b"known-good").unwrap();
+    let existing_recording = tree.resolve(&p("existing.mcap"));
+    assert!(production_spool::PiezoSpoolWriter::create_new(&existing_recording).is_err());
+    assert_eq!(fs::read(&existing_spool).unwrap(), b"known-good");
     vfs.verify_invariants().unwrap();
 }
 
 #[test]
-fn rrd_artifact_parity_between_virtual_writer_and_real_file() {
+fn rrd_staged_publication_matches_production_rrd_output_and_simulated_envelope_bytes() {
     let payload = b"rrd-payload-0123456789";
+    let encoded = encode_rrd_artifact(payload);
     let mut vfs = fresh_vfs();
     vfs.create_dir(&p("out")).unwrap();
     vfs.sync_dir(&VfsPath::root()).unwrap();
-    let path = p("out/final.rrd");
-    let receipt = write_rrd_artifact(&mut vfs, &path, payload, RrdOpen::CreateNew).unwrap();
-    let virtual_bytes = vfs.file_bytes(&path).unwrap().to_vec();
-    let real_bytes = encode_rrd_artifact(payload);
-    let tree = TempTree::new("rrd");
-    let real_path = tree.resolve(&path);
-    real_write_new_file(&real_path, &real_bytes).unwrap();
-    let disk_bytes = fs::read(&real_path).unwrap();
+    let destination = p("out/final.rrd");
+    let staging = p("out/.prophesee-rrd-0");
+    let mut publication =
+        StagedRrdPublication::create(&mut vfs, &destination, &staging, 1024).unwrap();
+    let staged_path = publication.staged_path().clone();
+    let recovery = publication.recovery().clone();
+    let marker = publication.marker().clone();
+    assert_eq!(staged_path.file_name(), Some(STAGED_RRD_OUTPUT_NAME));
+    assert_eq!(recovery.file_name(), Some(STAGED_RRD_RECOVERY_NAME));
+    assert_eq!(marker.as_str(), "out/final.rrd.INCOMPLETE.txt");
+    let mut writer = RrdArtifactWriter::create_new(&mut vfs, &staged_path).unwrap();
+    writer.append_payload(&mut vfs, payload).unwrap();
+    writer.finish(&mut vfs).unwrap();
+    let bytes = publication.commit(&mut vfs).unwrap();
+    assert_eq!(bytes, encoded.len() as u64);
+    assert_eq!(vfs.file_bytes(&destination).unwrap(), encoded.as_slice());
+    assert_eq!(publication.state(), StagedRrdState::Committed { bytes });
+    publication.release(&mut vfs).unwrap();
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::StagedRrd, &destination)
+        .with_staging(&staged_path)
+        .with_marker(&marker)
+        .with_recovery(&recovery);
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
+    vfs.crash();
+    validate_rrd_path(&vfs, &destination, 1024).unwrap();
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
+
+    let tree = TempTree::new("rrd-production");
+    let real_destination = tree.resolve(&destination);
+    let mut output = RrdOutput::create(&real_destination, 1024).unwrap();
+    let production_staging = output.path().parent().unwrap().to_path_buf();
     assert_eq!(
-        check_parity_bytes("rrd_artifact", &virtual_bytes, &disk_bytes),
-        Ok(())
+        output.path().file_name().and_then(|name| name.to_str()),
+        Some(STAGED_RRD_OUTPUT_NAME)
     );
-    let budget = disk_bytes.len() as u64 + 1;
-    let simulated_summary = validate_rrd_path(&vfs, &path, budget).unwrap();
-    let real_summary = validate_rrd_artifact(&disk_bytes, budget).unwrap();
-    assert_eq!(simulated_summary, real_summary);
-    assert_eq!(simulated_summary.payload_bytes, payload.len() as u64);
+    assert_eq!(output.destination(), real_destination.as_path());
+    fs::write(output.path(), &encoded).unwrap();
+    let production_bytes = output.commit().unwrap();
+    assert_eq!(production_bytes, encoded.len() as u64);
+    assert_eq!(fs::read(&real_destination).unwrap(), encoded);
+    let production_marker =
+        PathBuf::from(format!("{}.INCOMPLETE.txt", real_destination.display()));
+    assert!(!production_marker.exists());
+    drop(output);
+    assert!(!production_staging.exists());
     assert_eq!(
-        check_parity_u64(
-            "rrd.payload_bytes",
-            receipt.payload_bytes,
-            real_summary.payload_bytes
+        check_parity_bytes(
+            "rrd_publication",
+            vfs.file_bytes(&destination).unwrap(),
+            &fs::read(&real_destination).unwrap()
         ),
         Ok(())
     );
     assert_eq!(
-        check_parity_u64(
-            "rrd.file_bytes",
-            receipt.file_bytes,
-            disk_bytes.len() as u64
-        ),
+        check_parity_u64("rrd_publication.bytes", bytes, production_bytes),
         Ok(())
     );
-    assert_eq!(
-        check_parity_u64(
-            "rrd.payload_crc32",
-            u64::from(receipt.payload_crc32),
-            u64::from(real_summary.payload_crc32)
-        ),
-        Ok(())
-    );
-    assert_eq!(receipt.path, path);
-    let mut drifted = disk_bytes.clone();
-    drifted[10] ^= 0x01;
-    assert!(validate_rrd_artifact(&drifted, budget).is_err());
-    assert_eq!(
-        check_parity_bytes("rrd_artifact_drift", &virtual_bytes, &drifted)
-            .unwrap_err()
-            .field,
-        "rrd_artifact_drift"
-    );
-    vfs.verify_invariants().unwrap();
+
+    let existing_destination = tree.resolve(&p("existing.rrd"));
+    fs::write(&existing_destination, b"known-good").unwrap();
+    match RrdOutput::create(&existing_destination, 1024) {
+        Err(RrdOutputError::DestinationExists { destination }) => {
+            assert_eq!(destination, existing_destination);
+        }
+        _ => panic!("existing RRD output must be rejected"),
+    }
+    assert_eq!(fs::read(&existing_destination).unwrap(), b"known-good");
+
+    let contested_destination = tree.resolve(&p("contested.rrd"));
+    let mut contested = RrdOutput::create(&contested_destination, 1024).unwrap();
+    let contested_staging = contested.path().parent().unwrap().to_path_buf();
+    fs::write(contested.path(), &encoded).unwrap();
+    fs::write(&contested_destination, b"other-owner").unwrap();
+    assert!(matches!(
+        contested.commit(),
+        Err(RrdOutputError::Publish { .. })
+    ));
+    assert_eq!(fs::read(&contested_destination).unwrap(), b"other-owner");
+    drop(contested);
+    assert_eq!(fs::read(&contested_destination).unwrap(), b"other-owner");
+    assert!(!contested_staging.exists());
+
+    let marker_collision_destination = tree.resolve(&p("marker-collision.rrd"));
+    let foreign_marker = PathBuf::from(format!(
+        "{}.INCOMPLETE.txt",
+        marker_collision_destination.display()
+    ));
+    fs::write(&foreign_marker, b"other-owner-marker").unwrap();
+    let mut collided = RrdOutput::create(&marker_collision_destination, 1024).unwrap();
+    let collided_staging = collided.path().parent().unwrap().to_path_buf();
+    fs::write(collided.path(), &encoded).unwrap();
+    assert!(matches!(
+        collided.commit(),
+        Err(RrdOutputError::ReserveMarker { .. })
+    ));
+    assert_eq!(fs::read(&foreign_marker).unwrap(), b"other-owner-marker");
+    assert!(!marker_collision_destination.exists());
+    assert!(collided_staging.join(STAGED_RRD_RECOVERY_NAME).exists());
+    drop(collided);
+    assert_eq!(fs::read(&foreign_marker).unwrap(), b"other-owner-marker");
+    assert!(!marker_collision_destination.exists());
+    assert!(!collided_staging.exists());
 }
 
 #[test]
-fn settings_atomic_save_parity_with_real_temp_and_rename() {
+fn settings_codec_and_atomic_publication_match_production_policy_and_real_file() {
+    let mut settings = Settings::default();
+    settings.output_dir = "/tmp/events".into();
+    settings.accumulation_ms = 50;
+    let rendered = render_settings(&settings);
+    assert!(parse_settings(&rendered).clean());
+    let document = SettingsDocument::parse(rendered.as_bytes()).unwrap();
     let mut vfs = fresh_vfs();
     let path = p("settings.conf");
     let mut store = SettingsStore::new(&path, 7);
-    let first = SettingsDocument::parse(b"output_dir=/tmp/events\naccumulation_ms=50\n").unwrap();
-    let receipt = store.save(&mut vfs, &first).unwrap();
+    let receipt = store.save(&mut vfs, &document).unwrap();
     let temp = settings_temp_path(&path, 7, 0).unwrap();
     assert_eq!(receipt.temporary, temp);
-    assert_eq!(receipt.bytes_written, first.bytes().len() as u64);
+    assert_eq!(receipt.bytes_written, rendered.len() as u64);
     assert!(vfs.symlink_metadata(&receipt.temporary).is_err());
     let virtual_bytes = vfs.file_bytes(&path).unwrap().to_vec();
-    let tree = TempTree::new("settings");
+    assert_eq!(
+        check_parity_bytes("settings_codec", &virtual_bytes, rendered.as_bytes()),
+        Ok(())
+    );
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::Settings, &path)
+        .with_staging(&receipt.temporary);
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
+    vfs.crash();
+    assert_eq!(vfs.file_bytes(&path).unwrap(), rendered.as_bytes());
+
+    let tree = TempTree::new("settings-production");
     let real_path = tree.resolve(&path);
-    let real_temp = tree.resolve(&receipt.temporary);
-    real_write_new_file(&real_temp, first.bytes()).unwrap();
-    fs::rename(&real_temp, &real_path).unwrap();
-    assert!(!real_temp.exists());
+    let storage = RealSettingsStorage {
+        path: real_path.clone(),
+    };
+    save_settings(&storage, &settings).unwrap();
+    assert_eq!(
+        storage.read().unwrap().as_deref(),
+        Some(rendered.as_str())
+    );
     let disk_bytes = fs::read(&real_path).unwrap();
     assert_eq!(
-        check_parity_bytes("settings", &virtual_bytes, &disk_bytes),
+        check_parity_bytes("settings_file", &virtual_bytes, &disk_bytes),
         Ok(())
     );
-    assert_eq!(disk_bytes.as_slice(), first.bytes());
-    assert_eq!(
-        check_parity_u64(
-            "settings.bytes_written",
-            receipt.bytes_written,
-            disk_bytes.len() as u64
-        ),
-        Ok(())
-    );
+    let loaded = parse_settings(&String::from_utf8(disk_bytes.clone()).unwrap());
+    assert!(loaded.clean());
+    assert_eq!(loaded.settings, settings);
+    let loaded_sim = store.load(&vfs).unwrap().unwrap();
+    assert_eq!(loaded_sim.bytes(), disk_bytes.as_slice());
 
-    let second = SettingsDocument::parse(b"output_dir=/tmp/second\naccumulation_ms=25\n").unwrap();
+    settings.accumulation_ms = 25;
+    let second_rendered = render_settings(&settings);
+    let second = SettingsDocument::parse(second_rendered.as_bytes()).unwrap();
     let receipt_two = store.save(&mut vfs, &second).unwrap();
     let temp_two = settings_temp_path(&path, 7, 1).unwrap();
     assert_eq!(receipt_two.temporary, temp_two);
     assert!(vfs.symlink_metadata(&receipt_two.temporary).is_err());
-    let real_temp_two = tree.resolve(&receipt_two.temporary);
-    real_write_new_file(&real_temp_two, second.bytes()).unwrap();
-    fs::rename(&real_temp_two, &real_path).unwrap();
-    assert!(!real_temp_two.exists());
-    assert_eq!(vfs.file_bytes(&path).unwrap(), second.bytes());
-    assert_eq!(fs::read(&real_path).unwrap().as_slice(), second.bytes());
-    let loaded = store.load(&vfs).unwrap().unwrap();
-    assert_eq!(loaded.bytes(), second.bytes());
+    save_settings(&storage, &settings).unwrap();
+    assert_eq!(fs::read(&real_path).unwrap(), second_rendered.as_bytes());
+    assert_eq!(vfs.file_bytes(&path).unwrap(), second_rendered.as_bytes());
+    assert_eq!(
+        check_parity_bytes(
+            "settings_replacement",
+            vfs.file_bytes(&path).unwrap(),
+            &fs::read(&real_path).unwrap()
+        ),
+        Ok(())
+    );
+    assert_no_partial_entries(tree.root());
+    FinalizationOracle::verify(
+        &vfs,
+        &FinalizationExpectation::new(FinalizationProtocol::Settings, &path)
+            .with_staging(&receipt_two.temporary),
+    )
+    .unwrap();
     vfs.verify_invariants().unwrap();
 }
 
 #[test]
-fn clip_export_parity_with_real_temp_hardlink_publication_and_collision() {
+fn clip_export_publication_matches_production_writer_and_real_filesystem() {
+    let tree = TempTree::new("clip-production");
+    let source_path = tree.resolve(&p("source.mcap"));
+    let device = protocol::DeviceInfo {
+        name: "Prophesee EVK4".into(),
+        serial: "clip-production".into(),
+        width: 320,
+        height: 240,
+    };
+    let attachment = protocol::session_ready(Some(&device), 0).unwrap();
+    let report = native_replay::fixture::write_fixture(
+        &source_path,
+        &native_replay::fixture::FixtureConfig {
+            events: 200,
+            events_per_message: 50,
+            trigger_interval_us: 150,
+            start_us: 0,
+            width: 320,
+            height: 240,
+            chunk_size_bytes: 64 * 1024,
+            indexed: true,
+            message_indexes: true,
+            device_attachment: Some(attachment),
+        },
+    )
+    .unwrap();
+    let output_path = tree.resolve(&p("clip.mcap"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let receipt = replay_clip::export_clip(
+        &source_path,
+        &output_path,
+        0,
+        100,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(receipt.events_written, 100);
+    assert_eq!(receipt.triggers_written, 1);
+    assert_eq!(
+        receipt.output_file_bytes,
+        fs::metadata(&output_path).unwrap().len()
+    );
+    let clip_bytes = fs::read(&output_path).unwrap();
+    assert_eq!(
+        check_parity_u64(
+            "clip.output_file_bytes",
+            receipt.output_file_bytes,
+            clip_bytes.len() as u64
+        ),
+        Ok(())
+    );
+    assert!(receipt.output_file_bytes > 0);
+    assert!(receipt.output_payload_bytes > 0);
+    assert_eq!(&clip_bytes[..8], &MCAP_MAGIC[..]);
+    let clip_summary = Summary::read(&clip_bytes).unwrap().expect("clip summary");
+    assert!(clip_summary.stats.is_some());
+    assert!(
+        clip_summary
+            .attachment_indexes
+            .iter()
+            .any(|index| index.name == "completion.pcapmsg")
+    );
+    let metadata = clip_summary
+        .metadata_indexes
+        .iter()
+        .map(|index| mcap::read::metadata(&clip_bytes, index).unwrap())
+        .collect::<Vec<_>>();
+    assert!(metadata.iter().any(|record| record.name == "bench"));
+    assert!(metadata.iter().any(|record| record.name == "run_stats"));
+    assert!(metadata.iter().any(|record| record.name == "clip_provenance"));
+    assert_eq!(report.events, 200);
+
+    let existing_path = tree.resolve(&p("existing.mcap"));
+    fs::write(&existing_path, b"known-good").unwrap();
+    let error = replay_clip::export_clip(
+        &source_path,
+        &existing_path,
+        0,
+        100,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    assert_eq!(fs::read(&existing_path).unwrap(), b"known-good");
+    assert_no_partial_entries(tree.root());
+
+    let mutated_source = tree.resolve(&p("mutated-source.mcap"));
+    fs::copy(&source_path, &mutated_source).unwrap();
+    let mutated_output = tree.resolve(&p("mutated-clip.mcap"));
+    let mutation_path = mutated_source.clone();
+    let mutation_flag = Arc::new(AtomicBool::new(false));
+    let error = replay_clip::export_clip(
+        &mutated_source,
+        &mutated_output,
+        0,
+        100,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &cancel,
+        move |_| {
+            if !mutation_flag.swap(true, Ordering::AcqRel) {
+                let mut file = OpenOptions::new()
+                    .append(true)
+                    .open(&mutation_path)
+                    .unwrap();
+                file.write_all(b"x").unwrap();
+                file.sync_all().unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, replay_clip::ClipError::Rejected(_)));
+    assert!(!mutated_output.exists());
+    assert_no_partial_entries(tree.root());
+
     let source_bytes = encode_mcap_artifact(&[(McapChannel::Events, 100, b"source-events")]);
-    let clip_bytes = b"clip-payload-bytes";
+    let clip_bytes_sim = b"clip-payload-bytes";
     let mut vfs = fresh_vfs();
     vfs.create_dir(&p("clips")).unwrap();
     vfs.sync_dir(&VfsPath::root()).unwrap();
@@ -757,46 +1301,31 @@ fn clip_export_parity_with_real_temp_hardlink_publication_and_collision() {
         mode: ClipMode::OriginalEvents,
         filter_count: 0,
         decoded_sensor_bytes: source_bytes.len() as u64,
-        output_payload_bytes: clip_bytes.len() as u64,
+        output_payload_bytes: clip_bytes_sim.len() as u64,
         limits: ClipLimits::default(),
     };
-    let receipt = export_clip(
+    let simulated_receipt = export_clip(
         &mut vfs,
         &source,
         &output,
         &temporary,
         &request,
-        clip_bytes,
+        clip_bytes_sim,
         |_| Ok(()),
     )
     .unwrap();
-    assert_eq!(receipt.bytes_written, clip_bytes.len() as u64);
-    assert_eq!(vfs.file_bytes(&output).unwrap(), clip_bytes);
+    assert_eq!(
+        simulated_receipt.bytes_written,
+        clip_bytes_sim.len() as u64
+    );
+    assert_eq!(vfs.file_bytes(&output).unwrap(), clip_bytes_sim);
     assert!(vfs.symlink_metadata(&temporary).is_err());
-    let virtual_bytes = vfs.file_bytes(&output).unwrap().to_vec();
-
-    let tree = TempTree::new("clip");
-    let real_source = tree.resolve(&source);
-    real_write_new_file(&real_source, &source_bytes).unwrap();
-    let real_output = tree.resolve(&output);
-    let real_temp = tree.resolve(&temporary);
-    real_write_new_file(&real_temp, clip_bytes).unwrap();
-    fs::hard_link(&real_temp, &real_output).unwrap();
-    fs::remove_file(&real_temp).unwrap();
-    assert!(!real_temp.exists());
-    let disk_bytes = fs::read(&real_output).unwrap();
-    assert_eq!(
-        check_parity_bytes("clip_export", &virtual_bytes, &disk_bytes),
-        Ok(())
-    );
-    assert_eq!(
-        check_parity_u64(
-            "clip_export.bytes_written",
-            receipt.bytes_written,
-            disk_bytes.len() as u64
-        ),
-        Ok(())
-    );
+    let expectation = FinalizationExpectation::new(FinalizationProtocol::ClipExport, &output)
+        .with_staging(&temporary);
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
+    vfs.crash();
+    assert_eq!(vfs.file_bytes(&output).unwrap(), clip_bytes_sim);
+    FinalizationOracle::verify(&vfs, &expectation).unwrap();
 
     let existing = p("clips/existing.mcap");
     vfs_write_durable(&mut vfs, &existing, b"known-good");
@@ -807,7 +1336,7 @@ fn clip_export_parity_with_real_temp_hardlink_publication_and_collision() {
         &existing,
         &temp_existing,
         &request,
-        clip_bytes,
+        clip_bytes_sim,
         |_| Ok(()),
     )
     .unwrap_err();
@@ -817,20 +1346,127 @@ fn clip_export_parity_with_real_temp_hardlink_publication_and_collision() {
     ));
     assert_eq!(vfs.file_bytes(&existing).unwrap(), b"known-good");
     assert!(vfs.symlink_metadata(&temp_existing).is_err());
-
-    let real_existing = tree.resolve(&existing);
-    real_write_new_file(&real_existing, b"known-good").unwrap();
-    let real_temp_existing = tree.resolve(&temp_existing);
-    real_write_new_file(&real_temp_existing, clip_bytes).unwrap();
-    let io_error = fs::hard_link(&real_temp_existing, &real_existing).unwrap_err();
-    assert_eq!(io_error.kind(), std::io::ErrorKind::AlreadyExists);
-    fs::remove_file(&real_temp_existing).unwrap();
-    assert_eq!(fs::read(&real_existing).unwrap().as_slice(), b"known-good");
     vfs.verify_invariants().unwrap();
 }
 
 #[test]
-fn replay_index_identity_and_source_mutation_parity_with_real_files() {
+fn replay_index_production_codec_and_simulation_identity_parity_with_real_files() {
+    let tree = TempTree::new("replay-index-production");
+    let real_source = tree.resolve(&p("source.mcap"));
+    let mut recorder = NativeRecorder::start(
+        &real_source,
+        &production_device(),
+        Some(&production_configuration()),
+    )
+    .unwrap();
+    recorder
+        .submit(production_batch(
+            vec![
+                NativeEvent {
+                    t_us: 100,
+                    x: 2,
+                    y: 3,
+                    on: true,
+                },
+                NativeEvent {
+                    t_us: 200,
+                    x: 4,
+                    y: 5,
+                    on: false,
+                },
+                NativeEvent {
+                    t_us: 250,
+                    x: 6,
+                    y: 7,
+                    on: true,
+                },
+            ],
+            vec![NativeTrigger {
+                t_us: 150,
+                id: 3,
+                rising: true,
+            }],
+            250,
+        ))
+        .unwrap();
+    let recording_receipt = recorder.finish().unwrap();
+    let real_index = tree.resolve(&p("source.idx"));
+    let report = build_replay_index(&real_source, &real_index).unwrap();
+    let index_bytes = fs::read(&real_index).unwrap();
+    let production_summary = inspect_replay_index(&index_bytes).unwrap();
+    assert_eq!(&index_bytes[..8], &PRODUCTION_INDEX_MAGIC[..]);
+    assert_eq!(PRODUCTION_INDEX_MAGIC, REPLAY_INDEX_MAGIC);
+    assert_eq!(PRODUCTION_INDEX_VERSION, REPLAY_INDEX_VERSION);
+    assert_eq!(PRODUCTION_INDEX_HEADER_BYTES, 140);
+    assert_eq!(production_summary.header.version, 3);
+    assert_eq!(production_summary.header.header_bytes as usize, 140);
+    assert_eq!(
+        production_summary.header.event_count,
+        recording_receipt.events_written
+    );
+    assert_eq!(
+        production_summary.header.trigger_count,
+        recording_receipt.triggers_written
+    );
+    assert_eq!(production_summary.header.event_count, 3);
+    assert_eq!(production_summary.header.trigger_count, 1);
+    assert_eq!(
+        production_summary.header.source_size,
+        fs::metadata(&real_source).unwrap().len()
+    );
+    assert_eq!(
+        production_summary.header.source_device,
+        fs::metadata(&real_source).unwrap().dev()
+    );
+    assert_eq!(
+        production_summary.header.source_inode,
+        fs::metadata(&real_source).unwrap().ino()
+    );
+    assert_eq!(
+        production_summary.header.sensor_start_us,
+        report.sensor_start_us
+    );
+    assert_eq!(production_summary.header.sensor_end_us, report.sensor_end_us);
+    assert_eq!(
+        production_summary.header.message_count,
+        report.message_count
+    );
+    assert_eq!(production_summary.header.chunk_count as usize, report.chunk_count);
+    assert_eq!(
+        production_summary.header.entry_count as usize,
+        report.entry_count
+    );
+    assert_eq!(
+        production_summary.file_bytes,
+        index_bytes.len() as u64
+    );
+
+    let existing_index = tree.resolve(&p("existing.idx"));
+    real_write_new_file(&existing_index, b"known-good").unwrap();
+    let error = build_replay_index(&real_source, &existing_index).unwrap_err();
+    assert!(matches!(error, ReplayIndexError::DestinationExists { .. }));
+    assert_eq!(fs::read(&existing_index).unwrap(), b"known-good");
+
+    let mut bad_magic = index_bytes.clone();
+    bad_magic[0] ^= 0xff;
+    assert!(matches!(
+        inspect_replay_index(&bad_magic),
+        Err(ReplayIndexError::InvalidMagic)
+    ));
+    let mut bad_activity = index_bytes.clone();
+    let last = bad_activity.len() - 1;
+    bad_activity[last] ^= 0xff;
+    assert!(matches!(
+        inspect_replay_index(&bad_activity),
+        Err(ReplayIndexError::ActivityCrcMismatch { .. })
+    ));
+    let mut truncated = index_bytes.clone();
+    truncated.truncate(truncated.len() - 1);
+    assert!(matches!(
+        inspect_replay_index(&truncated),
+        Err(ReplayIndexError::ActivityLengthMismatch { .. })
+    ));
+
     let source_bytes = encode_mcap_artifact(&[(McapChannel::Events, 200, b"index-source")]);
     let payload = b"index-payload";
     let mut vfs = fresh_vfs();
@@ -838,42 +1474,43 @@ fn replay_index_identity_and_source_mutation_parity_with_real_files() {
     vfs.sync_dir(&VfsPath::root()).unwrap();
     let source = p("idx/source.mcap");
     vfs_write_durable(&mut vfs, &source, &source_bytes);
+    vfs.sync_dir(&p("idx")).unwrap();
     let output = p("idx/source.idx");
     let receipt = write_replay_index(&mut vfs, &source, &output, payload, |_| Ok(())).unwrap();
     let virtual_index = vfs.file_bytes(&output).unwrap().to_vec();
-    let summary = validate_replay_index_path(&vfs, &output).unwrap();
-    assert_eq!(summary.payload_len, payload.len() as u64);
-    assert_eq!(summary.source_size, source_bytes.len() as u64);
-    assert_eq!(summary.source_digest, receipt.identity.digest);
+    let simulated_summary = validate_replay_index_path(&vfs, &output).unwrap();
+    assert_eq!(
+        check_parity_u64(
+            "replay_index.version",
+            u64::from(simulated_summary.version),
+            u64::from(PRODUCTION_INDEX_VERSION)
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_bytes(
+            "replay_index.magic",
+            &virtual_index[..8],
+            &PRODUCTION_INDEX_MAGIC[..]
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_parity_u64(
+            "replay_index.source_size",
+            simulated_summary.source_size,
+            source_bytes.len() as u64
+        ),
+        Ok(())
+    );
+    assert_eq!(simulated_summary.payload_len, payload.len() as u64);
+    assert_eq!(simulated_summary.source_digest, receipt.identity.digest);
     let digest = OutputHash::from_hex(&sha256_hex(&source_bytes)).unwrap();
-    assert_eq!(summary.source_digest, digest);
-
-    let tree = TempTree::new("replay-index");
-    let real_source = tree.resolve(&source);
-    real_write_new_file(&real_source, &source_bytes).unwrap();
-    let real_source_bytes = fs::read(&real_source).unwrap();
-    assert_eq!(
-        check_source_identity(&receipt.identity, &real_source_bytes),
-        Ok(())
-    );
-    let real_index_bytes = encode_replay_index(
-        real_source_bytes.len() as u64,
-        &receipt.identity.digest,
-        receipt.identity.revision,
-        payload,
-    );
-    let real_output = tree.resolve(&output);
-    real_write_new_file(&real_output, &real_index_bytes).unwrap();
-    let disk_index = fs::read(&real_output).unwrap();
-    assert_eq!(
-        check_parity_bytes("replay_index", &virtual_index, &disk_index),
-        Ok(())
-    );
-    let real_summary = validate_replay_index(&disk_index).unwrap();
-    assert_eq!(summary, real_summary);
+    assert_eq!(simulated_summary.source_digest, digest);
 
     let mutated_source = p("idx/mutated.mcap");
     vfs_write_durable(&mut vfs, &mutated_source, &source_bytes);
+    vfs.sync_dir(&p("idx")).unwrap();
     let mutated_output = p("idx/mutated.idx");
     let mutation_error =
         write_replay_index(&mut vfs, &mutated_source, &mutated_output, payload, |vfs| {
@@ -892,20 +1529,46 @@ fn replay_index_identity_and_source_mutation_parity_with_real_files() {
         FinalizationErrorKind::SourceChanged { .. }
     ));
     assert!(vfs.symlink_metadata(&mutated_output).is_err());
-
-    let real_mutated = tree.resolve(&mutated_source);
-    real_write_new_file(&real_mutated, &source_bytes).unwrap();
-    assert_eq!(
-        check_source_identity(&receipt.identity, &fs::read(&real_mutated).unwrap()),
-        Ok(())
-    );
-    let mut real_bytes = fs::read(&real_mutated).unwrap();
-    real_bytes[0] ^= 0x01;
-    fs::write(&real_mutated, &real_bytes).unwrap();
-    let drift =
-        check_source_identity(&receipt.identity, &fs::read(&real_mutated).unwrap()).unwrap_err();
-    assert_eq!(drift.field, "source_identity.digest");
+    let existing = p("idx/existing.idx");
+    vfs_write_durable(&mut vfs, &existing, b"known-good");
+    vfs.sync_dir(&p("idx")).unwrap();
+    let collision =
+        write_replay_index(&mut vfs, &source, &existing, payload, |_| Ok(())).unwrap_err();
+    assert!(matches!(
+        collision.kind,
+        FinalizationErrorKind::DestinationExists
+    ));
+    assert_eq!(vfs.file_bytes(&existing).unwrap(), b"known-good");
+    FinalizationOracle::verify(
+        &vfs,
+        &FinalizationExpectation::new(FinalizationProtocol::ReplayIndex, &output),
+    )
+    .unwrap();
+    vfs.crash();
+    validate_replay_index_path(&vfs, &output).unwrap();
     vfs.verify_invariants().unwrap();
+}
+
+#[test]
+fn production_raw_evt3_evidence_rejects_preexisting_destination_without_overwrite() {
+    let tree = TempTree::new("raw-existing");
+    let real_path = tree.resolve(&p("trial.evt3"));
+    fs::write(&real_path, b"existing-evidence").unwrap();
+    let source = native_raw_evt3::SourceIdentity::new(
+        native_raw_evt3::SourceKind::Camera,
+        native_raw_evt3::SourceModel::PropheseeEvk4,
+        "EVK4",
+        "serial",
+    )
+    .unwrap();
+    let geometry = native_raw_evt3::SensorGeometry::new(1_280, 720).unwrap();
+    let spec = RawEvt3Spec::new(source, geometry, 1_000, [0x5a; 16]);
+    let err = match RawEvt3Writer::create(&real_path, spec, RawEvt3PoolConfig::default()) {
+        Ok(_) => panic!("existing raw container must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(err, native_raw_evt3::RawEvt3Error::AlreadyExists(_)));
+    assert_eq!(fs::read(&real_path).unwrap(), b"existing-evidence");
 }
 
 #[test]
@@ -1002,7 +1665,7 @@ fn production_replay_protocol_codecs_align_with_simulated_decode_faults() {
 
     let plan = ScenarioPlan::default_for(ScenarioId::ReplayWorker);
     let report = run_scenario(SimSeed::new(9), &plan).unwrap();
-    assert_eq!(report.outcome, RunOutcome::Passed);
+    assert_eq!(report.outcome, capture_sim::RunOutcome::Passed);
     let trace = String::from_utf8(report.trace.bytes.clone()).unwrap();
     for kind in ["malformed", "truncated", "oversized", "unknown_enum"] {
         assert!(

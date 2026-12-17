@@ -21,8 +21,9 @@ pub use reader::{
     RecoveryIssue, RecoveryOutcome,
 };
 pub use writer::{
-    AdmissionError, HostReceipt, IncompleteReason, RawEvt3Outcome, RawEvt3PoolConfig,
-    RawEvt3Receipt, RawEvt3Writer, RawEvt3WriterPhase, RawEvt3WriterStats,
+    AdmissionError, EvidenceSink, HostReceipt, IncompleteReason, RawEvt3Outcome,
+    RawEvt3PoolConfig, RawEvt3Receipt, RawEvt3Writer, RawEvt3WriterPhase, RawEvt3WriterStats,
+    encode_evidence_block_record, encode_evidence_completion_record, encode_evidence_preamble,
 };
 
 #[derive(Debug, thiserror::Error)]

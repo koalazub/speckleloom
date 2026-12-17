@@ -1047,6 +1047,79 @@ impl Vfs {
         self.resolve_relative(self.root, path.as_str(), 0)
     }
 
+    fn resolve_durable_relative(
+        &self,
+        dir_id: NodeId,
+        rest: &str,
+        depth: u8,
+    ) -> Result<NodeId, ResolveError> {
+        if rest.is_empty() {
+            return Ok(dir_id);
+        }
+        let (name, remainder) = match rest.split_once('/') {
+            Some((name, remainder)) => (name, remainder),
+            None => (rest, ""),
+        };
+        let directory = match self.inodes.get(&dir_id) {
+            Some(Inode {
+                kind: InodeKind::Directory(directory),
+                ..
+            }) => directory,
+            Some(_) => return Err(ResolveError::NotDirectory),
+            None => return Err(ResolveError::NotFound),
+        };
+        let child_id = *directory
+            .children
+            .get(name)
+            .ok_or(ResolveError::NotFound)?;
+        if directory.durable_children.get(name) != Some(&child_id) {
+            return Err(ResolveError::NotFound);
+        }
+        let child = self.inodes.get(&child_id).ok_or(ResolveError::NotFound)?;
+        match &child.kind {
+            InodeKind::Symlink(symlink) => {
+                if depth >= MAX_SYMLINK_DEPTH {
+                    return Err(ResolveError::SymlinkLoop);
+                }
+                if remainder.is_empty() {
+                    self.resolve_durable_relative(self.root, symlink.target.as_str(), depth + 1)
+                } else {
+                    let mut combined = String::with_capacity(
+                        symlink
+                            .target
+                            .as_str()
+                            .len()
+                            .saturating_add(1)
+                            .saturating_add(remainder.len()),
+                    );
+                    combined.push_str(symlink.target.as_str());
+                    combined.push('/');
+                    combined.push_str(remainder);
+                    self.resolve_durable_relative(self.root, &combined, depth + 1)
+                }
+            }
+            InodeKind::Directory(_) => {
+                if remainder.is_empty() {
+                    Ok(child_id)
+                } else {
+                    self.resolve_durable_relative(child_id, remainder, depth)
+                }
+            }
+            InodeKind::File(_) => {
+                if remainder.is_empty() {
+                    Ok(child_id)
+                } else {
+                    Err(ResolveError::NotDirectory)
+                }
+            }
+        }
+    }
+
+    pub fn durable_path_reachable(&self, path: &VfsPath) -> bool {
+        self.resolve_durable_relative(self.root, path.as_str(), 0)
+            .is_ok()
+    }
+
     fn lookup_parent_dir<'a>(
         &self,
         path: &'a VfsPath,

@@ -10,7 +10,7 @@ use std::{
 static NEXT_OUTPUT_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RrdOutputError {
+pub enum RrdOutputError {
     #[error("Rerun output already exists; refusing to overwrite {destination}")]
     DestinationExists { destination: PathBuf },
     #[error("cannot inspect Rerun output: {source}")]
@@ -114,7 +114,7 @@ enum Publication {
     Committed { bytes: u64 },
 }
 
-pub(crate) struct RrdOutput {
+pub struct RrdOutput {
     destination: PathBuf,
     staging: PathBuf,
     path: PathBuf,
@@ -126,7 +126,7 @@ pub(crate) struct RrdOutput {
 }
 
 impl RrdOutput {
-    pub(crate) fn create(destination: &Path, limit_bytes: u64) -> Result<Self, RrdOutputError> {
+    pub fn create(destination: &Path, limit_bytes: u64) -> Result<Self, RrdOutputError> {
         match fs::symlink_metadata(destination) {
             Ok(_) => {
                 return Err(RrdOutputError::DestinationExists {
@@ -169,15 +169,15 @@ impl RrdOutput {
         })
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub(crate) fn destination(&self) -> &Path {
+    pub fn destination(&self) -> &Path {
         &self.destination
     }
 
-    pub(crate) fn check_budget(&self) -> Result<u64, RrdOutputError> {
+    pub fn check_budget(&self) -> Result<u64, RrdOutputError> {
         let bytes = fs::metadata(&self.path)
             .map_err(|source| RrdOutputError::InspectOutput { source })?
             .len();
@@ -247,7 +247,7 @@ impl RrdOutput {
         }
     }
 
-    pub(crate) fn commit(&mut self) -> Result<u64, RrdOutputError> {
+    pub fn commit(&mut self) -> Result<u64, RrdOutputError> {
         self.commit_with_sync(|parent| File::open(parent)?.sync_all())
     }
 

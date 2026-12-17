@@ -32,6 +32,7 @@ pub enum ArtifactViolation {
         minimum: u64,
     },
     RawHeaderMagicMismatch,
+    RawHeaderInvalid,
     RawCompletionMissing,
     RawCompletionCrcMismatch {
         declared: u32,
@@ -148,6 +149,9 @@ impl fmt::Display for ArtifactViolation {
             ),
             Self::RawHeaderMagicMismatch => {
                 formatter.write_str("raw EVT3 file magic does not match PCAPEV3E")
+            }
+            Self::RawHeaderInvalid => {
+                formatter.write_str("raw EVT3 header configuration is invalid")
             }
             Self::RawCompletionMissing => {
                 formatter.write_str("raw EVT3 completion record is missing")
@@ -2025,6 +2029,7 @@ impl StagedRrdPublication {
     }
 
     pub fn release(mut self, vfs: &mut Vfs) -> Result<(), FinalizationError> {
+        let parent = parent_directory(&self.staging_directory);
         let result = (|| -> Result<(), FinalizationError> {
             match self.state {
                 StagedRrdState::Staged { marker_owned } => {
@@ -2057,6 +2062,11 @@ impl StagedRrdPublication {
                     {
                         first_error = Some(error);
                     }
+                    if let Err(error) = vfs.sync_dir(&parent)
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
                     if let Some(error) = first_error {
                         return Err(self.marker_error(FinalizationStage::Release, error));
                     }
@@ -2073,6 +2083,11 @@ impl StagedRrdPublication {
                         first_error = Some(error);
                     }
                     if let Err(error) = remove_dir_ignoring_missing(vfs, &self.staging_directory)
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                    if let Err(error) = vfs.sync_dir(&parent)
                         && first_error.is_none()
                     {
                         first_error = Some(error);
@@ -2179,9 +2194,16 @@ impl ExportDirectory {
                 error,
             ))
         } else {
-            vfs.sync_dir(directory).map_err(|error| {
-                FinalizationError::storage(FinalizationStage::SyncDirectory, error)
-            })
+            vfs.sync_dir(directory)
+                .map_err(|error| {
+                    FinalizationError::storage(FinalizationStage::SyncDirectory, error)
+                })
+                .and_then(|()| {
+                    let parent = parent_directory(directory);
+                    vfs.sync_dir(&parent).map_err(|error| {
+                        FinalizationError::storage(FinalizationStage::SyncDirectory, error)
+                    })
+                })
         };
         if let Err(mut error) = marker_result {
             error = error.with_destination(directory).with_marker(&marker);
@@ -2254,11 +2276,16 @@ impl ExportDirectory {
         ) {
             Ok(())
         } else {
-            remove_dir_all_ignoring_missing(vfs, &self.directory).map_err(|error| {
-                FinalizationError::storage(FinalizationStage::Release, error)
-                    .with_destination(&self.directory)
-                    .with_marker(&self.marker)
-            })
+            remove_dir_all_ignoring_missing(vfs, &self.directory)
+                .and_then(|()| {
+                    let parent = parent_directory(&self.directory);
+                    vfs.sync_dir(&parent)
+                })
+                .map_err(|error| {
+                    FinalizationError::storage(FinalizationStage::Release, error)
+                        .with_destination(&self.directory)
+                        .with_marker(&self.marker)
+                })
         };
         self.state = ExportDirectoryState::Released;
         result
@@ -2382,6 +2409,9 @@ pub enum FinalizationViolation {
         size_bytes: u64,
         durable_bytes: u64,
     },
+    CommittedArtifactNotDurablyReachable {
+        path: VfsPath,
+    },
     MarkerStillPresent {
         path: VfsPath,
     },
@@ -2442,6 +2472,11 @@ impl fmt::Display for FinalizationViolation {
             } => write!(
                 formatter,
                 "artifact '{}' has {size_bytes} bytes but {durable_bytes} durable bytes",
+                path.as_str()
+            ),
+            Self::CommittedArtifactNotDurablyReachable { path } => write!(
+                formatter,
+                "committed artifact '{}' is not durably reachable from the root directory",
                 path.as_str()
             ),
             Self::MarkerStillPresent { path } => {
@@ -2530,6 +2565,11 @@ impl FinalizationOracle {
                     path: artifact.clone(),
                 });
             }
+            if !vfs.durable_path_reachable(artifact) {
+                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                    path: artifact.clone(),
+                });
+            }
         } else {
             let metadata = match vfs.symlink_metadata(artifact) {
                 Ok(metadata) => metadata,
@@ -2561,6 +2601,11 @@ impl FinalizationOracle {
                     path: artifact.clone(),
                     size_bytes: followed.size_bytes,
                     durable_bytes: followed.durable_bytes,
+                });
+            }
+            if !vfs.durable_path_reachable(artifact) {
+                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                    path: artifact.clone(),
                 });
             }
             if vfs.path_has_open_handle(artifact) {
@@ -2617,9 +2662,124 @@ impl FinalizationOracle {
                 Err(error) => return Err(map_storage_violation(error)),
             }
         }
+        verify_crash_survival(vfs, expectation)?;
         verify_ordering(vfs, expectation)?;
         Ok(accounting)
     }
+}
+
+fn verify_crash_survival(
+    vfs: &Vfs,
+    expectation: &FinalizationExpectation,
+) -> Result<(), FinalizationViolation> {
+    let mut crashed = vfs.clone();
+    crashed.crash();
+    let artifact = &expectation.artifact;
+    if matches!(expectation.protocol, FinalizationProtocol::ExportDirectory) {
+        match crashed.symlink_metadata(artifact) {
+            Ok(metadata) if metadata.kind == super::vfs::NodeKind::Directory => {}
+            Ok(metadata) if metadata.kind == super::vfs::NodeKind::Symlink => {
+                return Err(FinalizationViolation::DanglingSymlink {
+                    path: artifact.clone(),
+                });
+            }
+            Ok(_) => {
+                return Err(FinalizationViolation::CommittedArtifactNotRegular {
+                    path: artifact.clone(),
+                });
+            }
+            Err(error) if is_not_found(&error) => {
+                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                    path: artifact.clone(),
+                });
+            }
+            Err(error) => return Err(map_storage_violation(error)),
+        }
+    } else {
+        let metadata = match crashed.symlink_metadata(artifact) {
+            Ok(metadata) => metadata,
+            Err(error) if is_not_found(&error) => {
+                return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                    path: artifact.clone(),
+                });
+            }
+            Err(error) => return Err(map_storage_violation(error)),
+        };
+        if metadata.kind == super::vfs::NodeKind::Symlink {
+            return Err(FinalizationViolation::DanglingSymlink {
+                path: artifact.clone(),
+            });
+        }
+        if metadata.kind != super::vfs::NodeKind::File {
+            return Err(FinalizationViolation::CommittedArtifactNotRegular {
+                path: artifact.clone(),
+            });
+        }
+        let followed = crashed.metadata(artifact).map_err(map_storage_violation)?;
+        if followed.durable_bytes != followed.size_bytes {
+            return Err(FinalizationViolation::CommittedArtifactNotDurable {
+                path: artifact.clone(),
+                size_bytes: followed.size_bytes,
+                durable_bytes: followed.durable_bytes,
+            });
+        }
+        let live_bytes = vfs.file_bytes(artifact).map_err(map_storage_violation)?;
+        let crashed_bytes = crashed.file_bytes(artifact).map_err(map_storage_violation)?;
+        if live_bytes != crashed_bytes {
+            return Err(FinalizationViolation::CommittedArtifactNotDurablyReachable {
+                path: artifact.clone(),
+            });
+        }
+    }
+    if let Some(marker) = &expectation.marker {
+        match crashed.symlink_metadata(marker) {
+            Ok(metadata) if metadata.kind == super::vfs::NodeKind::Symlink => {
+                return Err(FinalizationViolation::DanglingSymlink {
+                    path: marker.clone(),
+                });
+            }
+            Ok(_) => {
+                return Err(FinalizationViolation::MarkerStillPresent {
+                    path: marker.clone(),
+                });
+            }
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => return Err(map_storage_violation(error)),
+        }
+    }
+    if let Some(recovery) = &expectation.recovery {
+        match crashed.symlink_metadata(recovery) {
+            Ok(metadata) if metadata.kind == super::vfs::NodeKind::Symlink => {
+                return Err(FinalizationViolation::DanglingSymlink {
+                    path: recovery.clone(),
+                });
+            }
+            Ok(_) => {
+                return Err(FinalizationViolation::RecoveryStillPresent {
+                    path: recovery.clone(),
+                });
+            }
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => return Err(map_storage_violation(error)),
+        }
+    }
+    if let Some(staging) = &expectation.staging {
+        match crashed.symlink_metadata(staging) {
+            Ok(metadata) if metadata.kind == super::vfs::NodeKind::Symlink => {
+                return Err(FinalizationViolation::DanglingSymlink {
+                    path: staging.clone(),
+                });
+            }
+            Ok(_) => {
+                return Err(FinalizationViolation::StagingStillPresent {
+                    path: staging.clone(),
+                });
+            }
+            Err(error) if is_not_found(&error) => {}
+            Err(error) => return Err(map_storage_violation(error)),
+        }
+    }
+    Ok(())
 }
 
 fn map_storage_violation(error: StorageError) -> FinalizationViolation {

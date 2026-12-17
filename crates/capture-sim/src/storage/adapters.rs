@@ -361,6 +361,19 @@ impl RawEvt3Recording {
         height: u32,
     ) -> Result<Self, FinalizationError> {
         let raw_path = raw_evidence_path(recording_path)?;
+        let header = encode_raw_header(
+            created_unix_ns,
+            raw_session_id(&raw_path, created_unix_ns),
+            width,
+            height,
+        )
+        .map_err(|violation| {
+            violation_error(
+                FinalizationStage::ReserveDestination,
+                violation,
+                &raw_path,
+            )
+        })?;
         let handle = vfs.create_new_file(&raw_path).map_err(|error| {
             destination_error(
                 FinalizationStage::ReserveDestination,
@@ -369,12 +382,6 @@ impl RawEvt3Recording {
                 None,
             )
         })?;
-        let header = encode_raw_header(
-            created_unix_ns,
-            raw_session_id(&raw_path, created_unix_ns),
-            width,
-            height,
-        );
         let startup_result = {
             let mut sink = VirtualEvidenceSink::new(vfs, handle);
             match sink.write_record(&header) {
@@ -652,6 +659,14 @@ impl RawEvt3Recording {
                     }
                     Ok(()) => match close_error {
                         None => {
+                            let parent = parent_directory(&self.path);
+                            if let Err(storage_error) = vfs.sync_dir(&parent) {
+                                return Err(FinalizationError::storage(
+                                    FinalizationStage::SyncDirectory,
+                                    storage_error,
+                                )
+                                .with_destination(&self.path));
+                            }
                             let receipt = RawEvidenceReceipt {
                                 path: self.path.clone(),
                                 marker,
@@ -1240,6 +1255,11 @@ impl RrdArtifactWriter {
                 } else {
                     Ok(())
                 };
+                let sync_result = if write_result.is_ok() && flush_result.is_ok() {
+                    vfs.sync_file(handle)
+                } else {
+                    Ok(())
+                };
                 let close_error = vfs.close(handle).err();
                 let mut error = if let Err(storage_error) = write_result {
                     Some(
@@ -1249,6 +1269,11 @@ impl RrdArtifactWriter {
                 } else if let Err(storage_error) = flush_result {
                     Some(
                         FinalizationError::storage(FinalizationStage::FlushArtifact, storage_error)
+                            .with_destination(&self.path),
+                    )
+                } else if let Err(storage_error) = sync_result {
+                    Some(
+                        FinalizationError::storage(FinalizationStage::SyncArtifact, storage_error)
                             .with_destination(&self.path),
                     )
                 } else {
@@ -1263,6 +1288,14 @@ impl RrdArtifactWriter {
                 if let Some(storage_error) = close_error {
                     return Err(FinalizationError::storage(
                         FinalizationStage::CloseArtifact,
+                        storage_error,
+                    )
+                    .with_destination(&self.path));
+                }
+                let parent = parent_directory(&self.path);
+                if let Err(storage_error) = vfs.sync_dir(&parent) {
+                    return Err(FinalizationError::storage(
+                        FinalizationStage::SyncDirectory,
                         storage_error,
                     )
                     .with_destination(&self.path));
@@ -1570,6 +1603,14 @@ impl PiezoSpoolWriter {
                 if let Some(storage_error) = close_error {
                     return Err(FinalizationError::storage(
                         FinalizationStage::CloseArtifact,
+                        storage_error,
+                    )
+                    .with_destination(&self.path));
+                }
+                let parent = parent_directory(&self.path);
+                if let Err(storage_error) = vfs.sync_dir(&parent) {
+                    return Err(FinalizationError::storage(
+                        FinalizationStage::SyncDirectory,
                         storage_error,
                     )
                     .with_destination(&self.path));
@@ -2281,6 +2322,14 @@ pub fn export_clip(
                 .with_destination(output)
                 .with_retained(temporary),
         );
+    }
+    if let Err(storage_error) = vfs.sync_dir(&parent) {
+        let mut error =
+            FinalizationError::storage(FinalizationStage::SyncDirectory, storage_error)
+                .with_destination(output)
+                .with_retained(temporary);
+        error.publication_incomplete = true;
+        return Err(error);
     }
     Ok(ClipExportReceipt {
         input: input.clone(),

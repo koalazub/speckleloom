@@ -1,7 +1,17 @@
 use crate::digest::{OutputHash, sha256};
 
 use super::finalization::ArtifactViolation;
+use native_raw_evt3::{
+    CompletionMarker, RawEvt3Spec, SensorGeometry, SourceIdentity, SourceKind, SourceModel,
+    encode_evidence_block_record, encode_evidence_completion_record, encode_evidence_preamble,
+};
+use native_stream_types::{
+    PiezoBatch as ProductionPiezoBatch, PiezoSample as ProductionPiezoSample,
+    decode_piezo_batch, encode_piezo_batch as encode_production_piezo_batch,
+};
 
+pub const RAW_SOURCE_NAME: &str = "EVK4";
+pub const RAW_SOURCE_SERIAL: &str = "simulated-evt3";
 pub const RAW_FILE_MAGIC: [u8; 8] = *b"PCAPEV3E";
 pub const RAW_FILE_HEADER_BYTES: usize = 64;
 pub const RAW_RECORD_HEADER_BYTES: usize = 16;
@@ -17,10 +27,7 @@ pub const RAW_BLOCK_MAGIC: [u8; 4] = *b"EVB1";
 pub const RAW_COMPLETION_MAGIC: [u8; 4] = *b"EVC1";
 pub const RAW_RECORD_TRAILER_MAGIC: [u8; 4] = *b"ENDR";
 pub const RAW_COMPLETION_MARKER: [u8; 8] = *b"PCAPDONE";
-const RAW_RECORD_KIND_BLOCK: u16 = 1;
 const RAW_RECORD_KIND_COMPLETION: u16 = 2;
-const RAW_CONTAINER_VERSION: u16 = 2;
-const RAW_EVT3_ENCODING: u16 = 1;
 
 pub const MCAP_MAGIC: [u8; 8] = [0x89, b'M', b'C', b'A', b'P', b'0', b'\r', b'\n'];
 pub const MCAP_HEADER_TAG: &[u8] = b"PCAPMCAP1";
@@ -102,18 +109,18 @@ pub fn encode_raw_header(
     session_id: [u8; 16],
     width: u32,
     height: u32,
-) -> Vec<u8> {
-    let mut fixed = [0_u8; RAW_FILE_HEADER_BYTES];
-    fixed[0..8].copy_from_slice(&RAW_FILE_MAGIC);
-    fixed[8..10].copy_from_slice(&RAW_CONTAINER_VERSION.to_le_bytes());
-    fixed[10..12].copy_from_slice(&RAW_EVT3_ENCODING.to_le_bytes());
-    fixed[16..20].copy_from_slice(&width.to_le_bytes());
-    fixed[20..24].copy_from_slice(&height.to_le_bytes());
-    fixed[28..36].copy_from_slice(&created_unix_ns.to_le_bytes());
-    fixed[36..52].copy_from_slice(&session_id);
-    let header_crc = crc32(&fixed[..60]);
-    fixed[60..64].copy_from_slice(&header_crc.to_le_bytes());
-    fixed.to_vec()
+) -> Result<Vec<u8>, ArtifactViolation> {
+    let source = SourceIdentity::new(
+        SourceKind::Camera,
+        SourceModel::PropheseeEvk4,
+        RAW_SOURCE_NAME,
+        RAW_SOURCE_SERIAL,
+    )
+    .map_err(|_| ArtifactViolation::RawHeaderInvalid)?;
+    let geometry =
+        SensorGeometry::new(width, height).map_err(|_| ArtifactViolation::RawHeaderInvalid)?;
+    let spec = RawEvt3Spec::new(source, geometry, created_unix_ns, session_id);
+    encode_evidence_preamble(&spec).map_err(|_| ArtifactViolation::RawHeaderInvalid)
 }
 
 pub fn encode_raw_block_record(
@@ -136,30 +143,12 @@ pub fn encode_raw_block_record(
             limit: RAW_MAX_BLOCK_PAYLOAD_BYTES,
         });
     }
-    let Some(body_length) = u32::try_from(RAW_BLOCK_BODY_BYTES.saturating_add(payload.len())).ok()
-    else {
-        return Err(ArtifactViolation::RawBlockTooLarge {
-            length_bytes: payload.len(),
-            limit: RAW_MAX_BLOCK_PAYLOAD_BYTES,
-        });
-    };
-    let mut record = Vec::with_capacity(RAW_BLOCK_OVERHEAD_BYTES.saturating_add(payload.len()));
-    record.extend_from_slice(&RAW_BLOCK_MAGIC);
-    record.extend_from_slice(&RAW_RECORD_KIND_BLOCK.to_le_bytes());
-    record.extend_from_slice(&0_u16.to_le_bytes());
-    record.extend_from_slice(&body_length.to_le_bytes());
-    record.extend_from_slice(&0_u32.to_le_bytes());
-    let body_start = record.len();
-    record.extend_from_slice(&sequence.to_le_bytes());
-    record.extend_from_slice(&receipt_unix_ns.to_le_bytes());
-    record.extend_from_slice(&receipt_monotonic_ns.to_le_bytes());
-    record.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    record.extend_from_slice(&0_u32.to_le_bytes());
-    record.extend_from_slice(payload);
-    let body_crc = crc32(&record[body_start..]);
-    record[12..16].copy_from_slice(&body_crc.to_le_bytes());
-    record.extend_from_slice(&RAW_RECORD_TRAILER_MAGIC);
-    Ok(record)
+    Ok(encode_evidence_block_record(
+        sequence,
+        receipt_unix_ns,
+        receipt_monotonic_ns,
+        payload,
+    ))
 }
 
 pub fn encode_raw_completion_record(
@@ -168,23 +157,12 @@ pub fn encode_raw_completion_record(
     completed_unix_ns: u64,
     payload_crc32: u32,
 ) -> Vec<u8> {
-    let mut record = Vec::with_capacity(RAW_COMPLETION_RECORD_BYTES);
-    record.extend_from_slice(&RAW_COMPLETION_MAGIC);
-    record.extend_from_slice(&RAW_RECORD_KIND_COMPLETION.to_le_bytes());
-    record.extend_from_slice(&0_u16.to_le_bytes());
-    record.extend_from_slice(&(RAW_COMPLETION_BODY_BYTES as u32).to_le_bytes());
-    record.extend_from_slice(&0_u32.to_le_bytes());
-    let body_start = record.len();
-    record.extend_from_slice(&block_count.to_le_bytes());
-    record.extend_from_slice(&payload_bytes.to_le_bytes());
-    record.extend_from_slice(&completed_unix_ns.to_le_bytes());
-    record.extend_from_slice(&payload_crc32.to_le_bytes());
-    record.extend_from_slice(&0_u32.to_le_bytes());
-    record.extend_from_slice(&RAW_COMPLETION_MARKER);
-    let body_crc = crc32(&record[body_start..]);
-    record[12..16].copy_from_slice(&body_crc.to_le_bytes());
-    record.extend_from_slice(&RAW_RECORD_TRAILER_MAGIC);
-    record
+    encode_evidence_completion_record(CompletionMarker {
+        block_count,
+        payload_bytes,
+        payload_crc32,
+        completed_unix_ns,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,78 +474,37 @@ pub struct PiezoSample {
 }
 
 pub fn encode_piezo_batch(samples: &[PiezoSample]) -> Result<Vec<u8>, ArtifactViolation> {
-    let Some(count) = u32::try_from(samples.len()).ok() else {
-        return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-    };
-    let mut previous: Option<PiezoSample> = None;
-    for sample in samples {
-        if let Some(prior) = previous
-            && (sample.device_us < prior.device_us || sample.host_mono_ns < prior.host_mono_ns)
-        {
-            return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-        }
-        previous = Some(*sample);
-    }
-    let first_device_us = samples.first().map_or(0, |sample| sample.device_us);
-    let first_host_mono_ns = samples.first().map_or(0, |sample| sample.host_mono_ns);
     let total = PIEZO_HEADER_BYTES.saturating_add(samples.len().saturating_mul(PIEZO_RECORD_BYTES));
     if total > PIEZO_MAX_RECORD_BYTES {
         return Err(ArtifactViolation::PiezoSpoolRecordTooLarge {
-            length_bytes: total as u32,
+            length_bytes: u32::try_from(total).unwrap_or(u32::MAX),
             limit: PIEZO_MAX_RECORD_BYTES,
         });
     }
-    let mut payload = Vec::with_capacity(total);
-    payload.extend_from_slice(b"PZO1");
-    payload.extend_from_slice(&count.to_le_bytes());
-    payload.extend_from_slice(&first_device_us.to_le_bytes());
-    payload.extend_from_slice(&first_host_mono_ns.to_le_bytes());
-    for sample in samples {
-        let Some(dt_us) = u32::try_from(sample.device_us - first_device_us).ok() else {
-            return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-        };
-        let Some(host_dt_us) =
-            u32::try_from((sample.host_mono_ns - first_host_mono_ns) / 1_000).ok()
-        else {
-            return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-        };
-        payload.extend_from_slice(&dt_us.to_le_bytes());
-        payload.extend_from_slice(&sample.raw.to_le_bytes());
-        payload.extend_from_slice(&0_u16.to_le_bytes());
-        payload.extend_from_slice(&host_dt_us.to_le_bytes());
-    }
-    Ok(payload)
+    let batch = ProductionPiezoBatch {
+        samples: samples
+            .iter()
+            .map(|sample| ProductionPiezoSample {
+                device_us: sample.device_us,
+                raw: sample.raw,
+                host_mono_ns: sample.host_mono_ns,
+            })
+            .collect(),
+    };
+    encode_production_piezo_batch(&batch)
+        .map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)
 }
 
 pub fn validate_piezo_payload(payload: &[u8]) -> Result<u64, ArtifactViolation> {
-    if payload.len() < PIEZO_HEADER_BYTES {
-        return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
+    if payload.len() > PIEZO_MAX_RECORD_BYTES {
+        return Err(ArtifactViolation::PiezoSpoolRecordTooLarge {
+            length_bytes: u32::try_from(payload.len()).unwrap_or(u32::MAX),
+            limit: PIEZO_MAX_RECORD_BYTES,
+        });
     }
-    if &payload[..4] != b"PZO1" {
-        return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-    }
-    let count = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let Some(count_usize) = usize::try_from(count).ok() else {
-        return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-    };
-    let expected = PIEZO_HEADER_BYTES
-        .checked_add(
-            count_usize
-                .checked_mul(PIEZO_RECORD_BYTES)
-                .ok_or(ArtifactViolation::PiezoSpoolPayloadInvalid)?,
-        )
-        .ok_or(ArtifactViolation::PiezoSpoolPayloadInvalid)?;
-    if expected != payload.len() {
-        return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-    }
-    for index in 0..count as usize {
-        let offset = PIEZO_HEADER_BYTES + index * PIEZO_RECORD_BYTES;
-        let reserved = u16::from_le_bytes([payload[offset + 6], payload[offset + 7]]);
-        if reserved != 0 {
-            return Err(ArtifactViolation::PiezoSpoolPayloadInvalid);
-        }
-    }
-    Ok(u64::from(count))
+    let batch = decode_piezo_batch(payload)
+        .map_err(|_| ArtifactViolation::PiezoSpoolPayloadInvalid)?;
+    Ok(batch.samples.len() as u64)
 }
 
 pub fn validate_settings_bytes(bytes: &[u8]) -> Result<(), ArtifactViolation> {
