@@ -74,11 +74,11 @@ impl ControlDeliveryFailure {
     }
 }
 
-pub use app_service_core::{NoticeSeverity, NoticeTopic};
 use app_service_core::{
     CommandSequence, ContextChange, FrozenRecordingContext, InvalidationCause, Notice, NoticeCode,
     SessionGeneration as CoreSessionGeneration,
 };
+pub use app_service_core::{NoticeSeverity, NoticeTopic};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandProblem {
@@ -228,7 +228,11 @@ impl PreviewCommand {
         }
     }
 
-    fn request(self, paused: bool, sequence: CommandSequence) -> Result<Self, CommandTransitionError> {
+    fn request(
+        self,
+        paused: bool,
+        sequence: CommandSequence,
+    ) -> Result<Self, CommandTransitionError> {
         if self.pending() {
             return Err(CommandTransitionError::AlreadyPending);
         }
@@ -943,10 +947,7 @@ impl SessionCore {
         self.frozen_recording_context = None;
     }
 
-    fn invalidate_recording_context(
-        &mut self,
-        change: ContextChange,
-    ) -> Option<InvalidationCause> {
+    fn invalidate_recording_context(&mut self, change: ContextChange) -> Option<InvalidationCause> {
         let frozen = self.frozen_recording_context?;
         let cause = frozen.drift(change)?;
         self.frozen_recording_context = None;
@@ -1147,10 +1148,7 @@ impl WorkerSession {
 
     fn recording_context_tracked(&self) -> bool {
         self.recording().is_some_and(|recording| {
-            recording.pending()
-                || recording
-                    .report()
-                    .is_some_and(RecordingReport::active)
+            recording.pending() || recording.report().is_some_and(RecordingReport::active)
         })
     }
 
@@ -1280,11 +1278,13 @@ impl CommandState {
                 topic: critical.topic,
                 message: critical.message.clone(),
             }),
-            CommandStatus::Notice(notice) if notice.severity().is_problem() => Some(CommandProblem {
-                severity: notice.severity(),
-                topic: notice.notice.topic,
-                message: notice.alert().to_owned(),
-            }),
+            CommandStatus::Notice(notice) if notice.severity().is_problem() => {
+                Some(CommandProblem {
+                    severity: notice.severity(),
+                    topic: notice.notice.topic,
+                    message: notice.alert().to_owned(),
+                })
+            }
             CommandStatus::Notice(_) => None,
         }
     }
@@ -1359,7 +1359,9 @@ impl CommandState {
     }
 
     fn session_is_running(&self) -> bool {
-        self.session.phase().is_some_and(SessionLifecycle::is_running)
+        self.session
+            .phase()
+            .is_some_and(SessionLifecycle::is_running)
     }
 
     pub fn preview_action_available(&self) -> bool {
@@ -2950,10 +2952,7 @@ mod tests {
             .expect("attached core")
             .frozen_recording_context
             .expect("frozen start context");
-        assert_eq!(
-            frozen.session_generation(),
-            CoreSessionGeneration::new(71)
-        );
+        assert_eq!(frozen.session_generation(), CoreSessionGeneration::new(71));
         assert_eq!(frozen.calibration_revision(), 1);
         assert_eq!(frozen.settings_revision(), 1);
         assert_eq!(frozen.destination_revision(), 1);
@@ -2970,8 +2969,7 @@ mod tests {
             Some(InvalidationCause::SettingsChanged)
         );
         let mut recording = snapshot(71, RecordingPhase::Recording, false);
-        recording.diagnostics.as_mut().unwrap().recording.path =
-            Some("/scratch/trial.mcap".into());
+        recording.diagnostics.as_mut().unwrap().recording.path = Some("/scratch/trial.mcap".into());
         state.reconcile(&recording);
         assert!(!state.recording_pending());
         assert_eq!(

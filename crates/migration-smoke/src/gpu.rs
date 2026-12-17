@@ -42,7 +42,10 @@ impl fmt::Display for SmokeFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingEffectSlot => {
-                write!(formatter, "headless runtime did not lay out the effect slot")
+                write!(
+                    formatter,
+                    "headless runtime did not lay out the effect slot"
+                )
             }
         }
     }

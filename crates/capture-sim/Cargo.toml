@@ -15,6 +15,7 @@ path = "src/bin/capture_sim.rs"
 app-service-core = { workspace = true }
 capture-protocol = { workspace = true }
 event-filters = { workspace = true }
+native-acquisition = { workspace = true }
 native-replay = { workspace = true }
 native-stream-types = { workspace = true }
 supervisor-core = { workspace = true }

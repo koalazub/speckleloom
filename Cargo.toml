@@ -42,7 +42,6 @@ native-raw-evt3 = { path = "crates/native-raw-evt3" }
 native-recording = { path = "crates/native-recording" }
 native-replay = { path = "crates/native-replay" }
 native-stream-types = { path = "crates/native-stream-types" }
-migration-smoke = { path = "crates/migration-smoke" }
 prophesee-events = { path = "crates/prophesee-events" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "adbf9107d950adb48d37ef40153ec8e918a2b6fa" }
 rune-gpu = { git = "https://github.com/anomalyco/rune", rev = "adbf9107d950adb48d37ef40153ec8e918a2b6fa" }

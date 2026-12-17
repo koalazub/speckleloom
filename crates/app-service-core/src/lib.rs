@@ -34,7 +34,7 @@ pub use service::{
     ServiceStateView,
 };
 pub use settings::{
-    DEFAULT_ACCUMULATION_MS, KeyModifiers, MAX_ACCUMULATION_MS, MIN_ACCUMULATION_MS,
+    DEFAULT_ACCUMULATION_MS, DefaultSource, KeyModifiers, MAX_ACCUMULATION_MS, MIN_ACCUMULATION_MS,
     PLAYBACK_ACTIONS, PlaybackAction, PlaybackShortcuts, Settings, SettingsCommand, SettingsError,
     SettingsIssue, SettingsLoadOutcome, SettingsPolicy, SettingsSaveError, SettingsStorage,
     SettingsStorageError, ShortcutError, ShortcutKey, ThemeMode, WindowSize, binding_label,

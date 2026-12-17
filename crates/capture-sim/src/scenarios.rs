@@ -3,10 +3,13 @@ use std::fmt::Write as _;
 
 use crate::clock::SimDuration;
 use crate::kernel::{ActorId, MessageId, WakeId, WakeReason};
-use crate::plan::ScenarioId;
+use crate::plan::{FaultSpec, FaultTarget, ScenarioId};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
 use crate::runner::{MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationError, SimulationEvent};
-use crate::trace::{RequestRejection, ResponseRejection, TraceEventKind};
+use crate::supervisor::{
+    SupervisorFault, SupervisorReport, SupervisorSpec, run_supervisor_simulation,
+};
+use crate::trace::{RequestRejection, ResponseRejection, SupervisorTraceEvent, TraceEventKind};
 
 const CLIENT: ActorId = ActorId::new(1);
 const SERVER: ActorId = ActorId::new(2);
@@ -38,6 +41,10 @@ pub fn create_simulation(scenario: ScenarioId, seed: SimSeed) -> Box<dyn Simulat
         ScenarioId::ProtocolPipeline => Box::new(ProtocolPipelineSimulation::new(seed)),
         ScenarioId::AppService => Box::new(crate::service::ServiceSimulation::new(seed)),
         ScenarioId::ReplayWorker => Box::new(crate::replay::ReplaySimulation::new(seed)),
+        ScenarioId::AcquisitionRecording => {
+            Box::new(crate::acquisition::AcquisitionSimulation::new(seed))
+        }
+        ScenarioId::SupervisorProcess => Box::new(SupervisorProcessSimulation::new(seed)),
     }
 }
 
@@ -417,6 +424,265 @@ impl Simulation for ProtocolPipelineSimulation {
             "server_rejections={}",
             self.server.rejected_requests
         );
+        let bytes = output.into_bytes();
+        if bytes.len() > MAX_RUN_OUTPUT_BYTES {
+            return Err(SimulationError::OutputTooLarge {
+                bytes: bytes.len(),
+                limit: MAX_RUN_OUTPUT_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+}
+
+const SUPERVISOR_SCENARIO_ACTOR: ActorId = ActorId::new(601);
+const SUPERVISOR_FIRST_WAKE_NS: u64 = 50;
+const SUPERVISOR_FINAL_WAKE_MIN_NS: u64 = 1_000;
+
+pub(crate) struct SupervisorProcessSimulation {
+    seed: SimSeed,
+    report: Option<SupervisorReport>,
+    first_wake: Option<WakeId>,
+    final_wake: Option<WakeId>,
+    faults_applied: u64,
+    complete: bool,
+}
+
+impl SupervisorProcessSimulation {
+    pub(crate) fn new(seed: SimSeed) -> Self {
+        Self {
+            seed,
+            report: None,
+            first_wake: None,
+            final_wake: None,
+            faults_applied: 0,
+            complete: false,
+        }
+    }
+
+    fn emit_report(
+        context: &mut ScenarioContext<'_>,
+        report: &SupervisorReport,
+    ) -> Result<(), SimulationError> {
+        let delivered = report
+            .commands
+            .iter()
+            .filter(|command| matches!(command.result, Some(Ok(()))))
+            .count() as u64;
+        let failed = report
+            .commands
+            .iter()
+            .filter(|command| matches!(command.result, Some(Err(_))))
+            .count() as u64;
+        let events = [
+            SupervisorTraceEvent::Spec {
+                seed: report.seed.value(),
+                fault: report.fault,
+            },
+            SupervisorTraceEvent::Outcome {
+                outcome: report.outcome,
+                steps: report.steps,
+                virtual_time_ns: report.virtual_time_ns,
+            },
+            SupervisorTraceEvent::Commands {
+                count: report.commands.len() as u64,
+                delivered,
+                failed,
+            },
+            SupervisorTraceEvent::Cleanup {
+                stages: report.cleanup_stages.len() as u64,
+                effects: report.cleanup_effects.len() as u64,
+                escalations: report.cleanup_escalations,
+                poisoned: report.poisoned,
+            },
+            SupervisorTraceEvent::Process {
+                reaped: report.process_reaped as u64,
+            },
+            SupervisorTraceEvent::Protocol {
+                failures: report.protocol_failures,
+                stale_rejections: report.stale_rejections,
+                duplicate_rejections: report.duplicate_rejections,
+                session_errors: report.session_errors.len() as u64,
+            },
+            SupervisorTraceEvent::Wakes {
+                signals: report.wake_signals,
+                takes: report.wake_takes,
+                notifications: report.notifications,
+            },
+            SupervisorTraceEvent::Output {
+                stdout_peak_bytes: report.stdout_peak_bytes as u64,
+                stdout_rejected_bytes: report.stdout_rejected_bytes,
+                stderr_bytes: report.stderr_bytes as u64,
+                stderr_dropped: report.stderr_dropped,
+            },
+            SupervisorTraceEvent::SlowConsumer {
+                latched: report.slow_consumer_latched,
+            },
+            SupervisorTraceEvent::SessionErrors {
+                count: report.session_errors.len() as u64,
+            },
+            SupervisorTraceEvent::Verified { verified: true },
+        ];
+        for event in events {
+            context.record_event(TraceEventKind::Supervisor {
+                actor: SUPERVISOR_SCENARIO_ACTOR,
+                event,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Simulation for SupervisorProcessSimulation {
+    fn start(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
+        let fault = match context.take_fault(FaultTarget::Supervisor)? {
+            Some(FaultSpec::Supervisor { fault }) => {
+                self.faults_applied = self.faults_applied.saturating_add(1);
+                fault
+            }
+            Some(_) => return Err(SimulationError::InvalidFault { index: 0 }),
+            None => SupervisorFault::Baseline,
+        };
+        let spec = SupervisorSpec::new(self.seed.value(), fault);
+        let report =
+            run_supervisor_simulation(&spec).map_err(|_| SimulationError::Invariant { code: 1 })?;
+        Self::emit_report(context, &report)?;
+        let first_at =
+            context.wake_at_after(SimDuration::from_nanoseconds(SUPERVISOR_FIRST_WAKE_NS))?;
+        let first_wake = context.schedule_wake(
+            SUPERVISOR_SCENARIO_ACTOR,
+            first_at,
+            WakeReason::SupervisorStep,
+        )?;
+        let final_delay = report.virtual_time_ns.max(SUPERVISOR_FINAL_WAKE_MIN_NS);
+        let final_at = context.wake_at_after(SimDuration::from_nanoseconds(final_delay))?;
+        let final_wake = context.schedule_wake(
+            SUPERVISOR_SCENARIO_ACTOR,
+            final_at,
+            WakeReason::SupervisorDeadline,
+        )?;
+        self.first_wake = Some(first_wake);
+        self.final_wake = Some(final_wake);
+        self.report = Some(report);
+        Ok(())
+    }
+
+    fn handle(
+        &mut self,
+        event: SimulationEvent,
+        _context: &mut ScenarioContext<'_>,
+    ) -> Result<(), SimulationError> {
+        match event {
+            SimulationEvent::Wake {
+                wake_id,
+                actor,
+                reason,
+                ..
+            } => {
+                if actor != SUPERVISOR_SCENARIO_ACTOR {
+                    return Err(SimulationError::UnexpectedWake { actor, reason });
+                }
+                match reason {
+                    WakeReason::SupervisorStep if self.first_wake == Some(wake_id) => {
+                        self.first_wake = None;
+                        Ok(())
+                    }
+                    WakeReason::SupervisorDeadline if self.final_wake == Some(wake_id) => {
+                        self.final_wake = None;
+                        self.complete = true;
+                        Ok(())
+                    }
+                    _ => Err(SimulationError::UnexpectedWake { actor, reason }),
+                }
+            }
+            SimulationEvent::Message { message_id, to, .. } => {
+                Err(SimulationError::UnexpectedMessage {
+                    actor: to,
+                    message_id,
+                })
+            }
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn canonical_output(&self) -> Result<Vec<u8>, SimulationError> {
+        let Some(report) = self.report.as_ref() else {
+            return Err(SimulationError::Invariant { code: 2 });
+        };
+        let mut output = String::new();
+        let _ = writeln!(output, "capture-sim-output 1");
+        let _ = writeln!(output, "scenario=supervisor_process");
+        let _ = writeln!(output, "seed={}", report.seed.value());
+        let _ = writeln!(output, "fault={}", report.fault.name());
+        let _ = writeln!(output, "faults_applied={}", self.faults_applied);
+        let _ = writeln!(output, "outcome={}", report.outcome.name());
+        let _ = writeln!(output, "report_steps={}", report.steps);
+        let _ = writeln!(output, "virtual_time_ns={}", report.virtual_time_ns);
+        let _ = writeln!(output, "protocol_failures={}", report.protocol_failures);
+        let _ = writeln!(output, "stale_rejections={}", report.stale_rejections);
+        let _ = writeln!(
+            output,
+            "duplicate_rejections={}",
+            report.duplicate_rejections
+        );
+        let _ = writeln!(output, "wake_signals={}", report.wake_signals);
+        let _ = writeln!(output, "wake_takes={}", report.wake_takes);
+        let _ = writeln!(output, "notifications={}", report.notifications);
+        let _ = writeln!(output, "stdout_peak_bytes={}", report.stdout_peak_bytes);
+        let _ = writeln!(
+            output,
+            "stdout_rejected_bytes={}",
+            report.stdout_rejected_bytes
+        );
+        let _ = writeln!(output, "stderr_bytes={}", report.stderr_bytes);
+        let _ = writeln!(output, "stderr_dropped={}", report.stderr_dropped);
+        let _ = writeln!(output, "process_reaped={}", report.process_reaped);
+        let _ = writeln!(output, "poisoned={}", report.poisoned);
+        let _ = writeln!(
+            output,
+            "slow_consumer_latched={}",
+            report.slow_consumer_latched
+        );
+        let _ = writeln!(output, "cleanup_escalations={}", report.cleanup_escalations);
+        let stages = report
+            .cleanup_stages
+            .iter()
+            .map(|stage| stage.label())
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = writeln!(output, "cleanup_stages={stages}");
+        let _ = writeln!(
+            output,
+            "cleanup_effects={}",
+            report.cleanup_effects.join(",")
+        );
+        let _ = writeln!(output, "commands={}", report.commands.len());
+        for command in &report.commands {
+            let label = match command.result {
+                Some(Ok(())) => "ok",
+                Some(Err(error)) => error.name(),
+                None => "unresolved",
+            };
+            let _ = writeln!(
+                output,
+                "command sequence={} kind={} result={label}",
+                command.sequence,
+                command.kind.label()
+            );
+        }
+        let _ = writeln!(output, "session_errors={}", report.session_errors.len());
+        for error in &report.session_errors {
+            let _ = writeln!(output, "session_error={error}");
+        }
+        let _ = writeln!(output, "report_trace_hash={}", report.trace_hash);
+        let _ = writeln!(output, "report_output_hash={}", report.output_hash);
+        let _ = writeln!(output, "report_trace_entries={}", report.trace.len());
+        for entry in &report.trace {
+            let _ = writeln!(output, "report_trace={entry}");
+        }
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
             return Err(SimulationError::OutputTooLarge {

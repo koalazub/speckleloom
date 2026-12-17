@@ -13,9 +13,13 @@ struct State {
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(true);
-    let label = text(if s.on { "Rune smoke on" } else { "Rune smoke off" })
-        .font(type_::TITLE)
-        .color(t.text);
+    let label = text(if s.on {
+        "Rune smoke on"
+    } else {
+        "Rune smoke off"
+    })
+    .font(type_::TITLE)
+    .color(t.text);
     let knob = el()
         .key("knob")
         .size(18.0, 18.0)
@@ -30,7 +34,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
         .focusable(true)
         .size(38.0, 22.0)
         .radius(11.0)
-        .fill(if s.on { tok::accent(0, true) } else { t.control_off })
+        .fill(if s.on {
+            tok::accent(0, true)
+        } else {
+            t.control_off
+        })
         .motion(motion::SNAPPY)
         .on_press(|s: &mut State| s.on = !s.on)
         .child(knob);

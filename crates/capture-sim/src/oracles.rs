@@ -5,8 +5,12 @@ use crate::clock::SimTime;
 use crate::kernel::{ActorId, KernelCounters};
 use crate::plan::{RunLimits, TraceLimits};
 use crate::trace::{
+    AcquisitionChannel, AcquisitionPreviewState, AcquisitionRecordingState, AcquisitionTraceEvent,
     ReplayLifecycleState, ReplayOutputTraceEvent, ReplayTraceEvent, TraceEventKind, TraceMetadata,
     TraceRecord, TraceStats,
+};
+use native_acquisition::{
+    RecordingLifecycle, RecordingOutcome, recording_lifecycle_transition_legal,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +28,7 @@ pub enum OracleId {
     Accounting,
     Bounds,
     Replay,
+    Acquisition,
 }
 
 impl OracleId {
@@ -33,6 +38,7 @@ impl OracleId {
         Self::Accounting,
         Self::Bounds,
         Self::Replay,
+        Self::Acquisition,
     ];
 
     pub const fn code(self) -> u32 {
@@ -42,6 +48,7 @@ impl OracleId {
             Self::Accounting => 3,
             Self::Bounds => 4,
             Self::Replay => 5,
+            Self::Acquisition => 6,
         }
     }
 
@@ -52,6 +59,7 @@ impl OracleId {
             Self::Accounting => "accounting",
             Self::Bounds => "bounds",
             Self::Replay => "replay",
+            Self::Acquisition => "acquisition",
         }
     }
 }
@@ -245,12 +253,85 @@ pub enum ReplayViolation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionViolation {
+    IllegalLifecycle {
+        actor: ActorId,
+        from: AcquisitionRecordingState,
+        to: AcquisitionRecordingState,
+    },
+    IllegalPreviewLifecycle {
+        actor: ActorId,
+        from: AcquisitionPreviewState,
+        to: AcquisitionPreviewState,
+    },
+    LosslessEvents {
+        admitted: u64,
+        finalized: u64,
+    },
+    LosslessTriggers {
+        admitted: u64,
+        finalized: u64,
+    },
+    LosslessPiezo {
+        admitted: u64,
+        finalized: u64,
+    },
+    DerivedEvents {
+        admitted: u64,
+        written: u64,
+    },
+    DerivedTriggers {
+        admitted: u64,
+        written: u64,
+    },
+    DerivedPiezo {
+        admitted: u64,
+        written: u64,
+    },
+    RawBlockLoss {
+        admitted: u64,
+        written: u64,
+    },
+    ChannelIsolation {
+        failed: AcquisitionChannel,
+        damaged: AcquisitionChannel,
+    },
+    ByteBound {
+        channel: AcquisitionChannel,
+        bytes: u64,
+        limit: u64,
+    },
+    CountBound {
+        channel: AcquisitionChannel,
+        count: u64,
+        limit: u64,
+    },
+    PreviewCadence {
+        previous_ns: u64,
+        current_ns: u64,
+        minimum_ns: u64,
+    },
+    FinalizationOrder {
+        detail: &'static str,
+    },
+    FinalizationIncomplete {
+        raw_complete: bool,
+        derived_complete: bool,
+        raw_failed: bool,
+        derived_failed: bool,
+    },
+    MissingFinalization,
+    MissingShutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OracleViolation {
     Protocol(ProtocolViolation),
     Liveness(LivenessViolation),
     Accounting(AccountingViolation),
     Bounds(BoundsViolation),
     Replay(ReplayViolation),
+    Acquisition(AcquisitionViolation),
 }
 
 impl OracleViolation {
@@ -261,6 +342,7 @@ impl OracleViolation {
             Self::Accounting(_) => "accounting",
             Self::Bounds(_) => "bounds",
             Self::Replay(_) => "replay",
+            Self::Acquisition(_) => "acquisition",
         }
     }
 
@@ -339,6 +421,29 @@ impl OracleViolation {
                 }
                 ReplayViolation::OutputAfterFailure { .. } => "replay.output_after_failure",
                 ReplayViolation::CommandLatency { .. } => "replay.command_latency",
+            },
+            Self::Acquisition(violation) => match violation {
+                AcquisitionViolation::IllegalLifecycle { .. } => "acquisition.illegal_lifecycle",
+                AcquisitionViolation::IllegalPreviewLifecycle { .. } => {
+                    "acquisition.illegal_preview_lifecycle"
+                }
+                AcquisitionViolation::LosslessEvents { .. } => "acquisition.lossless_events",
+                AcquisitionViolation::LosslessTriggers { .. } => "acquisition.lossless_triggers",
+                AcquisitionViolation::LosslessPiezo { .. } => "acquisition.lossless_piezo",
+                AcquisitionViolation::DerivedEvents { .. } => "acquisition.derived_events",
+                AcquisitionViolation::DerivedTriggers { .. } => "acquisition.derived_triggers",
+                AcquisitionViolation::DerivedPiezo { .. } => "acquisition.derived_piezo",
+                AcquisitionViolation::RawBlockLoss { .. } => "acquisition.raw_block_loss",
+                AcquisitionViolation::ChannelIsolation { .. } => "acquisition.channel_isolation",
+                AcquisitionViolation::ByteBound { .. } => "acquisition.byte_bound",
+                AcquisitionViolation::CountBound { .. } => "acquisition.count_bound",
+                AcquisitionViolation::PreviewCadence { .. } => "acquisition.preview_cadence",
+                AcquisitionViolation::FinalizationOrder { .. } => "acquisition.finalization_order",
+                AcquisitionViolation::FinalizationIncomplete { .. } => {
+                    "acquisition.finalization_incomplete"
+                }
+                AcquisitionViolation::MissingFinalization => "acquisition.missing_finalization",
+                AcquisitionViolation::MissingShutdown => "acquisition.missing_shutdown",
             },
         }
     }
@@ -630,6 +735,109 @@ impl fmt::Display for OracleViolation {
                     actor.raw()
                 ),
             },
+            Self::Acquisition(violation) => match violation {
+                AcquisitionViolation::IllegalLifecycle { actor, from, to } => write!(
+                    formatter,
+                    "acquisition actor {} recording lifecycle {} -> {}",
+                    actor.raw(),
+                    from.name(),
+                    to.name()
+                ),
+                AcquisitionViolation::IllegalPreviewLifecycle { actor, from, to } => write!(
+                    formatter,
+                    "acquisition actor {} preview lifecycle {} -> {}",
+                    actor.raw(),
+                    from.name(),
+                    to.name()
+                ),
+                AcquisitionViolation::LosslessEvents {
+                    admitted,
+                    finalized,
+                } => write!(
+                    formatter,
+                    "admitted {admitted} events but finalized {finalized}"
+                ),
+                AcquisitionViolation::LosslessTriggers {
+                    admitted,
+                    finalized,
+                } => write!(
+                    formatter,
+                    "admitted {admitted} triggers but finalized {finalized}"
+                ),
+                AcquisitionViolation::LosslessPiezo {
+                    admitted,
+                    finalized,
+                } => write!(
+                    formatter,
+                    "admitted {admitted} piezo samples but finalized {finalized}"
+                ),
+                AcquisitionViolation::DerivedEvents { admitted, written } => write!(
+                    formatter,
+                    "admitted {admitted} events but derived MCAP wrote {written}"
+                ),
+                AcquisitionViolation::DerivedTriggers { admitted, written } => write!(
+                    formatter,
+                    "admitted {admitted} triggers but derived MCAP wrote {written}"
+                ),
+                AcquisitionViolation::DerivedPiezo { admitted, written } => write!(
+                    formatter,
+                    "admitted {admitted} piezo samples but derived MCAP wrote {written}"
+                ),
+                AcquisitionViolation::RawBlockLoss { admitted, written } => write!(
+                    formatter,
+                    "admitted {admitted} raw blocks but wrote {written}"
+                ),
+                AcquisitionViolation::ChannelIsolation { failed, damaged } => write!(
+                    formatter,
+                    "channel {} failed and damaged {}",
+                    failed.name(),
+                    damaged.name()
+                ),
+                AcquisitionViolation::ByteBound {
+                    channel,
+                    bytes,
+                    limit,
+                } => write!(
+                    formatter,
+                    "channel {} retained {bytes} bytes above limit {limit}",
+                    channel.name()
+                ),
+                AcquisitionViolation::CountBound {
+                    channel,
+                    count,
+                    limit,
+                } => write!(
+                    formatter,
+                    "channel {} retained {count} items above limit {limit}",
+                    channel.name()
+                ),
+                AcquisitionViolation::PreviewCadence {
+                    previous_ns,
+                    current_ns,
+                    minimum_ns,
+                } => write!(
+                    formatter,
+                    "preview frame at {current_ns} ns followed {previous_ns} ns within minimum {minimum_ns} ns"
+                ),
+                AcquisitionViolation::FinalizationOrder { detail } => {
+                    write!(formatter, "finalization ordering violated: {detail}")
+                }
+                AcquisitionViolation::FinalizationIncomplete {
+                    raw_complete,
+                    derived_complete,
+                    raw_failed,
+                    derived_failed,
+                } => write!(
+                    formatter,
+                    "finalization incomplete raw_complete={raw_complete} derived_complete={derived_complete} raw_failed={raw_failed} derived_failed={derived_failed}"
+                ),
+                AcquisitionViolation::MissingFinalization => {
+                    formatter.write_str("acquisition scenario completed without finalization")
+                }
+                AcquisitionViolation::MissingShutdown => {
+                    formatter.write_str("acquisition scenario completed without shutdown")
+                }
+            },
         }
     }
 }
@@ -741,6 +949,9 @@ impl OracleRegistry {
         registry
             .oracles
             .insert(OracleId::Replay, Box::new(ReplayOracle::new()));
+        registry
+            .oracles
+            .insert(OracleId::Acquisition, Box::new(AcquisitionOracle::new()));
         registry
     }
 
@@ -938,7 +1149,9 @@ impl Oracle for ProtocolOracle {
             | TraceEventKind::MessageCorrupted { .. }
             | TraceEventKind::OracleFailed { .. }
             | TraceEventKind::Replay { .. }
-            | TraceEventKind::Service { .. } => {}
+            | TraceEventKind::Service { .. }
+            | TraceEventKind::Acquisition { .. }
+            | TraceEventKind::Supervisor { .. } => {}
         }
         Ok(())
     }
@@ -1802,6 +2015,505 @@ impl Oracle for ReplayOracle {
     }
 }
 
+fn acquisition_lifecycle(state: AcquisitionRecordingState) -> RecordingLifecycle {
+    match state {
+        AcquisitionRecordingState::Idle => RecordingLifecycle::Idle,
+        AcquisitionRecordingState::Starting => RecordingLifecycle::Starting,
+        AcquisitionRecordingState::Recording => RecordingLifecycle::Recording,
+        AcquisitionRecordingState::Flushing => RecordingLifecycle::Flushing,
+        AcquisitionRecordingState::Completed => RecordingLifecycle::Completed,
+        AcquisitionRecordingState::Failed => RecordingLifecycle::Failed {
+            outcome: RecordingOutcome::FailedIncomplete,
+        },
+    }
+}
+
+fn acquisition_failure(
+    violation: AcquisitionViolation,
+    context: &OracleContext<'_>,
+) -> OracleFailure {
+    OracleFailure::new(
+        OracleId::Acquisition,
+        OracleViolation::Acquisition(violation),
+        context.now,
+        context.steps,
+    )
+}
+
+#[derive(Debug, Default)]
+struct AcquisitionOracle {
+    recording_lifecycle: Option<AcquisitionRecordingState>,
+    preview_lifecycle: Option<AcquisitionPreviewState>,
+    last_frame_time: Option<SimTime>,
+    admitted_events: u64,
+    admitted_triggers: u64,
+    admitted_piezo: u64,
+    raw_failed: bool,
+    derived_failed: bool,
+    non_raw_failures: BTreeSet<AcquisitionChannel>,
+    isolation_pending: BTreeSet<AcquisitionChannel>,
+    saw_activity: bool,
+    finalized: bool,
+    shutdown: bool,
+}
+
+impl AcquisitionOracle {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn observe_acquisition(
+        &mut self,
+        actor: ActorId,
+        event: AcquisitionTraceEvent,
+        record: &TraceRecord,
+        context: &OracleContext<'_>,
+    ) -> Result<(), OracleFailure> {
+        self.saw_activity = true;
+        if self.shutdown {
+            return Err(acquisition_failure(
+                AcquisitionViolation::FinalizationOrder {
+                    detail: "event after shutdown",
+                },
+                context,
+            ));
+        }
+        match event {
+            AcquisitionTraceEvent::Recording { state, .. } => {
+                if self.finalized
+                    && !matches!(
+                        state,
+                        AcquisitionRecordingState::Completed | AcquisitionRecordingState::Failed
+                    )
+                {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationOrder {
+                            detail: "recording activity after finalize",
+                        },
+                        context,
+                    ));
+                }
+                if let Some(previous) = self.recording_lifecycle
+                    && previous != state
+                    && !recording_lifecycle_transition_legal(
+                        acquisition_lifecycle(previous),
+                        acquisition_lifecycle(state),
+                    )
+                {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::IllegalLifecycle {
+                            actor,
+                            from: previous,
+                            to: state,
+                        },
+                        context,
+                    ));
+                }
+                self.recording_lifecycle = Some(state);
+            }
+            AcquisitionTraceEvent::Batch {
+                events,
+                triggers,
+                outcome,
+                ..
+            } => {
+                if self.finalized
+                    && matches!(
+                        outcome,
+                        crate::trace::AcquisitionBatchOutcome::Accepted { recorded: true, .. }
+                    )
+                {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationOrder {
+                            detail: "batch admitted after finalize",
+                        },
+                        context,
+                    ));
+                }
+                if let crate::trace::AcquisitionBatchOutcome::Accepted { recorded: true, .. } =
+                    outcome
+                {
+                    self.admitted_events = self.admitted_events.saturating_add(events);
+                    self.admitted_triggers = self.admitted_triggers.saturating_add(triggers);
+                    self.isolation_pending.clear();
+                }
+            }
+            AcquisitionTraceEvent::Piezo { samples, outcome } => {
+                if self.finalized
+                    && matches!(
+                        outcome,
+                        crate::trace::AcquisitionPiezoOutcome::RawQueued
+                            | crate::trace::AcquisitionPiezoOutcome::DerivedQueued
+                    )
+                {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationOrder {
+                            detail: "piezo admitted after finalize",
+                        },
+                        context,
+                    ));
+                }
+                if matches!(
+                    outcome,
+                    crate::trace::AcquisitionPiezoOutcome::RawQueued
+                        | crate::trace::AcquisitionPiezoOutcome::DerivedQueued
+                ) {
+                    self.admitted_piezo = self.admitted_piezo.saturating_add(samples);
+                }
+            }
+            AcquisitionTraceEvent::Channel { channel, health } => {
+                if health == crate::trace::AcquisitionChannelHealth::Failed {
+                    match channel {
+                        AcquisitionChannel::RawEvidence => {
+                            self.raw_failed = true;
+                        }
+                        AcquisitionChannel::DerivedMcap => {
+                            self.derived_failed = true;
+                            self.non_raw_failures.insert(channel);
+                            self.isolation_pending.insert(channel);
+                        }
+                        AcquisitionChannel::PiezoSpool => {
+                            self.non_raw_failures.insert(channel);
+                            self.isolation_pending.insert(channel);
+                        }
+                        _ => {
+                            self.non_raw_failures.insert(channel);
+                            self.isolation_pending.insert(channel);
+                        }
+                    }
+                }
+                if channel == AcquisitionChannel::RawEvidence
+                    && health == crate::trace::AcquisitionChannelHealth::Failed
+                    && !self.non_raw_failures.is_empty()
+                {
+                    let failed = *self
+                        .non_raw_failures
+                        .iter()
+                        .next()
+                        .unwrap_or(&AcquisitionChannel::DerivedMcap);
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::ChannelIsolation {
+                            failed,
+                            damaged: AcquisitionChannel::RawEvidence,
+                        },
+                        context,
+                    ));
+                }
+                if (channel == AcquisitionChannel::Rerun || channel == AcquisitionChannel::Preview)
+                    && health == crate::trace::AcquisitionChannelHealth::Failed
+                {
+                    self.non_raw_failures.insert(channel);
+                    self.isolation_pending.insert(channel);
+                }
+            }
+            AcquisitionTraceEvent::Preview {
+                state,
+                interval_ns,
+                immediate,
+                ..
+            } => {
+                if state == AcquisitionPreviewState::Frame {
+                    if self.preview_lifecycle != Some(AcquisitionPreviewState::Live) {
+                        let from = self
+                            .preview_lifecycle
+                            .unwrap_or(AcquisitionPreviewState::Paused);
+                        return Err(acquisition_failure(
+                            AcquisitionViolation::IllegalPreviewLifecycle {
+                                actor,
+                                from,
+                                to: AcquisitionPreviewState::Frame,
+                            },
+                            context,
+                        ));
+                    }
+                    if !immediate
+                        && interval_ns > 0
+                        && let Some(previous) = self.last_frame_time
+                    {
+                        let earliest = previous.nanoseconds().saturating_add(interval_ns);
+                        if record.time.nanoseconds() < earliest {
+                            return Err(acquisition_failure(
+                                AcquisitionViolation::PreviewCadence {
+                                    previous_ns: previous.nanoseconds(),
+                                    current_ns: record.time.nanoseconds(),
+                                    minimum_ns: interval_ns,
+                                },
+                                context,
+                            ));
+                        }
+                    }
+                    self.last_frame_time = Some(record.time);
+                } else {
+                    if let Some(previous) = self.preview_lifecycle {
+                        let legal = matches!(
+                            (previous, state),
+                            (AcquisitionPreviewState::Live, AcquisitionPreviewState::Live)
+                                | (
+                                    AcquisitionPreviewState::Live,
+                                    AcquisitionPreviewState::Paused
+                                        | AcquisitionPreviewState::Failed
+                                )
+                                | (
+                                    AcquisitionPreviewState::Paused,
+                                    AcquisitionPreviewState::Paused
+                                        | AcquisitionPreviewState::Live
+                                        | AcquisitionPreviewState::Failed
+                                )
+                                | (
+                                    AcquisitionPreviewState::Failed,
+                                    AcquisitionPreviewState::Live
+                                )
+                        );
+                        if !legal {
+                            return Err(acquisition_failure(
+                                AcquisitionViolation::IllegalPreviewLifecycle {
+                                    actor,
+                                    from: previous,
+                                    to: state,
+                                },
+                                context,
+                            ));
+                        }
+                    }
+                    if self.preview_lifecycle != Some(state) {
+                        self.last_frame_time = None;
+                    }
+                    if state == AcquisitionPreviewState::Paused
+                        || state == AcquisitionPreviewState::Failed
+                    {
+                        self.last_frame_time = None;
+                    }
+                    self.preview_lifecycle = Some(state);
+                }
+            }
+            AcquisitionTraceEvent::Bounds {
+                channel,
+                bytes,
+                byte_limit,
+                count,
+                count_limit,
+            } => {
+                if bytes > byte_limit {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::ByteBound {
+                            channel,
+                            bytes,
+                            limit: byte_limit,
+                        },
+                        context,
+                    ));
+                }
+                if count > count_limit {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::CountBound {
+                            channel,
+                            count,
+                            limit: count_limit,
+                        },
+                        context,
+                    ));
+                }
+            }
+            AcquisitionTraceEvent::Finalize {
+                raw_complete,
+                derived_complete,
+                queue_empty,
+                admitted_events,
+                admitted_triggers,
+                admitted_piezo,
+                derived_events,
+                derived_triggers,
+                derived_piezo,
+                raw_blocks_admitted,
+                raw_blocks_written,
+            } => {
+                if self.finalized {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationOrder {
+                            detail: "duplicate finalize",
+                        },
+                        context,
+                    ));
+                }
+                if !queue_empty {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationOrder {
+                            detail: "queue not drained before finalize",
+                        },
+                        context,
+                    ));
+                }
+                if admitted_events != self.admitted_events {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::LosslessEvents {
+                            admitted: self.admitted_events,
+                            finalized: admitted_events,
+                        },
+                        context,
+                    ));
+                }
+                if admitted_triggers != self.admitted_triggers {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::LosslessTriggers {
+                            admitted: self.admitted_triggers,
+                            finalized: admitted_triggers,
+                        },
+                        context,
+                    ));
+                }
+                if admitted_piezo != self.admitted_piezo {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::LosslessPiezo {
+                            admitted: self.admitted_piezo,
+                            finalized: admitted_piezo,
+                        },
+                        context,
+                    ));
+                }
+                if raw_complete {
+                    if raw_blocks_admitted != raw_blocks_written {
+                        return Err(acquisition_failure(
+                            AcquisitionViolation::RawBlockLoss {
+                                admitted: raw_blocks_admitted,
+                                written: raw_blocks_written,
+                            },
+                            context,
+                        ));
+                    }
+                    self.isolation_pending.clear();
+                } else if !self.raw_failed {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationIncomplete {
+                            raw_complete,
+                            derived_complete,
+                            raw_failed: self.raw_failed,
+                            derived_failed: self.derived_failed,
+                        },
+                        context,
+                    ));
+                } else if !self.isolation_pending.is_empty() {
+                    let failed = *self
+                        .isolation_pending
+                        .iter()
+                        .next()
+                        .unwrap_or(&AcquisitionChannel::DerivedMcap);
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::ChannelIsolation {
+                            failed,
+                            damaged: AcquisitionChannel::RawEvidence,
+                        },
+                        context,
+                    ));
+                }
+                if derived_complete {
+                    if derived_events != admitted_events {
+                        return Err(acquisition_failure(
+                            AcquisitionViolation::DerivedEvents {
+                                admitted: admitted_events,
+                                written: derived_events,
+                            },
+                            context,
+                        ));
+                    }
+                    if derived_triggers != admitted_triggers {
+                        return Err(acquisition_failure(
+                            AcquisitionViolation::DerivedTriggers {
+                                admitted: admitted_triggers,
+                                written: derived_triggers,
+                            },
+                            context,
+                        ));
+                    }
+                    if derived_piezo != admitted_piezo {
+                        return Err(acquisition_failure(
+                            AcquisitionViolation::DerivedPiezo {
+                                admitted: admitted_piezo,
+                                written: derived_piezo,
+                            },
+                            context,
+                        ));
+                    }
+                } else if !self.derived_failed {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationIncomplete {
+                            raw_complete,
+                            derived_complete,
+                            raw_failed: self.raw_failed,
+                            derived_failed: self.derived_failed,
+                        },
+                        context,
+                    ));
+                }
+                self.finalized = true;
+            }
+            AcquisitionTraceEvent::Shutdown {
+                preview_closed,
+                rerun_closed,
+                queue_empty,
+                ..
+            } => {
+                if !self.finalized {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationOrder {
+                            detail: "shutdown before finalize",
+                        },
+                        context,
+                    ));
+                }
+                if !preview_closed || !rerun_closed || !queue_empty {
+                    return Err(acquisition_failure(
+                        AcquisitionViolation::FinalizationOrder {
+                            detail: "shutdown left derived resources open",
+                        },
+                        context,
+                    ));
+                }
+                self.shutdown = true;
+            }
+            AcquisitionTraceEvent::Camera { .. }
+            | AcquisitionTraceEvent::Configuration { .. }
+            | AcquisitionTraceEvent::StartRejected { .. }
+            | AcquisitionTraceEvent::Rerun { .. }
+            | AcquisitionTraceEvent::HotPixel { .. }
+            | AcquisitionTraceEvent::Fault { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+impl Oracle for AcquisitionOracle {
+    fn id(&self) -> OracleId {
+        OracleId::Acquisition
+    }
+
+    fn observe(
+        &mut self,
+        record: &TraceRecord,
+        context: &OracleContext<'_>,
+    ) -> Result<(), OracleFailure> {
+        if let TraceEventKind::Acquisition { actor, event } = record.event {
+            self.observe_acquisition(actor, event, record, context)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        if self.saw_activity && !self.finalized {
+            return Err(acquisition_failure(
+                AcquisitionViolation::MissingFinalization,
+                context,
+            ));
+        }
+        if self.saw_activity && !self.shutdown {
+            return Err(acquisition_failure(
+                AcquisitionViolation::MissingShutdown,
+                context,
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -2469,12 +3181,14 @@ mod tests {
                 OracleId::Liveness,
                 OracleId::Accounting,
                 OracleId::Bounds,
-                OracleId::Replay
+                OracleId::Replay,
+                OracleId::Acquisition
             ]
         );
         assert_eq!(OracleId::Protocol.code(), 1);
         assert_eq!(OracleId::Bounds.code(), 4);
         assert_eq!(OracleId::Replay.code(), 5);
+        assert_eq!(OracleId::Acquisition.code(), 6);
         let mut registry = registry;
         assert_eq!(
             registry.register(Box::new(BoundsOracle::new())),

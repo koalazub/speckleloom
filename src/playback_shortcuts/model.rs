@@ -152,7 +152,9 @@ impl PlaybackShortcuts {
         action: PlaybackAction,
         bindings: Vec<String>,
     ) -> Result<(), String> {
-        self.core.set_bindings(action.to_core(), bindings)
+        self.core
+            .set_bindings(action.to_core(), bindings)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn set_bindings_for_load(
@@ -160,15 +162,19 @@ impl PlaybackShortcuts {
         action: PlaybackAction,
         bindings: Vec<String>,
     ) -> Result<(), String> {
-        self.core.set_bindings_for_load(action.to_core(), bindings)
+        self.core
+            .set_bindings_for_load(action.to_core(), bindings)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn replace(&mut self, action: PlaybackAction, binding: &str) -> Result<(), String> {
-        self.core.replace(action.to_core(), binding)
+        self.core
+            .replace(action.to_core(), binding)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        self.core.validate()
+        self.core.validate().map_err(|error| error.to_string())
     }
 
     pub(crate) fn action_for_key(&self, typed: &ShortcutKey) -> Option<PlaybackAction> {
@@ -261,7 +267,10 @@ mod tests {
 
     #[test]
     fn action_and_shortcut_policy_match_the_shared_service_core() {
-        assert_eq!(PLAYBACK_ACTIONS.len(), app_service_core::PLAYBACK_ACTIONS.len());
+        assert_eq!(
+            PLAYBACK_ACTIONS.len(),
+            app_service_core::PLAYBACK_ACTIONS.len()
+        );
         for (action, core_action) in PLAYBACK_ACTIONS
             .into_iter()
             .zip(app_service_core::PLAYBACK_ACTIONS)
@@ -289,13 +298,18 @@ mod tests {
         local
             .replace(PlaybackAction::TogglePlayback, "shift-space")
             .unwrap();
-        core.replace(app_service_core::PlaybackAction::TogglePlayback, "shift-space")
-            .unwrap();
+        core.replace(
+            app_service_core::PlaybackAction::TogglePlayback,
+            "shift-space",
+        )
+        .unwrap();
         assert_eq!(local.to_core(), core);
         assert_eq!(PlaybackShortcuts::from(core.clone()), local);
-        assert!(local.describe().contains(&core.display_bindings(
-            app_service_core::PlaybackAction::TogglePlayback
-        )));
+        assert!(
+            local
+                .describe()
+                .contains(&core.display_bindings(app_service_core::PlaybackAction::TogglePlayback))
+        );
         assert_eq!(local.config_pairs().len(), core.config_pairs().len());
         let typed = ShortcutKey::new(
             "space",

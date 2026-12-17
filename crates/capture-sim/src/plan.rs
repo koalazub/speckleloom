@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::digest::{ConfigHash, sha256};
 use crate::kernel::ActorId;
+use crate::supervisor::SupervisorFault;
 
 pub const PLAN_VERSION: u32 = 1;
 pub const MAX_PLAN_INPUT_BYTES: usize = 16 * 1024;
@@ -18,13 +19,15 @@ pub const MIN_TRACE_BYTES: u64 = 512;
 pub const MAX_FAULT_SPECS: usize = 256;
 pub const MAX_FAULT_DELAY_NS: u64 = 86_400_000_000_000;
 
-pub const FAULT_KIND_NAMES: [&str; 6] = [
+pub const FAULT_KIND_NAMES: [&str; 8] = [
     "delay_wake",
     "stall_wake",
     "drop_message",
     "duplicate_message",
     "corrupt_sequence",
     "replay_fault",
+    "acquisition_fault",
+    "supervisor_fault",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -33,17 +36,26 @@ pub enum ScenarioId {
     ProtocolPipeline,
     AppService,
     ReplayWorker,
+    AcquisitionRecording,
+    SupervisorProcess,
 }
 
 impl ScenarioId {
-    pub const ALL: &'static [ScenarioId] =
-        &[Self::ProtocolPipeline, Self::AppService, Self::ReplayWorker];
+    pub const ALL: &'static [ScenarioId] = &[
+        Self::ProtocolPipeline,
+        Self::AppService,
+        Self::ReplayWorker,
+        Self::AcquisitionRecording,
+        Self::SupervisorProcess,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::ProtocolPipeline => "protocol_pipeline",
             Self::AppService => "app_service",
             Self::ReplayWorker => "replay_worker",
+            Self::AcquisitionRecording => "acquisition_recording",
+            Self::SupervisorProcess => "supervisor_process",
         }
     }
 
@@ -52,9 +64,92 @@ impl ScenarioId {
             "protocol_pipeline" => Ok(Self::ProtocolPipeline),
             "app_service" => Ok(Self::AppService),
             "replay_worker" => Ok(Self::ReplayWorker),
+            "acquisition_recording" => Ok(Self::AcquisitionRecording),
+            "supervisor_process" => Ok(Self::SupervisorProcess),
             _ => Err(PlanError::UnknownScenario {
                 name: input.to_owned(),
             }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcquisitionFault {
+    HotplugDisconnect,
+    UsbBusy,
+    EnumerationFailed,
+    BadConfiguration,
+    ConfigurationStaleTicket,
+    ProtocolOverflow,
+    DecodeError,
+    QueueOverflow,
+    StorageStartFailure,
+    SlowPreviewConsumer,
+    FailedPreviewConsumer,
+    SlowRerunConsumer,
+    FailedRerunConsumer,
+    StorageDerivedFailure,
+    StoragePiezoFailure,
+    StorageRawFailure,
+    StorageMcapFinishFailure,
+}
+
+impl AcquisitionFault {
+    pub const ALL: [Self; 17] = [
+        Self::HotplugDisconnect,
+        Self::UsbBusy,
+        Self::EnumerationFailed,
+        Self::BadConfiguration,
+        Self::ConfigurationStaleTicket,
+        Self::ProtocolOverflow,
+        Self::DecodeError,
+        Self::QueueOverflow,
+        Self::StorageStartFailure,
+        Self::SlowPreviewConsumer,
+        Self::FailedPreviewConsumer,
+        Self::SlowRerunConsumer,
+        Self::FailedRerunConsumer,
+        Self::StorageDerivedFailure,
+        Self::StoragePiezoFailure,
+        Self::StorageRawFailure,
+        Self::StorageMcapFinishFailure,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::HotplugDisconnect => "hotplug_disconnect",
+            Self::UsbBusy => "usb_busy",
+            Self::EnumerationFailed => "enumeration_failed",
+            Self::BadConfiguration => "bad_configuration",
+            Self::ConfigurationStaleTicket => "configuration_stale_ticket",
+            Self::ProtocolOverflow => "protocol_overflow",
+            Self::DecodeError => "decode_error",
+            Self::QueueOverflow => "queue_overflow",
+            Self::StorageStartFailure => "storage_start_failure",
+            Self::SlowPreviewConsumer => "slow_preview_consumer",
+            Self::FailedPreviewConsumer => "failed_preview_consumer",
+            Self::SlowRerunConsumer => "slow_rerun_consumer",
+            Self::FailedRerunConsumer => "failed_rerun_consumer",
+            Self::StorageDerivedFailure => "storage_derived_failure",
+            Self::StoragePiezoFailure => "storage_piezo_failure",
+            Self::StorageRawFailure => "storage_raw_failure",
+            Self::StorageMcapFinishFailure => "storage_mcap_finish_failure",
+        }
+    }
+
+    pub const fn ordinal(self) -> u32 {
+        match self {
+            Self::HotplugDisconnect | Self::UsbBusy | Self::EnumerationFailed => 1,
+            Self::BadConfiguration | Self::ConfigurationStaleTicket => 2,
+            Self::ProtocolOverflow | Self::DecodeError => 3,
+            Self::QueueOverflow | Self::StorageStartFailure => 4,
+            Self::SlowPreviewConsumer
+            | Self::FailedPreviewConsumer
+            | Self::SlowRerunConsumer
+            | Self::FailedRerunConsumer => 5,
+            Self::StorageDerivedFailure | Self::StoragePiezoFailure => 6,
+            Self::StorageRawFailure | Self::StorageMcapFinishFailure => 8,
         }
     }
 }
@@ -64,6 +159,8 @@ pub enum FaultTarget {
     Wake { actor: ActorId, ordinal: u32 },
     Message { ordinal: u32 },
     Replay { ordinal: u32 },
+    Acquisition { ordinal: u32 },
+    Supervisor,
 }
 
 impl fmt::Display for FaultTarget {
@@ -74,6 +171,8 @@ impl fmt::Display for FaultTarget {
             }
             Self::Message { ordinal } => write!(formatter, "message ordinal={ordinal}"),
             Self::Replay { ordinal } => write!(formatter, "replay ordinal={ordinal}"),
+            Self::Acquisition { ordinal } => write!(formatter, "acquisition ordinal={ordinal}"),
+            Self::Supervisor => formatter.write_str("supervisor"),
         }
     }
 }
@@ -152,6 +251,13 @@ pub enum FaultSpec {
         ordinal: u32,
         fault: ReplayFault,
     },
+    Acquisition {
+        ordinal: u32,
+        fault: AcquisitionFault,
+    },
+    Supervisor {
+        fault: SupervisorFault,
+    },
 }
 
 impl FaultSpec {
@@ -164,6 +270,8 @@ impl FaultSpec {
             | Self::DuplicateMessage { ordinal }
             | Self::CorruptSequence { ordinal, .. } => FaultTarget::Message { ordinal },
             Self::Replay { ordinal, .. } => FaultTarget::Replay { ordinal },
+            Self::Acquisition { ordinal, .. } => FaultTarget::Acquisition { ordinal },
+            Self::Supervisor { .. } => FaultTarget::Supervisor,
         }
     }
 
@@ -175,6 +283,8 @@ impl FaultSpec {
             Self::DuplicateMessage { .. } => "duplicate_message",
             Self::CorruptSequence { .. } => "corrupt_sequence",
             Self::Replay { .. } => "replay_fault",
+            Self::Acquisition { .. } => "acquisition_fault",
+            Self::Supervisor { .. } => "supervisor_fault",
         }
     }
 }
@@ -417,6 +527,12 @@ fn validate_fault(index: usize, fault: FaultSpec) -> Result<(), PlanError> {
                 return Err(invalid(FaultPlanError::ZeroOrdinal));
             }
         }
+        FaultSpec::Acquisition { ordinal, .. } => {
+            if ordinal == 0 {
+                return Err(invalid(FaultPlanError::ZeroOrdinal));
+            }
+        }
+        FaultSpec::Supervisor { .. } => {}
     }
     Ok(())
 }
@@ -463,6 +579,34 @@ impl ScenarioPlan {
                 trace: TraceLimits {
                     max_records: 32_768,
                     max_bytes: 4_194_304,
+                },
+                faults: Vec::new(),
+            },
+            ScenarioId::AcquisitionRecording => Self {
+                plan_version: PLAN_VERSION,
+                scenario,
+                limits: RunLimits {
+                    max_steps: 2_048,
+                    max_virtual_time_ns: 5_000_000_000,
+                    max_pending_wakes: 64,
+                },
+                trace: TraceLimits {
+                    max_records: 8_192,
+                    max_bytes: 1_048_576,
+                },
+                faults: Vec::new(),
+            },
+            ScenarioId::SupervisorProcess => Self {
+                plan_version: PLAN_VERSION,
+                scenario,
+                limits: RunLimits {
+                    max_steps: 64,
+                    max_virtual_time_ns: 10_000_000_000,
+                    max_pending_wakes: 16,
+                },
+                trace: TraceLimits {
+                    max_records: 4_096,
+                    max_bytes: 262_144,
                 },
                 faults: Vec::new(),
             },

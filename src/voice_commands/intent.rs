@@ -40,10 +40,7 @@ mod tests {
     #[test]
     fn intent_maps_to_every_bridge_command_variant() {
         let expected = [
-            (
-                VoiceIntent::StartRecording,
-                BridgeCommand::StartRecording,
-            ),
+            (VoiceIntent::StartRecording, BridgeCommand::StartRecording),
             (VoiceIntent::StopRecording, BridgeCommand::StopRecording),
             (VoiceIntent::PausePreview, BridgeCommand::PausePreview),
             (VoiceIntent::ResumePreview, BridgeCommand::ResumePreview),

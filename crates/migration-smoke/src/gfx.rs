@@ -184,10 +184,7 @@ impl Engine {
         };
         let (size_group, draw_group) = (
             group(&size_bgl, counts.as_entire_binding()),
-            group(
-                &draw_bgl,
-                rune_gpu::BindingResource::TextureView(&view),
-            ),
+            group(&draw_bgl, rune_gpu::BindingResource::TextureView(&view)),
         );
         let paint_module = device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
             label: Some("paint"),

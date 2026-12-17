@@ -2314,7 +2314,7 @@ impl CaptureWindow {
                         wake: Some(thread_wake),
                     },
                     move |intent| {
-                        drop(queue.enqueue(intent.bridge_command()));
+                        drop(queue.enqueue(intent.bridge_command().into()));
                         Ok("queued".to_owned())
                     },
                     |_transcript| {},

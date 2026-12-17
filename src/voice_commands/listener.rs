@@ -694,11 +694,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().expect("tempdir");
         let hex = directory.path().join(name);
-        std::fs::write(
-            &hex,
-            format!("#!/bin/sh\nprintf '%s\\n' '{transcript}'\n"),
-        )
-        .expect("voice fixture script");
+        std::fs::write(&hex, format!("#!/bin/sh\nprintf '%s\\n' '{transcript}'\n"))
+            .expect("voice fixture script");
         let mut permissions = std::fs::metadata(&hex)
             .expect("voice fixture metadata")
             .permissions();
@@ -763,7 +760,10 @@ mod tests {
                 wake: None,
             },
             |intent| {
-                observed_executed.lock().expect("executed intents").push(intent);
+                observed_executed
+                    .lock()
+                    .expect("executed intents")
+                    .push(intent);
                 Ok("queued".to_owned())
             },
             |transcript| {

@@ -1,6 +1,6 @@
-pub(crate) use app_service_core::{
-    KeyModifiers, ShortcutKey, binding_label, is_modifier_key, normalize_binding,
-};
+#[cfg(test)]
+pub(crate) use app_service_core::normalize_binding;
+pub(crate) use app_service_core::{KeyModifiers, ShortcutKey, binding_label, is_modifier_key};
 
 #[cfg(test)]
 mod tests {

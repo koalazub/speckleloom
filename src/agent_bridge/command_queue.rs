@@ -116,7 +116,9 @@ impl BridgeCommandQueue {
                     Vec::new(),
                 ),
                 QueueDecision::Accept => {
-                    state.entries.push_back(PendingBridgeCommand { command, responder });
+                    state
+                        .entries
+                        .push_back(PendingBridgeCommand { command, responder });
                     (None, state.signal_waiters())
                 }
             }
@@ -316,9 +318,7 @@ mod tests {
 
     #[test]
     fn command_queue_parity_with_shared_bounded_command_queue() {
-        use app_service_core::bridge::{
-            BoundedCommandQueue, BridgeQueuePolicy, QueueRejection,
-        };
+        use app_service_core::bridge::{BoundedCommandQueue, BridgeQueuePolicy, QueueRejection};
         use app_service_core::{CommandSource, ServiceCommand};
         let policy = BridgeQueuePolicy::default();
         assert_eq!(
@@ -378,21 +378,20 @@ mod tests {
         assert!(!outcome.accepted);
         assert_eq!(outcome.message, QueueRejection::Full.message());
         assert_ne!(outcome.message, QueueRejection::Closed.message());
-        for command in order {
+        for _command in order {
             let core_next = core_queue.pop().expect("core queued command");
             let next = production.take_next().expect("production queued command");
             assert_eq!(ServiceCommand::from(next.command), core_next.command);
-            assert_eq!(
-                BridgeCommand::from_core(core_next.command),
-                next.command
-            );
+            assert_eq!(BridgeCommand::from_core(core_next.command), next.command);
         }
         let core_drained = core_queue.close();
         let expected_close = BridgeQueuePolicy::default().close_message();
         let pending = production.enqueue(BridgeCommand::PausePreview);
         production.close();
         assert_eq!(core_drained.len(), policy.capacity() - order.len());
-        let outcome = pending.recv().expect("closed queue rejects pending command");
+        let outcome = pending
+            .recv()
+            .expect("closed queue rejects pending command");
         assert!(!outcome.accepted);
         assert_eq!(outcome.message, expected_close);
         let closed_rejected = production.enqueue(BridgeCommand::PausePreview);

@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use capture_protocol_core::{CommandKind, CommonMessage, Source};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use supervisor_core::{
     CleanupEffect, CleanupEvent, CleanupOwner, CleanupPolicy, CleanupStage, ControlPipeCore,
@@ -27,7 +28,8 @@ const DEFAULT_GRACEFUL_NS: u64 = 1000;
 const DEFAULT_INTERRUPT_NS: u64 = 500;
 const DEFAULT_KILL_NS: u64 = 500;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SupervisorFault {
     Baseline,
     ChildCrash,

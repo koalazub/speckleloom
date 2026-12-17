@@ -1,13 +1,23 @@
-use std::time::Duration;
-
 use capture_sim::{
-    FaultSpec, ReplayFault, RunOutcome, ScenarioId, ScenarioPlan, SimSeed, run_scenario,
+    FaultSpec, ReplayFault, RunOutcome, ScenarioId, ScenarioPlan, SimSeed, TraceHash, run_scenario,
 };
 use native_replay::replay_core::{
     DIAGNOSTICS_MIN_INTERVAL, DiagnosticsPriority, DiagnosticsScheduler, ImmediateFrame, Playback,
     PreviewRuntime, ReplayTime, ReplayWaitKind, ReplayWaitPlan, SourceState, pacing_delay,
     replay_wait_plan, synthetic_wait_plan,
 };
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::time::Duration;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 fn replay_plan() -> ScenarioPlan {
     ScenarioPlan::default_for(ScenarioId::ReplayWorker)
@@ -303,6 +313,42 @@ fn replay_fault_matrix_replays_identically_and_preserves_oracles() {
         assert!(trace.contains(&format!("fault={}", fault.name())));
         let output = String::from_utf8(first.output.clone()).expect("utf8 output");
         assert!(output.contains("faults_applied=1"), "{output}");
+    }
+}
+
+#[test]
+fn every_scenario_seed_replays_exact_trace_and_output_hashes() {
+    for &scenario in ScenarioId::ALL {
+        let plan = ScenarioPlan::default_for(scenario);
+        let plan_json = plan.canonical_json().unwrap();
+        for seed in [1_u64, 2, 3, 7, 42, 99, 1024, 65_535] {
+            let first = run_scenario(SimSeed::new(seed), &plan).expect("first run");
+            let second = run_scenario(SimSeed::new(seed), &plan).expect("second run");
+            assert_eq!(
+                first.outcome,
+                RunOutcome::Passed,
+                "scenario {} seed {seed}: {}",
+                scenario.name(),
+                first.render_report()
+            );
+            assert_eq!(second.outcome, RunOutcome::Passed);
+            assert_eq!(first.trace.bytes, second.trace.bytes);
+            assert_eq!(first.trace.hash, second.trace.hash);
+            assert_eq!(first.output, second.output);
+            assert_eq!(first.output_hash, second.output_hash);
+            assert_eq!(
+                first.trace.hash,
+                TraceHash::from_hex(&sha256_hex(&first.trace.bytes)).unwrap()
+            );
+            let expected_command = format!(
+                "capture-sim replay --seed {seed} --plan-json '{plan_json}' --expected-trace-hash {} --expected-output-hash {}",
+                first.trace.hash.to_hex(),
+                first.output_hash.to_hex()
+            );
+            assert_eq!(first.replay_command, expected_command);
+            let output = String::from_utf8(first.output.clone()).expect("utf8 output");
+            assert!(output.contains(&format!("scenario={}", scenario.name())));
+        }
     }
 }
 

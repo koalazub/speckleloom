@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use capture_sim::supervisor::SupervisorFault;
 use capture_sim::{
-    ActorId, BoundFailure, BuildRevision, FaultSpec, MAX_RUN_OUTPUT_BYTES, MIN_TRACE_BYTES,
-    PlanError, PlanField, ReplayFault, RunError, RunFailure, RunOutcome, RunReport, ScenarioId,
-    ScenarioPlan, SimSeed, TraceLimits, run_scenario,
+    AcquisitionFault, ActorId, BoundFailure, BuildRevision, FaultSpec, MAX_RUN_OUTPUT_BYTES,
+    MIN_TRACE_BYTES, PlanError, PlanField, ReplayFault, RunError, RunFailure, RunOutcome,
+    RunReport, ScenarioId, ScenarioPlan, SimSeed, TraceLimits, run_scenario,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -234,6 +235,19 @@ fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
                 fault: ReplayFault::OutputQueueFull,
             },
         ),
+        (
+            ScenarioId::AcquisitionRecording,
+            FaultSpec::Acquisition {
+                ordinal: AcquisitionFault::StorageDerivedFailure.ordinal(),
+                fault: AcquisitionFault::StorageDerivedFailure,
+            },
+        ),
+        (
+            ScenarioId::SupervisorProcess,
+            FaultSpec::Supervisor {
+                fault: SupervisorFault::ChildHang,
+            },
+        ),
     ];
     for (scenario, fault) in cases {
         for seed in [1_u64, 2, 3, 9, 42] {
@@ -261,7 +275,12 @@ fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
             let trace_text = String::from_utf8(first.trace.bytes.clone()).unwrap();
             assert!(trace_text.contains("fault_injected"));
             assert!(trace_text.contains(&format!("kind={}", fault.kind_name())));
-            if matches!(scenario, ScenarioId::ReplayWorker) {
+            if matches!(
+                scenario,
+                ScenarioId::ReplayWorker
+                    | ScenarioId::AcquisitionRecording
+                    | ScenarioId::SupervisorProcess
+            ) {
                 let output_text = String::from_utf8(first.output.clone()).unwrap();
                 assert!(output_text.contains("faults_applied=1"));
             }

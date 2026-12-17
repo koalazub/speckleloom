@@ -50,9 +50,7 @@ impl<W: Write + AsRawFd> ControlPipe<W> {
         self.core.set_timeout_ns(duration_ns(self.timeout));
         let origin = self.origin;
         let result = match &mut self.state {
-            ControlPipeState::Open(input) => {
-                write_until(input, &mut self.core, origin, packet)
-            }
+            ControlPipeState::Open(input) => write_until(input, &mut self.core, origin, packet),
             ControlPipeState::Closed => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "control pipe is closed",
@@ -75,7 +73,9 @@ fn control_fault_error(fault: ControlWriteFault) -> io::Error {
         ControlWriteFault::Busy { .. } => {
             io::Error::new(io::ErrorKind::WouldBlock, fault.to_string())
         }
-        ControlWriteFault::Closed => io::Error::new(io::ErrorKind::BrokenPipe, "control pipe is closed"),
+        ControlWriteFault::Closed => {
+            io::Error::new(io::ErrorKind::BrokenPipe, "control pipe is closed")
+        }
         ControlWriteFault::BrokenPipe => {
             io::Error::new(io::ErrorKind::BrokenPipe, "control reader disconnected")
         }
@@ -86,24 +86,18 @@ fn control_fault_error(fault: ControlWriteFault) -> io::Error {
             io::ErrorKind::WriteZero,
             "control pipe stopped accepting bytes",
         ),
-        ControlWriteFault::QueueFull { .. } => io::Error::new(
-            io::ErrorKind::InvalidInput,
-            fault.to_string(),
-        ),
+        ControlWriteFault::QueueFull { .. } => {
+            io::Error::new(io::ErrorKind::InvalidInput, fault.to_string())
+        }
     }
 }
 
-fn wait_writable(
-    fd: RawFd,
-    core: &mut ControlPipeCore,
-    origin: Instant,
-) -> io::Result<()> {
+fn wait_writable(fd: RawFd, core: &mut ControlPipeCore, origin: Instant) -> io::Result<()> {
     let now = elapsed_ns(origin, Instant::now());
     let timeout_ms = core
         .deadline_ns()
         .map(|deadline| {
-            i32::try_from(deadline.saturating_sub(now).div_ceil(1_000_000))
-                .unwrap_or(i32::MAX)
+            i32::try_from(deadline.saturating_sub(now).div_ceil(1_000_000)).unwrap_or(i32::MAX)
         })
         .unwrap_or(-1);
     let mut poll = libc::pollfd {

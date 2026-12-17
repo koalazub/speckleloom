@@ -88,6 +88,9 @@ pub enum SimulationError {
     ServiceInvariant {
         code: u32,
     },
+    Invariant {
+        code: u32,
+    },
 }
 
 impl fmt::Display for SimulationError {
@@ -136,6 +139,9 @@ impl fmt::Display for SimulationError {
             }
             Self::ServiceInvariant { code } => {
                 write!(formatter, "service invariant {code} was violated")
+            }
+            Self::Invariant { code } => {
+                write!(formatter, "simulation invariant {code} was violated")
             }
         }
     }
@@ -488,7 +494,9 @@ impl<'a> ScenarioContext<'a> {
                 FaultSpec::DropMessage { .. }
                 | FaultSpec::DuplicateMessage { .. }
                 | FaultSpec::CorruptSequence { .. }
-                | FaultSpec::Replay { .. } => {
+                | FaultSpec::Replay { .. }
+                | FaultSpec::Acquisition { .. }
+                | FaultSpec::Supervisor { .. } => {
                     return Err(SimulationError::InvalidFault { index });
                 }
             }
@@ -706,7 +714,9 @@ impl<'a> ScenarioContext<'a> {
                 }
                 FaultSpec::DelayWake { .. }
                 | FaultSpec::StallWake { .. }
-                | FaultSpec::Replay { .. } => {
+                | FaultSpec::Replay { .. }
+                | FaultSpec::Acquisition { .. }
+                | FaultSpec::Supervisor { .. } => {
                     return Err(SimulationError::InvalidFault { index });
                 }
             },
@@ -718,14 +728,20 @@ impl<'a> ScenarioContext<'a> {
         self.runtime.record(event)
     }
 
-    pub fn replay_fault(&mut self, ordinal: u32) -> Result<Option<FaultSpec>, SimulationError> {
-        let target = FaultTarget::Replay { ordinal };
+    pub fn take_fault(
+        &mut self,
+        target: FaultTarget,
+    ) -> Result<Option<FaultSpec>, SimulationError> {
         let Some((index, spec)) = self.runtime.find_fault(target) else {
             return Ok(None);
         };
         self.runtime
             .record(TraceEventKind::FaultInjected { index, fault: spec })?;
         Ok(Some(spec))
+    }
+
+    pub fn replay_fault(&mut self, ordinal: u32) -> Result<Option<FaultSpec>, SimulationError> {
+        self.take_fault(FaultTarget::Replay { ordinal })
     }
 }
 
@@ -1113,7 +1129,10 @@ mod tests {
                 FaultSpec::CorruptSequence { .. } => {
                     assert!(trace_text.contains("message_corrupted"));
                 }
-                FaultSpec::StallWake { .. } | FaultSpec::Replay { .. } => {}
+                FaultSpec::StallWake { .. }
+                | FaultSpec::Replay { .. }
+                | FaultSpec::Acquisition { .. }
+                | FaultSpec::Supervisor { .. } => {}
             }
         }
     }

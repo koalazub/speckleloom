@@ -22,9 +22,7 @@ fn core_exit_status(status: &std::process::ExitStatus) -> ExitStatus {
         Some(number) if number == Signal::Interrupt.number() => {
             ExitStatus::Signal(Signal::Interrupt)
         }
-        Some(number) if number == Signal::User1.number() => {
-            ExitStatus::Signal(Signal::User1)
-        }
+        Some(number) if number == Signal::User1.number() => ExitStatus::Signal(Signal::User1),
         _ => ExitStatus::Signal(Signal::Kill),
     }
 }
@@ -111,7 +109,8 @@ fn framing_handles_partial_multiple_oversized_and_truncated_unix_streams() {
     let (mut writer, mut reader) = UnixStream::pair().unwrap();
     writer.write_all(&[0x0a, 0x00, 0x00]).unwrap();
     drop(writer);
-    let mut truncated_prefix = FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
+    let mut truncated_prefix =
+        FrameDecoder::new(capture_protocol_core::MAX_ENVELOPE_PACKET_BYTES, 65536);
     let mut read_all = Vec::new();
     reader.read_to_end(&mut read_all).unwrap();
     truncated_prefix.feed(&read_all, &mut scratch).unwrap();
@@ -404,10 +403,7 @@ fn cleanup_escalation_orders_interrupt_then_kill_and_reaps_real_process_group() 
     assert!(interrupt.success());
     assert!(child.try_wait().unwrap().is_none());
     assert_eq!(
-        owner.apply(
-            CleanupEvent::InterruptDeadline { now_ns: 2_010 },
-            2_010
-        ),
+        owner.apply(CleanupEvent::InterruptDeadline { now_ns: 2_010 }, 2_010),
         Ok(CleanupEffect::SignalProcessGroup(Signal::Kill))
     );
     assert_eq!(owner.stage(), CleanupStage::Kill { deadline_ns: 3_010 });

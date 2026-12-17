@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 
+use capture_sim::supervisor::SupervisorFault;
 use capture_sim::{
-    ActorId, FAULT_KIND_NAMES, FaultSpec, OracleId, OracleRegistry, ReplayFault, RunFailure,
-    RunOutcome, RunReport, ScenarioId, ScenarioPlan, SimSeed, run_scenario,
+    AcquisitionFault, ActorId, FAULT_KIND_NAMES, FaultSpec, OracleId, OracleRegistry, ReplayFault,
+    RunFailure, RunOutcome, RunReport, ScenarioId, ScenarioPlan, SimSeed, run_scenario,
 };
 
 const REPLAY_FAULT_CASES: &[(u32, ReplayFault)] = &[
@@ -59,6 +60,8 @@ fn application_fault_kind(fault: FaultSpec) -> &'static str {
         FaultSpec::DuplicateMessage { .. } => "duplicate_message",
         FaultSpec::CorruptSequence { .. } => "corrupt_sequence",
         FaultSpec::Replay { .. } => "replay_fault",
+        FaultSpec::Acquisition { .. } => "acquisition_fault",
+        FaultSpec::Supervisor { .. } => "supervisor_fault",
     }
 }
 
@@ -203,6 +206,68 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
     covered_kinds.insert(stall_fault.kind_name());
     covered_kinds.insert("replay_fault");
 
+    for fault in AcquisitionFault::ALL {
+        let spec = FaultSpec::Acquisition {
+            ordinal: fault.ordinal(),
+            fault,
+        };
+        assert_eq!(application_fault_kind(spec), "acquisition_fault");
+        assert_eq!(spec.kind_name(), "acquisition_fault");
+        let plan = plan_with_fault(ScenarioId::AcquisitionRecording, spec);
+        for seed in [3_u64, 9, 42] {
+            let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let case = format!("acquisition fault {} seed {seed}", fault.name());
+            assert_deterministic(&first, &second, &case);
+            assert_eq!(
+                first.outcome,
+                RunOutcome::Passed,
+                "{case}: {}",
+                first.render_report()
+            );
+            assert_eq!(
+                first.replay_command,
+                expected_replay_command(SimSeed::new(seed), &plan, &first)
+            );
+            let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
+            assert!(trace.contains("fault_injected kind=acquisition_fault"));
+            assert!(trace.contains(&format!("fault={}", fault.name())));
+            let output = String::from_utf8(first.output.clone()).unwrap();
+            assert!(output.contains("faults_applied=1"), "{case}: {output}");
+        }
+    }
+    covered_kinds.insert("acquisition_fault");
+
+    for fault in SupervisorFault::ALL {
+        let spec = FaultSpec::Supervisor { fault };
+        assert_eq!(application_fault_kind(spec), "supervisor_fault");
+        assert_eq!(spec.kind_name(), "supervisor_fault");
+        let plan = plan_with_fault(ScenarioId::SupervisorProcess, spec);
+        for seed in [3_u64, 9, 42] {
+            let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
+            let case = format!("supervisor fault {} seed {seed}", fault.name());
+            assert_deterministic(&first, &second, &case);
+            assert_eq!(
+                first.outcome,
+                RunOutcome::Passed,
+                "{case}: {}",
+                first.render_report()
+            );
+            assert_eq!(
+                first.replay_command,
+                expected_replay_command(SimSeed::new(seed), &plan, &first)
+            );
+            let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
+            assert!(trace.contains("fault_injected kind=supervisor_fault"));
+            assert!(trace.contains(&format!("fault={}", fault.name())));
+            let output = String::from_utf8(first.output.clone()).unwrap();
+            assert!(output.contains("faults_applied=1"), "{case}: {output}");
+            assert!(output.contains(&format!("fault={}", fault.name())));
+        }
+    }
+    covered_kinds.insert("supervisor_fault");
+
     let expected_kinds = FAULT_KIND_NAMES.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(covered_kinds, expected_kinds);
     assert_eq!(
@@ -301,6 +366,19 @@ fn fault_plan_json_round_trips_every_fault_kind() {
             FaultSpec::Replay {
                 ordinal: 5,
                 fault: ReplayFault::StaleGeneration,
+            },
+        ),
+        (
+            ScenarioId::AcquisitionRecording,
+            FaultSpec::Acquisition {
+                ordinal: AcquisitionFault::SlowPreviewConsumer.ordinal(),
+                fault: AcquisitionFault::SlowPreviewConsumer,
+            },
+        ),
+        (
+            ScenarioId::SupervisorProcess,
+            FaultSpec::Supervisor {
+                fault: SupervisorFault::StaleReply,
             },
         ),
     ];

@@ -741,13 +741,13 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{
-        CentreView, DefaultSource, Settings, SettingsChanges, SettingsCommand, SettingsGroup,
-        SettingsValidationError, ThemeMode, WindowSize, DEFAULT_ACCUMULATION_MS,
-        MAX_ACCUMULATION_MS, MIN_ACCUMULATION_MS,
+        CentreView, DEFAULT_ACCUMULATION_MS, DefaultSource, MAX_ACCUMULATION_MS,
+        MIN_ACCUMULATION_MS, Settings, SettingsChanges, SettingsCommand, SettingsGroup,
+        SettingsValidationError, ThemeMode, WindowSize,
     };
     use crate::playback_shortcuts::PlaybackAction;
-    use std::path::PathBuf;
     use crate::settings::bench::BenchToggle;
+    use std::path::PathBuf;
 
     #[test]
     fn commands_apply_validated_changes_without_mutating_the_original() {
@@ -845,11 +845,11 @@ mod tests {
 
     #[test]
     fn core_settings_projection_delegates_hardware_requirements_and_reconciliation() {
-        use native_instruments::BenchInstrumentTargets;
         use app_service_core::{
             DomainDisposition, HardwareBlockReason, HardwareDomain, HardwareObservation,
             HardwarePresence, HardwareReconcileCommand, HardwareRequirements, reconcile,
         };
+        use native_instruments::BenchInstrumentTargets;
         let mut settings = Settings::default();
         settings.output_dir = PathBuf::from("/tmp/events");
         settings.accumulation_ms = 120;
@@ -882,7 +882,10 @@ mod tests {
         assert!(core.auto_setup_hot_pixel_calibration);
         assert!(core.auto_setup_wavegen);
         assert!(!core.auto_setup_scope);
-        assert_eq!(core.playback_shortcuts, settings.playback_shortcuts.to_core());
+        assert_eq!(
+            core.playback_shortcuts,
+            settings.playback_shortcuts.to_core()
+        );
         assert_eq!(
             core.hardware_requirements(),
             settings.core_hardware_requirements()
@@ -896,10 +899,7 @@ mod tests {
         assert_eq!(root.auto_connect_camera, requirements.auto_connect_camera);
         assert_eq!(root.calibrate_hot_pixels, requirements.calibrate_hot_pixels);
         assert_eq!(root.bench.darken_displays, requirements.darken_displays);
-        assert_eq!(
-            root.bench.targets,
-            BenchInstrumentTargets::WavegenOnly
-        );
+        assert_eq!(root.bench.targets, BenchInstrumentTargets::WavegenOnly);
         assert_eq!(root.bench.preset, settings.bench_preset);
         assert_eq!(
             settings.recording_preparation_enabled(),
@@ -922,9 +922,11 @@ mod tests {
         assert!(plan.has_command(HardwareReconcileCommand::DarkenDisplays));
         assert!(plan.has_command(HardwareReconcileCommand::ConfigureWavegen));
         assert!(!plan.has_command(HardwareReconcileCommand::ConfigureScope));
-        assert!(plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(
-            HardwareDomain::Piezo
-        )));
+        assert!(
+            plan.has_command(HardwareReconcileCommand::MarkOptionalUnavailable(
+                HardwareDomain::Piezo
+            ))
+        );
         let darken_only = Settings::default()
             .changed(SettingsChanges {
                 darken_bench_displays: Some(true),
@@ -957,9 +959,7 @@ mod tests {
                 .status(HardwareDomain::Display)
                 .expect("display status")
                 .disposition,
-            DomainDisposition::Blocked(HardwareBlockReason::Missing(
-                HardwareDomain::Display
-            ))
+            DomainDisposition::Blocked(HardwareBlockReason::Missing(HardwareDomain::Display))
         );
         assert!(!absent_display.has_command(HardwareReconcileCommand::ConnectCamera));
     }

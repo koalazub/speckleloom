@@ -133,8 +133,8 @@ impl FrameDecoder {
                 && self.buffer.len() == total
             {
                 let packet = std::mem::take(&mut self.buffer);
-                let message = decode(&packet, &mut self.last_sequence)
-                    .map_err(FramingFault::Protocol)?;
+                let message =
+                    decode(&packet, &mut self.last_sequence).map_err(FramingFault::Protocol)?;
                 self.decoded = self.decoded.saturating_add(1);
                 output.push(message);
             }

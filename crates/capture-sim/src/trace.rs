@@ -5,9 +5,11 @@ use crate::digest::{ConfigHash, TraceHash, sha256};
 use crate::kernel::{ActorId, MessageId, WakeId, WakeReason};
 use crate::oracles::{OracleId, OracleViolation};
 use crate::plan::{
-    FaultSpec, MAX_TRACE_BYTES, MAX_TRACE_RECORDS, ReplayFault, ScenarioId, TraceLimits,
+    AcquisitionFault, FaultSpec, MAX_TRACE_BYTES, MAX_TRACE_RECORDS, ReplayFault, ScenarioId,
+    TraceLimits,
 };
 use crate::rng::SimSeed;
+use crate::supervisor::{SupervisorFault, SupervisorOutcome};
 
 pub const TRACE_SCHEMA_VERSION: u32 = 1;
 pub const PROTOCOL_SCHEMA_VERSION: u32 = 1;
@@ -504,6 +506,398 @@ pub struct ServiceTraceEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionCameraAction {
+    Enumerate,
+    Enumerated,
+    WaitingForDevice,
+    Opening,
+    Opened,
+    RetryScheduled,
+    FailedClosed,
+    HotplugDetached,
+    SessionClosed,
+    RetryRecovered,
+    Reopened,
+}
+
+impl AcquisitionCameraAction {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Enumerate => "enumerate",
+            Self::Enumerated => "enumerated",
+            Self::WaitingForDevice => "waiting_for_device",
+            Self::Opening => "opening",
+            Self::Opened => "opened",
+            Self::RetryScheduled => "retry_scheduled",
+            Self::FailedClosed => "failed_closed",
+            Self::HotplugDetached => "hotplug_detached",
+            Self::SessionClosed => "session_closed",
+            Self::RetryRecovered => "retry_recovered",
+            Self::Reopened => "reopened",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionConfigurationDecision {
+    RejectedInvalid,
+    RejectedStaleGeneration,
+    RejectedStaleTicket,
+    Quarantined,
+    BeginSensorApply,
+    DriverCallReturned,
+    ReopenedReadback,
+}
+
+impl AcquisitionConfigurationDecision {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RejectedInvalid => "rejected_invalid",
+            Self::RejectedStaleGeneration => "rejected_stale_generation",
+            Self::RejectedStaleTicket => "rejected_stale_ticket",
+            Self::Quarantined => "quarantined",
+            Self::BeginSensorApply => "begin_sensor_apply",
+            Self::DriverCallReturned => "driver_call_returned",
+            Self::ReopenedReadback => "reopened_readback",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionRecordingState {
+    Idle,
+    Starting,
+    Recording,
+    Flushing,
+    Completed,
+    Failed,
+}
+
+impl AcquisitionRecordingState {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Recording => "recording",
+            Self::Flushing => "flushing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionStartFailure {
+    Destination,
+    RecordingPhase,
+    CaptureAdmission,
+    Configuration,
+}
+
+impl AcquisitionStartFailure {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Destination => "destination",
+            Self::RecordingPhase => "recording_phase",
+            Self::CaptureAdmission => "capture_admission",
+            Self::Configuration => "configuration",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionBatchOutcome {
+    Accepted {
+        recorded: bool,
+        preview_routed: bool,
+        diagnostics: bool,
+    },
+    RejectedClockRegression,
+    RejectedInvalid,
+}
+
+impl AcquisitionBatchOutcome {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Accepted { .. } => "accepted",
+            Self::RejectedClockRegression => "rejected_clock_regression",
+            Self::RejectedInvalid => "rejected_invalid",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionPiezoOutcome {
+    RawQueued,
+    DerivedQueued,
+    Ignored,
+    RawQueueOverflow,
+    DerivedQueueOverflow,
+    SpoolFailed,
+}
+
+impl AcquisitionPiezoOutcome {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RawQueued => "raw_queued",
+            Self::DerivedQueued => "derived_queued",
+            Self::Ignored => "ignored",
+            Self::RawQueueOverflow => "raw_queue_overflow",
+            Self::DerivedQueueOverflow => "derived_queue_overflow",
+            Self::SpoolFailed => "spool_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AcquisitionChannel {
+    RawEvidence,
+    DerivedMcap,
+    PiezoSpool,
+    Preview,
+    Rerun,
+    Diagnostics,
+    Output,
+    PiezoInput,
+}
+
+impl AcquisitionChannel {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::RawEvidence => "raw_evidence",
+            Self::DerivedMcap => "derived_mcap",
+            Self::PiezoSpool => "piezo_spool",
+            Self::Preview => "preview",
+            Self::Rerun => "rerun",
+            Self::Diagnostics => "diagnostics",
+            Self::Output => "output",
+            Self::PiezoInput => "piezo_input",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionChannelHealth {
+    Healthy,
+    Failed,
+    Unavailable,
+    Recovering,
+}
+
+impl AcquisitionChannelHealth {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Failed => "failed",
+            Self::Unavailable => "unavailable",
+            Self::Recovering => "recovering",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionPreviewState {
+    Live,
+    Paused,
+    Failed,
+    Frame,
+}
+
+impl AcquisitionPreviewState {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Paused => "paused",
+            Self::Failed => "failed",
+            Self::Frame => "frame",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionRerunState {
+    Disabled,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+impl AcquisitionRerunState {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionHotPixelStatus {
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Rejected,
+}
+
+impl AcquisitionHotPixelStatus {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcquisitionTraceEvent {
+    Camera {
+        action: AcquisitionCameraAction,
+        generation: u64,
+        devices: u64,
+        attempt: u32,
+    },
+    Configuration {
+        decision: AcquisitionConfigurationDecision,
+        request_id: u64,
+        session_generation: u64,
+    },
+    Recording {
+        state: AcquisitionRecordingState,
+        epoch: u64,
+    },
+    StartRejected {
+        failure: AcquisitionStartFailure,
+    },
+    Batch {
+        sensor_clock_us: u64,
+        events: u64,
+        triggers: u64,
+        outcome: AcquisitionBatchOutcome,
+    },
+    Piezo {
+        samples: u64,
+        outcome: AcquisitionPiezoOutcome,
+    },
+    Channel {
+        channel: AcquisitionChannel,
+        health: AcquisitionChannelHealth,
+    },
+    Preview {
+        state: AcquisitionPreviewState,
+        sequence: u64,
+        interval_ns: u64,
+        skipped_batches: u64,
+        pending_bytes: u64,
+        pending_limit: u64,
+        immediate: bool,
+    },
+    Rerun {
+        state: AcquisitionRerunState,
+        sampled_events: u64,
+        skipped_batches: u64,
+        queue_bytes: u64,
+        queue_limit: u64,
+    },
+    HotPixel {
+        status: AcquisitionHotPixelStatus,
+        generation: u64,
+        candidates: u32,
+        mask_words: u64,
+        evidence_available: bool,
+    },
+    Bounds {
+        channel: AcquisitionChannel,
+        bytes: u64,
+        byte_limit: u64,
+        count: u64,
+        count_limit: u64,
+    },
+    Fault {
+        fault: AcquisitionFault,
+        recovered: bool,
+    },
+    Finalize {
+        raw_complete: bool,
+        derived_complete: bool,
+        queue_empty: bool,
+        admitted_events: u64,
+        admitted_triggers: u64,
+        admitted_piezo: u64,
+        derived_events: u64,
+        derived_triggers: u64,
+        derived_piezo: u64,
+        raw_blocks_admitted: u64,
+        raw_blocks_written: u64,
+    },
+    Shutdown {
+        preview_closed: bool,
+        rerun_closed: bool,
+        queue_empty: bool,
+        failed_channels: u64,
+        total_channels: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupervisorTraceEvent {
+    Spec {
+        seed: u64,
+        fault: SupervisorFault,
+    },
+    Outcome {
+        outcome: SupervisorOutcome,
+        steps: u32,
+        virtual_time_ns: u64,
+    },
+    Commands {
+        count: u64,
+        delivered: u64,
+        failed: u64,
+    },
+    Cleanup {
+        stages: u64,
+        effects: u64,
+        escalations: u32,
+        poisoned: bool,
+    },
+    Process {
+        reaped: u64,
+    },
+    Protocol {
+        failures: u64,
+        stale_rejections: u64,
+        duplicate_rejections: u64,
+        session_errors: u64,
+    },
+    Wakes {
+        signals: u64,
+        takes: u64,
+        notifications: u64,
+    },
+    Output {
+        stdout_peak_bytes: u64,
+        stdout_rejected_bytes: u64,
+        stderr_bytes: u64,
+        stderr_dropped: u64,
+    },
+    SlowConsumer {
+        latched: bool,
+    },
+    SessionErrors {
+        count: u64,
+    },
+    Verified {
+        verified: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TraceEventKind {
     WakeScheduled {
         wake_id: WakeId,
@@ -604,6 +998,14 @@ pub enum TraceEventKind {
     Service {
         actor: ActorId,
         event: ServiceTraceEvent,
+    },
+    Acquisition {
+        actor: ActorId,
+        event: AcquisitionTraceEvent,
+    },
+    Supervisor {
+        actor: ActorId,
+        event: SupervisorTraceEvent,
     },
 }
 
@@ -734,6 +1136,15 @@ fn encode_fault(output: &mut Vec<u8>, fault: FaultSpec) {
         FaultSpec::Replay { ordinal, fault } => {
             output.extend_from_slice(b" kind=replay_fault");
             push_key_u64(output, "ordinal", ordinal as u64);
+            push_key_token(output, "fault", fault.name());
+        }
+        FaultSpec::Acquisition { ordinal, fault } => {
+            output.extend_from_slice(b" kind=acquisition_fault");
+            push_key_u64(output, "ordinal", ordinal as u64);
+            push_key_token(output, "fault", fault.name());
+        }
+        FaultSpec::Supervisor { fault } => {
+            output.extend_from_slice(b" kind=supervisor_fault");
             push_key_token(output, "fault", fault.name());
         }
     }
@@ -925,6 +1336,271 @@ fn encode_service_event(output: &mut Vec<u8>, event: ServiceTraceEvent) {
     push_key_u64(output, "generation", event.generation);
 }
 
+fn encode_acquisition_event(output: &mut Vec<u8>, event: AcquisitionTraceEvent) {
+    match event {
+        AcquisitionTraceEvent::Camera {
+            action,
+            generation,
+            devices,
+            attempt,
+        } => {
+            push_key_token(output, "event", "camera");
+            push_key_token(output, "action", action.name());
+            push_key_u64(output, "generation", generation);
+            push_key_u64(output, "devices", devices);
+            push_key_u64(output, "attempt", attempt as u64);
+        }
+        AcquisitionTraceEvent::Configuration {
+            decision,
+            request_id,
+            session_generation,
+        } => {
+            push_key_token(output, "event", "configuration");
+            push_key_token(output, "decision", decision.name());
+            push_key_u64(output, "request_id", request_id);
+            push_key_u64(output, "session_generation", session_generation);
+        }
+        AcquisitionTraceEvent::Recording { state, epoch } => {
+            push_key_token(output, "event", "recording");
+            push_key_token(output, "state", state.name());
+            push_key_u64(output, "epoch", epoch);
+        }
+        AcquisitionTraceEvent::StartRejected { failure } => {
+            push_key_token(output, "event", "start_rejected");
+            push_key_token(output, "reason", failure.name());
+        }
+        AcquisitionTraceEvent::Batch {
+            sensor_clock_us,
+            events,
+            triggers,
+            outcome,
+        } => {
+            push_key_token(output, "event", "batch");
+            push_key_u64(output, "sensor_clock_us", sensor_clock_us);
+            push_key_u64(output, "events", events);
+            push_key_u64(output, "triggers", triggers);
+            push_key_token(output, "outcome", outcome.name());
+            if let AcquisitionBatchOutcome::Accepted {
+                recorded,
+                preview_routed,
+                diagnostics,
+            } = outcome
+            {
+                push_key_u64(output, "recorded", u64::from(recorded));
+                push_key_u64(output, "preview_routed", u64::from(preview_routed));
+                push_key_u64(output, "diagnostics", u64::from(diagnostics));
+            }
+        }
+        AcquisitionTraceEvent::Piezo { samples, outcome } => {
+            push_key_token(output, "event", "piezo");
+            push_key_u64(output, "samples", samples);
+            push_key_token(output, "outcome", outcome.name());
+        }
+        AcquisitionTraceEvent::Channel { channel, health } => {
+            push_key_token(output, "event", "channel");
+            push_key_token(output, "channel", channel.name());
+            push_key_token(output, "health", health.name());
+        }
+        AcquisitionTraceEvent::Preview {
+            state,
+            sequence,
+            interval_ns,
+            skipped_batches,
+            pending_bytes,
+            pending_limit,
+            immediate,
+        } => {
+            push_key_token(output, "event", "preview");
+            push_key_token(output, "state", state.name());
+            push_key_u64(output, "sequence", sequence);
+            push_key_u64(output, "interval_ns", interval_ns);
+            push_key_u64(output, "skipped_batches", skipped_batches);
+            push_key_u64(output, "pending_bytes", pending_bytes);
+            push_key_u64(output, "pending_limit", pending_limit);
+            push_key_u64(output, "immediate", u64::from(immediate));
+        }
+        AcquisitionTraceEvent::Rerun {
+            state,
+            sampled_events,
+            skipped_batches,
+            queue_bytes,
+            queue_limit,
+        } => {
+            push_key_token(output, "event", "rerun");
+            push_key_token(output, "state", state.name());
+            push_key_u64(output, "sampled_events", sampled_events);
+            push_key_u64(output, "skipped_batches", skipped_batches);
+            push_key_u64(output, "queue_bytes", queue_bytes);
+            push_key_u64(output, "queue_limit", queue_limit);
+        }
+        AcquisitionTraceEvent::HotPixel {
+            status,
+            generation,
+            candidates,
+            mask_words,
+            evidence_available,
+        } => {
+            push_key_token(output, "event", "hot_pixel");
+            push_key_token(output, "status", status.name());
+            push_key_u64(output, "generation", generation);
+            push_key_u64(output, "candidates", candidates as u64);
+            push_key_u64(output, "mask_words", mask_words);
+            push_key_u64(output, "evidence_available", u64::from(evidence_available));
+        }
+        AcquisitionTraceEvent::Bounds {
+            channel,
+            bytes,
+            byte_limit,
+            count,
+            count_limit,
+        } => {
+            push_key_token(output, "event", "bounds");
+            push_key_token(output, "channel", channel.name());
+            push_key_u64(output, "bytes", bytes);
+            push_key_u64(output, "byte_limit", byte_limit);
+            push_key_u64(output, "count", count);
+            push_key_u64(output, "count_limit", count_limit);
+        }
+        AcquisitionTraceEvent::Fault { fault, recovered } => {
+            push_key_token(output, "event", "fault");
+            push_key_token(output, "fault", fault.name());
+            push_key_u64(output, "recovered", u64::from(recovered));
+        }
+        AcquisitionTraceEvent::Finalize {
+            raw_complete,
+            derived_complete,
+            queue_empty,
+            admitted_events,
+            admitted_triggers,
+            admitted_piezo,
+            derived_events,
+            derived_triggers,
+            derived_piezo,
+            raw_blocks_admitted,
+            raw_blocks_written,
+        } => {
+            push_key_token(output, "event", "finalize");
+            push_key_u64(output, "raw_complete", u64::from(raw_complete));
+            push_key_u64(output, "derived_complete", u64::from(derived_complete));
+            push_key_u64(output, "queue_empty", u64::from(queue_empty));
+            push_key_u64(output, "admitted_events", admitted_events);
+            push_key_u64(output, "admitted_triggers", admitted_triggers);
+            push_key_u64(output, "admitted_piezo", admitted_piezo);
+            push_key_u64(output, "derived_events", derived_events);
+            push_key_u64(output, "derived_triggers", derived_triggers);
+            push_key_u64(output, "derived_piezo", derived_piezo);
+            push_key_u64(output, "raw_blocks_admitted", raw_blocks_admitted);
+            push_key_u64(output, "raw_blocks_written", raw_blocks_written);
+        }
+        AcquisitionTraceEvent::Shutdown {
+            preview_closed,
+            rerun_closed,
+            queue_empty,
+            failed_channels,
+            total_channels,
+        } => {
+            push_key_token(output, "event", "shutdown");
+            push_key_u64(output, "preview_closed", u64::from(preview_closed));
+            push_key_u64(output, "rerun_closed", u64::from(rerun_closed));
+            push_key_u64(output, "queue_empty", u64::from(queue_empty));
+            push_key_u64(output, "failed_channels", failed_channels);
+            push_key_u64(output, "total_channels", total_channels);
+        }
+    }
+}
+
+fn encode_supervisor_event(output: &mut Vec<u8>, event: SupervisorTraceEvent) {
+    match event {
+        SupervisorTraceEvent::Spec { seed, fault } => {
+            push_key_token(output, "event", "spec");
+            push_key_u64(output, "seed", seed);
+            push_key_token(output, "fault", fault.name());
+        }
+        SupervisorTraceEvent::Outcome {
+            outcome,
+            steps,
+            virtual_time_ns,
+        } => {
+            push_key_token(output, "event", "outcome");
+            push_key_token(output, "outcome", outcome.name());
+            push_key_u64(output, "steps", steps as u64);
+            push_key_u64(output, "virtual_time_ns", virtual_time_ns);
+        }
+        SupervisorTraceEvent::Commands {
+            count,
+            delivered,
+            failed,
+        } => {
+            push_key_token(output, "event", "commands");
+            push_key_u64(output, "count", count);
+            push_key_u64(output, "delivered", delivered);
+            push_key_u64(output, "failed", failed);
+        }
+        SupervisorTraceEvent::Cleanup {
+            stages,
+            effects,
+            escalations,
+            poisoned,
+        } => {
+            push_key_token(output, "event", "cleanup");
+            push_key_u64(output, "stages", stages);
+            push_key_u64(output, "effects", effects);
+            push_key_u64(output, "escalations", escalations as u64);
+            push_key_u64(output, "poisoned", u64::from(poisoned));
+        }
+        SupervisorTraceEvent::Process { reaped } => {
+            push_key_token(output, "event", "process");
+            push_key_u64(output, "reaped", reaped);
+        }
+        SupervisorTraceEvent::Protocol {
+            failures,
+            stale_rejections,
+            duplicate_rejections,
+            session_errors,
+        } => {
+            push_key_token(output, "event", "protocol");
+            push_key_u64(output, "failures", failures);
+            push_key_u64(output, "stale_rejections", stale_rejections);
+            push_key_u64(output, "duplicate_rejections", duplicate_rejections);
+            push_key_u64(output, "session_errors", session_errors);
+        }
+        SupervisorTraceEvent::Wakes {
+            signals,
+            takes,
+            notifications,
+        } => {
+            push_key_token(output, "event", "wakes");
+            push_key_u64(output, "signals", signals);
+            push_key_u64(output, "takes", takes);
+            push_key_u64(output, "notifications", notifications);
+        }
+        SupervisorTraceEvent::Output {
+            stdout_peak_bytes,
+            stdout_rejected_bytes,
+            stderr_bytes,
+            stderr_dropped,
+        } => {
+            push_key_token(output, "event", "output");
+            push_key_u64(output, "stdout_peak_bytes", stdout_peak_bytes);
+            push_key_u64(output, "stdout_rejected_bytes", stdout_rejected_bytes);
+            push_key_u64(output, "stderr_bytes", stderr_bytes);
+            push_key_u64(output, "stderr_dropped", stderr_dropped);
+        }
+        SupervisorTraceEvent::SlowConsumer { latched } => {
+            push_key_token(output, "event", "slow_consumer");
+            push_key_u64(output, "latched", u64::from(latched));
+        }
+        SupervisorTraceEvent::SessionErrors { count } => {
+            push_key_token(output, "event", "session_errors");
+            push_key_u64(output, "count", count);
+        }
+        SupervisorTraceEvent::Verified { verified } => {
+            push_key_token(output, "event", "verified");
+            push_key_u64(output, "verified", u64::from(verified));
+        }
+    }
+}
+
 fn encode_event(event: TraceEventKind, output: &mut Vec<u8>) {
     match event {
         TraceEventKind::WakeScheduled {
@@ -1114,6 +1790,16 @@ fn encode_event(event: TraceEventKind, output: &mut Vec<u8>) {
             output.extend_from_slice(b"service");
             push_key_u64(output, "actor", actor.raw() as u64);
             encode_service_event(output, event);
+        }
+        TraceEventKind::Acquisition { actor, event } => {
+            output.extend_from_slice(b"acquisition");
+            push_key_u64(output, "actor", actor.raw() as u64);
+            encode_acquisition_event(output, event);
+        }
+        TraceEventKind::Supervisor { actor, event } => {
+            output.extend_from_slice(b"supervisor");
+            push_key_u64(output, "actor", actor.raw() as u64);
+            encode_supervisor_event(output, event);
         }
     }
 }

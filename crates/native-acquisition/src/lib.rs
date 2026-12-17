@@ -18,7 +18,7 @@ pub use camera::{
     CameraConfigurationState, CameraConfigurationSubmission, CameraConfigurationSubmissionError,
     CameraConfigurationTicket, CameraConnection, CameraDeviceEnumerator, CameraDiscoveryError,
     CameraFailureClass, CameraIdentity, CameraModelId, CameraProbeOutcome, CameraReconcileAction,
-    CameraReconcileTrigger, CameraReconciler, CameraSelector, CameraSessionCore,
+    CameraReconcileTrigger, CameraReconciler, CameraSelector, CameraSerial, CameraSessionCore,
     CameraSessionState, CameraSupport, CameraTopology, CameraUsbSpeed, DiscoveredCamera,
     DisplayCall, EnumeratedCamera, PendingDisplayConfiguration, PendingSensorConfiguration,
     ReconcileGeneration, SensorCall, camera_reopen_block_reason, default_evk4_capabilities,

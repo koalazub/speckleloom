@@ -41,7 +41,7 @@ impl MessageId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WakeReason {
     ClientSend,
     ClientTimeout,
@@ -52,6 +52,10 @@ pub enum WakeReason {
     ReplayExportComplete,
     ReplayAck,
     ServiceStep,
+    AcquisitionStep,
+    PreviewCadence,
+    SupervisorStep,
+    SupervisorDeadline,
 }
 
 impl WakeReason {
@@ -66,6 +70,10 @@ impl WakeReason {
             Self::ReplayExportComplete => "replay_export_complete",
             Self::ReplayAck => "replay_ack",
             Self::ServiceStep => "service_step",
+            Self::AcquisitionStep => "acquisition_step",
+            Self::PreviewCadence => "preview_cadence",
+            Self::SupervisorStep => "supervisor_step",
+            Self::SupervisorDeadline => "supervisor_deadline",
         }
     }
 }

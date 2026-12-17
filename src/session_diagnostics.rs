@@ -1,5 +1,5 @@
-use app_service_core::NoticeSeverity;
 use crate::capture_protocol::Source;
+use app_service_core::NoticeSeverity;
 
 #[path = "diagnostic_category.rs"]
 mod category;
@@ -684,7 +684,10 @@ mod tests {
             recording.severity(),
             DiagnosticSeverity::from_notice_severity(failure)
         );
-        assert_eq!(failure.placement(), app_service_core::NoticePlacement::SideTray);
+        assert_eq!(
+            failure.placement(),
+            app_service_core::NoticePlacement::SideTray
+        );
         assert!(!failure.placement().layout_shift());
         let camera = SessionDiagnostic::from_category(
             DiagnosticCategory::CameraUnavailable,

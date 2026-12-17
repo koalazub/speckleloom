@@ -26,9 +26,7 @@ fn core_exit_status(status: &std::process::ExitStatus) -> CoreExitStatus {
         Some(number) if number == Signal::Interrupt.number() => {
             CoreExitStatus::Signal(Signal::Interrupt)
         }
-        Some(number) if number == Signal::User1.number() => {
-            CoreExitStatus::Signal(Signal::User1)
-        }
+        Some(number) if number == Signal::User1.number() => CoreExitStatus::Signal(Signal::User1),
         _ => CoreExitStatus::Signal(Signal::Kill),
     }
 }
@@ -1071,11 +1069,10 @@ pub fn run_worker(
                             .record(process_pid)
                             .is_some_and(|record| record.phase.is_live())
                     {
-                        let _ = processes
-                            .transition(process_pid, ProcessEvent::Signal(Signal::User1));
-                    } else if !native_shutdown {
                         let _ =
-                            processes.deliver_signal_to_group(Pid(process_id), Signal::Kill);
+                            processes.transition(process_pid, ProcessEvent::Signal(Signal::User1));
+                    } else if !native_shutdown {
+                        let _ = processes.deliver_signal_to_group(Pid(process_id), Signal::Kill);
                     }
                     match Command::new("/bin/kill")
                         .args(["-s", signal, &group])

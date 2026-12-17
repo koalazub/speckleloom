@@ -1442,7 +1442,10 @@ mod tests {
             Ok(self.contents.borrow().clone())
         }
 
-        fn write_atomic(&self, content: &str) -> Result<(), app_service_core::SettingsStorageError> {
+        fn write_atomic(
+            &self,
+            content: &str,
+        ) -> Result<(), app_service_core::SettingsStorageError> {
             if self.fail_write {
                 return Err(app_service_core::SettingsStorageError::Write(
                     "disk full".into(),
@@ -1507,11 +1510,7 @@ mod tests {
             path: missing.as_path(),
         };
         assert_eq!(missing_storage.read().unwrap(), None);
-        write_rendered_settings(
-            &missing_storage,
-            &Settings::default().render_config(),
-        )
-        .unwrap();
+        write_rendered_settings(&missing_storage, &Settings::default().render_config()).unwrap();
         assert!(
             missing_storage
                 .read()

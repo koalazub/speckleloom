@@ -197,6 +197,20 @@ fn real_write_mcap_recording(
 }
 
 #[test]
+fn every_scenario_plan_round_trips_with_stable_config_hash() {
+    for &scenario in ScenarioId::ALL {
+        let plan = ScenarioPlan::default_for(scenario);
+        plan.validate().unwrap();
+        assert_eq!(ScenarioId::parse(scenario.name()).unwrap(), scenario);
+        let canonical = plan.canonical_json().unwrap();
+        let parsed = ScenarioPlan::from_json_str(&canonical).unwrap();
+        assert_eq!(parsed, plan);
+        assert_eq!(parsed.config_hash().unwrap(), plan.config_hash().unwrap());
+        assert!(canonical.contains(&format!("\"scenario\":\"{}\"", scenario.name())));
+    }
+}
+
+#[test]
 fn parity_harness_detects_injected_drift() {
     let bytes = [1_u8, 2, 3, 4];
     assert_eq!(check_parity_bytes("artifact", &bytes, &bytes), Ok(()));

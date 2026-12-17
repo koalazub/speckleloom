@@ -291,7 +291,7 @@ fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
     assert!(scenarios.status.success());
     assert_eq!(
         stdout(&scenarios),
-        "protocol_pipeline\napp_service\nreplay_worker\n"
+        "protocol_pipeline\napp_service\nreplay_worker\nacquisition_recording\nsupervisor_process\n"
     );
     let faults = run_cli(&["list-faults"]);
     assert!(faults.status.success());
@@ -329,4 +329,19 @@ fn cli_lists_scenarios_faults_validates_plan_and_emits_json() {
     assert!(json_stdout.contains("\"scenario\":\"protocol_pipeline\""));
     assert!(json_stdout.contains("\"replay_command\":\"capture-sim replay --seed 3"));
     assert!(json_stdout.contains(&format!("\"config_sha256\":\"{config_hash}\"")));
+
+    for scenario in [
+        ScenarioId::AcquisitionRecording,
+        ScenarioId::SupervisorProcess,
+    ] {
+        let name = scenario.name();
+        let validate = run_cli(&["validate-plan", "--scenario", name]);
+        assert!(validate.status.success(), "{}", stderr(&validate));
+        assert_eq!(field(&stdout(&validate), "scenario"), name);
+        let run = run_cli(&["run", "--seed", "3", "--scenario", name, "--json"]);
+        assert!(run.status.success(), "{}", stderr(&run));
+        let run_stdout = stdout(&run);
+        assert!(run_stdout.contains("\"status\":\"passed\""));
+        assert!(run_stdout.contains(&format!("\"scenario\":\"{name}\"")));
+    }
 }

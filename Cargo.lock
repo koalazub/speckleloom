@@ -1035,6 +1035,7 @@ dependencies = [
  "app-service-core",
  "capture-protocol",
  "event-filters",
+ "native-acquisition",
  "native-replay",
  "native-stream-types",
  "serde",
