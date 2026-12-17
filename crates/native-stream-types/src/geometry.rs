@@ -263,7 +263,7 @@ pub struct SensorMaskProfile {
 
 impl SensorMaskProfile {
     pub const fn from_bit_count(bit_count: u32) -> Self {
-        let word_count = (bit_count as usize + u64::BITS as usize - 1) / u64::BITS as usize;
+        let word_count = (bit_count as usize).div_ceil(u64::BITS as usize);
         let trailing_bits = bit_count % u64::BITS;
         Self {
             bit_count,

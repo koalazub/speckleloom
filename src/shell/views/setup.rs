@@ -1,16 +1,26 @@
 use crate::*;
 use gpui::prelude::FluentBuilder;
 
+pub(crate) struct SetupCardContext {
+    pub output_folder_name: SharedString,
+    pub hardware_state: ui_design::CameraHardwareState,
+    pub hardware_label: SharedString,
+    pub hardware_detail: SharedString,
+}
+
 pub(crate) fn setup_card(
     capture: &CaptureWindow,
     s: &Snapshot,
     p: ui_design::Palette,
-    output_folder_name: SharedString,
-    hardware_state: ui_design::CameraHardwareState,
-    hardware_label: SharedString,
-    hardware_detail: SharedString,
+    context: SetupCardContext,
     cx: &mut Context<'_, CaptureWindow>,
 ) -> Stateful<Div> {
+    let SetupCardContext {
+        output_folder_name,
+        hardware_state,
+        hardware_label,
+        hardware_detail,
+    } = context;
     let active = matches!(s.phase, Phase::Starting | Phase::Running | Phase::Stopping);
     let connection = ui_design::CameraConnectionState::from_snapshot(s);
     let connection_color = connection.color(p);

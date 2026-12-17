@@ -177,21 +177,16 @@ fn accept_failure_policy(error: &io::Error) -> AcceptFailurePolicy {
         | io::ErrorKind::ConnectionReset
         | io::ErrorKind::TimedOut => AcceptFailurePolicy::Retry,
         _ => match error.raw_os_error() {
-            Some(code)
-                if matches!(
-                    code,
-                    libc::EMFILE
-                        | libc::ENFILE
-                        | libc::ENOBUFS
-                        | libc::ENOMEM
-                        | libc::EAGAIN
-                        | libc::EINTR
-                        | libc::ECONNABORTED
-                        | libc::EPROTO
-                ) =>
-            {
-                AcceptFailurePolicy::Retry
-            }
+            Some(
+                libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EAGAIN
+                | libc::EINTR
+                | libc::ECONNABORTED
+                | libc::EPROTO,
+            ) => AcceptFailurePolicy::Retry,
             _ => AcceptFailurePolicy::FailClosed,
         },
     }
@@ -707,28 +702,42 @@ fn listener_loop(
     faults: Arc<Mutex<Option<BridgeWorkerFault>>>,
 ) {
     let mut spawner = ThreadConnectionSpawner;
-    run_listener_loop(
-        &listener,
+    run_listener_loop(ListenerLoopContext {
+        listener: &listener,
         state,
         commands,
         stop,
         wake,
         shutdown,
         faults,
-        &mut spawner,
-    );
+        spawner: &mut spawner,
+    });
 }
 
-fn run_listener_loop(
-    listener: &impl ConnectionAccept,
+struct ListenerLoopContext<'a, L: ConnectionAccept, S: ConnectionSpawner> {
+    listener: &'a L,
     state: Arc<Mutex<BridgeState>>,
     commands: BridgeCommandQueue,
     stop: Arc<AtomicBool>,
     wake: Arc<BridgeWake>,
     shutdown: Arc<BridgeWake>,
     faults: Arc<Mutex<Option<BridgeWorkerFault>>>,
-    spawner: &mut impl ConnectionSpawner,
+    spawner: &'a mut S,
+}
+
+fn run_listener_loop<L: ConnectionAccept, S: ConnectionSpawner>(
+    context: ListenerLoopContext<'_, L, S>,
 ) {
+    let ListenerLoopContext {
+        listener,
+        state,
+        commands,
+        stop,
+        wake,
+        shutdown,
+        faults,
+        spawner,
+    } = context;
     let mut backoff = AcceptBackoff::new(ACCEPT_RETRY_INITIAL_DELAY, ACCEPT_RETRY_MAXIMUM_DELAY);
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -1160,16 +1169,16 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let commands = BridgeCommandQueue::new();
         let faults = Arc::new(Mutex::new(None));
-        run_listener_loop(
-            &listener,
-            Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
-            commands.clone(),
-            Arc::clone(&stop),
+        run_listener_loop(ListenerLoopContext {
+            listener: &listener,
+            state: Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
+            commands: commands.clone(),
+            stop: Arc::clone(&stop),
             wake,
             shutdown,
-            Arc::clone(&faults),
-            &mut UnusedSpawner,
-        );
+            faults: Arc::clone(&faults),
+            spawner: &mut UnusedSpawner,
+        });
         assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
         assert!(!stop.load(Ordering::SeqCst));
         assert!(!commands.is_closed());
@@ -1196,16 +1205,16 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let commands = BridgeCommandQueue::new();
         let faults = Arc::new(Mutex::new(None));
-        run_listener_loop(
-            &listener,
-            Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
-            commands.clone(),
-            Arc::clone(&stop),
+        run_listener_loop(ListenerLoopContext {
+            listener: &listener,
+            state: Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
+            commands: commands.clone(),
+            stop: Arc::clone(&stop),
             wake,
             shutdown,
-            Arc::clone(&faults),
-            &mut UnusedSpawner,
-        );
+            faults: Arc::clone(&faults),
+            spawner: &mut UnusedSpawner,
+        });
         assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
         assert!(stop.load(Ordering::SeqCst));
         assert!(commands.is_closed());
@@ -1228,16 +1237,16 @@ mod tests {
         };
         let commands = BridgeCommandQueue::new();
         let faults = Arc::new(Mutex::new(None));
-        run_listener_loop(
-            &listener,
-            Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
-            commands.clone(),
-            Arc::clone(&stop),
-            Arc::new(BridgeWake::new()),
-            Arc::new(BridgeWake::new()),
-            Arc::clone(&faults),
-            &mut spawner,
-        );
+        run_listener_loop(ListenerLoopContext {
+            listener: &listener,
+            state: Arc::new(Mutex::new(BridgeState::with_first_sequence_one())),
+            commands: commands.clone(),
+            stop: Arc::clone(&stop),
+            wake: Arc::new(BridgeWake::new()),
+            shutdown: Arc::new(BridgeWake::new()),
+            faults: Arc::clone(&faults),
+            spawner: &mut spawner,
+        });
         assert_eq!(listener.calls.load(Ordering::SeqCst), 1);
         assert_eq!(spawner.calls.load(Ordering::SeqCst), 1);
         assert!(stop.load(Ordering::SeqCst));

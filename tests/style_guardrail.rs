@@ -90,15 +90,14 @@ fn numeric_px_violation(line: &str) -> Option<String> {
                 .chars()
                 .next()
                 .is_some_and(|character| character.is_ascii_digit())
+                && numeric_token_value(literal) != 0.0
             {
-                if numeric_token_value(literal) != 0.0 {
-                    let snippet = line[index..]
-                        .split(')')
-                        .next()
-                        .map(|inner| format!("{inner})"))
-                        .unwrap_or_else(|| "px(".to_owned());
-                    return Some(snippet);
-                }
+                let snippet = line[index..]
+                    .split(')')
+                    .next()
+                    .map(|inner| format!("{inner})"))
+                    .unwrap_or_else(|| "px(".to_owned());
+                return Some(snippet);
             }
         }
         start = argument_start;
@@ -167,7 +166,7 @@ fn literal_rem_multiplier_violation(line: &str) -> Option<String> {
                     && numeric_token_value(literal) != 0.0
                 {
                     let end = line[index..]
-                        .find(|character: char| character == ',' || character == ';')
+                        .find([',', ';'])
                         .map(|offset| index + offset + 1)
                         .unwrap_or(line.len());
                     return Some(line[index..end].trim().to_owned());

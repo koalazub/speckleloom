@@ -959,10 +959,12 @@ impl Render for CaptureWindow {
             self,
             &s,
             p,
-            output_folder_name.clone(),
-            hardware_state,
-            hardware_label,
-            hardware_detail,
+            SetupCardContext {
+                output_folder_name: output_folder_name.clone(),
+                hardware_state,
+                hardware_label,
+                hardware_detail,
+            },
             cx,
         );
         let bench_piezo = bench_piezo_card(self, &s, p, preferences, cx);

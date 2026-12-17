@@ -1458,11 +1458,13 @@ fn sensor_validation_rejects_y_mask_trailing_bits_and_rate_bounds() {
             "rate_limiter.maximum_events_per_period"
         ))
     );
-    let mut maximum_rate = DeviceSensorConfiguration::default();
-    maximum_rate.rate_limiter = Some(RateLimiter {
-        reference_period_us: MAX_RATE_LIMITER_PERIOD_US,
-        maximum_events_per_period: MAX_RATE_LIMITER_EVENTS,
-    });
+    let maximum_rate = DeviceSensorConfiguration {
+        rate_limiter: Some(RateLimiter {
+            reference_period_us: MAX_RATE_LIMITER_PERIOD_US,
+            maximum_events_per_period: MAX_RATE_LIMITER_EVENTS,
+        }),
+        ..DeviceSensorConfiguration::default()
+    };
     assert_eq!(validate_sensor_configuration(&maximum_rate, None), Ok(()));
     let detailed = validate_sensor_configuration_detailed(&oversized_rate, None).unwrap_err();
     assert_eq!(

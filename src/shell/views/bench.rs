@@ -75,7 +75,7 @@ pub(crate) fn bench_piezo_card(
                 ("Not found on USB".to_owned(), p.warning)
             }
             native_instruments::InstrumentSetupState::Failed { message, .. } => (
-                ui_design::concise_instrument_message("Waveform generator", &message),
+                ui_design::concise_instrument_message("Waveform generator", message),
                 p.danger,
             ),
         }
@@ -95,7 +95,7 @@ pub(crate) fn bench_piezo_card(
                 ("Not found on USB".to_owned(), p.warning)
             }
             native_instruments::InstrumentSetupState::Failed { message, .. } => (
-                ui_design::concise_instrument_message("Oscilloscope", &message),
+                ui_design::concise_instrument_message("Oscilloscope", message),
                 p.danger,
             ),
         }

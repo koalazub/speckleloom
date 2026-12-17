@@ -269,7 +269,7 @@ fn queue_stop_failure(
 ) -> Option<DerivedOutputFailure> {
     queue
         .admission_failure()
-        .map(|message| DerivedOutputFailure::finish(message))
+        .map(DerivedOutputFailure::finish)
         .or_else(|| spool_failure.clone())
 }
 
