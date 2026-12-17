@@ -1236,7 +1236,7 @@ fn pending_start_and_queue_overflow_abort_without_successful_finalization() {
     assert!(!recording.finalized());
     assert!(
         recording
-            .error
+            .error_text()
             .as_deref()
             .is_some_and(|message| message.contains("budget"))
     );

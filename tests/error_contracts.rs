@@ -12,8 +12,7 @@ fn typed_library_errors_preserve_thiserror_source_chains() {
         source: std::io::Error::other("hash source leaf"),
     };
     let error = prophesee_events::raw_evt3::DerivationError::Source(read);
-    let inner = Error::source(&error).expect("derivation source");
-    let leaf = Error::source(inner).expect("io source");
+    let leaf = Error::source(&error).expect("derivation transparent source");
     assert!(leaf.to_string().contains("hash source leaf"), "{leaf}");
 
     let index = prophesee_events::replay_index::ReplayIndexError::OpenSource {

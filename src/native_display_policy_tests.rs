@@ -685,7 +685,11 @@ fn native_display_production_preview_ack_manual_rollback_and_recording_conservat
         let stats = harness.stats.lock().unwrap();
         assert_eq!(stats.recording.derived.events_written, 1_005);
         assert_eq!(stats.recording.derived.triggers_written, 6);
-        assert!(stats.recording.finalized(), "{:?}", stats.recording.error);
+        assert!(
+            stats.recording.finalized(),
+            "{:?}",
+            stats.recording.error_text()
+        );
         assert_eq!(stats.recording.phase(), wire::RecordingPhase::Completed);
     }
     let bytes = fs::read(&path).unwrap();

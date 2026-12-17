@@ -64,14 +64,14 @@ fn run_cli_anyhow(cancellation_flag: &AtomicBool) -> anyhow::Result<()> {
         Some("raw-seek") => commands::raw_seek(&input, &mut args),
         Some("inspect") => {
             if args.next().is_some() {
-                Err(usage())
+                Err(usage().to_owned())
             } else {
                 commands::inspect(&input)
             }
         }
         Some("triggers") => {
             if args.next().is_some() {
-                Err(usage())
+                Err(usage().to_owned())
             } else {
                 commands::list_triggers(&input)
             }
@@ -82,7 +82,7 @@ fn run_cli_anyhow(cancellation_flag: &AtomicBool) -> anyhow::Result<()> {
                     Err("export requires --output NEW_DIRECTORY".into())
                 } else if let Some(destination) = args.next().map(PathBuf::from) {
                     if args.next().is_some() {
-                        Err(usage())
+                        Err(usage().to_owned())
                     } else {
                         commands::export(&input, &destination, cancellation)
                     }
@@ -90,13 +90,13 @@ fn run_cli_anyhow(cancellation_flag: &AtomicBool) -> anyhow::Result<()> {
                     Err("export requires an output directory".into())
                 }
             } else {
-                Err(usage())
+                Err(usage().to_owned())
             }
         }
         Some("view") => commands::view(&input, &mut args, cancellation),
         Some("observe") => commands::observe(&input, &mut args, cancellation),
         Some("analyze") => commands::analyze(&input, &mut args, cancellation),
-        _ => Err(usage()),
+        _ => Err(usage().to_owned()),
     };
     result
         .map_err(anyhow::Error::msg)

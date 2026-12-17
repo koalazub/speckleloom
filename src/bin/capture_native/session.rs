@@ -166,7 +166,13 @@ impl CommandContext<'_> {
                     bus: self.bus,
                     hot_pixel: self.hot_pixel.recording_evidence(),
                 }
-                .submit_with_context(&path, requested_accumulation, &context)?;
+                .submit_with_context(&path, requested_accumulation, &context)
+                .map_err(|failure| {
+                    NativeWorkerFailure::categorized(
+                        failure.category(),
+                        failure.message().to_owned(),
+                    )
+                })?;
             }
             WorkerCommand::StopRecording => {
                 if self.recording.raw_is_finalizing() {
