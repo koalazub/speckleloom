@@ -1,27 +1,34 @@
+use std::cell::Cell;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
+use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use native_acquisition::{
-    AcquisitionCore, AcquisitionFailure, AcquisitionFailureKind, BatchRouting,
-    CameraConfigurationCallStatus, CameraConfigurationDecision, CameraConfigurationRuntime,
-    CameraConfigurationSubmission, CameraConfigurationTicket, CameraDiscoveryError, CameraModelId,
-    CameraOpenErrorKind, CameraOpenFailure, CameraProbeOutcome, CameraReconcileAction,
-    CameraReconcileTrigger, CameraReconciler, CameraSerial, CameraSessionCore, CameraUsbSpeed,
+    AcquisitionCore, AcquisitionFailure, AcquisitionFailureKind, BATCH_MAX_AGE, BatchRouting,
+    CameraBlock, CameraCatalog, CameraConfigurationCallStatus, CameraConfigurationDecision,
+    CameraConfigurationRuntime, CameraConfigurationSubmission, CameraConfigurationTicket,
+    CameraDecoder, CameraDiscoveryError, CameraModelId, CameraOpenErrorKind, CameraOpenFailure,
+    CameraProbeOutcome, CameraReconcileAction, CameraReconcileTrigger, CameraReconciler,
+    CameraRuntime, CameraRuntimeEvent, CameraSerial, CameraSessionCore, CameraUsbSpeed,
     CapturedBatch, ChannelId, DerivedOutputFailure, DerivedOutputFailureKind,
-    DeviceSensorConfiguration, EnumeratedCamera, FailureCategory, FrameImage,
+    DeviceSensorConfiguration, EnumeratedCamera, FailureCategory, FrameImage, HostTime,
     HotPixelBaselineStatus, HotPixelProfileState, HotPixelRecordingEvidence, HotPixelRuntime,
     LedgerSummary, McapStorageReceipt, MonoTime, PREVIEW_SLOT_BYTES_LIMIT, PiezoDrainOutcome,
-    PreviewPipeline, PreviewRenderer, PreviewSettings, PreviewWorkerOutput,
-    RECORDING_BATCH_HANDOFF_OVERHEAD, RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt,
-    RawRecordingCompletion, RawStorageAbort, RawStorageReceipt, RawTrialPhase, RecordEpoch,
+    PiezoLink, PiezoMachine, PiezoPhase, PiezoStepOutput, PreviewPipeline, PreviewRenderer,
+    PreviewSettings, PreviewWorkerOutput, RECORDING_BATCH_HANDOFF_OVERHEAD,
+    RERUN_QUEUE_BYTES_LIMIT, RawBlockReceipt, RawRecordingCompletion, RawStorageAbort,
+    RawStorageReceipt, RawTrialPhase, ReaderClock, ReaderWaiter, RecordEpoch,
     RecordingQueueCore, RecordingQueueEntry, RecordingQueueLimits, RecordingStartFailureKind,
     RecordingStorage, RecordingStorageError, RecordingStorageHandle, RecordingStorageRequest,
-    ReplaceLatestSlot, RerunCommand, RerunLifecycle, hot_pixel_report_packet,
-    initial_state_from_sensor, recording_start_configuration, reopened_state_from_sensor,
+    ReplaceLatestSlot, RerunCommand, RerunLifecycle, default_evk4_capabilities,
+    hot_pixel_report_packet, initial_state_from_sensor, recording_start_configuration,
+    reopened_state_from_sensor,
 };
 use native_stream_types::{
-    EVK4_HOT_PIXEL_PROFILE, NativeDeviceInfo, NativeDriverHealth, NativeEvent, NativeTrigger,
-    PiezoBatch, PiezoSample, SensorGeometry,
+    EVK4_HOT_PIXEL_PROFILE, MAX_NATIVE_BATCH_EVENTS, NativeDeviceInfo, NativeDriverHealth,
+    NativeEvent, NativeTrigger, PiezoBatch, SensorGeometry, encode_piezo_batch,
 };
 
 use crate::clock::SimDuration;
@@ -30,6 +37,11 @@ use crate::plan::{AcquisitionFault, FaultSpec, FaultTarget};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
 use crate::runner::{MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationError, SimulationEvent};
 use crate::scenarios::Simulation;
+use crate::storage::{
+    FaultOutcome, FaultPlan, FaultRule, FaultTrigger, FinalizationError, IoErrorClass, McapChannel,
+    McapRecording, PiezoSample as StoragePiezoSample, PiezoSpoolWriter, RawEvt3Recording,
+    RecordingMarker, StorageLimits, StorageLimitsError, Vfs, VfsOperation, VfsPath,
+};
 use crate::trace::{
     AcquisitionBatchOutcome, AcquisitionCameraAction, AcquisitionChannel, AcquisitionChannelHealth,
     AcquisitionConfigurationDecision, AcquisitionHotPixelStatus, AcquisitionPiezoOutcome,
@@ -51,6 +63,11 @@ const TARGET_FPS: u16 = 120;
 const ACCUMULATION_MS: u32 = 50;
 const FINAL_STEP_ORDINAL: u32 = 9;
 const EPOCH_UNIX_BASE_NS: u64 = 1_700_000_000_000_000_000;
+const RECORDING_PATH: &str = "trial.mcap";
+const RAW_PATH: &str = "trial.evt3";
+const PIEZO_SPOOL_PATH: &str = "trial.mcap.piezo.partial";
+const PIEZO_PORT: &str = "cu.sim.piezo";
+const SIM_CAMERA_MAGIC: [u8; 4] = *b"SCB1";
 
 fn emit(
     context: &mut ScenarioContext<'_>,
@@ -125,6 +142,575 @@ fn recording_lifecycle_name(lifecycle: native_acquisition::RecordingLifecycle) -
     }
 }
 
+struct SimCameraDeviceEnumerator {
+    attached: bool,
+    enumeration_failure: Option<CameraDiscoveryError>,
+}
+
+impl SimCameraDeviceEnumerator {
+    fn new() -> Self {
+        Self {
+            attached: true,
+            enumeration_failure: None,
+        }
+    }
+
+    fn set_attached(&mut self, attached: bool) {
+        self.attached = attached;
+    }
+
+    fn fail_next_enumeration(&mut self, error: CameraDiscoveryError) {
+        self.enumeration_failure = Some(error);
+    }
+
+    fn clear_enumeration_failure(&mut self) {
+        self.enumeration_failure = None;
+    }
+}
+
+impl CameraDeviceEnumerator for SimCameraDeviceEnumerator {
+    fn enumerate(&self) -> Result<Vec<EnumeratedCamera>, CameraDiscoveryError> {
+        if let Some(error) = &self.enumeration_failure {
+            return Err(error.clone());
+        }
+        if self.attached {
+            Ok(vec![enumerated_camera()])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
+struct SimCameraRuntime {
+    rng: DetRng,
+    next_sensor_clock_us: u64,
+    events: VecDeque<CameraRuntimeEvent>,
+    configuration_updates: u64,
+    polled_events: u64,
+    fail_next_configuration: bool,
+}
+
+impl SimCameraRuntime {
+    fn new(seed: SimSeed) -> Self {
+        Self {
+            rng: RngStream::new(seed, RngDomain::Transport, ACQUISITION_ACTOR, 1).generator(),
+            next_sensor_clock_us: 0,
+            events: VecDeque::new(),
+            configuration_updates: 0,
+            polled_events: 0,
+            fail_next_configuration: false,
+        }
+    }
+
+    fn next_sensor_clock(&mut self) -> u64 {
+        let jitter = self.rng.below(200);
+        let base = self.next_sensor_clock_us.max(5_000);
+        let next = base.saturating_add(1_000).saturating_add(jitter);
+        self.next_sensor_clock_us = next;
+        next
+    }
+
+    fn push_camera_block(
+        &mut self,
+        events: Vec<NativeEvent>,
+        triggers: Vec<NativeTrigger>,
+        sensor_clock_us: u64,
+        backlog_packets: u64,
+        dropped_packets: Option<u64>,
+        oldest_block_age_us: u64,
+    ) {
+        let bytes = encode_sim_camera_block(&events, &triggers, sensor_clock_us);
+        let received_monotonic_ns = sensor_clock_us.saturating_mul(1_000);
+        let received = HostTime::from_nanoseconds(
+            received_monotonic_ns,
+            EPOCH_UNIX_BASE_NS.saturating_add(received_monotonic_ns),
+        );
+        self.events.push_back(CameraRuntimeEvent::Block(CameraBlock {
+            bytes,
+            received,
+            first_after_overflow: false,
+            backlog_packets,
+            oldest_block_age_us,
+            dropped_packets,
+        }));
+    }
+
+    fn generate_events(
+        &mut self,
+        event_count: usize,
+        hot_pixel_events: usize,
+        sensor_clock_us: u64,
+    ) -> Vec<NativeEvent> {
+        let base_t = sensor_clock_us.saturating_sub(event_count as u64);
+        let mut events = Vec::with_capacity(event_count);
+        for index in 0..event_count {
+            let (x, y, on) = if index < hot_pixel_events {
+                (9, 9, true)
+            } else {
+                let x = self.rng.below(u64::from(SENSOR_WIDTH)) as u16;
+                let y = self.rng.below(u64::from(SENSOR_HEIGHT)) as u16;
+                let on = self.rng.next_bool();
+                (x, y, on)
+            };
+            events.push(NativeEvent {
+                t_us: base_t.saturating_add(index as u64),
+                x,
+                y,
+                on,
+            });
+        }
+        events
+    }
+
+    fn push_generated_block(
+        &mut self,
+        events: Vec<NativeEvent>,
+        triggers: Vec<NativeTrigger>,
+        sensor_clock_us: u64,
+        health_enabled: bool,
+    ) {
+        if health_enabled {
+            let backlog_packets = self.rng.below(4);
+            let oldest_block_age_us =
+                250_u64.saturating_add(self.rng.below(4).saturating_mul(250));
+            self.push_camera_block(
+                events,
+                triggers,
+                sensor_clock_us,
+                backlog_packets,
+                Some(0),
+                oldest_block_age_us,
+            );
+        } else {
+            self.push_camera_block(events, triggers, sensor_clock_us, 0, None, 0);
+        }
+    }
+
+    fn enqueue_next_batch(&mut self, event_count: usize, hot_pixel_events: usize) {
+        let sensor_clock_us = self.next_sensor_clock();
+        let events = self.generate_events(event_count, hot_pixel_events, sensor_clock_us);
+        let trigger_id = self.rng.below(4).saturating_add(1) as u8;
+        let triggers = vec![NativeTrigger {
+            t_us: sensor_clock_us,
+            id: trigger_id,
+            rising: true,
+        }];
+        let health_enabled = self.rng.next_bool();
+        self.push_generated_block(events, triggers, sensor_clock_us, health_enabled);
+    }
+
+    fn enqueue_hot_pixel_baseline(&mut self) {
+        let mut events = Vec::with_capacity(260);
+        for index in 0..240_u64 {
+            events.push(NativeEvent {
+                t_us: index.saturating_mul(10),
+                x: 9,
+                y: 9,
+                on: true,
+            });
+        }
+        for index in 0..20_u64 {
+            events.push(NativeEvent {
+                t_us: index.saturating_mul(100),
+                x: 3,
+                y: 4,
+                on: true,
+            });
+        }
+        let triggers = vec![NativeTrigger {
+            t_us: 5_000,
+            id: 1,
+            rising: true,
+        }];
+        self.next_sensor_clock_us = self.next_sensor_clock_us.max(5_000);
+        self.push_camera_block(events, triggers, 5_000, 0, None, 0);
+    }
+
+    fn enqueue_regressed_batch(&mut self, event_count: usize, sensor_clock_us: u64) {
+        let events = self.generate_events(event_count, 0, sensor_clock_us);
+        let triggers = vec![NativeTrigger {
+            t_us: sensor_clock_us,
+            id: 1,
+            rising: true,
+        }];
+        self.push_camera_block(events, triggers, sensor_clock_us, 0, None, 0);
+    }
+
+    fn enqueue_overflow(&mut self) {
+        self.events.push_back(CameraRuntimeEvent::Overflow);
+    }
+
+    fn enqueue_disconnected(&mut self) {
+        self.events
+            .push_back(CameraRuntimeEvent::Disconnected(CameraOpenFailure::new(
+                CameraOpenErrorKind::Unavailable,
+                "simulated camera hotplug disconnect",
+            )));
+    }
+}
+
+impl CameraRuntime for SimCameraRuntime {
+    fn poll_event(&mut self, _now: HostTime) -> CameraRuntimeEvent {
+        self.polled_events = self.polled_events.saturating_add(1);
+        match self.events.pop_front() {
+            Some(event) => event,
+            None => CameraRuntimeEvent::Idle,
+        }
+    }
+
+    fn backlog(&self) -> usize {
+        self.events.len()
+    }
+
+    fn update_configuration(
+        &mut self,
+        configuration: &DeviceSensorConfiguration,
+    ) -> Result<(), AcquisitionFailure> {
+        let _ = configuration;
+        self.configuration_updates = self.configuration_updates.saturating_add(1);
+        if self.fail_next_configuration {
+            self.fail_next_configuration = false;
+            return Err(AcquisitionFailure::new(
+                AcquisitionFailureKind::Configuration,
+                "simulated camera configuration driver failure",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct SimCameraDecoder {
+    fail_next_decode: bool,
+    decoded_blocks: u64,
+}
+
+impl SimCameraDecoder {
+    fn new() -> Self {
+        Self {
+            fail_next_decode: false,
+            decoded_blocks: 0,
+        }
+    }
+}
+
+impl CameraDecoder for SimCameraDecoder {
+    fn decode(&mut self, block: &CameraBlock) -> Result<Option<CapturedBatch>, AcquisitionFailure> {
+        if self.fail_next_decode {
+            self.fail_next_decode = false;
+            return Err(AcquisitionFailure::new(
+                AcquisitionFailureKind::PacketUnaligned,
+                "simulated EVT3 decode error",
+            ));
+        }
+        let batch = decode_sim_camera_block(
+            &block.bytes,
+            block.health(),
+            block.received.monotonic.nanoseconds(),
+        )?;
+        self.decoded_blocks = self.decoded_blocks.saturating_add(1);
+        Ok(Some(batch))
+    }
+}
+
+fn encode_sim_camera_block(
+    events: &[NativeEvent],
+    triggers: &[NativeTrigger],
+    sensor_clock_us: u64,
+) -> Vec<u8> {
+    let capacity = 20_usize
+        .saturating_add(events.len().saturating_mul(13))
+        .saturating_add(triggers.len().saturating_mul(10));
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(&SIM_CAMERA_MAGIC);
+    bytes.extend_from_slice(&sensor_clock_us.to_le_bytes());
+    bytes.extend_from_slice(&(events.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&(triggers.len() as u32).to_le_bytes());
+    for event in events {
+        bytes.extend_from_slice(&event.t_us.to_le_bytes());
+        bytes.extend_from_slice(&event.x.to_le_bytes());
+        bytes.extend_from_slice(&event.y.to_le_bytes());
+        bytes.push(u8::from(event.on));
+    }
+    for trigger in triggers {
+        bytes.extend_from_slice(&trigger.t_us.to_le_bytes());
+        bytes.push(trigger.id);
+        bytes.push(u8::from(trigger.rising));
+    }
+    bytes
+}
+
+fn decode_block_failure() -> AcquisitionFailure {
+    AcquisitionFailure::new(
+        AcquisitionFailureKind::PacketUnaligned,
+        "simulated camera block is malformed",
+    )
+}
+
+struct SimBlockCursor<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> SimBlockCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.offset)
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], AcquisitionFailure> {
+        let end = self
+            .offset
+            .checked_add(length)
+            .ok_or_else(decode_block_failure)?;
+        let slice = self
+            .bytes
+            .get(self.offset..end)
+            .ok_or_else(decode_block_failure)?;
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, AcquisitionFailure> {
+        match self.take(1)?.first().copied() {
+            Some(value) => Ok(value),
+            None => Err(decode_block_failure()),
+        }
+    }
+
+    fn read_u16(&mut self) -> Result<u16, AcquisitionFailure> {
+        match <[u8; 2]>::try_from(self.take(2)?) {
+            Ok(bytes) => Ok(u16::from_le_bytes(bytes)),
+            Err(_) => Err(decode_block_failure()),
+        }
+    }
+
+    fn read_u32(&mut self) -> Result<u32, AcquisitionFailure> {
+        match <[u8; 4]>::try_from(self.take(4)?) {
+            Ok(bytes) => Ok(u32::from_le_bytes(bytes)),
+            Err(_) => Err(decode_block_failure()),
+        }
+    }
+
+    fn read_u64(&mut self) -> Result<u64, AcquisitionFailure> {
+        match <[u8; 8]>::try_from(self.take(8)?) {
+            Ok(bytes) => Ok(u64::from_le_bytes(bytes)),
+            Err(_) => Err(decode_block_failure()),
+        }
+    }
+}
+
+fn decode_sim_camera_block(
+    bytes: &[u8],
+    health: Option<NativeDriverHealth>,
+    received_monotonic_ns: u64,
+) -> Result<CapturedBatch, AcquisitionFailure> {
+    let mut cursor = SimBlockCursor::new(bytes);
+    if cursor.take(4)? != &SIM_CAMERA_MAGIC[..] {
+        return Err(decode_block_failure());
+    }
+    let sensor_clock_us = cursor.read_u64()?;
+    let event_count = cursor.read_u32()? as usize;
+    let trigger_count = cursor.read_u32()? as usize;
+    if event_count > MAX_NATIVE_BATCH_EVENTS || trigger_count > MAX_NATIVE_BATCH_EVENTS {
+        return Err(AcquisitionFailure::new(
+            AcquisitionFailureKind::InvalidBatch,
+            "simulated camera block batch exceeds native limit",
+        ));
+    }
+    let event_bytes = event_count
+        .checked_mul(13)
+        .ok_or_else(decode_block_failure)?;
+    let trigger_bytes = trigger_count
+        .checked_mul(10)
+        .ok_or_else(decode_block_failure)?;
+    let required = event_bytes
+        .checked_add(trigger_bytes)
+        .ok_or_else(decode_block_failure)?;
+    if cursor.remaining() < required {
+        return Err(decode_block_failure());
+    }
+    let mut events = Vec::with_capacity(event_count);
+    for _ in 0..event_count {
+        let t_us = cursor.read_u64()?;
+        let x = cursor.read_u16()?;
+        let y = cursor.read_u16()?;
+        let polarity = cursor.read_u8()?;
+        if polarity > 1 {
+            return Err(decode_block_failure());
+        }
+        events.push(NativeEvent {
+            t_us,
+            x,
+            y,
+            on: polarity == 1,
+        });
+    }
+    let mut triggers = Vec::with_capacity(trigger_count);
+    for _ in 0..trigger_count {
+        let t_us = cursor.read_u64()?;
+        let id = cursor.read_u8()?;
+        let rising = cursor.read_u8()?;
+        if rising > 1 {
+            return Err(decode_block_failure());
+        }
+        triggers.push(NativeTrigger {
+            t_us,
+            id,
+            rising: rising == 1,
+        });
+    }
+    if cursor.remaining() != 0 {
+        return Err(decode_block_failure());
+    }
+    Ok(CapturedBatch {
+        events,
+        triggers,
+        sensor_clock_us,
+        received_monotonic_ns,
+        health,
+    })
+}
+
+struct SimReaderClock {
+    now_ns: Cell<u64>,
+}
+
+impl SimReaderClock {
+    fn new() -> Self {
+        Self {
+            now_ns: Cell::new(0),
+        }
+    }
+
+    fn advance_to(&self, nanoseconds: u64) {
+        if nanoseconds > self.now_ns.get() {
+            self.now_ns.set(nanoseconds);
+        }
+    }
+
+    fn advance_by(&self, duration: Duration) -> MonoTime {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let next = self.now_ns.get().saturating_add(nanos);
+        self.now_ns.set(next);
+        MonoTime::from_nanoseconds(next)
+    }
+}
+
+impl ReaderClock for SimReaderClock {
+    fn now(&self) -> MonoTime {
+        MonoTime::from_nanoseconds(self.now_ns.get())
+    }
+}
+
+struct SimReaderWaiter {
+    waits: Cell<u64>,
+    waited_ns: Cell<u64>,
+}
+
+impl SimReaderWaiter {
+    fn new() -> Self {
+        Self {
+            waits: Cell::new(0),
+            waited_ns: Cell::new(0),
+        }
+    }
+
+    fn waits(&self) -> u64 {
+        self.waits.get()
+    }
+
+    fn waited_ns(&self) -> u64 {
+        self.waited_ns.get()
+    }
+}
+
+impl ReaderWaiter for SimReaderWaiter {
+    fn wait(&self, duration: Duration) {
+        self.waits.set(self.waits.get().saturating_add(1));
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        self.waited_ns
+            .set(self.waited_ns.get().saturating_add(nanos));
+    }
+}
+
+struct SimPiezoLink {
+    queued_reads: VecDeque<Vec<u8>>,
+    writes: Vec<Vec<u8>>,
+    handshake_written: bool,
+    ready_sent: bool,
+}
+
+impl SimPiezoLink {
+    fn new() -> Self {
+        Self {
+            queued_reads: VecDeque::new(),
+            writes: Vec::new(),
+            handshake_written: false,
+            ready_sent: false,
+        }
+    }
+
+    fn queue_sample_lines(&mut self, chunk: Vec<u8>) {
+        self.queued_reads.push_back(chunk);
+    }
+
+    fn write_count(&self) -> u64 {
+        self.writes.len() as u64
+    }
+}
+
+impl PiezoLink for SimPiezoLink {
+    fn read(&mut self, buffer: &mut [u8], _timeout: Duration) -> io::Result<usize> {
+        if !self.handshake_written {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "simulated piezo handshake not started",
+            ));
+        }
+        if !self.ready_sent {
+            let ready: &[u8] = b"# piezo-rp2040 v1\n# piezo state=ready\n";
+            let count = ready.len().min(buffer.len());
+            if count > 0 {
+                buffer[..count].copy_from_slice(&ready[..count]);
+            }
+            self.ready_sent = true;
+            return Ok(count);
+        }
+        let Some(bytes) = self.queued_reads.pop_front() else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "simulated piezo read timeout",
+            ));
+        };
+        let count = bytes.len().min(buffer.len());
+        if count > 0 {
+            buffer[..count].copy_from_slice(&bytes[..count]);
+        }
+        if count < bytes.len() {
+            self.queued_reads.push_front(bytes[count..].to_vec());
+        }
+        Ok(count)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.writes.push(bytes.to_vec());
+        if bytes == &b"\x03\x03\x04"[..] {
+            self.handshake_written = true;
+            self.ready_sent = false;
+        } else if bytes == &b"\x03"[..] {
+            self.ready_sent = false;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 struct SimPreviewRenderer {
     fail_next_update: bool,
 }
@@ -185,229 +771,611 @@ impl PreviewRenderer for SimPreviewRenderer {
     }
 }
 
-struct SimStorage {
-    next_handle: u64,
-    fail_create_once: bool,
-    fail_raw_finish_once: bool,
-    fail_derived_submit_once: bool,
-    fail_piezo_spool_once: bool,
-    fail_mcap_finish_once: bool,
+enum SimCameraPoll {
+    Batch(Arc<CapturedBatch>),
+    Idle,
+    Overflow,
+    Disconnected(CameraOpenFailure),
+    Failure(AcquisitionFailure),
+}
+
+struct StoredRecording {
+    recording_path: VfsPath,
+    raw_path: VfsPath,
+    raw: Option<RawEvt3Recording>,
+    mcap: Option<McapRecording>,
+    piezo: Option<PiezoSpoolWriter>,
     raw_blocks_admitted: u64,
     raw_blocks_written: u64,
     raw_bytes_written: u64,
     mcap_events: u64,
     mcap_triggers: u64,
     mcap_piezo: u64,
-    mcap_bytes: u64,
+    marked_incomplete: Option<String>,
+}
+
+struct VfsRecordingStorage {
+    vfs: Vfs,
+    next_handle: u64,
+    recordings: BTreeMap<u64, StoredRecording>,
     spool_samples: u64,
 }
 
-impl SimStorage {
-    fn new() -> Self {
-        Self {
-            next_handle: 1,
-            fail_create_once: false,
-            fail_raw_finish_once: false,
-            fail_derived_submit_once: false,
-            fail_piezo_spool_once: false,
-            fail_mcap_finish_once: false,
-            raw_blocks_admitted: 0,
-            raw_blocks_written: 0,
-            raw_bytes_written: 0,
-            mcap_events: 0,
-            mcap_triggers: 0,
-            mcap_piezo: 0,
-            mcap_bytes: 0,
-            spool_samples: 0,
-        }
+fn storage_failure(operation: &'static str, error: FinalizationError) -> RecordingStorageError {
+    RecordingStorageError::new(operation, error.to_string())
+}
+
+fn parse_vfs_path(
+    value: &str,
+    operation: &'static str,
+) -> Result<VfsPath, RecordingStorageError> {
+    match VfsPath::parse(value) {
+        Ok(path) => Ok(path),
+        Err(error) => Err(RecordingStorageError::new(operation, error.to_string())),
     }
 }
 
-impl RecordingStorage for SimStorage {
+fn stored_recording_mut<'a>(
+    recordings: &'a mut BTreeMap<u64, StoredRecording>,
+    handle: RecordingStorageHandle,
+    operation: &'static str,
+) -> Result<&'a mut StoredRecording, RecordingStorageError> {
+    match recordings.get_mut(&handle.raw()) {
+        Some(record) => Ok(record),
+        None => Err(RecordingStorageError::new(
+            operation,
+            "unknown recording storage handle",
+        )),
+    }
+}
+
+fn encode_native_events(events: &[NativeEvent]) -> Vec<u8> {
+    let base_t = events.first().map_or(0, |event| event.t_us);
+    let mut payload = Vec::with_capacity(16_usize.saturating_add(events.len().saturating_mul(10)));
+    payload.extend_from_slice(b"EVB1");
+    payload.extend_from_slice(&(events.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&base_t.to_le_bytes());
+    for event in events {
+        let delta = u32::try_from(event.t_us.saturating_sub(base_t)).unwrap_or(u32::MAX);
+        payload.extend_from_slice(&delta.to_le_bytes());
+        payload.extend_from_slice(&event.x.to_le_bytes());
+        payload.extend_from_slice(&event.y.to_le_bytes());
+        payload.push(u8::from(event.on));
+        payload.push(0);
+    }
+    payload
+}
+
+fn encode_native_triggers(triggers: &[NativeTrigger]) -> Vec<u8> {
+    let mut payload =
+        Vec::with_capacity(8_usize.saturating_add(triggers.len().saturating_mul(10)));
+    payload.extend_from_slice(b"TRG1");
+    payload.extend_from_slice(&(triggers.len() as u32).to_le_bytes());
+    for trigger in triggers {
+        payload.extend_from_slice(&trigger.t_us.to_le_bytes());
+        payload.push(trigger.id);
+        payload.push(u8::from(trigger.rising));
+    }
+    payload
+}
+
+impl VfsRecordingStorage {
+    fn new() -> Result<Self, StorageLimitsError> {
+        let vfs = Vfs::new(StorageLimits::default())?;
+        Ok(Self {
+            vfs,
+            next_handle: 1,
+            recordings: BTreeMap::new(),
+            spool_samples: 0,
+        })
+    }
+
+    fn inject_vfs_fault(
+        &mut self,
+        operation: VfsOperation,
+        path: Option<&str>,
+        occurrence: u32,
+        outcome: FaultOutcome,
+    ) -> Result<(), SimulationError> {
+        let path = match path {
+            Some(value) => match VfsPath::parse(value) {
+                Ok(path) => Some(path),
+                Err(_) => return Err(SimulationError::Invariant { code: 301 }),
+            },
+            None => None,
+        };
+        let rule = FaultRule {
+            trigger: FaultTrigger::Operation {
+                operation,
+                path,
+                occurrence,
+            },
+            outcome,
+        };
+        let plan = match FaultPlan::new(vec![rule]) {
+            Ok(plan) => plan,
+            Err(_) => return Err(SimulationError::Invariant { code: 302 }),
+        };
+        self.vfs.set_fault_plan(plan);
+        Ok(())
+    }
+
+    fn clear_vfs_faults(&mut self) {
+        self.vfs.set_fault_plan(FaultPlan::empty());
+    }
+
+    fn verify_artifacts(
+        &self,
+        raw_complete: bool,
+        derived_complete: bool,
+    ) -> Result<(), SimulationError> {
+        if self.vfs.verify_invariants().is_err() {
+            return Err(SimulationError::Invariant { code: 251 });
+        }
+        let Some((_, record)) = self.recordings.iter().next() else {
+            return Ok(());
+        };
+        if raw_complete
+            && crate::storage::validate_raw_path(&self.vfs, &record.raw_path).is_err()
+        {
+            return Err(SimulationError::Invariant { code: 252 });
+        }
+        if derived_complete
+            && crate::storage::validate_mcap_path(&self.vfs, &record.recording_path).is_err()
+        {
+            return Err(SimulationError::Invariant { code: 253 });
+        }
+        Ok(())
+    }
+}
+
+impl RecordingStorage for VfsRecordingStorage {
     fn create_recording(
         &mut self,
         request: &RecordingStorageRequest,
     ) -> Result<RecordingStorageHandle, RecordingStorageError> {
-        let _ = request;
-        if self.fail_create_once {
-            self.fail_create_once = false;
+        let recording_path = parse_vfs_path(&request.recording_path, "create_recording")?;
+        let raw_path = match crate::storage::raw_evidence_path(&recording_path) {
+            Ok(path) => path,
+            Err(error) => return Err(storage_failure("create_recording", error)),
+        };
+        if request.raw_path != raw_path.as_str() {
             return Err(RecordingStorageError::new(
                 "create_recording",
-                "simulated storage start failure",
+                "raw path does not match recording destination",
             ));
         }
+        let raw = match RawEvt3Recording::create(
+            &mut self.vfs,
+            &recording_path,
+            EPOCH_UNIX_BASE_NS,
+            request.info.width,
+            request.info.height,
+        ) {
+            Ok(raw) => raw,
+            Err(error) => return Err(storage_failure("create_recording", error)),
+        };
+        let mcap = match McapRecording::create(&mut self.vfs, &recording_path) {
+            Ok(mcap) => mcap,
+            Err(error) => {
+                let _ = raw.finish(&mut self.vfs, 0);
+                return Err(storage_failure("create_recording", error));
+            }
+        };
         let handle = RecordingStorageHandle::new(self.next_handle);
         self.next_handle = self.next_handle.saturating_add(1);
+        self.recordings.insert(
+            handle.raw(),
+            StoredRecording {
+                recording_path,
+                raw_path,
+                raw: Some(raw),
+                mcap: Some(mcap),
+                piezo: None,
+                raw_blocks_admitted: 0,
+                raw_blocks_written: 0,
+                raw_bytes_written: 0,
+                mcap_events: 0,
+                mcap_triggers: 0,
+                mcap_piezo: 0,
+                marked_incomplete: None,
+            },
+        );
         Ok(handle)
     }
 
     fn admit_raw_block(
         &mut self,
-        _handle: RecordingStorageHandle,
-        _receipt: RawBlockReceipt,
+        handle: RecordingStorageHandle,
+        receipt: RawBlockReceipt,
         bytes: &[u8],
     ) -> Result<(), RecordingStorageError> {
-        self.raw_blocks_admitted = self.raw_blocks_admitted.saturating_add(1);
-        self.raw_blocks_written = self.raw_blocks_written.saturating_add(1);
-        self.raw_bytes_written = self.raw_bytes_written.saturating_add(bytes.len() as u64);
-        Ok(())
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "admit_raw_block")?;
+        let Some(raw) = record.raw.as_mut() else {
+            return Err(RecordingStorageError::new(
+                "admit_raw_block",
+                "raw recording was already finalized",
+            ));
+        };
+        let result = raw.admit_block(vfs, receipt.unix_ns, receipt.monotonic_ns, bytes);
+        match result {
+            Ok(_) => {
+                record.raw_blocks_admitted = record.raw_blocks_admitted.saturating_add(1);
+                record.raw_blocks_written = record.raw_blocks_written.saturating_add(1);
+                record.raw_bytes_written = record
+                    .raw_bytes_written
+                    .saturating_add(bytes.len() as u64);
+                Ok(())
+            }
+            Err(error) => Err(storage_failure("admit_raw_block", error)),
+        }
     }
 
     fn finish_raw(
         &mut self,
-        _handle: RecordingStorageHandle,
+        handle: RecordingStorageHandle,
         abort: Option<RawStorageAbort>,
-        _completed_unix_ns: u64,
+        completed_unix_ns: u64,
     ) -> RawStorageReceipt {
-        let failed = self.fail_raw_finish_once || abort.is_some();
-        self.fail_raw_finish_once = false;
-        if failed {
-            RawStorageReceipt {
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = match stored_recording_mut(recordings, handle, "finish_raw") {
+            Ok(record) => record,
+            Err(error) => {
+                return RawStorageReceipt {
+                    complete: false,
+                    blocks_admitted: 0,
+                    blocks_written: 0,
+                    bytes_written: 0,
+                    failure: Some(error.to_string()),
+                };
+            }
+        };
+        let Some(raw) = record.raw.take() else {
+            return RawStorageReceipt {
                 complete: false,
-                blocks_admitted: self.raw_blocks_admitted,
-                blocks_written: self.raw_blocks_written,
-                bytes_written: self.raw_bytes_written,
-                failure: Some("simulated raw sink finalization failure".to_owned()),
+                blocks_admitted: record.raw_blocks_admitted,
+                blocks_written: record.raw_blocks_written,
+                bytes_written: record.raw_bytes_written,
+                failure: Some("raw recording was already finalized".to_owned()),
+            };
+        };
+        let result = raw.finish(vfs, completed_unix_ns);
+        if abort.is_some() {
+            let failure = match result {
+                Ok(_) => "raw recording aborted".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            return RawStorageReceipt {
+                complete: false,
+                blocks_admitted: record.raw_blocks_admitted,
+                blocks_written: record.raw_blocks_written,
+                bytes_written: record.raw_bytes_written,
+                failure: Some(failure),
+            };
+        }
+        match result {
+            Ok(receipt) => {
+                record.raw_blocks_written = receipt.blocks_written;
+                record.raw_bytes_written = receipt.payload_bytes;
+                RawStorageReceipt {
+                    complete: true,
+                    blocks_admitted: record.raw_blocks_admitted,
+                    blocks_written: receipt.blocks_written,
+                    bytes_written: receipt.payload_bytes,
+                    failure: None,
+                }
             }
-        } else {
-            RawStorageReceipt {
-                complete: true,
-                blocks_admitted: self.raw_blocks_admitted,
-                blocks_written: self.raw_blocks_written,
-                bytes_written: self.raw_bytes_written,
-                failure: None,
-            }
+            Err(error) => RawStorageReceipt {
+                complete: false,
+                blocks_admitted: record.raw_blocks_admitted,
+                blocks_written: record.raw_blocks_written,
+                bytes_written: record.raw_bytes_written,
+                failure: Some(error.to_string()),
+            },
         }
     }
 
     fn submit_mcap_batch(
         &mut self,
-        _handle: RecordingStorageHandle,
+        handle: RecordingStorageHandle,
         batch: &CapturedBatch,
-        _log_time_unix_ns: u64,
+        log_time_unix_ns: u64,
     ) -> Result<(), RecordingStorageError> {
-        if self.fail_derived_submit_once {
-            self.fail_derived_submit_once = false;
-            return Err(RecordingStorageError::new(
-                "submit_mcap_batch",
-                "simulated derived MCAP submit failure",
-            ));
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "submit_mcap_batch")?;
+        if !batch.events.is_empty() {
+            let payload = encode_native_events(&batch.events);
+            let append = match record.mcap.as_mut() {
+                Some(mcap) => {
+                    mcap.append_record(vfs, McapChannel::Events, log_time_unix_ns, &payload)
+                }
+                None => {
+                    return Err(RecordingStorageError::new(
+                        "submit_mcap_batch",
+                        "derived MCAP was not opened",
+                    ));
+                }
+            };
+            match append {
+                Ok(()) => {
+                    record.mcap_events = record
+                        .mcap_events
+                        .saturating_add(batch.events.len() as u64);
+                }
+                Err(error) => return Err(storage_failure("submit_mcap_batch", error)),
+            }
         }
-        self.mcap_events = self.mcap_events.saturating_add(batch.events.len() as u64);
-        self.mcap_triggers = self
-            .mcap_triggers
-            .saturating_add(batch.triggers.len() as u64);
-        self.mcap_bytes = self
-            .mcap_bytes
-            .saturating_add(64)
-            .saturating_add((batch.events.len() as u64).saturating_mul(8))
-            .saturating_add((batch.triggers.len() as u64).saturating_mul(4));
+        if !batch.triggers.is_empty() {
+            let payload = encode_native_triggers(&batch.triggers);
+            let append = match record.mcap.as_mut() {
+                Some(mcap) => {
+                    mcap.append_record(vfs, McapChannel::Triggers, log_time_unix_ns, &payload)
+                }
+                None => {
+                    return Err(RecordingStorageError::new(
+                        "submit_mcap_batch",
+                        "derived MCAP was not opened",
+                    ));
+                }
+            };
+            match append {
+                Ok(()) => {
+                    record.mcap_triggers = record
+                        .mcap_triggers
+                        .saturating_add(batch.triggers.len() as u64);
+                }
+                Err(error) => return Err(storage_failure("submit_mcap_batch", error)),
+            }
+        }
         Ok(())
     }
 
     fn submit_mcap_piezo(
         &mut self,
-        _handle: RecordingStorageHandle,
+        handle: RecordingStorageHandle,
         batch: &PiezoBatch,
-        _log_time_unix_ns: u64,
+        log_time_unix_ns: u64,
     ) -> Result<(), RecordingStorageError> {
-        self.mcap_piezo = self.mcap_piezo.saturating_add(batch.samples.len() as u64);
-        self.mcap_bytes = self
-            .mcap_bytes
-            .saturating_add(32)
-            .saturating_add((batch.samples.len() as u64).saturating_mul(8));
-        Ok(())
+        if batch.samples.is_empty() {
+            return Ok(());
+        }
+        let payload = match encode_piezo_batch(batch) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return Err(RecordingStorageError::new(
+                    "submit_mcap_piezo",
+                    error.to_string(),
+                ));
+            }
+        };
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "submit_mcap_piezo")?;
+        let append = match record.mcap.as_mut() {
+            Some(mcap) => mcap.append_record(vfs, McapChannel::Piezo, log_time_unix_ns, &payload),
+            None => {
+                return Err(RecordingStorageError::new(
+                    "submit_mcap_piezo",
+                    "derived MCAP was not opened",
+                ));
+            }
+        };
+        match append {
+            Ok(()) => {
+                record.mcap_piezo = record
+                    .mcap_piezo
+                    .saturating_add(batch.samples.len() as u64);
+                Ok(())
+            }
+            Err(error) => Err(storage_failure("submit_mcap_piezo", error)),
+        }
     }
 
-    fn mark_mcap_incomplete(&mut self, _handle: RecordingStorageHandle, _reason: &str) {}
+    fn mark_mcap_incomplete(&mut self, handle: RecordingStorageHandle, reason: &str) {
+        if let Some(record) = self.recordings.get_mut(&handle.raw()) {
+            record.marked_incomplete = Some(reason.to_owned());
+        }
+    }
 
     fn abandon_mcap(
         &mut self,
-        _handle: RecordingStorageHandle,
+        handle: RecordingStorageHandle,
         _reason: &str,
     ) -> Result<(), RecordingStorageError> {
-        Ok(())
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "abandon_mcap")?;
+        let Some(mcap) = record.mcap.take() else {
+            return Ok(());
+        };
+        match mcap.discard(vfs) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(storage_failure("abandon_mcap", error)),
+        }
     }
 
     fn finish_mcap(
         &mut self,
-        _handle: RecordingStorageHandle,
-        _completed_unix_ns: u64,
+        handle: RecordingStorageHandle,
+        completed_unix_ns: u64,
     ) -> Result<McapStorageReceipt, RecordingStorageError> {
-        if self.fail_mcap_finish_once {
-            self.fail_mcap_finish_once = false;
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "finish_mcap")?;
+        if record.marked_incomplete.is_some() {
             return Err(RecordingStorageError::new(
                 "finish_mcap",
-                "simulated derived MCAP finalization failure",
+                "derived MCAP was marked incomplete",
             ));
         }
-        Ok(McapStorageReceipt {
-            events_written: self.mcap_events,
-            triggers_written: self.mcap_triggers,
-            piezo_samples_written: self.mcap_piezo,
-            bytes_written: self.mcap_bytes,
-        })
+        let result = match record.mcap.as_mut() {
+            Some(mcap) => mcap.finalize(vfs, completed_unix_ns),
+            None => {
+                return Err(RecordingStorageError::new(
+                    "finish_mcap",
+                    "derived MCAP was not opened",
+                ));
+            }
+        };
+        match result {
+            Ok(receipt) => Ok(McapStorageReceipt {
+                events_written: record.mcap_events,
+                triggers_written: record.mcap_triggers,
+                piezo_samples_written: record.mcap_piezo,
+                bytes_written: receipt.bytes_written,
+            }),
+            Err(error) => Err(storage_failure("finish_mcap", error)),
+        }
     }
 
     fn open_piezo_spool(
         &mut self,
-        _handle: RecordingStorageHandle,
+        handle: RecordingStorageHandle,
     ) -> Result<(), RecordingStorageError> {
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "open_piezo_spool")?;
+        if record.piezo.is_some() {
+            return Ok(());
+        }
+        let writer = match PiezoSpoolWriter::create_new(vfs, &record.recording_path) {
+            Ok(writer) => writer,
+            Err(error) => return Err(storage_failure("open_piezo_spool", error)),
+        };
+        record.piezo = Some(writer);
         Ok(())
     }
 
     fn append_piezo_spool(
         &mut self,
-        _handle: RecordingStorageHandle,
+        handle: RecordingStorageHandle,
         batch: &PiezoBatch,
     ) -> Result<(), RecordingStorageError> {
-        if self.fail_piezo_spool_once {
-            self.fail_piezo_spool_once = false;
-            return Err(RecordingStorageError::new(
-                "append_piezo_spool",
-                "simulated piezo spool write failure",
-            ));
+        let samples: Vec<StoragePiezoSample> = batch
+            .samples
+            .iter()
+            .map(|sample| StoragePiezoSample {
+                device_us: sample.device_us,
+                raw: sample.raw,
+                host_mono_ns: sample.host_mono_ns,
+            })
+            .collect();
+        let Self {
+            vfs,
+            recordings,
+            spool_samples,
+            ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "append_piezo_spool")?;
+        let append = match record.piezo.as_mut() {
+            Some(writer) => writer.append_batch(vfs, &samples),
+            None => {
+                return Err(RecordingStorageError::new(
+                    "append_piezo_spool",
+                    "piezo spool was not opened",
+                ));
+            }
+        };
+        match append {
+            Ok(()) => {
+                *spool_samples = (*spool_samples).saturating_add(batch.samples.len() as u64);
+                Ok(())
+            }
+            Err(error) => Err(storage_failure("append_piezo_spool", error)),
         }
-        self.spool_samples = self
-            .spool_samples
-            .saturating_add(batch.samples.len() as u64);
-        Ok(())
     }
 
     fn finish_piezo_spool(
         &mut self,
-        _handle: RecordingStorageHandle,
+        handle: RecordingStorageHandle,
     ) -> Result<(), RecordingStorageError> {
-        Ok(())
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        let record = stored_recording_mut(recordings, handle, "finish_piezo_spool")?;
+        let Some(writer) = record.piezo.take() else {
+            return Err(RecordingStorageError::new(
+                "finish_piezo_spool",
+                "piezo spool was not opened",
+            ));
+        };
+        match writer.finish(vfs) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(storage_failure("finish_piezo_spool", error)),
+        }
     }
 
-    fn preserve_piezo_spool(&mut self, _handle: RecordingStorageHandle) {}
+    fn preserve_piezo_spool(&mut self, handle: RecordingStorageHandle) {
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        if let Ok(record) = stored_recording_mut(recordings, handle, "preserve_piezo_spool")
+            && let Some(writer) = record.piezo.take()
+        {
+            let _ = writer.preserve(vfs);
+        }
+    }
 
-    fn discard_piezo_spool(&mut self, _handle: RecordingStorageHandle) {}
+    fn discard_piezo_spool(&mut self, handle: RecordingStorageHandle) {
+        let Self {
+            vfs, recordings, ..
+        } = self;
+        if let Ok(record) = stored_recording_mut(recordings, handle, "discard_piezo_spool")
+            && let Some(writer) = record.piezo.take()
+        {
+            let _ = writer.discard(vfs);
+        }
+    }
 
     fn derive_mcap_from_raw(
         &mut self,
-        _handle: RecordingStorageHandle,
-        _completed_unix_ns: u64,
+        handle: RecordingStorageHandle,
+        completed_unix_ns: u64,
     ) -> Result<McapStorageReceipt, RecordingStorageError> {
-        Ok(McapStorageReceipt {
-            events_written: self.mcap_events,
-            triggers_written: self.mcap_triggers,
-            piezo_samples_written: self.mcap_piezo,
-            bytes_written: self.mcap_bytes,
-        })
+        let _ = (handle, completed_unix_ns);
+        Err(RecordingStorageError::new(
+            "derive_mcap_from_raw",
+            "raw-to-MCAP derivation is not available through the virtual storage seam",
+        ))
     }
 
-    fn remove_piezo_spool(&mut self, _recording_path: &str) {}
+    fn remove_piezo_spool(&mut self, recording_path: &str) {
+        let Ok(path) = parse_vfs_path(recording_path, "remove_piezo_spool") else {
+            return;
+        };
+        let _ = crate::storage::remove_piezo_spool(&mut self.vfs, &path);
+    }
 
     fn discard_incomplete_output(
         &mut self,
-        _recording_path: &str,
+        recording_path: &str,
     ) -> Result<(), RecordingStorageError> {
-        Ok(())
+        let path = parse_vfs_path(recording_path, "discard_incomplete_output")?;
+        match RecordingMarker::discard_incomplete_output(&mut self.vfs, &path) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(storage_failure("discard_incomplete_output", error)),
+        }
     }
 
-    fn artifact_bytes(&self, _handle: RecordingStorageHandle) -> Option<Vec<u8>> {
+    fn artifact_bytes(&self, handle: RecordingStorageHandle) -> Option<Vec<u8>> {
+        let record = self.recordings.get(&handle.raw())?;
+        if let Ok(bytes) = self.vfs.file_bytes(&record.recording_path) {
+            return Some(bytes.to_vec());
+        }
+        if let Ok(bytes) = self.vfs.file_bytes(&record.raw_path) {
+            return Some(bytes.to_vec());
+        }
         None
     }
 }
@@ -422,6 +1390,10 @@ pub(crate) struct AcquisitionSimulation {
     pending_main: Option<WakeId>,
     pending_preview: Option<WakeId>,
     complete: bool,
+    enumerator: SimCameraDeviceEnumerator,
+    catalog: CameraCatalog,
+    camera_runtime: SimCameraRuntime,
+    camera_decoder: SimCameraDecoder,
     reconciler: CameraReconciler,
     camera: CameraSessionCore,
     camera_open: bool,
@@ -434,12 +1406,16 @@ pub(crate) struct AcquisitionSimulation {
     session_reopens: u64,
     core: Option<AcquisitionCore>,
     preview: Option<PreviewPipeline<SimPreviewRenderer>>,
-    storage: SimStorage,
+    storage: Option<VfsRecordingStorage>,
     storage_handle: Option<RecordingStorageHandle>,
     epoch: Option<RecordEpoch>,
     epoch_sequence: u64,
-    next_sensor_clock_us: u64,
-    next_piezo_us: u64,
+    piezo_machine: PiezoMachine,
+    piezo_link: SimPiezoLink,
+    piezo_clock: SimReaderClock,
+    piezo_waiter: SimReaderWaiter,
+    piezo_connected: bool,
+    next_piezo_tick: u32,
     start_rejections: u64,
     clock_regressions: u64,
     invalid_batches: u64,
@@ -452,6 +1428,8 @@ pub(crate) struct AcquisitionSimulation {
     rerun_failures_recovered: u64,
     faults_applied: u64,
     faults_observed: u64,
+    faults_recovered: u64,
+    hold_rerun_consumer: bool,
     raw_failed: bool,
     derived_failed: bool,
     piezo_spool_failed: bool,
@@ -471,6 +1449,13 @@ impl AcquisitionSimulation {
         let rng_preview = RngStream::new(seed, RngDomain::Preview, PREVIEW_ACTOR, 0).generator();
         let rng_data = RngStream::new(seed, RngDomain::Transport, ACQUISITION_ACTOR, 0).generator();
         let rng_piezo = RngStream::new(seed, RngDomain::Piezo, ACQUISITION_ACTOR, 0).generator();
+        let catalog = CameraCatalog::new(
+            PROVIDER,
+            vec![(
+                CameraModelId::new("prophesee_evk4"),
+                default_evk4_capabilities(),
+            )],
+        );
         Self {
             seed,
             rng_camera,
@@ -481,6 +1466,10 @@ impl AcquisitionSimulation {
             pending_main: None,
             pending_preview: None,
             complete: false,
+            enumerator: SimCameraDeviceEnumerator::new(),
+            catalog,
+            camera_runtime: SimCameraRuntime::new(seed),
+            camera_decoder: SimCameraDecoder::new(),
             reconciler: CameraReconciler::new(),
             camera: CameraSessionCore::new(),
             camera_open: false,
@@ -493,12 +1482,16 @@ impl AcquisitionSimulation {
             session_reopens: 0,
             core: None,
             preview: None,
-            storage: SimStorage::new(),
+            storage: None,
             storage_handle: None,
             epoch: None,
             epoch_sequence: 0,
-            next_sensor_clock_us: 0,
-            next_piezo_us: 0,
+            piezo_machine: PiezoMachine::new(),
+            piezo_link: SimPiezoLink::new(),
+            piezo_clock: SimReaderClock::new(),
+            piezo_waiter: SimReaderWaiter::new(),
+            piezo_connected: false,
+            next_piezo_tick: 1000,
             start_rejections: 0,
             clock_regressions: 0,
             invalid_batches: 0,
@@ -511,6 +1504,8 @@ impl AcquisitionSimulation {
             rerun_failures_recovered: 0,
             faults_applied: 0,
             faults_observed: 0,
+            faults_recovered: 0,
+            hold_rerun_consumer: false,
             raw_failed: false,
             derived_failed: false,
             piezo_spool_failed: false,
@@ -522,6 +1517,20 @@ impl AcquisitionSimulation {
             failed_channels: 0,
             queue_overflow_aborts: 0,
             shutdown_done: false,
+        }
+    }
+
+    fn storage_ref(&self) -> Result<&VfsRecordingStorage, SimulationError> {
+        match self.storage.as_ref() {
+            Some(storage) => Ok(storage),
+            None => Err(SimulationError::Invariant { code: 10 }),
+        }
+    }
+
+    fn storage_mut(&mut self) -> Result<&mut VfsRecordingStorage, SimulationError> {
+        match self.storage.as_mut() {
+            Some(storage) => Ok(storage),
+            None => Err(SimulationError::Invariant { code: 11 }),
         }
     }
 
@@ -547,6 +1556,9 @@ impl AcquisitionSimulation {
         recovered: bool,
     ) -> Result<(), SimulationError> {
         self.faults_observed = self.faults_observed.saturating_add(1);
+        if recovered {
+            self.faults_recovered = self.faults_recovered.saturating_add(1);
+        }
         emit(context, AcquisitionTraceEvent::Fault { fault, recovered })
     }
 
@@ -647,6 +1659,7 @@ impl AcquisitionSimulation {
                         attempt: 1,
                     },
                 )?;
+                self.open_camera_session();
                 emit(
                     context,
                     AcquisitionTraceEvent::Camera {
@@ -704,22 +1717,46 @@ impl AcquisitionSimulation {
         self.emit_reconcile_action(context, &action)
     }
 
-    fn finish_probe(
+    fn discover_cameras(&self) -> CameraProbeOutcome {
+        match self.catalog.discover(&self.enumerator) {
+            Ok(discovered) => CameraProbeOutcome::Enumerated(
+                discovered
+                    .iter()
+                    .map(|camera| camera.as_enumerated())
+                    .collect(),
+            ),
+            Err(error) => CameraProbeOutcome::EnumerationFailed(error),
+        }
+    }
+
+    fn complete_camera_probe(
         &mut self,
         context: &mut ScenarioContext<'_>,
         outcome: CameraProbeOutcome,
         now_ns: u64,
-    ) -> Result<(), SimulationError> {
+    ) -> Result<CameraReconcileAction, SimulationError> {
         let Some(generation) = self.reconciler.pending_probe() else {
-            return Ok(());
+            return Err(SimulationError::Invariant { code: 60 });
         };
+        if let CameraProbeOutcome::Enumerated(devices) = &outcome {
+            emit(
+                context,
+                AcquisitionTraceEvent::Camera {
+                    action: AcquisitionCameraAction::Enumerated,
+                    generation: generation.sequence(),
+                    devices: devices.len() as u64,
+                    attempt: 0,
+                },
+            )?;
+        }
         let action = self.reconciler.complete_probe(
             generation,
             outcome,
             MonoTime::from_nanoseconds(now_ns),
             PROVIDER,
         );
-        self.emit_reconcile_action(context, &action)
+        self.emit_reconcile_action(context, &action)?;
+        Ok(action)
     }
 
     fn open_camera_session(&mut self) {
@@ -747,60 +1784,216 @@ impl AcquisitionSimulation {
         Ok(())
     }
 
-    fn advance_sensor_clock(&mut self) -> u64 {
-        let jitter = self.rng_data.below(200);
-        let base = self.next_sensor_clock_us.max(5_000);
-        let next = base.saturating_add(1_000).saturating_add(jitter);
-        self.next_sensor_clock_us = next;
-        next
+    fn poll_camera(&mut self, now_ns: u64) -> SimCameraPoll {
+        let now = HostTime::from_nanoseconds(
+            now_ns,
+            EPOCH_UNIX_BASE_NS.saturating_add(now_ns),
+        );
+        match self.camera_runtime.poll_event(now) {
+            CameraRuntimeEvent::Block(block) => match self.camera_decoder.decode(&block) {
+                Ok(Some(batch)) => SimCameraPoll::Batch(Arc::new(batch)),
+                Ok(None) => SimCameraPoll::Idle,
+                Err(failure) => SimCameraPoll::Failure(failure),
+            },
+            CameraRuntimeEvent::Idle => SimCameraPoll::Idle,
+            CameraRuntimeEvent::Overflow => SimCameraPoll::Overflow,
+            CameraRuntimeEvent::Disconnected(failure) => SimCameraPoll::Disconnected(failure),
+            CameraRuntimeEvent::DriverFailure(message) => SimCameraPoll::Failure(
+                AcquisitionFailure::new(AcquisitionFailureKind::Driver, message),
+            ),
+        }
     }
 
-    fn build_batch(
+    fn next_camera_batch(&mut self, now_ns: u64) -> Result<Arc<CapturedBatch>, SimulationError> {
+        match self.poll_camera(now_ns) {
+            SimCameraPoll::Batch(batch) => Ok(batch),
+            _ => Err(SimulationError::Invariant { code: 50 }),
+        }
+    }
+
+    fn generate_camera_batch(
         &mut self,
-        sensor_clock_us: u64,
+        now_ns: u64,
         event_count: usize,
         hot_pixel_events: usize,
-    ) -> Arc<CapturedBatch> {
-        let base_t = sensor_clock_us.saturating_sub(event_count as u64);
-        let mut events = Vec::with_capacity(event_count);
-        for index in 0..event_count {
-            let (x, y, on) = if index < hot_pixel_events {
-                (9, 9, true)
-            } else {
-                let x = self.rng_data.below(u64::from(SENSOR_WIDTH)) as u16;
-                let y = self.rng_data.below(u64::from(SENSOR_HEIGHT)) as u16;
-                let on = self.rng_data.next_bool();
-                (x, y, on)
-            };
-            events.push(NativeEvent {
-                t_us: base_t.saturating_add(index as u64),
-                x,
-                y,
-                on,
-            });
+    ) -> Result<Arc<CapturedBatch>, SimulationError> {
+        self.camera_runtime
+            .enqueue_next_batch(event_count, hot_pixel_events);
+        self.next_camera_batch(now_ns)
+    }
+
+    fn route_generated_batch(
+        &mut self,
+        context: &mut ScenarioContext<'_>,
+        now_ns: u64,
+        event_count: usize,
+        hot_pixel_events: usize,
+        membership: Option<RecordEpoch>,
+    ) -> Result<(), SimulationError> {
+        let batch = self.generate_camera_batch(now_ns, event_count, hot_pixel_events)?;
+        self.route_batch(context, now_ns, batch, membership)?;
+        self.pump_preview(context)
+    }
+
+    fn ensure_piezo_streaming(
+        &mut self,
+        context: &mut ScenarioContext<'_>,
+        now_ns: u64,
+    ) -> Result<(), SimulationError> {
+        if !self.piezo_connected {
+            self.piezo_clock.advance_to(now_ns);
+            let now = self.piezo_clock.now();
+            if self.piezo_machine.connect(PIEZO_PORT, now).is_err() {
+                return Err(SimulationError::Invariant { code: 70 });
+            }
+            self.piezo_connected = true;
         }
-        let trigger_id = (self.rng_data.below(4) as u8) + 1;
-        let triggers = vec![NativeTrigger {
-            t_us: sensor_clock_us,
-            id: trigger_id,
-            rising: true,
-        }];
-        let health = if self.rng_data.next_bool() {
-            Some(NativeDriverHealth {
-                backlog_packets: self.rng_data.below(4),
-                dropped_packets: Some(0),
-                delivery_latency_ms: 0.25 + (self.rng_data.below(4) as f64) * 0.25,
-            })
-        } else {
-            None
+        let mut attempts = 0_u32;
+        while !matches!(self.piezo_machine.phase(), PiezoPhase::Streaming { .. }) {
+            if attempts >= 4 {
+                return Err(SimulationError::Invariant { code: 71 });
+            }
+            let host_mono_ns = context.now().nanoseconds();
+            let step = {
+                let Self {
+                    piezo_machine,
+                    piezo_link,
+                    piezo_clock,
+                    ..
+                } = self;
+                piezo_machine.poll(piezo_link, piezo_clock, host_mono_ns)
+            };
+            if let Some(wait) = step.wait
+                && !wait.is_zero()
+            {
+                self.piezo_waiter.wait(wait);
+            }
+            match step.output {
+                PiezoStepOutput::None => {
+                    attempts = attempts.saturating_add(1);
+                }
+                PiezoStepOutput::Failed(error) => {
+                    self.note_piezo_input_failure(context, error.message)?;
+                    return Err(SimulationError::Invariant { code: 72 });
+                }
+                PiezoStepOutput::Batch(_) | PiezoStepOutput::Done(_) => {
+                    return Err(SimulationError::Invariant { code: 73 });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn produce_piezo_batch(
+        &mut self,
+        context: &mut ScenarioContext<'_>,
+        now_ns: u64,
+        sample_count: usize,
+    ) -> Result<Arc<PiezoBatch>, SimulationError> {
+        self.ensure_piezo_streaming(context, now_ns)?;
+        let host_mono_ns = context.now().nanoseconds();
+        let mut chunk = String::new();
+        for _ in 0..sample_count {
+            let raw = self.rng_piezo.below(4096) as u16;
+            let ticks = self.next_piezo_tick;
+            self.next_piezo_tick = self.next_piezo_tick.saturating_add(50);
+            let _ = writeln!(chunk, "{ticks},{raw}");
+        }
+        self.piezo_link.queue_sample_lines(chunk.into_bytes());
+        let mut attempts = 0_u32;
+        loop {
+            if attempts >= 6 {
+                return Err(SimulationError::Invariant { code: 74 });
+            }
+            let step = {
+                let Self {
+                    piezo_machine,
+                    piezo_link,
+                    piezo_clock,
+                    ..
+                } = self;
+                piezo_machine.poll(piezo_link, piezo_clock, host_mono_ns)
+            };
+            if let Some(wait) = step.wait
+                && !wait.is_zero()
+            {
+                self.piezo_waiter.wait(wait);
+            }
+            match step.output {
+                PiezoStepOutput::Batch(batch) => return Ok(Arc::new(batch)),
+                PiezoStepOutput::None => {
+                    attempts = attempts.saturating_add(1);
+                    self.piezo_waiter.wait(BATCH_MAX_AGE);
+                    self.piezo_clock.advance_by(BATCH_MAX_AGE);
+                }
+                PiezoStepOutput::Failed(error) => {
+                    self.note_piezo_input_failure(context, error.message)?;
+                    return Err(SimulationError::Invariant { code: 75 });
+                }
+                PiezoStepOutput::Done(_) => {
+                    return Err(SimulationError::Invariant { code: 76 });
+                }
+            }
+        }
+    }
+
+    fn route_generated_piezo(
+        &mut self,
+        context: &mut ScenarioContext<'_>,
+        now_ns: u64,
+        membership: Option<RecordEpoch>,
+        sample_count: usize,
+    ) -> Result<(), SimulationError> {
+        let batch = self.produce_piezo_batch(context, now_ns, sample_count)?;
+        self.route_piezo_batch(context, now_ns, membership, batch)
+    }
+
+    fn note_piezo_input_failure(
+        &mut self,
+        context: &mut ScenarioContext<'_>,
+        message: String,
+    ) -> Result<(), SimulationError> {
+        if let Some(core) = self.core.as_mut() {
+            core.note_piezo_failure(message);
+        }
+        emit(
+            context,
+            AcquisitionTraceEvent::Channel {
+                channel: AcquisitionChannel::PiezoInput,
+                health: AcquisitionChannelHealth::Failed,
+            },
+        )
+    }
+
+    fn stop_piezo(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
+        if !self.piezo_connected {
+            return Ok(());
+        }
+        self.piezo_machine.request_stop();
+        let host_mono_ns = context.now().nanoseconds();
+        let step = {
+            let Self {
+                piezo_machine,
+                piezo_link,
+                piezo_clock,
+                ..
+            } = self;
+            piezo_machine.poll(piezo_link, piezo_clock, host_mono_ns)
         };
-        Arc::new(CapturedBatch {
-            events,
-            triggers,
-            sensor_clock_us,
-            received_monotonic_ns: sensor_clock_us.saturating_mul(1_000),
-            health,
-        })
+        if let Some(wait) = step.wait
+            && !wait.is_zero()
+        {
+            self.piezo_waiter.wait(wait);
+        }
+        match step.output {
+            PiezoStepOutput::Done(_) | PiezoStepOutput::None | PiezoStepOutput::Batch(_) => {}
+            PiezoStepOutput::Failed(error) => {
+                self.note_piezo_input_failure(context, error.message)?;
+                return Err(SimulationError::Invariant { code: 77 });
+            }
+        }
+        self.piezo_connected = false;
+        Ok(())
     }
 
     fn emit_queue_bounds(&self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError> {
@@ -973,9 +2166,6 @@ impl AcquisitionSimulation {
         )?;
         match outcome {
             AcquisitionBatchOutcome::Accepted { preview_routed, .. } => {
-                if sensor_clock_us > self.next_sensor_clock_us {
-                    self.next_sensor_clock_us = sensor_clock_us;
-                }
                 if preview_routed {
                     let now = MonoTime::from_nanoseconds(now_ns);
                     if let Some(preview) = self.preview.as_mut() {
@@ -992,6 +2182,12 @@ impl AcquisitionSimulation {
         }
         self.emit_queue_bounds(context)?;
         self.emit_rerun_snapshot(context, None)?;
+        if !self.hold_rerun_consumer
+            && let Some(core) = self.core.as_mut()
+        {
+            let _ = core.rerun_mut().take_batch();
+            let _ = core.rerun_mut().take_piezo();
+        }
         Ok(())
     }
 
@@ -1000,20 +2196,9 @@ impl AcquisitionSimulation {
         context: &mut ScenarioContext<'_>,
         now_ns: u64,
         membership: Option<RecordEpoch>,
-        sample_count: usize,
+        batch: Arc<PiezoBatch>,
     ) -> Result<(), SimulationError> {
-        let start = self.next_piezo_us.saturating_add(100);
-        self.next_piezo_us = start.saturating_add((sample_count as u64).saturating_mul(50));
-        let mut samples = Vec::with_capacity(sample_count);
-        for index in 0..sample_count {
-            let raw = self.rng_piezo.below(4096) as u16;
-            samples.push(PiezoSample {
-                device_us: start.saturating_add((index as u64).saturating_mul(50)),
-                raw,
-                host_mono_ns: now_ns.saturating_add((index as u64).saturating_mul(1_000)),
-            });
-        }
-        let batch = Arc::new(PiezoBatch { samples });
+        let sample_count = batch.samples.len() as u64;
         let outcome = {
             let Some(core) = self.core.as_mut() else {
                 return Err(SimulationError::Invariant { code: 22 });
@@ -1036,12 +2221,18 @@ impl AcquisitionSimulation {
         emit(
             context,
             AcquisitionTraceEvent::Piezo {
-                samples: sample_count as u64,
+                samples: sample_count,
                 outcome: trace_outcome,
             },
         )?;
         self.emit_queue_bounds(context)?;
         self.emit_rerun_snapshot(context, None)?;
+        if !self.hold_rerun_consumer
+            && let Some(core) = self.core.as_mut()
+        {
+            let _ = core.rerun_mut().take_batch();
+            let _ = core.rerun_mut().take_piezo();
+        }
         Ok(())
     }
 
@@ -1089,7 +2280,11 @@ impl AcquisitionSimulation {
                             unix_ns: log_time_ns,
                             monotonic_ns: now_ns,
                         };
-                        match self.storage.admit_raw_block(handle, receipt, &block_bytes) {
+                        let admit = {
+                            let storage = self.storage_mut()?;
+                            storage.admit_raw_block(handle, receipt, &block_bytes)
+                        };
+                        match admit {
                             Ok(()) => {
                                 let Some(core) = self.core.as_mut() else {
                                     return Err(SimulationError::Invariant { code: 20 });
@@ -1129,25 +2324,26 @@ impl AcquisitionSimulation {
                             .as_ref()
                             .is_some_and(|core| core.channels().is_failed(ChannelId::DerivedMcap));
                     if !derived_unavailable {
-                        match self.storage.submit_mcap_batch(handle, &batch, log_time_ns) {
-                            Ok(()) => {}
-                            Err(error) => {
-                                self.derived_failed = true;
-                                let Some(core) = self.core.as_mut() else {
-                                    return Err(SimulationError::Invariant { code: 20 });
-                                };
-                                core.note_derived_failure(DerivedOutputFailure::new(
-                                    DerivedOutputFailureKind::Submit,
-                                    error.to_string(),
-                                ));
-                                emit(
-                                    context,
-                                    AcquisitionTraceEvent::Channel {
-                                        channel: AcquisitionChannel::DerivedMcap,
-                                        health: AcquisitionChannelHealth::Failed,
-                                    },
-                                )?;
-                            }
+                        let submit = {
+                            let storage = self.storage_mut()?;
+                            storage.submit_mcap_batch(handle, &batch, log_time_ns)
+                        };
+                        if let Err(error) = submit {
+                            self.derived_failed = true;
+                            let Some(core) = self.core.as_mut() else {
+                                return Err(SimulationError::Invariant { code: 20 });
+                            };
+                            core.note_derived_failure(DerivedOutputFailure::new(
+                                DerivedOutputFailureKind::Submit,
+                                error.to_string(),
+                            ));
+                            emit(
+                                context,
+                                AcquisitionTraceEvent::Channel {
+                                    channel: AcquisitionChannel::DerivedMcap,
+                                    health: AcquisitionChannelHealth::Failed,
+                                },
+                            )?;
                         }
                     } else {
                         self.derived_failed = true;
@@ -1164,25 +2360,26 @@ impl AcquisitionSimulation {
                             .as_ref()
                             .is_some_and(|core| core.channels().is_failed(ChannelId::DerivedMcap));
                     if !derived_unavailable {
-                        match self.storage.submit_mcap_piezo(handle, &batch, log_time_ns) {
-                            Ok(()) => {}
-                            Err(error) => {
-                                self.derived_failed = true;
-                                let Some(core) = self.core.as_mut() else {
-                                    return Err(SimulationError::Invariant { code: 20 });
-                                };
-                                core.note_derived_failure(DerivedOutputFailure::new(
-                                    DerivedOutputFailureKind::Submit,
-                                    error.to_string(),
-                                ));
-                                emit(
-                                    context,
-                                    AcquisitionTraceEvent::Channel {
-                                        channel: AcquisitionChannel::DerivedMcap,
-                                        health: AcquisitionChannelHealth::Failed,
-                                    },
-                                )?;
-                            }
+                        let submit = {
+                            let storage = self.storage_mut()?;
+                            storage.submit_mcap_piezo(handle, &batch, log_time_ns)
+                        };
+                        if let Err(error) = submit {
+                            self.derived_failed = true;
+                            let Some(core) = self.core.as_mut() else {
+                                return Err(SimulationError::Invariant { code: 20 });
+                            };
+                            core.note_derived_failure(DerivedOutputFailure::new(
+                                DerivedOutputFailureKind::Submit,
+                                error.to_string(),
+                            ));
+                            emit(
+                                context,
+                                AcquisitionTraceEvent::Channel {
+                                    channel: AcquisitionChannel::DerivedMcap,
+                                    health: AcquisitionChannelHealth::Failed,
+                                },
+                            )?;
                         }
                     } else {
                         self.derived_failed = true;
@@ -1193,7 +2390,11 @@ impl AcquisitionSimulation {
                     core.queue_mut().complete_batch_operation(payload_bytes);
                 }
                 RecordingQueueEntry::RawPiezo { batch, .. } => {
-                    if let Err(error) = self.storage.append_piezo_spool(handle, &batch)
+                    let spool = {
+                        let storage = self.storage_mut()?;
+                        storage.append_piezo_spool(handle, &batch)
+                    };
+                    if let Err(error) = spool
                         && !self.piezo_spool_failed
                     {
                         self.piezo_spool_failed = true;
@@ -1219,25 +2420,26 @@ impl AcquisitionSimulation {
                             .as_ref()
                             .is_some_and(|core| core.channels().is_failed(ChannelId::DerivedMcap));
                     if !derived_unavailable {
-                        match self.storage.submit_mcap_piezo(handle, &batch, log_time_ns) {
-                            Ok(()) => {}
-                            Err(error) => {
-                                self.derived_failed = true;
-                                let Some(core) = self.core.as_mut() else {
-                                    return Err(SimulationError::Invariant { code: 20 });
-                                };
-                                core.note_derived_failure(DerivedOutputFailure::new(
-                                    DerivedOutputFailureKind::Submit,
-                                    error.to_string(),
-                                ));
-                                emit(
-                                    context,
-                                    AcquisitionTraceEvent::Channel {
-                                        channel: AcquisitionChannel::DerivedMcap,
-                                        health: AcquisitionChannelHealth::Failed,
-                                    },
-                                )?;
-                            }
+                        let submit = {
+                            let storage = self.storage_mut()?;
+                            storage.submit_mcap_piezo(handle, &batch, log_time_ns)
+                        };
+                        if let Err(error) = submit {
+                            self.derived_failed = true;
+                            let Some(core) = self.core.as_mut() else {
+                                return Err(SimulationError::Invariant { code: 20 });
+                            };
+                            core.note_derived_failure(DerivedOutputFailure::new(
+                                DerivedOutputFailureKind::Submit,
+                                error.to_string(),
+                            ));
+                            emit(
+                                context,
+                                AcquisitionTraceEvent::Channel {
+                                    channel: AcquisitionChannel::DerivedMcap,
+                                    health: AcquisitionChannelHealth::Failed,
+                                },
+                            )?;
                         }
                     } else {
                         self.derived_failed = true;
@@ -1397,66 +2599,63 @@ impl AcquisitionSimulation {
         let startup = self
             .reconciler
             .trigger(CameraReconcileTrigger::Startup, now);
-        let startup_generation = match &startup {
-            CameraReconcileAction::Enumerate { generation } => generation.sequence(),
-            _ => 0,
-        };
         self.emit_reconcile_action(context, &startup)?;
-        self.finish_probe(context, CameraProbeOutcome::Enumerated(Vec::new()), now_ns)?;
-        emit(
-            context,
-            AcquisitionTraceEvent::Camera {
-                action: AcquisitionCameraAction::WaitingForDevice,
-                generation: startup_generation,
-                devices: 0,
-                attempt: 0,
-            },
-        )?;
-        self.trigger_reconcile(context, CameraReconcileTrigger::HotplugAttach, now_ns)?;
         match fault {
-            Some(AcquisitionFault::UsbBusy) => {
-                let camera = enumerated_camera();
-                self.finish_probe(
-                    context,
-                    CameraProbeOutcome::OpenFailed {
-                        identity: camera.identity(PROVIDER),
-                        failure: CameraOpenFailure::new(
-                            CameraOpenErrorKind::Busy,
-                            "simulated camera busy",
-                        ),
-                    },
-                    now_ns,
-                )?;
-            }
             Some(AcquisitionFault::EnumerationFailed) => {
-                self.finish_probe(
-                    context,
-                    CameraProbeOutcome::EnumerationFailed(CameraDiscoveryError::Usb(
+                self.enumerator
+                    .fail_next_enumeration(CameraDiscoveryError::Usb(
                         "simulated USB enumeration failure".to_owned(),
-                    )),
-                    now_ns,
-                )?;
+                    ));
+                let outcome = self.discover_cameras();
+                let _ = self.complete_camera_probe(context, outcome, now_ns)?;
+                self.enumerator.clear_enumeration_failure();
                 self.trigger_reconcile(context, CameraReconcileTrigger::HotplugAttach, now_ns)?;
-                let camera = enumerated_camera();
-                self.finish_probe(
-                    context,
-                    CameraProbeOutcome::Enumerated(vec![camera]),
-                    now_ns,
-                )?;
-                self.open_camera_session();
+                let outcome = self.discover_cameras();
+                let _ = self.complete_camera_probe(context, outcome, now_ns)?;
                 self.observe_fault(context, AcquisitionFault::EnumerationFailed, true)?;
             }
-            Some(AcquisitionFault::HotplugDisconnect) => {
-                let camera = enumerated_camera();
-                self.finish_probe(
+            Some(AcquisitionFault::UsbBusy) => {
+                let discovered = match self.catalog.discover(&self.enumerator) {
+                    Ok(discovered) => discovered,
+                    Err(_) => return Err(SimulationError::Invariant { code: 81 }),
+                };
+                let Some(camera) = discovered.first() else {
+                    return Err(SimulationError::Invariant { code: 82 });
+                };
+                let generation = self.pending_camera_generation();
+                emit(
                     context,
-                    CameraProbeOutcome::Enumerated(vec![camera]),
-                    now_ns,
+                    AcquisitionTraceEvent::Camera {
+                        action: AcquisitionCameraAction::Enumerated,
+                        generation,
+                        devices: discovered.len() as u64,
+                        attempt: 0,
+                    },
                 )?;
-                self.open_camera_session();
+                let outcome = CameraProbeOutcome::OpenFailed {
+                    identity: camera.identity(),
+                    failure: CameraOpenFailure::new(
+                        CameraOpenErrorKind::Busy,
+                        "simulated camera busy",
+                    ),
+                };
+                let _ = self.complete_camera_probe(context, outcome, now_ns)?;
+            }
+            Some(AcquisitionFault::HotplugDisconnect) => {
+                let outcome = self.discover_cameras();
+                let _ = self.complete_camera_probe(context, outcome, now_ns)?;
+                self.camera_runtime.enqueue_disconnected();
+                match self.poll_camera(now_ns) {
+                    SimCameraPoll::Disconnected(failure) => {
+                        let _ = failure.category();
+                    }
+                    _ => return Err(SimulationError::Invariant { code: 83 }),
+                }
+                self.enumerator.set_attached(false);
                 self.trigger_reconcile(context, CameraReconcileTrigger::HotplugDetach, now_ns)?;
                 let detached_generation = self.pending_camera_generation();
-                self.finish_probe(context, CameraProbeOutcome::Enumerated(Vec::new()), now_ns)?;
+                let outcome = self.discover_cameras();
+                let _ = self.complete_camera_probe(context, outcome, now_ns)?;
                 emit(
                     context,
                     AcquisitionTraceEvent::Camera {
@@ -1477,48 +2676,25 @@ impl AcquisitionSimulation {
                         attempt: 0,
                     },
                 )?;
+                self.enumerator.set_attached(true);
                 self.trigger_reconcile(context, CameraReconcileTrigger::HotplugAttach, now_ns)?;
-                let camera = enumerated_camera();
-                self.finish_probe(
+                let outcome = self.discover_cameras();
+                let _ = self.complete_camera_probe(context, outcome, now_ns)?;
+                emit(
                     context,
-                    CameraProbeOutcome::Enumerated(vec![camera]),
-                    now_ns,
+                    AcquisitionTraceEvent::Camera {
+                        action: AcquisitionCameraAction::Reopened,
+                        generation: detached_generation.saturating_add(1),
+                        devices: 1,
+                        attempt: 1,
+                    },
                 )?;
-                self.open_camera_session();
                 self.camera_reconnects = self.camera_reconnects.saturating_add(1);
                 self.observe_fault(context, AcquisitionFault::HotplugDisconnect, true)?;
             }
             _ => {
-                let camera = enumerated_camera();
-                self.finish_probe(
-                    context,
-                    CameraProbeOutcome::Enumerated(vec![camera]),
-                    now_ns,
-                )?;
-                self.open_camera_session();
-                self.trigger_reconcile(context, CameraReconcileTrigger::HotplugDetach, now_ns)?;
-                let detached_generation = self.pending_camera_generation();
-                self.finish_probe(context, CameraProbeOutcome::Enumerated(Vec::new()), now_ns)?;
-                emit(
-                    context,
-                    AcquisitionTraceEvent::Camera {
-                        action: AcquisitionCameraAction::HotplugDetached,
-                        generation: detached_generation,
-                        devices: 0,
-                        attempt: 0,
-                    },
-                )?;
-                self.camera.close();
-                self.camera_open = false;
-                emit(
-                    context,
-                    AcquisitionTraceEvent::Camera {
-                        action: AcquisitionCameraAction::SessionClosed,
-                        generation: detached_generation,
-                        devices: 0,
-                        attempt: 0,
-                    },
-                )?;
+                let outcome = self.discover_cameras();
+                let _ = self.complete_camera_probe(context, outcome, now_ns)?;
             }
         }
         Ok(())
@@ -1534,13 +2710,8 @@ impl AcquisitionSimulation {
             self.retry_wait = false;
             self.trigger_reconcile(context, CameraReconcileTrigger::RetryDeadline, now_ns)?;
             let generation = self.pending_camera_generation();
-            let camera = enumerated_camera();
-            self.finish_probe(
-                context,
-                CameraProbeOutcome::Enumerated(vec![camera]),
-                now_ns,
-            )?;
-            self.open_camera_session();
+            let outcome = self.discover_cameras();
+            let _ = self.complete_camera_probe(context, outcome, now_ns)?;
             emit(
                 context,
                 AcquisitionTraceEvent::Camera {
@@ -1554,13 +2725,8 @@ impl AcquisitionSimulation {
         } else if !self.camera_open {
             self.trigger_reconcile(context, CameraReconcileTrigger::HotplugAttach, now_ns)?;
             let generation = self.pending_camera_generation();
-            let camera = enumerated_camera();
-            self.finish_probe(
-                context,
-                CameraProbeOutcome::Enumerated(vec![camera]),
-                now_ns,
-            )?;
-            self.open_camera_session();
+            let outcome = self.discover_cameras();
+            let _ = self.complete_camera_probe(context, outcome, now_ns)?;
             self.camera_reconnects = self.camera_reconnects.saturating_add(1);
             emit(
                 context,
@@ -1572,25 +2738,6 @@ impl AcquisitionSimulation {
                 },
             )?;
         }
-        self.trigger_reconcile(context, CameraReconcileTrigger::ManualReconnectAll, now_ns)?;
-        let reconnect_generation = self.pending_camera_generation();
-        let camera = enumerated_camera();
-        self.finish_probe(
-            context,
-            CameraProbeOutcome::OpenSucceeded {
-                identity: camera.identity(PROVIDER),
-            },
-            now_ns,
-        )?;
-        emit(
-            context,
-            AcquisitionTraceEvent::Camera {
-                action: AcquisitionCameraAction::Opened,
-                generation: reconnect_generation,
-                devices: 1,
-                attempt: 1,
-            },
-        )?;
         let initial = initial_state_from_sensor(
             &DeviceSensorConfiguration::default(),
             SESSION_GENERATION,
@@ -1600,113 +2747,137 @@ impl AcquisitionSimulation {
         .ok()
         .ok_or(SimulationError::Invariant { code: 101 })?;
         let idle_phase = initial.recording.phase;
-        self.config.replace(initial.clone());
-        let mut invalid = initial.clone();
-        invalid.request_id = 2;
-        invalid.visualization.target_fps = 0;
-        let invalid_decision = self
-            .config
-            .apply_request(invalid, false, false, idle_phase, false);
-        if !matches!(
-            invalid_decision,
-            CameraConfigurationDecision::Rejected {
-                category: FailureCategory::CameraConfiguration,
-                ..
+        self.config.replace(initial);
+        let mut next_request_id = 2_u64;
+        if fault == Some(AcquisitionFault::BadConfiguration) {
+            let mut invalid = self
+                .config
+                .state()
+                .cloned()
+                .ok_or(SimulationError::Invariant { code: 102 })?;
+            invalid.request_id = next_request_id;
+            next_request_id = next_request_id.saturating_add(1);
+            invalid.visualization.target_fps = 0;
+            let invalid_decision =
+                self.config
+                    .apply_request(invalid.clone(), false, false, idle_phase, false);
+            if !matches!(
+                invalid_decision,
+                CameraConfigurationDecision::Rejected {
+                    category: FailureCategory::CameraConfiguration,
+                    ..
+                }
+            ) {
+                return Err(SimulationError::Invariant { code: 103 });
             }
-        ) {
-            return Err(SimulationError::Invariant { code: 102 });
+            emit(
+                context,
+                AcquisitionTraceEvent::Configuration {
+                    decision: AcquisitionConfigurationDecision::RejectedInvalid,
+                    request_id: invalid.request_id,
+                    session_generation: SESSION_GENERATION,
+                },
+            )?;
+            self.camera_runtime.fail_next_configuration = true;
+            match self
+                .camera_runtime
+                .update_configuration(&invalid.requested)
+            {
+                Err(failure) => {
+                    let _ = failure.category();
+                }
+                Ok(()) => return Err(SimulationError::Invariant { code: 104 }),
+            }
         }
-        emit(
-            context,
-            AcquisitionTraceEvent::Configuration {
-                decision: AcquisitionConfigurationDecision::RejectedInvalid,
-                request_id: 2,
-                session_generation: SESSION_GENERATION,
-            },
-        )?;
-        self.observe_fault(context, AcquisitionFault::BadConfiguration, true)?;
-        let base = self
-            .config
-            .state()
-            .cloned()
-            .ok_or(SimulationError::Invariant { code: 103 })?;
-        let mut stale_generation = base;
-        stale_generation.request_id = 3;
-        stale_generation.session_generation = SESSION_GENERATION.saturating_sub(1);
-        stale_generation.requested.enable_external_trigger =
-            !stale_generation.requested.enable_external_trigger;
-        let stale_decision =
-            self.config
-                .apply_request(stale_generation, false, false, idle_phase, false);
-        if !matches!(stale_decision, CameraConfigurationDecision::StaleGeneration) {
-            return Err(SimulationError::Invariant { code: 104 });
+        if fault == Some(AcquisitionFault::ConfigurationStaleTicket) {
+            let mut stale_generation = self
+                .config
+                .state()
+                .cloned()
+                .ok_or(SimulationError::Invariant { code: 105 })?;
+            stale_generation.request_id = next_request_id;
+            next_request_id = next_request_id.saturating_add(1);
+            stale_generation.session_generation = SESSION_GENERATION.saturating_sub(1);
+            stale_generation.requested.enable_external_trigger =
+                !stale_generation.requested.enable_external_trigger;
+            let stale_decision =
+                self.config
+                    .apply_request(stale_generation.clone(), false, false, idle_phase, false);
+            if !matches!(stale_decision, CameraConfigurationDecision::StaleGeneration) {
+                return Err(SimulationError::Invariant { code: 106 });
+            }
+            emit(
+                context,
+                AcquisitionTraceEvent::Configuration {
+                    decision: AcquisitionConfigurationDecision::RejectedStaleGeneration,
+                    request_id: stale_generation.request_id,
+                    session_generation: stale_generation.session_generation,
+                },
+            )?;
         }
-        emit(
-            context,
-            AcquisitionTraceEvent::Configuration {
-                decision: AcquisitionConfigurationDecision::RejectedStaleGeneration,
-                request_id: 3,
-                session_generation: SESSION_GENERATION.saturating_sub(1),
-            },
-        )?;
         let mut request = self
             .config
             .state()
             .cloned()
-            .ok_or(SimulationError::Invariant { code: 105 })?;
-        request.request_id = 3;
+            .ok_or(SimulationError::Invariant { code: 107 })?;
+        request.request_id = next_request_id;
         request.session_generation = SESSION_GENERATION;
         request.requested.enable_external_trigger = !request.requested.enable_external_trigger;
-        let apply_decision = self
-            .config
-            .apply_request(request, false, false, idle_phase, false);
+        let apply_decision =
+            self.config
+                .apply_request(request.clone(), false, false, idle_phase, false);
         if !matches!(
             apply_decision,
             CameraConfigurationDecision::BeginSensorApply
         ) {
-            return Err(SimulationError::Invariant { code: 106 });
+            return Err(SimulationError::Invariant { code: 108 });
+        }
+        match self.camera_runtime.update_configuration(&request.requested) {
+            Ok(()) => {}
+            Err(_) => return Err(SimulationError::Invariant { code: 109 }),
         }
         emit(
             context,
             AcquisitionTraceEvent::Configuration {
                 decision: AcquisitionConfigurationDecision::BeginSensorApply,
-                request_id: 3,
+                request_id: request.request_id,
                 session_generation: SESSION_GENERATION,
             },
         )?;
-        let ticket = CameraConfigurationTicket::new(SESSION_GENERATION, 3);
+        let ticket = CameraConfigurationTicket::new(SESSION_GENERATION, request.request_id);
         if !self.config.begin_sensor_call(ticket) {
-            return Err(SimulationError::Invariant { code: 107 });
-        }
-        let stale_ticket = self
-            .config
-            .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
-                ticket: CameraConfigurationTicket::new(SESSION_GENERATION, 2),
-                status: CameraConfigurationCallStatus::DriverCallReturned,
-            })))
-            .ok()
-            .ok_or(SimulationError::Invariant { code: 108 })?;
-        if !matches!(
-            stale_ticket,
-            Some(CameraConfigurationDecision::Rejected {
-                category: FailureCategory::ConfigurationStaleCompletion,
-                ..
-            })
-        ) {
-            return Err(SimulationError::Invariant { code: 109 });
-        }
-        emit(
-            context,
-            AcquisitionTraceEvent::Configuration {
-                decision: AcquisitionConfigurationDecision::RejectedStaleTicket,
-                request_id: 2,
-                session_generation: SESSION_GENERATION,
-            },
-        )?;
-        if !self.config.recording_requires_reopen() {
             return Err(SimulationError::Invariant { code: 110 });
         }
         if fault == Some(AcquisitionFault::ConfigurationStaleTicket) {
+            let stale_ticket = CameraConfigurationTicket::new(
+                SESSION_GENERATION,
+                request.request_id.saturating_sub(1),
+            );
+            let stale_decision = self
+                .config
+                .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
+                    ticket: stale_ticket,
+                    status: CameraConfigurationCallStatus::DriverCallReturned,
+                })))
+                .ok()
+                .ok_or(SimulationError::Invariant { code: 111 })?;
+            if !matches!(
+                stale_decision,
+                Some(CameraConfigurationDecision::Rejected {
+                    category: FailureCategory::ConfigurationStaleCompletion,
+                    ..
+                })
+            ) {
+                return Err(SimulationError::Invariant { code: 112 });
+            }
+            emit(
+                context,
+                AcquisitionTraceEvent::Configuration {
+                    decision: AcquisitionConfigurationDecision::RejectedStaleTicket,
+                    request_id: stale_ticket.request_id,
+                    session_generation: ticket.session_generation,
+                },
+            )?;
             let lost = self
                 .config
                 .reconcile_submission(Ok(Some(CameraConfigurationSubmission {
@@ -1714,15 +2885,15 @@ impl AcquisitionSimulation {
                     status: CameraConfigurationCallStatus::NotificationLost,
                 })))
                 .ok()
-                .ok_or(SimulationError::Invariant { code: 111 })?;
+                .ok_or(SimulationError::Invariant { code: 113 })?;
             if lost.is_none() || !self.config.is_quarantined() {
-                return Err(SimulationError::Invariant { code: 112 });
+                return Err(SimulationError::Invariant { code: 114 });
             }
             emit(
                 context,
                 AcquisitionTraceEvent::Configuration {
                     decision: AcquisitionConfigurationDecision::Quarantined,
-                    request_id: 3,
+                    request_id: request.request_id,
                     session_generation: SESSION_GENERATION,
                 },
             )?;
@@ -1732,11 +2903,18 @@ impl AcquisitionSimulation {
                 .config
                 .state()
                 .cloned()
-                .ok_or(SimulationError::Invariant { code: 113 })?;
+                .ok_or(SimulationError::Invariant { code: 115 })?;
             let reopened =
                 reopened_state_from_sensor(&previous.requested, &previous, REOPENED_GENERATION)
                     .ok()
-                    .ok_or(SimulationError::Invariant { code: 114 })?;
+                    .ok_or(SimulationError::Invariant { code: 116 })?;
+            match self
+                .camera_runtime
+                .update_configuration(&reopened.requested)
+            {
+                Ok(()) => {}
+                Err(_) => return Err(SimulationError::Invariant { code: 117 }),
+            }
             let mut fresh = CameraConfigurationRuntime::new();
             fresh.replace(reopened);
             self.config = fresh;
@@ -1758,15 +2936,15 @@ impl AcquisitionSimulation {
                     status: CameraConfigurationCallStatus::DriverCallReturned,
                 })))
                 .ok()
-                .ok_or(SimulationError::Invariant { code: 115 })?;
+                .ok_or(SimulationError::Invariant { code: 118 })?;
             if good.is_none() {
-                return Err(SimulationError::Invariant { code: 116 });
+                return Err(SimulationError::Invariant { code: 119 });
             }
             emit(
                 context,
                 AcquisitionTraceEvent::Configuration {
                     decision: AcquisitionConfigurationDecision::DriverCallReturned,
-                    request_id: 3,
+                    request_id: request.request_id,
                     session_generation: SESSION_GENERATION,
                 },
             )?;
@@ -1776,11 +2954,11 @@ impl AcquisitionSimulation {
                 .config
                 .state()
                 .cloned()
-                .ok_or(SimulationError::Invariant { code: 117 })?;
+                .ok_or(SimulationError::Invariant { code: 120 })?;
             let reopened =
                 reopened_state_from_sensor(&previous.requested, &previous, REOPENED_GENERATION)
                     .ok()
-                    .ok_or(SimulationError::Invariant { code: 118 })?;
+                    .ok_or(SimulationError::Invariant { code: 121 })?;
             self.config.replace(reopened);
             emit(
                 context,
@@ -1791,9 +2969,12 @@ impl AcquisitionSimulation {
                 },
             )?;
             self.config_readbacks = self.config_readbacks.saturating_add(1);
+            if fault == Some(AcquisitionFault::BadConfiguration) {
+                self.observe_fault(context, AcquisitionFault::BadConfiguration, true)?;
+            }
         }
         if self.config.recording_requires_reopen() {
-            return Err(SimulationError::Invariant { code: 119 });
+            return Err(SimulationError::Invariant { code: 122 });
         }
         Ok(())
     }
@@ -1802,7 +2983,7 @@ impl AcquisitionSimulation {
         &mut self,
         context: &mut ScenarioContext<'_>,
         now_ns: u64,
-        _fault: Option<AcquisitionFault>,
+        fault: Option<AcquisitionFault>,
     ) -> Result<(), SimulationError> {
         let Some(start_report) = self
             .core
@@ -1824,51 +3005,9 @@ impl AcquisitionSimulation {
                 evidence_available: false,
             },
         )?;
-        let mut events = Vec::with_capacity(260);
-        for index in 0..240_u64 {
-            events.push(NativeEvent {
-                t_us: index.saturating_mul(10),
-                x: 9,
-                y: 9,
-                on: true,
-            });
-        }
-        for index in 0..20_u64 {
-            events.push(NativeEvent {
-                t_us: index.saturating_mul(100),
-                x: 3,
-                y: 4,
-                on: true,
-            });
-        }
-        let baseline_batch = Arc::new(CapturedBatch {
-            events,
-            triggers: vec![NativeTrigger {
-                t_us: 5_000,
-                id: 1,
-                rising: true,
-            }],
-            sensor_clock_us: 5_000,
-            received_monotonic_ns: 5_000_000,
-            health: None,
-        });
+        self.camera_runtime.enqueue_hot_pixel_baseline();
+        let baseline_batch = self.next_camera_batch(now_ns)?;
         self.route_batch(context, now_ns, baseline_batch, None)?;
-        let regression_batch = self.build_batch(4_000, 4, 0);
-        self.route_batch(context, now_ns, regression_batch, None)?;
-        let overflow_failure = AcquisitionFailure::new(
-            AcquisitionFailureKind::TransportOverflow,
-            "simulated camera transport overflow",
-        );
-        let _ = overflow_failure.category();
-        self.protocol_overflows = self.protocol_overflows.saturating_add(1);
-        self.observe_fault(context, AcquisitionFault::ProtocolOverflow, true)?;
-        let decode_failure = AcquisitionFailure::new(
-            AcquisitionFailureKind::PacketUnaligned,
-            "simulated EVT3 decode error",
-        );
-        let _ = decode_failure.category();
-        self.decode_errors = self.decode_errors.saturating_add(1);
-        self.observe_fault(context, AcquisitionFault::DecodeError, true)?;
         self.pump_preview(context)?;
         let Some(report) = self
             .core
@@ -1920,6 +3059,32 @@ impl AcquisitionSimulation {
                 evidence_available: false,
             },
         )?;
+        if fault == Some(AcquisitionFault::ProtocolOverflow) {
+            self.camera_runtime.enqueue_overflow();
+            match self.poll_camera(now_ns) {
+                SimCameraPoll::Overflow => {
+                    self.protocol_overflows = self.protocol_overflows.saturating_add(1);
+                }
+                _ => return Err(SimulationError::Invariant { code: 137 }),
+            }
+            self.camera_runtime.enqueue_regressed_batch(4, 4_000);
+            let regressed = self.next_camera_batch(now_ns)?;
+            self.route_batch(context, now_ns, regressed, None)?;
+            self.route_generated_batch(context, now_ns, 6, 0, None)?;
+            self.observe_fault(context, AcquisitionFault::ProtocolOverflow, true)?;
+        } else if fault == Some(AcquisitionFault::DecodeError) {
+            self.camera_decoder.fail_next_decode = true;
+            self.camera_runtime.enqueue_next_batch(6, 0);
+            match self.poll_camera(now_ns) {
+                SimCameraPoll::Failure(failure) => {
+                    let _ = failure.category();
+                    self.decode_errors = self.decode_errors.saturating_add(1);
+                }
+                _ => return Err(SimulationError::Invariant { code: 138 }),
+            }
+            self.route_generated_batch(context, now_ns, 6, 0, None)?;
+            self.observe_fault(context, AcquisitionFault::DecodeError, true)?;
+        }
         Ok(())
     }
 
@@ -1947,7 +3112,7 @@ impl AcquisitionSimulation {
             },
         )?;
         let configuration = recording_start_configuration(
-            "trial.mcap",
+            RECORDING_PATH,
             false,
             self.config.state(),
             None,
@@ -1956,37 +3121,75 @@ impl AcquisitionSimulation {
         .ok()
         .ok_or(SimulationError::Invariant { code: 141 })?;
         let request = RecordingStorageRequest {
-            recording_path: "trial.mcap".to_owned(),
-            raw_path: "trial.evt3".to_owned(),
+            recording_path: RECORDING_PATH.to_owned(),
+            raw_path: RAW_PATH.to_owned(),
             info: device_info(),
             model: CameraModelId::new("prophesee_evk4"),
             configuration: configuration.clone(),
         };
         let handle = if fault == Some(AcquisitionFault::StorageStartFailure) {
-            self.storage.fail_create_once = true;
-            if self.storage.create_recording(&request).is_ok() {
-                return Err(SimulationError::Invariant { code: 142 });
+            {
+                let storage = self.storage_mut()?;
+                storage.inject_vfs_fault(
+                    VfsOperation::CreateFile,
+                    Some(RAW_PATH),
+                    1,
+                    FaultOutcome::IoError {
+                        class: IoErrorClass::PermissionDenied,
+                    },
+                )?;
+                if storage.create_recording(&request).is_ok() {
+                    return Err(SimulationError::Invariant { code: 142 });
+                }
             }
             self.start_rejections = self.start_rejections.saturating_add(1);
-            let handle = self
-                .storage
-                .create_recording(&request)
-                .ok()
-                .ok_or(SimulationError::Invariant { code: 143 })?;
+            let handle = {
+                let storage = self.storage_mut()?;
+                match storage.create_recording(&request) {
+                    Ok(handle) => handle,
+                    Err(_) => return Err(SimulationError::Invariant { code: 143 }),
+                }
+            };
+            {
+                let storage = self.storage_mut()?;
+                storage.clear_vfs_faults();
+            }
             self.observe_fault(context, AcquisitionFault::StorageStartFailure, true)?;
             handle
         } else {
-            self.storage
-                .create_recording(&request)
-                .ok()
-                .ok_or(SimulationError::Invariant { code: 144 })?
+            let storage = self.storage_mut()?;
+            match storage.create_recording(&request) {
+                Ok(handle) => handle,
+                Err(_) => return Err(SimulationError::Invariant { code: 144 }),
+            }
         };
         self.storage_handle = Some(handle);
+        let open_spool = {
+            let storage = self.storage_mut()?;
+            storage.open_piezo_spool(handle)
+        };
+        if let Err(error) = open_spool {
+            self.piezo_spool_failed = true;
+            if let Some(core) = self.core.as_mut() {
+                core.channels_mut().latch_failure(
+                    ChannelId::PiezoSpool,
+                    FailureCategory::PiezoSpool,
+                    error.to_string(),
+                );
+            }
+            emit(
+                context,
+                AcquisitionTraceEvent::Channel {
+                    channel: AcquisitionChannel::PiezoSpool,
+                    health: AcquisitionChannelHealth::Failed,
+                },
+            )?;
+        }
         let epoch = {
             let Some(core) = self.core.as_mut() else {
                 return Err(SimulationError::Invariant { code: 20 });
             };
-            core.begin_raw_recording("trial.mcap", "trial.evt3")
+            core.begin_raw_recording(RECORDING_PATH, RAW_PATH)
                 .ok()
                 .ok_or(SimulationError::Invariant { code: 145 })?
         };
@@ -2007,7 +3210,7 @@ impl AcquisitionSimulation {
                 epoch: sequence,
             },
         )?;
-        let start_entry = RecordingQueueEntry::start("trial.mcap", &configuration, handle);
+        let start_entry = RecordingQueueEntry::start(RECORDING_PATH, &configuration, handle);
         {
             let Some(core) = self.core.as_mut() else {
                 return Err(SimulationError::Invariant { code: 20 });
@@ -2028,7 +3231,7 @@ impl AcquisitionSimulation {
         }
         self.emit_rerun_snapshot(context, Some(AcquisitionRerunState::Connected))?;
         if fault == Some(AcquisitionFault::QueueOverflow) {
-            let overflow_batch = self.build_batch(10_000, 8, 0);
+            let overflow_batch = self.generate_camera_batch(now_ns, 8, 0)?;
             let item_bytes = overflow_batch
                 .retained_bytes()
                 .saturating_add(RECORDING_BATCH_HANDOFF_OVERHEAD);
@@ -2083,13 +3286,11 @@ impl AcquisitionSimulation {
             self.observe_fault(context, AcquisitionFault::QueueOverflow, true)?;
         }
         for _ in 0..3 {
-            let clock = self.advance_sensor_clock();
             let event_count = 6 + self.rng_data.below(5) as usize;
-            let batch = self.build_batch(clock, event_count, 0);
-            self.route_batch(context, now_ns, batch, Some(epoch))?;
+            self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
         }
         self.drain_recording(context, now_ns)?;
-        self.route_piezo_batch(context, now_ns, Some(epoch), 4)?;
+        self.route_generated_piezo(context, now_ns, Some(epoch), 4)?;
         self.drain_recording(context, now_ns)?;
         self.pump_preview(context)?;
         Ok(())
@@ -2138,7 +3339,7 @@ impl AcquisitionSimulation {
             self.rerun_failures_recovered = self.rerun_failures_recovered.saturating_add(1);
             self.observe_fault(context, AcquisitionFault::FailedRerunConsumer, true)?;
         }
-        let skipped_before = self
+        let preview_skipped_before = self
             .preview
             .as_ref()
             .map_or(0, |preview| preview.stats().skipped_batches);
@@ -2146,48 +3347,80 @@ impl AcquisitionSimulation {
             .core
             .as_ref()
             .map_or(0, |core| core.rerun().skipped_batches());
-        if fault == Some(AcquisitionFault::FailedPreviewConsumer)
-            && let Some(preview) = self.preview.as_mut()
-        {
-            preview.renderer_mut().fail_next_update = true;
-        }
-        for _ in 0..2 {
-            let clock = self.advance_sensor_clock();
+        let slow_preview = fault == Some(AcquisitionFault::SlowPreviewConsumer);
+        let slow_rerun = fault == Some(AcquisitionFault::SlowRerunConsumer);
+        self.hold_rerun_consumer = slow_rerun;
+        if slow_preview || slow_rerun {
+            for _ in 0..2 {
+                let event_count = 8 + self.rng_data.below(4) as usize;
+                let batch = self.generate_camera_batch(now_ns, event_count, 0)?;
+                self.route_batch(context, now_ns, batch, Some(epoch))?;
+                if !slow_preview {
+                    self.pump_preview(context)?;
+                }
+            }
+            self.drain_recording(context, now_ns)?;
+            if slow_rerun {
+                self.hold_rerun_consumer = false;
+            }
+            let preview_skipped_after = self
+                .preview
+                .as_ref()
+                .map_or(0, |preview| preview.stats().skipped_batches);
+            if slow_preview {
+                if preview_skipped_after <= preview_skipped_before {
+                    return Err(SimulationError::Invariant { code: 165 });
+                }
+                self.observe_fault(context, AcquisitionFault::SlowPreviewConsumer, true)?;
+                self.pump_preview(context)?;
+                self.drain_recording(context, now_ns)?;
+            }
+            let rerun_skipped_after = self
+                .core
+                .as_ref()
+                .map_or(0, |core| core.rerun().skipped_batches());
+            if slow_rerun {
+                if rerun_skipped_after <= rerun_skipped_before {
+                    return Err(SimulationError::Invariant { code: 166 });
+                }
+                self.observe_fault(context, AcquisitionFault::SlowRerunConsumer, true)?;
+                if let Some(core) = self.core.as_mut() {
+                    let _ = core.rerun_mut().take_batch();
+                    let _ = core.rerun_mut().take_piezo();
+                }
+                let event_count = 8 + self.rng_data.below(4) as usize;
+                self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
+                self.drain_recording(context, now_ns)?;
+            }
+        } else if fault == Some(AcquisitionFault::FailedPreviewConsumer) {
             let event_count = 8 + self.rng_data.below(4) as usize;
-            let batch = self.build_batch(clock, event_count, 0);
+            let batch = self.generate_camera_batch(now_ns, event_count, 0)?;
             self.route_batch(context, now_ns, batch, Some(epoch))?;
-        }
-        self.drain_recording(context, now_ns)?;
-        let skipped_after = self
-            .preview
-            .as_ref()
-            .map_or(0, |preview| preview.stats().skipped_batches);
-        if skipped_after > skipped_before {
-            self.observe_fault(context, AcquisitionFault::SlowPreviewConsumer, true)?;
-        }
-        let rerun_skipped_after = self
-            .core
-            .as_ref()
-            .map_or(0, |core| core.rerun().skipped_batches());
-        if rerun_skipped_after > rerun_skipped_before {
-            self.observe_fault(context, AcquisitionFault::SlowRerunConsumer, true)?;
-        }
-        self.emit_rerun_snapshot(context, None)?;
-        let recoveries_before = self.preview_failures_recovered;
-        self.pump_preview(context)?;
-        if fault == Some(AcquisitionFault::FailedPreviewConsumer) {
+            self.drain_recording(context, now_ns)?;
+            let recoveries_before = self.preview_failures_recovered;
+            if let Some(preview) = self.preview.as_mut() {
+                preview.renderer_mut().fail_next_update = true;
+            }
+            self.pump_preview(context)?;
             if self.preview_failures_recovered == recoveries_before {
                 return Err(SimulationError::Invariant { code: 161 });
             }
             self.observe_fault(context, AcquisitionFault::FailedPreviewConsumer, true)?;
-            let clock = self.advance_sensor_clock();
             let event_count = 8 + self.rng_data.below(4) as usize;
-            let batch = self.build_batch(clock, event_count, 0);
+            let batch = self.generate_camera_batch(now_ns, event_count, 0)?;
             self.route_batch(context, now_ns, batch, Some(epoch))?;
             self.drain_recording(context, now_ns)?;
             self.pump_preview(context)?;
+        } else {
+            for _ in 0..2 {
+                let event_count = 8 + self.rng_data.below(4) as usize;
+                self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
+                self.drain_recording(context, now_ns)?;
+            }
         }
-        self.route_piezo_batch(context, now_ns, Some(epoch), 2)?;
+        self.hold_rerun_consumer = false;
+        self.drain_recording(context, now_ns)?;
+        self.route_generated_piezo(context, now_ns, Some(epoch), 2)?;
         self.drain_recording(context, now_ns)?;
         if let Some(core) = self.core.as_mut() {
             let _ = core.rerun_mut().take_batch();
@@ -2223,44 +3456,65 @@ impl AcquisitionSimulation {
             )?;
         }
         if fault == Some(AcquisitionFault::StorageDerivedFailure) {
-            self.storage.fail_derived_submit_once = true;
+            {
+                let storage = self.storage_mut()?;
+                storage.inject_vfs_fault(
+                    VfsOperation::Write,
+                    Some(RECORDING_PATH),
+                    1,
+                    FaultOutcome::IoError {
+                        class: IoErrorClass::Uncategorized,
+                    },
+                )?;
+            }
             let before = self.derived_failed;
-            let clock = self.advance_sensor_clock();
             let event_count = 8 + self.rng_data.below(4) as usize;
-            let batch = self.build_batch(clock, event_count, 0);
-            self.route_batch(context, now_ns, batch, Some(epoch))?;
+            self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
             self.drain_recording(context, now_ns)?;
+            {
+                let storage = self.storage_mut()?;
+                storage.clear_vfs_faults();
+            }
             if before || !self.derived_failed {
                 return Err(SimulationError::Invariant { code: 171 });
             }
             self.observe_fault(context, AcquisitionFault::StorageDerivedFailure, true)?;
-            let clock = self.advance_sensor_clock();
             let event_count = 8 + self.rng_data.below(4) as usize;
-            let batch = self.build_batch(clock, event_count, 0);
-            self.route_batch(context, now_ns, batch, Some(epoch))?;
+            self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
             self.drain_recording(context, now_ns)?;
-            self.pump_preview(context)?;
         } else {
             for _ in 0..2 {
-                let clock = self.advance_sensor_clock();
                 let event_count = 8 + self.rng_data.below(4) as usize;
-                let batch = self.build_batch(clock, event_count, 0);
-                self.route_batch(context, now_ns, batch, Some(epoch))?;
+                self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
             }
             self.drain_recording(context, now_ns)?;
             self.pump_preview(context)?;
         }
         if fault == Some(AcquisitionFault::StoragePiezoFailure) {
-            self.storage.fail_piezo_spool_once = true;
+            {
+                let storage = self.storage_mut()?;
+                storage.inject_vfs_fault(
+                    VfsOperation::Write,
+                    Some(PIEZO_SPOOL_PATH),
+                    1,
+                    FaultOutcome::IoError {
+                        class: IoErrorClass::Uncategorized,
+                    },
+                )?;
+            }
             let before = self.piezo_spool_failed;
-            self.route_piezo_batch(context, now_ns, Some(epoch), 3)?;
+            self.route_generated_piezo(context, now_ns, Some(epoch), 3)?;
             self.drain_recording(context, now_ns)?;
+            {
+                let storage = self.storage_mut()?;
+                storage.clear_vfs_faults();
+            }
             if before || !self.piezo_spool_failed {
                 return Err(SimulationError::Invariant { code: 172 });
             }
             self.observe_fault(context, AcquisitionFault::StoragePiezoFailure, true)?;
         } else {
-            self.route_piezo_batch(context, now_ns, Some(epoch), 3)?;
+            self.route_generated_piezo(context, now_ns, Some(epoch), 3)?;
             self.drain_recording(context, now_ns)?;
         }
         if let Some(core) = self.core.as_mut() {
@@ -2281,16 +3535,12 @@ impl AcquisitionSimulation {
             return Err(SimulationError::Invariant { code: 180 });
         };
         self.update_preview_settings(context, true)?;
-        let clock = self.advance_sensor_clock();
         let event_count = 8 + self.rng_data.below(4) as usize;
-        let batch = self.build_batch(clock, event_count, 0);
-        self.route_batch(context, now_ns, batch, Some(epoch))?;
+        self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
         self.drain_recording(context, now_ns)?;
         self.update_preview_settings(context, false)?;
-        let clock = self.advance_sensor_clock();
         let event_count = 8 + self.rng_data.below(4) as usize;
-        let batch = self.build_batch(clock, event_count, 0);
-        self.route_batch(context, now_ns, batch, Some(epoch))?;
+        self.route_generated_batch(context, now_ns, event_count, 0, Some(epoch))?;
         self.drain_recording(context, now_ns)?;
         self.pump_preview(context)?;
         if let Some(core) = self.core.as_mut() {
@@ -2321,14 +3571,51 @@ impl AcquisitionSimulation {
             },
         )?;
         self.drain_recording(context, now_ns)?;
-        if fault == Some(AcquisitionFault::StorageRawFailure) {
-            self.storage.fail_raw_finish_once = true;
+        let spool_finish = if self.piezo_spool_failed {
+            let storage = self.storage_mut()?;
+            storage.preserve_piezo_spool(handle);
+            Ok(())
+        } else {
+            let storage = self.storage_mut()?;
+            storage.finish_piezo_spool(handle)
+        };
+        if let Err(error) = spool_finish
+            && !self.piezo_spool_failed
+        {
+            self.piezo_spool_failed = true;
+            if let Some(core) = self.core.as_mut() {
+                core.channels_mut().latch_failure(
+                    ChannelId::PiezoSpool,
+                    FailureCategory::PiezoSpool,
+                    error.to_string(),
+                );
+            }
+            emit(
+                context,
+                AcquisitionTraceEvent::Channel {
+                    channel: AcquisitionChannel::PiezoSpool,
+                    health: AcquisitionChannelHealth::Failed,
+                },
+            )?;
         }
-        if fault == Some(AcquisitionFault::StorageMcapFinishFailure) {
-            self.storage.fail_mcap_finish_once = true;
+        if fault == Some(AcquisitionFault::StorageRawFailure) {
+            let storage = self.storage_mut()?;
+            storage.inject_vfs_fault(
+                VfsOperation::SyncFile,
+                Some(RAW_PATH),
+                1,
+                FaultOutcome::IoError {
+                    class: IoErrorClass::Uncategorized,
+                },
+            )?;
         }
         let completed_unix_ns = EPOCH_UNIX_BASE_NS.saturating_add(now_ns);
-        let raw_receipt = self.storage.finish_raw(handle, None, completed_unix_ns);
+        let raw_receipt = {
+            let storage = self.storage_mut()?;
+            let receipt = storage.finish_raw(handle, None, completed_unix_ns);
+            storage.clear_vfs_faults();
+            receipt
+        };
         let raw_complete_receipt = raw_receipt.complete && raw_receipt.failure.is_none();
         let raw_blocks_admitted_receipt = raw_receipt.blocks_admitted;
         let raw_blocks_written_receipt = raw_receipt.blocks_written;
@@ -2374,6 +3661,14 @@ impl AcquisitionSimulation {
         if derived_unavailable {
             self.derived_failed = true;
             let message = "derived MCAP unavailable";
+            {
+                let storage = self.storage_mut()?;
+                storage.mark_mcap_incomplete(handle, message);
+                match storage.abandon_mcap(handle, message) {
+                    Ok(()) => {}
+                    Err(_) => return Err(SimulationError::Invariant { code: 230 }),
+                }
+            }
             if let Some(core) = self.core.as_mut() {
                 core.complete_derived_recording(epoch, 0, 0, 0, 0, Some(message));
                 core.stats_mut()
@@ -2381,7 +3676,24 @@ impl AcquisitionSimulation {
                     .derivation_failed(DerivedOutputFailure::recovery(message));
             }
         } else {
-            match self.storage.finish_mcap(handle, completed_unix_ns) {
+            if fault == Some(AcquisitionFault::StorageMcapFinishFailure) {
+                let storage = self.storage_mut()?;
+                storage.inject_vfs_fault(
+                    VfsOperation::Write,
+                    Some(RECORDING_PATH),
+                    1,
+                    FaultOutcome::IoError {
+                        class: IoErrorClass::Uncategorized,
+                    },
+                )?;
+            }
+            let finish_result = {
+                let storage = self.storage_mut()?;
+                let result = storage.finish_mcap(handle, completed_unix_ns);
+                storage.clear_vfs_faults();
+                result
+            };
+            match finish_result {
                 Ok(receipt) => {
                     if let Some(core) = self.core.as_mut() {
                         core.complete_derived_recording(
@@ -2407,6 +3719,14 @@ impl AcquisitionSimulation {
                             health: AcquisitionChannelHealth::Failed,
                         },
                     )?;
+                    {
+                        let storage = self.storage_mut()?;
+                        storage.mark_mcap_incomplete(handle, &message);
+                        match storage.abandon_mcap(handle, "derived MCAP finalization failed") {
+                            Ok(()) => {}
+                            Err(_) => return Err(SimulationError::Invariant { code: 231 }),
+                        }
+                    }
                     if let Some(core) = self.core.as_mut() {
                         core.complete_derived_recording(epoch, 0, 0, 0, 0, Some(message.as_str()));
                         core.stats_mut()
@@ -2463,6 +3783,8 @@ impl AcquisitionSimulation {
         self.summary = Some(summary);
         self.raw_complete = raw_complete;
         self.derived_complete = derived_complete;
+        self.storage_ref()?
+            .verify_artifacts(raw_complete, derived_complete)?;
         emit(
             context,
             AcquisitionTraceEvent::Recording {
@@ -2499,6 +3821,7 @@ impl AcquisitionSimulation {
         _now_ns: u64,
         _fault: Option<AcquisitionFault>,
     ) -> Result<(), SimulationError> {
+        self.stop_piezo(context)?;
         self.cancel_preview_wake(context)?;
         if let Some(preview) = self.preview.as_mut() {
             preview.close();
@@ -2617,6 +3940,11 @@ impl Simulation for AcquisitionSimulation {
         .ok_or(SimulationError::Invariant { code: 5 })?;
         self.preview = Some(pipeline);
         self.core = Some(AcquisitionCore::new(hot_pixel, preview_settings));
+        let storage = match VfsRecordingStorage::new() {
+            Ok(storage) => storage,
+            Err(_) => return Err(SimulationError::Invariant { code: 2 }),
+        };
+        self.storage = Some(storage);
         self.emit_preview_snapshot(context, AcquisitionPreviewState::Live, None)?;
         self.next_ordinal = 1;
         self.schedule_main(context)
@@ -2693,6 +4021,8 @@ impl Simulation for AcquisitionSimulation {
             .preview
             .as_ref()
             .map_or(0, |preview| preview.stats().skipped_batches);
+        let storage = self.storage_ref()?;
+        let accounting = storage.vfs.accounting();
         let mut output = String::new();
         let _ = writeln!(output, "capture-sim-output 1");
         let _ = writeln!(output, "scenario=acquisition_recording");
@@ -2737,6 +4067,36 @@ impl Simulation for AcquisitionSimulation {
         );
         let _ = writeln!(output, "faults_applied={}", self.faults_applied);
         let _ = writeln!(output, "faults_observed={}", self.faults_observed);
+        let _ = writeln!(output, "faults_recovered={}", self.faults_recovered);
+        let _ = writeln!(
+            output,
+            "storage_injected_faults={}",
+            accounting.injected_faults
+        );
+        let _ = writeln!(output, "storage_operations={}", accounting.operations);
+        let _ = writeln!(output, "storage_open_handles={}", accounting.open_handles);
+        let _ = writeln!(
+            output,
+            "camera_decoded_blocks={}",
+            self.camera_decoder.decoded_blocks
+        );
+        let _ = writeln!(
+            output,
+            "camera_polled_events={}",
+            self.camera_runtime.polled_events
+        );
+        let _ = writeln!(
+            output,
+            "camera_configuration_updates={}",
+            self.camera_runtime.configuration_updates
+        );
+        let _ = writeln!(output, "piezo_waits={}", self.piezo_waiter.waits());
+        let _ = writeln!(output, "piezo_waited_ns={}", self.piezo_waiter.waited_ns());
+        let _ = writeln!(
+            output,
+            "piezo_link_writes={}",
+            self.piezo_link.write_count()
+        );
         let _ = writeln!(
             output,
             "queue_overflow_aborts={}",
@@ -2795,7 +4155,7 @@ impl Simulation for AcquisitionSimulation {
             core.queue().pending_bytes()
         );
         let _ = writeln!(output, "queue_items={}", core.queue().len());
-        let _ = writeln!(output, "piezo_spool_samples={}", self.storage.spool_samples);
+        let _ = writeln!(output, "piezo_spool_samples={}", storage.spool_samples);
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
             return Err(SimulationError::OutputTooLarge {

@@ -77,14 +77,17 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
         let trace = String::from_utf8(report.trace.bytes.clone()).unwrap();
         assert!(output.contains("scenario=acquisition_recording"));
         assert_eq!(field(&output, "seed"), seed.to_string());
-        assert!(field(&output, "camera_opens").parse::<u64>().unwrap() >= 2);
-        assert_eq!(field(&output, "camera_reconnects"), "1");
+        assert_eq!(field(&output, "camera_opens"), "1");
+        assert_eq!(field(&output, "camera_reconnects"), "0");
+        assert_eq!(field(&output, "camera_retries"), "0");
         assert_eq!(field(&output, "config_readbacks"), "1");
         assert_eq!(field(&output, "session_reopens"), "1");
-        assert!(field(&output, "start_rejections").parse::<u64>().unwrap() >= 1);
-        assert!(field(&output, "clock_regressions").parse::<u64>().unwrap() >= 1);
-        assert!(field(&output, "decode_errors").parse::<u64>().unwrap() >= 1);
-        assert!(field(&output, "protocol_overflows").parse::<u64>().unwrap() >= 1);
+        assert_eq!(field(&output, "start_rejections"), "1");
+        assert_eq!(field(&output, "clock_regressions"), "0");
+        assert_eq!(field(&output, "invalid_batches"), "0");
+        assert_eq!(field(&output, "decode_errors"), "0");
+        assert_eq!(field(&output, "protocol_overflows"), "0");
+        assert_eq!(field(&output, "queue_overflow_aborts"), "0");
         assert!(
             field(&output, "hot_pixel_candidates")
                 .parse::<u64>()
@@ -98,13 +101,11 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
                 > 0
         );
         assert!(field(&output, "preview_frames").parse::<u64>().unwrap() >= 1);
-        assert!(field(&output, "preview_skipped").parse::<u64>().unwrap() >= 1);
-        assert!(
-            field(&output, "rerun_skipped_batches")
-                .parse::<u64>()
-                .unwrap()
-                >= 1
-        );
+        assert_eq!(field(&output, "preview_skipped"), "0");
+        assert_eq!(field(&output, "preview_failures_recovered"), "0");
+        assert_eq!(field(&output, "rerun_skipped_batches"), "0");
+        assert_eq!(field(&output, "rerun_failures_recovered"), "0");
+        assert!(field(&output, "rerun_sampled_events").parse::<u64>().unwrap() > 0);
         let admitted_events: u64 = field(&output, "admitted_events").parse().unwrap();
         let admitted_triggers: u64 = field(&output, "admitted_triggers").parse().unwrap();
         let admitted_piezo: u64 = field(&output, "admitted_piezo").parse().unwrap();
@@ -132,7 +133,23 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
         assert_eq!(field(&output, "failed_channels"), "0");
         assert_eq!(field(&output, "failed_channel_names"), "");
         assert_eq!(field(&output, "faults_applied"), "0");
-        assert!(field(&output, "faults_observed").parse::<u64>().unwrap() >= 5);
+        assert_eq!(field(&output, "faults_observed"), "0");
+        assert_eq!(field(&output, "faults_recovered"), "0");
+        assert_eq!(field(&output, "storage_injected_faults"), "0");
+        assert_eq!(field(&output, "storage_open_handles"), "0");
+        assert!(field(&output, "storage_operations").parse::<u64>().unwrap() > 0);
+        assert!(field(&output, "camera_decoded_blocks").parse::<u64>().unwrap() > 0);
+        assert!(field(&output, "camera_polled_events").parse::<u64>().unwrap() > 0);
+        assert!(
+            field(&output, "camera_configuration_updates")
+                .parse::<u64>()
+                .unwrap()
+                >= 1
+        );
+        assert!(field(&output, "piezo_waits").parse::<u64>().unwrap() > 0);
+        assert!(field(&output, "piezo_waited_ns").parse::<u64>().unwrap() > 0);
+        assert!(field(&output, "piezo_link_writes").parse::<u64>().unwrap() >= 3);
+        assert!(field(&output, "piezo_spool_samples").parse::<u64>().unwrap() > 0);
         assert_eq!(field(&output, "queue_pending_bytes"), "0");
         assert_eq!(field(&output, "queue_items"), "0");
 
@@ -140,21 +157,16 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
             "capture-sim-trace 1",
             "scenario=acquisition_recording",
             "acquisition actor=501 event=camera action=enumerate",
+            "event=camera action=enumerated",
+            "event=camera action=opening",
             "event=camera action=opened",
-            "event=camera action=hotplug_detached",
-            "event=camera action=session_closed",
-            "event=camera action=reopened",
-            "event=configuration decision=rejected_invalid",
-            "event=configuration decision=rejected_stale_generation",
             "event=configuration decision=begin_sensor_apply",
-            "event=configuration decision=rejected_stale_ticket",
             "event=configuration decision=driver_call_returned",
             "event=configuration decision=reopened_readback",
             "event=hot_pixel status=running",
             "event=hot_pixel status=completed",
             "event=hot_pixel status=rejected",
             "event=batch",
-            "outcome=rejected_clock_regression",
             "outcome=accepted recorded=1",
             "event=piezo",
             "outcome=raw_queued",
@@ -170,15 +182,30 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
             "event=rerun state=disabled",
             "event=finalize",
             "event=shutdown",
-            "fault=bad_configuration",
-            "fault=protocol_overflow",
-            "fault=decode_error",
-            "fault=slow_preview_consumer",
-            "fault=slow_rerun_consumer",
         ] {
             assert!(
                 trace.contains(expected),
                 "trace missing {expected}:\n{trace}"
+            );
+        }
+        for unexpected in [
+            "outcome=rejected_clock_regression",
+            "event=camera action=hotplug_detached",
+            "event=camera action=session_closed",
+            "event=camera action=reopened",
+            "event=camera action=retry_scheduled",
+            "event=camera action=failed_closed",
+            "event=configuration decision=rejected_invalid",
+            "event=configuration decision=rejected_stale_generation",
+            "event=configuration decision=rejected_stale_ticket",
+            "event=configuration decision=quarantined",
+            "event=channel",
+            "event=fault ",
+            "fault_injected",
+        ] {
+            assert!(
+                !trace.contains(unexpected),
+                "baseline trace unexpectedly contains {unexpected}:\n{trace}"
             );
         }
         let finalize_index = trace.find("event=finalize").unwrap();
@@ -200,6 +227,13 @@ fn acquisition_default_recording_replays_exactly_and_covers_every_channel() {
 
 #[test]
 fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
+    let baseline_plan = ScenarioPlan::default_for(ScenarioId::AcquisitionRecording);
+    let baseline_report = assert_deterministic(9, &baseline_plan);
+    let baseline_output = String::from_utf8(baseline_report.output.clone()).unwrap();
+    let baseline_trace = String::from_utf8(baseline_report.trace.bytes.clone()).unwrap();
+    assert_eq!(field(&baseline_output, "faults_applied"), "0");
+    assert_eq!(field(&baseline_output, "faults_observed"), "0");
+    assert_eq!(field(&baseline_output, "faults_recovered"), "0");
     for fault in AcquisitionFault::ALL {
         let plan = plan_with_fault(
             ScenarioId::AcquisitionRecording,
@@ -211,40 +245,73 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
         let report = assert_deterministic(9, &plan);
         let output = String::from_utf8(report.output.clone()).unwrap();
         let trace = String::from_utf8(report.trace.bytes.clone()).unwrap();
+        assert_ne!(output, baseline_output, "fault {} did not change output", fault.name());
+        assert_ne!(trace, baseline_trace, "fault {} did not change trace", fault.name());
         assert_eq!(field(&output, "faults_applied"), "1");
+        assert_eq!(field(&output, "faults_observed"), "1");
+        assert_eq!(field(&output, "faults_recovered"), "1");
         assert!(trace.contains("fault_injected kind=acquisition_fault"));
-        assert!(trace.contains(&format!("fault={} recovered=", fault.name())));
-        assert!(trace.contains(&format!("event=fault fault={} ", fault.name())));
+        assert!(trace.contains(&format!(
+            "event=fault fault={} recovered=1",
+            fault.name()
+        )));
+        assert_eq!(trace.matches("event=fault ").count(), 1);
+        assert_eq!(field(&output, "storage_open_handles"), "0");
+        let storage_fault = matches!(
+            fault,
+            AcquisitionFault::StorageStartFailure
+                | AcquisitionFault::StorageDerivedFailure
+                | AcquisitionFault::StoragePiezoFailure
+                | AcquisitionFault::StorageRawFailure
+                | AcquisitionFault::StorageMcapFinishFailure
+        );
+        assert_eq!(
+            field(&output, "storage_injected_faults"),
+            if storage_fault { "1" } else { "0" }
+        );
         match fault {
             AcquisitionFault::HotplugDisconnect => {
                 assert!(field(&output, "camera_reconnects").parse::<u64>().unwrap() >= 1);
+                assert!(field(&output, "camera_opens").parse::<u64>().unwrap() >= 2);
+                assert_eq!(field(&output, "camera_retries"), "0");
                 assert!(trace.contains("event=camera action=hotplug_detached"));
                 assert!(trace.contains("event=camera action=session_closed"));
+                assert!(trace.contains("event=camera action=reopened"));
             }
             AcquisitionFault::UsbBusy => {
                 assert!(field(&output, "camera_retries").parse::<u64>().unwrap() >= 1);
+                assert_eq!(field(&output, "camera_reconnects"), "0");
                 assert!(trace.contains("event=camera action=retry_scheduled"));
                 assert!(trace.contains("event=camera action=retry_recovered"));
             }
             AcquisitionFault::EnumerationFailed => {
                 assert!(trace.contains("event=camera action=failed_closed"));
                 assert!(field(&output, "camera_opens").parse::<u64>().unwrap() >= 1);
+                assert!(!trace.contains("event=camera action=retry_scheduled"));
             }
             AcquisitionFault::BadConfiguration => {
                 assert!(trace.contains("event=configuration decision=rejected_invalid"));
+                assert!(!trace.contains("event=configuration decision=quarantined"));
+                assert!(field(&output, "config_readbacks").parse::<u64>().unwrap() >= 1);
+                assert!(field(&output, "session_reopens").parse::<u64>().unwrap() >= 1);
             }
             AcquisitionFault::ConfigurationStaleTicket => {
+                assert!(trace.contains("event=configuration decision=rejected_stale_generation"));
+                assert!(trace.contains("event=configuration decision=rejected_stale_ticket"));
                 assert!(trace.contains("event=configuration decision=quarantined"));
                 assert!(trace.contains("event=configuration decision=reopened_readback"));
+                assert!(!trace.contains("event=configuration decision=rejected_invalid"));
                 assert!(field(&output, "config_readbacks").parse::<u64>().unwrap() >= 1);
                 assert!(field(&output, "session_reopens").parse::<u64>().unwrap() >= 1);
             }
             AcquisitionFault::ProtocolOverflow => {
                 assert!(field(&output, "protocol_overflows").parse::<u64>().unwrap() >= 1);
                 assert!(field(&output, "clock_regressions").parse::<u64>().unwrap() >= 1);
+                assert_eq!(field(&output, "decode_errors"), "0");
             }
             AcquisitionFault::DecodeError => {
                 assert!(field(&output, "decode_errors").parse::<u64>().unwrap() >= 1);
+                assert_eq!(field(&output, "protocol_overflows"), "0");
             }
             AcquisitionFault::QueueOverflow => {
                 assert_eq!(field(&output, "queue_overflow_aborts"), "1");
@@ -259,11 +326,14 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
             }
             AcquisitionFault::StorageStartFailure => {
                 assert!(field(&output, "start_rejections").parse::<u64>().unwrap() >= 2);
+                assert!(field(&output, "storage_operations").parse::<u64>().unwrap() > 0);
                 assert_eq!(field(&output, "raw_complete"), "1");
                 assert_eq!(field(&output, "derived_complete"), "1");
             }
             AcquisitionFault::SlowPreviewConsumer => {
                 assert!(field(&output, "preview_skipped").parse::<u64>().unwrap() >= 1);
+                assert_eq!(field(&output, "preview_failures_recovered"), "0");
+                assert!(!trace.contains("event=channel channel=preview health=failed"));
             }
             AcquisitionFault::FailedPreviewConsumer => {
                 assert!(
@@ -272,6 +342,7 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
                         .unwrap()
                         >= 1
                 );
+                assert_eq!(field(&output, "preview_skipped"), "0");
                 assert!(trace.contains("event=channel channel=preview health=failed"));
                 assert!(trace.contains("event=channel channel=preview health=healthy"));
                 assert_eq!(field(&output, "raw_complete"), "1");
@@ -284,6 +355,8 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
                         .unwrap()
                         >= 1
                 );
+                assert_eq!(field(&output, "rerun_failures_recovered"), "0");
+                assert!(!trace.contains("event=channel channel=rerun health=failed"));
             }
             AcquisitionFault::FailedRerunConsumer => {
                 assert!(
@@ -292,6 +365,7 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
                         .unwrap()
                         >= 1
                 );
+                assert_eq!(field(&output, "rerun_skipped_batches"), "0");
                 assert!(trace.contains("event=channel channel=rerun health=failed"));
                 assert!(trace.contains("event=channel channel=rerun health=healthy"));
                 assert_eq!(field(&output, "raw_complete"), "1");
@@ -319,6 +393,7 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
             }
             AcquisitionFault::StoragePiezoFailure => {
                 assert!(field(&output, "failed_channel_names").contains("piezo_spool"));
+                assert!(trace.contains("event=channel channel=piezo_spool health=failed"));
                 assert_eq!(field(&output, "raw_complete"), "1");
                 assert_eq!(field(&output, "derived_complete"), "1");
                 assert_eq!(
@@ -330,6 +405,7 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
                 assert_eq!(field(&output, "raw_complete"), "0");
                 assert_eq!(field(&output, "derived_complete"), "1");
                 assert!(field(&output, "failed_channel_names").contains("raw_evidence"));
+                assert!(trace.contains("event=channel channel=raw_evidence health=failed"));
                 assert_eq!(field(&output, "raw_phase"), "incomplete");
                 assert_eq!(field(&output, "recording_lifecycle"), "failed");
             }
@@ -337,6 +413,7 @@ fn acquisition_fault_matrix_covers_typed_faults_and_isolation() {
                 assert_eq!(field(&output, "raw_complete"), "1");
                 assert_eq!(field(&output, "derived_complete"), "0");
                 assert!(field(&output, "failed_channel_names").contains("derived_mcap"));
+                assert!(trace.contains("event=channel channel=derived_mcap health=failed"));
                 assert_eq!(field(&output, "recording_lifecycle"), "completed");
                 assert!(field(&output, "admitted_events").parse::<u64>().unwrap() > 0);
             }
