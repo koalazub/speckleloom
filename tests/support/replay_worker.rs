@@ -423,23 +423,6 @@ pub fn replay_command(
     }
 }
 
-pub fn encode_export_cancel(generation: u64, request_id: u64) -> Vec<u8> {
-    let mut builder = flatbuffers::FlatBufferBuilder::new();
-    let payload = wire::ReplayExportCancelRequest::create(
-        &mut builder,
-        &wire::ReplayExportCancelRequestArgs {
-            generation,
-            export_request_id: request_id,
-        },
-    );
-    capture_protocol_core::encode_packet(
-        &mut builder,
-        wire::Payload::ReplayExportCancelRequest,
-        payload.as_union_value(),
-    )
-    .expect("export cancel packet")
-}
-
 fn replay_command_line(path: &Path, fps: f64) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_capture_replay"));
     command

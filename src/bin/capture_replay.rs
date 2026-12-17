@@ -72,11 +72,10 @@ mod tests {
         preview::PreviewRuntime,
         protocol::{self, PlaybackSelection},
         synthetic::SyntheticRecording,
-        timeline::{ImmediateFrame, Playback, SourceState, TimelineState, pacing_deadline},
+        timeline::{ImmediateFrame, Playback, SourceState, TimelineState},
         transport::ControlEvent,
         waits::{
-            WaitPlan, WaitWake, WakeCounters, frame_due, replay_wait_plan, synthetic_wait_plan,
-            wait_for_control,
+            WaitPlan, WaitWake, WakeCounters, frame_due, synthetic_wait_plan, wait_for_control,
         },
     };
 
@@ -256,149 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn replay_wait_plan_idles_when_paused_exhausted_or_clean() {
-        let now = Instant::now();
-        let clean = PreviewRuntime::default();
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Paused,
-                false,
-                SourceState::Active,
-                &clean,
-                now,
-                now,
-            ),
-            WaitPlan::Idle
-        );
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Playing,
-                false,
-                SourceState::Exhausted,
-                &clean,
-                now,
-                now,
-            ),
-            WaitPlan::Idle
-        );
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Paused,
-                true,
-                SourceState::Exhausted,
-                &clean,
-                now,
-                now,
-            ),
-            WaitPlan::Idle
-        );
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::Requested,
-                Playback::Paused,
-                false,
-                SourceState::Exhausted,
-                &clean,
-                now,
-                now,
-            ),
-            WaitPlan::Immediate
-        );
-
-        let mut paused = PreviewRuntime::default();
-        paused.pause();
-        paused.set_data(true);
-        paused.mark_dirty();
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Paused,
-                false,
-                SourceState::Active,
-                &paused,
-                now,
-                now,
-            ),
-            WaitPlan::Idle
-        );
-    }
-
-    #[test]
-    fn replay_wait_plan_schedules_reads_frame_deadlines_and_loop_wraps() {
-        let now = Instant::now();
-        let clean = PreviewRuntime::default();
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Playing,
-                false,
-                SourceState::Active,
-                &clean,
-                now,
-                now,
-            ),
-            WaitPlan::Immediate
-        );
-
-        let deadline = now + Duration::from_millis(8);
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Playing,
-                true,
-                SourceState::Exhausted,
-                &clean,
-                deadline,
-                now,
-            ),
-            WaitPlan::Until(deadline)
-        );
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Playing,
-                true,
-                SourceState::Exhausted,
-                &clean,
-                deadline,
-                deadline,
-            ),
-            WaitPlan::Immediate
-        );
-
-        let mut pending = PreviewRuntime::default();
-        pending.set_data(true);
-        pending.mark_dirty();
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Paused,
-                false,
-                SourceState::Exhausted,
-                &pending,
-                deadline,
-                now,
-            ),
-            WaitPlan::Until(deadline)
-        );
-        assert_eq!(
-            replay_wait_plan(
-                ImmediateFrame::NotRequested,
-                Playback::Paused,
-                false,
-                SourceState::Exhausted,
-                &pending,
-                deadline,
-                deadline,
-            ),
-            WaitPlan::Immediate
-        );
-    }
-
-    #[test]
     fn frame_due_requires_a_running_pending_preview() {
         let now = Instant::now();
         let mut preview = PreviewRuntime::default();
@@ -443,18 +299,6 @@ mod tests {
             synthetic_wait_plan(&pending, deadline, deadline),
             WaitPlan::Idle
         );
-    }
-
-    #[test]
-    fn pacing_deadline_tracks_rate_and_sensor_span() {
-        let anchor = Instant::now();
-        let nominal =
-            pacing_deadline(anchor, 1_000, 1_001_000, 1.0).saturating_duration_since(anchor);
-        assert!(nominal.abs_diff(Duration::from_secs(1)) < Duration::from_millis(1));
-        let fast = pacing_deadline(anchor, 1_000, 1_001_000, 2.0).saturating_duration_since(anchor);
-        assert!(fast.abs_diff(Duration::from_millis(500)) < Duration::from_millis(1));
-        let slow = pacing_deadline(anchor, 1_000, 1_001_000, 0.5).saturating_duration_since(anchor);
-        assert!(slow.abs_diff(Duration::from_secs(2)) < Duration::from_millis(1));
     }
 
     #[test]
@@ -573,7 +417,7 @@ mod tests {
             ControlEvent::OutputFailed(message) => message,
             other => panic!("expected output failure wake, got {other:?}"),
         };
-        assert!(failure.contains(SINK_FAILURE));
+        assert_eq!(failure, format!("protocol output failed: {SINK_FAILURE}"));
         assert_eq!(counters.idle_waits, 1);
         assert_eq!(counters.control_events, 1);
         assert!(bus.failed().is_some());
@@ -587,8 +431,7 @@ mod tests {
         let error =
             anyhow::Error::msg("leaf replay failure").context("capture replay process failed");
         let rendered = super::render_process_error(&error);
-        assert!(rendered.contains("capture replay process failed"));
-        assert!(rendered.contains("leaf replay failure"));
+        assert_eq!(rendered, "capture replay process failed: leaf replay failure");
         assert_eq!(
             super::render_process_error(&anyhow::anyhow!("plain replay failure")),
             "plain replay failure"

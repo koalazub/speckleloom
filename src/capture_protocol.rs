@@ -151,7 +151,7 @@ fn decode_extension(
 #[cfg(test)]
 mod hot_pixel_protocol_tests {
     use super::*;
-    use std::io::{self, Cursor, Read};
+    use std::io::Cursor;
 
     fn report() -> HotPixelBaselineReport {
         let mut pixel_mask = vec![0_u64; native_stream_types::EVK4_PIXEL_MASK_PROFILE.word_count];
@@ -205,82 +205,5 @@ mod hot_pixel_protocol_tests {
         assert_eq!(streamed, report());
         assert!(read_message(&mut reader, &mut sequence).unwrap().is_none());
         assert_eq!(sequence, 17);
-    }
-
-    #[test]
-    fn hot_pixel_command_encoder_rejects_zero_generation_and_other_kinds() {
-        assert_eq!(
-            capture_protocol_core::encode_hot_pixel_baseline_command(
-                UiCommand::StartHotPixelBaseline,
-                0
-            ),
-            Err(ProtocolError::InvalidHotPixelCommand)
-        );
-        assert_eq!(
-            capture_protocol_core::encode_hot_pixel_baseline_command(UiCommand::PausePreview, 9),
-            Err(ProtocolError::InvalidHotPixelCommand)
-        );
-        let bytes = capture_protocol_core::encode_hot_pixel_baseline_command(
-            UiCommand::StopHotPixelBaseline,
-            9,
-        )
-        .unwrap();
-        let envelope = capture_protocol_core::decode_envelope(&bytes).unwrap();
-        let command = capture_protocol_core::decode_command(
-            envelope.payload_as_command().expect("command payload"),
-        )
-        .unwrap();
-        assert_eq!(command.kind, wire::CommandKind::StopHotPixelBaseline);
-        assert_eq!(command.baseline_generation, 9);
-    }
-
-    #[test]
-    fn malformed_hot_pixel_reports_and_framing_stay_typed_errors() {
-        let mut invalid = report();
-        invalid.candidate_count = 2;
-        assert_eq!(
-            capture_protocol_core::encode_hot_pixel_baseline_report(&invalid),
-            Err(ProtocolError::InvalidHotPixelReport)
-        );
-
-        let mut prefix = (MAX_ENVELOPE_BYTES as u32 + 1).to_le_bytes().to_vec();
-        assert_eq!(
-            read_message(&mut prefix.as_slice(), &mut 0).unwrap(),
-            Some(Err(ProtocolError::TooLarge))
-        );
-        prefix.truncate(3);
-        assert_eq!(
-            read_message(&mut prefix.as_slice(), &mut 0).unwrap(),
-            Some(Err(ProtocolError::TruncatedPrefix))
-        );
-    }
-
-    #[test]
-    fn framing_preserves_invalid_length_and_short_payload_errors() {
-        let short_length = 7_u32.to_le_bytes();
-        assert_eq!(
-            read_message(&mut short_length.as_slice(), &mut 0).unwrap(),
-            Some(Err(ProtocolError::InvalidLength))
-        );
-        let mut packet = capture_protocol_core::encode_command(UiCommand::Shutdown, "", 0).unwrap();
-        packet.pop();
-        assert_eq!(
-            read_message(&mut packet.as_slice(), &mut 0).unwrap(),
-            Some(Err(ProtocolError::LengthMismatch))
-        );
-    }
-
-    #[test]
-    fn framing_propagates_source_errors() {
-        struct FailingReader;
-        impl Read for FailingReader {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "fixture source failed",
-                ))
-            }
-        }
-        assert!(read_message(&mut FailingReader, &mut 0).is_err());
     }
 }

@@ -1,23 +1,44 @@
-use std::error::Error;
+use std::{error::Error, io};
+
+use native_camera::{CameraOpenErrorKind, NativeConfigurationValidationError};
+use prophesee_events::{
+    raw_evt3::{DerivationError, RawEvt3ReadError},
+    replay_index::ReplayIndexError,
+};
 
 #[test]
 fn typed_library_errors_preserve_thiserror_source_chains() {
-    let camera = native_camera::CameraOpenError::Configuration(
-        native_camera::NativeConfigurationValidationError::RateLimiterPeriod,
-    );
+    let configuration = NativeConfigurationValidationError::RateLimiterPeriod;
+    let camera = native_camera::CameraOpenError::Configuration(configuration);
+    assert_eq!(camera.kind(), CameraOpenErrorKind::OpenFailure);
     let source = Error::source(&camera).expect("camera configuration source");
-    assert!(source.to_string().contains("rate-limiter"), "{source}");
+    assert_eq!(
+        source.downcast_ref::<NativeConfigurationValidationError>(),
+        Some(&configuration)
+    );
+    assert!(source.downcast_ref::<io::Error>().is_none());
 
-    let read = prophesee_events::raw_evt3::RawEvt3ReadError::OpenHash {
-        source: std::io::Error::other("hash source leaf"),
+    let read = RawEvt3ReadError::OpenHash {
+        source: io::Error::new(io::ErrorKind::PermissionDenied, "hash source leaf"),
     };
-    let error = prophesee_events::raw_evt3::DerivationError::Source(read);
+    let direct = Error::source(&read).expect("raw read source");
+    assert_eq!(
+        direct.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+    let error = DerivationError::Source(read);
     let leaf = Error::source(&error).expect("derivation transparent source");
-    assert!(leaf.to_string().contains("hash source leaf"), "{leaf}");
+    assert_eq!(
+        leaf.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::PermissionDenied)
+    );
 
-    let index = prophesee_events::replay_index::ReplayIndexError::OpenSource {
-        source: std::io::Error::other("replay index leaf"),
+    let index = ReplayIndexError::OpenSource {
+        source: io::Error::new(io::ErrorKind::NotFound, "replay index leaf"),
     };
     let leaf = Error::source(&index).expect("replay index source");
-    assert!(leaf.to_string().contains("replay index leaf"), "{leaf}");
+    assert_eq!(
+        leaf.downcast_ref::<io::Error>().map(io::Error::kind),
+        Some(io::ErrorKind::NotFound)
+    );
 }

@@ -58,34 +58,6 @@ pub(super) fn frame_due(
     )
 }
 
-#[cfg(test)]
-pub(super) fn replay_wait_plan(
-    immediate: replay_core::ImmediateFrame,
-    playback: replay_core::Playback,
-    playback_loop: bool,
-    source: replay_core::SourceState,
-    preview_state: &PreviewRuntime,
-    next_frame_at: Instant,
-    now: Instant,
-) -> WaitPlan {
-    let plan = replay_core::replay_wait_plan(
-        immediate,
-        playback,
-        playback_loop,
-        source,
-        preview_state,
-        relative_time(next_frame_at, now),
-        ReplayTime::ZERO,
-    );
-    match plan {
-        CoreWaitPlan::Immediate => WaitPlan::Immediate,
-        CoreWaitPlan::Idle => WaitPlan::Idle,
-        CoreWaitPlan::Until { deadline, .. } => {
-            WaitPlan::from_deadline(now + Duration::from_nanos(deadline.nanoseconds()), now)
-        }
-    }
-}
-
 pub(super) fn synthetic_wait_plan(
     preview_state: &PreviewRuntime,
     next_frame_at: Instant,

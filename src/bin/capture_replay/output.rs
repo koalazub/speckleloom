@@ -364,15 +364,6 @@ mod tests {
         }
     }
 
-    fn queue_test_bus(limits: OutputLimits) -> (OutputBus, mpsc::Receiver<ControlEvent>) {
-        let (wake, receiver) = mpsc::sync_channel(4);
-        let bus = OutputBus {
-            shared: Arc::new(OutputShared::new(limits)),
-            wake,
-        };
-        (bus, receiver)
-    }
-
     fn full_pipe() -> (OwnedFd, OwnedFd) {
         let (reader, writer) = crate::unix_lifecycle::pipe_pair().unwrap();
         crate::unix_lifecycle::set_nonblocking(
@@ -391,39 +382,6 @@ mod tests {
             }
         }
         (reader, writer)
-    }
-
-    #[test]
-    fn control_queue_bounds_count_bytes_and_closed_state() {
-        let (bus, _receiver) = queue_test_bus(OutputLimits {
-            control_count_limit: 2,
-            control_byte_limit: 1024,
-            ..OutputLimits::default()
-        });
-        bus.send_control(b"a".as_slice()).expect("first packet");
-        bus.send_control(vec![b'b', b'c']).expect("second packet");
-        assert_eq!(
-            bus.send_control(b"d".as_slice()).unwrap_err(),
-            "protocol control output queue is full"
-        );
-
-        let (byte_bus, _byte_receiver) = queue_test_bus(OutputLimits {
-            control_count_limit: 8,
-            control_byte_limit: 4,
-            ..OutputLimits::default()
-        });
-        byte_bus
-            .send_control(vec![1_u8, 2, 3])
-            .expect("byte packet");
-        assert_eq!(
-            byte_bus.send_control(vec![4_u8, 5]).unwrap_err(),
-            "protocol control output byte limit exceeded"
-        );
-        byte_bus.close();
-        assert_eq!(
-            byte_bus.send_control(vec![6_u8]).unwrap_err(),
-            "protocol output is closed"
-        );
     }
 
     #[test]
@@ -449,12 +407,13 @@ mod tests {
         let ControlEvent::OutputFailed(message) = event else {
             panic!("expected output failure, got {event:?}");
         };
-        assert!(message.contains("stalled"), "unexpected failure: {message}");
-        assert_eq!(bus.failed().as_deref(), Some(message.as_str()));
+        let expected = format!("protocol output failed: {}", stalled_output());
+        assert_eq!(message, expected);
+        assert_eq!(bus.failed().as_deref(), Some(expected.as_str()));
         let send_error = bus
             .send_control(vec![5_u8])
             .expect_err("failed output must reject packets");
-        assert!(send_error.contains("stalled"));
+        assert_eq!(send_error, expected);
         writer_thread.join().expect("writer thread");
     }
 
@@ -486,7 +445,10 @@ mod tests {
             closed_at.elapsed() < Duration::from_secs(1),
             "close did not cancel stalled write promptly"
         );
-        assert!(message.contains("stalled"), "unexpected failure: {message}");
+        assert_eq!(
+            message,
+            format!("protocol output failed: {}", stalled_output())
+        );
         writer_thread.join().expect("writer thread");
     }
 
@@ -539,13 +501,17 @@ mod tests {
             bus.send_control(vec![1, 2, 3]).expect("queued packet");
             writer_thread.join().expect("writer thread");
             let failure = bus.failed().expect("latched output failure");
-            assert!(failure.contains("sink failure"), "{failure}");
-            assert!(failure.contains("worker notification failed"), "{failure}");
-            if disconnected {
-                assert!(failure.contains("disconnected"), "{failure}");
+            let notification = if disconnected {
+                "worker wake receiver is disconnected"
             } else {
-                assert!(failure.contains("full"), "{failure}");
-            }
+                "worker wake queue is full"
+            };
+            assert_eq!(
+                failure,
+                format!(
+                    "protocol output failed: sink failure; worker notification failed: {notification}"
+                )
+            );
         }
     }
 

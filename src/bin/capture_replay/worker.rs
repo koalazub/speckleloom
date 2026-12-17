@@ -640,13 +640,10 @@ mod tests {
         path::PathBuf,
         sync::mpsc::{Receiver, sync_channel},
         thread::JoinHandle,
-        time::Duration,
     };
 
+    use native_preview::{MetalError, PreviewError};
     use native_replay::fixture::{FixtureConfig, write_fixture};
-    use native_replay::replay_core::{
-        DIAGNOSTICS_MIN_INTERVAL, DiagnosticsPriority, DiagnosticsScheduler, ReplayTime,
-    };
 
     use super::*;
     use crate::{
@@ -766,10 +763,11 @@ mod tests {
     }
 
     fn assert_preview_reset_failure(error: &str) {
-        assert!(
-            error.starts_with("replay preview reset failed:"),
-            "unexpected failure: {error}"
-        );
+        let expected = ReplayError::PreviewReset(
+            PreviewError::Metal(MetalError::ClearFailed).to_string(),
+        )
+        .to_string();
+        assert_eq!(error, expected);
     }
 
     #[test]
@@ -879,9 +877,12 @@ mod tests {
             .worker
             .handle_configuration(request)
             .expect_err("preview settings failure must terminate");
-        assert!(
-            error.starts_with("replay preview settings failed:"),
-            "unexpected failure: {error}"
+        assert_eq!(
+            error,
+            ReplayError::PreviewSettings(
+                PreviewError::AccumulationOutOfRange { accumulation_ms: 80 }.to_string(),
+            )
+            .to_string()
         );
         assert_eq!(test.worker.core.visualization, visualization_before);
         assert_eq!(test.worker.core.accumulation_ms, accumulation_before);
@@ -892,65 +893,6 @@ mod tests {
             configuration_request_before
         );
         assert_eq!(test.worker.preview.stats().accumulation_ms, 50);
-    }
-
-    #[test]
-    fn diagnostics_scheduler_coalesces_high_rate_frame_requests() {
-        let start = ReplayTime::from_nanoseconds(1_000_000);
-        let mut scheduler = DiagnosticsScheduler::default();
-        let mut published = 0_u64;
-        for frame in 0..600_u64 {
-            let clock = ReplayTime::from_nanoseconds(start.nanoseconds() + frame * 4_166_000);
-            scheduler.request(clock, DiagnosticsPriority::Coalesced);
-            while let Some(ticket) = scheduler.take(clock) {
-                scheduler.complete(clock, ticket);
-                published += 1;
-            }
-        }
-        let counters = scheduler.counters();
-        assert_eq!(counters.requested, 600);
-        assert_eq!(counters.published, published);
-        assert_eq!(counters.forced, 0);
-        let uncoalesced = published + u64::from(scheduler.pending_deadline().is_some());
-        assert_eq!(counters.coalesced, 600 - uncoalesced);
-        assert!((15..=20).contains(&published), "{published}");
-        assert!(counters.coalesced > 570);
-    }
-
-    #[test]
-    fn diagnostics_scheduler_defers_coalesced_requests_and_publishes_forced_changes() {
-        let start = ReplayTime::from_nanoseconds(2_000_000);
-        let mut scheduler = DiagnosticsScheduler::default();
-        scheduler.request(start, DiagnosticsPriority::Forced);
-        let initial = scheduler.take(start).expect("initial diagnostics");
-        assert!(initial.forced);
-        scheduler.complete(start, initial);
-        let early = start.saturating_add(Duration::from_millis(10));
-        scheduler.request(early, DiagnosticsPriority::Coalesced);
-        assert!(scheduler.take(early).is_none());
-        assert_eq!(
-            scheduler.pending_deadline(),
-            Some(start.saturating_add(DIAGNOSTICS_MIN_INTERVAL))
-        );
-        let forced_at = start.saturating_add(Duration::from_millis(20));
-        scheduler.request(forced_at, DiagnosticsPriority::Forced);
-        assert_eq!(scheduler.pending_deadline(), Some(forced_at));
-        let forced = scheduler.take(forced_at).expect("forced diagnostics");
-        assert!(forced.forced);
-        scheduler.complete(forced_at, forced);
-        assert!(scheduler.take(forced_at).is_none());
-        let coalesced_at = start.saturating_add(Duration::from_millis(30));
-        scheduler.request(coalesced_at, DiagnosticsPriority::Coalesced);
-        let flush_at = start.saturating_add(Duration::from_millis(40));
-        scheduler.flush(flush_at);
-        let flushed = scheduler.take(flush_at).expect("flushed diagnostics");
-        assert!(!flushed.forced);
-        scheduler.complete(flush_at, flushed);
-        let counters = scheduler.counters();
-        assert_eq!(counters.requested, 4);
-        assert_eq!(counters.published, 3);
-        assert_eq!(counters.forced, 2);
-        assert_eq!(counters.coalesced, 1);
     }
 
     #[test]

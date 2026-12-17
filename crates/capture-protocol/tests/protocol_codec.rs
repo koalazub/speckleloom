@@ -1917,6 +1917,32 @@ fn stream_reader_preserves_size_prefix_and_rejects_truncation() {
         read_message(&mut truncated, &mut sequence).unwrap(),
         Some(Err(ProtocolError::LengthMismatch))
     ));
+    let mut short_length = std::io::Cursor::new(7_u32.to_le_bytes().to_vec());
+    assert!(matches!(
+        read_message(&mut short_length, &mut sequence).unwrap(),
+        Some(Err(ProtocolError::InvalidLength))
+    ));
+    let mut oversized_prefix = std::io::Cursor::new(
+        ((capture_protocol_core::MAX_ENVELOPE_BYTES as u32) + 1)
+            .to_le_bytes()
+            .to_vec(),
+    );
+    assert!(matches!(
+        read_message(&mut oversized_prefix, &mut sequence).unwrap(),
+        Some(Err(ProtocolError::TooLarge))
+    ));
+    struct FailingReader;
+    impl std::io::Read for FailingReader {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "fixture source failed",
+            ))
+        }
+    }
+    let source_error =
+        read_message(&mut FailingReader, &mut sequence).expect_err("source failure must propagate");
+    assert_eq!(source_error.kind(), std::io::ErrorKind::BrokenPipe);
 }
 
 #[test]

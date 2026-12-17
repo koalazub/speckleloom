@@ -350,6 +350,8 @@ pub(super) fn run() -> Result<u8, String> {
 
 #[cfg(test)]
 mod tests {
+    use native_replay::replay_core::OutputError;
+
     use super::*;
     use std::sync::mpsc;
 
@@ -368,7 +370,13 @@ mod tests {
             "synthetic replay failure",
         )
         .expect_err("closed output must surface publish failure");
-        assert!(error.contains("synthetic replay failure"), "{error}");
-        assert!(error.contains("cannot publish replay error"), "{error}");
+        let closed = OutputError::Closed.to_string();
+        assert_eq!(
+            error,
+            format!(
+                "synthetic replay failure; cannot publish replay error: {closed}; \
+                 cannot publish replay completion: {closed}"
+            )
+        );
     }
 }

@@ -1,9 +1,204 @@
+use std::time::Duration;
+
 use capture_sim::{
     FaultSpec, ReplayFault, RunOutcome, ScenarioId, ScenarioPlan, SimSeed, run_scenario,
+};
+use native_replay::replay_core::{
+    DIAGNOSTICS_MIN_INTERVAL, DiagnosticsPriority, DiagnosticsScheduler, ImmediateFrame,
+    Playback, PreviewRuntime, ReplayTime, ReplayWaitKind, ReplayWaitPlan, SourceState,
+    pacing_delay, replay_wait_plan, synthetic_wait_plan,
 };
 
 fn replay_plan() -> ScenarioPlan {
     ScenarioPlan::default_for(ScenarioId::ReplayWorker)
+}
+
+#[test]
+fn replay_core_wait_plan_and_pacing_contract_is_deterministic() {
+    let now = ReplayTime::from_nanoseconds(1_000);
+    let deadline = ReplayTime::from_nanoseconds(9_000);
+    let clean = PreviewRuntime::RunningClean;
+    let dirty = PreviewRuntime::RunningDirty;
+    let paused_dirty = PreviewRuntime::PausedDirty;
+
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::Requested,
+            Playback::Paused,
+            false,
+            SourceState::Exhausted,
+            &clean,
+            deadline,
+            now,
+        ),
+        ReplayWaitPlan::Immediate
+    );
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::NotRequested,
+            Playback::Playing,
+            false,
+            SourceState::Exhausted,
+            &clean,
+            deadline,
+            now,
+        ),
+        ReplayWaitPlan::Idle
+    );
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::NotRequested,
+            Playback::Paused,
+            true,
+            SourceState::Exhausted,
+            &clean,
+            deadline,
+            now,
+        ),
+        ReplayWaitPlan::Idle
+    );
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::NotRequested,
+            Playback::Playing,
+            true,
+            SourceState::Exhausted,
+            &clean,
+            deadline,
+            now,
+        ),
+        ReplayWaitPlan::Until {
+            deadline,
+            kind: ReplayWaitKind::LoopFrame,
+        }
+    );
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::NotRequested,
+            Playback::Playing,
+            true,
+            SourceState::Exhausted,
+            &clean,
+            deadline,
+            deadline,
+        ),
+        ReplayWaitPlan::Immediate
+    );
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::NotRequested,
+            Playback::Paused,
+            false,
+            SourceState::Exhausted,
+            &dirty,
+            deadline,
+            now,
+        ),
+        ReplayWaitPlan::Until {
+            deadline,
+            kind: ReplayWaitKind::Frame,
+        }
+    );
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::NotRequested,
+            Playback::Paused,
+            false,
+            SourceState::Exhausted,
+            &paused_dirty,
+            deadline,
+            now,
+        ),
+        ReplayWaitPlan::Idle
+    );
+    assert_eq!(
+        replay_wait_plan(
+            ImmediateFrame::NotRequested,
+            Playback::Playing,
+            false,
+            SourceState::Active,
+            &clean,
+            deadline,
+            now,
+        ),
+        ReplayWaitPlan::Immediate
+    );
+    assert_eq!(
+        synthetic_wait_plan(&clean, deadline, now),
+        ReplayWaitPlan::Idle
+    );
+    assert_eq!(
+        synthetic_wait_plan(&dirty, deadline, now),
+        ReplayWaitPlan::Until {
+            deadline,
+            kind: ReplayWaitKind::Frame,
+        }
+    );
+    assert_eq!(
+        synthetic_wait_plan(&dirty, deadline, deadline),
+        ReplayWaitPlan::Immediate
+    );
+    assert_eq!(
+        synthetic_wait_plan(&paused_dirty, deadline, now),
+        ReplayWaitPlan::Idle
+    );
+    assert_eq!(pacing_delay(1_000, 1_001_000, 0.5), Duration::from_secs(2));
+}
+
+#[test]
+fn replay_core_diagnostics_scheduler_coalesces_and_honors_forced_updates() {
+    let start = ReplayTime::from_nanoseconds(1_000_000);
+    let mut scheduler = DiagnosticsScheduler::default();
+    let mut published = 0_u64;
+    for frame in 0..600_u64 {
+        let clock = ReplayTime::from_nanoseconds(start.nanoseconds() + frame * 4_166_000);
+        scheduler.request(clock, DiagnosticsPriority::Coalesced);
+        while let Some(ticket) = scheduler.take(clock) {
+            scheduler.complete(clock, ticket);
+            published += 1;
+        }
+    }
+    let counters = scheduler.counters();
+    assert_eq!(counters.requested, 600);
+    assert_eq!(counters.published, published);
+    assert_eq!(counters.forced, 0);
+    let uncoalesced = published + u64::from(scheduler.pending_deadline().is_some());
+    assert_eq!(counters.coalesced, 600 - uncoalesced);
+    assert!((15..=20).contains(&published), "{published}");
+    assert!(counters.coalesced > 570);
+
+    let start = ReplayTime::from_nanoseconds(2_000_000);
+    let mut scheduler = DiagnosticsScheduler::default();
+    scheduler.request(start, DiagnosticsPriority::Forced);
+    let initial = scheduler.take(start).expect("initial diagnostics");
+    assert!(initial.forced);
+    scheduler.complete(start, initial);
+    let early = start.saturating_add(Duration::from_millis(10));
+    scheduler.request(early, DiagnosticsPriority::Coalesced);
+    assert!(scheduler.take(early).is_none());
+    assert_eq!(
+        scheduler.pending_deadline(),
+        Some(start.saturating_add(DIAGNOSTICS_MIN_INTERVAL))
+    );
+    let forced_at = start.saturating_add(Duration::from_millis(20));
+    scheduler.request(forced_at, DiagnosticsPriority::Forced);
+    assert_eq!(scheduler.pending_deadline(), Some(forced_at));
+    let forced = scheduler.take(forced_at).expect("forced diagnostics");
+    assert!(forced.forced);
+    scheduler.complete(forced_at, forced);
+    assert!(scheduler.take(forced_at).is_none());
+    let coalesced_at = start.saturating_add(Duration::from_millis(30));
+    scheduler.request(coalesced_at, DiagnosticsPriority::Coalesced);
+    let flush_at = start.saturating_add(Duration::from_millis(40));
+    scheduler.flush(flush_at);
+    let flushed = scheduler.take(flush_at).expect("flushed diagnostics");
+    assert!(!flushed.forced);
+    scheduler.complete(flush_at, flushed);
+    let counters = scheduler.counters();
+    assert_eq!(counters.requested, 4);
+    assert_eq!(counters.published, 3);
+    assert_eq!(counters.forced, 2);
+    assert_eq!(counters.coalesced, 1);
 }
 
 #[test]

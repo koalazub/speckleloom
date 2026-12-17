@@ -756,6 +756,75 @@ fn clip_export_runs_off_the_playback_loop_and_returns_a_receipt() {
     reader.index_now().expect("index clip");
     assert_eq!(reader.info().indexed_event_count, 4_000);
     assert_eq!(reader.info().indexed_trigger_count, 27);
+    assert!(reader.info().device_attachment.is_some());
+    assert!(
+        serde_json::from_str::<Vec<serde_json::Value>>(&receipt.applied_filters_json)
+            .expect("original filters json")
+            .is_empty()
+    );
+    let bytes = fs::read(&output).expect("read original clip");
+    let summary = mcap::Summary::read(&bytes)
+        .expect("original summary")
+        .expect("summary");
+    let metadata = summary
+        .metadata_indexes
+        .iter()
+        .map(|index| mcap::read::metadata(&bytes, index).expect("metadata"))
+        .collect::<Vec<_>>();
+    assert!(metadata.iter().any(|record| record.name == "bench"));
+    let provenance = metadata
+        .iter()
+        .find(|record| record.name == "clip_provenance")
+        .expect("original clip provenance");
+    assert_eq!(
+        provenance.metadata.get("clip_type").map(String::as_str),
+        Some("original_unfiltered")
+    );
+    assert_eq!(
+        provenance
+            .metadata
+            .get("applied_filters_json")
+            .map(String::as_str),
+        Some(receipt.applied_filters_json.as_str())
+    );
+    let run_stats = metadata
+        .iter()
+        .find(|record| record.name == "run_stats")
+        .expect("original run stats");
+    assert_eq!(
+        run_stats.metadata.get("events_total").map(String::as_str),
+        Some("4000")
+    );
+    assert_eq!(
+        run_stats.metadata.get("triggers_total").map(String::as_str),
+        Some("27")
+    );
+    let attachments = summary
+        .attachment_indexes
+        .iter()
+        .map(|index| mcap::read::attachment(&bytes, index).expect("attachment"))
+        .collect::<Vec<_>>();
+    assert!(
+        attachments
+            .iter()
+            .any(|attachment| attachment.name == "device.pcapmsg")
+    );
+    let completion = attachments
+        .iter()
+        .find(|attachment| attachment.name == "completion.pcapmsg")
+        .expect("original completion attachment");
+    let decoded =
+        protocol::decode_worker_message(completion.data.as_ref()).expect("completion packet");
+    let WorkerMessage::Finished {
+        total_events,
+        error,
+        ..
+    } = decoded
+    else {
+        panic!("expected finished completion packet, got {decoded:?}")
+    };
+    assert_eq!(total_events, 4_000);
+    assert!(error.is_none());
     let shutdown = process.shutdown();
     assert!(shutdown.error.is_none());
     assert!(shutdown.success);
@@ -1334,18 +1403,6 @@ fn filter_change_commits_first_batch_counts_and_paused_preview_state() {
 }
 
 #[test]
-fn export_cancel_packet_decodes_as_a_typed_cancel() {
-    let packet = support::replay_worker::encode_export_cancel(7, 11);
-    assert_eq!(
-        protocol::decode_control(&packet).expect("cancel packet"),
-        protocol::ControlMessage::ExportCancel {
-            generation: 7,
-            request_id: 11,
-        }
-    );
-}
-
-#[test]
 fn direct_clip_export_rejects_invalid_ranges_filters_and_missing_source_components() {
     let directory = tempfile::tempdir().expect("tempdir");
     let input = directory.path().join("source.mcap");
@@ -1560,13 +1617,52 @@ fn direct_clip_export_rechecks_source_identity_during_export() {
     )
     .expect_err("mutated source must be rejected");
     match error {
-        replay_clip::ClipError::Rejected(message) => {
-            assert!(message.starts_with(contracts::REPLAY_READ_FAILED_PREFIX));
-            assert!(message.contains(contracts::REPLAY_SOURCE_CHANGED));
-        }
+        replay_clip::ClipError::Rejected(message) => assert_eq!(
+            message,
+            format!(
+                "{} {}",
+                contracts::REPLAY_READ_FAILED_PREFIX,
+                native_replay::NativeReplayError::SourceChanged
+            )
+        ),
         replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
     }
     assert!(!output.exists());
+    assert_no_partial_entries(directory.path());
+
+    let replace_input = directory.path().join("replace-source.mcap");
+    let replace_output = directory.path().join("replace-clip.mcap");
+    let replacement = directory.path().join("replacement-source.mcap");
+    let _ = fixtures::clip_fixture(&replace_input, 10_000, 150);
+    let replace_cancel = Arc::new(AtomicBool::new(false));
+    let mut replaced = false;
+    let error = replay_clip::export_clip(
+        &replace_input,
+        &replace_output,
+        0,
+        2_000,
+        replay_clip::ClipMode::OriginalEvents,
+        &[],
+        1,
+        &replace_cancel,
+        |progress| {
+            if !replaced && progress.input_events > 0 {
+                replaced = true;
+                fs::copy(&replace_input, &replacement).expect("source copy");
+                fs::rename(&replacement, &replace_input).expect("replace source inode");
+            }
+        },
+    )
+    .expect_err("replaced source must not be published");
+    assert!(replaced);
+    match error {
+        replay_clip::ClipError::Rejected(message) => assert_eq!(
+            message,
+            "MCAP input changed during clip export; refusing to publish the clip"
+        ),
+        replay_clip::ClipError::Cancelled => panic!("unexpected cancellation"),
+    }
+    assert!(!replace_output.exists());
     assert_no_partial_entries(directory.path());
 }
 
@@ -1637,6 +1733,8 @@ mod preview_fault_protocol {
     };
 
     use event_filters::FilterSpec;
+    use native_preview::{MetalError, PreviewError};
+    use native_replay::replay_core::ReplayError;
 
     use super::{
         fixtures,
@@ -1784,8 +1882,9 @@ mod preview_fault_protocol {
     fn assert_terminal_preview_error(
         messages: &[WorkerMessage],
         exit_code: i32,
-        expected_prefix: &str,
+        expected: &ReplayError,
     ) {
+        let expected = expected.to_string();
         let mut protocol_error = None;
         let mut finished_error = None;
         let mut saw_finished = false;
@@ -1793,10 +1892,7 @@ mod preview_fault_protocol {
             match message {
                 WorkerMessage::Error { category, message } => {
                     assert_eq!(category, &DiagnosticCategory::Replay);
-                    assert!(
-                        message.starts_with(expected_prefix),
-                        "unexpected protocol error: {message}"
-                    );
+                    assert_eq!(message, &expected, "unexpected protocol error");
                     assert!(protocol_error.is_none(), "duplicate protocol error");
                     protocol_error = Some(message.clone());
                 }
@@ -1816,6 +1912,10 @@ mod preview_fault_protocol {
         assert_eq!(exit_code, 3);
     }
 
+    fn preview_reset_error() -> ReplayError {
+        ReplayError::PreviewReset(PreviewError::Metal(MetalError::ClearFailed).to_string())
+    }
+
     fn run_faulted_operation(path: &Path, canonical: &Path, operation: ReplayOperation) {
         let mut worker = FaultWorker::spawn(path, "reset", &[]);
         let generation = worker.wait_ready_generation();
@@ -1823,7 +1923,7 @@ mod preview_fault_protocol {
         worker.send(&protocol::encode_replay_command(&command).expect("replay command"));
         let messages = worker.collect_until_finished();
         let exit_code = worker.finish();
-        assert_terminal_preview_error(&messages, exit_code, "replay preview reset failed:");
+        assert_terminal_preview_error(&messages, exit_code, &preview_reset_error());
     }
 
     #[test]
@@ -1856,7 +1956,7 @@ mod preview_fault_protocol {
         let _ = loop_worker.wait_ready_generation();
         let messages = loop_worker.collect_until_finished();
         let exit_code = loop_worker.finish();
-        assert_terminal_preview_error(&messages, exit_code, "replay preview reset failed:");
+        assert_terminal_preview_error(&messages, exit_code, &preview_reset_error());
     }
 
     #[test]
@@ -1884,6 +1984,12 @@ mod preview_fault_protocol {
                 assert_ne!(*request_id, 2, "failed settings must not be acknowledged");
             }
         }
-        assert_terminal_preview_error(&messages, exit_code, "replay preview settings failed:");
+        assert_terminal_preview_error(
+            &messages,
+            exit_code,
+            &ReplayError::PreviewSettings(
+                PreviewError::AccumulationOutOfRange { accumulation_ms: 80 }.to_string(),
+            ),
+        );
     }
 }
