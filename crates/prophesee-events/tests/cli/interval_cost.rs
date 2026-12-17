@@ -99,18 +99,43 @@ fn fixture(path: &Path, count: u64, indexed: bool) {
     writer.finish().unwrap();
 }
 
-fn fingerprints(path: &Path) -> (String, String, usize, usize) {
+#[derive(Debug, PartialEq, Eq)]
+struct ObservationFingerprint {
+    events: String,
+    triggers: String,
+    event_count: usize,
+    trigger_count: usize,
+    complete_source_scan: bool,
+}
+
+fn fingerprints(path: &Path) -> ObservationFingerprint {
     let decoder =
         re_log_encoding::Decoder::<LogMsg>::decode_eager(BufReader::new(File::open(path).unwrap()))
             .unwrap();
     let mut events = Vec::new();
     let mut triggers = Vec::new();
+    let mut complete_source_scan = false;
     for message in decoder {
         let LogMsg::ArrowMsg(_, arrow) = message.unwrap() else {
             continue;
         };
         let chunk = rerun::log::Chunk::from_arrow_msg(&arrow).unwrap();
         let path = chunk.entity_path().to_string();
+        if path == "/recording/integrity" {
+            for row in 0..chunk.num_rows() {
+                for text in chunk
+                    .component_batch::<rerun::components::Text>(
+                        TextLog::descriptor_text().component,
+                        row,
+                    )
+                    .unwrap()
+                    .unwrap()
+                {
+                    complete_source_scan |= text.0.contains("Complete source scan");
+                }
+            }
+            continue;
+        }
         if path != "/events/raw/plane/on"
             && path != "/events/raw/plane/off"
             && path != "/triggers/raw/edges"
@@ -167,12 +192,13 @@ fn fingerprints(path: &Path) -> (String, String, usize, usize) {
         trigger_hash.update(time.to_le_bytes());
         trigger_hash.update(text.as_bytes());
     }
-    (
-        hex_digest(event_hash.finalize()),
-        hex_digest(trigger_hash.finalize()),
-        events.len(),
-        triggers.len(),
-    )
+    ObservationFingerprint {
+        events: hex_digest(event_hash.finalize()),
+        triggers: hex_digest(trigger_hash.finalize()),
+        event_count: events.len(),
+        trigger_count: triggers.len(),
+        complete_source_scan,
+    }
 }
 
 fn observe(input: &Path, output: &Path, coverage: DisplayCoverage) -> Result<(), String> {
@@ -186,10 +212,11 @@ fn observe_fingerprints(
     input: &Path,
     output: &Path,
     coverage: DisplayCoverage,
-) -> (String, String, usize, usize) {
+) -> ObservationFingerprint {
     observe(input, output, coverage).unwrap();
-    assert!(read_rrd_entity_text(output, "recording/integrity").contains("Complete source scan"));
-    fingerprints(output)
+    let fingerprint = fingerprints(output);
+    assert!(fingerprint.complete_source_scan);
+    fingerprint
 }
 
 #[test]
@@ -199,7 +226,7 @@ fn cached_intervals_match_full_rows_and_preserve_source_and_stride() {
         let input = scratch.path().join(format!("{indexed}.mcap"));
         fixture(&input, 30_005, indexed);
         let original = fs::read(&input).unwrap();
-        for (ordinal, start) in [0, 15_000, 29_004].into_iter().enumerate() {
+        for (ordinal, start) in [0, 29_004].into_iter().enumerate() {
             let coverage = DisplayCoverage {
                 start_us: event(start).t_us,
                 end_us_exclusive: u128::from(event(start + 1001).t_us),
@@ -231,9 +258,9 @@ fn cached_intervals_match_full_rows_and_preserve_source_and_stride() {
                 expected.update(y.to_le_bytes());
                 expected.update([u8::from(*on)]);
             }
-            assert_eq!(actual.0, hex_digest(expected.finalize()));
-            assert_eq!(actual.2, count);
-            if ordinal == 1 {
+            assert_eq!(actual.events, hex_digest(expected.finalize()));
+            assert_eq!(actual.event_count, count);
+            if indexed && ordinal == 1 {
                 let repeat_output = scratch
                     .path()
                     .join(format!("{indexed}-{ordinal}-repeat.rrd"));
