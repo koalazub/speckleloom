@@ -6159,7 +6159,7 @@ mod tests {
         });
         let (view, window_cx) =
             cx.add_window_view(move |window, cx| DeviceControlsWindow::new(supervisor, window, cx));
-        cx.run_until_parked();
+        window_cx.run_until_parked();
         window_cx.update(|window, app| window.draw(app).clear(app));
         let clones_before = crate::process_supervisor::snapshot_clone_count_for_test();
         for _ in 0..8 {

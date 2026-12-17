@@ -87,6 +87,25 @@ impl DiagnosticKind {
         }
     }
 
+    #[cfg(test)]
+    fn canonical_category(self) -> DiagnosticCategory {
+        match self {
+            Self::CameraUnavailable => DiagnosticCategory::CameraUnavailable,
+            Self::CameraBusy => DiagnosticCategory::CameraBusy,
+            Self::CameraPermissionDenied => DiagnosticCategory::CameraPermission,
+            Self::CameraCommunicationFailure => DiagnosticCategory::CameraRead,
+            Self::CameraDecodeFailure => DiagnosticCategory::CameraDecode,
+            Self::CameraConfigurationFailure => DiagnosticCategory::CameraConfiguration,
+            Self::CameraUnsupported => DiagnosticCategory::CameraUnsupported,
+            Self::CameraOpenFailure => DiagnosticCategory::CameraOpen,
+            Self::RecordingFailure => DiagnosticCategory::Recording,
+            Self::PreviewFailure => DiagnosticCategory::Preview,
+            Self::VisualizationFailure => DiagnosticCategory::Visualization,
+            Self::ReplayFailure => DiagnosticCategory::Replay,
+            Self::WorkerFailure => DiagnosticCategory::Worker,
+        }
+    }
+
     pub fn severity(self) -> DiagnosticSeverity {
         if matches!(self, Self::RecordingFailure) {
             DiagnosticSeverity::DataIntegrity
@@ -222,6 +241,11 @@ pub struct SessionDiagnostic {
 }
 
 impl SessionDiagnostic {
+    #[cfg(test)]
+    pub fn from_kind(kind: DiagnosticKind, detail: &str) -> Self {
+        Self::from_category(kind.canonical_category(), detail)
+    }
+
     pub fn from_category(category: DiagnosticCategory, detail: &str) -> Self {
         let kind = DiagnosticKind::from_category(&category);
         Self {

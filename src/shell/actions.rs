@@ -2,6 +2,7 @@ use crate::*;
 use std::cell::RefCell;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
 use std::task::Poll;
 
 const MAX_CACHED_BENCH_STATES: usize = 4;

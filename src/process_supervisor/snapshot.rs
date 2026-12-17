@@ -810,19 +810,17 @@ mod tests {
             snapshot.message = "updated".into();
         });
         assert_eq!(supervisor.snapshot_revision(), initial_revision + 1);
-        let updated = weak.upgrade().expect("in-place snapshot mutation visible");
-        assert_eq!(updated.message, "updated");
-        let (revisioned, revision) = supervisor.snapshot_shared_with_revision();
+        assert_eq!(weak.strong_count(), 0);
+        assert!(weak.upgrade().is_none());
+        let (updated, revision) = supervisor.snapshot_shared_with_revision();
         assert_eq!(revision, initial_revision + 1);
-        assert!(Arc::ptr_eq(&revisioned, &updated));
+        assert_eq!(updated.message, "updated");
         drop(updated);
-        drop(revisioned);
         let (shared, revision) = supervisor.snapshot_shared_with_revision();
         assert_eq!(revision, initial_revision + 1);
-        assert!(Arc::ptr_eq(
-            &shared,
-            &weak.upgrade().expect("stored snapshot")
-        ));
+        assert_eq!(shared.message, "updated");
+        let same = supervisor.snapshot_shared();
+        assert!(Arc::ptr_eq(&shared, &same));
     }
 
     #[test]
