@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 
 use capture_sim::supervisor::SupervisorFault;
 use capture_sim::{
-    AcquisitionFault, ActorId, FAULT_KIND_NAMES, FaultSpec, OracleId, OracleRegistry, ReplayFault,
-    RunFailure, RunOutcome, RunReport, ScenarioId, ScenarioPlan, SimSeed, StorageFault,
-    run_scenario,
+    AcquisitionFault, ActorId, BuildRevision, FAULT_KIND_NAMES, FaultSpec, Oracle, OracleContext,
+    OracleFailure, OracleId, OracleRegistry, OracleRegistryError, ReplayFault, RunFailure,
+    RunOutcome, RunReport, RunnerOptions, ScenarioId, ScenarioPlan, SimSeed, StorageFault,
+    TraceRecord, run_scenario, run_scenario_with_options,
 };
 
 const REPLAY_FAULT_CASES: &[(u32, ReplayFault)] = &[
@@ -34,40 +35,207 @@ const REPLAY_FAULT_CASES: &[(u32, ReplayFault)] = &[
 
 const ALL_REPLAY_FAULTS: [ReplayFault; 18] = ReplayFault::ALL;
 
-fn application_fault_kind(fault: FaultSpec) -> &'static str {
-    match fault {
-        FaultSpec::DelayWake { .. } => "delay_wake",
-        FaultSpec::StallWake { .. } => "stall_wake",
-        FaultSpec::DropMessage { .. } => "drop_message",
-        FaultSpec::DuplicateMessage { .. } => "duplicate_message",
-        FaultSpec::CorruptSequence { .. } => "corrupt_sequence",
-        FaultSpec::Replay { .. } => "replay_fault",
-        FaultSpec::Acquisition { .. } => "acquisition_fault",
-        FaultSpec::Supervisor { .. } => "supervisor_fault",
-        FaultSpec::Storage { .. } => "storage_fault",
+struct NonEvaluatingOracle {
+    id: OracleId,
+}
+
+impl Oracle for NonEvaluatingOracle {
+    fn id(&self) -> OracleId {
+        self.id
+    }
+
+    fn observe(
+        &mut self,
+        _record: &TraceRecord,
+        _context: &OracleContext<'_>,
+    ) -> Result<(), OracleFailure> {
+        Ok(())
+    }
+
+    fn finish(&mut self, _context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        Ok(())
     }
 }
 
-fn replay_fault_kind(fault: ReplayFault) -> &'static str {
-    match fault {
-        ReplayFault::MalformedFrame => "malformed_frame",
-        ReplayFault::TruncatedFrame => "truncated_frame",
-        ReplayFault::OversizedFrame => "oversized_frame",
-        ReplayFault::UnknownEnum => "unknown_enum",
-        ReplayFault::StaleGeneration => "stale_generation",
-        ReplayFault::DuplicateCommand => "duplicate_command",
-        ReplayFault::OutputQueueFull => "output_queue_full",
-        ReplayFault::OutputStall => "output_stall",
-        ReplayFault::OutputEpipe => "output_epipe",
-        ReplayFault::OutputDrainTimeout => "output_drain_timeout",
-        ReplayFault::DiskFailure => "disk_failure",
-        ReplayFault::SourceMutation => "source_mutation",
-        ReplayFault::SourceCorruption => "source_corruption",
-        ReplayFault::LateCompletion => "late_completion",
-        ReplayFault::ExportTimeout => "export_timeout",
-        ReplayFault::RelocateFailure => "relocate_failure",
-        ReplayFault::IndexFailure => "index_failure",
-        ReplayFault::PreviewError => "preview_error",
+fn required_evaluations(scenario: ScenarioId, id: OracleId) -> &'static [&'static str] {
+    match (scenario, id) {
+        (
+            ScenarioId::ProtocolPipeline,
+            OracleId::Protocol,
+        ) => &[
+            "protocol.request_issued",
+            "protocol.request_accepted",
+            "protocol.response_accepted",
+        ],
+        (
+            ScenarioId::ProtocolPipeline,
+            OracleId::Liveness,
+        ) => &[
+            "liveness.request_issued",
+            "liveness.response_accepted",
+            "liveness.completion",
+        ],
+        (
+            ScenarioId::ProtocolPipeline,
+            OracleId::Accounting,
+        ) => &[
+            "accounting.message_sent",
+            "accounting.message_delivered",
+            "accounting.message_balance",
+            "accounting.byte_balance",
+            "accounting.event_balance",
+            "accounting.trace_balance",
+        ],
+        (ScenarioId::ProtocolPipeline, OracleId::Bounds) => &[
+            "bounds.steps",
+            "bounds.virtual_time",
+            "bounds.pending_wakes",
+            "bounds.trace_records",
+            "bounds.trace_bytes",
+        ],
+        (ScenarioId::AppService, OracleId::Liveness) => &["liveness.completion"],
+        (ScenarioId::AppService, OracleId::Accounting) => &[
+            "accounting.message_balance",
+            "accounting.byte_balance",
+            "accounting.event_balance",
+            "accounting.trace_balance",
+        ],
+        (ScenarioId::AppService, OracleId::Bounds) => &[
+            "bounds.steps",
+            "bounds.virtual_time",
+            "bounds.pending_wakes",
+            "bounds.trace_records",
+            "bounds.trace_bytes",
+        ],
+        (ScenarioId::ReplayWorker, OracleId::Liveness) => &["liveness.completion"],
+        (ScenarioId::ReplayWorker, OracleId::Accounting) => &[
+            "accounting.message_balance",
+            "accounting.byte_balance",
+            "accounting.event_balance",
+            "accounting.trace_balance",
+        ],
+        (ScenarioId::ReplayWorker, OracleId::Bounds) => &[
+            "bounds.steps",
+            "bounds.virtual_time",
+            "bounds.pending_wakes",
+            "bounds.trace_records",
+            "bounds.trace_bytes",
+        ],
+        (ScenarioId::ReplayWorker, OracleId::Replay) => &[
+            "replay.lifecycle",
+            "replay.command_outcome",
+            "replay.batch_accepted",
+            "replay.frame_emitted",
+            "replay.export",
+            "replay.output",
+            "replay.finalized",
+        ],
+        (ScenarioId::AcquisitionRecording, OracleId::Liveness) => &["liveness.completion"],
+        (ScenarioId::AcquisitionRecording, OracleId::Accounting) => &[
+            "accounting.message_balance",
+            "accounting.byte_balance",
+            "accounting.event_balance",
+            "accounting.trace_balance",
+        ],
+        (ScenarioId::AcquisitionRecording, OracleId::Bounds) => &[
+            "bounds.steps",
+            "bounds.virtual_time",
+            "bounds.pending_wakes",
+            "bounds.trace_records",
+            "bounds.trace_bytes",
+        ],
+        (ScenarioId::AcquisitionRecording, OracleId::Acquisition) => &[
+            "acquisition.camera",
+            "acquisition.configuration",
+            "acquisition.recording",
+            "acquisition.start_rejected",
+            "acquisition.batch",
+            "acquisition.piezo",
+            "acquisition.preview",
+            "acquisition.rerun",
+            "acquisition.hot_pixel",
+            "acquisition.bounds",
+            "acquisition.finalize",
+            "acquisition.shutdown",
+            "acquisition.completion",
+        ],
+        (ScenarioId::SupervisorProcess, OracleId::Liveness) => &["liveness.completion"],
+        (ScenarioId::SupervisorProcess, OracleId::Accounting) => &[
+            "accounting.message_balance",
+            "accounting.byte_balance",
+            "accounting.event_balance",
+            "accounting.trace_balance",
+        ],
+        (ScenarioId::SupervisorProcess, OracleId::Bounds) => &[
+            "bounds.steps",
+            "bounds.virtual_time",
+            "bounds.pending_wakes",
+            "bounds.trace_records",
+            "bounds.trace_bytes",
+        ],
+        (ScenarioId::StorageLifecycle, OracleId::Liveness) => &["liveness.completion"],
+        (ScenarioId::StorageLifecycle, OracleId::Accounting) => &[
+            "accounting.message_balance",
+            "accounting.byte_balance",
+            "accounting.event_balance",
+            "accounting.trace_balance",
+        ],
+        (ScenarioId::StorageLifecycle, OracleId::Bounds) => &[
+            "bounds.steps",
+            "bounds.virtual_time",
+            "bounds.pending_wakes",
+            "bounds.trace_records",
+            "bounds.trace_bytes",
+        ],
+        (ScenarioId::StorageLifecycle, OracleId::Storage) => &[
+            "storage.phase",
+            "storage.crash",
+            "storage.accounting",
+            "storage.finalize",
+            "storage.completion",
+        ],
+        _ => &[],
+    }
+}
+
+fn assert_evaluation_coverage(scenario: ScenarioId, report: &RunReport) {
+    for &id in OracleId::ALL {
+        let required = required_evaluations(scenario, id);
+        if required.is_empty() {
+            assert_eq!(
+                report.oracle_execution.total_evaluations(id),
+                0,
+                "scenario {} oracle {} evaluated unrelated domain",
+                scenario.name(),
+                id.name()
+            );
+            assert!(
+                report.oracle_execution.evaluation_kinds(id).is_empty(),
+                "scenario {} oracle {} has unexpected evaluation kinds",
+                scenario.name(),
+                id.name()
+            );
+        } else {
+            for &kind in required {
+                assert!(
+                    report.oracle_execution.evaluation_count(id, kind) > 0,
+                    "scenario {} oracle {} did not evaluate {}",
+                    scenario.name(),
+                    id.name(),
+                    kind
+                );
+            }
+            let prefix = format!("{}.", id.name());
+            for kind in report.oracle_execution.evaluation_kinds(id) {
+                assert!(
+                    kind.starts_with(prefix.as_str()),
+                    "scenario {} oracle {} evaluated foreign kind {}",
+                    scenario.name(),
+                    id.name(),
+                    kind
+                );
+            }
+        }
     }
 }
 
@@ -85,6 +253,14 @@ fn plan_with_fault(scenario: ScenarioId, fault: FaultSpec) -> ScenarioPlan {
     let mut plan = ScenarioPlan::default_for(scenario);
     plan.faults.push(fault);
     plan
+}
+
+fn field<'a>(output: &'a str, key: &str) -> &'a str {
+    let prefix = format!("{key}=");
+    output
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("missing field {key} in output:\n{output}"))
 }
 
 fn assert_deterministic(first: &RunReport, second: &RunReport, case: &str) {
@@ -129,7 +305,6 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
     for (scenario, fault) in passing_cases {
         let plan = plan_with_fault(scenario, fault);
         let case = format!("scenario {} fault {}", scenario.name(), fault.kind_name());
-        assert_eq!(application_fault_kind(fault), fault.kind_name());
         for seed in [3_u64, 9, 42] {
             let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
             let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
@@ -158,7 +333,6 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
         ordinal: 1,
     };
     let stall_plan = plan_with_fault(ScenarioId::ProtocolPipeline, stall_fault);
-    assert_eq!(application_fault_kind(stall_fault), "stall_wake");
     for seed in [3_u64, 9, 42] {
         let first = run_scenario(SimSeed::new(seed), &stall_plan).unwrap();
         let second = run_scenario(SimSeed::new(seed), &stall_plan).unwrap();
@@ -187,15 +361,50 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
         }
     }
     covered_kinds.insert(stall_fault.kind_name());
-    covered_kinds.insert("replay_fault");
 
+    let replay_fault = FaultSpec::Replay {
+        ordinal: 1,
+        fault: ReplayFault::SourceMutation,
+    };
+    let replay_plan = plan_with_fault(ScenarioId::ReplayWorker, replay_fault);
+    for seed in [1_u64, 9] {
+        let first = run_scenario(SimSeed::new(seed), &replay_plan).unwrap();
+        let second = run_scenario(SimSeed::new(seed), &replay_plan).unwrap();
+        let case = format!("replay fault seed {seed}");
+        assert_deterministic(&first, &second, &case);
+        if seed == 9 {
+            assert_eq!(
+                first.outcome,
+                RunOutcome::Passed,
+                "{case}: {}",
+                first.render_report()
+            );
+        }
+        assert_eq!(
+            first.replay_command,
+            expected_replay_command(SimSeed::new(seed), &replay_plan, &first)
+        );
+        let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
+        assert!(trace.contains("fault_injected kind=replay_fault"));
+        assert!(trace.contains("fault=source_mutation"));
+        let output = String::from_utf8(first.output.clone()).unwrap();
+        assert_eq!(field(&output, "faults_applied"), "1");
+    }
+    covered_kinds.insert(replay_fault.kind_name());
+
+    let mut acquisition_faults = BTreeSet::new();
     for fault in AcquisitionFault::ALL {
+        assert!(
+            acquisition_faults.insert(fault.name()),
+            "duplicate acquisition fault name {}",
+            fault.name()
+        );
         let spec = FaultSpec::Acquisition {
             ordinal: fault.ordinal(),
             fault,
         };
-        assert_eq!(application_fault_kind(spec), "acquisition_fault");
         assert_eq!(spec.kind_name(), "acquisition_fault");
+        covered_kinds.insert(spec.kind_name());
         let plan = plan_with_fault(ScenarioId::AcquisitionRecording, spec);
         for seed in [3_u64, 9, 42] {
             let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
@@ -215,16 +424,28 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
             let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
             assert!(trace.contains("fault_injected kind=acquisition_fault"));
             assert!(trace.contains(&format!("fault={}", fault.name())));
+            assert!(
+                first
+                    .oracle_execution
+                    .evaluation_count(OracleId::Acquisition, "acquisition.fault")
+                    > 0
+            );
             let output = String::from_utf8(first.output.clone()).unwrap();
-            assert!(output.contains("faults_applied=1"), "{case}: {output}");
+            assert_eq!(field(&output, "faults_applied"), "1", "{case}: {output}");
         }
     }
-    covered_kinds.insert("acquisition_fault");
+    assert_eq!(acquisition_faults.len(), AcquisitionFault::ALL.len());
 
+    let mut supervisor_faults = BTreeSet::new();
     for fault in SupervisorFault::ALL {
+        assert!(
+            supervisor_faults.insert(fault.name()),
+            "duplicate supervisor fault name {}",
+            fault.name()
+        );
         let spec = FaultSpec::Supervisor { fault };
-        assert_eq!(application_fault_kind(spec), "supervisor_fault");
         assert_eq!(spec.kind_name(), "supervisor_fault");
+        covered_kinds.insert(spec.kind_name());
         let plan = plan_with_fault(ScenarioId::SupervisorProcess, spec);
         for seed in [3_u64, 9, 42] {
             let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
@@ -245,19 +466,35 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
             assert!(trace.contains("fault_injected kind=supervisor_fault"));
             assert!(trace.contains(&format!("fault={}", fault.name())));
             let output = String::from_utf8(first.output.clone()).unwrap();
-            assert!(output.contains("faults_applied=1"), "{case}: {output}");
+            assert_eq!(field(&output, "faults_applied"), "1", "{case}: {output}");
             assert!(output.contains(&format!("fault={}", fault.name())));
         }
     }
-    covered_kinds.insert("supervisor_fault");
+    assert_eq!(supervisor_faults.len(), SupervisorFault::ALL.len());
 
+    let mut storage_faults = BTreeSet::new();
     for fault in StorageFault::ALL {
+        assert!(
+            storage_faults.insert(fault.name()),
+            "duplicate storage fault name {}",
+            fault.name()
+        );
         let spec = FaultSpec::Storage {
             ordinal: fault.ordinal(),
             fault,
         };
-        assert_eq!(application_fault_kind(spec), "storage_fault");
         assert_eq!(spec.kind_name(), "storage_fault");
+        covered_kinds.insert(spec.kind_name());
+        let expected_phase = match fault {
+            StorageFault::NoSpace => "derived_mcap",
+            StorageFault::IoError => "mcap_recording",
+            StorageFault::ShortWrite => "piezo_spool",
+            StorageFault::CrashBeforeSync => "raw_evt3",
+            StorageFault::CrashAfterSync => "settings",
+            StorageFault::MarkerCleanupFailure => "staged_rrd",
+            StorageFault::StaleCorruptArtifact => "replay_index",
+            StorageFault::SourceMutation => "clip_export",
+        };
         let plan = plan_with_fault(ScenarioId::StorageLifecycle, spec);
         for seed in [3_u64, 9, 42] {
             let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
@@ -277,10 +514,78 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
             let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
             assert!(trace.contains("fault_injected kind=storage_fault"));
             assert!(trace.contains(&format!("fault={}", fault.name())));
-            assert!(trace.contains("storage actor=701 event=fault"));
+            assert!(trace.contains(&format!(
+                "storage actor=701 event=fault fault={} injected=1 recovered=1 durable_after=1",
+                fault.name()
+            )));
+            for phase in [
+                "raw_evt3",
+                "mcap_recording",
+                "derived_mcap",
+                "native_rrd",
+                "staged_rrd",
+                "export_directory",
+                "piezo_spool",
+                "settings",
+                "replay_index",
+                "clip_export",
+            ] {
+                let outcome = if phase == expected_phase {
+                    "recovered"
+                } else {
+                    "completed"
+                };
+                assert!(
+                    trace.contains(&format!(
+                        "storage actor=701 event=phase phase={phase} outcome={outcome}"
+                    )),
+                    "{case}: trace missing {outcome} phase {phase}:\n{trace}"
+                );
+            }
+            assert!(
+                trace.contains(
+                    "storage actor=701 event=phase phase=quarantine outcome=quarantined"
+                ),
+                "{case}:\n{trace}"
+            );
+            assert!(trace.contains("storage actor=701 event=crash"));
+            assert!(trace.contains("durable_artifacts=10 verified=1"));
+            assert!(trace.contains("storage actor=701 event=accounting"));
+            assert!(
+                trace.contains(
+                    "storage actor=701 event=finalize artifacts=10 faults_recovered=1 verified=1"
+                ),
+                "{case}:\n{trace}"
+            );
+            assert_eq!(
+                first
+                    .oracle_execution
+                    .evaluation_count(OracleId::Storage, "storage.fault"),
+                1
+            );
+            assert!(
+                first
+                    .oracle_execution
+                    .evaluation_count(OracleId::Storage, "storage.crash")
+                    > 0
+            );
+            assert!(
+                first
+                    .oracle_execution
+                    .evaluation_count(OracleId::Storage, "storage.finalize")
+                    > 0
+            );
             let output = String::from_utf8(first.output.clone()).unwrap();
-            assert!(output.contains("faults_applied=1"), "{case}: {output}");
-            assert!(output.contains("faults_verified=1"), "{case}: {output}");
+            assert_eq!(field(&output, "faults_applied"), "1", "{case}: {output}");
+            assert_eq!(field(&output, "faults_verified"), "1", "{case}: {output}");
+            assert_eq!(field(&output, "artifacts"), "10", "{case}: {output}");
+            assert_eq!(field(&output, "phases"), "16", "{case}: {output}");
+            assert_eq!(field(&output, "open_handles"), "0", "{case}: {output}");
+            assert_eq!(
+                field(&output, "history_dropped"),
+                "0",
+                "{case}: {output}"
+            );
             assert!(
                 output.contains(&format!(
                     "fault={} recovered=1 durable_after=1",
@@ -288,10 +593,15 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
                 )),
                 "{case}: {output}"
             );
-            assert!(output.contains("finalization_verified=true"));
+            assert_eq!(
+                field(&output, "finalization_verified"),
+                "true",
+                "{case}: {output}"
+            );
+            assert_eq!(field(&output, "crash_verified"), "true", "{case}: {output}");
         }
-        covered_kinds.insert("storage_fault");
     }
+    assert_eq!(storage_faults.len(), StorageFault::ALL.len());
 
     let expected_kinds = FAULT_KIND_NAMES.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(covered_kinds, expected_kinds);
@@ -309,10 +619,10 @@ fn application_fault_matrix_covers_all_kinds_and_replays_deterministically() {
 fn replay_fault_matrix_covers_every_replay_fault_variant() {
     let mut covered = BTreeSet::new();
     for &(ordinal, fault) in REPLAY_FAULT_CASES {
-        assert_eq!(replay_fault_kind(fault), fault.name());
+        assert!(!fault.name().is_empty());
         for seed in [1_u64, 9] {
             let spec = FaultSpec::Replay { ordinal, fault };
-            assert_eq!(application_fault_kind(spec), "replay_fault");
+            assert_eq!(spec.kind_name(), "replay_fault");
             let plan = plan_with_fault(ScenarioId::ReplayWorker, spec);
             let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
             let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
@@ -339,15 +649,12 @@ fn replay_fault_matrix_covers_every_replay_fault_variant() {
                 );
             }
         }
-        covered.insert(replay_fault_kind(fault));
+        covered.insert(fault.name());
     }
     let expected = ALL_REPLAY_FAULTS
         .iter()
         .copied()
-        .map(|fault| {
-            assert_eq!(replay_fault_kind(fault), fault.name());
-            fault.name()
-        })
+        .map(|fault| fault.name())
         .collect::<BTreeSet<_>>();
     assert_eq!(expected.len(), ALL_REPLAY_FAULTS.len());
     assert_eq!(covered, expected);
@@ -422,7 +729,7 @@ fn fault_plan_json_round_trips_every_fault_kind() {
         assert_eq!(parsed, plan);
         assert_eq!(parsed.faults[0], fault);
         assert_eq!(parsed.faults[0].kind_name(), fault.kind_name());
-        assert_eq!(application_fault_kind(fault), fault.kind_name());
+        assert!(!fault.kind_name().is_empty());
         assert_eq!(
             parsed.config_hash().unwrap().to_hex(),
             plan.config_hash().unwrap().to_hex()
@@ -437,9 +744,13 @@ fn fault_plan_json_round_trips_every_fault_kind() {
 
 #[test]
 fn standard_oracle_registry_exposes_every_typed_invariant() {
-    let registry = OracleRegistry::standard();
+    let mut registry = OracleRegistry::standard();
     assert_eq!(registry.len(), OracleId::ALL.len());
     assert!(!registry.is_empty());
+    assert_eq!(
+        registry.ids().collect::<Vec<_>>(),
+        OracleId::ALL.to_vec()
+    );
     let mut names = BTreeSet::new();
     let mut codes = BTreeSet::new();
     for &id in OracleId::ALL {
@@ -447,9 +758,62 @@ fn standard_oracle_registry_exposes_every_typed_invariant() {
         assert!(names.insert(id.name()));
         assert!(codes.insert(id.code()));
         assert!(!id.name().is_empty());
+        assert_eq!(
+            registry.register(Box::new(NonEvaluatingOracle { id })),
+            Err(OracleRegistryError::DuplicateId { id })
+        );
     }
     assert_eq!(names.len(), OracleId::ALL.len());
     assert_eq!(codes.len(), OracleId::ALL.len());
+    assert_eq!(
+        codes.into_iter().collect::<Vec<_>>(),
+        (1..=OracleId::ALL.len() as u32).collect::<Vec<_>>()
+    );
+    let empty = OracleRegistry::new();
+    assert_eq!(empty.len(), 0);
+    assert!(empty.is_empty());
+    assert_eq!(empty.ids().count(), 0);
+}
+
+#[test]
+fn non_evaluating_oracle_is_detected_by_domain_evaluation_counters() {
+    let plan = ScenarioPlan::default_for(ScenarioId::ProtocolPipeline);
+    let mut registry = OracleRegistry::new();
+    registry
+        .register(Box::new(NonEvaluatingOracle {
+            id: OracleId::Protocol,
+        }))
+        .unwrap();
+    let report = run_scenario_with_options(
+        SimSeed::new(9),
+        &plan,
+        RunnerOptions {
+            build_revision: BuildRevision::current(),
+            registry,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.outcome, RunOutcome::Passed);
+    assert!(report.oracle_execution.observe_calls(OracleId::Protocol) > 0);
+    assert_eq!(report.oracle_execution.finish_calls(OracleId::Protocol), 1);
+    assert_eq!(
+        report.oracle_execution.total_evaluations(OracleId::Protocol),
+        0
+    );
+    assert!(
+        report
+            .oracle_execution
+            .evaluation_kinds(OracleId::Protocol)
+            .is_empty()
+    );
+    let standard = run_scenario(SimSeed::new(9), &plan).unwrap();
+    assert!(
+        standard
+            .oracle_execution
+            .evaluation_count(OracleId::Protocol, "protocol.request_issued")
+            > 0
+    );
+    assert!(standard.oracle_execution.total_evaluations(OracleId::Protocol) > 0);
 }
 
 #[test]
@@ -480,6 +844,8 @@ fn every_scenario_default_plan_validates_runs_and_executes_every_oracle() {
         assert!(first.steps > 0);
         assert!(first.trace.stats.stored_records > 0);
         assert!(first.output.len() <= capture_sim::MAX_RUN_OUTPUT_BYTES);
+        assert_evaluation_coverage(scenario, &first);
+        assert_evaluation_coverage(scenario, &second);
         for &id in OracleId::ALL {
             assert!(registry.contains(id));
             assert!(
@@ -503,7 +869,19 @@ fn every_scenario_default_plan_validates_runs_and_executes_every_oracle() {
                 first.oracle_execution.finish_calls(id),
                 second.oracle_execution.finish_calls(id)
             );
+            assert_eq!(
+                first.oracle_execution.evaluation_kinds(id),
+                second.oracle_execution.evaluation_kinds(id)
+            );
+            assert_eq!(
+                first.oracle_execution.total_evaluations(id),
+                second.oracle_execution.total_evaluations(id)
+            );
         }
+        assert_eq!(
+            first.oracle_execution.total_finish_calls(),
+            OracleId::ALL.len() as u64
+        );
         let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
         assert!(trace.contains(&format!("scenario={}", scenario.name())));
         match scenario {
@@ -524,4 +902,111 @@ fn every_scenario_default_plan_validates_runs_and_executes_every_oracle() {
         }
     }
     assert_eq!(scenario_names.len(), ScenarioId::ALL.len());
+}
+
+#[test]
+fn storage_faults_hit_single_main_lifecycle_and_preserve_channels() {
+    let mut plan = ScenarioPlan::default_for(ScenarioId::StorageLifecycle);
+    for fault in StorageFault::ALL {
+        plan.faults.push(FaultSpec::Storage {
+            ordinal: fault.ordinal(),
+            fault,
+        });
+    }
+    plan.validate().unwrap();
+    for seed in [1_u64, 9, 42] {
+        let first = run_scenario(SimSeed::new(seed), &plan).unwrap();
+        let second = run_scenario(SimSeed::new(seed), &plan).unwrap();
+        let case = format!("combined storage faults seed {seed}");
+        assert_deterministic(&first, &second, &case);
+        assert_eq!(
+            first.outcome,
+            RunOutcome::Passed,
+            "{case}: {}",
+            first.render_report()
+        );
+        assert_eq!(
+            first.replay_command,
+            expected_replay_command(SimSeed::new(seed), &plan, &first)
+        );
+        let output = String::from_utf8(first.output.clone()).unwrap();
+        assert_eq!(field(&output, "faults_applied"), "8");
+        assert_eq!(field(&output, "faults_verified"), "8");
+        assert_eq!(field(&output, "artifacts"), "10");
+        assert_eq!(field(&output, "phases"), "16");
+        assert_eq!(field(&output, "crash_verified"), "true");
+        assert_eq!(field(&output, "finalization_verified"), "true");
+        assert_eq!(field(&output, "open_handles"), "0");
+        assert_eq!(field(&output, "history_dropped"), "0");
+        assert!(field(&output, "crashes").parse::<u64>().unwrap() >= 2);
+        assert!(field(&output, "short_writes").parse::<u64>().unwrap() >= 1);
+        assert!(
+            field(&output, "injected_faults").parse::<u64>().unwrap() >= 5
+        );
+        for fault in StorageFault::ALL {
+            assert!(output.contains(&format!(
+                "fault={} recovered=1 durable_after=1",
+                fault.name()
+            )));
+        }
+        let trace = String::from_utf8(first.trace.bytes.clone()).unwrap();
+        assert_eq!(
+            trace
+                .lines()
+                .filter(|line| line.contains("storage actor=701 event=fault "))
+                .count(),
+            StorageFault::ALL.len()
+        );
+        for fault in StorageFault::ALL {
+            assert!(trace.contains(&format!(
+                "storage actor=701 event=fault fault={} injected=1 recovered=1 durable_after=1",
+                fault.name()
+            )));
+        }
+        for phase in [
+            "raw_evt3",
+            "mcap_recording",
+            "derived_mcap",
+            "staged_rrd",
+            "piezo_spool",
+            "settings",
+            "replay_index",
+            "clip_export",
+        ] {
+            assert!(
+                trace.contains(&format!(
+                    "storage actor=701 event=phase phase={phase} outcome=recovered"
+                )),
+                "{case}: missing recovered phase {phase}:\n{trace}"
+            );
+        }
+        for phase in ["native_rrd", "export_directory"] {
+            assert!(trace.contains(&format!(
+                "storage actor=701 event=phase phase={phase} outcome=completed"
+            )));
+        }
+        assert!(trace.contains("storage actor=701 event=phase phase=quarantine outcome=quarantined"));
+        assert!(trace.contains("durable_artifacts=10 verified=1"));
+        assert!(trace.contains(
+            "storage actor=701 event=finalize artifacts=10 faults_recovered=8 verified=1"
+        ));
+        assert_eq!(
+            first
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.fault"),
+            StorageFault::ALL.len() as u64
+        );
+        assert!(
+            first
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.phase")
+                >= 16
+        );
+        assert!(
+            first
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.crash")
+                >= 1
+        );
+    }
 }

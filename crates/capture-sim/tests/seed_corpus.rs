@@ -114,6 +114,69 @@ fn flip_hex_digit(input: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+fn primary_oracle_evaluation(scenario: ScenarioId) -> (OracleId, &'static str) {
+    match scenario {
+        ScenarioId::ProtocolPipeline => (OracleId::Protocol, "protocol.request_issued"),
+        ScenarioId::AppService => (OracleId::Liveness, "liveness.completion"),
+        ScenarioId::ReplayWorker => (OracleId::Replay, "replay.lifecycle"),
+        ScenarioId::AcquisitionRecording => (OracleId::Acquisition, "acquisition.recording"),
+        ScenarioId::SupervisorProcess => (OracleId::Liveness, "liveness.completion"),
+        ScenarioId::StorageLifecycle => (OracleId::Storage, "storage.phase"),
+    }
+}
+
+fn assert_domain_evaluations(scenario: ScenarioId, report: &RunReport) {
+    let (primary_id, primary_kind) = primary_oracle_evaluation(scenario);
+    assert!(
+        report
+            .oracle_execution
+            .evaluation_count(primary_id, primary_kind)
+            > 0,
+        "scenario {} oracle {} did not evaluate {}",
+        scenario.name(),
+        primary_id.name(),
+        primary_kind
+    );
+    assert!(
+        report
+            .oracle_execution
+            .evaluation_count(OracleId::Bounds, "bounds.steps")
+            > 0
+    );
+    assert!(
+        report
+            .oracle_execution
+            .evaluation_count(OracleId::Accounting, "accounting.event_balance")
+            > 0
+    );
+    assert!(
+        report
+            .oracle_execution
+            .evaluation_count(OracleId::Accounting, "accounting.trace_balance")
+            > 0
+    );
+    assert_eq!(
+        report.oracle_execution.total_finish_calls(),
+        OracleId::ALL.len() as u64
+    );
+    for &id in OracleId::ALL {
+        if id != primary_id
+            && !matches!(
+                id,
+                OracleId::Bounds | OracleId::Accounting | OracleId::Liveness
+            )
+        {
+            assert_eq!(
+                report.oracle_execution.total_evaluations(id),
+                0,
+                "scenario {} unrelated oracle {} evaluated records",
+                scenario.name(),
+                id.name()
+            );
+        }
+    }
+}
+
 fn failure_label(failure: &RunFailure) -> String {
     match failure {
         RunFailure::Oracle(oracle) => {
@@ -189,6 +252,8 @@ fn seed_corpus_replays_identically_across_scenarios_and_seeds() {
             assert!(first.steps > 0);
             assert_eq!(first.kernel.pending, 0);
             assert_report_invariants(&first, &plan, SimSeed::new(seed));
+            assert_domain_evaluations(scenario, &first);
+            assert_domain_evaluations(scenario, &second);
             assert_eq!(first.metadata.config_hash.to_hex(), config_hex);
             assert!(first.render_report().contains("status=passed"));
             let output_text = String::from_utf8(first.output.clone()).unwrap();
@@ -282,15 +347,26 @@ fn seed_corpus_fault_plans_replay_identically_across_scenarios_and_seeds() {
             let trace_text = String::from_utf8(first.trace.bytes.clone()).unwrap();
             assert!(trace_text.contains("fault_injected"));
             assert!(trace_text.contains(&format!("kind={}", fault.kind_name())));
-            if matches!(
-                scenario,
+            match scenario {
+                ScenarioId::ProtocolPipeline | ScenarioId::AppService => {}
                 ScenarioId::ReplayWorker
-                    | ScenarioId::AcquisitionRecording
-                    | ScenarioId::SupervisorProcess
-                    | ScenarioId::StorageLifecycle
-            ) {
-                let output_text = String::from_utf8(first.output.clone()).unwrap();
-                assert!(output_text.contains("faults_applied=1"));
+                | ScenarioId::AcquisitionRecording
+                | ScenarioId::SupervisorProcess
+                | ScenarioId::StorageLifecycle => {
+                    let output_text = String::from_utf8(first.output.clone()).unwrap();
+                    assert_eq!(
+                        field(&output_text, "faults_applied"),
+                        "1",
+                        "scenario {} fault {} seed {seed}: {output_text}",
+                        scenario.name(),
+                        fault.kind_name()
+                    );
+                    if scenario == ScenarioId::StorageLifecycle {
+                        assert_eq!(field(&output_text, "faults_verified"), "1");
+                        assert_eq!(field(&output_text, "artifacts"), "10");
+                        assert_eq!(field(&output_text, "finalization_verified"), "true");
+                    }
+                }
             }
         }
     }
@@ -512,21 +588,33 @@ fn trace_output_step_and_time_limits_are_bounded_and_typed() {
             ..base.clone()
         };
         let pending_report = run_scenario(SimSeed::new(5), &pending_plan).unwrap();
-        if matches!(
-            scenario,
-            ScenarioId::AppService | ScenarioId::SupervisorProcess | ScenarioId::StorageLifecycle
-        ) {
-            assert_eq!(pending_report.outcome, RunOutcome::Passed);
-        } else {
-            assert!(
-                matches!(
+        match scenario {
+            ScenarioId::AppService
+            | ScenarioId::SupervisorProcess
+            | ScenarioId::StorageLifecycle => {
+                assert_eq!(
                     pending_report.outcome,
-                    RunOutcome::Failed(RunFailure::Bound(BoundFailure::PendingWakes { limit: 1 }))
-                ),
-                "scenario {} unexpected pending outcome: {:?}",
-                scenario.name(),
-                pending_report.outcome
-            );
+                    RunOutcome::Passed,
+                    "scenario {}",
+                    scenario.name()
+                );
+                assert_eq!(pending_report.kernel.peak_pending, 1);
+            }
+            ScenarioId::ProtocolPipeline
+            | ScenarioId::ReplayWorker
+            | ScenarioId::AcquisitionRecording => {
+                assert!(
+                    matches!(
+                        pending_report.outcome,
+                        RunOutcome::Failed(RunFailure::Bound(BoundFailure::PendingWakes {
+                            limit: 1
+                        }))
+                    ),
+                    "scenario {} unexpected pending outcome: {:?}",
+                    scenario.name(),
+                    pending_report.outcome
+                );
+            }
         }
         assert_eq!(
             pending_report.replay_command,
@@ -696,6 +784,7 @@ fn storage_lifecycle_default_executes_finalization_recovery_and_accounting() {
         assert_eq!(field(&output, "faults_applied"), "0");
         assert_eq!(field(&output, "faults_verified"), "0");
         assert_eq!(field(&output, "artifacts"), "10");
+        assert_eq!(field(&output, "phases"), "16");
         assert_eq!(field(&output, "crash_verified"), "true");
         assert_eq!(field(&output, "finalization_verified"), "true");
         assert_eq!(field(&output, "open_handles"), "0");
@@ -725,30 +814,69 @@ fn storage_lifecycle_default_executes_finalization_recovery_and_accounting() {
             "settings",
             "replay_index",
             "clip_export",
-            "quarantine",
-            "crash_recovery",
-            "storage_fault",
-            "accounting",
-            "finalize",
         ] {
             assert!(
-                trace.contains(&format!("storage actor=701 event=phase phase={phase}")),
-                "trace missing phase {phase}:\n{trace}"
+                trace.contains(&format!(
+                    "storage actor=701 event=phase phase={phase} outcome=completed"
+                )),
+                "trace missing completed phase {phase}:\n{trace}"
             );
         }
+        assert!(trace.contains("storage actor=701 event=phase phase=quarantine outcome=quarantined"));
+        assert!(
+            trace.contains("storage actor=701 event=phase phase=crash_recovery outcome=completed")
+        );
+        assert!(trace.contains(
+            "storage actor=701 event=phase phase=storage_fault outcome=not_requested"
+        ));
+        assert!(
+            trace.contains("storage actor=701 event=phase phase=accounting outcome=completed")
+        );
+        assert!(
+            trace.contains("storage actor=701 event=phase phase=finalize outcome=completed")
+        );
         assert!(trace.contains("storage actor=701 event=crash"));
         assert!(trace.contains("durable_artifacts=10 verified=1"));
         assert!(trace.contains("storage actor=701 event=accounting"));
         assert!(trace.contains("storage actor=701 event=finalize artifacts=10"));
         assert!(trace.contains("faults_recovered=0 verified=1"));
-        for &id in OracleId::ALL {
-            assert!(
-                report.oracle_execution.observe_calls(id) > 0,
-                "oracle {} did not observe",
-                id.name()
-            );
-            assert_eq!(report.oracle_execution.finish_calls(id), 1);
-        }
+        assert_eq!(
+            report
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.phase"),
+            16
+        );
+        assert_eq!(
+            report
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.completion"),
+            1
+        );
+        assert!(
+            report
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.crash")
+                > 0
+        );
+        assert!(
+            report
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.accounting")
+                > 0
+        );
+        assert!(
+            report
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.finalize")
+                > 0
+        );
+        assert_eq!(
+            report
+                .oracle_execution
+                .evaluation_count(OracleId::Storage, "storage.fault"),
+            0
+        );
+        assert_domain_evaluations(ScenarioId::StorageLifecycle, &report);
     }
 }
 
@@ -893,7 +1021,9 @@ fn bounded_seed_sweep_replays_all_scenarios_within_bounds() {
         start.checked_add(count).is_some(),
         "sweep range starting at {start} with count {count} overflows"
     );
+    let mut scenario_names = BTreeSet::new();
     for &scenario in ScenarioId::ALL {
+        assert!(scenario_names.insert(scenario.name()));
         let plan = ScenarioPlan::default_for(scenario);
         for offset in 0..count {
             let seed_value = start.checked_add(offset).unwrap();
@@ -926,7 +1056,27 @@ fn bounded_seed_sweep_replays_all_scenarios_within_bounds() {
                 second.oracle_execution.total_finish_calls(),
                 OracleId::ALL.len() as u64
             );
+            assert_domain_evaluations(scenario, &first);
+            for &id in OracleId::ALL {
+                assert_eq!(
+                    first.oracle_execution.observe_calls(id),
+                    second.oracle_execution.observe_calls(id)
+                );
+                assert_eq!(
+                    first.oracle_execution.finish_calls(id),
+                    second.oracle_execution.finish_calls(id)
+                );
+                assert_eq!(
+                    first.oracle_execution.evaluation_kinds(id),
+                    second.oracle_execution.evaluation_kinds(id)
+                );
+                assert_eq!(
+                    first.oracle_execution.total_evaluations(id),
+                    second.oracle_execution.total_evaluations(id)
+                );
+            }
             assert_report_invariants(&first, &plan, seed);
         }
     }
+    assert_eq!(scenario_names.len(), ScenarioId::ALL.len());
 }

@@ -7,7 +7,7 @@ use crate::plan::{RunLimits, StorageFault, TraceLimits};
 use crate::trace::{
     AcquisitionChannel, AcquisitionPreviewState, AcquisitionRecordingState, AcquisitionTraceEvent,
     ReplayLifecycleState, ReplayOutputTraceEvent, ReplayTraceEvent, StorageTraceEvent,
-    TraceEventKind, TraceMetadata, TraceRecord, TraceStats,
+    StorageTraceOutcome, StorageTracePhase, TraceEventKind, TraceMetadata, TraceRecord, TraceStats,
 };
 use native_acquisition::{
     RecordingLifecycle, RecordingOutcome, recording_lifecycle_transition_legal,
@@ -375,6 +375,28 @@ pub enum StorageViolation {
         expected: u64,
         actual: u64,
     },
+    MissingPhase {
+        phase: StorageTracePhase,
+    },
+    UnexpectedPhaseOutcome {
+        phase: StorageTracePhase,
+        outcome: StorageTraceOutcome,
+    },
+    CrashChannelMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    FinalizeChannelMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    FaultIsolation {
+        faults: u64,
+        recovered_channels: u64,
+    },
+    AccountOpenHandles {
+        handles: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,6 +546,16 @@ impl OracleViolation {
                 StorageViolation::HistoryTruncated { .. } => "storage.history_truncated",
                 StorageViolation::FaultNotVerified { .. } => "storage.fault_not_verified",
                 StorageViolation::FaultCountMismatch { .. } => "storage.fault_count_mismatch",
+                StorageViolation::MissingPhase { .. } => "storage.missing_phase",
+                StorageViolation::UnexpectedPhaseOutcome { .. } => {
+                    "storage.unexpected_phase_outcome"
+                }
+                StorageViolation::CrashChannelMismatch { .. } => "storage.crash_channel_mismatch",
+                StorageViolation::FinalizeChannelMismatch { .. } => {
+                    "storage.finalize_channel_mismatch"
+                }
+                StorageViolation::FaultIsolation { .. } => "storage.fault_isolation",
+                StorageViolation::AccountOpenHandles { .. } => "storage.account_open_handles",
             },
         }
     }
@@ -981,6 +1013,33 @@ impl fmt::Display for OracleViolation {
                     formatter,
                     "storage finalized {actual} recovered faults after {expected} verified faults"
                 ),
+                StorageViolation::MissingPhase { phase } => {
+                    write!(formatter, "storage phase {} was not observed", phase.name())
+                }
+                StorageViolation::UnexpectedPhaseOutcome { phase, outcome } => write!(
+                    formatter,
+                    "storage phase {} ended with outcome {}",
+                    phase.name(),
+                    outcome.name()
+                ),
+                StorageViolation::CrashChannelMismatch { expected, actual } => write!(
+                    formatter,
+                    "storage crash verified {actual} durable artifacts after {expected} completed channels"
+                ),
+                StorageViolation::FinalizeChannelMismatch { expected, actual } => write!(
+                    formatter,
+                    "storage finalized {actual} artifacts after {expected} completed channels"
+                ),
+                StorageViolation::FaultIsolation {
+                    faults,
+                    recovered_channels,
+                } => write!(
+                    formatter,
+                    "storage recorded {faults} recovered faults with only {recovered_channels} recovered channels"
+                ),
+                StorageViolation::AccountOpenHandles { handles } => {
+                    write!(formatter, "storage accounting retained {handles} open handles")
+                }
             },
         }
     }
@@ -1046,12 +1105,159 @@ pub trait Oracle {
     ) -> Result<(), OracleFailure>;
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure>;
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        Vec::new()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum OracleEvaluationKind {
+    ProtocolRequestIssued,
+    ProtocolRequestRetried,
+    ProtocolRequestAccepted,
+    ProtocolResponseAccepted,
+    LivenessRequestIssued,
+    LivenessResponseAccepted,
+    LivenessCompletionCheck,
+    AccountingMessageSent,
+    AccountingMessageDuplicated,
+    AccountingMessageDelivered,
+    AccountingMessageDropped,
+    AccountingMessageBalanceCheck,
+    AccountingByteBalanceCheck,
+    AccountingEventBalanceCheck,
+    AccountingTraceBalanceCheck,
+    BoundsStepsCheck,
+    BoundsVirtualTimeCheck,
+    BoundsPendingWakesCheck,
+    BoundsTraceRecordsCheck,
+    BoundsTraceBytesCheck,
+    ReplayLifecycle,
+    ReplayLimits,
+    ReplayCommandSent,
+    ReplayCommandOutcome,
+    ReplayDecodeRejected,
+    ReplayBatchAccepted,
+    ReplayFilterApplied,
+    ReplayFrameEmitted,
+    ReplayDiagnostics,
+    ReplayExport,
+    ReplayOutput,
+    ReplayRelocation,
+    ReplayLoopRestarted,
+    ReplayFaultApplied,
+    ReplayFinalized,
+    AcquisitionCamera,
+    AcquisitionConfiguration,
+    AcquisitionRecording,
+    AcquisitionStartRejected,
+    AcquisitionBatch,
+    AcquisitionPiezo,
+    AcquisitionChannel,
+    AcquisitionPreview,
+    AcquisitionRerun,
+    AcquisitionHotPixel,
+    AcquisitionBounds,
+    AcquisitionFault,
+    AcquisitionFinalize,
+    AcquisitionShutdown,
+    AcquisitionCompletionCheck,
+    StoragePhase,
+    StorageCrash,
+    StorageFault,
+    StorageAccounting,
+    StorageFinalize,
+    StorageCompletionCheck,
+}
+
+impl OracleEvaluationKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::ProtocolRequestIssued => "protocol.request_issued",
+            Self::ProtocolRequestRetried => "protocol.request_retried",
+            Self::ProtocolRequestAccepted => "protocol.request_accepted",
+            Self::ProtocolResponseAccepted => "protocol.response_accepted",
+            Self::LivenessRequestIssued => "liveness.request_issued",
+            Self::LivenessResponseAccepted => "liveness.response_accepted",
+            Self::LivenessCompletionCheck => "liveness.completion",
+            Self::AccountingMessageSent => "accounting.message_sent",
+            Self::AccountingMessageDuplicated => "accounting.message_duplicated",
+            Self::AccountingMessageDelivered => "accounting.message_delivered",
+            Self::AccountingMessageDropped => "accounting.message_dropped",
+            Self::AccountingMessageBalanceCheck => "accounting.message_balance",
+            Self::AccountingByteBalanceCheck => "accounting.byte_balance",
+            Self::AccountingEventBalanceCheck => "accounting.event_balance",
+            Self::AccountingTraceBalanceCheck => "accounting.trace_balance",
+            Self::BoundsStepsCheck => "bounds.steps",
+            Self::BoundsVirtualTimeCheck => "bounds.virtual_time",
+            Self::BoundsPendingWakesCheck => "bounds.pending_wakes",
+            Self::BoundsTraceRecordsCheck => "bounds.trace_records",
+            Self::BoundsTraceBytesCheck => "bounds.trace_bytes",
+            Self::ReplayLifecycle => "replay.lifecycle",
+            Self::ReplayLimits => "replay.limits",
+            Self::ReplayCommandSent => "replay.command_sent",
+            Self::ReplayCommandOutcome => "replay.command_outcome",
+            Self::ReplayDecodeRejected => "replay.decode_rejected",
+            Self::ReplayBatchAccepted => "replay.batch_accepted",
+            Self::ReplayFilterApplied => "replay.filter_applied",
+            Self::ReplayFrameEmitted => "replay.frame_emitted",
+            Self::ReplayDiagnostics => "replay.diagnostics",
+            Self::ReplayExport => "replay.export",
+            Self::ReplayOutput => "replay.output",
+            Self::ReplayRelocation => "replay.relocation",
+            Self::ReplayLoopRestarted => "replay.loop_restarted",
+            Self::ReplayFaultApplied => "replay.fault_applied",
+            Self::ReplayFinalized => "replay.finalized",
+            Self::AcquisitionCamera => "acquisition.camera",
+            Self::AcquisitionConfiguration => "acquisition.configuration",
+            Self::AcquisitionRecording => "acquisition.recording",
+            Self::AcquisitionStartRejected => "acquisition.start_rejected",
+            Self::AcquisitionBatch => "acquisition.batch",
+            Self::AcquisitionPiezo => "acquisition.piezo",
+            Self::AcquisitionChannel => "acquisition.channel",
+            Self::AcquisitionPreview => "acquisition.preview",
+            Self::AcquisitionRerun => "acquisition.rerun",
+            Self::AcquisitionHotPixel => "acquisition.hot_pixel",
+            Self::AcquisitionBounds => "acquisition.bounds",
+            Self::AcquisitionFault => "acquisition.fault",
+            Self::AcquisitionFinalize => "acquisition.finalize",
+            Self::AcquisitionShutdown => "acquisition.shutdown",
+            Self::AcquisitionCompletionCheck => "acquisition.completion",
+            Self::StoragePhase => "storage.phase",
+            Self::StorageCrash => "storage.crash",
+            Self::StorageFault => "storage.fault",
+            Self::StorageAccounting => "storage.accounting",
+            Self::StorageFinalize => "storage.finalize",
+            Self::StorageCompletionCheck => "storage.completion",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OracleEvaluation {
+    counts: BTreeMap<OracleEvaluationKind, u64>,
+}
+
+impl OracleEvaluation {
+    fn record(&mut self, kind: OracleEvaluationKind) {
+        let entry = self.counts.entry(kind).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        self.counts
+            .iter()
+            .filter_map(|(kind, count)| (*count > 0).then_some((kind.name(), *count)))
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OracleExecution {
     observe_calls: BTreeMap<OracleId, u64>,
     finish_calls: BTreeMap<OracleId, u64>,
+    evaluations: BTreeMap<OracleId, BTreeMap<&'static str, u64>>,
 }
 
 impl OracleExecution {
@@ -1069,6 +1275,43 @@ impl OracleExecution {
 
     pub fn total_finish_calls(&self) -> u64 {
         self.finish_calls.values().copied().sum()
+    }
+
+    pub fn evaluation_count(&self, id: OracleId, kind: &str) -> u64 {
+        self.evaluations
+            .get(&id)
+            .and_then(|entry| entry.get(kind))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn evaluation_kinds(&self, id: OracleId) -> BTreeSet<&'static str> {
+        self.evaluations
+            .get(&id)
+            .map(|entry| {
+                entry
+                    .iter()
+                    .filter_map(|(kind, count)| (*count > 0).then_some(*kind))
+                    .collect::<BTreeSet<&'static str>>()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn total_evaluations(&self, id: OracleId) -> u64 {
+        self.evaluations
+            .get(&id)
+            .map(|entry| entry.values().copied().sum::<u64>())
+            .unwrap_or(0)
+    }
+
+    fn replace_evaluations(&mut self, id: OracleId, snapshot: Vec<(&'static str, u64)>) {
+        let entry = self.evaluations.entry(id).or_default();
+        entry.clear();
+        for (kind, count) in snapshot {
+            if count > 0 {
+                entry.insert(kind, count);
+            }
+        }
     }
 }
 
@@ -1147,7 +1390,9 @@ impl OracleRegistry {
             let id = oracle.id();
             let entry = execution.observe_calls.entry(id).or_insert(0);
             *entry = entry.saturating_add(1);
-            oracle.observe(record, context)?;
+            let result = oracle.observe(record, context);
+            execution.replace_evaluations(id, oracle.evaluations());
+            result?;
         }
         Ok(())
     }
@@ -1158,7 +1403,9 @@ impl OracleRegistry {
             let id = oracle.id();
             let entry = execution.finish_calls.entry(id).or_insert(0);
             *entry = entry.saturating_add(1);
-            oracle.finish(context)?;
+            let result = oracle.finish(context);
+            execution.replace_evaluations(id, oracle.evaluations());
+            result?;
         }
         Ok(())
     }
@@ -1206,6 +1453,7 @@ struct ProtocolOracle {
     accepted: BTreeSet<u64>,
     server_accepted: BTreeSet<u64>,
     last_issued: Option<u64>,
+    evaluations: OracleEvaluation,
 }
 
 impl ProtocolOracle {
@@ -1216,6 +1464,7 @@ impl ProtocolOracle {
             accepted: BTreeSet::new(),
             server_accepted: BTreeSet::new(),
             last_issued: None,
+            evaluations: OracleEvaluation::default(),
         }
     }
 }
@@ -1236,6 +1485,7 @@ impl Oracle for ProtocolOracle {
                 sequence,
                 payload_bytes,
             } => {
+                self.evaluations.record(OracleEvaluationKind::ProtocolRequestIssued);
                 if self.issued.contains(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::DuplicateIssue { actor, sequence },
@@ -1261,6 +1511,7 @@ impl Oracle for ProtocolOracle {
             TraceEventKind::RequestRetried {
                 actor, sequence, ..
             } => {
+                self.evaluations.record(OracleEvaluationKind::ProtocolRequestRetried);
                 if !self.outstanding.contains_key(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::RetryWithoutOutstanding { actor, sequence },
@@ -1271,6 +1522,7 @@ impl Oracle for ProtocolOracle {
             TraceEventKind::RequestAccepted {
                 actor, sequence, ..
             } => {
+                self.evaluations.record(OracleEvaluationKind::ProtocolRequestAccepted);
                 if !self.issued.contains(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::ServerAcceptedUnknownRequest { actor, sequence },
@@ -1289,6 +1541,7 @@ impl Oracle for ProtocolOracle {
                 sequence,
                 payload_bytes,
             } => {
+                self.evaluations.record(OracleEvaluationKind::ProtocolResponseAccepted);
                 if self.accepted.contains(&sequence) {
                     return Err(protocol_failure(
                         ProtocolViolation::DuplicateAcceptance { actor, sequence },
@@ -1345,6 +1598,10 @@ impl Oracle for ProtocolOracle {
     fn finish(&mut self, _context: &OracleContext<'_>) -> Result<(), OracleFailure> {
         Ok(())
     }
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        self.evaluations.snapshot()
+    }
 }
 
 fn liveness_failure(violation: LivenessViolation, context: &OracleContext<'_>) -> OracleFailure {
@@ -1359,12 +1616,14 @@ fn liveness_failure(violation: LivenessViolation, context: &OracleContext<'_>) -
 #[derive(Debug)]
 struct LivenessOracle {
     outstanding: BTreeSet<u64>,
+    evaluations: OracleEvaluation,
 }
 
 impl LivenessOracle {
     fn new() -> Self {
         Self {
             outstanding: BTreeSet::new(),
+            evaluations: OracleEvaluation::default(),
         }
     }
 }
@@ -1381,9 +1640,11 @@ impl Oracle for LivenessOracle {
     ) -> Result<(), OracleFailure> {
         match record.event {
             TraceEventKind::RequestIssued { sequence, .. } => {
+                self.evaluations.record(OracleEvaluationKind::LivenessRequestIssued);
                 self.outstanding.insert(sequence);
             }
             TraceEventKind::ResponseAccepted { sequence, .. } => {
+                self.evaluations.record(OracleEvaluationKind::LivenessResponseAccepted);
                 self.outstanding.remove(&sequence);
             }
             _ => {}
@@ -1392,6 +1653,8 @@ impl Oracle for LivenessOracle {
     }
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        self.evaluations
+            .record(OracleEvaluationKind::LivenessCompletionCheck);
         match context.status {
             SimulationStatus::Stalled => Err(liveness_failure(
                 LivenessViolation::Stalled {
@@ -1422,6 +1685,10 @@ impl Oracle for LivenessOracle {
             SimulationStatus::Running | SimulationStatus::Failed => Ok(()),
         }
     }
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        self.evaluations.snapshot()
+    }
 }
 
 fn accounting_failure(
@@ -1446,6 +1713,7 @@ struct AccountingOracle {
     delivered_bytes: u64,
     dropped: u64,
     dropped_bytes: u64,
+    evaluations: OracleEvaluation,
 }
 
 impl AccountingOracle {
@@ -1466,18 +1734,25 @@ impl Oracle for AccountingOracle {
     ) -> Result<(), OracleFailure> {
         match record.event {
             TraceEventKind::MessageSent { payload_bytes, .. } => {
+                self.evaluations.record(OracleEvaluationKind::AccountingMessageSent);
                 self.sent = self.sent.saturating_add(1);
                 self.sent_bytes = self.sent_bytes.saturating_add(payload_bytes);
             }
             TraceEventKind::MessageDuplicated { payload_bytes, .. } => {
+                self.evaluations
+                    .record(OracleEvaluationKind::AccountingMessageDuplicated);
                 self.duplicated = self.duplicated.saturating_add(1);
                 self.duplicated_bytes = self.duplicated_bytes.saturating_add(payload_bytes);
             }
             TraceEventKind::MessageDelivered { payload_bytes, .. } => {
+                self.evaluations
+                    .record(OracleEvaluationKind::AccountingMessageDelivered);
                 self.delivered = self.delivered.saturating_add(1);
                 self.delivered_bytes = self.delivered_bytes.saturating_add(payload_bytes);
             }
             TraceEventKind::MessageDropped { payload_bytes, .. } => {
+                self.evaluations
+                    .record(OracleEvaluationKind::AccountingMessageDropped);
                 self.dropped = self.dropped.saturating_add(1);
                 self.dropped_bytes = self.dropped_bytes.saturating_add(payload_bytes);
             }
@@ -1487,6 +1762,8 @@ impl Oracle for AccountingOracle {
     }
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        self.evaluations
+            .record(OracleEvaluationKind::AccountingMessageBalanceCheck);
         let expected_messages = self.sent.saturating_add(self.duplicated);
         let observed_messages = self.delivered.saturating_add(self.dropped);
         if expected_messages != observed_messages {
@@ -1500,6 +1777,8 @@ impl Oracle for AccountingOracle {
                 context,
             ));
         }
+        self.evaluations
+            .record(OracleEvaluationKind::AccountingByteBalanceCheck);
         let expected_bytes = self.sent_bytes.saturating_add(self.duplicated_bytes);
         let observed_bytes = self.delivered_bytes.saturating_add(self.dropped_bytes);
         if expected_bytes != observed_bytes {
@@ -1513,6 +1792,8 @@ impl Oracle for AccountingOracle {
                 context,
             ));
         }
+        self.evaluations
+            .record(OracleEvaluationKind::AccountingEventBalanceCheck);
         let expected_events = context
             .kernel
             .fired
@@ -1529,6 +1810,8 @@ impl Oracle for AccountingOracle {
                 context,
             ));
         }
+        self.evaluations
+            .record(OracleEvaluationKind::AccountingTraceBalanceCheck);
         let trace_total = context
             .trace
             .stored_records
@@ -1545,6 +1828,10 @@ impl Oracle for AccountingOracle {
         }
         Ok(())
     }
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        self.evaluations.snapshot()
+    }
 }
 
 fn bounds_failure(violation: BoundsViolation, context: &OracleContext<'_>) -> OracleFailure {
@@ -1557,11 +1844,15 @@ fn bounds_failure(violation: BoundsViolation, context: &OracleContext<'_>) -> Or
 }
 
 #[derive(Debug)]
-struct BoundsOracle;
+struct BoundsOracle {
+    evaluations: OracleEvaluation,
+}
 
 impl BoundsOracle {
     fn new() -> Self {
-        Self
+        Self {
+            evaluations: OracleEvaluation::default(),
+        }
     }
 }
 
@@ -1579,6 +1870,8 @@ impl Oracle for BoundsOracle {
     }
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        self.evaluations
+            .record(OracleEvaluationKind::BoundsStepsCheck);
         if context.steps > context.limits.max_steps {
             return Err(bounds_failure(
                 BoundsViolation::Steps {
@@ -1588,6 +1881,8 @@ impl Oracle for BoundsOracle {
                 context,
             ));
         }
+        self.evaluations
+            .record(OracleEvaluationKind::BoundsVirtualTimeCheck);
         if context.now.nanoseconds() > context.limits.max_virtual_time_ns {
             return Err(bounds_failure(
                 BoundsViolation::VirtualTime {
@@ -1597,6 +1892,8 @@ impl Oracle for BoundsOracle {
                 context,
             ));
         }
+        self.evaluations
+            .record(OracleEvaluationKind::BoundsPendingWakesCheck);
         if context.kernel.peak_pending > context.limits.max_pending_wakes {
             return Err(bounds_failure(
                 BoundsViolation::PendingWakes {
@@ -1606,6 +1903,8 @@ impl Oracle for BoundsOracle {
                 context,
             ));
         }
+        self.evaluations
+            .record(OracleEvaluationKind::BoundsTraceRecordsCheck);
         if context.trace.stored_records > context.trace_limits.max_records {
             return Err(bounds_failure(
                 BoundsViolation::TraceRecords {
@@ -1615,6 +1914,8 @@ impl Oracle for BoundsOracle {
                 context,
             ));
         }
+        self.evaluations
+            .record(OracleEvaluationKind::BoundsTraceBytesCheck);
         if context.trace.stored_bytes > context.trace_limits.max_bytes {
             return Err(bounds_failure(
                 BoundsViolation::TraceBytes {
@@ -1625,6 +1926,10 @@ impl Oracle for BoundsOracle {
             ));
         }
         Ok(())
+    }
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        self.evaluations.snapshot()
     }
 }
 
@@ -1665,6 +1970,26 @@ fn replay_failure(violation: ReplayViolation, context: &OracleContext<'_>) -> Or
         context.now,
         context.steps,
     )
+}
+
+fn replay_evaluation_kind(event: ReplayTraceEvent) -> OracleEvaluationKind {
+    match event {
+        ReplayTraceEvent::Lifecycle { .. } => OracleEvaluationKind::ReplayLifecycle,
+        ReplayTraceEvent::Limits { .. } => OracleEvaluationKind::ReplayLimits,
+        ReplayTraceEvent::CommandSent { .. } => OracleEvaluationKind::ReplayCommandSent,
+        ReplayTraceEvent::CommandOutcome { .. } => OracleEvaluationKind::ReplayCommandOutcome,
+        ReplayTraceEvent::DecodeRejected { .. } => OracleEvaluationKind::ReplayDecodeRejected,
+        ReplayTraceEvent::BatchAccepted { .. } => OracleEvaluationKind::ReplayBatchAccepted,
+        ReplayTraceEvent::FilterApplied { .. } => OracleEvaluationKind::ReplayFilterApplied,
+        ReplayTraceEvent::FrameEmitted { .. } => OracleEvaluationKind::ReplayFrameEmitted,
+        ReplayTraceEvent::Diagnostics { .. } => OracleEvaluationKind::ReplayDiagnostics,
+        ReplayTraceEvent::Export { .. } => OracleEvaluationKind::ReplayExport,
+        ReplayTraceEvent::Output { .. } => OracleEvaluationKind::ReplayOutput,
+        ReplayTraceEvent::Relocation { .. } => OracleEvaluationKind::ReplayRelocation,
+        ReplayTraceEvent::LoopRestarted { .. } => OracleEvaluationKind::ReplayLoopRestarted,
+        ReplayTraceEvent::FaultApplied { .. } => OracleEvaluationKind::ReplayFaultApplied,
+        ReplayTraceEvent::Finalized { .. } => OracleEvaluationKind::ReplayFinalized,
+    }
 }
 
 fn replay_transition_legal(from: ReplayLifecycleState, to: ReplayLifecycleState) -> bool {
@@ -1712,6 +2037,7 @@ fn replay_transition_legal(from: ReplayLifecycleState, to: ReplayLifecycleState)
 struct ReplayOracle {
     actors: BTreeMap<ActorId, ReplayActorState>,
     commands_sent: BTreeMap<(ActorId, u64), SimTime>,
+    evaluations: OracleEvaluation,
 }
 
 impl ReplayOracle {
@@ -1726,6 +2052,7 @@ impl ReplayOracle {
         event: ReplayTraceEvent,
         context: &OracleContext<'_>,
     ) -> Result<(), OracleFailure> {
+        self.evaluations.record(replay_evaluation_kind(event));
         let state = self.actors.entry(actor).or_default();
         if let Some(lifecycle) = state.lifecycle
             && matches!(
@@ -2186,6 +2513,7 @@ impl Oracle for ReplayOracle {
                 actor,
                 event: ReplayTraceEvent::CommandSent { sequence, .. },
             } => {
+                self.evaluations.record(OracleEvaluationKind::ReplayCommandSent);
                 self.commands_sent.insert((actor, sequence), record.time);
             }
             TraceEventKind::Replay { actor, event } => {
@@ -2198,6 +2526,10 @@ impl Oracle for ReplayOracle {
 
     fn finish(&mut self, _context: &OracleContext<'_>) -> Result<(), OracleFailure> {
         Ok(())
+    }
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        self.evaluations.snapshot()
     }
 }
 
@@ -2241,6 +2573,30 @@ struct AcquisitionOracle {
     saw_activity: bool,
     finalized: bool,
     shutdown: bool,
+    evaluations: OracleEvaluation,
+}
+
+fn acquisition_evaluation_kind(event: AcquisitionTraceEvent) -> OracleEvaluationKind {
+    match event {
+        AcquisitionTraceEvent::Camera { .. } => OracleEvaluationKind::AcquisitionCamera,
+        AcquisitionTraceEvent::Configuration { .. } => {
+            OracleEvaluationKind::AcquisitionConfiguration
+        }
+        AcquisitionTraceEvent::Recording { .. } => OracleEvaluationKind::AcquisitionRecording,
+        AcquisitionTraceEvent::StartRejected { .. } => {
+            OracleEvaluationKind::AcquisitionStartRejected
+        }
+        AcquisitionTraceEvent::Batch { .. } => OracleEvaluationKind::AcquisitionBatch,
+        AcquisitionTraceEvent::Piezo { .. } => OracleEvaluationKind::AcquisitionPiezo,
+        AcquisitionTraceEvent::Channel { .. } => OracleEvaluationKind::AcquisitionChannel,
+        AcquisitionTraceEvent::Preview { .. } => OracleEvaluationKind::AcquisitionPreview,
+        AcquisitionTraceEvent::Rerun { .. } => OracleEvaluationKind::AcquisitionRerun,
+        AcquisitionTraceEvent::HotPixel { .. } => OracleEvaluationKind::AcquisitionHotPixel,
+        AcquisitionTraceEvent::Bounds { .. } => OracleEvaluationKind::AcquisitionBounds,
+        AcquisitionTraceEvent::Fault { .. } => OracleEvaluationKind::AcquisitionFault,
+        AcquisitionTraceEvent::Finalize { .. } => OracleEvaluationKind::AcquisitionFinalize,
+        AcquisitionTraceEvent::Shutdown { .. } => OracleEvaluationKind::AcquisitionShutdown,
+    }
 }
 
 impl AcquisitionOracle {
@@ -2255,6 +2611,8 @@ impl AcquisitionOracle {
         record: &TraceRecord,
         context: &OracleContext<'_>,
     ) -> Result<(), OracleFailure> {
+        self.evaluations
+            .record(acquisition_evaluation_kind(event));
         self.saw_activity = true;
         if self.shutdown {
             return Err(acquisition_failure(
@@ -2684,6 +3042,8 @@ impl Oracle for AcquisitionOracle {
     }
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        self.evaluations
+            .record(OracleEvaluationKind::AcquisitionCompletionCheck);
         if self.saw_activity && !self.finalized {
             return Err(acquisition_failure(
                 AcquisitionViolation::MissingFinalization,
@@ -2698,6 +3058,10 @@ impl Oracle for AcquisitionOracle {
         }
         Ok(())
     }
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        self.evaluations.snapshot()
+    }
 }
 
 fn storage_failure(violation: StorageViolation, context: &OracleContext<'_>) -> OracleFailure {
@@ -2709,6 +3073,67 @@ fn storage_failure(violation: StorageViolation, context: &OracleContext<'_>) -> 
     )
 }
 
+const STORAGE_ARTIFACT_PHASES: [StorageTracePhase; 10] = [
+    StorageTracePhase::RawEvt3,
+    StorageTracePhase::McapRecording,
+    StorageTracePhase::DerivedMcap,
+    StorageTracePhase::NativeRrd,
+    StorageTracePhase::StagedRrd,
+    StorageTracePhase::ExportDirectory,
+    StorageTracePhase::PiezoSpool,
+    StorageTracePhase::Settings,
+    StorageTracePhase::ReplayIndex,
+    StorageTracePhase::ClipExport,
+];
+
+const STORAGE_REQUIRED_PHASES: [StorageTracePhase; 16] = [
+    StorageTracePhase::Prepare,
+    StorageTracePhase::RawEvt3,
+    StorageTracePhase::McapRecording,
+    StorageTracePhase::DerivedMcap,
+    StorageTracePhase::NativeRrd,
+    StorageTracePhase::StagedRrd,
+    StorageTracePhase::ExportDirectory,
+    StorageTracePhase::PiezoSpool,
+    StorageTracePhase::Settings,
+    StorageTracePhase::ReplayIndex,
+    StorageTracePhase::ClipExport,
+    StorageTracePhase::Quarantine,
+    StorageTracePhase::CrashRecovery,
+    StorageTracePhase::StorageFault,
+    StorageTracePhase::Accounting,
+    StorageTracePhase::Finalize,
+];
+
+fn storage_phase_outcome_valid(phase: StorageTracePhase, outcome: StorageTraceOutcome) -> bool {
+    match phase {
+        StorageTracePhase::RawEvt3
+        | StorageTracePhase::McapRecording
+        | StorageTracePhase::DerivedMcap
+        | StorageTracePhase::NativeRrd
+        | StorageTracePhase::StagedRrd
+        | StorageTracePhase::ExportDirectory
+        | StorageTracePhase::PiezoSpool
+        | StorageTracePhase::Settings
+        | StorageTracePhase::ReplayIndex
+        | StorageTracePhase::ClipExport => {
+            matches!(
+                outcome,
+                StorageTraceOutcome::Completed | StorageTraceOutcome::Recovered
+            )
+        }
+        StorageTracePhase::Quarantine => matches!(outcome, StorageTraceOutcome::Quarantined),
+        StorageTracePhase::Prepare
+        | StorageTracePhase::CrashRecovery
+        | StorageTracePhase::Accounting
+        | StorageTracePhase::Finalize => matches!(outcome, StorageTraceOutcome::Completed),
+        StorageTracePhase::StorageFault => matches!(
+            outcome,
+            StorageTraceOutcome::NotRequested | StorageTraceOutcome::Recovered
+        ),
+    }
+}
+
 #[derive(Debug, Default)]
 struct StorageOracle {
     saw_activity: bool,
@@ -2716,6 +3141,10 @@ struct StorageOracle {
     crash_seen: bool,
     fault_count: u64,
     finalized: bool,
+    phases: BTreeMap<StorageTracePhase, StorageTraceOutcome>,
+    artifact_phases: BTreeSet<StorageTracePhase>,
+    recovered_phases: BTreeSet<StorageTracePhase>,
+    evaluations: OracleEvaluation,
 }
 
 impl StorageOracle {
@@ -2747,17 +3176,44 @@ impl Oracle for StorageOracle {
             return Err(storage_failure(violation, context));
         }
         match event {
-            StorageTraceEvent::Phase { .. } => {}
+            StorageTraceEvent::Phase {
+                phase, outcome, ..
+            } => {
+                self.evaluations.record(OracleEvaluationKind::StoragePhase);
+                self.phases.insert(phase, outcome);
+                if STORAGE_ARTIFACT_PHASES.contains(&phase)
+                    && matches!(
+                        outcome,
+                        StorageTraceOutcome::Completed | StorageTraceOutcome::Recovered
+                    )
+                {
+                    self.artifact_phases.insert(phase);
+                    if outcome == StorageTraceOutcome::Recovered {
+                        self.recovered_phases.insert(phase);
+                    }
+                }
+            }
             StorageTraceEvent::Crash {
                 verified,
                 durable_artifacts,
                 ..
             } => {
+                self.evaluations.record(OracleEvaluationKind::StorageCrash);
                 if !verified || durable_artifacts == 0 {
                     return Err(storage_failure(
                         StorageViolation::CrashUnverified {
                             verified,
                             durable_artifacts,
+                        },
+                        context,
+                    ));
+                }
+                let expected = self.artifact_phases.len() as u64;
+                if durable_artifacts != expected {
+                    return Err(storage_failure(
+                        StorageViolation::CrashChannelMismatch {
+                            expected,
+                            actual: durable_artifacts,
                         },
                         context,
                     ));
@@ -2770,6 +3226,7 @@ impl Oracle for StorageOracle {
                 recovered,
                 durable_after,
             } => {
+                self.evaluations.record(OracleEvaluationKind::StorageFault);
                 if !injected || !recovered || !durable_after {
                     return Err(storage_failure(
                         StorageViolation::FaultNotVerified {
@@ -2794,6 +3251,7 @@ impl Oracle for StorageOracle {
                 node_limit,
                 history_dropped,
             } => {
+                self.evaluations.record(OracleEvaluationKind::StorageAccounting);
                 if total_file_bytes > capacity_bytes {
                     return Err(storage_failure(
                         StorageViolation::AccountCapacityExceeded {
@@ -2847,13 +3305,22 @@ impl Oracle for StorageOracle {
                         context,
                     ));
                 }
+                if open_handles != 0 {
+                    return Err(storage_failure(
+                        StorageViolation::AccountOpenHandles {
+                            handles: open_handles,
+                        },
+                        context,
+                    ));
+                }
                 self.accounting_seen = true;
             }
             StorageTraceEvent::Finalize {
+                artifacts,
                 faults_recovered,
                 verified,
-                ..
             } => {
+                self.evaluations.record(OracleEvaluationKind::StorageFinalize);
                 if self.finalized {
                     return Err(storage_failure(
                         StorageViolation::DuplicateFinalize,
@@ -2864,6 +3331,37 @@ impl Oracle for StorageOracle {
                 if !verified {
                     return Err(storage_failure(
                         StorageViolation::UnverifiedFinalize { verified },
+                        context,
+                    ));
+                }
+                for phase in STORAGE_REQUIRED_PHASES {
+                    let Some(outcome) = self.phases.get(&phase).copied() else {
+                        return Err(storage_failure(
+                            StorageViolation::MissingPhase { phase },
+                            context,
+                        ));
+                    };
+                    if !storage_phase_outcome_valid(phase, outcome) {
+                        return Err(storage_failure(
+                            StorageViolation::UnexpectedPhaseOutcome { phase, outcome },
+                            context,
+                        ));
+                    }
+                }
+                let fault_phase_recovered = self
+                    .phases
+                    .get(&StorageTracePhase::StorageFault)
+                    .is_some_and(|outcome| *outcome == StorageTraceOutcome::Recovered);
+                if fault_phase_recovered != (self.fault_count > 0) {
+                    return Err(storage_failure(
+                        StorageViolation::UnexpectedPhaseOutcome {
+                            phase: StorageTracePhase::StorageFault,
+                            outcome: self
+                                .phases
+                                .get(&StorageTracePhase::StorageFault)
+                                .copied()
+                                .unwrap_or(StorageTraceOutcome::NotRequested),
+                        },
                         context,
                     ));
                 }
@@ -2888,16 +3386,42 @@ impl Oracle for StorageOracle {
                         context,
                     ));
                 }
+                let recovered_channels = self.recovered_phases.len() as u64;
+                if self.fault_count > 0 && recovered_channels < self.fault_count {
+                    return Err(storage_failure(
+                        StorageViolation::FaultIsolation {
+                            faults: self.fault_count,
+                            recovered_channels,
+                        },
+                        context,
+                    ));
+                }
+                let expected_artifacts = self.artifact_phases.len() as u64;
+                if artifacts != expected_artifacts {
+                    return Err(storage_failure(
+                        StorageViolation::FinalizeChannelMismatch {
+                            expected: expected_artifacts,
+                            actual: artifacts,
+                        },
+                        context,
+                    ));
+                }
             }
         }
         Ok(())
     }
 
     fn finish(&mut self, context: &OracleContext<'_>) -> Result<(), OracleFailure> {
+        self.evaluations
+            .record(OracleEvaluationKind::StorageCompletionCheck);
         if self.saw_activity && !self.finalized {
             return Err(storage_failure(StorageViolation::MissingFinalize, context));
         }
         Ok(())
+    }
+
+    fn evaluations(&self) -> Vec<(&'static str, u64)> {
+        self.evaluations.snapshot()
     }
 }
 
@@ -3698,91 +4222,102 @@ mod tests {
             })
         );
 
+        let phase_event = |phase: StorageTracePhase, outcome: StorageTraceOutcome| {
+            StorageTraceEvent::Phase {
+                phase,
+                outcome,
+                bytes: 1,
+                entries: 1,
+            }
+        };
         let mut oracle = StorageOracle::new();
-        oracle
-            .observe(
-                &event(
-                    1,
-                    StorageTraceEvent::Phase {
-                        phase: StorageTracePhase::Prepare,
-                        outcome: StorageTraceOutcome::Completed,
-                        bytes: 1,
-                        entries: 1,
-                    },
-                ),
-                &context,
-            )
-            .unwrap();
-        oracle
-            .observe(
-                &event(
-                    2,
-                    StorageTraceEvent::Crash {
-                        discarded_handles: 0,
-                        discarded_files: 0,
-                        discarded_bytes: 0,
-                        truncated_files: 0,
-                        lost_volatile_bytes: 0,
-                        durable_artifacts: 1,
-                        verified: true,
-                    },
-                ),
-                &context,
-            )
-            .unwrap();
-        oracle
-            .observe(
-                &event(
-                    3,
-                    StorageTraceEvent::Fault {
-                        fault: StorageFault::NoSpace,
-                        injected: true,
-                        recovered: true,
-                        durable_after: true,
-                    },
-                ),
-                &context,
-            )
-            .unwrap();
-        oracle
-            .observe(
-                &event(
-                    4,
-                    StorageTraceEvent::Accounting {
-                        total_file_bytes: 1,
-                        durable_file_bytes: 1,
-                        peak_file_bytes: 1,
-                        capacity_bytes: 8,
-                        open_handles: 0,
-                        handle_limit: 8,
-                        nodes: 1,
-                        node_limit: 8,
-                        history_dropped: 0,
-                    },
-                ),
-                &context,
-            )
-            .unwrap();
-        oracle
-            .observe(
-                &event(
-                    5,
-                    StorageTraceEvent::Finalize {
-                        artifacts: 1,
-                        faults_recovered: 1,
-                        verified: true,
-                    },
-                ),
-                &context,
-            )
-            .unwrap();
+        let mut sequence = 1_u64;
+        for (phase, outcome) in [
+            (StorageTracePhase::Prepare, StorageTraceOutcome::Completed),
+            (StorageTracePhase::RawEvt3, StorageTraceOutcome::Completed),
+            (StorageTracePhase::McapRecording, StorageTraceOutcome::Completed),
+            (StorageTracePhase::DerivedMcap, StorageTraceOutcome::Recovered),
+            (StorageTracePhase::NativeRrd, StorageTraceOutcome::Completed),
+            (StorageTracePhase::StagedRrd, StorageTraceOutcome::Completed),
+            (
+                StorageTracePhase::ExportDirectory,
+                StorageTraceOutcome::Completed,
+            ),
+            (StorageTracePhase::PiezoSpool, StorageTraceOutcome::Completed),
+            (StorageTracePhase::Settings, StorageTraceOutcome::Completed),
+            (StorageTracePhase::ReplayIndex, StorageTraceOutcome::Completed),
+            (StorageTracePhase::ClipExport, StorageTraceOutcome::Completed),
+            (
+                StorageTracePhase::Quarantine,
+                StorageTraceOutcome::Quarantined,
+            ),
+            (
+                StorageTracePhase::CrashRecovery,
+                StorageTraceOutcome::Completed,
+            ),
+        ] {
+            oracle
+                .observe(&event(sequence, phase_event(phase, outcome)), &context)
+                .unwrap();
+            sequence = sequence.saturating_add(1);
+        }
+        for storage_event in [
+            StorageTraceEvent::Crash {
+                discarded_handles: 0,
+                discarded_files: 0,
+                discarded_bytes: 0,
+                truncated_files: 0,
+                lost_volatile_bytes: 0,
+                durable_artifacts: 10,
+                verified: true,
+            },
+            StorageTraceEvent::Fault {
+                fault: StorageFault::NoSpace,
+                injected: true,
+                recovered: true,
+                durable_after: true,
+            },
+            phase_event(
+                StorageTracePhase::StorageFault,
+                StorageTraceOutcome::Recovered,
+            ),
+            StorageTraceEvent::Accounting {
+                total_file_bytes: 1,
+                durable_file_bytes: 1,
+                peak_file_bytes: 1,
+                capacity_bytes: 8,
+                open_handles: 0,
+                handle_limit: 8,
+                nodes: 1,
+                node_limit: 8,
+                history_dropped: 0,
+            },
+            phase_event(
+                StorageTracePhase::Accounting,
+                StorageTraceOutcome::Completed,
+            ),
+            phase_event(
+                StorageTracePhase::Finalize,
+                StorageTraceOutcome::Completed,
+            ),
+            StorageTraceEvent::Finalize {
+                artifacts: 10,
+                faults_recovered: 1,
+                verified: true,
+            },
+        ] {
+            oracle
+                .observe(&event(sequence, storage_event), &context)
+                .unwrap();
+            sequence = sequence.saturating_add(1);
+        }
         oracle.finish(&context).unwrap();
         let duplicate = oracle
             .observe(
                 &event(
-                    6,
+                    sequence,
                     StorageTraceEvent::Finalize {
-                        artifacts: 1,
+                        artifacts: 10,
                         faults_recovered: 1,
                         verified: true,
                     },
@@ -3814,6 +4349,232 @@ mod tests {
         assert_eq!(
             missing_error.violation,
             OracleViolation::Storage(StorageViolation::MissingFinalize)
+        );
+    }
+
+    #[test]
+    fn storage_oracle_rejects_missing_phases_isolation_and_channel_count_mismatch() {
+        use super::{StorageOracle, StorageViolation};
+        use crate::plan::StorageFault;
+        use crate::trace::{StorageTraceEvent, StorageTraceOutcome, StorageTracePhase};
+        let metadata = metadata();
+        let limits = RunLimits {
+            max_steps: 100,
+            max_virtual_time_ns: 1_000_000,
+            max_pending_wakes: 10,
+        };
+        let trace_limits = TraceLimits {
+            max_records: 100,
+            max_bytes: 100_000,
+        };
+        let context = base_context(
+            &metadata,
+            &limits,
+            &trace_limits,
+            SimulationStatus::Completed,
+        );
+        let actor = ActorId::new(701);
+        let storage_record = |sequence: u64, event: StorageTraceEvent| TraceRecord {
+            sequence,
+            time: SimTime::from_nanoseconds(sequence),
+            event: TraceEventKind::Storage { actor, event },
+        };
+        let phase = |phase: StorageTracePhase, outcome: StorageTraceOutcome| {
+            StorageTraceEvent::Phase {
+                phase,
+                outcome,
+                bytes: 1,
+                entries: 1,
+            }
+        };
+        let accounting = StorageTraceEvent::Accounting {
+            total_file_bytes: 1,
+            durable_file_bytes: 1,
+            peak_file_bytes: 1,
+            capacity_bytes: 8,
+            open_handles: 0,
+            handle_limit: 8,
+            nodes: 1,
+            node_limit: 8,
+            history_dropped: 0,
+        };
+        let crash = |durable_artifacts: u64| StorageTraceEvent::Crash {
+            discarded_handles: 0,
+            discarded_files: 0,
+            discarded_bytes: 0,
+            truncated_files: 0,
+            lost_volatile_bytes: 0,
+            durable_artifacts,
+            verified: true,
+        };
+        let base_phases = || {
+            let mut events = vec![phase(
+                StorageTracePhase::Prepare,
+                StorageTraceOutcome::Completed,
+            )];
+            for artifact in [
+                StorageTracePhase::RawEvt3,
+                StorageTracePhase::McapRecording,
+                StorageTracePhase::DerivedMcap,
+                StorageTracePhase::NativeRrd,
+                StorageTracePhase::StagedRrd,
+                StorageTracePhase::ExportDirectory,
+                StorageTracePhase::PiezoSpool,
+                StorageTracePhase::Settings,
+                StorageTracePhase::ReplayIndex,
+                StorageTracePhase::ClipExport,
+            ] {
+                events.push(phase(artifact, StorageTraceOutcome::Completed));
+            }
+            events.push(phase(
+                StorageTracePhase::Quarantine,
+                StorageTraceOutcome::Quarantined,
+            ));
+            events.push(phase(
+                StorageTracePhase::CrashRecovery,
+                StorageTraceOutcome::Completed,
+            ));
+            events
+        };
+        let observe_all = |events: Vec<StorageTraceEvent>| -> Result<(), OracleFailure> {
+            let mut oracle = StorageOracle::new();
+            for (index, event) in events.into_iter().enumerate() {
+                oracle.observe(&storage_record(index as u64 + 1, event), &context)?;
+            }
+            oracle.finish(&context)
+        };
+        let open_handles = StorageOracle::new()
+            .observe(
+                &storage_record(
+                    1,
+                    StorageTraceEvent::Accounting {
+                        total_file_bytes: 1,
+                        durable_file_bytes: 1,
+                        peak_file_bytes: 1,
+                        capacity_bytes: 8,
+                        open_handles: 2,
+                        handle_limit: 8,
+                        nodes: 1,
+                        node_limit: 8,
+                        history_dropped: 0,
+                    },
+                ),
+                &context,
+            )
+            .unwrap_err();
+        assert_eq!(
+            open_handles.violation,
+            OracleViolation::Storage(StorageViolation::AccountOpenHandles { handles: 2 })
+        );
+
+        let mut crash_events = base_phases();
+        crash_events.push(crash(9));
+        let crash_error = observe_all(crash_events).unwrap_err();
+        assert_eq!(
+            crash_error.violation,
+            OracleViolation::Storage(StorageViolation::CrashChannelMismatch {
+                expected: 10,
+                actual: 9
+            })
+        );
+
+        let mut missing_events = base_phases();
+        missing_events.remove(0);
+        missing_events.extend([
+            crash(10),
+            accounting,
+            phase(
+                StorageTracePhase::StorageFault,
+                StorageTraceOutcome::NotRequested,
+            ),
+            phase(
+                StorageTracePhase::Accounting,
+                StorageTraceOutcome::Completed,
+            ),
+            phase(
+                StorageTracePhase::Finalize,
+                StorageTraceOutcome::Completed,
+            ),
+            StorageTraceEvent::Finalize {
+                artifacts: 10,
+                faults_recovered: 0,
+                verified: true,
+            },
+        ]);
+        let missing_error = observe_all(missing_events).unwrap_err();
+        assert_eq!(
+            missing_error.violation,
+            OracleViolation::Storage(StorageViolation::MissingPhase {
+                phase: StorageTracePhase::Prepare
+            })
+        );
+
+        let mut isolation_events = base_phases();
+        isolation_events.extend([
+            crash(10),
+            StorageTraceEvent::Fault {
+                fault: StorageFault::NoSpace,
+                injected: true,
+                recovered: true,
+                durable_after: true,
+            },
+            phase(
+                StorageTracePhase::StorageFault,
+                StorageTraceOutcome::Recovered,
+            ),
+            accounting,
+            phase(
+                StorageTracePhase::Accounting,
+                StorageTraceOutcome::Completed,
+            ),
+            phase(
+                StorageTracePhase::Finalize,
+                StorageTraceOutcome::Completed,
+            ),
+            StorageTraceEvent::Finalize {
+                artifacts: 10,
+                faults_recovered: 1,
+                verified: true,
+            },
+        ]);
+        let isolation_error = observe_all(isolation_events).unwrap_err();
+        assert_eq!(
+            isolation_error.violation,
+            OracleViolation::Storage(StorageViolation::FaultIsolation {
+                faults: 1,
+                recovered_channels: 0
+            })
+        );
+
+        let mut finalize_events = base_phases();
+        finalize_events.extend([
+            crash(10),
+            accounting,
+            phase(
+                StorageTracePhase::StorageFault,
+                StorageTraceOutcome::NotRequested,
+            ),
+            phase(
+                StorageTracePhase::Accounting,
+                StorageTraceOutcome::Completed,
+            ),
+            phase(
+                StorageTracePhase::Finalize,
+                StorageTraceOutcome::Completed,
+            ),
+            StorageTraceEvent::Finalize {
+                artifacts: 9,
+                faults_recovered: 0,
+                verified: true,
+            },
+        ]);
+        let finalize_error = observe_all(finalize_events).unwrap_err();
+        assert_eq!(
+            finalize_error.violation,
+            OracleViolation::Storage(StorageViolation::FinalizeChannelMismatch {
+                expected: 10,
+                actual: 9
+            })
         );
     }
 
