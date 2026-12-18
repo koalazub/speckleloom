@@ -271,10 +271,7 @@ mod tests {
             Some(PlaybackShortcut::SpeedUp)
         );
         assert_eq!(playback_shortcut_from_key(&text("z")), None);
-        assert_eq!(
-            playback_shortcut_from_key(&key(Key::Left, Mods::CMD)),
-            None
-        );
+        assert_eq!(playback_shortcut_from_key(&key(Key::Left, Mods::CMD)), None);
     }
 
     #[test]
@@ -292,7 +289,10 @@ mod tests {
             }
         }
         if shell.palette.query != "split" {
-            return Err(format!("unexpected palette query {:?}", shell.palette.query));
+            return Err(format!(
+                "unexpected palette query {:?}",
+                shell.palette.query
+            ));
         }
         if shell.palette_entries().len() != 1 {
             return Err("split query should match exactly one entry".into());
@@ -408,7 +408,11 @@ mod tests {
         if shell.handle_key_event(&text("/")) {
             return Err("rename field must keep slash typing".into());
         }
-        if shell.palette.open || !shell.rename.is_editing(RecordingRenameTarget::NextRecording) {
+        if shell.palette.open
+            || !shell
+                .rename
+                .is_editing(RecordingRenameTarget::NextRecording)
+        {
             return Err("rename field routing was disturbed".into());
         }
         let mut replay = replay_shell();

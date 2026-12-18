@@ -8,11 +8,12 @@ pub mod backend_paths;
 pub mod camera_discovery;
 pub mod capture_protocol;
 pub mod command_state;
-#[path = "rune_compat/display_capabilities.rs"]
-pub(crate) mod display_capabilities;
+pub mod display_capabilities;
 pub mod hardware_requirements;
 pub mod mcp_server;
 pub mod native_event_job;
+pub(crate) mod native_termination;
+pub(crate) mod native_usb;
 pub mod needle_model;
 pub mod output_folder;
 pub mod piezo_graph;

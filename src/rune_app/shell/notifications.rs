@@ -483,10 +483,7 @@ impl HardwareSnapshot {
                 "Wavegen setup: {}",
                 instrument_setup_token(&self.wavegen_setup)
             ),
-            format!(
-                "Scope setup: {}",
-                scope_setup_token(&self.scope_setup)
-            ),
+            format!("Scope setup: {}", scope_setup_token(&self.scope_setup)),
             format!(
                 "Wavegen display: {}",
                 bench_display_token(&self.wavegen_display)
@@ -659,9 +656,7 @@ pub fn concise_instrument_message(instrument: &str, raw: &str) -> String {
             )
         }
     } else if trimmed.is_empty() {
-        format!(
-            "{subject} setup failed. Check the instrument connection, then choose Recheck USB."
-        )
+        format!("{subject} setup failed. Check the instrument connection, then choose Recheck USB.")
     } else {
         let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut chars = normalized.chars();
@@ -993,7 +988,9 @@ fn bounded_droplet_text(text: &str) -> String {
 fn instrument_display_detail(name: &str, state: &InstrumentDisplayState) -> Option<String> {
     match state {
         InstrumentDisplayState::Unknown => None,
-        InstrumentDisplayState::Unreachable => Some(concise_instrument_message(name, "not found on USB")),
+        InstrumentDisplayState::Unreachable => {
+            Some(concise_instrument_message(name, "not found on USB"))
+        }
         InstrumentDisplayState::Failed { message } if !starting_message(message) => {
             Some(concise_instrument_message(name, message))
         }
@@ -1056,16 +1053,12 @@ fn evk4_preview_status(ctx: &ApparatusContext<'_>) -> ApparatusStatus {
             details.push("Preview paused. Click to resume live events.".to_owned());
             (ApparatusHealth::Ready, "Paused", None)
         }
-        CameraConnectionState::Connected => (
-            ApparatusHealth::Active,
-            evk4_state_label(connection),
-            None,
-        ),
-        CameraConnectionState::Connecting | CameraConnectionState::Disconnecting => (
-            ApparatusHealth::Pending,
-            evk4_state_label(connection),
-            None,
-        ),
+        CameraConnectionState::Connected => {
+            (ApparatusHealth::Active, evk4_state_label(connection), None)
+        }
+        CameraConnectionState::Connecting | CameraConnectionState::Disconnecting => {
+            (ApparatusHealth::Pending, evk4_state_label(connection), None)
+        }
         CameraConnectionState::Failed => (
             ApparatusHealth::Error,
             evk4_state_label(connection),
@@ -1087,9 +1080,7 @@ fn evk4_preview_status(ctx: &ApparatusContext<'_>) -> ApparatusStatus {
                 "Unsupported camera",
                 Some(bounded_droplet_text(ctx.camera_detail)),
             ),
-            CameraHardwareState::Searching => {
-                (ApparatusHealth::Pending, "Checking camera…", None)
-            }
+            CameraHardwareState::Searching => (ApparatusHealth::Pending, "Checking camera…", None),
             CameraHardwareState::Detected => (ApparatusHealth::Ready, "Camera detected", None),
             CameraHardwareState::NotFound | CameraHardwareState::Unknown => {
                 (ApparatusHealth::Unknown, "Stopped", None)
@@ -1445,9 +1436,7 @@ mod tests {
         let Some(failed) = bench_instrument_alert(&hardware) else {
             return Err("failed bench error was not produced".into());
         };
-        if failed.tone != AlertTone::Danger
-            || failed.title != "Bench instruments need attention"
-        {
+        if failed.tone != AlertTone::Danger || failed.title != "Bench instruments need attention" {
             return Err(format!("unexpected failed bench alert {failed:?}"));
         }
         Ok(())

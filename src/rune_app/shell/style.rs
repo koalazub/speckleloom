@@ -246,8 +246,7 @@ pub fn mono_text(ui: Ui, content: impl Into<String>, color: Color) -> El {
 }
 
 pub fn divider(ui: Ui) -> El {
-    el()
-        .w_full()
+    el().w_full()
         .h(ui.px(HAIRLINE_REM))
         .fill(ui.border_color())
         .shrink()
@@ -272,11 +271,9 @@ pub fn tone_colors(ui: Ui, tone: ButtonTone, enabled: bool) -> (Color, Color, Co
     }
     match tone {
         ButtonTone::Primary => (ui.accent_color(), ui.on_accent_color(), ui.accent_color()),
-        ButtonTone::Secondary => (
-            ui.inset_color(),
-            ui.text_color(),
-            ui.control_border_color(),
-        ),
+        ButtonTone::Secondary | ButtonTone::Ghost => {
+            (ui.inset_color(), ui.text_color(), ui.control_border_color())
+        }
         ButtonTone::Danger => (ui.danger_color(), ui.on_danger_color(), ui.danger_color()),
     }
 }
@@ -319,7 +316,9 @@ fn styled_control(
         element = element.checked(selected).a11y_selected(selected);
     }
     if enabled {
-        element = element.cursor(Cursor::Pointer).hover(ui.accent_color().alpha(0.12));
+        element = element
+            .cursor(Cursor::Pointer)
+            .hover(ui.accent_color().alpha(0.12));
     }
     element
 }
@@ -332,15 +331,7 @@ pub fn button(
     enabled: bool,
     on_press: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
-    let element = styled_control(
-        ui,
-        key,
-        label.into(),
-        "button",
-        tone,
-        enabled,
-        None,
-    );
+    let element = styled_control(ui, key, label.into(), "button", tone, enabled, None);
     if enabled {
         element.on_press(move |state: &mut AppState, tx: &mut Tx| on_press(state, tx))
     } else {
@@ -383,8 +374,16 @@ pub fn radio_button(
     } else {
         ButtonTone::Secondary
     };
-    let element = styled_control(ui, key, label.into(), "radio", tone, enabled, Some(selected))
-        .description(description);
+    let element = styled_control(
+        ui,
+        key,
+        label.into(),
+        "radio",
+        tone,
+        enabled,
+        Some(selected),
+    )
+    .description(description);
     if enabled {
         element.on_press(move |state: &mut AppState, tx: &mut Tx| on_press(state, tx))
     } else {
@@ -472,8 +471,7 @@ pub fn toggle_switch(
         track.justify_start()
     };
     track = track.child(
-        el()
-            .w(ui.px(SWITCH_KNOB_SIZE_REM))
+        el().w(ui.px(SWITCH_KNOB_SIZE_REM))
             .h(ui.px(SWITCH_KNOB_SIZE_REM))
             .radius(ui.px(SWITCH_KNOB_SIZE_REM * 0.5))
             .fill(ui.color(ui.p.switch_knob)),
@@ -527,8 +525,7 @@ pub fn contained_scroll(key: impl Into<String>) -> El {
 
 pub fn chip(ui: Ui, key: &'static str, label: impl Into<String>, color: Color) -> El {
     let label = label.into();
-    el()
-        .key(key)
+    el().key(key)
         .role("status")
         .label(label.clone())
         .px(ui.px(SPACE_SM_REM))
@@ -603,5 +600,3 @@ pub fn status_droplet(
     }
     element
 }
-
-

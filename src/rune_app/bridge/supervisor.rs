@@ -6,10 +6,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use capture_protocol_core::configuration::{ConfigurationState, Evk4DeviceCapabilities};
 use capture_protocol_core::wire;
 use capture_protocol_core::{
-    CommandKind, CommonMessage, DeviceStatus, Diagnostics, FrameData, ProtocolError, Source,
-    decode_size_prefixed_ext,
+    CommandKind, CommonMessage, DeviceStatus, Diagnostics, FrameData, HotPixelBaselineReport,
+    ProtocolError, Source, decode_size_prefixed_ext,
 };
 use supervisor_core::FrameDecoder;
 
@@ -17,9 +18,11 @@ use super::command::encode_simple_command;
 use super::error::SupervisorError;
 use super::replay::{
     ReplayClipProgress, ReplayOutcome, ReplaySupervisorEvent, ReplaySupervisorEventKind,
-    decode_replay_progress, decode_replay_ready_generation, decode_replay_result,
 };
 use super::wake::{WakeNotify, lock_unpoisoned, wait_timeout_unpoisoned, wait_unpoisoned};
+use crate::replay_analysis::{
+    ReplayAnalysisOutcome, ReplayAnalysisProgressEvent, ReplayAnalysisReady, ReplayAnalysisResult,
+};
 
 pub const MAX_STDERR_BYTES: usize = 4096;
 pub const MAX_SESSION_ERRORS: usize = 64;
@@ -92,7 +95,7 @@ pub struct PreviewFrameHandle {
     pub height: u32,
     pub positive_count: u64,
     pub negative_count: u64,
-    pub pixels: Arc<Vec<u8>>,
+    pub pixels: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,8 +116,12 @@ pub struct SupervisorSnapshot {
     pub configuration_revision: u64,
     pub latest_frame: Option<Arc<PreviewFrameHandle>>,
     pub replay_ready_generation: Option<u64>,
+    pub replay_ready: Option<ReplayAnalysisReady>,
     pub replay_events_dropped: u64,
     pub piezo_available: bool,
+    pub configuration_state: Option<Box<ConfigurationState>>,
+    pub device_capabilities: Option<Box<Evk4DeviceCapabilities>>,
+    pub hot_pixel_report: Option<HotPixelBaselineReport>,
 }
 
 impl Default for SupervisorSnapshot {
@@ -136,8 +143,12 @@ impl Default for SupervisorSnapshot {
             configuration_revision: 0,
             latest_frame: None,
             replay_ready_generation: None,
+            replay_ready: None,
             replay_events_dropped: 0,
             piezo_available: false,
+            configuration_state: None,
+            device_capabilities: None,
+            hot_pixel_report: None,
         }
     }
 }
@@ -269,10 +280,11 @@ pub enum SupervisorMessage {
         elapsed_seconds: f64,
         error: Option<String>,
     },
-    DeviceCapabilities,
-    ConfigurationState,
+    DeviceCapabilities(Box<Evk4DeviceCapabilities>),
+    ConfigurationState(Box<ConfigurationState>),
     Command,
     Piezo,
+    HotPixelReport(HotPixelBaselineReport),
     ReplayReady {
         generation: u64,
     },
@@ -287,6 +299,22 @@ pub enum SupervisorMessage {
         outcome: ReplayOutcome,
         message: String,
     },
+    ReplayReadySnapshot {
+        ready: ReplayAnalysisReady,
+    },
+    ReplayProgressSnapshot {
+        event: ReplayAnalysisProgressEvent,
+    },
+    ReplayResultSnapshot {
+        result: ReplayAnalysisResult,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReplayFrontendEvent {
+    Ready(ReplayAnalysisReady),
+    Progress(ReplayAnalysisProgressEvent),
+    Result(ReplayAnalysisResult),
 }
 
 impl From<CommonMessage> for SupervisorMessage {
@@ -314,8 +342,10 @@ impl From<CommonMessage> for SupervisorMessage {
                 elapsed_seconds,
                 error,
             },
-            CommonMessage::DeviceCapabilities(_) => Self::DeviceCapabilities,
-            CommonMessage::ConfigurationState(_) => Self::ConfigurationState,
+            CommonMessage::DeviceCapabilities(capabilities) => {
+                Self::DeviceCapabilities(Box::new(capabilities))
+            }
+            CommonMessage::ConfigurationState(state) => Self::ConfigurationState(state),
             CommonMessage::Command(_) => Self::Command,
             CommonMessage::Piezo(_) => Self::Piezo,
         }
@@ -330,36 +360,34 @@ fn decode_supervisor_packet(
         packet,
         last_sequence,
         |payload_type, envelope| match payload_type {
+            wire::Payload::HotPixelBaselineReport => {
+                let report = capture_protocol_core::decode_hot_pixel_baseline_report(packet)?;
+                Ok(SupervisorMessage::HotPixelReport(report))
+            }
             wire::Payload::ReplayAnalysisReady => {
-                let generation = decode_replay_ready_generation(envelope)?;
-                Ok(SupervisorMessage::ReplayReady { generation })
+                let ready = crate::replay_analysis_wire::decode_ready_envelope(envelope).map_err(
+                    |message| ProtocolError::Extension {
+                        payload_type,
+                        message,
+                    },
+                )?;
+                Ok(SupervisorMessage::ReplayReadySnapshot { ready })
             }
             wire::Payload::ReplayAnalysisProgressEvent => {
-                let value = envelope
-                    .payload_as_replay_analysis_progress_event()
-                    .ok_or(ProtocolError::UnknownUnion)?;
-                let generation = value.generation();
-                let request_id = value.request_id();
-                let progress = decode_replay_progress(envelope)?;
-                Ok(SupervisorMessage::ReplayProgress {
-                    generation,
-                    request_id,
-                    progress,
-                })
+                let event = crate::replay_analysis_wire::decode_progress_envelope(envelope)
+                    .map_err(|message| ProtocolError::Extension {
+                        payload_type,
+                        message,
+                    })?;
+                Ok(SupervisorMessage::ReplayProgressSnapshot { event })
             }
             wire::Payload::ReplayAnalysisResult => {
-                let value = envelope
-                    .payload_as_replay_analysis_result()
-                    .ok_or(ProtocolError::UnknownUnion)?;
-                let generation = value.generation();
-                let request_id = value.request_id();
-                let (outcome, message) = decode_replay_result(envelope)?;
-                Ok(SupervisorMessage::ReplayResult {
-                    generation,
-                    request_id,
-                    outcome,
-                    message,
-                })
+                let result = crate::replay_analysis_wire::decode_result_envelope(envelope)
+                    .map_err(|message| ProtocolError::Extension {
+                        payload_type,
+                        message,
+                    })?;
+                Ok(SupervisorMessage::ReplayResultSnapshot { result })
             }
             other => Err(ProtocolError::UnsupportedPayload(other)),
         },
@@ -424,6 +452,7 @@ struct SupervisorState {
     terminal_failure_generation: Option<u64>,
     replay_events: VecDeque<ReplaySupervisorEvent>,
     replay_events_dropped: u64,
+    replay_frontend_events: VecDeque<ReplayFrontendEvent>,
     stop_requested: bool,
     stop_message: Option<String>,
     fault: Option<Arc<SupervisorError>>,
@@ -451,6 +480,7 @@ impl SupervisorShared {
                 terminal_failure_generation: None,
                 replay_events: VecDeque::new(),
                 replay_events_dropped: 0,
+                replay_frontend_events: VecDeque::new(),
                 stop_requested: false,
                 stop_message: None,
                 fault: None,
@@ -687,7 +717,7 @@ impl SupervisorShared {
                         height: frame.height,
                         positive_count,
                         negative_count,
-                        pixels: Arc::new(frame.pixels),
+                        pixels: Arc::from(frame.pixels),
                     };
                     let snapshot = Arc::make_mut(&mut state.snapshot);
                     snapshot.latest_frame = Some(Arc::new(handle));
@@ -750,18 +780,18 @@ impl SupervisorShared {
                     state.revision = state.revision.wrapping_add(1).max(1);
                     snapshot_changed = true;
                 }
-                SupervisorMessage::DeviceCapabilities => {
-                    if !state.snapshot.device_capabilities_present {
-                        let snapshot = Arc::make_mut(&mut state.snapshot);
-                        snapshot.device_capabilities_present = true;
-                        state.revision = state.revision.wrapping_add(1).max(1);
-                        snapshot_changed = true;
-                    }
+                SupervisorMessage::DeviceCapabilities(capabilities) => {
+                    let snapshot = Arc::make_mut(&mut state.snapshot);
+                    snapshot.device_capabilities_present = true;
+                    snapshot.device_capabilities = Some(capabilities);
+                    state.revision = state.revision.wrapping_add(1).max(1);
+                    snapshot_changed = true;
                 }
-                SupervisorMessage::ConfigurationState => {
+                SupervisorMessage::ConfigurationState(configuration) => {
                     let snapshot = Arc::make_mut(&mut state.snapshot);
                     snapshot.configuration_revision =
                         snapshot.configuration_revision.wrapping_add(1).max(1);
+                    snapshot.configuration_state = Some(configuration);
                     state.revision = state.revision.wrapping_add(1).max(1);
                     snapshot_changed = true;
                 }
@@ -774,6 +804,12 @@ impl SupervisorShared {
                         snapshot_changed = true;
                     }
                 }
+                SupervisorMessage::HotPixelReport(report) => {
+                    let snapshot = Arc::make_mut(&mut state.snapshot);
+                    snapshot.hot_pixel_report = Some(report);
+                    state.revision = state.revision.wrapping_add(1).max(1);
+                    snapshot_changed = true;
+                }
                 SupervisorMessage::ReplayReady { generation } => {
                     if generation != 0 && state.snapshot.replay_ready_generation != Some(generation)
                     {
@@ -782,6 +818,49 @@ impl SupervisorShared {
                         state.revision = state.revision.wrapping_add(1).max(1);
                         snapshot_changed = true;
                     }
+                }
+                SupervisorMessage::ReplayReadySnapshot { ready } => {
+                    let generation = ready.generation.0;
+                    let snapshot = Arc::make_mut(&mut state.snapshot);
+                    snapshot.replay_ready_generation = Some(generation);
+                    snapshot.replay_ready = Some(ready.clone());
+                    state.revision = state.revision.wrapping_add(1).max(1);
+                    snapshot_changed = true;
+                    push_frontend_event_locked(&mut state, ReplayFrontendEvent::Ready(ready));
+                    replay_pushed = true;
+                }
+                SupervisorMessage::ReplayProgressSnapshot { event } => {
+                    let generation = event.generation.0;
+                    let request_id = event.request_id.0;
+                    let progress = ReplayClipProgress {
+                        input_events: event.progress.input_events,
+                        input_triggers: event.progress.input_triggers,
+                        selected_events: event.progress.selected_events,
+                        selected_triggers: event.progress.selected_triggers,
+                        decoded_sensor_bytes: event.progress.decoded_sensor_bytes,
+                        output_payload_bytes: event.progress.output_payload_bytes,
+                    };
+                    let partial = ReplaySupervisorEvent {
+                        generation,
+                        request_id,
+                        kind: ReplaySupervisorEventKind::Progress(progress),
+                    };
+                    push_replay_event_locked(&mut state, partial);
+                    push_frontend_event_locked(&mut state, ReplayFrontendEvent::Progress(event));
+                    replay_pushed = true;
+                }
+                SupervisorMessage::ReplayResultSnapshot { result } => {
+                    let generation = result.generation.0;
+                    let request_id = result.request_id.0;
+                    let (outcome, message) = partial_result(&result.outcome);
+                    let partial = ReplaySupervisorEvent {
+                        generation,
+                        request_id,
+                        kind: ReplaySupervisorEventKind::Result { outcome, message },
+                    };
+                    push_replay_event_locked(&mut state, partial);
+                    push_frontend_event_locked(&mut state, ReplayFrontendEvent::Result(result));
+                    replay_pushed = true;
                 }
                 SupervisorMessage::ReplayProgress {
                     generation,
@@ -822,6 +901,36 @@ impl SupervisorShared {
         let mut state = lock_unpoisoned(&self.state);
         state.replay_events.drain(..).collect()
     }
+
+    fn take_replay_frontend_events(&self) -> Vec<ReplayFrontendEvent> {
+        let mut state = lock_unpoisoned(&self.state);
+        state.replay_frontend_events.drain(..).collect()
+    }
+}
+
+fn partial_result(outcome: &ReplayAnalysisOutcome) -> (ReplayOutcome, String) {
+    match outcome {
+        ReplayAnalysisOutcome::Applied { .. } => (ReplayOutcome::Applied, String::new()),
+        ReplayAnalysisOutcome::Rejected(message) => (ReplayOutcome::Rejected, message.clone()),
+        ReplayAnalysisOutcome::Exported(_) => (ReplayOutcome::Exported, String::new()),
+        ReplayAnalysisOutcome::ExportFailed(message) => {
+            (ReplayOutcome::ExportFailed, message.clone())
+        }
+        ReplayAnalysisOutcome::ExportCancelled(message) => {
+            (ReplayOutcome::ExportCancelled, message.clone())
+        }
+    }
+}
+
+fn push_frontend_event_locked(state: &mut SupervisorState, event: ReplayFrontendEvent) {
+    if state.replay_frontend_events.len() >= MAX_REPLAY_EVENTS {
+        state.replay_frontend_events.pop_front();
+        state.replay_events_dropped = state.replay_events_dropped.saturating_add(1);
+        let dropped = state.replay_events_dropped;
+        let snapshot = Arc::make_mut(&mut state.snapshot);
+        snapshot.replay_events_dropped = dropped;
+    }
+    state.replay_frontend_events.push_back(event);
 }
 
 fn push_bounded(target: &mut String, value: &str, limit: usize) -> bool {
@@ -1606,6 +1715,13 @@ impl SupervisorController {
     pub fn take_replay_events(&mut self) -> Vec<ReplaySupervisorEvent> {
         match self.shared() {
             Some(shared) => shared.take_replay_events(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn take_replay_frontend_events(&mut self) -> Vec<ReplayFrontendEvent> {
+        match self.shared() {
+            Some(shared) => shared.take_replay_frontend_events(),
             None => Vec::new(),
         }
     }

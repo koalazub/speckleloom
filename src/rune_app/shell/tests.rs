@@ -5,7 +5,7 @@ use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use crate::rune_app::shell::{
     CaptureSource, CaptureSourceMode, CentrePaneKind, CentreView, CommandStateSnapshot,
     NotificationFeed, PreviewState, RecordingPhase, RerunPhase, SessionPhase, SessionSnapshot,
-    ShellState, ShellSnapshot, view,
+    ShellSnapshot, ShellState, view,
 };
 use crate::rune_app::state::AppState;
 
@@ -236,7 +236,8 @@ fn centre_panes_embed_preview_piezo_needle_timeline_and_replay_views() -> Result
         return Err("single needle view mounted the wrong panes".into());
     }
     let mut app = AppState::default();
-    app.shell.open_recording_file(PathBuf::from("/captures/trial.mcap"));
+    app.shell
+        .open_recording_file(PathBuf::from("/captures/trial.mcap"));
     let rt = mount(app, 1280.0, 900.0);
     for key in [
         "replay-analysis-root",
@@ -277,7 +278,9 @@ fn alerts_overlay_does_not_shift_toolbar_layout() -> Result<(), String> {
         || (before_w - after_w).abs() > 0.01
         || (before_h - after_h).abs() > 0.01
     {
-        return Err(format!("alert shifted toolbar from {before:?} to {after:?}"));
+        return Err(format!(
+            "alert shifted toolbar from {before:?} to {after:?}"
+        ));
     }
     if !has_key(&alert_rt, "alerts-tray") || !has_key(&alert_rt, "alert-settings") {
         return Err("alert overlay did not render".into());
@@ -342,13 +345,17 @@ fn left_rail_tabs_switch_source_setup_and_bench_panes() -> Result<(), String> {
         return Err("default source tab mounted the wrong panes".into());
     }
     let mut setup = AppState::default();
-    setup.shell.select_left_tab(crate::rune_app::shell::LeftRailTab::Setup);
+    setup
+        .shell
+        .select_left_tab(crate::rune_app::shell::LeftRailTab::Setup);
     let rt = mount(setup, 1280.0, 900.0);
     if !has_key(&rt, "setup-pane") || !has_key(&rt, "camera-controls") {
         return Err("setup tab did not mount setup pane".into());
     }
     let mut bench = AppState::default();
-    bench.shell.select_left_tab(crate::rune_app::shell::LeftRailTab::Bench);
+    bench
+        .shell
+        .select_left_tab(crate::rune_app::shell::LeftRailTab::Bench);
     let rt = mount(bench, 1280.0, 900.0);
     if !has_key(&rt, "bench-piezo-pane")
         || !has_key(&rt, "reconnect-piezo")
@@ -444,10 +451,7 @@ fn shell_state_bridge_helpers_cover_pending_launch_and_preview() -> Result<(), S
     ) {
         return Err("pause did not push SetPreviewPaused".into());
     }
-    if !matches!(
-        app.shell.source_mode,
-        CaptureSourceMode::Live { .. }
-    ) {
+    if !matches!(app.shell.source_mode, CaptureSourceMode::Live { .. }) {
         return Err("running camera session should be in live mode".into());
     }
     Ok(())

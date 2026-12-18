@@ -7,17 +7,22 @@ use app_service_core::{
 use capture_protocol_core::recording_context::RecordingContext;
 use rune::{KeyEvent, Tx, Waker};
 
-use crate::rune_app::bridge::{
-    AutoConnectFailureClass, BridgeError, CameraCandidate, CameraSelector, DEFAULT_PREVIEW_FPS,
-    LinkStatus, NativeEventJobKind, NativeEventJobSnapshot, ReplayAnalysisOperation,
-    ReplayPlaybackOptions, ReplayProgressRecord, ReplayRequestId, ReplayResultRecord,
-    RerunLinkTarget, ServiceBridge, ShutdownAction, ShutdownIntent, ShutdownOutcome,
-    ShutdownSnapshot, SourceLaunchRequest, SupervisorSnapshot, VoiceListenerSnapshot,
-};
 use crate::rune_app::{
-    device_controls::DeviceControlsState, plots::PlotsState, preview::PreviewState,
-    recording_context::RecordingContextState, replay::ReplayState, settings::SettingsState,
-    shell::ShellState, windows::WindowsState,
+    bridge::{
+        AutoConnectFailureClass, BridgeError, CameraCandidate, CameraSelector, DEFAULT_PREVIEW_FPS,
+        LinkStatus, NativeEventJobKind, NativeEventJobSnapshot, ReplayAnalysisOperation,
+        ReplayPlaybackOptions, ReplayProgressRecord, ReplayRequestId, ReplayResultRecord,
+        RerunLinkTarget, ServiceBridge, ShutdownAction, ShutdownIntent, ShutdownOutcome,
+        ShutdownSnapshot, SourceLaunchRequest, SupervisorSnapshot, VoiceListenerSnapshot,
+    },
+    device_controls::DeviceControlsState,
+    plots::PlotsState,
+    preview::PreviewState,
+    recording_context::RecordingContextState,
+    replay::ReplayState,
+    settings::SettingsState,
+    shell::{self, ShellState},
+    windows::WindowsState,
 };
 
 #[derive(Default)]
@@ -51,23 +56,40 @@ pub struct AppState {
     pub plots: PlotsState,
     pub replay: ReplayState,
     pub shell: ShellState,
+    pub clock: f64,
+    pub last_submitted_frame_sequence: Option<u64>,
+    pub last_replay_ready_generation: Option<u64>,
+    pub hot_pixel_requested_generation: u64,
 }
 
 impl AppState {
     pub fn setup(&mut self, waker: Waker) {
         self.base.setup(waker);
         self.windows.primary_ready = true;
+        let mut tx = Tx::default();
         self.sync_feature_state();
+        self.sync_bridge_state(&mut tx);
     }
 
     pub fn poll(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        self.clock = clock;
         let bridge_changed = self.base.poll(clock, tx);
         let synced = self.sync_feature_state();
-        bridge_changed || synced
+        let integrated = self.sync_bridge_state(tx);
+        let commands = self.execute_pending_commands(tx);
+        let shutdown = self.poll_shutdown_action(tx);
+        bridge_changed || synced || integrated || commands || shutdown
     }
 
     pub fn on_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
-        self.base.on_key(event, tx)
+        let shell_handled = shell::on_key(self, event, tx);
+        let bridge_handled = if shell_handled {
+            false
+        } else {
+            self.base.on_key(event, tx)
+        };
+        let commands = self.execute_pending_commands(tx);
+        shell_handled || bridge_handled || commands
     }
 
     fn sync_feature_state(&mut self) -> bool {

@@ -5,8 +5,9 @@ use std::rc::Rc;
 use rune::{App, AppSpec, CloseResponse, Cx, El, KeyEvent, QuitReason, QuitResponse, Tx, Waker};
 
 use crate::rune_app::{
+    bridge::ShutdownIntent,
     menus::{self, MenuState, MenuSyncError},
-    preview, shell,
+    preview, settings, shell,
     state::AppState,
     windows::{self, GateDecision},
 };
@@ -47,6 +48,10 @@ pub fn app() -> App<AppState> {
         if let Some(error) = init_error.take() {
             state.windows.record_menu_error(error);
         }
+        let preferences_path = settings::preferences_file_path();
+        if let Err(error) = state.settings.load_from_path(preferences_path) {
+            state.settings.note(error.to_string());
+        }
         state
     });
     let ready_handle = handle;
@@ -70,6 +75,18 @@ pub fn run() {
 fn app_setup(state: &mut AppState, waker: Waker) {
     AppState::setup(state, waker);
     state.windows.on_setup();
+    let usb_handle = state.windows.app_handle_for_platform();
+    if let Some(handle) = usb_handle {
+        let install_result = crate::native_usb::install(move |event| {
+            super::integration::record_usb_event(event);
+            handle.wake();
+        });
+        if let Err(error) = install_result {
+            state
+                .shell
+                .set_status(format!("USB watcher unavailable: {error}"));
+        }
+    }
 }
 
 fn app_poll(state: &mut AppState, clock: f64, tx: &mut Tx) -> bool {
@@ -91,23 +108,49 @@ fn root_view(state: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn on_close_request(state: &mut AppState, tx: &mut Tx) -> CloseResponse {
-    let decision = state.windows.handle_close_request(tx.clock());
-    match decision {
-        GateDecision::Allow => CloseResponse::Close,
-        GateDecision::Defer { .. } => CloseResponse::Defer,
+    let action = state
+        .bridge_mut()
+        .request_shutdown(ShutdownIntent::CloseWindow, tx.clock());
+    match action {
+        crate::rune_app::bridge::ShutdownAction::Approved => CloseResponse::Close,
+        crate::rune_app::bridge::ShutdownAction::Wait => CloseResponse::Defer,
+        crate::rune_app::bridge::ShutdownAction::Rejected(_)
+        | crate::rune_app::bridge::ShutdownAction::None => {
+            if state.windows.handle_close_request(tx.clock()) == GateDecision::Allow {
+                CloseResponse::Close
+            } else {
+                CloseResponse::Defer
+            }
+        }
     }
 }
 
 fn on_quit_request(state: &mut AppState, reason: QuitReason, tx: &mut Tx) -> QuitResponse {
-    let decision = state.windows.handle_quit_request(tx.clock(), reason);
-    match decision {
-        GateDecision::Allow => QuitResponse::Quit,
-        GateDecision::Defer { .. } => QuitResponse::Defer,
+    if reason == QuitReason::SessionEnd {
+        return QuitResponse::Quit;
+    }
+    let action = state
+        .bridge_mut()
+        .request_shutdown(ShutdownIntent::QuitApplication, tx.clock());
+    match action {
+        crate::rune_app::bridge::ShutdownAction::Approved => QuitResponse::Quit,
+        crate::rune_app::bridge::ShutdownAction::Wait => QuitResponse::Defer,
+        crate::rune_app::bridge::ShutdownAction::Rejected(_)
+        | crate::rune_app::bridge::ShutdownAction::None => {
+            if state.windows.handle_quit_request(tx.clock(), reason) == GateDecision::Allow {
+                QuitResponse::Quit
+            } else {
+                QuitResponse::Defer
+            }
+        }
     }
 }
 
 fn on_quit(state: &mut AppState, tx: &mut Tx) {
     state.windows.note_quit_accepted(tx);
+    if let Err(error) = crate::native_usb::remove() {
+        eprintln!("native USB watcher could not be removed during quit: {error}");
+    }
 }
 
 fn on_open_files(state: &mut AppState, paths: &[PathBuf], _tx: &mut Tx) {

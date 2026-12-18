@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod device_controls;
 pub mod dialogs;
 pub mod entry;
+mod integration;
 pub mod menus;
 pub mod platform;
 pub mod plots;

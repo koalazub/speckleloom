@@ -423,7 +423,8 @@ impl CentrePaneDragState {
         if self.pane.is_none() || slot_count == 0 || !delta_x.is_finite() {
             return;
         }
-        if !rem_size.is_finite() || rem_size <= 0.0 || !stride_rem.is_finite() || stride_rem <= 0.0 {
+        if !rem_size.is_finite() || rem_size <= 0.0 || !stride_rem.is_finite() || stride_rem <= 0.0
+        {
             return;
         }
         let stride = rem_size * stride_rem;

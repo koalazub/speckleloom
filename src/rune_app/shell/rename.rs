@@ -202,7 +202,9 @@ mod tests {
                 Err(error) => return Err(format!("{input:?} was rejected: {error}")),
             };
             if actual != expected {
-                return Err(format!("{input:?} became {actual:?}, expected {expected:?}"));
+                return Err(format!(
+                    "{input:?} became {actual:?}, expected {expected:?}"
+                ));
             }
         }
         Ok(())
@@ -218,8 +220,14 @@ mod tests {
         assert_eq!(parsed("nested\\trial"), Err(RenameFileNameError::Separator));
         assert_eq!(parsed("trial\0name"), Err(RenameFileNameError::Nul));
         assert_eq!(parsed(".."), Err(RenameFileNameError::ParentTraversal));
-        assert_eq!(parsed("../trial"), Err(RenameFileNameError::ParentTraversal));
-        assert_eq!(parsed("trial..mcap"), Err(RenameFileNameError::ParentTraversal));
+        assert_eq!(
+            parsed("../trial"),
+            Err(RenameFileNameError::ParentTraversal)
+        );
+        assert_eq!(
+            parsed("trial..mcap"),
+            Err(RenameFileNameError::ParentTraversal)
+        );
     }
 
     #[test]
@@ -276,14 +284,14 @@ mod tests {
         assert_eq!(rename.error.as_deref(), Some("taken"));
         rename.clear_error();
         assert!(rename.error.is_none());
-        assert_eq!(
-            rename.cancel(),
-            Some(RecordingRenameTarget::NextRecording)
-        );
+        assert_eq!(rename.cancel(), Some(RecordingRenameTarget::NextRecording));
         assert!(!rename.is_active());
         rename.begin(RecordingRenameTarget::LoadedRecording, "clip.mcap");
         rename.set_error("bad");
-        assert_eq!(rename.finish(), Some(RecordingRenameTarget::LoadedRecording));
+        assert_eq!(
+            rename.finish(),
+            Some(RecordingRenameTarget::LoadedRecording)
+        );
         assert!(rename.error.is_none());
         assert!(!rename.is_active());
     }

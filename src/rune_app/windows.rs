@@ -727,6 +727,10 @@ impl WindowsState {
         self.app_handle = Some(handle);
     }
 
+    pub fn app_handle_for_platform(&self) -> Option<AppHandle<AppState>> {
+        self.app_handle.clone()
+    }
+
     pub fn mark_primary_ready(&mut self, ready: bool) {
         self.primary_ready = ready;
     }

@@ -80,10 +80,21 @@ pub fn primary_display() -> Option<DisplayMetrics> {
 }
 
 pub fn main_display_size() -> (f32, f32) {
+    let capabilities = crate::display_capabilities::main_display();
+    if capabilities.visible_width > 0 && capabilities.visible_height > 0 {
+        return (
+            capabilities.visible_width as f32,
+            capabilities.visible_height as f32,
+        );
+    }
     match primary_display() {
         Some(display) => display.logical_size(),
         None => DEFAULT_LOGICAL_DISPLAY_SIZE,
     }
+}
+
+pub fn max_display_fps() -> u16 {
+    crate::display_capabilities::main_display().max_fps
 }
 
 pub fn recording_taskbar(recording: bool, failed: bool) -> Taskbar {

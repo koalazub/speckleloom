@@ -53,8 +53,8 @@ pub use shutdown::{
     ShutdownOutcome, ShutdownPhaseView, ShutdownRejection, ShutdownSnapshot,
 };
 pub use supervisor::{
-    CompletionReason, PreviewFrameHandle, SessionErrorRecord, SupervisorController,
-    SupervisorLaunch, SupervisorMessage, SupervisorPhase, SupervisorSnapshot,
+    CompletionReason, PreviewFrameHandle, ReplayFrontendEvent, SessionErrorRecord,
+    SupervisorController, SupervisorLaunch, SupervisorMessage, SupervisorPhase, SupervisorSnapshot,
     capture_worker_arguments, default_worker_program, replay_worker_arguments,
 };
 pub use voice::{

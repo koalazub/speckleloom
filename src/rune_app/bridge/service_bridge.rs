@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,8 +37,8 @@ use super::shutdown::{
     ShutdownAction, ShutdownCoordinator, ShutdownIntent, ShutdownOutcome, ShutdownSnapshot,
 };
 use super::supervisor::{
-    CompletionReason, SupervisorController, SupervisorLaunch, SupervisorPhase, SupervisorSnapshot,
-    capture_worker_arguments, default_worker_program, replay_worker_arguments,
+    CompletionReason, ReplayFrontendEvent, SupervisorController, SupervisorLaunch, SupervisorPhase,
+    SupervisorSnapshot, capture_worker_arguments, default_worker_program, replay_worker_arguments,
 };
 use super::voice::{VoiceListener, VoiceListenerSnapshot};
 use super::wake::WakeNotify;
@@ -320,6 +320,50 @@ impl ServiceBridge {
 
     pub fn replay_result(&self) -> Option<&ReplayResultRecord> {
         self.replay.last_result()
+    }
+
+    pub fn replay_source_path(&self) -> Option<PathBuf> {
+        self.replay.replay_source_path().map(Path::to_path_buf)
+    }
+
+    pub fn take_replay_frontend_events(&mut self) -> Vec<ReplayFrontendEvent> {
+        self.supervisor.take_replay_frontend_events()
+    }
+
+    pub fn submit_replay_request(
+        &mut self,
+        request: &crate::replay_analysis::ReplayAnalysisRequest,
+    ) -> Result<(), BridgeError> {
+        self.ensure_admission()?;
+        let bytes = crate::replay_analysis_wire::encode_request(request)
+            .map_err(BridgeError::ReplayWire)?;
+        self.supervisor
+            .send_command(bytes)
+            .map_err(BridgeError::Supervisor)?;
+        self.set_status_line(format!(
+            "Replay analysis request {} dispatched.",
+            request.request_id.0
+        ));
+        self.mark_visible();
+        Ok(())
+    }
+
+    pub fn cancel_replay_export_wire(
+        &mut self,
+        request: &crate::replay_analysis::ReplayExportCancelRequest,
+    ) -> Result<(), BridgeError> {
+        self.ensure_admission()?;
+        let bytes =
+            crate::replay_analysis_wire::encode_cancel(request).map_err(BridgeError::ReplayWire)?;
+        self.supervisor
+            .send_command(bytes)
+            .map_err(BridgeError::Supervisor)?;
+        self.set_status_line(format!(
+            "Replay export cancel {} dispatched.",
+            request.export_request_id.0
+        ));
+        self.mark_visible();
+        Ok(())
     }
 
     pub fn discovery_snapshot(&self) -> CameraDiscoverySnapshot {
@@ -613,6 +657,15 @@ impl ServiceBridge {
         destination: Option<&str>,
     ) -> Result<(), BridgeError> {
         self.submit_command_from_source(command, CommandSource::Ui, destination)
+    }
+
+    pub fn submit_raw_worker_command(&mut self, packet: Vec<u8>) -> Result<(), BridgeError> {
+        self.ensure_admission()?;
+        self.supervisor
+            .send_command(packet)
+            .map_err(BridgeError::Supervisor)?;
+        self.mark_visible();
+        Ok(())
     }
 
     pub fn pause_preview(&mut self) -> Result<(), BridgeError> {

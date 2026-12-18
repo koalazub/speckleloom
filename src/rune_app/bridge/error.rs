@@ -196,6 +196,7 @@ pub enum BridgeError {
     ShutdownRejected,
     Supervisor(SupervisorError),
     Replay(ReplayAnalysisError),
+    ReplayWire(crate::replay_analysis_wire::ReplayWireError),
     Discovery(DiscoveryError),
     EventJob(EventJobError),
     Agent(AgentBridgeError),
@@ -231,6 +232,7 @@ impl Display for BridgeError {
             }
             Self::Supervisor(error) => error.fmt(formatter),
             Self::Replay(error) => error.fmt(formatter),
+            Self::ReplayWire(error) => error.fmt(formatter),
             Self::Discovery(error) => error.fmt(formatter),
             Self::EventJob(error) => error.fmt(formatter),
             Self::Agent(error) => error.fmt(formatter),
@@ -274,6 +276,7 @@ impl std::error::Error for BridgeError {
         match self {
             Self::Supervisor(error) => Some(error),
             Self::Replay(error) => Some(error),
+            Self::ReplayWire(error) => Some(error),
             Self::Discovery(error) => Some(error),
             Self::EventJob(error) => Some(error),
             Self::Agent(error) => Some(error),
@@ -311,6 +314,12 @@ impl From<SupervisorError> for BridgeError {
 impl From<ReplayAnalysisError> for BridgeError {
     fn from(error: ReplayAnalysisError) -> Self {
         Self::Replay(error)
+    }
+}
+
+impl From<crate::replay_analysis_wire::ReplayWireError> for BridgeError {
+    fn from(error: crate::replay_analysis_wire::ReplayWireError) -> Self {
+        Self::ReplayWire(error)
     }
 }
 

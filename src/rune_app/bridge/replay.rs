@@ -246,7 +246,7 @@ impl ReplayAnalysisManager {
         Self::default()
     }
 
-    pub fn source_path(&self) -> Option<&Path> {
+    pub fn replay_source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
     }
 

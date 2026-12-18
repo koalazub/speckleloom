@@ -1,22 +1,18 @@
-use rune::{Cx, Cursor, Drag, El, Key, KeyEvent, Phase, PointerEvent, ScrollSpec, Tx, col, el, row, text};
+use rune::{
+    Cursor, Cx, Drag, El, Key, KeyEvent, Phase, PointerEvent, ScrollSpec, Tx, col, el, row, text,
+};
 
 use crate::rune_app::state::AppState;
 use crate::rune_app::{plots, preview, replay};
 use crate::rune_ui::format::{CountUnit, format_count, format_rate_hz};
 use crate::rune_ui::palette::ButtonTone;
 
-use super::centre::{
-    CentrePaneKind, CentrePaneList, CentreView, centre_preview_title,
-};
+use super::centre::{CentrePaneKind, CentrePaneList, CentreView, centre_preview_title};
 use super::commands::{CaptureSource, CloseIntent, RecordingRenameTarget, ScopeChannel};
 use super::keys;
 use super::layout::RailSide;
-use super::model::{
-    LeftRailTab, PrimaryAction, RecordingPhase, SessionPhase,
-};
-use super::notifications::{
-    AlertAction, AlertEntry, ApparatusStatus, bench_failure_details,
-};
+use super::model::{LeftRailTab, PrimaryAction, RecordingPhase, SessionPhase};
+use super::notifications::{AlertAction, AlertEntry, ApparatusStatus, bench_failure_details};
 use super::palette::PaletteEntry;
 use super::style::*;
 
@@ -71,13 +67,7 @@ pub fn view(app: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-fn capture_body_wide(
-    ui: Ui,
-    app: &AppState,
-    cx: &mut Cx<AppState>,
-    width: f32,
-    height: f32,
-) -> El {
+fn capture_body_wide(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, width: f32, height: f32) -> El {
     let shell = &app.shell;
     let mut body = row()
         .key("capture-body")
@@ -196,7 +186,12 @@ fn toolbar(ui: Ui, app: &AppState) -> El {
         .flex_wrap()
         .items_center()
         .gap(ui.px(SPACE_XS_REM))
-        .child(chip(ui, "session-phase-chip", session_phase_text, ui.secondary_color()))
+        .child(chip(
+            ui,
+            "session-phase-chip",
+            session_phase_text,
+            ui.secondary_color(),
+        ))
         .child(chip(
             ui,
             "recording-status-chip",
@@ -316,13 +311,15 @@ fn loaded_rename_editor(ui: Ui, app: &AppState) -> El {
     .on_input_change(|state: &mut AppState, _tx: &mut Tx| {
         state.shell.clear_rename_error();
     })
-    .on_input_key(|state: &mut AppState, event: &KeyEvent, _tx: &mut Tx| match &event.key {
-        Key::Escape => {
-            state.shell.cancel_rename();
-            true
-        }
-        _ => false,
-    })
+    .on_input_key(
+        |state: &mut AppState, event: &KeyEvent, _tx: &mut Tx| match &event.key {
+            Key::Escape => {
+                state.shell.cancel_rename();
+                true
+            }
+            _ => false,
+        },
+    )
     .on_submit(|state: &mut AppState, _tx: &mut Tx| {
         state.shell.commit_rename();
     });
@@ -358,17 +355,14 @@ fn loaded_rename_editor(ui: Ui, app: &AppState) -> El {
 
 fn droplet_cell(ui: Ui, status: ApparatusStatus, enabled: bool) -> El {
     let kind = status.kind;
-    el()
-        .grow(1.0)
-        .min_w(0.0)
-        .child(status_droplet(
-            ui,
-            &status,
-            enabled,
-            move |state: &mut AppState, _tx: &mut Tx| {
-                state.shell.activate_apparatus_status(kind);
-            },
-        ))
+    el().grow(1.0).min_w(0.0).child(status_droplet(
+        ui,
+        &status,
+        enabled,
+        move |state: &mut AppState, _tx: &mut Tx| {
+            state.shell.activate_apparatus_status(kind);
+        },
+    ))
 }
 
 fn collapsed_rail(ui: Ui, side: RailSide) -> El {
@@ -397,11 +391,7 @@ fn collapsed_rail(ui: Ui, side: RailSide) -> El {
 }
 
 fn splitter(ui: Ui, side: RailSide, app: &AppState, viewport_width: f32) -> El {
-    let active = app
-        .shell
-        .layout
-        .drag
-        .is_some_and(|drag| drag.side == side);
+    let active = app.shell.layout.drag.is_some_and(|drag| drag.side == side);
     let rem = ui.rem;
     let divider_color = if active {
         ui.accent_color()
@@ -412,8 +402,7 @@ fn splitter(ui: Ui, side: RailSide, app: &AppState, viewport_width: f32) -> El {
         RailSide::Left => "Resize left rail",
         RailSide::Right => "Resize right rail",
     };
-    el()
-        .key(side.resize_key())
+    el().key(side.resize_key())
         .role("separator")
         .label(label)
         .description("Drag to resize. Double-click to reset width.")
@@ -435,10 +424,7 @@ fn splitter(ui: Ui, side: RailSide, app: &AppState, viewport_width: f32) -> El {
                     }
                 }
                 Phase::Move => {
-                    state
-                        .shell
-                        .layout
-                        .resize(viewport_width, rem, window_x);
+                    state.shell.layout.resize(viewport_width, rem, window_x);
                 }
                 Phase::Up => {
                     state.shell.layout.finish_drag();
@@ -447,8 +433,7 @@ fn splitter(ui: Ui, side: RailSide, app: &AppState, viewport_width: f32) -> El {
             tx.instant();
         })
         .child(
-            el()
-                .w(ui.px(RAIL_DIVIDER_WIDTH_REM))
+            el().w(ui.px(RAIL_DIVIDER_WIDTH_REM))
                 .h_full()
                 .fill(divider_color),
         )
@@ -735,11 +720,9 @@ fn view_pane(ui: Ui, app: &AppState) -> El {
     };
     pane(ui, "shell-view-pane", "View")
         .child(section_label(ui, "VIEW"))
-        .child(
-            focus_button
-                .w_full()
-                .description("Hide the rails and toolbar to expand the preview. Press Esc to exit focus view."),
-        )
+        .child(focus_button.w_full().description(
+            "Hide the rails and toolbar to expand the preview. Press Esc to exit focus view.",
+        ))
 }
 
 fn setup_pane(ui: Ui, app: &AppState) -> El {
@@ -879,7 +862,10 @@ fn bench_pane(ui: Ui, app: &AppState) -> El {
             ui,
             channel.key(),
             channel.label(),
-            format!("Show needle measurements from oscilloscope channel {}.", channel.number()),
+            format!(
+                "Show needle measurements from oscilloscope channel {}.",
+                channel.number()
+            ),
             selected,
             !closing,
             move |state: &mut AppState, _tx: &mut Tx| {
@@ -1023,10 +1009,7 @@ fn preview_header(ui: Ui, app: &AppState, panes: CentrePaneList, focus_mode: boo
     if !caption_text.is_empty() {
         title_column = title_column.child(caption(ui, caption_text));
     }
-    let mut view_controls = row()
-        .flex_wrap()
-        .items_center()
-        .gap(ui.px(SPACE_XS_REM));
+    let mut view_controls = row().flex_wrap().items_center().gap(ui.px(SPACE_XS_REM));
     for view in [
         CentreView::Events,
         CentreView::Split,
@@ -1113,9 +1096,8 @@ fn split_strip(ui: Ui, app: &AppState) -> El {
             }
             tx.instant();
         });
-        strip = strip
-            .child(tab)
-            .child(icon_button(
+        strip = strip.child(tab).child(
+            icon_button(
                 ui,
                 kind.remove_key(),
                 kind.remove_label(),
@@ -1124,7 +1106,9 @@ fn split_strip(ui: Ui, app: &AppState) -> El {
                 move |state: &mut AppState, _tx: &mut Tx| {
                     state.shell.remove_centre_pane(kind);
                 },
-            ).description(kind.remove_description()));
+            )
+            .description(kind.remove_description()),
+        );
     }
     for kind in CentrePaneKind::ALL {
         if split_slice.contains(&kind) {
@@ -1147,12 +1131,7 @@ fn split_strip(ui: Ui, app: &AppState) -> El {
     strip
 }
 
-fn centre_pane_slot(
-    ui: Ui,
-    app: &AppState,
-    cx: &mut Cx<AppState>,
-    kind: CentrePaneKind,
-) -> El {
+fn centre_pane_slot(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, kind: CentrePaneKind) -> El {
     let content = match kind {
         CentrePaneKind::Events => col()
             .key("centre-events-view")
@@ -1181,11 +1160,13 @@ fn centre_pane_slot(
         .grow(1.0)
         .min_h(0.0)
         .gap(ui.px(SPACE_XS_REM))
-        .on_pointer_move_local(move |state: &mut AppState, pointer: PointerEvent, _tx: &mut Tx| {
-            if pointer.pressing && state.shell.centre_drag_active() {
-                state.shell.hover_centre_pane_slot(kind);
-            }
-        })
+        .on_pointer_move_local(
+            move |state: &mut AppState, pointer: PointerEvent, _tx: &mut Tx| {
+                if pointer.pressing && state.shell.centre_drag_active() {
+                    state.shell.hover_centre_pane_slot(kind);
+                }
+            },
+        )
         .child(content)
 }
 
@@ -1219,12 +1200,7 @@ fn preview_footer(ui: Ui, app: &AppState) -> El {
     )
 }
 
-fn centre_pane(
-    ui: Ui,
-    app: &AppState,
-    cx: &mut Cx<AppState>,
-    compact: bool,
-) -> El {
+fn centre_pane(ui: Ui, app: &AppState, cx: &mut Cx<AppState>, compact: bool) -> El {
     let shell = &app.shell;
     let panes = shell.active_centre_panes();
     let mut preview_card = col()
@@ -1271,7 +1247,11 @@ fn centre_pane(
             .w_full()
             .min_w(0.0)
             .shrink_by(0.0)
-            .child(plots::timeline_view(app, cx).w_full().min_h(ui.px(MIN_PREVIEW_HEIGHT_REM)));
+            .child(
+                plots::timeline_view(app, cx)
+                    .w_full()
+                    .min_h(ui.px(MIN_PREVIEW_HEIGHT_REM)),
+            );
         if compact {
             timeline_pane = timeline_pane.min_h(ui.px(MIN_PREVIEW_HEIGHT_REM));
         }
@@ -1283,12 +1263,10 @@ fn centre_pane(
 fn recording_pane(ui: Ui, app: &AppState) -> El {
     let shell = &app.shell;
     let closing = shell.close.blocks_actions();
-    let recording_live = shell.recording.is_live()
-        || shell.recording.is_recording()
-        || shell.recording.pending;
-    let editable_name = !closing
-        && !recording_live
-        && shell.session_source() != CaptureSource::Replay;
+    let recording_live =
+        shell.recording.is_live() || shell.recording.is_recording() || shell.recording.pending;
+    let editable_name =
+        !closing && !recording_live && shell.session_source() != CaptureSource::Replay;
     let name_row = recording_name_row(ui, app, editable_name);
     let preparation_active = shell.preparation_active();
     let calibrated_active = shell.calibration_active();
@@ -1408,7 +1386,9 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
             shell.preferences.auto_setup_bench,
             tile_enabled,
             move |state: &mut AppState, _tx: &mut Tx| {
-                state.shell.toggle_bench_section(super::commands::BenchSectionToggle::MasterAutoSetup);
+                state
+                    .shell
+                    .toggle_bench_section(super::commands::BenchSectionToggle::MasterAutoSetup);
             },
         ))
         .child(toggle_tile(
@@ -1419,7 +1399,9 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
             shell.preferences.auto_setup_camera_connect,
             tile_enabled,
             move |state: &mut AppState, _tx: &mut Tx| {
-                state.shell.toggle_bench_section(super::commands::BenchSectionToggle::CameraConnect);
+                state
+                    .shell
+                    .toggle_bench_section(super::commands::BenchSectionToggle::CameraConnect);
             },
         ));
     if shell.preferences.auto_setup_bench {
@@ -1445,7 +1427,9 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
                 shell.preferences.auto_setup_wavegen,
                 tile_enabled,
                 move |state: &mut AppState, _tx: &mut Tx| {
-                    state.shell.toggle_bench_section(super::commands::BenchSectionToggle::Wavegen);
+                    state
+                        .shell
+                        .toggle_bench_section(super::commands::BenchSectionToggle::Wavegen);
                 },
             ))
             .child(toggle_tile(
@@ -1456,7 +1440,9 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
                 shell.preferences.auto_setup_scope,
                 tile_enabled,
                 move |state: &mut AppState, _tx: &mut Tx| {
-                    state.shell.toggle_bench_section(super::commands::BenchSectionToggle::Scope);
+                    state
+                        .shell
+                        .toggle_bench_section(super::commands::BenchSectionToggle::Scope);
                 },
             ));
     }
@@ -1590,7 +1576,9 @@ fn recording_pane(ui: Ui, app: &AppState) -> El {
 
 fn recording_name_row(ui: Ui, app: &AppState, editable: bool) -> El {
     let shell = &app.shell;
-    let editing = shell.rename.is_editing(RecordingRenameTarget::NextRecording);
+    let editing = shell
+        .rename
+        .is_editing(RecordingRenameTarget::NextRecording);
     if editing {
         let field = rename_field(
             ui,
@@ -1603,13 +1591,15 @@ fn recording_name_row(ui: Ui, app: &AppState, editable: bool) -> El {
         .on_input_change(|state: &mut AppState, _tx: &mut Tx| {
             state.shell.clear_rename_error();
         })
-        .on_input_key(|state: &mut AppState, event: &KeyEvent, _tx: &mut Tx| match &event.key {
-            Key::Escape => {
-                state.shell.cancel_rename();
-                true
-            }
-            _ => false,
-        })
+        .on_input_key(
+            |state: &mut AppState, event: &KeyEvent, _tx: &mut Tx| match &event.key {
+                Key::Escape => {
+                    state.shell.cancel_rename();
+                    true
+                }
+                _ => false,
+            },
+        )
         .on_submit(|state: &mut AppState, _tx: &mut Tx| {
             state.shell.commit_rename();
         });
@@ -1624,8 +1614,7 @@ fn recording_name_row(ui: Ui, app: &AppState, editable: bool) -> El {
             .child(field);
         if let Some(error) = shell.rename.error.as_ref() {
             editor = editor.child(
-                caption_colored(ui, error.clone(), ui.danger_color())
-                    .key("recording-name-error"),
+                caption_colored(ui, error.clone(), ui.danger_color()).key("recording-name-error"),
             );
         }
         editor = editor
@@ -1680,7 +1669,11 @@ fn recording_name_row(ui: Ui, app: &AppState, editable: bool) -> El {
                     state.shell.begin_next_recording_name();
                 });
         } else {
-            row_el = row_el.child(text("✎").font(ui.section_style()).color(ui.disabled_text_color()));
+            row_el = row_el.child(
+                text("✎")
+                    .font(ui.section_style())
+                    .color(ui.disabled_text_color()),
+            );
         }
         row_el
     }
@@ -1825,7 +1818,12 @@ fn telemetry_pane(ui: Ui, app: &AppState) -> El {
         .min_w(0.0)
         .flex_wrap()
         .gap(ui.px(SPACE_XS_REM))
-        .child(chip(ui, "telemetry-rate-chip", format_rate_hz(rate), ui.secondary_color()))
+        .child(chip(
+            ui,
+            "telemetry-rate-chip",
+            format_rate_hz(rate),
+            ui.secondary_color(),
+        ))
         .child(chip(
             ui,
             "telemetry-events-chip",
@@ -1835,7 +1833,10 @@ fn telemetry_pane(ui: Ui, app: &AppState) -> El {
         .child(chip(
             ui,
             "telemetry-fps-chip",
-            format!("{} fps", format_count(fps.map(|value| value as u64), CountUnit::None).trim()),
+            format!(
+                "{} fps",
+                format_count(fps.map(|value| value as u64), CountUnit::None).trim()
+            ),
             ui.secondary_color(),
         ))
         .child(chip(
@@ -1873,19 +1874,15 @@ fn telemetry_pane(ui: Ui, app: &AppState) -> El {
         );
     if shell.telemetry_details_expanded {
         pane_el = pane_el.child(
-            col()
-                .key("telemetry-details")
-                .w_full()
-                .min_w(0.0)
-                .child(
-                    contained_scroll("telemetry-details-scroll")
-                        .max_h(ui.px(SESSION_DIAGNOSTICS_MAX_HEIGHT_REM))
-                        .child(mono_text(
-                            ui,
-                            shell.technical_diagnostics_text(),
-                            ui.secondary_color(),
-                        )),
-                ),
+            col().key("telemetry-details").w_full().min_w(0.0).child(
+                contained_scroll("telemetry-details-scroll")
+                    .max_h(ui.px(SESSION_DIAGNOSTICS_MAX_HEIGHT_REM))
+                    .child(mono_text(
+                        ui,
+                        shell.technical_diagnostics_text(),
+                        ui.secondary_color(),
+                    )),
+            ),
         );
     }
     pane_el
@@ -1933,13 +1930,10 @@ fn diagnostics_pane(ui: Ui, app: &AppState) -> El {
             .gap(ui.px(SPACE_XS_REM))
             .child(section_label(ui, "BENCH INSTRUMENT DETAILS"));
         for (index, (label, detail)) in failure_details.into_iter().enumerate() {
-            details = details
-                .child(medium(ui, label))
-                .child(mono_text(
-                    ui,
-                    detail.to_owned(),
-                    ui.secondary_color(),
-                ).key(format!("diagnostics-bench-detail-{index}")));
+            details = details.child(medium(ui, label)).child(
+                mono_text(ui, detail.to_owned(), ui.secondary_color())
+                    .key(format!("diagnostics-bench-detail-{index}")),
+            );
         }
         pane_el = pane_el.child(details);
     }
@@ -2225,7 +2219,12 @@ fn palette_overlay(ui: Ui, app: &AppState) -> El {
         );
     }
     for (index, entry) in palette_entries.iter().take(9).enumerate() {
-        list = list.child(palette_entry_row(ui, index, entry, index == shell.palette.selected));
+        list = list.child(palette_entry_row(
+            ui,
+            index,
+            entry,
+            index == shell.palette.selected,
+        ));
     }
     pane_el = pane_el
         .child(
@@ -2293,11 +2292,7 @@ fn palette_entry_row(ui: Ui, index: usize, entry: &PaletteEntry, selected: bool)
         .on_press(move |state: &mut AppState, _tx: &mut Tx| {
             state.shell.activate_palette_action(action);
         })
-        .child(
-            text(entry.title)
-                .font(ui.medium_style())
-                .color(label_color),
-        )
+        .child(text(entry.title).font(ui.medium_style()).color(label_color))
         .child(
             text(entry.detail.clone())
                 .font(ui.caption_style())

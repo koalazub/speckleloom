@@ -18,8 +18,8 @@ use super::layout::ShellLayoutState;
 use super::notifications::{
     AlertAction, AlertEntry, AlertState, AlertTone, ApparatusContext, ApparatusStatus,
     CameraConnectionState, CommandProblem, HardwareSnapshot, NotificationDismissals,
-    NotificationFeed, NotificationKind, PiezoPhase, bench_instrument_alert,
-    command_problem_alert, ensure_sentence_period, notification_is_visible, piezo_contact_alert,
+    NotificationFeed, NotificationKind, PiezoPhase, bench_instrument_alert, command_problem_alert,
+    ensure_sentence_period, notification_is_visible, piezo_contact_alert,
 };
 use super::palette::{
     CommandRecordingState, PaletteAction, PaletteContext, PaletteEntry, PaletteState,
@@ -95,7 +95,7 @@ pub struct ReplayRequest {
     pub path: PathBuf,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureSourceMode {
     Selection(CaptureSource),
     Live {
@@ -474,18 +474,17 @@ impl RecordingPreparationState {
                 ..
             } => Some(match stage {
                 PreparationStage::CalibratingHotPixels => {
-                    "Preparing recording: calibrating hot pixels before arming bench instruments…".to_owned()
+                    "Preparing recording: calibrating hot pixels before arming bench instruments…"
+                        .to_owned()
                 }
                 PreparationStage::DarkeningDisplays => {
                     "Preparing recording: darkening displays before arming wavegen…".to_owned()
                 }
-                PreparationStage::ArmingBench => format!(
-                    "Preparing recording: arming bench ({preset_summary})…"
-                ),
+                PreparationStage::ArmingBench => {
+                    format!("Preparing recording: arming bench ({preset_summary})…")
+                }
             }),
-            Self::Failed { message, .. } | Self::Cancelled { message, .. } => {
-                Some(message.clone())
-            }
+            Self::Failed { message, .. } | Self::Cancelled { message, .. } => Some(message.clone()),
         }
     }
 
@@ -527,11 +526,7 @@ impl CalibrationState {
     pub fn is_active(&self) -> bool {
         matches!(
             self,
-            Self::Baseline
-                | Self::Apply
-                | Self::Reopen
-                | Self::Verification
-                | Self::RecordingStart
+            Self::Baseline | Self::Apply | Self::Reopen | Self::Verification | Self::RecordingStart
         )
     }
 
@@ -760,10 +755,9 @@ impl CaptureSessionState {
             Self::Starting { camera_ready, .. } | Self::Running { camera_ready, .. } => {
                 *camera_ready
             }
-            Self::Idle
-            | Self::Stopping { .. }
-            | Self::Completed { .. }
-            | Self::Failed { .. } => false,
+            Self::Idle | Self::Stopping { .. } | Self::Completed { .. } | Self::Failed { .. } => {
+                false
+            }
         }
     }
 
@@ -777,7 +771,9 @@ impl CaptureSessionState {
 
     pub fn message(&self) -> Option<&str> {
         match self {
-            Self::Completed { message, .. } | Self::Failed { message, .. } => Some(message.as_str()),
+            Self::Completed { message, .. } | Self::Failed { message, .. } => {
+                Some(message.as_str())
+            }
             Self::Idle | Self::Starting { .. } | Self::Running { .. } | Self::Stopping { .. } => {
                 None
             }
@@ -1052,7 +1048,10 @@ impl DiagnosticsSnapshot {
             display_optional(self.diagnostic_sequence)
         ));
         lines.push("Acquisition".to_owned());
-        lines.push(format!("Total events: {}", display_optional(self.total_events)));
+        lines.push(format!(
+            "Total events: {}",
+            display_optional(self.total_events)
+        ));
         lines.push(format!(
             "Positive events: {}",
             display_optional(self.positive_events)
@@ -1080,7 +1079,8 @@ impl DiagnosticsSnapshot {
         lines.push("Recording".to_owned());
         lines.push(format!(
             "Phase: {}",
-            self.recording_phase.map_or("Unavailable", RecordingPhase::label)
+            self.recording_phase
+                .map_or("Unavailable", RecordingPhase::label)
         ));
         lines.push(format!(
             "Bytes written: {}",
@@ -1108,10 +1108,7 @@ impl DiagnosticsSnapshot {
             "Frame sequence: {}",
             display_optional(self.preview_sequence)
         ));
-        lines.push(format!(
-            "FPS: {}",
-            display_optional(self.preview_fps)
-        ));
+        lines.push(format!("FPS: {}", display_optional(self.preview_fps)));
         lines.push(format!(
             "Accumulation ms: {}",
             display_optional(self.preview_accumulation_ms)
@@ -1386,11 +1383,14 @@ impl ShellState {
     }
 
     pub fn phase_label(&self) -> &'static str {
-        self.session
-            .phase_label(self.source_mode.session_source())
+        self.session.phase_label(self.source_mode.session_source())
     }
 
     pub fn is_replay_context(&self) -> bool {
+        self.source_mode.is_replay_related()
+    }
+
+    pub fn is_replay_related(&self) -> bool {
         self.source_mode.is_replay_related()
     }
 
@@ -1428,7 +1428,9 @@ impl ShellState {
             && match self.recording.phase {
                 Some(RecordingPhase::Idle | RecordingPhase::Completed) => true,
                 Some(RecordingPhase::Failed) => self.recording.retryable,
-                Some(RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing)
+                Some(
+                    RecordingPhase::Starting | RecordingPhase::Recording | RecordingPhase::Flushing,
+                )
                 | None => false,
             }
     }
@@ -1539,7 +1541,7 @@ impl ShellState {
                 self.request_stop_session();
             }
             PrimaryAction::StoppingPreview | PrimaryAction::StoppingReplay => {}
-            PrimaryAction::OpenRecording => self.open_recording(),
+            PrimaryAction::OpenRecording => self.request_open_recording(),
             PrimaryAction::ReplayRecording => self.request_replay_from_start(),
         }
     }
@@ -1550,7 +1552,9 @@ impl ShellState {
         }
         match self.session.phase() {
             SessionPhase::Starting => CameraConnectionState::Connecting,
-            SessionPhase::Running if self.session.camera_ready() => CameraConnectionState::Connected,
+            SessionPhase::Running if self.session.camera_ready() => {
+                CameraConnectionState::Connected
+            }
             SessionPhase::Running => CameraConnectionState::Connecting,
             SessionPhase::Stopping => CameraConnectionState::Disconnecting,
             SessionPhase::Failed => {
@@ -1816,7 +1820,11 @@ impl ShellState {
         let mut entries = Vec::new();
         let session_notice = self.session_error.clone().or_else(|| {
             (self.session.phase() == SessionPhase::Failed).then(|| {
-                let message = self.session.message().unwrap_or("Session failed.").to_owned();
+                let message = self
+                    .session
+                    .message()
+                    .unwrap_or("Session failed.")
+                    .to_owned();
                 SessionNotice::from_message(message)
             })
         });
@@ -1922,10 +1930,7 @@ impl ShellState {
         if let Some(warning) = self.notifications.settings_warning.as_ref() {
             entries.push(AlertEntry::new(
                 NotificationKind::Settings,
-                AlertState::warning(
-                    "Settings need attention",
-                    ensure_sentence_period(warning),
-                ),
+                AlertState::warning("Settings need attention", ensure_sentence_period(warning)),
                 vec![AlertAction::OpenSettings],
             ));
         }
@@ -2439,9 +2444,7 @@ impl ShellState {
         if self.recording.pending {
             return Err(ShellError::CommandPending);
         }
-        if self.recording.phase != Some(RecordingPhase::Recording)
-            || !self.session.is_running()
-        {
+        if self.recording.phase != Some(RecordingPhase::Recording) || !self.session.is_running() {
             return Err(ShellError::NoActiveRecording);
         }
         self.push_command(ShellCommand::StopRecording);
@@ -2673,8 +2676,7 @@ impl ShellState {
                             self.request_toggle_preview();
                         }
                     }
-                    CameraConnectionState::Connecting
-                    | CameraConnectionState::Disconnecting => {}
+                    CameraConnectionState::Connecting | CameraConnectionState::Disconnecting => {}
                     CameraConnectionState::Disconnected | CameraConnectionState::Failed => {
                         if self.recording_busy() {
                             self.set_status(
@@ -2688,9 +2690,7 @@ impl ShellState {
             }
             ApparatusKind::PiezoContact => {
                 if self.recording_busy() {
-                    self.set_status(
-                        "Stop recording or calibration before reconnecting the piezo.",
-                    );
+                    self.set_status("Stop recording or calibration before reconnecting the piezo.");
                 } else if self.camera_running() {
                     self.request_reconnect_piezo();
                 } else if !matches!(
@@ -2860,7 +2860,10 @@ impl ShellState {
     fn try_request_close(&mut self, intent: CloseIntent) -> Result<(), ShellError> {
         let can_start = match &self.close {
             CloseState::Open => true,
-            CloseState::Failed { intent: failed_intent, .. } => *failed_intent == intent,
+            CloseState::Failed {
+                intent: failed_intent,
+                ..
+            } => *failed_intent == intent,
             CloseState::Closing(_) | CloseState::Closed => false,
         };
         if !can_start {
@@ -3067,7 +3070,7 @@ impl ShellState {
             && self.last_snapshot_status.as_deref() != Some(message.as_str())
         {
             if !message.is_empty() {
-                self.status_line = message;
+                self.status_line = message.clone();
                 changed = true;
             }
             self.last_snapshot_status = Some(message);
@@ -3127,7 +3130,9 @@ impl ShellState {
         }
         if let Some(source) = self.session.source() {
             match self.session.phase() {
-                SessionPhase::Starting if old.phase() != SessionPhase::Starting || new_generation => {
+                SessionPhase::Starting
+                    if old.phase() != SessionPhase::Starting || new_generation =>
+                {
                     self.source_mode.begin_session(source);
                 }
                 SessionPhase::Running
@@ -3168,7 +3173,9 @@ impl ShellState {
             && !self.replay.completion_announced
         {
             let announced = match &mut self.source_mode {
-                CaptureSourceMode::Replay { completion: notice, .. } => {
+                CaptureSourceMode::Replay {
+                    completion: notice, ..
+                } => {
                     *notice = ReplayCompletionNotice::Announced;
                     true
                 }
@@ -3696,10 +3703,18 @@ mod tests {
         hardware.scope_setup = super::super::notifications::InstrumentSetupState::Unreachable;
         assert!(shell.sync_hardware(hardware));
         let alerts = shell.visible_alerts();
-        assert!(alerts.iter().all(|entry| entry.kind != NotificationKind::BenchInstruments));
+        assert!(
+            alerts
+                .iter()
+                .all(|entry| entry.kind != NotificationKind::BenchInstruments)
+        );
         shell.notifications.settings_warning = Some("Settings could not be saved".into());
         let alerts = shell.visible_alerts();
-        assert!(alerts.iter().any(|entry| entry.kind == NotificationKind::Settings));
+        assert!(
+            alerts
+                .iter()
+                .any(|entry| entry.kind == NotificationKind::Settings)
+        );
         shell.dismiss_notification(NotificationKind::Settings);
         assert!(shell.active_alerts_are_empty_for_test());
         shell.execute_alert_action(AlertAction::OpenSettings);
@@ -3715,7 +3730,10 @@ mod tests {
         shell.open_recording_file(PathBuf::from("/captures/current.mcap"));
         shell.take_commands();
         shell.begin_loaded_recording_rename();
-        if !shell.rename.is_editing(RecordingRenameTarget::LoadedRecording) {
+        if !shell
+            .rename
+            .is_editing(RecordingRenameTarget::LoadedRecording)
+        {
             return Err("loaded rename editor did not open".into());
         }
         shell.rename.edit.text = "next.mcap".into();
@@ -3730,7 +3748,10 @@ mod tests {
         ) {
             return Err(format!("unexpected rename command {commands:?}"));
         }
-        if !shell.rename.is_editing(RecordingRenameTarget::LoadedRecording) {
+        if !shell
+            .rename
+            .is_editing(RecordingRenameTarget::LoadedRecording)
+        {
             return Err("loaded rename should wait for bridge result".into());
         }
         if !shell.apply_rename_result(RenameResult::Rejected {

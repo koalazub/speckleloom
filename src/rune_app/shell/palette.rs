@@ -228,7 +228,10 @@ impl PaletteState {
         self.selected = next.clamp(0, count as isize - 1) as usize;
     }
 
-    pub fn selected_entry<'a>(&self, palette_entries: &'a [PaletteEntry]) -> Option<&'a PaletteEntry> {
+    pub fn selected_entry<'a>(
+        &self,
+        palette_entries: &'a [PaletteEntry],
+    ) -> Option<&'a PaletteEntry> {
         palette_entries.get(self.selected)
     }
 }
@@ -310,7 +313,8 @@ mod tests {
             return Err("preparing context filter should include cancel bench setup".into());
         }
         let split = entries("  SPLIT  ", context());
-        if split.len() != 1 || split.first().map(|entry| entry.title) != Some("Show Split centre view")
+        if split.len() != 1
+            || split.first().map(|entry| entry.title) != Some("Show Split centre view")
         {
             return Err("case-insensitive trimmed filter failed".into());
         }

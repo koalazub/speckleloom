@@ -166,18 +166,14 @@ impl ShellLayoutState {
         let Some(drag) = self.drag else {
             return false;
         };
-        if !viewport_width.is_finite()
-            || !rem_size.is_finite()
-            || rem_size <= 0.0
-            || !x.is_finite()
+        if !viewport_width.is_finite() || !rem_size.is_finite() || rem_size <= 0.0 || !x.is_finite()
         {
             return false;
         }
         let gutter = rem_size * COLUMN_GUTTER_WIDTH_REM;
         let gutters = u16::from(!self.left.collapsed) + u16::from(!self.right.collapsed);
-        let available_pts = viewport_width
-            - f32::from(gutters) * gutter
-            - 2.0 * rem_size * VIEWPORT_INSET_REM;
+        let available_pts =
+            viewport_width - f32::from(gutters) * gutter - 2.0 * rem_size * VIEWPORT_INSET_REM;
         if available_pts < rem_size * RAIL_MIN_WIDTH_REM {
             return false;
         }
