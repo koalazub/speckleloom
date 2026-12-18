@@ -246,9 +246,9 @@ impl std::error::Error for PresetError {
         match self {
             Self::Configuration(error) => Some(error),
             Self::NotUtf8(error) => Some(error),
-            Self::IntegerRange { source, .. }
-            | Self::MaskWordRange(source)
-            | Self::Io { source, .. } => Some(source),
+            Self::IntegerRange { source, .. } => Some(source),
+            Self::MaskWordRange(source) => Some(source),
+            Self::Io { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -850,7 +850,7 @@ fn require<'a>(
     Ok(())
 }
 
-fn number<'a, T: std::str::FromStr>(
+fn number<'a, T: std::str::FromStr<Err = std::num::ParseIntError>>(
     fields: &mut DecodedFields<'a>,
     field: PresetField,
 ) -> Result<T, PresetError> {

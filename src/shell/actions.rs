@@ -997,10 +997,10 @@ impl CaptureWindow {
                         *preferences = changed;
                         Ok(scope)
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(PreferencesUpdateError::Validation(error)),
                 }
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(PreferencesUpdateError::Lock(error)),
         };
         match updated {
             Ok(scope) => {
@@ -1207,10 +1207,10 @@ impl CaptureWindow {
                                             *preferences = changed;
                                             Ok(())
                                         }
-                                        Err(error) => Err(error),
+                                        Err(error) => Err(PreferencesUpdateError::Validation(error)),
                                     }
                                 }
-                                Err(error) => Err(error.to_string()),
+                                Err(error) => Err(PreferencesUpdateError::Lock(error)),
                             };
                             match updated {
                                 Ok(()) => {
@@ -1660,10 +1660,10 @@ impl CaptureWindow {
                         *preferences = changed;
                         Ok(())
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(PreferencesUpdateError::Validation(error)),
                 }
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(PreferencesUpdateError::Lock(error)),
         };
         if let Err(error) = updated {
             self.status = format!("Couldn't change the preview setting: {error}");
@@ -1982,9 +1982,9 @@ impl CaptureWindow {
                     *preferences = changed;
                     Ok(())
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(PreferencesUpdateError::Validation(error)),
             },
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(PreferencesUpdateError::Lock(error)),
         };
         let channel_label = channel.label();
         self.wake_event_loop();
@@ -2070,9 +2070,9 @@ impl CaptureWindow {
                     *preferences = changed;
                     Ok(())
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(PreferencesUpdateError::Validation(error)),
             },
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(PreferencesUpdateError::Lock(error)),
         };
         self.wake_event_loop();
         match updated {
@@ -2353,10 +2353,10 @@ impl CaptureWindow {
                         *preferences = changed;
                         Ok(())
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(PreferencesUpdateError::Validation(error)),
                 }
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(PreferencesUpdateError::Lock(error)),
         };
         if let Err(error) = updated {
             self.status = format!("Couldn't update the bench display setting: {error}");
@@ -2402,10 +2402,10 @@ impl CaptureWindow {
                         *preferences = changed;
                         Ok(())
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(PreferencesUpdateError::Validation(error)),
                 }
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(PreferencesUpdateError::Lock(error)),
         };
         if let Err(error) = updated {
             self.status = format!("Couldn't update the voice commands setting: {error}");
@@ -3363,10 +3363,12 @@ impl CaptureWindow {
                 }
             }
             InlineNameTarget::NextRecording => {
-                let prefs = match try_lock_preferences(&self.preferences) {
-                    Ok(prefs) => prefs.clone(),
+                let prefs = try_lock_preferences(&self.preferences).map(|prefs| prefs.clone());
+                let prefs = match prefs {
+                    Ok(prefs) => prefs,
                     Err(error) => {
-                        self.reject_inline_name(&input, error.to_string(), cx);
+                        let message = error.to_string();
+                        self.reject_inline_name(&input, message, cx);
                         return;
                     }
                 };

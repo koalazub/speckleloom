@@ -495,8 +495,7 @@ impl ReplayAnalysisPanel {
                                                 }
                                             },
                                         )))
-                                })
-                                .flatten(),
+                                }),
                         ),
                 );
             if let ReplayFilterSpec::Polarity(polarity) = filter {

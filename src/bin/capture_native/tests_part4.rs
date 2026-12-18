@@ -1092,7 +1092,9 @@ fn preview_slot_rejection_through_camera_pipeline_latches_typed_failure(
     })?;
     assert_eq!(progress, CameraReadProgress::Continue);
     let counters = preview_slot.counters();
-    assert_eq!(counters.rejected, 1);
+    assert_eq!(counters.publications, 0);
+    assert_eq!(counters.replacements, 0);
+    assert_eq!(counters.takes, 0);
     assert!(counters.closed);
     let (failure_kind, failure_message, recorded_error) = {
         let status = lock_preview_stats(&stats)?;
@@ -1491,7 +1493,7 @@ fn capture_workers_finish_reports_typed_worker_panic_and_records_cleanup_failure
         preview: None,
         recording: None,
     };
-    cleanup_workers.drop_with_cleanup(Err("cleanup owner rejected begin cleanup".into()));
+    cleanup_workers.drop_with_cleanup(Err("cleanup owner rejected begin cleanup".to_owned()));
     let cleanup_failure = cleanup_probe
         .worker_cleanup_failure()
         .ok_or_else(|| {

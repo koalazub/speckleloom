@@ -1775,14 +1775,14 @@ fn seeded_run(seed: SimSeed) -> (String, StorageAccounting) {
     vfs.set_fault_plan(FaultPlan::new(rules).unwrap());
     let first = recorder.admit_block(&mut vfs, 10, 100, &[1, 2, 3, 4]);
     if first.is_ok() {
-        let _ = recorder.admit_block(&mut vfs, 20, 120, &[5, 6, 7, 8]);
+        let _second_admission = recorder.admit_block(&mut vfs, 20, 120, &[5, 6, 7, 8]);
     }
     let finish_time = clock
         .now()
         .checked_add(SimDuration::from_nanoseconds(1_000))
         .unwrap();
     clock.advance_to(finish_time).unwrap();
-    let _ = recorder.finish(&mut vfs, finish_time.nanoseconds());
+    let _finish_result = recorder.finish(&mut vfs, finish_time.nanoseconds());
     let _ = vfs.verify_invariants().unwrap();
     (vfs.state_hash().to_hex(), vfs.accounting())
 }

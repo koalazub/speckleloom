@@ -799,8 +799,10 @@ mod tests {
     impl Drop for TestWorker {
         fn drop(&mut self) {
             self.worker.close_output();
-            if let Some(handle) = self.output_thread.take() {
-                let _ = handle.join();
+            if let Some(handle) = self.output_thread.take()
+                && handle.join().is_err()
+            {
+                eprintln!("replay clip output thread panicked while shutting down");
             }
         }
     }

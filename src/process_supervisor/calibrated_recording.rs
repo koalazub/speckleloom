@@ -418,6 +418,19 @@ pub enum CalibratedRecordingTransitionError {
     InvalidTransition(CalibratedRecordingStage),
 }
 
+impl std::fmt::Display for CalibratedRecordingTransitionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotActive => formatter.write_str("calibrated recording is not active"),
+            Self::InvalidTransition(stage) => {
+                write!(formatter, "invalid calibrated recording transition from {}", stage.label())
+            }
+        }
+    }
+}
+
+impl std::error::Error for CalibratedRecordingTransitionError {}
+
 impl CalibratedRecordingState {
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Active { .. })

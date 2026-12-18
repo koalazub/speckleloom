@@ -566,7 +566,7 @@ impl RawRecordingSession {
     ) -> RawRecordingStop {
         let sink_detached = detach_sink();
         let (telemetry, admission_failure) = evidence();
-        let (writer, poison) = lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
+        let (mut writer, poison) = lock_recovering(&self.writer, MutexScope::RawEvt3Writer);
         let writer = writer.take();
         let admission_failure = if let Some(poison) = poison {
             admission_failure

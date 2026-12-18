@@ -6,8 +6,7 @@ use self::request::MCAP_MAGIC;
 #[cfg(test)]
 pub use self::request::ReplaySelectionError;
 pub use self::request::{
-    PickerOutcome, ReplayDerivationError, ReplayRequest, ReplaySourceKind,
-    classify_prompt_selection, is_raw_evt3,
+    PickerOutcome, ReplayRequest, ReplaySourceKind, classify_prompt_selection, is_raw_evt3,
 };
 pub use self::selection::{PlaybackSelection, ReplayCompletion, ReplaySelection};
 #[cfg(test)]

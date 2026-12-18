@@ -28,20 +28,20 @@ use support::{
 };
 
 fn expect_snapshot(reply: &ReplayReply, context: &str) -> TestResult<DecodedReplaySnapshot> {
-    reply
+    Ok(reply
         .snapshot
         .clone()
-        .ok_or_else(|| format!("{context}: missing snapshot in reply {reply:?}"))
+        .ok_or_else(|| format!("{context}: missing snapshot in reply {reply:?}"))?)
 }
 
 fn expect_receipt(
     reply: &ReplayReply,
     context: &str,
 ) -> TestResult<protocol::DecodedExportReceipt> {
-    reply
+    Ok(reply
         .receipt
         .clone()
-        .ok_or_else(|| format!("{context}: missing receipt in reply {reply:?}"))
+        .ok_or_else(|| format!("{context}: missing receipt in reply {reply:?}"))?)
 }
 
 fn assert_clean_shutdown(shutdown: &WorkerShutdown) -> TestResult<()> {
@@ -530,6 +530,7 @@ fn seek_step_pause_resume_and_typed_rejections() -> TestResult<()> {
     assert_eq!(first_filter.kind(), event_filters::FilterKind::Polarity);
     let filter_counts = filtered_snapshot
         .filter_counts
+        .clone()
         .ok_or_else(|| format!("filtered snapshot missing counts: {filtered_snapshot:?}"))?;
     assert!(filter_counts.retained_count > 0);
     assert!(filter_counts.retained_count < filter_counts.input_count);
@@ -1464,6 +1465,7 @@ fn relocate_source_rejects_mismatched_or_missing_recordings() -> TestResult<()> 
     );
     let _snapshot = applied
         .snapshot
+        .clone()
         .ok_or_else(|| format!("expected relocated snapshot, got {applied:?}"))?;
     let shutdown = process.shutdown()?;
     assert_clean_shutdown(&shutdown)?;
@@ -1724,6 +1726,7 @@ fn filter_change_commits_first_batch_counts_and_paused_preview_state() -> TestRe
     let snapshot = expect_snapshot(&filters, "filter refresh")?;
     let counts = snapshot
         .filter_counts
+        .clone()
         .ok_or_else(|| format!("filter refresh snapshot has no counts: {snapshot:?}"))?;
     assert!(counts.retained_count > 0);
     let after_events = before_events + counts.retained_count;

@@ -32,6 +32,30 @@ impl std::fmt::Display for UiStateLockError {
 
 impl std::error::Error for UiStateLockError {}
 
+#[derive(Debug)]
+pub(crate) enum PreferencesUpdateError {
+    Lock(UiStateLockError),
+    Validation(settings::SettingsValidationError),
+}
+
+impl std::fmt::Display for PreferencesUpdateError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Lock(error) => error.fmt(formatter),
+            Self::Validation(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for PreferencesUpdateError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Lock(error) => Some(error),
+            Self::Validation(error) => Some(error),
+        }
+    }
+}
+
 pub(crate) fn try_lock_preferences(
     preferences: &std::sync::Arc<std::sync::Mutex<settings::Settings>>,
 ) -> Result<std::sync::MutexGuard<'_, settings::Settings>, UiStateLockError> {

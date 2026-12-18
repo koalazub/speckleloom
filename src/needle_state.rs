@@ -349,7 +349,7 @@ impl NeedleState {
             match calibration.displacement_mm(*mean_voltage_v) {
                 Ok(center_mm) => {
                     let peak_to_peak_mm = match peak_to_peak_voltage_v {
-                        Some(value) => match calibration.peak_to_peak_mm(value) {
+                        Some(value) => match calibration.peak_to_peak_mm(*value) {
                             Ok(mm) => Some(mm),
                             Err(error) => {
                                 self.notice = Some(NeedleNotice::warning(error.to_string()));

@@ -533,7 +533,8 @@ impl SyntheticWorker {
             SyntheticRecording::Active { recorder, .. } => {
                 match recorder.submit(Arc::clone(&batch)) {
                     Ok(()) => None,
-                    Err(message) => {
+                    Err(error) => {
+                        let message = error.to_string();
                         recorder.mark_incomplete(message.clone());
                         Some(message)
                     }

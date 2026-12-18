@@ -10,7 +10,7 @@ use crate::capture_protocol::{
 };
 use crate::process_supervisor::{HotPixelMaskApplication, Phase, Snapshot};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum CameraControlError {
     Configuration {
         source: configuration::ConfigurationError,

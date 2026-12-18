@@ -24,14 +24,14 @@ use prophesee_events::{
 };
 use support::{TestResult, contracts, expect_error, with_context};
 
-fn source(error: &(dyn Error + 'static)) -> TestResult<&(dyn Error + 'static)> {
+fn source<'a>(error: &'a (dyn Error + 'static)) -> TestResult<&'a (dyn Error + 'static)> {
     let source = error
         .source()
         .ok_or_else(|| format!("error must expose a source: {error}"))?;
     Ok(source)
 }
 
-fn io_source(error: &(dyn Error + 'static)) -> TestResult<&io::Error> {
+fn io_source<'a>(error: &'a (dyn Error + 'static)) -> TestResult<&'a io::Error> {
     let source = source(error)?;
     let io_error = source
         .downcast_ref::<io::Error>()

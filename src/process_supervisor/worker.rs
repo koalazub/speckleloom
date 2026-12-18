@@ -386,10 +386,11 @@ pub fn request_stop(request: StopRequest<'_>) {
         }));
     }
     if !shutdown_input.is_some_and(|input| send_shutdown_command(input, stderr_text)) {
-        if let Err(error) = processes.deliver_signal_to_group(Pid(process_id), Signal::Interrupt) {
+        let interrupted = processes.deliver_signal_to_group(Pid(process_id), Signal::Interrupt);
+        if interrupted.is_empty() {
             append_limited(
                 stderr_text,
-                &format!("process group interrupt failed: {error}\n"),
+                "process group interrupt had no live tracked members\n",
             );
         }
         let process_group = format!("-{child_pid}");
@@ -1128,14 +1129,15 @@ pub fn run_worker(
                                 &format!("cleanup signal transition failed: {error}\n"),
                             );
                         }
-                    } else if !native_shutdown
-                        && let Err(error) =
-                            processes.deliver_signal_to_group(Pid(process_id), Signal::Kill)
-                    {
-                        append_limited(
-                            &mut stderr_text,
-                            &format!("cleanup process-group kill failed: {error}\n"),
-                        );
+                    } else if !native_shutdown {
+                        let killed =
+                            processes.deliver_signal_to_group(Pid(process_id), Signal::Kill);
+                        if killed.is_empty() {
+                            append_limited(
+                                &mut stderr_text,
+                                "cleanup process-group kill had no live tracked members\n",
+                            );
+                        }
                     }
                     match Command::new("/bin/kill")
                         .args(["-s", signal, &group])

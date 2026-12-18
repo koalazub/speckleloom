@@ -3521,7 +3521,7 @@ mod tests {
     use super::*;
     use crate::capture_protocol::{
         HotPixelBaselineReport, HotPixelCandidateReport, HotPixelProfileState, Source,
-        configuration::{CapabilityValue, Evk4DeviceCapabilities},
+        configuration::{BiasWritability, CapabilityValue, Evk4DeviceCapabilities},
     };
     use crate::process_supervisor::HotPixelBaselineLifecycle;
     use gpui::TestAppContext;

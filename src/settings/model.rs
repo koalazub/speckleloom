@@ -5,7 +5,9 @@ use std::{
 
 use native_instruments::{BenchInstrumentTargets, BenchPreset, ScopeChannel};
 
-use crate::needle_model::{CalibrationChange, NeedleCalibration, NeedleSoftLimits};
+use crate::needle_model::{
+    CalibrationChange, NeedleCalibration, NeedleCalibrationError, NeedleSoftLimits,
+};
 use crate::playback_shortcuts::PlaybackShortcuts;
 
 use super::bench::BenchToggle;
@@ -387,14 +389,14 @@ settings_changes! {
     needle_soft_limits: NeedleSoftLimits => SetNeedleSoftLimits,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SettingsValidationError {
     AccumulationMs(u32),
     EmptyOutputDirectory,
     PlaybackShortcuts(String),
     BenchPreset(String),
-    NeedleSoftLimits(String),
-    NeedleCalibration(String),
+    NeedleSoftLimits(NeedleCalibrationError),
+    NeedleCalibration(NeedleCalibrationError),
 }
 
 impl std::fmt::Display for SettingsValidationError {
@@ -407,15 +409,24 @@ impl std::fmt::Display for SettingsValidationError {
             Self::EmptyOutputDirectory => {
                 formatter.write_str("Output destination cannot be empty.")
             }
-            Self::PlaybackShortcuts(message)
-            | Self::BenchPreset(message)
-            | Self::NeedleSoftLimits(message)
-            | Self::NeedleCalibration(message) => formatter.write_str(message),
+            Self::PlaybackShortcuts(message) | Self::BenchPreset(message) => {
+                formatter.write_str(message)
+            }
+            Self::NeedleSoftLimits(error) | Self::NeedleCalibration(error) => {
+                write!(formatter, "{error}")
+            }
         }
     }
 }
 
-impl std::error::Error for SettingsValidationError {}
+impl std::error::Error for SettingsValidationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NeedleSoftLimits(source) | Self::NeedleCalibration(source) => Some(source),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum SettingsLoadError {

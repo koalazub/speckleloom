@@ -648,9 +648,8 @@ impl std::fmt::Display for ReplayControllerError {
             Self::NoTimeline => {
                 write!(formatter, "No replay timeline is ready.")
             }
-            Self::InvalidRange(reason) | Self::InvalidParameters(reason) => {
-                write!(formatter, "{reason}")
-            }
+            Self::InvalidRange(reason) => write!(formatter, "{reason}"),
+            Self::InvalidParameters(reason) => write!(formatter, "{reason}"),
             Self::InvalidSnapshot(reason) => write!(formatter, "{reason}"),
             Self::InvalidFilter { source } => match source {
                 event_filters::FilterError::SensorGeometryOverflow

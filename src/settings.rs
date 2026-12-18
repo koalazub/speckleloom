@@ -30,7 +30,7 @@ pub(crate) use bench::{
 };
 pub(crate) use model::{
     CentreView, DEFAULT_ACCUMULATION_MS, DefaultSource, Settings, SettingsChanges, SettingsCommand,
-    SettingsGroup, ThemeMode, WindowSize, preferences_revision,
+    SettingsGroup, SettingsValidationError, ThemeMode, WindowSize, preferences_revision,
 };
 #[cfg(test)]
 pub(crate) use model::{MAX_ACCUMULATION_MS, SettingsLoadError};

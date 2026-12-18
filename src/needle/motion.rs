@@ -363,7 +363,7 @@ pub fn resolve_motion(
             };
             let stale = now_unix_ms.saturating_sub(*measured_unix_ms) > STALE_READING_MS;
             let peak_to_peak_mm = match peak_to_peak_voltage_v {
-                Some(value) => match calibration.peak_to_peak_mm(value) {
+                Some(value) => match calibration.peak_to_peak_mm(*value) {
                     Ok(peak_to_peak_mm) => Some(peak_to_peak_mm),
                     Err(_) => None,
                 },

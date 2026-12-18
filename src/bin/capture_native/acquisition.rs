@@ -586,11 +586,11 @@ impl CaptureWorkers {
         }
     }
 
-    pub(super) fn drop_with_cleanup(&mut self, cleanup: Result<(), String>) {
+    pub(super) fn drop_with_cleanup<E: fmt::Display>(&mut self, cleanup: Result<(), E>) {
         if let Err(detail) = cleanup {
             let error = CaptureWorkersError::new(
                 CaptureWorkersPhase::BeginCleanup,
-                CaptureWorkersCause::CleanupOwner(detail),
+                CaptureWorkersCause::CleanupOwner(detail.to_string()),
             );
             self.record_failure(error);
         }
