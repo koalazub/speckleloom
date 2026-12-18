@@ -546,9 +546,7 @@ impl fmt::Debug for RecordingStorageSourceError {
 
 impl PartialEq for RecordingStorageSourceError {
     fn eq(&self, other: &Self) -> bool {
-        self.source
-            .as_ref()
-            .equals(other.source.as_ref())
+        self.source.as_ref().equals(other.source.as_ref())
     }
 }
 
