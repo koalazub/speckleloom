@@ -1,6 +1,5 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Write as _;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,7 +41,8 @@ use crate::runner::{
 use crate::scenarios::Simulation;
 use crate::storage::{
     Crc32, DerivedMcapReservation, FaultOutcome, FaultPlan, FaultRule, FaultTrigger,
-    FinalizationError, IoErrorClass, McapChannel, McapRecording, PiezoSample as StoragePiezoSample,
+    FinalizationError, FinalizationErrorKind, IoErrorClass, McapChannel,
+    McapRecording, PiezoSample as StoragePiezoSample,
     PiezoSpoolWriter, RAW_BLOCK_BODY_BYTES, RAW_BLOCK_MAGIC, RAW_COMPLETION_RECORD_BYTES,
     RAW_FILE_HEADER_BYTES, RAW_FILE_MAGIC, RAW_RECORD_HEADER_BYTES, RAW_RECORD_TRAILER_BYTES,
     RAW_RECORD_TRAILER_MAGIC, RawEvt3Recording, RecordingMarker, StorageLimits, StorageLimitsError,
@@ -84,6 +84,11 @@ const CAMERA_UNKNOWN_SERIAL: &str = "EVK4-SIM-9999";
 const RAW_RECORD_ATTACHMENT_MAGIC: [u8; 4] = *b"EVA1";
 const RAW_RECORD_KIND_BLOCK: u16 = 1;
 const RAW_RECORD_KIND_ATTACHMENT: u16 = 3;
+
+fn push_output_line(output: &mut String, arguments: std::fmt::Arguments<'_>) {
+    output.push_str(&arguments.to_string());
+    output.push('\n');
+}
 
 fn emit(
     context: &mut ScenarioContext<'_>,
@@ -703,8 +708,8 @@ impl PiezoLink for SimPiezoLink {
         if !self.ready_sent {
             let ready: &[u8] = b"# piezo-rp2040 v1\n# piezo state=ready\n";
             let count = ready.len().min(buffer.len());
-            if count > 0 {
-                buffer[..count].copy_from_slice(&ready[..count]);
+            for (destination, source) in buffer.iter_mut().zip(ready.iter()).take(count) {
+                *destination = *source;
             }
             self.ready_sent = true;
             return Ok(count);
@@ -716,11 +721,12 @@ impl PiezoLink for SimPiezoLink {
             ));
         };
         let count = bytes.len().min(buffer.len());
-        if count > 0 {
-            buffer[..count].copy_from_slice(&bytes[..count]);
+        for (destination, source) in buffer.iter_mut().zip(bytes.iter()).take(count) {
+            *destination = *source;
         }
         if count < bytes.len() {
-            self.queued_reads.push_front(bytes[count..].to_vec());
+            let remaining: Vec<u8> = bytes.iter().skip(count).copied().collect();
+            self.queued_reads.push_front(remaining);
         }
         Ok(count)
     }
@@ -829,10 +835,21 @@ struct VfsRecordingStorage {
     next_handle: u64,
     recordings: BTreeMap<u64, StoredRecording>,
     spool_samples: u64,
+    cleanup_failure: Option<RecordingStorageError>,
 }
 
 fn storage_failure(operation: &'static str, error: FinalizationError) -> RecordingStorageError {
     RecordingStorageError::new(operation, error.to_string())
+}
+
+fn recording_storage_cleanup_failure(
+    primary: RecordingStorageError,
+    cleanup: FinalizationError,
+) -> RecordingStorageError {
+    RecordingStorageError::new(
+        primary.operation,
+        format!("{}; cleanup failed: {cleanup}", primary.message),
+    )
 }
 
 fn parse_vfs_path(value: &str, operation: &'static str) -> Result<VfsPath, RecordingStorageError> {
@@ -1204,26 +1221,31 @@ fn parse_raw_evidence(bytes: &[u8]) -> Result<Vec<RawDerivedBlock>, RecordingSto
                 ));
             }
         };
-        let record_magic = &record_header[0..4];
-        let kind = u16::from_le_bytes([record_header[4], record_header[5]]);
-        let flags = u16::from_le_bytes([record_header[6], record_header[7]]);
+        let record_magic = match record_header.get(0..4) {
+            Some(value) => value,
+            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+        };
+        let kind = match read_u16_le(record_header, 4) {
+            Some(value) => value,
+            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+        };
+        let flags = match read_u16_le(record_header, 6) {
+            Some(value) => value,
+            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+        };
         if flags != 0 {
             return Err(raw_derivation_error(
                 "raw evidence record flags are nonzero",
             ));
         }
-        let body_len = u32::from_le_bytes([
-            record_header[8],
-            record_header[9],
-            record_header[10],
-            record_header[11],
-        ]) as usize;
-        let stored_crc = u32::from_le_bytes([
-            record_header[12],
-            record_header[13],
-            record_header[14],
-            record_header[15],
-        ]);
+        let body_len = match read_u32_le(record_header, 8) {
+            Some(value) => value as usize,
+            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+        };
+        let stored_crc = match read_u32_le(record_header, 12) {
+            Some(value) => value,
+            None => return Err(raw_derivation_error("raw evidence record header is truncated")),
+        };
         let body_start = header_end;
         let body_end = body_start
             .checked_add(body_len)
@@ -1341,17 +1363,14 @@ fn parse_piezo_spool_for_derivation(
     let mut offset = 0_usize;
     let mut records = Vec::new();
     while offset < bytes.len() {
-        if bytes.len() - offset < 4 {
-            return Err(raw_derivation_error(
-                "piezo spool record header is truncated",
-            ));
-        }
-        let length = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
+        let length = match read_u32_le(bytes, offset) {
+            Some(value) => value as usize,
+            None => {
+                return Err(raw_derivation_error(
+                    "piezo spool record header is truncated",
+                ));
+            }
+        };
         let payload_start = offset
             .checked_add(4)
             .ok_or_else(|| raw_derivation_error("piezo spool offset overflows"))?;
@@ -1485,19 +1504,25 @@ fn write_derived_mcap(
         },
     };
     if let Some(error) = first_error {
-        let _ = reservation.release(vfs);
-        return Err(RecordingStorageError::new(
-            "derive_mcap_from_raw",
-            error.to_string(),
-        ));
+        let primary = RecordingStorageError::new("derive_mcap_from_raw", error.to_string());
+        return match reservation.release(vfs) {
+            Ok(()) => Err(primary),
+            Err(cleanup_error) => Err(recording_storage_cleanup_failure(primary, cleanup_error)),
+        };
     }
     if let Err(error) = validate_mcap_path(vfs, destination) {
-        let _ = reservation.release(vfs);
-        return Err(storage_failure("derive_mcap_from_raw", error));
+        let primary = storage_failure("derive_mcap_from_raw", error);
+        return match reservation.release(vfs) {
+            Ok(()) => Err(primary),
+            Err(cleanup_error) => Err(recording_storage_cleanup_failure(primary, cleanup_error)),
+        };
     }
     if let Err(error) = reservation.commit(vfs) {
-        let _ = reservation.release(vfs);
-        return Err(storage_failure("derive_mcap_from_raw", error));
+        let primary = storage_failure("derive_mcap_from_raw", error);
+        return match reservation.release(vfs) {
+            Ok(()) => Err(primary),
+            Err(cleanup_error) => Err(recording_storage_cleanup_failure(primary, cleanup_error)),
+        };
     }
     if let Err(error) = reservation.release(vfs) {
         return Err(storage_failure("derive_mcap_from_raw", error));
@@ -1513,7 +1538,14 @@ impl VfsRecordingStorage {
             next_handle: 1,
             recordings: BTreeMap::new(),
             spool_samples: 0,
+            cleanup_failure: None,
         })
+    }
+
+    fn latch_cleanup_failure(&mut self, error: RecordingStorageError) {
+        if self.cleanup_failure.is_none() {
+            self.cleanup_failure = Some(error);
+        }
     }
 
     fn inject_vfs_fault(
@@ -1565,6 +1597,12 @@ impl VfsRecordingStorage {
                 code: 251,
                 source: SimulationCause::StorageInvariant(source),
             })?;
+        if let Some(error) = &self.cleanup_failure {
+            return Err(SimulationError::InvariantSource {
+                code: 254,
+                source: SimulationCause::RecordingStorage(error.clone()),
+            });
+        }
         let Some((_, record)) = self.recordings.iter().next() else {
             return Ok(());
         };
@@ -1698,8 +1736,19 @@ impl RecordingStorage for VfsRecordingStorage {
         let mcap = match McapRecording::create(&mut self.vfs, &recording_path) {
             Ok(mcap) => mcap,
             Err(error) => {
-                let _ = raw.finish(&mut self.vfs, 0);
-                return Err(storage_failure("create_recording", error));
+                let primary = storage_failure("create_recording", error);
+                return match raw.finish(&mut self.vfs, 0) {
+                    Ok(_) => Err(primary),
+                    Err(cleanup_error)
+                        if cleanup_error.kind == FinalizationErrorKind::PreconditionFailed
+                            && cleanup_error.cleanup_error.is_none() =>
+                    {
+                        Err(primary)
+                    }
+                    Err(cleanup_error) => {
+                        Err(recording_storage_cleanup_failure(primary, cleanup_error))
+                    }
+                };
             }
         };
         let handle = RecordingStorageHandle::new(self.next_handle);
@@ -2054,23 +2103,47 @@ impl RecordingStorage for VfsRecordingStorage {
 
     fn preserve_piezo_spool(&mut self, handle: RecordingStorageHandle) {
         let Self {
-            vfs, recordings, ..
+            vfs,
+            recordings,
+            cleanup_failure,
+            ..
         } = self;
-        if let Ok(record) = stored_recording_mut(recordings, handle, "preserve_piezo_spool")
-            && let Some(writer) = record.piezo.take()
+        let result = match stored_recording_mut(recordings, handle, "preserve_piezo_spool") {
+            Ok(record) => match record.piezo.take() {
+                Some(writer) => writer
+                    .preserve(vfs)
+                    .map_err(|error| storage_failure("preserve_piezo_spool", error)),
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result
+            && cleanup_failure.is_none()
         {
-            let _ = writer.preserve(vfs);
+            *cleanup_failure = Some(error);
         }
     }
 
     fn discard_piezo_spool(&mut self, handle: RecordingStorageHandle) {
         let Self {
-            vfs, recordings, ..
+            vfs,
+            recordings,
+            cleanup_failure,
+            ..
         } = self;
-        if let Ok(record) = stored_recording_mut(recordings, handle, "discard_piezo_spool")
-            && let Some(writer) = record.piezo.take()
+        let result = match stored_recording_mut(recordings, handle, "discard_piezo_spool") {
+            Ok(record) => match record.piezo.take() {
+                Some(writer) => writer
+                    .discard(vfs)
+                    .map_err(|error| storage_failure("discard_piezo_spool", error)),
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result
+            && cleanup_failure.is_none()
         {
-            let _ = writer.discard(vfs);
+            *cleanup_failure = Some(error);
         }
     }
 
@@ -2083,10 +2156,14 @@ impl RecordingStorage for VfsRecordingStorage {
     }
 
     fn remove_piezo_spool(&mut self, recording_path: &str) {
-        let Ok(path) = parse_vfs_path(recording_path, "remove_piezo_spool") else {
-            return;
+        let result = match parse_vfs_path(recording_path, "remove_piezo_spool") {
+            Ok(path) => crate::storage::remove_piezo_spool(&mut self.vfs, &path)
+                .map_err(|error| storage_failure("remove_piezo_spool", error)),
+            Err(error) => Err(error),
         };
-        let _ = crate::storage::remove_piezo_spool(&mut self.vfs, &path);
+        if let Err(error) = result {
+            self.latch_cleanup_failure(error);
+        }
     }
 
     fn discard_incomplete_output(
@@ -2754,7 +2831,7 @@ impl AcquisitionSimulation {
             let raw = self.rng_piezo.below(4096) as u16;
             let ticks = self.next_piezo_tick;
             self.next_piezo_tick = self.next_piezo_tick.saturating_add(50);
-            let _ = writeln!(chunk, "{ticks},{raw}");
+            push_output_line(&mut chunk, format_args!("{ticks},{raw}"));
         }
         self.piezo_link.queue_sample_lines(chunk.into_bytes());
         let mut attempts = 0_u32;
@@ -5064,7 +5141,9 @@ impl Simulation for AcquisitionSimulation {
         if !self.shutdown_done {
             return Err(SimulationError::Invariant { code: 200 });
         }
-        let summary = self.summary.unwrap_or_default();
+        let Some(summary) = self.summary else {
+            return Err(SimulationError::Invariant { code: 202 });
+        };
         let Some(core) = self.core.as_ref() else {
             return Err(SimulationError::Invariant { code: 201 });
         };
@@ -5076,177 +5155,335 @@ impl Simulation for AcquisitionSimulation {
         let accounting = storage.vfs.accounting();
         let (raw_durable, derived_durable, derived_markers_present) = storage.artifact_health();
         let mut output = String::new();
-        let _ = writeln!(output, "capture-sim-output 1");
-        let _ = writeln!(output, "scenario=acquisition_recording");
-        let _ = writeln!(output, "seed={}", self.seed.value());
-        let _ = writeln!(output, "camera_opens={}", self.camera_opens);
-        let _ = writeln!(output, "camera_reconnects={}", self.camera_reconnects);
-        let _ = writeln!(output, "camera_retries={}", self.camera_retries);
-        let _ = writeln!(
-            output,
-            "camera_topology_closes={}",
-            self.camera_topology_closes
+        push_output_line(&mut output, format_args!("capture-sim-output 1"));
+        push_output_line(&mut output, format_args!("scenario=acquisition_recording"));
+        push_output_line(&mut output, format_args!("seed={}", self.seed.value()));
+        push_output_line(&mut output, format_args!("camera_opens={}", self.camera_opens));
+        push_output_line(
+            &mut output,
+            format_args!("camera_reconnects={}", self.camera_reconnects),
         );
-        let _ = writeln!(output, "camera_ambiguities={}", self.camera_ambiguities);
-        let _ = writeln!(
-            output,
-            "camera_ambiguity_resolutions={}",
-            self.camera_ambiguity_resolutions
+        push_output_line(
+            &mut output,
+            format_args!("camera_retries={}", self.camera_retries),
         );
-        let _ = writeln!(
-            output,
-            "camera_ambiguity_rejections={}",
-            self.camera_ambiguity_rejections
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_topology_closes={}",
+                self.camera_topology_closes
+            ),
         );
-        let _ = writeln!(
-            output,
-            "camera_stale_probes_rejected={}",
-            self.camera_stale_probes_rejected
+        push_output_line(
+            &mut output,
+            format_args!("camera_ambiguities={}", self.camera_ambiguities),
         );
-        let _ = writeln!(
-            output,
-            "camera_retry_deadline_noops={}",
-            self.camera_retry_deadline_noops
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_ambiguity_resolutions={}",
+                self.camera_ambiguity_resolutions
+            ),
         );
-        let _ = writeln!(
-            output,
-            "camera_retry_backoff_ns={}",
-            self.camera_retry_backoff_ns
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_ambiguity_rejections={}",
+                self.camera_ambiguity_rejections
+            ),
         );
-        let _ = writeln!(output, "config_readbacks={}", self.config_readbacks);
-        let _ = writeln!(output, "session_reopens={}", self.session_reopens);
-        let _ = writeln!(output, "start_rejections={}", self.start_rejections);
-        let _ = writeln!(output, "clock_regressions={}", self.clock_regressions);
-        let _ = writeln!(output, "invalid_batches={}", self.invalid_batches);
-        let _ = writeln!(output, "decode_errors={}", self.decode_errors);
-        let _ = writeln!(output, "protocol_overflows={}", self.protocol_overflows);
-        let _ = writeln!(output, "hot_pixel_candidates={}", self.hot_pixel_candidates);
-        let _ = writeln!(
-            output,
-            "hot_pixel_packet_bytes={}",
-            self.hot_pixel_packet_bytes
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_stale_probes_rejected={}",
+                self.camera_stale_probes_rejected
+            ),
         );
-        let _ = writeln!(output, "preview_frames={}", self.preview_frames);
-        let _ = writeln!(output, "preview_skipped={preview_skipped}");
-        let _ = writeln!(
-            output,
-            "preview_failures_recovered={}",
-            self.preview_failures_recovered
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_retry_deadline_noops={}",
+                self.camera_retry_deadline_noops
+            ),
         );
-        let _ = writeln!(
-            output,
-            "rerun_sampled_events={}",
-            core.rerun().sampled_events()
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_retry_backoff_ns={}",
+                self.camera_retry_backoff_ns
+            ),
         );
-        let _ = writeln!(
-            output,
-            "rerun_skipped_batches={}",
-            core.rerun().skipped_batches()
+        push_output_line(
+            &mut output,
+            format_args!("config_readbacks={}", self.config_readbacks),
         );
-        let _ = writeln!(
-            output,
-            "rerun_failures_recovered={}",
-            self.rerun_failures_recovered
+        push_output_line(
+            &mut output,
+            format_args!("session_reopens={}", self.session_reopens),
         );
-        let _ = writeln!(output, "faults_applied={}", self.faults_applied);
-        let _ = writeln!(output, "faults_observed={}", self.faults_observed);
-        let _ = writeln!(output, "faults_recovered={}", self.faults_recovered);
-        let _ = writeln!(
-            output,
-            "storage_injected_faults={}",
-            accounting.injected_faults
+        push_output_line(
+            &mut output,
+            format_args!("start_rejections={}", self.start_rejections),
         );
-        let _ = writeln!(output, "storage_operations={}", accounting.operations);
-        let _ = writeln!(output, "storage_open_handles={}", accounting.open_handles);
-        let _ = writeln!(
-            output,
-            "camera_decoded_blocks={}",
-            self.camera_decoder.decoded_blocks
+        push_output_line(
+            &mut output,
+            format_args!("clock_regressions={}", self.clock_regressions),
         );
-        let _ = writeln!(
-            output,
-            "camera_polled_events={}",
-            self.camera_runtime.polled_events
+        push_output_line(
+            &mut output,
+            format_args!("invalid_batches={}", self.invalid_batches),
         );
-        let _ = writeln!(
-            output,
-            "camera_configuration_updates={}",
-            self.camera_runtime.configuration_updates
+        push_output_line(
+            &mut output,
+            format_args!("decode_errors={}", self.decode_errors),
         );
-        let _ = writeln!(output, "piezo_waits={}", self.piezo_waiter.waits());
-        let _ = writeln!(output, "piezo_waited_ns={}", self.piezo_waiter.waited_ns());
-        let _ = writeln!(
-            output,
-            "piezo_link_writes={}",
-            self.piezo_link.write_count()
+        push_output_line(
+            &mut output,
+            format_args!("protocol_overflows={}", self.protocol_overflows),
         );
-        let _ = writeln!(
-            output,
-            "queue_overflow_aborts={}",
-            self.queue_overflow_aborts
+        push_output_line(
+            &mut output,
+            format_args!("hot_pixel_candidates={}", self.hot_pixel_candidates),
         );
-        let _ = writeln!(output, "admitted_events={}", summary.events_admitted);
-        let _ = writeln!(output, "admitted_triggers={}", summary.triggers_admitted);
-        let _ = writeln!(output, "admitted_piezo={}", summary.piezo_samples_admitted);
-        let _ = writeln!(output, "derived_events={}", summary.mcap_events_written);
-        let _ = writeln!(output, "derived_triggers={}", summary.mcap_triggers_written);
-        let _ = writeln!(output, "derived_piezo={}", summary.mcap_piezo_written);
-        let _ = writeln!(
-            output,
-            "raw_blocks_admitted={}",
-            summary.raw_blocks_admitted
+        push_output_line(
+            &mut output,
+            format_args!(
+                "hot_pixel_packet_bytes={}",
+                self.hot_pixel_packet_bytes
+            ),
         );
-        let _ = writeln!(
-            output,
-            "raw_blocks_written={}",
-            self.raw_blocks_final_written
+        push_output_line(
+            &mut output,
+            format_args!("preview_frames={}", self.preview_frames),
         );
-        let _ = writeln!(output, "raw_bytes_admitted={}", summary.raw_bytes_admitted);
-        let _ = writeln!(output, "raw_bytes_written={}", self.raw_bytes_final_written);
-        let _ = writeln!(output, "raw_complete={}", u64::from(self.raw_complete));
-        let _ = writeln!(
-            output,
-            "derived_complete={}",
-            u64::from(self.derived_complete)
+        push_output_line(
+            &mut output,
+            format_args!("preview_skipped={preview_skipped}"),
         );
-        let _ = writeln!(
-            output,
-            "recording_lifecycle={}",
-            recording_lifecycle_name(core.stats().lifecycle())
+        push_output_line(
+            &mut output,
+            format_args!(
+                "preview_failures_recovered={}",
+                self.preview_failures_recovered
+            ),
         );
-        let _ = writeln!(
-            output,
-            "raw_phase={}",
-            raw_phase_name(core.stats().raw.phase())
+        push_output_line(
+            &mut output,
+            format_args!(
+                "rerun_sampled_events={}",
+                core.rerun().sampled_events()
+            ),
         );
-        let _ = writeln!(
-            output,
-            "derived_phase={}",
-            core.stats().derived.phase.summary_label()
+        push_output_line(
+            &mut output,
+            format_args!(
+                "rerun_skipped_batches={}",
+                core.rerun().skipped_batches()
+            ),
         );
-        let _ = writeln!(
-            output,
-            "derived_recovery_attempts={}",
-            core.stats().derived.recovery_attempts
+        push_output_line(
+            &mut output,
+            format_args!(
+                "rerun_failures_recovered={}",
+                self.rerun_failures_recovered
+            ),
         );
-        let _ = writeln!(output, "raw_durable={}", u64::from(raw_durable));
-        let _ = writeln!(output, "derived_durable={}", u64::from(derived_durable));
-        let _ = writeln!(output, "derived_markers_present={derived_markers_present}");
-        let _ = writeln!(output, "failed_channels={}", self.failed_channels);
+        push_output_line(
+            &mut output,
+            format_args!("faults_applied={}", self.faults_applied),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("faults_observed={}", self.faults_observed),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("faults_recovered={}", self.faults_recovered),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "storage_injected_faults={}",
+                accounting.injected_faults
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("storage_operations={}", accounting.operations),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("storage_open_handles={}", accounting.open_handles),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_decoded_blocks={}",
+                self.camera_decoder.decoded_blocks
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_polled_events={}",
+                self.camera_runtime.polled_events
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "camera_configuration_updates={}",
+                self.camera_runtime.configuration_updates
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("piezo_waits={}", self.piezo_waiter.waits()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("piezo_waited_ns={}", self.piezo_waiter.waited_ns()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "piezo_link_writes={}",
+                self.piezo_link.write_count()
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "queue_overflow_aborts={}",
+                self.queue_overflow_aborts
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("admitted_events={}", summary.events_admitted),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("admitted_triggers={}", summary.triggers_admitted),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("admitted_piezo={}", summary.piezo_samples_admitted),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("derived_events={}", summary.mcap_events_written),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("derived_triggers={}", summary.mcap_triggers_written),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("derived_piezo={}", summary.mcap_piezo_written),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "raw_blocks_admitted={}",
+                summary.raw_blocks_admitted
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "raw_blocks_written={}",
+                self.raw_blocks_final_written
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("raw_bytes_admitted={}", summary.raw_bytes_admitted),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("raw_bytes_written={}", self.raw_bytes_final_written),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("raw_complete={}", u64::from(self.raw_complete)),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "derived_complete={}",
+                u64::from(self.derived_complete)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "recording_lifecycle={}",
+                recording_lifecycle_name(core.stats().lifecycle())
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "raw_phase={}",
+                raw_phase_name(core.stats().raw.phase())
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "derived_phase={}",
+                core.stats().derived.phase.summary_label()
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "derived_recovery_attempts={}",
+                core.stats().derived.recovery_attempts
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("raw_durable={}", u64::from(raw_durable)),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("derived_durable={}", u64::from(derived_durable)),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("derived_markers_present={derived_markers_present}"),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("failed_channels={}", self.failed_channels),
+        );
         let failed_names = ChannelId::ALL
             .iter()
             .filter(|channel| core.channels().is_failed(**channel))
             .map(|channel| channel_trace(*channel).name())
             .collect::<Vec<_>>()
             .join(",");
-        let _ = writeln!(output, "failed_channel_names={failed_names}");
-        let _ = writeln!(
-            output,
-            "queue_pending_bytes={}",
-            core.queue().pending_bytes()
+        push_output_line(
+            &mut output,
+            format_args!("failed_channel_names={failed_names}"),
         );
-        let _ = writeln!(output, "queue_items={}", core.queue().len());
-        let _ = writeln!(output, "piezo_spool_samples={}", storage.spool_samples);
+        push_output_line(
+            &mut output,
+            format_args!(
+                "queue_pending_bytes={}",
+                core.queue().pending_bytes()
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("queue_items={}", core.queue().len()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("piezo_spool_samples={}", storage.spool_samples),
+        );
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
             return Err(SimulationError::OutputTooLarge {

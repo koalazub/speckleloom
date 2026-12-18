@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use crate::clock::SimDuration;
 use crate::kernel::{ActorId, MessageId, WakeId, WakeReason};
 use crate::plan::{FaultSpec, FaultTarget, ScenarioId, StorageFault};
 use crate::rng::{DetRng, RngDomain, RngStream, SimSeed};
-use crate::runner::{MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationError, SimulationEvent};
+use crate::runner::{
+    MAX_RUN_OUTPUT_BYTES, ScenarioContext, SimulationCause, SimulationError, SimulationEvent,
+};
 use crate::storage::{
     AppendOpen, ClipLimits, ClipMode, ClipRequest, DerivedMcapReservation, ExportDirectory,
     FaultOutcome, FaultPlan, FaultRule, FaultTrigger, FinalizationError, FinalizationErrorKind,
@@ -35,6 +36,11 @@ const CLIENT_INTERVAL_JITTER_NS: u64 = 300;
 const RESPONSE_MIN_NS: u64 = 40;
 const RESPONSE_JITTER_NS: u64 = 120;
 const REQUEST_TIMEOUT_NS: u64 = 2_000;
+
+fn push_output_line(output: &mut String, arguments: std::fmt::Arguments<'_>) {
+    output.push_str(&arguments.to_string());
+    output.push('\n');
+}
 
 pub trait Simulation {
     fn start(&mut self, context: &mut ScenarioContext<'_>) -> Result<(), SimulationError>;
@@ -414,30 +420,41 @@ impl Simulation for ProtocolPipelineSimulation {
 
     fn canonical_output(&self) -> Result<Vec<u8>, SimulationError> {
         let mut output = String::new();
-        let _ = writeln!(output, "capture-sim-output 1");
-        let _ = writeln!(output, "scenario=protocol_pipeline");
-        let _ = writeln!(output, "completed={}", self.client.completed.len());
+        push_output_line(&mut output, format_args!("capture-sim-output 1"));
+        push_output_line(&mut output, format_args!("scenario=protocol_pipeline"));
+        push_output_line(
+            &mut output,
+            format_args!("completed={}", self.client.completed.len()),
+        );
         for completed in &self.client.completed {
-            let _ = writeln!(
-                output,
-                "request sequence={} payload_bytes={} attempts={}",
-                completed.sequence, completed.payload_bytes, completed.attempts
+            push_output_line(
+                &mut output,
+                format_args!(
+                    "request sequence={} payload_bytes={} attempts={}",
+                    completed.sequence, completed.payload_bytes, completed.attempts
+                ),
             );
         }
-        let _ = writeln!(
-            output,
-            "client_duplicate_rejections={}",
-            self.client.duplicate_rejections
+        push_output_line(
+            &mut output,
+            format_args!(
+                "client_duplicate_rejections={}",
+                self.client.duplicate_rejections
+            ),
         );
-        let _ = writeln!(
-            output,
-            "client_unknown_rejections={}",
-            self.client.unknown_rejections
+        push_output_line(
+            &mut output,
+            format_args!(
+                "client_unknown_rejections={}",
+                self.client.unknown_rejections
+            ),
         );
-        let _ = writeln!(
-            output,
-            "server_rejections={}",
-            self.server.rejected_requests
+        push_output_line(
+            &mut output,
+            format_args!(
+                "server_rejections={}",
+                self.server.rejected_requests
+            ),
         );
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
@@ -666,75 +683,160 @@ impl Simulation for SupervisorProcessSimulation {
             return Err(SimulationError::Invariant { code: 2 });
         };
         let mut output = String::new();
-        let _ = writeln!(output, "capture-sim-output 1");
-        let _ = writeln!(output, "scenario=supervisor_process");
-        let _ = writeln!(output, "seed={}", report.seed.value());
-        let _ = writeln!(output, "fault={}", report.fault.name());
-        let _ = writeln!(output, "faults_applied={}", self.faults_applied);
-        let _ = writeln!(output, "outcome={}", report.outcome.name());
-        let _ = writeln!(output, "report_steps={}", report.steps);
-        let _ = writeln!(output, "virtual_time_ns={}", report.virtual_time_ns);
-        let _ = writeln!(output, "protocol_failures={}", report.protocol_failures);
-        let _ = writeln!(output, "stale_rejections={}", report.stale_rejections);
-        let _ = writeln!(
-            output,
-            "duplicate_rejections={}",
-            report.duplicate_rejections
+        push_output_line(&mut output, format_args!("capture-sim-output 1"));
+        push_output_line(&mut output, format_args!("scenario=supervisor_process"));
+        push_output_line(
+            &mut output,
+            format_args!("seed={}", report.seed.value()),
         );
-        let _ = writeln!(output, "wake_signals={}", report.wake_signals);
-        let _ = writeln!(output, "wake_takes={}", report.wake_takes);
-        let _ = writeln!(output, "notifications={}", report.notifications);
-        let _ = writeln!(output, "stdout_peak_bytes={}", report.stdout_peak_bytes);
-        let _ = writeln!(
-            output,
-            "stdout_rejected_bytes={}",
-            report.stdout_rejected_bytes
+        push_output_line(
+            &mut output,
+            format_args!("fault={}", report.fault.name()),
         );
-        let _ = writeln!(output, "stderr_bytes={}", report.stderr_bytes);
-        let _ = writeln!(output, "stderr_dropped={}", report.stderr_dropped);
-        let _ = writeln!(output, "process_reaped={}", report.process_reaped);
-        let _ = writeln!(output, "poisoned={}", report.poisoned);
-        let _ = writeln!(
-            output,
-            "slow_consumer_latched={}",
-            report.slow_consumer_latched
+        push_output_line(
+            &mut output,
+            format_args!("faults_applied={}", self.faults_applied),
         );
-        let _ = writeln!(output, "cleanup_escalations={}", report.cleanup_escalations);
+        push_output_line(
+            &mut output,
+            format_args!("outcome={}", report.outcome.name()),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("report_steps={}", report.steps),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("virtual_time_ns={}", report.virtual_time_ns),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("protocol_failures={}", report.protocol_failures),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("stale_rejections={}", report.stale_rejections),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "duplicate_rejections={}",
+                report.duplicate_rejections
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("wake_signals={}", report.wake_signals),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("wake_takes={}", report.wake_takes),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("notifications={}", report.notifications),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("stdout_peak_bytes={}", report.stdout_peak_bytes),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "stdout_rejected_bytes={}",
+                report.stdout_rejected_bytes
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("stderr_bytes={}", report.stderr_bytes),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("stderr_dropped={}", report.stderr_dropped),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("process_reaped={}", report.process_reaped),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("poisoned={}", report.poisoned),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "slow_consumer_latched={}",
+                report.slow_consumer_latched
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("cleanup_escalations={}", report.cleanup_escalations),
+        );
         let stages = report
             .cleanup_stages
             .iter()
             .map(|stage| stage.label())
             .collect::<Vec<_>>()
             .join(",");
-        let _ = writeln!(output, "cleanup_stages={stages}");
-        let _ = writeln!(
-            output,
-            "cleanup_effects={}",
-            report.cleanup_effects.join(",")
+        push_output_line(
+            &mut output,
+            format_args!("cleanup_stages={stages}"),
         );
-        let _ = writeln!(output, "commands={}", report.commands.len());
+        push_output_line(
+            &mut output,
+            format_args!(
+                "cleanup_effects={}",
+                report.cleanup_effects.join(",")
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("commands={}", report.commands.len()),
+        );
         for command in &report.commands {
             let label = match command.result {
                 Some(Ok(())) => "ok",
                 Some(Err(error)) => error.name(),
                 None => "unresolved",
             };
-            let _ = writeln!(
-                output,
-                "command sequence={} kind={} result={label}",
-                command.sequence,
-                command.kind.label()
+            push_output_line(
+                &mut output,
+                format_args!(
+                    "command sequence={} kind={} result={label}",
+                    command.sequence,
+                    command.kind.label()
+                ),
             );
         }
-        let _ = writeln!(output, "session_errors={}", report.session_errors.len());
+        push_output_line(
+            &mut output,
+            format_args!("session_errors={}", report.session_errors.len()),
+        );
         for error in &report.session_errors {
-            let _ = writeln!(output, "session_error={error}");
+            push_output_line(
+                &mut output,
+                format_args!("session_error={error}"),
+            );
         }
-        let _ = writeln!(output, "report_trace_hash={}", report.trace_hash);
-        let _ = writeln!(output, "report_output_hash={}", report.output_hash);
-        let _ = writeln!(output, "report_trace_entries={}", report.trace.len());
+        push_output_line(
+            &mut output,
+            format_args!("report_trace_hash={}", report.trace_hash),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("report_output_hash={}", report.output_hash),
+        );
+        push_output_line(
+            &mut output,
+            format_args!("report_trace_entries={}", report.trace.len()),
+        );
         for entry in &report.trace {
-            let _ = writeln!(output, "report_trace={entry}");
+            push_output_line(
+                &mut output,
+                format_args!("report_trace={entry}"),
+            );
         }
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
@@ -778,7 +880,10 @@ fn storage_limits() -> StorageLimits {
 fn storage_path(input: &str) -> Result<VfsPath, SimulationError> {
     match VfsPath::parse(input) {
         Ok(path) => Ok(path),
-        Err(_) => Err(SimulationError::Invariant { code: 1_101 }),
+        Err(source) => Err(SimulationError::InvariantSource {
+            code: 1_101,
+            source: SimulationCause::Path(source),
+        }),
     }
 }
 
@@ -813,7 +918,10 @@ fn storage_check(condition: bool, code: u32) -> Result<(), SimulationError> {
 fn storage_fault_plan(rules: Vec<FaultRule>) -> Result<FaultPlan, SimulationError> {
     match FaultPlan::new(rules) {
         Ok(plan) => Ok(plan),
-        Err(_) => Err(SimulationError::Invariant { code: 1_102 }),
+        Err(source) => Err(SimulationError::InvariantSource {
+            code: 1_102,
+            source: SimulationCause::FaultPlan(source),
+        }),
     }
 }
 
@@ -898,8 +1006,10 @@ fn write_pressure_file(vfs: &mut Vfs, path: &VfsPath, bytes: u64) -> Result<(), 
     let mut remaining = bytes;
     while remaining > 0 {
         let chunk = remaining.min(pattern.len() as u64) as usize;
-        vfs.write_all(handle, &pattern[..chunk])
-            .map_err(storage_failure)?;
+        let Some(slice) = pattern.as_slice().get(..chunk) else {
+            return Err(SimulationError::Invariant { code: 1_106 });
+        };
+        vfs.write_all(handle, slice).map_err(storage_failure)?;
         remaining = remaining.saturating_sub(chunk as u64);
     }
     vfs.flush(handle).map_err(storage_failure)?;
@@ -1465,8 +1575,8 @@ impl StorageSimulation {
                 storage_check(
                     vfs.symlink_metadata(&marker).is_ok()
                         && vfs.symlink_metadata(&recovery).is_ok()
-                        && vfs.same_file(&marker, &recovery).unwrap_or(false)
-                        && vfs.same_file(&staged, &destination).unwrap_or(false),
+                        && vfs.same_file(&marker, &recovery) == Ok(true)
+                        && vfs.same_file(&staged, &destination) == Ok(true),
                     1_433,
                 )?;
                 vfs.set_fault_plan(FaultPlan::empty());
@@ -2234,79 +2344,126 @@ impl Simulation for StorageSimulation {
 
     fn canonical_output(&self) -> Result<Vec<u8>, SimulationError> {
         let accounting = self.accounting;
-        let state_hash = self.state_hash.clone().unwrap_or_else(|| {
-            self.vfs
-                .as_ref()
-                .map(|vfs| vfs.state_hash().to_hex())
-                .unwrap_or_default()
-        });
+        let state_hash = match &self.state_hash {
+            Some(hash) => hash.clone(),
+            None => match self.vfs.as_ref() {
+                Some(vfs) => vfs.state_hash().to_hex(),
+                None => String::new(),
+            },
+        };
         let mut output = String::new();
-        let _ = writeln!(output, "capture-sim-output 1");
-        let _ = writeln!(output, "scenario=storage_lifecycle");
-        let _ = writeln!(output, "seed={}", self.seed.value());
-        let _ = writeln!(output, "faults_applied={}", self.faults_applied);
-        let _ = writeln!(output, "faults_verified={}", self.faults_verified);
-        let _ = writeln!(output, "phases={}", self.phase_index);
-        let _ = writeln!(output, "artifacts={}", self.expectations.len());
-        let _ = writeln!(output, "crash_verified={}", self.crash_verified);
-        let _ = writeln!(
-            output,
-            "finalization_verified={}",
-            self.finalization_verified
+        push_output_line(&mut output, format_args!("capture-sim-output 1"));
+        push_output_line(&mut output, format_args!("scenario=storage_lifecycle"));
+        push_output_line(
+            &mut output,
+            format_args!("seed={}", self.seed.value()),
         );
-        let _ = writeln!(output, "state_sha256={state_hash}");
-        let _ = writeln!(
-            output,
-            "total_file_bytes={}",
-            accounting.map_or(0, |entry| entry.total_file_bytes)
+        push_output_line(
+            &mut output,
+            format_args!("faults_applied={}", self.faults_applied),
         );
-        let _ = writeln!(
-            output,
-            "durable_file_bytes={}",
-            accounting.map_or(0, |entry| entry.durable_file_bytes)
+        push_output_line(
+            &mut output,
+            format_args!("faults_verified={}", self.faults_verified),
         );
-        let _ = writeln!(
-            output,
-            "peak_file_bytes={}",
-            accounting.map_or(0, |entry| entry.peak_file_bytes)
+        push_output_line(
+            &mut output,
+            format_args!("phases={}", self.phase_index),
         );
-        let _ = writeln!(
-            output,
-            "volatile_file_bytes={}",
-            accounting.map_or(0, |entry| entry.volatile_file_bytes)
+        push_output_line(
+            &mut output,
+            format_args!("artifacts={}", self.expectations.len()),
         );
-        let _ = writeln!(
-            output,
-            "file_inodes={}",
-            accounting.map_or(0, |entry| entry.file_inodes)
+        push_output_line(
+            &mut output,
+            format_args!("crash_verified={}", self.crash_verified),
         );
-        let _ = writeln!(
-            output,
-            "open_handles={}",
-            accounting.map_or(0, |entry| entry.open_handles)
+        push_output_line(
+            &mut output,
+            format_args!(
+                "finalization_verified={}",
+                self.finalization_verified
+            ),
         );
-        let _ = writeln!(
-            output,
-            "short_writes={}",
-            accounting.map_or(0, |entry| entry.short_writes)
+        push_output_line(
+            &mut output,
+            format_args!("state_sha256={state_hash}"),
         );
-        let _ = writeln!(
-            output,
-            "injected_faults={}",
-            accounting.map_or(0, |entry| entry.injected_faults)
+        push_output_line(
+            &mut output,
+            format_args!(
+                "total_file_bytes={}",
+                accounting.map_or(0, |entry| entry.total_file_bytes)
+            ),
         );
-        let _ = writeln!(
-            output,
-            "crashes={}",
-            accounting.map_or(0, |entry| entry.crashes)
+        push_output_line(
+            &mut output,
+            format_args!(
+                "durable_file_bytes={}",
+                accounting.map_or(0, |entry| entry.durable_file_bytes)
+            ),
         );
-        let _ = writeln!(
-            output,
-            "history_dropped={}",
-            accounting.map_or(0, |entry| entry.history_dropped)
+        push_output_line(
+            &mut output,
+            format_args!(
+                "peak_file_bytes={}",
+                accounting.map_or(0, |entry| entry.peak_file_bytes)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "volatile_file_bytes={}",
+                accounting.map_or(0, |entry| entry.volatile_file_bytes)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "file_inodes={}",
+                accounting.map_or(0, |entry| entry.file_inodes)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "open_handles={}",
+                accounting.map_or(0, |entry| entry.open_handles)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "short_writes={}",
+                accounting.map_or(0, |entry| entry.short_writes)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "injected_faults={}",
+                accounting.map_or(0, |entry| entry.injected_faults)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "crashes={}",
+                accounting.map_or(0, |entry| entry.crashes)
+            ),
+        );
+        push_output_line(
+            &mut output,
+            format_args!(
+                "history_dropped={}",
+                accounting.map_or(0, |entry| entry.history_dropped)
+            ),
         );
         for fault in &self.requested_faults {
-            let _ = writeln!(output, "fault={} recovered=1 durable_after=1", fault.name());
+            push_output_line(
+                &mut output,
+                format_args!("fault={} recovered=1 durable_after=1", fault.name()),
+            );
         }
         let bytes = output.into_bytes();
         if bytes.len() > MAX_RUN_OUTPUT_BYTES {
