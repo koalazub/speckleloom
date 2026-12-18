@@ -1008,15 +1008,15 @@ fn build_provenance(
     bench
         .entry("contrast_threshold_setting".into())
         .or_insert_with(|| "unknown".into());
-    let acknowledged_declaration = match configuration
+    let acknowledged_declaration = configuration
         .get(RecordingProvenanceKey::ConfigurationAcknowledgedApplicationStatus.key())
-    {
-        Some(value) => match ProvenanceStatus::parse_declared(value) {
-            Ok(status) => Some(status),
-            Err(_) => None,
-        },
-        None => None,
-    };
+        .and_then(|value| {
+            if let Ok(status) = ProvenanceStatus::parse_declared(value) {
+                Some(status)
+            } else {
+                None
+            }
+        });
     let declares_attachments = ContainerVersion::from_code(header.version)
         .is_some_and(ContainerVersion::supports_attachments);
     let mut attachments = Vec::new();
@@ -1044,7 +1044,7 @@ fn build_provenance(
         )?;
         let configuration_state_available = configuration_state.evidence.is_some();
         let acknowledged = if configuration_state_available {
-            acknowledged_declaration.map_or(ProvenanceStatus::Unavailable, |status| status)
+            acknowledged_declaration.unwrap_or(ProvenanceStatus::Unavailable)
         } else {
             ProvenanceStatus::Unavailable
         };
@@ -1723,7 +1723,7 @@ fn derivation_metadata(
     );
     metadata.insert(
         "derived_rate_error".into(),
-        rates.error().map_or("", |error| error).into(),
+        rates.error().unwrap_or("").into(),
     );
     metadata
 }

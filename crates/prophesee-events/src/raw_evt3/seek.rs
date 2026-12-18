@@ -208,8 +208,14 @@ where
     let first = recording
         .blocks
         .partition_point(|block| block.sequence < checkpoint.next_block_sequence);
-    let tail = &recording.blocks[first..];
     let last_block_sequence = recording.blocks.last().map(|block| block.sequence);
+    let tail = recording
+        .blocks
+        .get(first..)
+        .ok_or(RawSeekError::CheckpointBeyondContainer {
+            next_block_sequence: checkpoint.next_block_sequence,
+            last_block_sequence,
+        })?;
     if tail.is_empty() {
         let next_after_end = last_block_sequence
             .map(|sequence| sequence.saturating_add(1))

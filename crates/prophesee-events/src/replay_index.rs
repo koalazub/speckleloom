@@ -1281,7 +1281,7 @@ fn aggregate_totals(
             .channel_message_counts
             .get(&channel_id)
             .copied()
-            .map_or(0, |count| count);
+            .unwrap_or(0);
         if decoded != declared {
             return Err(ReplayIndexError::ChannelMessageCountMismatch {
                 channel_id,

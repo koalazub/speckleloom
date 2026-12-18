@@ -461,7 +461,13 @@ impl McapState {
             &mut |record| {
                 visitor.check_cancelled()?;
                 if let SensorRecord::Event(event) = record {
-                    summary.polarity_counts[usize::from(event.on)] += 1;
+                    let polarity = usize::from(event.on);
+                    let count = summary.polarity_counts.get_mut(polarity).ok_or_else(|| {
+                        "event polarity index exceeds the batch summary table".to_string()
+                    })?;
+                    *count = count
+                        .checked_add(1)
+                        .ok_or_else(|| "event polarity count exceeds uint64".to_string())?;
                 }
                 if forward {
                     visitor.record(record, context)
@@ -632,7 +638,11 @@ pub(crate) fn scan_mcap_visiting<V: ScanVisitor>(
                 consumed_bytes = consumed_bytes
                     .checked_add(read as u64)
                     .ok_or_else(|| "MCAP progress byte count exceeds uint64".to_string())?;
-                source_hasher.update(&input[..read]);
+                let buffer_len = input.len();
+                let chunk = input.get(..read).ok_or_else(|| {
+                    format!("MCAP read of {read} bytes exceeds the {buffer_len}-byte input buffer")
+                })?;
+                source_hasher.update(chunk);
                 reader.notify_read(read);
                 if consumed_bytes.saturating_sub(last_progress_bytes) >= PROGRESS_INTERVAL_BYTES
                     || consumed_bytes >= total_bytes

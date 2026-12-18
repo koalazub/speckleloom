@@ -46,6 +46,10 @@ pub enum RawEvt3ReadError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "raw EVT3 container hash read returned {read} bytes for a {capacity}-byte buffer"
+    )]
+    HashReadOutOfRange { read: usize, capacity: usize },
     #[error("raw EVT3 container changed while it was being hashed")]
     ChangedDuringHash,
 }
@@ -159,7 +163,11 @@ pub(crate) fn hash_file(path: &Path) -> Result<[u8; 32], RawEvt3ReadError> {
         if read == 0 {
             break;
         }
-        hasher.update(&buffer[..read]);
+        let capacity = buffer.len();
+        let chunk = buffer
+            .get(..read)
+            .ok_or(RawEvt3ReadError::HashReadOutOfRange { read, capacity })?;
+        hasher.update(chunk);
     }
     Ok(hasher.finalize().into())
 }

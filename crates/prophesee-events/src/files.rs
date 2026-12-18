@@ -107,11 +107,19 @@ pub(crate) fn hex_digest(digest: &[u8; 32]) -> String {
 }
 
 pub(crate) fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        output.push(HEX[usize::from(byte >> 4)] as char);
-        output.push(HEX[usize::from(byte & 0x0f)] as char);
+    for &byte in bytes {
+        output.push(hex_nibble(byte >> 4));
+        output.push(hex_nibble(byte & 0x0f));
     }
     output
+}
+
+fn hex_nibble(nibble: u8) -> char {
+    let normalized = nibble & 0x0f;
+    char::from(if normalized < 10 {
+        b'0' + normalized
+    } else {
+        b'a' + normalized - 10
+    })
 }

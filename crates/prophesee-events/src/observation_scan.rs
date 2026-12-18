@@ -171,8 +171,8 @@ impl BatchCache<'_> {
                 context,
                 summary,
             };
-            if self.cursor < source.batches.len() {
-                source.batches[self.cursor] = batch;
+            if let Some(slot) = source.batches.get_mut(self.cursor) {
+                *slot = batch;
             } else {
                 source.batches.push(batch);
             }

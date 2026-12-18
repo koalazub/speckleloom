@@ -371,23 +371,29 @@ mod tests {
         let mut rates = DerivedRates::default();
         let mut payload = Vec::new();
         let mut published = Vec::new();
-        rates.add::<String>(
-            &[event(0, true), event(9_999, false)],
-            &[trigger(5_000, true)],
-            &mut payload,
-            |message| {
+        rates
+            .add::<String>(
+                &[event(0, true), event(9_999, false)],
+                &[trigger(5_000, true)],
+                &mut payload,
+                |message| {
+                    published.push(message.to_vec());
+                    Ok(())
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        rates
+            .add::<String>(&[event(10_000, true)], &[], &mut payload, |message| {
                 published.push(message.to_vec());
                 Ok(())
-            },
-        )?;
-        rates.add::<String>(&[event(10_000, true)], &[], &mut payload, |message| {
-            published.push(message.to_vec());
-            Ok(())
-        })?;
-        rates.finish::<String>(&mut payload, |message| {
-            published.push(message.to_vec());
-            Ok(())
-        })?;
+            })
+            .map_err(anyhow::Error::msg)?;
+        rates
+            .finish::<String>(&mut payload, |message| {
+                published.push(message.to_vec());
+                Ok(())
+            })
+            .map_err(anyhow::Error::msg)?;
         assert_eq!(published.len(), 2);
         let first = published.first().context("first published rate payload")?;
         assert_eq!(first.get(..4), Some(&b"RTE1"[..]));
@@ -435,11 +441,17 @@ mod tests {
     fn rate_regression_is_visible_and_does_not_block_the_primary_stream() -> Result<()> {
         let mut rates = DerivedRates::default();
         let mut payload = Vec::new();
-        rates.add::<String>(&[event(10, true)], &[], &mut payload, |_| Ok(()))?;
-        rates.add::<String>(&[event(5, false)], &[], &mut payload, |_| Ok(()))?;
+        rates
+            .add::<String>(&[event(10, true)], &[], &mut payload, |_| Ok(()))
+            .map_err(anyhow::Error::msg)?;
+        rates
+            .add::<String>(&[event(5, false)], &[], &mut payload, |_| Ok(()))
+            .map_err(anyhow::Error::msg)?;
         let error = rates.error().ok_or_else(|| anyhow!("rate error missing"))?;
         assert!(error.contains("regressed"));
-        rates.finish::<String>(&mut payload, |_| Ok(()))?;
+        rates
+            .finish::<String>(&mut payload, |_| Ok(()))
+            .map_err(anyhow::Error::msg)?;
         let mut metadata = BTreeMap::new();
         rates.append_metadata(&mut metadata);
         let rate_error = metadata

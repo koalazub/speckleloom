@@ -273,7 +273,9 @@ impl CheckpointIndex {
         let index = self
             .entries
             .partition_point(|checkpoint| checkpoint.next_block_sequence <= block_sequence);
-        index.checked_sub(1).map(|index| &self.entries[index])
+        index
+            .checked_sub(1)
+            .and_then(|index| self.entries.get(index))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, CheckpointError> {
@@ -286,22 +288,23 @@ impl CheckpointIndex {
         }
         let count = u32::try_from(self.entries.len())
             .map_err(|source| CheckpointError::CountInvalid { source })?;
-        let mut bytes = vec![0_u8; CHECKPOINT_HEADER_BYTES];
-        bytes[..8].copy_from_slice(&CHECKPOINT_MAGIC);
-        bytes[8..10].copy_from_slice(&CHECKPOINT_FORMAT_VERSION.to_le_bytes());
-        bytes[10..12].copy_from_slice(&(CHECKPOINT_HEADER_BYTES as u16).to_le_bytes());
-        bytes[12..14].copy_from_slice(&self.sensor_width.to_le_bytes());
-        bytes[14..16].copy_from_slice(&self.sensor_height.to_le_bytes());
-        bytes[16..20].copy_from_slice(&count.to_le_bytes());
-        bytes[20..22].copy_from_slice(&(CHECKPOINT_ENTRY_BYTES as u16).to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.interval_blocks.to_le_bytes());
-        bytes[32..40].copy_from_slice(&binding.container_bytes.to_le_bytes());
-        bytes[40..72].copy_from_slice(&binding.container_sha256);
-        bytes[72..88].copy_from_slice(&binding.session_id);
+        let mut header = [0_u8; CHECKPOINT_HEADER_BYTES];
+        header[..8].copy_from_slice(&CHECKPOINT_MAGIC);
+        header[8..10].copy_from_slice(&CHECKPOINT_FORMAT_VERSION.to_le_bytes());
+        header[10..12].copy_from_slice(&(CHECKPOINT_HEADER_BYTES as u16).to_le_bytes());
+        header[12..14].copy_from_slice(&self.sensor_width.to_le_bytes());
+        header[14..16].copy_from_slice(&self.sensor_height.to_le_bytes());
+        header[16..20].copy_from_slice(&count.to_le_bytes());
+        header[20..22].copy_from_slice(&(CHECKPOINT_ENTRY_BYTES as u16).to_le_bytes());
+        header[24..28].copy_from_slice(&self.interval_blocks.to_le_bytes());
+        header[32..40].copy_from_slice(&binding.container_bytes.to_le_bytes());
+        header[40..72].copy_from_slice(&binding.container_sha256);
+        header[72..88].copy_from_slice(&binding.session_id);
         let mut header_hasher = crc32fast::Hasher::new();
-        header_hasher.update(&bytes[..28]);
-        header_hasher.update(&bytes[32..CHECKPOINT_HEADER_BYTES]);
-        bytes[28..32].copy_from_slice(&header_hasher.finalize().to_le_bytes());
+        header_hasher.update(&header[..28]);
+        header_hasher.update(&header[32..CHECKPOINT_HEADER_BYTES]);
+        header[28..32].copy_from_slice(&header_hasher.finalize().to_le_bytes());
+        let mut bytes = header.to_vec();
         for checkpoint in &self.entries {
             let mut entry = [0_u8; CHECKPOINT_ENTRY_BYTES];
             entry[0..8].copy_from_slice(&checkpoint.next_block_sequence.to_le_bytes());
@@ -328,7 +331,7 @@ impl CheckpointIndex {
         if bytes.len() < CHECKPOINT_HEADER_BYTES {
             return Err(CheckpointError::Truncated);
         }
-        if bytes[..8] != CHECKPOINT_MAGIC {
+        if bytes.get(..CHECKPOINT_MAGIC.len()) != Some(&CHECKPOINT_MAGIC[..]) {
             return Err(CheckpointError::InvalidMagic);
         }
         let version = u16_at(bytes, 8)?;
@@ -346,13 +349,17 @@ impl CheckpointIndex {
         if entry_bytes != CHECKPOINT_ENTRY_BYTES {
             return Err(CheckpointError::InvalidEntryLength);
         }
-        if bytes[22..24] != [0, 0] || bytes[88..96] != [0, 0, 0, 0, 0, 0, 0, 0] {
+        if array_at::<2>(bytes, 22)? != [0, 0] || array_at::<8>(bytes, 88)? != [0; 8] {
             return Err(CheckpointError::ReservedHeaderBytes);
         }
         let stored_header_crc = u32_at(bytes, 28)?;
         let mut header_hasher = crc32fast::Hasher::new();
-        header_hasher.update(&bytes[..28]);
-        header_hasher.update(&bytes[32..CHECKPOINT_HEADER_BYTES]);
+        header_hasher.update(bytes.get(..28).ok_or(CheckpointError::Truncated)?);
+        header_hasher.update(
+            bytes
+                .get(32..CHECKPOINT_HEADER_BYTES)
+                .ok_or(CheckpointError::Truncated)?,
+        );
         if header_hasher.finalize() != stored_header_crc {
             return Err(CheckpointError::InvalidHeaderCrc);
         }
@@ -377,10 +384,10 @@ impl CheckpointIndex {
         }
         let mut index = Self::new(sensor_width, sensor_height, interval_blocks)?;
         index.set_binding(binding);
-        for entry in bytes[CHECKPOINT_HEADER_BYTES..]
-            .as_chunks::<CHECKPOINT_ENTRY_BYTES>()
-            .0
-        {
+        let entries = bytes
+            .get(CHECKPOINT_HEADER_BYTES..)
+            .ok_or(CheckpointError::Truncated)?;
+        for entry in entries.as_chunks::<CHECKPOINT_ENTRY_BYTES>().0 {
             let crc = u32_at(entry, 64)?;
             if crc != crc32fast::hash(&entry[..64]) {
                 return Err(CheckpointError::InvalidCrc);
