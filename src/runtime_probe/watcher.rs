@@ -334,7 +334,7 @@ async fn ensure_settings_window(
             }
             return Ok(handle);
         }
-        drop(view.settings_handle.close());
+        let _closed_handle = view.settings_handle.close();
         Err(view.build_settings_window_task(cx))
     }) {
         Ok(outcome) => outcome,
@@ -351,10 +351,11 @@ async fn ensure_settings_window(
                     }
                     return existing;
                 }
-                if let Some(previous) = view.settings_handle.replace_open(handle) {
-                    if let Err(error) = previous.update(cx, |_, window, _| window.remove_window()) {
-                        eprintln!("could not remove replaced Settings window: {error}");
-                    }
+                if let Some(previous) = view.settings_handle.replace_open(handle)
+                    && let Err(error) =
+                        previous.update(cx, |_, window, _| window.remove_window())
+                {
+                    eprintln!("could not remove replaced Settings window: {error}");
                 }
                 view.attach_settings_observer(handle, cx);
                 handle
@@ -480,12 +481,11 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                         .map_err(|e| e.to_string())
                         .and_then(|inner| inner),
                     ProbeCommand::CloseSettings => match this.update(cx, |view, cx| -> Result<(), String> {
-                        if let Some(handle) = view.settings_handle.close() {
-                            if let Err(error) =
+                        if let Some(handle) = view.settings_handle.close()
+                            && let Err(error) =
                                 handle.update(cx, |_, window, _| window.remove_window())
-                            {
-                                eprintln!("could not remove Settings window: {error}");
-                            }
+                        {
+                            eprintln!("could not remove Settings window: {error}");
                         }
                         cx.notify();
                         Ok(())
@@ -707,12 +707,11 @@ pub(crate) fn start(window: &Window, cx: &mut Context<'_, CaptureWindow>) {
                 eprintln!("Could not publish software-test evidence: {write_error}");
                 break;
             }
-            if quit {
-                if let Err(error) =
+            if quit
+                && let Err(error) =
                     cx.update(|window, cx| window.dispatch_action(Box::new(app_menu::QuitApp), cx))
-                {
-                    eprintln!("could not dispatch the software-test quit action: {error}");
-                }
+            {
+                eprintln!("could not dispatch the software-test quit action: {error}");
             }
         }
     })

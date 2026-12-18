@@ -591,14 +591,11 @@ impl Drop for JobInner {
 }
 
 pub fn export_output_path(source: &Path, output_directory: &Path) -> Result<PathBuf, String> {
-    let source_name = match source
+    let source_name = source
         .file_stem()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
-    {
-        Some(name) => name,
-        None => "replay",
-    };
+        .unwrap_or("replay");
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| {
